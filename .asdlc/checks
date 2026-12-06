@@ -1,0 +1,3 @@
+# What a task has to pass before its pull request is marked ready, one command
+# line to a line. asdlc reads this file from main, never from the task's branch.
+just check

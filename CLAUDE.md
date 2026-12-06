@@ -1,8 +1,14 @@
 # steg
 
-Work is tracked on an asdlc board in this repository (`backlog/`). It is a shared board, so `asdlc board` commits each change and pushes it to `origin/main`; never edit `backlog/` by hand. This repository is registered as the project `bruk-io-steg`, and every task carries `--project bruk-io-steg`. asdlc refuses to work while this checkout has uncommitted changes, so code changes happen in a task's worktree.
+Work is tracked with asdlc 2, as documents in this repository. An intent, its spec, its plan and its tasks are files under `intent/<slug>/`. Each is added on a branch named for it (`intent/<slug>`, `spec/<slug>`, `plan/<slug>`, `tasks/<slug>`) and is accepted when a person merges its pull request; a task is built on `task/<slug>/<task>` once its `task.md` is on `main`. Nothing stores a status: `asdlc intent list` and `asdlc task list` read it from the files and from git. Agents never merge.
 
-Releases are Backlog.md milestones, defined in the spec (`doc-1`, section 6): `m-0` M1 Local daily driver, `m-1` M2 Extendable, `m-2` M3 Remote and shared. M1 is reached through two stopping points with milestones of their own: `m-3` M1a Works from the command line, then `m-4` M1b A window to work in; `m-0` holds what is left of M1 after them. Give every new task the milestone it belongs to (`-m <id>`), the stopping point's when it is M1 work one of them needs; the intent has none because it spans all three releases. Work the board in that order: `m-3` before `m-4` before `m-0`.
+- Make documents and their branches with `asdlc` (`asdlc intent new`, `spec new`, `plan new`, `task new`, `task start`), never by hand. `asdlc document check` lints them; `asdlc branch check` says whether a branch changed only what it may.
+- A command that makes a branch moves the checkout it is run in. Run it in a worktree, with `--root <worktree>`, so the main checkout stays on `main`.
+- `.asdlc/checks` on `main` holds what a task must pass before its pull request is ready: `just check`.
+
+`backlog/` is the asdlc 1 board, frozen on 2026-12-05. It is history: change nothing under it and record nothing on it. Its spec documents (`backlog/docs/`, `doc-1` the overview) and decision records (`backlog/decisions/`) are still the product's spec and decisions, with their requirement numbers; an intent's `spec.md` cites them. A decision record changes only by a pull request that contains nothing else.
+
+Releases are defined in the overview spec (`doc-1`, section 6): M1 Local daily driver, M2 Extendable, M3 Remote and shared. M1 is reached through two stopping points, M1a Works from the command line and then M1b A window to work in, and the rest of M1 follows them. Each stopping point is one intent, written when it is reached: `works-from-the-command-line` is the first. Work them in that order.
 
 ## Commands
 

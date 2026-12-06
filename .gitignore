@@ -1,4 +1,7 @@
-.asdlc/
+# asdlc's own files under .asdlc/ stay out of git, except `checks`: the command
+# lines a task has to pass, which asdlc reads from main before it starts a task.
+.asdlc/*
+!.asdlc/checks
 
 # Logs from quiet steps, build output, and Python caches.
 .quiet/

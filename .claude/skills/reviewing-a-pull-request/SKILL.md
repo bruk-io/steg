@@ -1,6 +1,6 @@
 ---
 name: reviewing-a-pull-request
-description: How a reviewer judges a finished task's pull request - the passes it's judged against (bugs, security, compliance, evidence, size and approval), the severities, the nit cap, the size-1 check, and how the verdict is posted. Load it before reviewing any finished task's pull request, even a small one. Without it, a reviewer uses GitHub's own approve or request-changes instead of posting one comment, misses a missing negative control, or lets an unexplained departure from the plan through.
+description: How a reviewer judges a finished task's pull request - the passes it's judged against (bugs, security, compliance, evidence, size and plan), the severities, the nit cap, and how the verdict is posted. Load it before reviewing any finished task's pull request, even a small one. Without it, a reviewer uses GitHub's own approve or request-changes instead of posting one comment, misses a missing negative control, or lets an unexplained departure from the plan through.
 ---
 
 # How the team reviews a pull request
@@ -36,8 +36,9 @@ Tag every finding with its pass.
   request says why that path is meant to leave it and who takes it over.
 - **Security.** Secrets or tokens in code or logs, input reaching a shell, a query or a file
   path unchecked, permissions widened, and errors swallowed instead of reported.
-- **Compliance.** Does the change do what the task's plan says, and meet each acceptance
-  criterion? Compare the files it touches with the plan's files and its order of work. Judge
+- **Compliance.** Does the change do what the task's plan says (its own `plan.md` when it has
+  one, otherwise its step in the intent's `plan.md`), and meet each line of the task's "Done
+  when"? Compare the files it touches with the plan's files and its order of work. Judge
   each criterion clause by clause: when a comment says a criterion is covered, find the test or
   recorded run behind each of its clauses, and treat a clause with nothing behind it as unmet,
   whatever the summary says. The same holds for a branch the plan, a criterion or the review's
@@ -75,17 +76,19 @@ Tag every finding with its pass.
   environment dump or `env`'s own output into your review comment without first confirming it
   carries nothing from this machine's environment (it holds credentials); summarise in your own
   words when in doubt.
-- **Size and approval.** A task larger than `size-1` needs "Plan approved by @<engineer>" among
-  its pull request's comments. A `size-1` task skipped plan approval, and a comment says
-  "size-1: plan approval skipped; small because ...": its plan must be numbered steps, and the
-  change must really be small and mechanical, a few lines in a few files with no design choice
-  the steps left open. Either missing or untrue is an Important Compliance finding.
+- **Size and plan.** A plan is approved by the merge that put it on `main`: the intent's
+  `plan.md`, and the `task.md` cut from one of its steps. A task of size 8 also has a plan of
+  its own, `intent/<slug>/tasks/<task>/plan.md`, as the first commit of its branch, talking
+  through the risk its `task.md` names; a size-8 task without one is an Important Compliance
+  finding. A task of size 1 must really be small and mechanical, a few lines in a few files
+  with no design choice left open; a design choice made on a size-1 task with nothing on the
+  pull request saying so is an Important Compliance finding.
 
 ## Severity
 
 - **Important**: breaks behaviour, leaves an acceptance criterion unmet, weakens a check or a
-  test, leaks a credential, departs from the plan or the contract without saying so, or skipped
-  plan approval on work that wasn't small.
+  test, leaks a credential, departs from the plan or the contract without saying so, or made a
+  design choice no accepted plan covers.
 - **Nit**: anything else. Report at most five nits per review, and summarise the rest as a
   count.
 

@@ -44,8 +44,9 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/steg-reattach.XXXXXX")"
 socket="$work/socket"
 server_pid=""
 # The server must never be left holding this script's standard output: a backgrounded process that
-# does would keep a pipe open after the script ended, and `asdlc record-check` would wait on it
-# forever. Its output goes to a log, and it is killed whichever way this script leaves.
+# does would keep a pipe open after the script ended, and whatever is waiting to read this
+# script's own output would wait on it forever. Its output goes to a log, and it is killed
+# whichever way this script leaves.
 cleanup() {
     if [ -n "$server_pid" ]; then
         kill -9 "$server_pid" 2>/dev/null || true

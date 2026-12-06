@@ -918,8 +918,8 @@ fn detaching_a_pane_that_already_closed_still_releases_the_stream() {
 /// Control: with `connection.rs`'s own `Incoming::Data` arm removed (left
 /// in the closing bucket, as it was before this task), this test fails
 /// because the connection closes on the first input frame instead of the
-/// marker ever appearing - run by hand and reverted, recorded via
-/// `asdlc record-check` both ways.
+/// marker ever appearing - run by hand and reverted, recorded as a pair
+/// of pull request comments, both ways.
 #[test]
 fn typed_bytes_reach_a_real_program_in_order() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
@@ -966,7 +966,7 @@ fn typed_bytes_reach_a_real_program_in_order() {
 ///
 /// Control: with the `tree.note_input` call removed from
 /// `Runtime::send_input`, this test fails because the status never
-/// clears - recorded both ways through `asdlc record-check`.
+/// clears - recorded both ways as a pair of pull request comments.
 #[test]
 fn input_clears_a_finished_status() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
@@ -1038,7 +1038,7 @@ fn input_clears_a_finished_status() {
 /// attachment stale forever). Control: reverting `Attachment::
 /// last_told_size`'s own per-attachment tracking in `crate::pane::run_tick`
 /// back to a single, pane-wide flag reproduces exactly that failure in
-/// this test - recorded through `asdlc record-check`, both ways.
+/// this test - recorded as a pair of pull request comments, both ways.
 #[test]
 fn a_declared_size_reaches_the_pty_and_is_reported_on_every_attached_stream() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
@@ -1150,7 +1150,7 @@ fn a_declared_size_reaches_the_pty_and_is_reported_on_every_attached_stream() {
 ///
 /// Control: removing `forget_attachment`/the `detach_pane` call's own
 /// reapply step makes this test fail because the survivor's stream never
-/// reports the reapplied size - recorded through `asdlc record-check`.
+/// reports the reapplied size - recorded as a pull request comment.
 #[test]
 fn detaching_releases_the_claim_and_the_survivor_returns_to_its_own_declared_size() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
@@ -1276,7 +1276,7 @@ fn a_dropped_connection_releases_its_claim_the_same_way() {
 /// in the kernel or the engine is verified to handle).
 ///
 /// Control: removing the range check in `connection.rs`'s `tab.declare
-/// -size` arm makes this test fail - recorded through `asdlc record-check`.
+/// -size` arm makes this test fail - recorded as a pull request comment.
 #[test]
 fn declaring_a_size_of_zero_is_refused() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
@@ -1619,7 +1619,7 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
 /// Control (TASK-1.114, following TASK-1.47's own review finding that
 /// `Runtime::attach_pane` holds the runtime lock across `PaneHandle::
 /// attach`'s unbounded `recv`): recorded failing against the pre-fix
-/// `attach_pane` via `asdlc record-check` - this second connection's
+/// `attach_pane`, recorded as a pull request comment - this second connection's
 /// `pane.show` got no reply within 2s, confirming the lock actually is
 /// held across the wait today. Recorded passing once TASK-1.47's
 /// restructuring (not touched by this task) stops holding the lock across
@@ -1847,7 +1847,7 @@ fn stopping_the_server_returns_within_its_bound_even_while_a_panes_worker_is_stu
 /// { let state = self.lock(); if let Some(handle) = state.panes.get(&pane)
 /// { let _ = handle.arm(attachment_id, outbound); } true }` (armed
 /// unconditionally, TASK-1.125's own bug) - the `pane.detach` below then
-/// answered `Ok`, not an error, confirmed via `asdlc record-check`
+/// answered `Ok`, not an error, confirmed in a pull request comment
 /// before being reverted back.
 #[test]
 fn a_pane_that_closes_between_a_queued_attach_and_its_arm_leaves_nothing_to_detach() {

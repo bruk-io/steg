@@ -35,12 +35,12 @@
 //!   the number).
 //! - [`cross_process_opens_with_no_retry_the_permanent_control_eventually_fails`]
 //!   is kept as code, not as a gate: `#[ignore]`d, run on demand (`just
-//!   test-openpty-race-control`) and recorded for the record through
-//!   `asdlc record-check` until it shows the failure it exists to prove
-//!   is reachable - that recorded run, against the code as it stands, is
-//!   the negative control for the test above, under the team's testing
-//!   rule, standing in for a control `just check` itself can no longer
-//!   run reliably.
+//!   test-openpty-race-control`) and recorded as a pull request comment
+//!   until it shows the failure it exists to prove is reachable - that
+//!   recorded run, against the code as it stands, is the negative
+//!   control for the test above, under the repository's testing rule,
+//!   standing in for a control `just check` itself can no longer run
+//!   reliably.
 //!
 //! Both share [`run_the_fixture`], which drives [`CONCURRENT_WORKERS`]
 //! long-lived workers (`tests/fixtures/openpty_race_attempt.rs`) that

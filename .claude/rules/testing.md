@@ -34,10 +34,10 @@ is done.
   test is edited after its control was recorded, in a refactor, a fix for another finding, a
   rewritten fixture or a merge, run the control again against the edited test before citing it.
 - Where the plan's proof lists cases, methods or the rows of a table, each one has a test that
-  reaches it, or the notes name it as dropped and say why. Citing the plan's list is not
-  covering it.
+  reaches it, or a comment on the pull request names it as dropped and says why. Citing the
+  plan's list is not covering it.
 - A bug is reproduced as a failing test, committed, before the fix; the fix doesn't edit that
   test.
 - Never weaken, skip or loosen a test or check to make a change pass. A wrong check is a
-  finding on the task.
+  finding on the pull request.
 - The repository's existing test conventions govern where they differ from this.

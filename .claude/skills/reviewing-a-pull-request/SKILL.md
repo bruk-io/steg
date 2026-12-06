@@ -109,8 +109,8 @@ These add to the passes above for work in steg. The rules they cite are in `.cla
   outside the API description, or code that assumes a pane is a terminal.
 - **Licence** (Compliance). Code copied or closely adapted from a GPL or AGPL source, Zed's
   terminal and editor crates above all, is Important, as is an exception added to the licence
-  check. A new dependency or borrowed code with no source and licence named on the task is a
-  Nit.
+  check. A new dependency or borrowed code with no source and licence named on the pull request
+  is a Nit.
 - **Requirements** (Compliance). The task cites spec requirement numbers. A change that does
   something no cited requirement asks for, or builds a name, flag or exit status the CLI design
   document does not have, is a finding.

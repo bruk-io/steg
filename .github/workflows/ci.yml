@@ -15,13 +15,17 @@ on:
     branches: [main]
   push:
     branches: [main]
-    # The frozen backlog/ board carries no code. Skip the run entirely for a push
-    # where every changed file matches one of these - not just `continue-on-error`
-    # or an early exit, since macOS runner minutes are billed at a premium. A push
-    # that touches both backlog/ and code still runs: `paths-ignore` only skips when
-    # *every* changed file matches.
+    # Documentation carries no code: `docs/` (the product's spec and decisions, plus the
+    # frozen asdlc 1 board kept only as history) and `intent/` (asdlc 2's own intents,
+    # specs, plans and tasks) are read by nothing `just check` runs - confirmed, not
+    # assumed: no tool under `tools/` opens a path under either. Skip the run entirely
+    # for a push where every changed file matches one of these - not just
+    # `continue-on-error` or an early exit, since macOS runner minutes are billed at a
+    # premium. A push that touches both documentation and code still runs: `paths-ignore`
+    # only skips when *every* changed file matches.
     paths-ignore:
-      - "backlog/**"
+      - "docs/**"
+      - "intent/**"
 
 permissions:
   contents: read

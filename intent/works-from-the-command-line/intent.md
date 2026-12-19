@@ -8,7 +8,7 @@ author: Bruk Habtu
 
 Steg's first release, the local daily driver, "is reached through two stopping points, each usable by itself" (Bruk, 2026-11-15). The first is "M1a: works from the command line", and it is not reached yet.
 
-Most of it is built and merged. It was tracked on the asdlc 1 board under `backlog/`, which is frozen now that the repository has moved to asdlc 2. What that board still held open for this stopping point when it was frozen:
+Most of it is built and merged. It was tracked on the asdlc 1 board, kept as history under `docs/history/board/` now that the repository has moved to asdlc 2. What that board still held open for this stopping point when it was frozen:
 
 - TASK-1.50, the CLI's commands to send input to a pane, capture its screen, wait, and watch events.
 - TASK-1.51, the CLI acting on the terminal it runs in. Built, in pull request 100, not merged.

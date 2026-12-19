@@ -313,7 +313,7 @@ impl steg_server::ProgramLauncher for AlwaysFailsToOpenLauncher {
 /// directly: it runs on *any* `Err` from `pane::start`, not one specific
 /// to how the error arose) leaves nothing behind here either.
 ///
-/// Control, recorded via `asdlc record-check` both ways: with
+/// Control, recorded as a pair of pull request comments, both ways: with
 /// `rollback_mint`'s own call site in `runtime/start.rs` temporarily commented
 /// out, this test fails (`counts` differs) - restored, it passes.
 #[test]

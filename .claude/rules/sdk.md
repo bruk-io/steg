@@ -23,3 +23,6 @@ dependencies and its tests; this file is the judgement `boundaries.toml` and the
 - `crates/sdk/clippy.toml`'s disallowed lists are a curated, non-exhaustive set of `std` paths,
   not a provable total ban on I/O - don't go hunting for the one function that slipped through
   instead of trusting the mechanism; widen the list if a real gap turns up.
+- The specs it serves are `backlog/docs/doc-16 - Spec-repository-architecture.md` (R101 to
+  R106) for the sdk's place in the architecture, and `backlog/docs/doc-14 - Spec-wire-protocol.md`
+  for the wire protocol.

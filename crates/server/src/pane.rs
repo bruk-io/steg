@@ -2832,7 +2832,7 @@ mod attach_tests {
     ///
     /// Control: reverting `run_tick`'s own `needs_size_catch_up` to a
     /// bare `false` (ignoring `size_stale` entirely) makes this test fail
-    /// - recorded through `asdlc record-check`, both ways.
+    /// - recorded as a pair of pull request comments, both ways.
     #[test]
     fn a_stale_recorded_size_gets_a_fresh_screen_even_with_nothing_else_to_report() {
         let mut terminal = Terminal::new(10, 2, 100).unwrap();

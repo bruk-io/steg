@@ -37,6 +37,14 @@ something this task makes false:
   window: build one, request a page against a real test server (mirroring `client.rs`'s own test
   harness), assert the fetched rows land.
 
+Nothing outside this module's own `#[cfg(test)]` block calls `Scrollback`, `request_page` or
+`apply_page` yet - Task 08 is what wires them into the window. Check whether `cargo clippy
+--workspace --all-targets --all-features -- -D warnings` (the `lint` recipe `just check` runs)
+flags them as dead on the plain, non-test build; if it does, mark them `#[expect(dead_code,
+reason = "wired into the window by Task 08")]`, never `#[allow]` (`.claude/rules/rust.md`) - the
+`#[expect]` fails the build on its own once Task 08 lands and the lint stops firing, forcing its
+removal rather than going stale.
+
 ## Standing limits
 
 - Do not launch the app, inject keyboard or mouse input, capture the screen or touch the
@@ -50,4 +58,7 @@ something this task makes false:
   real test server over a real socket, with no window.
 - `client.rs`'s module doc and `ClientEvent::Disconnected`'s own doc no longer say a reply on
   this connection is always a protocol-level surprise.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` was checked for a
+  `dead_code` finding on `scrollback.rs`'s new items; if it fired, they carry `#[expect(dead_
+  code, ...)]` as above, if not, no attribute was added for no reason.
 - `just check` passes on this task's own branch, built on top of Tasks 02 and 04.

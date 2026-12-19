@@ -61,14 +61,25 @@ Cx ; Cy M`/`m`, 1-based column/row, `Cb` built from the button and the held modi
 SGR (1006) and the legacy/default encoding are the two formats this task must get right and
 test: they are what `infocmp`'s own capabilities confirm vim, tmux, htop and less (R12's four
 named programs) actually ask for. `MouseFormat::Utf8` (1005) and `MouseFormat::Urxvt` (1015) are
-not given their own distinct encoding in this task - they fall through the same "otherwise"
-branch as `Normal`, reusing the legacy encoding rather than a correct encoding of their own.
-State this plainly in `mouse.rs`'s own module doc, the same way `keys.rs`'s module doc already
-states what it covers and what it does not.
+left reporting nothing in this task: `mouse_report_bytes` returns `None` for either, rather than
+reusing the legacy encoding - a program that asked for one of these two gets no report at all,
+never bytes in a format it did not ask for and would misparse. SGR-pixels (mode 1016) needs no
+case here at all: Task 02's `MouseFormat` enum deliberately has no variant for it, so there is no
+match arm to write. State plainly in `mouse.rs`'s own module doc which of the three this task
+covers (SGR, legacy/`Normal`) and which it leaves reporting nothing (`Utf8`, `Urxvt`), the same
+way `keys.rs`'s module doc already states what it covers and what it does not.
 
 Nothing calls `mouse_report_bytes` yet - that is Task 10's job, once there is a mouse event to
 call it with. This task's own tests call it directly with literal arguments, the same shape
-`keys.rs`'s own `table()`-driven tests already use.
+`keys.rs`'s own `table()`-driven tests already use. Because nothing outside this module's own
+`#[cfg(test)]` block calls it yet, mark it (and `mouse.rs`'s new `Action`/`Button` enums, if
+`clippy::dead_code` would otherwise fire on the plain, non-test build) with `#[expect(dead_code,
+reason = "called by Task 10's mouse event handling, not yet wired")]`, never `#[allow]`
+(`.claude/rules/rust.md`): the `#[expect]` itself fails the build once Task 10 wires a real
+caller and the lint stops firing, forcing its own removal rather than going stale. First check
+whether `cargo clippy --workspace --all-targets --all-features -- -D warnings` (the `lint`
+recipe `just check` runs) actually flags it before adding the attribute - only add what the lint
+really demands.
 
 ## Standing limits
 
@@ -84,6 +95,10 @@ call it with. This task's own tests call it directly with literal arguments, the
   task adds.
 - `mouse.rs`'s own tests cover SGR and the legacy format, each button and action, for every
   combination R12's four named programs need; its module doc says plainly that `Utf8` and
-  `Urxvt` reuse the legacy encoding rather than their own.
+  `Urxvt` report nothing (`None`) rather than reusing another format's bytes, and that
+  SGR-pixels (1016) has no case because `MouseFormat` has no variant for it.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` was checked for a
+  `dead_code` finding on `mouse_report_bytes` and its new enums; if it fired, they carry
+  `#[expect(dead_code, ...)]` as above, if not, no attribute was added for no reason.
 - `wrap_bracketed_paste`'s own tests cover both states.
 - `just check` passes on this task's own branch, built on top of Task 02.

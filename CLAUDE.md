@@ -6,7 +6,7 @@ Work is tracked with asdlc 2, as documents in this repository. An intent, its sp
 - A command that makes a branch moves the checkout it is run in. Run it in a worktree, with `--root <worktree>`, so the main checkout stays on `main`.
 - `.asdlc/checks` on `main` holds what a task must pass before its pull request is ready: `just check`.
 
-`backlog/` is the asdlc 1 board, frozen on 2026-12-05. It is history: change nothing under it and record nothing on it. Its spec documents (`backlog/docs/`, `doc-1` the overview) and decision records (`backlog/decisions/`) are still the product's spec and decisions, with their requirement numbers; an intent's `spec.md` cites them. A decision record changes only by a pull request that contains nothing else.
+The product's spec documents (`docs/spec/`, `doc-1` the overview) and decision records (`docs/decisions/`) are still the product's spec and decisions, with their requirement numbers; an intent's `spec.md` cites them. A decision record changes only by a pull request that contains nothing else. `docs/history/board/` is the asdlc 1 board, frozen on 2026-12-05: change nothing under it and record nothing on it; it is kept only so the `TASK-n` ids cited in code comments still resolve.
 
 Releases are defined in the overview spec (`doc-1`, section 6): M1 Local daily driver, M2 Extendable, M3 Remote and shared. M1 is reached through two stopping points, M1a Works from the command line and then M1b A window to work in, and the rest of M1 follows them. Each stopping point is one intent, written when it is reached: `works-from-the-command-line` is the first. Work them in that order.
 

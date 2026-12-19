@@ -19,4 +19,4 @@ dependencies and its tests; this file is the judgement `boundaries.toml` and the
   pinned Zig (`third_party/README.md`). Never run Zig by hand inside `third_party/`: a direct
   build there writes into the vendored tree. Build through `just`.
 - What the kernel holds and the rules between those things are
-  `backlog/docs/doc-15 - Spec-domain.md`, and its words are the names to use.
+  `docs/spec/doc-15 - Spec-domain.md`, and its words are the names to use.

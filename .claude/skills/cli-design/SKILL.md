@@ -5,7 +5,7 @@ description: How the team designs a command-line interface - noun-verb grammar, 
 # CLI design
 
 - Owner: Bruk Habtu
-- Source: Bruk's direction of 2026-11-13, and each project's own CLI specification where it has one (in steg, `backlog/docs/doc-2 - Spec-CLI.md`).
+- Source: Bruk's direction of 2026-11-13, and each project's own CLI specification where it has one (in steg, `docs/spec/doc-2 - Spec-CLI.md`).
 - Enforced by: advisory, except where a project generates its commands from one description and tests that nothing is written by hand. A project's CLI specification outranks this skill where the two differ.
 
 A CLI is used by scripts and agents far more often than by a person at a prompt. So it is designed for three things, and when they pull apart they rank in this order:

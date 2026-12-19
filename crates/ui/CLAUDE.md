@@ -45,4 +45,4 @@ request shows.
   never part of `just check`: GPUI 0.2.2 has no way to read a window's pixels except through
   OS-level screen capture, which GitHub's hosted macOS runner cannot grant (SIP-protected,
   re-imaged per job) - CI only ever compiles the gallery, never runs it.
-- Full spec: `backlog/docs/doc-17`.
+- Full spec: `docs/spec/doc-17`.

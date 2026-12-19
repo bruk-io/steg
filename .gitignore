@@ -3,6 +3,11 @@
 .asdlc/*
 !.asdlc/checks
 
+# Worktrees Claude Code makes for a task or an agent, inside the project so that
+# nothing outside it needs a permission rule, and local settings.
+.claude/worktrees/
+.claude/settings.local.json
+
 # Logs from quiet steps, build output, and Python caches.
 .quiet/
 target/

@@ -97,7 +97,7 @@ The decisions these rest on are decision records, decision-1 to decision-10.
 | M2: extendable | Python, the status protocol, and agents make it more than a terminal | R18, R27, R30, R31, R40-R49, R52-R54, R62-R64, R67-R77, R81, R84, and the rest of R50 |
 | M3: remote and shared | The same workspace on other hosts, and from two clients at once | R7, R11, R51, R55-R57 |
 
-M1 is reached through two stopping points, each usable by itself (Bruk, 2026-11-15). They divide M1's work; they add no requirement and move none out of M1. On the board each is its own milestone, and M1's milestone holds what is left after them.
+M1 is reached through two stopping points, each usable by itself (Bruk, 2026-11-15). They divide M1's work; they add no requirement and move none out of M1. In the table just below, each is its own milestone, and M1's milestone holds what is left after them.
 
 | Stopping point | What a person can do when it is reached | What it holds |
 |---|---|---|

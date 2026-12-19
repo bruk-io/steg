@@ -226,6 +226,43 @@ build: zig-deps-seeded
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
     {{quiet}} "build" -- cargo build --workspace
 
+# assemble target/release/steg-app.app (steg-app and steg side by side in Contents/MacOS/, a
+# minimal Info.plist) and copy it to `dest` as steg.app - `dest` defaults to ~/Applications,
+# the folder Spotlight indexes (made first with mkdir -p if it doesn't exist yet); override it
+# (`just build-app <path>`) to assemble into a throwaway directory instead, such as when
+# proving the recipe without touching the real ~/Applications. No icon (doc-10 puts one out of
+# scope) and no signing (R1's own Q2, answered: built locally, unsigned, for this machine
+# only) - `resolve_binary` (crates/app/src/startup.rs) already finds `steg` beside its own
+# binary with no new environment variable once the two sit side by side here.
+build-app dest=(env_var('HOME') + "/Applications"): zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{rust}}" = no ]; then echo "skip    build-app: no Rust workspace yet"; exit 0; fi
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "build (release, steg-app + steg)" -- cargo build --release -p steg-app -p steg
+    bundle="target/release/steg-app.app"
+    rm -rf "$bundle"
+    mkdir -p "$bundle/Contents/MacOS"
+    cp target/release/steg-app target/release/steg "$bundle/Contents/MacOS/"
+    cat > "$bundle/Contents/Info.plist" <<PLIST
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleExecutable</key>
+        <string>steg-app</string>
+        <key>CFBundleIdentifier</key>
+        <string>io.bruk.steg</string>
+        <key>CFBundleName</key>
+        <string>steg</string>
+    </dict>
+    </plist>
+    PLIST
+    mkdir -p "{{dest}}"
+    rm -rf "{{dest}}/steg.app"
+    cp -R "$bundle" "{{dest}}/steg.app"
+    echo "ok      build-app: {{dest}}/steg.app"
+
 # run the app - builds the steg binary the app autostarts from resolve_binary()
 run: zig-deps-seeded
     #!/usr/bin/env bash

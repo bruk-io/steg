@@ -8,4 +8,4 @@ the public API.
 - Tests: `just test` runs this crate's tests when a change touches it; `just check-packages` builds
   and tests every package alone, including this one. `src/main.rs` cannot open a window in a
   test run.
-- Full spec: `backlog/docs/doc-16`.
+- Full spec: `docs/spec/doc-16`.

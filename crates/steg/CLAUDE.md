@@ -7,4 +7,4 @@ The CLI and the entry point that starts a server, shipped as one binary with the
 - May not depend on: anything that isn't one of those two; it holds no server logic of its own.
 - Tests: `just test` runs this crate's tests when a change touches it; `just check-packages` builds
   and tests every package alone, including this one.
-- Full spec: `backlog/docs/doc-16`.
+- Full spec: `docs/spec/doc-16`.

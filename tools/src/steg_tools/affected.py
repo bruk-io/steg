@@ -2,7 +2,7 @@
 
 Prints one of:
   all        the change touches something every crate depends on
-  none       the change touches no crate (docs, the board, rules)
+  none       the change touches no crate (docs, intent, the old board, rules)
   -p a -p b  the crates that changed, and the crates that depend on them
 
 The change is everything on this branch since it left the base (origin/main by

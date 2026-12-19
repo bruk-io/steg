@@ -150,7 +150,8 @@ check-packages: zig-deps-seeded
 # runs TASK-1.112's own ignored negative control on demand - not part of `just check`: its
 # pass/fail depends on what else this machine is doing with ptys at the moment it runs, not only
 # on this crate's own code (`tests/openpty_race.rs`'s own module doc has why), so it is read for
-# the record each time, through `asdlc record-check`, rather than trusted to gate every run
+# the record each time, as a comment on the task's pull request, rather than trusted to gate
+# every run
 test-openpty-race-control:
     @{{quiet}} "openpty race control" -- cargo test -p steg-server --features pty-race-fixture --test openpty_race -- --ignored --nocapture cross_process_opens_with_no_retry_the_permanent_control_eventually_fails
 

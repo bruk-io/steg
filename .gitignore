@@ -1,4 +1,12 @@
-.asdlc/
+# asdlc's own files under .asdlc/ stay out of git, except `checks`: the command
+# lines a task has to pass, which asdlc reads from main before it starts a task.
+.asdlc/*
+!.asdlc/checks
+
+# Worktrees Claude Code makes for a task or an agent, inside the project so that
+# nothing outside it needs a permission rule, and local settings.
+.claude/worktrees/
+.claude/settings.local.json
 
 # Logs from quiet steps, build output, and Python caches.
 .quiet/

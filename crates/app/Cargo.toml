@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 gpui.workspace = true
+gpui_platform.workspace = true
 steg-sdk = { path = "../sdk", features = ["local-socket"] }
 steg-ui = { path = "../ui" }
 # Request/response params and ScreenUpdate decoding (doc-16 R102: the sdk does no
@@ -31,3 +32,15 @@ futures = "0.3"
 # grapheme clusters, not chars. Already resolved in the workspace's Cargo.lock at 1.13.3
 # (gpui's own examples/input.rs already depends on it directly, for the identical reason).
 unicode-segmentation = "1"
+
+[dev-dependencies]
+# R11's own isolation mechanism: `test-support` carries the off-screen drawing
+# `headless_smoke` (and, later, the capture tool's own harness) needs, and reaches
+# `steg-app` only through this `[dev-dependencies]` edge and the `[[example]]` target below -
+# never through `[dependencies]` or `[build-dependencies]`, which the shipped binary shares.
+# `just check-shipped-features` is the standing, repeated check that this edge never moves.
+gpui_platform = { workspace = true, features = ["test-support"] }
+
+[[example]]
+name = "headless_smoke"
+path = "examples/headless_smoke.rs"

@@ -48,8 +48,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AsyncWindowContext, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle,
     FontStyle, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Styled as _, Task, TextRun, UnderlineStyle, Window, canvas,
-    div, fill, point, px,
+    SharedString, StrikethroughStyle, Styled as _, Task, TextAlign, TextRun, UnderlineStyle,
+    Window, canvas, div, fill, point, px,
 };
 use steg_sdk::{CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
 use steg_ui::foundations::TerminalTheme;
@@ -663,11 +663,13 @@ fn paint_shaped_line(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
+    // Alignment is a no-op with `align_width: None` (gpui's `paint_line`), which preserves
+    // how this painted before.
     shaped
-        .paint_background(origin, line_height, window, cx)
+        .paint_background(origin, line_height, TextAlign::default(), None, window, cx)
         .map_err(|error| format!("background: {error}"))?;
     shaped
-        .paint(origin, line_height, window, cx)
+        .paint(origin, line_height, TextAlign::default(), None, window, cx)
         .map_err(|error| format!("text: {error}"))
 }
 
@@ -1068,7 +1070,16 @@ fn paint_cursor_glyph_reveal(
             bounds: piece_bounds[index],
         };
         window.with_content_mask(Some(mask), |window| {
-            let _ = shaped.paint(origin, metrics.line_height, window, cx);
+            // Same no-op alignment as `paint_shaped_line` above: the mask already confines
+            // this piece, so there is no wider box for `TextAlign` to align within.
+            let _ = shaped.paint(
+                origin,
+                metrics.line_height,
+                TextAlign::default(),
+                None,
+                window,
+                cx,
+            );
         });
     }
 }

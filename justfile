@@ -249,9 +249,10 @@ run-gallery: zig-deps-seeded
 # Needs the invoking terminal to already hold a one-time, interactive Screen Recording
 # permission grant (crates/ui/CLAUDE.md); fails outright, naming that permission, rather
 # than attach a blank or wrong image, since `screencapture` exits 0 either way. Never part
-# of `just check`: GPUI 0.2.2 has no way to read a window's pixels except through OS screen
-# capture, which GitHub's hosted macOS runner cannot grant (crates/ui/CLAUDE.md) - `just
-# check` only ever compiles the gallery, never runs it.
+# of `just check`: the gallery stays on OS-level screen capture by design - it shows every
+# component in every state, not a running session - and GitHub's hosted macOS runner
+# cannot grant the Screen Recording permission that needs anyway (crates/ui/CLAUDE.md) -
+# `just check` only ever compiles the gallery, never runs it.
 capture-gallery: zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail

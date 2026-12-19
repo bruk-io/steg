@@ -13,6 +13,13 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    # The same skip as for a push, below, and for the same reason: an intent, a spec, a
+    # plan or a set of tasks is a pull request that changes only Markdown under `intent/`,
+    # and asdlc 2 brings four of them before any code. `asdlc document check` and
+    # `asdlc branch check` judge those, not this build.
+    paths-ignore:
+      - "docs/**"
+      - "intent/**"
   push:
     branches: [main]
     # Documentation carries no code: `docs/` (the product's spec and decisions, plus the

@@ -10,7 +10,7 @@ Steg was tracked on an asdlc 1 board kept in the repository under `backlog/`, ed
 
 The repository still describes the old way: root `CLAUDE.md`; the team's rules, skills and review policy under `plugins/team/` and `plugins/bruk-io-steg/`, which reached agents only through a hook of asdlc 1 that no longer exists, so they reach nobody now; `asdlc.toml`, `devs/` and `.claude-plugin/marketplace.json`, which only asdlc 1 read.
 
-On 19 December 2026, Bruk said: "things have changed in the asdlc plugin and backlog.md is no longer used", and asked to "remove mentions of backlog.md".
+On 19 December 2026, Bruk said that things have changed in the asdlc plugin and the old board's tool is no longer used, and asked for every mention of it to be removed.
 
 The product's spec (12 documents) and its decision records (11) live inside `backlog/`, beside about 150 old task files. About 200 source files carry comments citing old task ids such as TASK-1.34.
 

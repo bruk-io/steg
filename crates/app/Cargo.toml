@@ -70,3 +70,11 @@ path = "examples/headless_smoke.rs"
 [[example]]
 name = "capture_scenario"
 path = "examples/capture_scenario/main.rs"
+# Cargo's own default for an `[[example]]` target's `test` field is `false` (task 09's own
+# finding, confirmed directly): without this, `scenario.rs`'s own `#[cfg(test)]` module never
+# runs under `cargo test`/`just test` at all, regardless of which crates `just test`'s own
+# diff-based selection picks - the module is never even compiled. Confirmed this line alone
+# fixes it, and that it adds no new fallout under `cargo clippy --all-targets --all-features
+# -- -D warnings` (the same flags `just check`'s own `lint` step runs): the example's `main`
+# stays a used root either way, so turning this on does not newly orphan anything as dead code.
+test = true

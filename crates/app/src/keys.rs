@@ -1,8 +1,12 @@
 //! The key-to-bytes mapping (TASK-1.121 plan, section 1): a pure function from a keystroke's
 //! own public fields (`gpui::Keystroke`'s `key`, `key_char` and `modifiers`, read from
-//! `platform/keystroke.rs:18-33` at the pinned 0.2.2) to the bytes a terminal program
-//! expects, or `None` if nothing is sent. No `gpui::Window`, no socket: this module takes no
-//! dependency on anything but `gpui::Modifiers`, which is itself plain data.
+//! `crates/gpui/src/platform/keystroke.rs:18-33` at the commit `gpui` is now pinned to,
+//! `d01b134` - review finding: this doc used to cite that same path and line range as "the
+//! pinned 0.2.2", a stale label from before the move off 0.2.2; the path and lines
+//! themselves are unchanged, confirmed directly against that commit's own checkout, only
+//! the label was wrong) to the bytes a terminal program expects, or `None` if nothing is
+//! sent. No `gpui::Window`, no socket: this module takes no dependency on anything but
+//! `gpui::Modifiers`, which is itself plain data.
 //!
 //! Byte sequences below are the published xterm/ECMA-48 convention (xterm's own `ctlseqs`
 //! documentation and the `xterm-256color` terminfo entry's normal, non-application cursor-
@@ -11,9 +15,12 @@
 //! other GPL terminal's source (doc-13 R59) - the convention is public, the code is fresh.
 //!
 //! Named keys are matched against exactly the strings GPUI's own macOS backend produces
-//! (`platform/mac/events.rs:296-375`, confirmed against the pinned 0.2.2 source, not
-//! guessed): `"enter"`, `"tab"`, `"backspace"`, `"escape"`, `"left"`/`"right"`/`"up"`/
-//! `"down"`, `"home"`/`"end"`, `"pageup"`/`"pagedown"`, `"insert"`/`"delete"`, `"f1"`..`"f35"`.
+//! (`crates/gpui_macos/src/events.rs:348-503`, `parse_keystroke`, confirmed directly against
+//! the pinned commit `d01b134` itself - review finding: this doc used to cite the stale
+//! `platform/mac/events.rs:296-375` path from the 0.2.2 source the app no longer pins; the
+//! backend moved into its own crate, `gpui_macos`, since): `"enter"`, `"tab"`, `"backspace"`,
+//! `"escape"`, `"left"`/`"right"`/`"up"`/`"down"`, `"home"`/`"end"`, `"pageup"`/`"pagedown"`,
+//! `"insert"`/`"delete"`, `"f1"`..`"f35"`.
 //! `gpui::Modifiers` itself is unchanged in shape at the commit `gpui` is now pinned to
 //! (`Cargo.toml`'s `rev`, confirmed directly against that commit's own checkout under
 //! `~/.cargo/git/checkouts`, `platform/keystroke.rs`): the same five `bool` fields
@@ -49,6 +56,12 @@
 //!   Terminal.app's default ("word back"/"word forward"/"delete word back"), and the
 //!   emacs/zsh Meta convention, each confirmed there against this machine's own zsh
 //!   `bindkey` table. Not xterm's own convention, so not part of the modifier-number table.
+//! - Alt-Shift with a printable key (review finding, not R9's own original text): `key`
+//!   itself already carries the shifted byte for every printable key except a single ASCII
+//!   letter, confirmed directly in the pinned source's `parse_keystroke` - a letter's own
+//!   `key` stays lowercase with `modifiers.shift` still `true` and otherwise unused, so the
+//!   Alt fallback (`key_to_bytes`, step 8 below) uppercases a single ASCII letter itself
+//!   when Shift is also held, rather than trusting `key`'s own case.
 //!
 //! Out of scope, left dropping their modifier exactly as before this task (R9 names only the
 //! arrow keys, Home, End, Page Up, Page Down and Delete - no table is built for anything
@@ -96,7 +109,14 @@ use gpui::Modifiers;
 ///    `key_char`'s, which macOS's Option layer composes into an entirely different character
 ///    (confirmed directly in the pinned `gpui` source's `parse_keystroke`: alt-only sets
 ///    `key_char` from the Option layer's own composed character while leaving `key` itself as
-///    the plain, unmodified one).
+///    the plain, unmodified one). When `modifiers.shift` is also held and `key` is a single
+///    ASCII lowercase letter, that letter is uppercased first (review finding: the same
+///    source leaves a letter's own `key` lowercase even with Shift held, so Alt-Shift-B
+///    would otherwise send `ESC b`, not the `ESC B` xterm's and Terminal.app's own Meta
+///    convention expects - see [`single_ascii_lowercase_letter`]). Every other printable key
+///    needs no such correction: the same source resets `modifiers.shift` to `false` and sets
+///    `key` itself to the already-shifted character before this function ever runs, so
+///    `key`'s own bytes are already right.
 /// 9. Otherwise, if `key_char` is `Some(text)` (a plain printable key, or already composed by
 ///    the input method before this function ever saw it) -> `text`'s own UTF-8 bytes.
 /// 10. Otherwise: `None`.
@@ -142,11 +162,39 @@ pub(crate) fn key_to_bytes(
 
     if modifiers.alt {
         let mut bytes = vec![0x1b];
-        bytes.extend_from_slice(key.as_bytes());
+        if modifiers.shift
+            && let Some(letter) = single_ascii_lowercase_letter(key)
+        {
+            // Review finding 3: GPUI's own `key` stays lowercase for a letter even with
+            // Shift held (the pinned source's own `parse_keystroke`), so `key`'s bytes
+            // alone would send the wrong case - uppercase it ourselves, matching what
+            // Shift alone would have produced (xterm's and Terminal.app's own Meta
+            // convention, the one R9 cites).
+            bytes.push(letter.to_ascii_uppercase() as u8);
+        } else {
+            // Every other printable key (including a non-letter held with Shift, such as
+            // Shift-period giving `>`) already arrives with `key` itself holding the
+            // shifted byte - the same pinned source resets `modifiers.shift` to `false`
+            // and substitutes the shifted character into `key` before this function ever
+            // runs, so there is nothing left to correct here.
+            bytes.extend_from_slice(key.as_bytes());
+        }
         return Some(bytes);
     }
 
     key_char.map(|text| text.as_bytes().to_vec())
+}
+
+/// `key` if it is exactly one ASCII lowercase letter, `None` otherwise - the one shape
+/// GPUI's own `key` field takes for a plain letter even when Shift is held (`key_to_bytes`'s
+/// own Alt fallback, step 8, is the only caller).
+fn single_ascii_lowercase_letter(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    let only = chars.next()?;
+    if chars.next().is_some() || !only.is_ascii_lowercase() {
+        return None;
+    }
+    Some(only)
 }
 
 /// The C0 control-code byte for `key` held with Control, or `None` if `key` isn't on that
@@ -1087,6 +1135,32 @@ mod tests {
                 key_char: Some("∫"),
                 modifiers: modifiers(false, true, false, false, false),
                 expected: Some(b"\x1bb"),
+            },
+            Row {
+                // review finding 3: traced against the pinned `gpui_macos` source's own
+                // `parse_keystroke` - a letter's own `key` stays lowercase ("b") even with
+                // Shift held, and `modifiers.shift` stays `true`, unused by the pre-fix
+                // code. `key_char` is left deliberately irrelevant again (the Option
+                // layer's own composed character), so this row only passes if the fix
+                // reads `key` and uppercases it itself, not `key_char`.
+                name: "alt-shift-b (uppercase letter: ESC + the shifted letter, not key's own lowercase byte)",
+                key: "b",
+                key_char: Some("∫"),
+                modifiers: modifiers(false, true, true, false, false),
+                expected: Some(b"\x1bB"),
+            },
+            Row {
+                // review finding 3's other half: for a non-letter, the same pinned source
+                // resets `shift` to `false` and sets `key` itself to the already-shifted
+                // character (`chars_with_shift`, e.g. `.` held with Shift becomes `key:
+                // ">"`) before this function ever runs - so this row's `modifiers.shift` is
+                // `false`, matching GPUI's own real output, and proves the existing "ESC +
+                // key" path already sends the right byte with no extra handling needed.
+                name: "alt-shift-period (non-letter: GPUI's own key is already the shifted character)",
+                key: ">",
+                key_char: None,
+                modifiers: modifiers(false, true, false, false, false),
+                expected: Some(b"\x1b>"),
             },
             Row {
                 name: "cmd-anything (never sent)",

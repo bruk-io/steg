@@ -641,14 +641,44 @@ impl Terminal {
     /// to be told about (R4, R5; DEC private modes 1000/1002/1003) - or
     /// `None` if it has not turned any of them on.
     ///
-    /// Checked highest capability first - `ANY_MOUSE` (1003), then
-    /// `BUTTON_MOUSE` (1002), then `NORMAL_MOUSE` (1000) - answering the
-    /// first one that is on. More than one of these three DEC modes can
-    /// be set at once; which one wins when that happens is this task's
-    /// own judgement call about precedence, not a fact confirmed against
-    /// `ghostty-vt`'s own docs - covered by its own test
-    /// (`mouse_tracking_prefers_any_over_button_and_normal_when_more_than_one_is_set`),
-    /// never presented as settled elsewhere.
+    /// **A documented approximation, not the engine's real behaviour.**
+    /// The engine itself keeps one behavioural value that the last
+    /// DECSET or DECRST of 1000/1002/1003 overwrites
+    /// (`third_party/ghostty/src/terminal/stream_terminal.zig:2054-2079`:
+    /// every one of the three unconditionally sets
+    /// `self.terminal.flags.mouse_event` to its own level, or to `.none`
+    /// on reset - last write wins, not highest). The Rust bindings
+    /// (`ghostty_vt`) expose no accessor for that field - confirmed by
+    /// reading `ghostty-vt-sys`'s whole `TerminalData` enum and every
+    /// `mouse_encoder_*` symbol it declares (pull request 124's review).
+    /// They only expose the per-mode bit behind each DEC mode
+    /// (`Terminal::mode`, reading `t.modes.get(...)`,
+    /// `third_party/ghostty/src/terminal/c/terminal.zig:2082-2085` for
+    /// the same read `is_mouse_tracking` uses), and a mode's own bit is
+    /// never cleared just because a sibling mode was set afterwards. So
+    /// this reads those three bits and answers the highest one set:
+    /// `ANY_MOUSE` (1003), then `BUTTON_MOUSE` (1002), then
+    /// `NORMAL_MOUSE` (1000).
+    ///
+    /// This answers the same as the engine's real behaviour whenever at
+    /// most one of the three is set, or the highest one set is also the
+    /// most recently set; it differs when a lower mode is set after a
+    /// higher one that was never reset, and when one of several set
+    /// modes is reset while the others stay set
+    /// (`mouse_tracking_can_diverge_from_the_engine_when_a_lower_mode_is_set_after_a_higher_one`
+    /// is the review's own reproducer of this, pinned as a known
+    /// divergence; `mouse_tracking_matches_the_engine_when_tracking_only_grows`
+    /// is the case real programs use, where this agrees with the
+    /// engine). Consequence: a client may be told to encode mouse
+    /// reports at a higher tracking level, or in a different format
+    /// (see [`Terminal::mouse_format`]), than the engine itself would.
+    ///
+    /// Accepted as a documented limitation for this cut (pull request
+    /// 124, reviewed and decided by the requester's stand-in): the
+    /// follow-up is kernel-side mouse encoding with the engine's own
+    /// encoder (`ghostty_vt::mouse::Encoder`, which reads the real
+    /// field), to be raised as its own intent, since it is a change to
+    /// the accepted spec.
     ///
     /// # Errors
     ///
@@ -660,9 +690,17 @@ impl Terminal {
     /// How a mouse report the pane's program asked for is encoded on the
     /// wire back to it (R4, R5; DEC private modes 1005/1006/1015):
     /// `Sgr` (1006) first, then `Urxvt` (1015), then `Utf8` (1005), else
-    /// `Normal`. The same kind of judgement call about precedence as
-    /// [`Terminal::mouse_tracking`], and the same risk - covered by its
-    /// own test (`mouse_format_prefers_sgr_over_urxvt_and_utf8_when_more_than_one_is_set`).
+    /// `Normal`.
+    ///
+    /// The same documented approximation as [`Terminal::mouse_tracking`],
+    /// and the same reason: the engine keeps one behavioural value that
+    /// the last DECSET/DECRST of 1005/1006/1015 overwrites
+    /// (`stream_terminal.zig:2083-2086`,
+    /// `self.terminal.flags.mouse_format`), the bindings expose no
+    /// accessor for it, and the per-mode bits this reads instead are
+    /// never cleared by a sibling - see that method's doc for the exact
+    /// citations, when this agrees with the engine, when it can diverge,
+    /// and the consequence and follow-up (both the same here).
     ///
     /// # Errors
     ///
@@ -738,8 +776,8 @@ enum Outcome {
 /// while its own render-state snapshot (`self.render`) is still
 /// borrowed, rather than through the ordinary `&self` accessor, which
 /// would borrow the whole `Terminal` and conflict with that live loan.
-/// See that accessor's own doc for what this answers and why the
-/// precedence is this task's own judgement call.
+/// See that accessor's own doc for what this answers, the documented
+/// approximation it is, and why.
 fn mouse_tracking_of(engine: &Engine) -> Result<Option<MouseTracking>, Error> {
     if engine.mode(EngineMode::ANY_MOUSE).map_err(Error::Engine)? {
         Ok(Some(MouseTracking::Any))
@@ -2215,11 +2253,13 @@ mod tests {
     }
 
     #[test]
-    fn mouse_tracking_prefers_any_over_button_and_normal_when_more_than_one_is_set() {
-        // Not a fact confirmed against `ghostty-vt`'s own docs - this
-        // task's own judgement call about which tracking level should
-        // win when a program (or a careless sequence of them) leaves
-        // more than one DEC mode set at once.
+    fn mouse_tracking_pins_the_highest_set_wins_approximation() {
+        // Pins this task's own documented approximation
+        // (`Terminal::mouse_tracking`'s own doc, and pull request 124's
+        // review) - not a claim that this is the engine's real
+        // behaviour. The engine keeps one last-write-wins value; this
+        // reads the per-mode bits instead and answers the highest one
+        // set.
         let mut term = Terminal::new(10, 2, 100).unwrap();
 
         // Normal (1000) and button (1002) both on: button, the higher of
@@ -2234,9 +2274,9 @@ mod tests {
     }
 
     #[test]
-    fn mouse_format_prefers_sgr_over_urxvt_and_utf8_when_more_than_one_is_set() {
-        // The same kind of judgement call as the tracking-level
-        // precedence above, and the same risk.
+    fn mouse_format_pins_the_highest_set_wins_approximation() {
+        // The same kind of pin as `mouse_tracking_pins_the_highest_set_wins_approximation`,
+        // for the same reason - see that test's own comment.
         let mut term = Terminal::new(10, 2, 100).unwrap();
 
         term.write(b"\x1b[?1005h\x1b[?1015h"); // utf8 and urxvt both on
@@ -2244,6 +2284,78 @@ mod tests {
 
         term.write(b"\x1b[?1006h"); // sgr joins them: sgr must win
         assert_eq!(term.mouse_format().unwrap(), MouseFormat::Sgr);
+    }
+
+    #[test]
+    fn mouse_tracking_can_diverge_from_the_engine_when_a_lower_mode_is_set_after_a_higher_one() {
+        // The review's own reproducer (pull request 124): `CSI ?1003h`
+        // then `CSI ?1000h`, with 1003 never reset. The engine's own
+        // real behaviour at this point is Normal - the last DECSET it
+        // actually saw (`third_party/ghostty/src/terminal/
+        // stream_terminal.zig:2061-2066`: `self.terminal.flags.
+        // mouse_event = .normal`) - but this task's highest-set-wins
+        // approximation (`Terminal::mouse_tracking`'s own doc) reports
+        // Any, since mode 1003's own bit (`third_party/ghostty/src/
+        // terminal/c/terminal.zig:2082-2085`) is still set and is never
+        // cleared just because 1000 was set afterwards.
+        //
+        // This is the accepted, documented divergence (pull request
+        // 124's review, decided by the requester's stand-in), not a bug
+        // in this test - it asserts what steg reports today, and is
+        // expected to change once the follow-up (kernel-side mouse
+        // encoding with the engine's own encoder) lands.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+
+        term.write(b"\x1b[?1003h\x1b[?1000h");
+
+        assert_eq!(
+            term.mouse_tracking().unwrap(),
+            Some(MouseTracking::Any),
+            "what steg reports today under the highest-set-wins \
+             approximation; the engine's own real behaviour here is Normal"
+        );
+    }
+
+    #[test]
+    fn mouse_tracking_matches_the_engine_when_tracking_only_grows() {
+        // The case real programs use: each mode is set once, with no
+        // lower mode ever set after a higher one, and nothing reset
+        // until the sequence ends. Here "highest set" and "last set"
+        // are the same mode at every step, so this task's approximation
+        // (`Terminal::mouse_tracking`'s own doc) agrees with the
+        // engine's real last-write-wins behaviour throughout.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+
+        term.write(b"\x1b[?1000h"); // normal tracking
+        assert_eq!(term.mouse_tracking().unwrap(), Some(MouseTracking::Normal));
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Normal);
+
+        term.write(b"\x1b[?1002h"); // tracking grows: button
+        assert_eq!(term.mouse_tracking().unwrap(), Some(MouseTracking::Button));
+
+        term.write(b"\x1b[?1006h"); // sgr format joins it
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Sgr);
+        assert_eq!(
+            term.mouse_mode().unwrap(),
+            Some(MouseMode {
+                tracking: MouseTracking::Button,
+                format: MouseFormat::Sgr,
+            })
+        );
+
+        // Reset all three, in a different order than they were set.
+        term.write(b"\x1b[?1006l\x1b[?1000l\x1b[?1002l");
+        assert_eq!(
+            term.mouse_tracking().unwrap(),
+            None,
+            "tracking must end off once every mode that was set is reset"
+        );
+        assert_eq!(
+            term.mouse_format().unwrap(),
+            MouseFormat::Normal,
+            "format must end at its default once every mode that was set is reset"
+        );
+        assert_eq!(term.mouse_mode().unwrap(), None);
     }
 
     #[test]

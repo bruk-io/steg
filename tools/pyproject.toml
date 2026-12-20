@@ -22,6 +22,7 @@ steg-generate-foundations = "steg_tools.foundations_generate:main"
 steg-foundations-public-surface = "steg_tools.foundations_public_surface:main"
 steg-quiet = "steg_tools.quiet:main"
 steg-recipes = "steg_tools.recipes:main"
+steg-shipped-features = "steg_tools.shipped_features:main"
 steg-ui-colours = "steg_tools.ui_colours:main"
 steg-ui-levels = "steg_tools.ui_levels:main"
 

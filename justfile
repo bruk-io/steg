@@ -340,6 +340,48 @@ capture-gallery: zig-deps-seeded
     capture_one light 241 239 236
     capture_one dark 14 13 16
 
+# write stills and (for a scenario with motion) a recording of the app's own running
+# terminal view to target/scenarios/<name>/, with no window shown on screen, no input
+# injected into the operating system, no screen capture and no clipboard use (this intent's
+# own spec, R1) - builds `steg` first and points STEG_BINARY at it, since the example's own
+# binary directory (target/<profile>/examples/) never holds `steg` beside it the way
+# `resolve_binary`'s other fallback assumes (`crates/app/src/startup.rs`). This recipe
+# starts this run's own throwaway server itself, on a fresh socket of its own, the same
+# shape `capture-gallery` already uses for its own background process (a `trap` that ends
+# it on every exit path) - `crates/app/examples/capture_scenario/main.rs`'s own module doc
+# explains why the server is started here rather than autostarted by the example (found
+# while building this task: the sdk's own autostart was unreliable called from that
+# example's own process on this machine). Never part of `just check` - the same reason
+# `capture-gallery` isn't: `check`'s own `lint` step already compiles and lints the
+# example, not that it runs correctly.
+capture-scenario name: zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{rust}}" = no ]; then echo "skip    capture-scenario: no Rust workspace yet"; exit 0; fi
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "build (steg)" -- cargo build -p steg
+    export STEG_BINARY="$(pwd)/target/debug/steg"
+    sock_dir="$(mktemp -d)"
+    export STEG_SERVER="$sock_dir/s.sock"
+    # Ends this run's own server and removes its socket directory on every exit path - a
+    # failed capture, a failed check inside the example, or this script itself being
+    # killed - never only the happy path (c).
+    trap '"$STEG_BINARY" server stop --force --no-autostart >/dev/null 2>&1 || true; rm -rf "$sock_dir"' EXIT
+    "$STEG_BINARY" server start --on-demand < /dev/null > /dev/null 2>&1 &
+    started=0
+    for _ in $(seq 1 100); do
+        if "$STEG_BINARY" server show --no-autostart >/dev/null 2>&1; then
+            started=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$started" -ne 1 ]; then
+        echo "error   capture-scenario: this run's own throwaway server never started within 10s" >&2
+        exit 1
+    fi
+    {{quiet}} "capture-scenario ({{name}})" -- cargo run --example capture_scenario -p steg-app -- "{{name}}"
+
 # which crates this change affects: all, none, or the -p flags `just test` passes to cargo
 show-affected:
     @{{affected}}

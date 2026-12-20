@@ -1,0 +1,80 @@
+# The harness's own proof (a real pane behind a real pty, real motion, nothing timed by the
+# pane program itself) and the proof of pull request 99 (R7's first half): the cursor is
+# seen to follow arrow keys and backspace, with the still images showing the cursor at
+# distinct positions after left/right/up/down that change no cell, and a backspace that
+# erases nothing.
+#
+# `program`: `sh -c "stty -echoctl; exec cat"` - a fixed, explicit argv (R4), never `$SHELL`.
+# It reads no startup files and prints no prompt (a non-interactive `sh -c` with a literal
+# script, the same shape this repository already uses for a fixed pane program elsewhere,
+# e.g. `crates/server/tests/attach.rs`'s own `vec!["sh", "-c", "printf ...; exec sleep
+# 100"]`); it prints nothing from its environment or working directory. It needs a line
+# editor, in the sense the task's own brief names: not a program of its own, but the pty's
+# own kernel-level line discipline, in canonical mode, with only `echoctl` turned off.
+#
+# Why `echoctl` has to go: with it on (the pty's own default), a lone ESC byte - the first
+# byte of every arrow key's own CSI sequence, `crates/app/src/keys.rs`'s own
+# `\x1b[D`/`\x1b[C`/`\x1b[A`/`\x1b[B` - gets echoed back as the two visible characters "^["
+# instead of the real byte, so the terminal engine renders four literal characters typed
+# onto the line instead of ever seeing a real cursor-movement sequence (checked directly,
+# against the real server, before writing this file: with `cat` alone, a left-arrow becomes
+# the literal text "^[[D" typed into the line, cursor moving *right*, not left). With
+# `echoctl` off and nothing else changed, the same three raw bytes echo unmolested and the
+# terminal engine interprets them as the real CSI cursor-left they are - checked the same
+# way, giving exactly the cursor movement this scenario is about, with no cell changed.
+#
+# Why backspace comes *first*, and only once: canonical mode's own erase (VERASE, whose
+# default erase character is DEL/0x7f - the same byte `crates/app/src/keys.rs` sends for
+# `backspace`) only erases something when the kernel's own line buffer already holds a
+# character to erase. On a totally untouched line it is a true no-op: nothing echoed, no
+# cell changed, cursor unmoved - checked directly against the real server. Once anything
+# else has been typed into that same line (an arrow key's own raw bytes, in particular),
+# a second backspace stops being a no-op: it destructively erases the line's own last
+# echoed byte with the kernel's own BS-SP-BS sequence, wherever the terminal's cursor
+# happens to be after the arrows moved it - checked directly too (it turned "hello" into
+# "he lo", overwriting a cell that was never meant to change). Reordering these steps, or
+# adding a second backspace after the arrows, would silently break this scenario's own
+# "erases nothing" proof; this comment is why, not an accident of ordering.
+#
+# The quiet wait right after backspace is R5's own required proof that the sampler produces
+# more than one frame across a wait, not only at the end of it; placed here, before the
+# first arrow key, it also gives `sh -c "stty -echoctl; exec cat"` real time to actually run
+# `stty` and exec into `cat` before anything time-sensitive is sent - the scripted keys
+# below do not depend on that ordering for correctness (the backspace above does not, by
+# construction), but the arrow keys' own CSI bytes do depend on `echoctl` already being off.
+program = ["sh", "-c", "stty -echoctl; exec cat"]
+
+# `expect_pane_output = false`: this backspace's own point is that it produces no pane
+# output at all (the comment above explains why) - there is genuinely nothing for the
+# sampler to wait for on the pane's own stream, so it does not try to (`scenario.rs`'s own
+# doc on this field). The still still shows this key's own immediate, synchronous effect
+# (`AppWindow::on_key_down`'s `show_whole`/`cx.notify()`, which happens on every key
+# regardless of the pane).
+[[step]]
+key = "backspace"
+expect_pane_output = false
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "right"
+
+[[step]]
+key = "right"
+
+[[step]]
+key = "left"
+
+# `down` before `up`, deliberately: the cursor starts at row 0 (the pane's topmost row),
+# where the terminal engine clamps further upward movement - a plain `up` here, before
+# anything has moved the cursor down, would be the same kind of no-op backspace already is,
+# by accident rather than by design (checked directly: this is exactly what the first
+# version of this scenario did, and the sampler's own bounded wait for `up`'s pane output
+# then timed out, since none ever arrives). `down` first gives `up` somewhere real to move
+# back from, so every arrow key in this scenario produces a genuine, observable movement.
+[[step]]
+key = "down"
+
+[[step]]
+key = "up"

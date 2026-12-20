@@ -145,6 +145,15 @@ pub struct Param {
     pub required: bool,
     /// One line, which reaches both `--help` and the docs.
     pub summary: String,
+    /// The line that describes what turning a switch off does, for every
+    /// `Role::Switch` param this build's own description declares (R6).
+    /// `#[serde(default)]` so a newer client reading an older server's
+    /// description (which lacks the key on every param, old ones
+    /// included) deserialises it as `None`; `add_switch`'s own fallback to
+    /// `summary` exists only for that older-server case, never for a
+    /// switch declared here.
+    #[serde(default)]
+    pub off_summary: Option<String>,
 }
 
 impl Param {
@@ -159,6 +168,12 @@ impl Param {
     #[must_use]
     pub fn negated_flag(&self) -> String {
         format!("no-{}", self.flag())
+    }
+
+    /// Sets the text that describes what turning this switch off does.
+    pub(super) fn with_off_summary(mut self, off_summary: &str) -> Self {
+        self.off_summary = Some(off_summary.into());
+        self
     }
 }
 
@@ -379,6 +394,7 @@ mod tests {
                     value: ValueKind::Target,
                     required: false,
                     summary: "The pane to split".into(),
+                    off_summary: None,
                 },
                 Param {
                     name: "direction".into(),
@@ -386,6 +402,7 @@ mod tests {
                     value: ValueKind::Choice(vec!["left".into(), "right".into()]),
                     required: true,
                     summary: "Which side the new pane takes".into(),
+                    off_summary: None,
                 },
                 Param {
                     name: "focus".into(),
@@ -393,6 +410,7 @@ mod tests {
                     value: ValueKind::Boolean,
                     required: false,
                     summary: "Move keyboard focus to the new pane".into(),
+                    off_summary: None,
                 },
                 Param {
                     name: "program".into(),
@@ -400,6 +418,7 @@ mod tests {
                     value: ValueKind::Argv,
                     required: false,
                     summary: "The program to run".into(),
+                    off_summary: None,
                 },
             ],
             returns: Returns::Identifier { of: "pane".into() },
@@ -431,6 +450,7 @@ mod tests {
             value: ValueKind::Path,
             required: false,
             summary: String::new(),
+            off_summary: None,
         };
         assert_eq!(param.flag(), "working-directory");
         assert_eq!(param.negated_flag(), "no-working-directory");

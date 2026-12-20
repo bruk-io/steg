@@ -110,7 +110,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 switch(
                     "focus",
                     "Move keyboard focus to the new pane. It does by default",
-                ),
+                )
+                .with_off_summary("Leave keyboard focus where it is"),
                 program(),
             ],
             returns: Returns::Identifier { of: "pane".into() },
@@ -130,7 +131,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The pane to close. Defaults to the current pane"),
-                switch("force", "Close it even though a program is still running"),
+                switch("force", "Close it even though a program is still running")
+                    .with_off_summary("Refuse while a program is still running (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -168,7 +170,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
             params: vec![
                 target("The pane to change. Defaults to the current pane"),
                 flag("label", ValueKind::Text, false, "The pane's label"),
-                switch("zoomed", "Whether the pane fills its tab"),
+                switch("zoomed", "The pane fills its tab")
+                    .with_off_summary("The pane goes back to its place in the layout"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -185,8 +188,10 @@ pub(super) fn pane_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The pane to change. Defaults to the current pane"),
-                switch("label", "The pane's label"),
-                switch("zoomed", "Whether the pane fills its tab"),
+                switch("label", "Clear the pane's label")
+                    .with_off_summary("Clears it too - unset's own switches take no value"),
+                switch("zoomed", "The pane goes back to its place in the layout")
+                    .with_off_summary("Clears it too - unset's own switches take no value"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -210,7 +215,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 switch(
                     "wrap",
                     "With `direction`, continue from the other side at the edge",
-                ),
+                )
+                .with_off_summary("Stop at the edge (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -309,17 +315,77 @@ pub(super) fn pane_methods() -> Vec<Method> {
                       today's scrollback is read whole, bounded by how many rows the server is \
                       currently keeping (doc-9 R15), not paged or addressed by row identity; \
                       fetching scrollback in pages, by absolute row identity, is TASK-1.115's \
-                      own. `scrollback` reads whichever screen is active right now: a pane in \
-                      the alternate screen (a full-screen program) returns the alternate \
-                      screen's own rows, not the primary screen's scrollback. Works on a pane \
-                      whose program has already ended (doc-2 section 6): its last screen and \
-                      scrollback stay readable."
+                      own. `scrollback` returns nothing while a full-screen program has the \
+                      alternate screen active: the primary screen's own scrollback cannot be \
+                      read then, and the alternate screen's own rows are never returned in \
+                      its place - ask again once the pane's program leaves the alternate \
+                      screen. Works on a pane whose program has already ended (doc-2 section \
+                      6): its last screen and scrollback stay readable."
                 .into(),
             params: vec![
                 target("The pane to capture. Defaults to the current pane"),
-                switch("scrollback", "Include scrollback, not just the screen"),
+                switch("scrollback", "Include scrollback, not just the screen")
+                    .with_off_summary("Only the screen (the default)"),
             ],
             returns: Returns::Text,
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
+            ],
+            follows: Follows::Nothing,
+            since: VERSION,
+        },
+        Method {
+            name: method("pane", "page"),
+            summary: "A page of scrollback rows, by absolute row identity".into(),
+            details: format!(
+                "Fetches rows by their own absolute identity, not by their position on \
+                 screen, so a view that is scrolled back keeps working as new output \
+                 arrives: `epoch` and `offset` together name the starting row, and `rows` \
+                 is how many to fetch from there. Rows that have already been pruned, or \
+                 that belonged to an identity epoch that has since ended (a primary-screen \
+                 resize that changes the column count starts a new one), are simply \
+                 missing from the result rather than an error - asking for rows that are \
+                 gone answers that they are gone. `epoch` and `offset` must each be a \
+                 non-negative integer that fits a `u64`, and `rows` must be between 1 and \
+                 {max_rows} (a limit on how many rows one request may ask for, not on how \
+                 much scrollback exists). Any of the three outside that range is a bad \
+                 request, not a value silently clamped into range. The reply can still hold \
+                 fewer rows than asked for, even within that limit, when the full count \
+                 would be too large to send in one reply: only an empty reply means there \
+                 is nothing there - a short, non-empty one means to ask again, starting from \
+                 the last row actually received, at its own offset plus one.",
+                max_rows = crate::screen::MAX_PAGE_ROWS,
+            ),
+            params: vec![
+                target("The pane to page. Defaults to the current pane"),
+                flag(
+                    "epoch",
+                    ValueKind::Integer,
+                    true,
+                    "The starting row's identity epoch, as a row's own id names it",
+                ),
+                flag(
+                    "offset",
+                    ValueKind::Integer,
+                    true,
+                    "The starting row's position within that epoch, as a row's own id names it",
+                ),
+                flag(
+                    "rows",
+                    ValueKind::Integer,
+                    true,
+                    &format!(
+                        "How many rows to fetch, from 1 to {}",
+                        crate::screen::MAX_PAGE_ROWS
+                    ),
+                ),
+            ],
+            returns: Returns::Nested {
+                of: "Page".into(),
+                summary: "the rows actually found, each with its own absolute row identity".into(),
+            },
             errors: vec![
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,

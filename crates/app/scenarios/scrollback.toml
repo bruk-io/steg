@@ -1,0 +1,66 @@
+# This task's own fixture (08-app-scroll-view's own image, owed since round 1): proves R3
+# end to end through the real `on_scroll` path - `Step::Scroll`, this task's own addition to
+# the scenario format - against a pane with real scrollback to page through. `Step::
+# PaneInput`, a second addition, is what makes the "new output arrives while scrolled back"
+# step below deterministic - `scenario.rs`'s own doc on that variant has the finding: a
+# pane program timing its own extra output with a real `sleep`, raced against this
+# scenario's own scripted steps, produced a different still between two runs of this exact
+# scenario (confirmed directly, not assumed - this task's own pull request has the byte
+# counts).
+#
+# `program`: prints 400 numbered lines ("line 1".."line 400") immediately, well past one
+# screenful, so scrolling back at all requires paging through `pane.page` rather than ever
+# finding everything already in the live screen's own rows, then execs into `cat` - nothing
+# further is ever printed on its own; the "new output" step below sends its own line through
+# the harness's own second connection instead (`Step::PaneInput`'s own doc).
+program = ["sh", "-c", "for i in $(seq 1 400); do echo \"line $i\"; done; exec cat"]
+
+# Settles the 400-line burst (near-instant - no real sleep anywhere in the program at all)
+# before anything scrolls. A blind wait, the same as every other scenario's own settle wait
+# (e.g. `focus-change-dissolve.toml`'s own first `wait_ms`) - confirmed by looking at this
+# step's own still, not computed and trusted blind (this task's own pull request says what
+# it shows).
+[[step]]
+wait_ms = 500
+
+# Scrolls up a little - still within the first page `fetch_decision`'s own bootstrap request
+# covers in one round trip (R3's own "the view, given rows behind the live screen, draws them
+# in place of the current screen").
+[[step]]
+scroll = 10
+
+# Scrolls up far - past one page, so `fetch_decision` is asked more than once before the
+# wanted row is drawable (round 2's own re-drive, item 2) - the still after this step is
+# capturable at all only because round 2's own `drawn_anchor` shows the nearest drawable
+# position while the later requests are still in flight, never a blank frame.
+[[step]]
+scroll = 150
+
+# Produces new output while scrolled back, through the harness's own second connection
+# (`Step::PaneInput`'s own doc - never a key or text step, which would reset the view).
+# What this step actually proves (R3: "new output arriving while the view is scrolled back
+# does not move it"): the shown rows, anchored at a fixed absolute position far from the
+# live edge, are exactly the same as the step before this one - this task's own pull
+# request confirms the still shows the same rows, not merely asserts it.
+[[step]]
+pane_input = "injected\n"
+
+# Scrolls back down to the live screen - a deliberately large overshoot (R3's own "scrolling
+# down past the bottom... returns to the live screen too"): `Scrollback::scroll_by` snaps to
+# `Anchor::Live` the moment the computed position would reach or pass `top_row`, regardless
+# of how far past it this asks to go.
+[[step]]
+scroll = -500
+
+# Scrolls up again, a little, so the next step has something real to return from - a
+# clarification of this task's own brief, named on its own pull request: "scroll back down to
+# live, and press a key while scrolled back" would otherwise ask the last step to prove a
+# key returns the view to the bottom from a position that is already there.
+[[step]]
+scroll = 20
+
+# Press a key while scrolled back - R3's own "typing a key... returns the view to the live
+# screen first". The pane is `cat` throughout, so this key is also echoed back, a real,
+# confirmed round trip this step's own still also shows.
+[[step]]
+key = "a"

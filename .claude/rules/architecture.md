@@ -5,7 +5,7 @@ paths:
 ---
 # Architecture boundaries
 
-Applies to all Rust code and crate manifests in steg. The reasons are in the specs (`backlog/docs/doc-1`, and `backlog/docs/doc-16` for the packages and the dependencies between them), by requirement number.
+Applies to all Rust code and crate manifests in steg. The reasons are in the specs (`docs/spec/doc-1`, and `docs/spec/doc-16` for the packages and the dependencies between them), by requirement number.
 
 - The kernel and the sdk do no I/O of their own: `clippy::disallowed_types` and `clippy::disallowed_methods`, configured per crate in `crates/kernel/clippy.toml` and `crates/sdk/clippy.toml`, refuse a file, a socket, a process or the clock (doc-16 R102, R110). The sdk's `local-socket` feature is its one exception (R103) - see `.claude/rules/sdk.md`; how the kernel reaches the outside world when it must is `.claude/rules/kernel.md`.
 - Every client uses the one public API and nothing else. The app gets no private channel, so anything the app can do, the CLI and a plugin can do too (R36). A feature the app needs is added to the API first.

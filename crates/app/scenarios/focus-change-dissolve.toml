@@ -1,0 +1,65 @@
+# Task 09's own fixture - proves two things no existing scenario does, each named on this
+# task's own "Done when": the cursor dissolve actually appears now that the harness activates
+# its own window at all (task 07, pull request 136, found it never could before this task:
+# `should_show_cursor_fade`'s `window_active` gate could never open), and a `Step::Focus` can
+# script a real loss and regain of that activation. Deliberately separate from task 07's own
+# future `cursor-dissolve.toml` (that task is still stopped, and depends on this one existing
+# first) - this fixture's only job is the dissolve appearing and reacting to focus, nothing
+# about the fuller cycle (a key press, the cursor resting over a character) task 07's own
+# scenario will cover.
+#
+# `program`: `sh -c "stty -echoctl; printf '\e[1 q'; exec cat"` - the exact technique pull
+# request 136's own probe confirmed opens `blink_requested` (`cursor.blinking` on the model,
+# `crates/app/src/model.rs`): DECSCUSR, "set cursor style", parameter `1` ("blinking block").
+# No program this repository already runs as a scenario's pane sends this - `echoed-keys.toml`
+# never does, which is exactly why this task's own "Consequence for echoed-keys.toml" finding
+# is that that scenario's stills come out unchanged by this task, not because this gate was
+# never reachable at all. `echoctl` is turned off for the same reason `echoed-keys.toml`
+# already turns it off (a lone ESC byte - the first byte of this scenario's own DECSCUSR -
+# would otherwise echo back as the two visible characters "^[" instead of the real byte,
+# corrupting the control sequence before the terminal engine ever parses it).
+#
+# A fixed one-character line typed first, the same mechanism `echoed-keys.toml` already
+# proves (nothing new here): real pane output the harness waits on, bounded, which also gives
+# `sh -c` real time to actually run `stty` and `printf` and exec into `cat` before the first
+# idle wait below ever starts sampling - `echoed-keys.toml`'s own backspace-then-wait gives
+# the same margin for the same reason.
+program = ["sh", "-c", "stty -echoctl; printf '\\e[1 q'; exec cat"]
+
+[[step]]
+text = "x"
+
+# Long enough, on top of the harness's own two prior ticks (the attach wait's one tick and
+# the typed character's own one tick, both on this same clock), to land this step's own
+# boundary still mid-dissolve rather than at the whole, undissolved cursor the cycle starts
+# and ends each lap on (`MOTION_CURSOR_FADE_SHADED_DISSOLVE`'s own `cycle`/`phase_whole`,
+# `crates/ui/src/foundations/generated.rs`) - confirmed directly against the still this
+# produces, not computed and trusted blind; this task's own pull request says what the still
+# actually shows.
+[[step]]
+wait_ms = 650
+
+# (a)'s own proof, the harness's own window going inactive: the gate closes the instant
+# `window_active` is false, regardless of how far through its own cycle the dissolve was -
+# `paint_cursor`'s plain `window.is_window_active()` read, no dissolve-specific code at all.
+[[step]]
+focus = false
+
+# Shows a hollow outline while unfocused, the character showing through, long enough that
+# this step's own boundary still is unambiguously the hollow shape, not a piece mid-fade.
+[[step]]
+wait_ms = 300
+
+# Regaining focus: `paint_cursor`'s own "a transition into focus... restarts the cycle from
+# whole" (decided by the orchestrator against the engineer's own "stops, whole, when the
+# window loses focus" - regaining focus never resumes a frozen mid-fade phase) - the very
+# next paint after this step restarts the cycle at a whole cursor, not wherever focus-loss
+# left it.
+[[step]]
+focus = true
+
+# The dissolve resumes and is seen moving again - long enough, past the one tick `Step::
+# Focus`'s own boundary already consumes, to land this step's own boundary still mid-dissolve
+# again, the same way the first idle wait above does.
+[[step]]
+wait_ms = 600

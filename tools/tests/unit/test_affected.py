@@ -18,7 +18,9 @@ CRATES = (
     ("changed", "expected"),
     [
         ((), "none"),
-        (("README.md", "backlog/tasks/task-1.md", ".claude/rules/licence.md"), "none"),
+        (("README.md", "docs/history/board/tasks/task-1.md", ".claude/rules/licence.md"), "none"),
+        (("docs/spec/doc-1 - Spec-steg-the-overview.md",), "none"),
+        (("intent/works-from-the-command-line/spec.md",), "none"),
         (("crates/app/src/main.rs",), "-p steg-app"),
         (("crates/server/src/lib.rs",), "-p steg-app -p steg-server"),
         (("crates/kernel/src/layout.rs",), "-p steg-app -p steg-kernel -p steg-server"),

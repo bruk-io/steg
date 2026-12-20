@@ -48,8 +48,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AsyncWindowContext, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle,
     FontStyle, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Styled as _, Task, TextRun, UnderlineStyle, Window, canvas,
-    div, fill, point, px,
+    SharedString, StrikethroughStyle, Styled as _, Task, TextAlign, TextRun, UnderlineStyle,
+    Window, canvas, div, fill, point, px,
 };
 use steg_sdk::{CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
 use steg_ui::foundations::TerminalTheme;
@@ -57,8 +57,10 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::AppWindow;
 use crate::accessibility::reduce_motion_enabled;
+use crate::clock::{Clock, SystemClock};
 use crate::metrics::CellMetrics;
 use crate::model::{Model, run_columns};
+use crate::scrollback::Scrollback;
 
 fn rgb_to_hsla(rgb: Rgb) -> Hsla {
     gpui::rgb(u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b)).into()
@@ -100,8 +102,21 @@ impl RowCache {
     }
 }
 
-/// Renders the fixed grid as one element: the window's own background first, then the
-/// grid from the model, cropped to whatever of it fits `bounds` (TASK-1.117's plan §2).
+/// Renders the fixed grid as one element: the window's own background first, then
+/// whichever rows the current anchor calls for, cropped to whatever of it fits `bounds`
+/// (TASK-1.117's plan §2).
+///
+/// Which rows those are - the live screen's own, unchanged, or `Scrollback::rows_to_draw`'s
+/// own join otherwise (08-app-scroll-view, R3, reworked after review) - is computed inside
+/// the paint closure below, at the moment of painting, from `model` and `scrollback`
+/// together: the decision itself (`rows_to_draw`) still lives in `scrollback.rs`, tested
+/// there with no window and no `Writer` (`app.md`), only *where it is called from* moved -
+/// item 7's own fix. `rows_to_draw` borrows rather than clones every row's own content, so
+/// this element must call it from somewhere that borrow can live exactly as long as the
+/// paint itself and no longer; a canvas closure painting from an owned `Vec<Row>` captured
+/// by `move`, the shape this had before this rework, would have needed that `Vec` cloned
+/// fresh on every single frame instead (a real per-frame heap allocation for what is, most
+/// of the time, exactly the live screen already sitting in `model`).
 ///
 /// `focus_handle`/`entity` are TASK-1.121's own addition, for the one call in this crate
 /// that must run from inside a real paint phase: `window.handle_input` ("should only be
@@ -115,7 +130,10 @@ impl RowCache {
 /// cursor cell - `None` only before the first paint.
 /// `cursor_fade`/`ended` are TASK-1.127's own addition - `cursor_fade` is this window's own
 /// fade state (below), `ended` is whether the pane has ended (TASK-1.129), one of the
-/// fade's own gates.
+/// fade's own gates. Whether `scrollback` is currently scrolled (`Scrollback::is_scrolled`)
+/// is the other: the live cursor's own `(x, y)` only means anything against the live
+/// screen's own rows, so it is never painted while the anchor is holding somewhere back in
+/// history instead - painting it anyway would place a blinking cursor over the wrong row.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct, named input the grid, the input handler and the \
@@ -124,6 +142,7 @@ impl RowCache {
 )]
 pub fn terminal(
     model: Rc<RefCell<Model>>,
+    scrollback: Rc<RefCell<Scrollback>>,
     metrics: CellMetrics,
     theme: TerminalTheme,
     row_cache: Rc<RefCell<RowCache>>,
@@ -143,28 +162,40 @@ pub fn terminal(
                     cx,
                 );
                 last_bounds.set(Some(bounds));
-                paint_grid(
-                    &model.borrow(),
-                    &metrics,
-                    &theme,
-                    &row_cache,
-                    bounds,
-                    window,
-                    cx,
+                let model_ref = model.borrow();
+                let scrollback_ref = scrollback.borrow();
+                // The viewport's own row budget, read fresh from this exact frame's
+                // `bounds` rather than a previous frame's approximation - `u16::MAX` as
+                // `max_rows` since this call wants the raw fit, not `model.row_count()`'s
+                // own cap (`rows_to_draw` crops to whatever it actually has regardless).
+                let viewport_rows = metrics.visible_rows(bounds, u16::MAX);
+                let rows = scrollback_ref.rows_to_draw(
+                    model_ref.top_row(),
+                    model_ref.rows(),
+                    viewport_rows,
                 );
-                paint_cursor(
-                    &model.borrow(),
-                    &metrics,
-                    &theme,
-                    bounds,
-                    window,
-                    cx,
-                    &row_cache,
-                    &cursor_fade,
-                    &focus_handle,
-                    ended,
-                    &entity,
-                );
+                paint_grid(&rows, &metrics, &theme, &row_cache, bounds, window, cx);
+                // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
+                // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
+                // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
+                // doc), nowhere near the per-frame row-cloning item 7 exists to avoid, so
+                // this keeps the two calls independent and simple rather than threading a
+                // shared result through for one saved lookup.
+                if !scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows) {
+                    paint_cursor(
+                        &model_ref,
+                        &metrics,
+                        &theme,
+                        bounds,
+                        window,
+                        cx,
+                        &row_cache,
+                        &cursor_fade,
+                        &focus_handle,
+                        ended,
+                        &entity,
+                    );
+                }
             },
         )
         // `Canvas` carries its own `StyleRefinement`, empty by default (confirmed from
@@ -182,12 +213,40 @@ pub fn row_cache() -> Rc<RefCell<RowCache>> {
 }
 
 /// A fresh cursor-fade state - one per window, created once, alongside [`row_cache`].
-pub fn cursor_fade_state() -> Rc<RefCell<CursorFadeState>> {
-    Rc::new(RefCell::new(CursorFadeState::default()))
+/// `clock` is this task's own addition (R8): the shipped app passes [`SystemClock`]
+/// (`main.rs`'s one call site), the wall clock, so the dissolve looks and behaves exactly
+/// as it does today; a scenario passes a clock of its own instead, so the same phase
+/// arithmetic reaches a scripted point deterministically.
+pub fn cursor_fade_state(clock: Rc<dyn Clock>) -> Rc<RefCell<CursorFadeState>> {
+    Rc::new(RefCell::new(CursorFadeState {
+        cycle_started_at: clock.now(),
+        scheduled_wake: None,
+        was_in_focus: false,
+        clock,
+    }))
 }
 
+/// Draws `rows` - the live screen's own, or `Scrollback::rows_to_draw`'s joined result,
+/// whichever the caller decided on (`terminal`'s own doc) - never reading a `Model`
+/// itself (Task 08: "`paint_grid`'s own `model.rows().iter()` becomes a parameter the
+/// caller supplies"). Each entry is a borrow, never an owned clone (item 7, this task's
+/// own rework): `rows.len()` stands in for `model.row_count()`'s old role, exactly equal
+/// to it when `rows` is the live screen unchanged, and already capped to at most
+/// `visible_rows` otherwise (`Scrollback::rows_to_draw`'s own doc), so this crops to
+/// whichever is smaller the same way it always has.
+///
+/// Not unit-tested directly, and could not be made so without changing what it is: it
+/// needs a real `Window` for `shape_and_check_run` (the same reason `every_glyph_sits_on_
+/// its_own_column`, below, is not unit-tested either). What rows end up in its `rows`
+/// parameter - the live screen, while following it, or scrollback joined in front of
+/// however much of it is still visible otherwise - is the decision this task moved out to
+/// be testable without one:
+/// `scrollback.rs`'s own `rows_to_draw` tests prove exactly that, with no `Window` and no
+/// `Writer` in sight, which is what R3's own acceptance test actually asks for ("the app's
+/// model, given rows behind the live screen, draws them in place of the current screen
+/// with no call to the writer").
 fn paint_grid(
-    model: &Model,
+    rows: &[&Row],
     metrics: &CellMetrics,
     theme: &TerminalTheme,
     row_cache: &Rc<RefCell<RowCache>>,
@@ -195,15 +254,15 @@ fn paint_grid(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let visible_rows = metrics.visible_rows(bounds, model.row_count());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a terminal's own row count never approaches u16::MAX"
+    )]
+    let row_count = rows.len() as u16;
+    let visible_rows = metrics.visible_rows(bounds, row_count);
     let visible_columns = metrics.visible_columns(bounds);
 
-    for (index, row) in model
-        .rows()
-        .iter()
-        .enumerate()
-        .take(usize::from(visible_rows))
-    {
+    for (index, row) in rows.iter().enumerate().take(usize::from(visible_rows)) {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a row index on a terminal screen never approaches u16::MAX"
@@ -211,7 +270,7 @@ fn paint_grid(
         let row_index = index as u16;
 
         let mut column: u16 = 0;
-        for run in row {
+        for run in row.iter() {
             let width = run_columns(run);
             if column >= visible_columns {
                 break;
@@ -354,6 +413,74 @@ fn piece_states_at(
     states
 }
 
+/// What [`paint_cursor`] paints for the cursor's own cell, decided once as plain data (R1,
+/// R2, R3; this intent's own plan, step 1) - no `gpui` type, no `Window`, so a test drives
+/// every row without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorPaint {
+    /// `cursor.visible` is false - nothing paints.
+    Hidden,
+    /// The six-piece fade runs this frame ([`paint_cursor_fade`]).
+    Dissolve,
+    /// A focused block cursor not dissolving: paints solid, but still reveals the
+    /// character under it (R1) - the defect this task fixes, since nothing today ever
+    /// draws it this way.
+    Steady,
+    /// An unfocused block cursor, or an explicit `BlockHollow` request (R2): an outline,
+    /// the character already drawn beneath it left showing through.
+    Hollow,
+    /// `CursorShape::Underline`, unaffected (R3).
+    Underline,
+    /// `CursorShape::Bar`, unaffected (R3).
+    Bar,
+}
+
+/// The plan [`paint_cursor`] paints from, and the one decision `apply_fade_schedule_decision`
+/// reads (`matches!(plan, CursorPaint::Dissolve)`) to arm or cancel the next wake - the same
+/// "one decision, read twice" PR 101 already established for the fade gate alone, now
+/// extended to the paint choice this task adds.
+///
+/// `window_active` and `pane_focused` stay two separate booleans here, never pre-ANDed by
+/// the caller (the orchestrator's own instruction, given after this task was cut, over the
+/// plan's single `focused: bool`): collapsing them before this call would lose the proof
+/// that keyboard focus needs *both* true, not only their conjunction read once. `focused` -
+/// `window_active && pane_focused`, `paint_cursor`'s own `now_in_focus` - is computed once,
+/// here, inside the one pure function, so a table test can still assert the two ways of
+/// being unfocused separately, exactly as `should_show_cursor_fade`'s own two now-deleted
+/// tests did.
+#[must_use]
+fn cursor_paint_plan(
+    shape: CursorShape,
+    visible: bool,
+    window_active: bool,
+    pane_focused: bool,
+    blink_requested: bool,
+    reduce_motion: bool,
+    ended: bool,
+) -> CursorPaint {
+    let focused = window_active && pane_focused;
+    if !visible {
+        return CursorPaint::Hidden;
+    }
+    match shape {
+        CursorShape::Underline => return CursorPaint::Underline,
+        CursorShape::Bar => return CursorPaint::Bar,
+        CursorShape::BlockHollow => return CursorPaint::Hollow,
+        CursorShape::Block => {}
+    }
+    if focused && blink_requested && !reduce_motion && !ended {
+        return CursorPaint::Dissolve;
+    }
+    if !focused {
+        // C2: deliberate - an unfocused pane and an explicit hollow-block request (above)
+        // draw identically; recorded as an area of concern (C2) rather than a defect,
+        // since a later mode that wants to tell them apart would need a signal this
+        // variant does not carry.
+        return CursorPaint::Hollow;
+    }
+    CursorPaint::Steady
+}
+
 /// The six rectangles the cursor's own cell is divided into for the fade (TASK-1.127's
 /// plan, "Painting"): two columns, three rows, row-major `0` top-left to `5` bottom-right.
 /// Every column/row edge is computed once and rounded once (`floor`, matching
@@ -389,21 +516,28 @@ fn cursor_piece_bounds(
     ]
 }
 
-/// Whether the cursor's six-piece fade should be shown at all (TASK-1.127's plan, "The
-/// animation gate") - every one of AC#3's own cases, isolated: the active pane (`window_
-/// active && pane_focused`) of the focused window, a visible cursor, a program that has
-/// asked for blinking, Reduce Motion off, and the pane not ended. No duration, no `Instant`
-/// - this only answers "should the fade run right now", never "when".
+/// How far through the dissolve's own cycle `now` falls, given when the current cycle
+/// started and the cycle's own length (`0.0` to `1.0`, reduced mod 1) - this task's own
+/// addition (R8): the one place the phase arithmetic lives, pulled out of
+/// [`paint_cursor_fade`] because `Instant::elapsed()` always calls the real
+/// `Instant::now()` internally, no matter what `cycle_started_at` holds, so it can never be
+/// made to read a clock the caller controls. A plain subtraction instead - `now` is read
+/// once, by the caller, from whatever [`Clock`] `CursorFadeState` holds, so this function
+/// itself takes no `Clock` and reads no time of its own; passing two plain `Instant`s a
+/// known `Duration` apart proves it without one. Saturates rather than go negative if `now`
+/// is somehow before `cycle_started_at` (`Instant::saturating_duration_since`) - the wall
+/// clock cannot do that, but a fake or scenario-controlled one could.
 #[must_use]
-fn should_show_cursor_fade(
-    window_active: bool,
-    pane_focused: bool,
-    cursor_visible: bool,
-    blink_requested: bool,
-    reduce_motion: bool,
-    ended: bool,
-) -> bool {
-    window_active && pane_focused && cursor_visible && blink_requested && !reduce_motion && !ended
+fn fraction_through_cycle(now: Instant, cycle_started_at: Instant, cycle: Duration) -> f32 {
+    let elapsed_seconds = now
+        .saturating_duration_since(cycle_started_at)
+        .as_secs_f32();
+    let cycle_seconds = cycle.as_secs_f32();
+    if cycle_seconds > 0.0 {
+        (elapsed_seconds / cycle_seconds).rem_euclid(1.0)
+    } else {
+        0.0
+    }
 }
 
 /// The duration from `fraction_through_cycle` to the next of the cycle's own boundaries,
@@ -663,11 +797,13 @@ fn paint_shaped_line(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
+    // Alignment is a no-op with `align_width: None` (gpui's `paint_line`), which preserves
+    // how this painted before.
     shaped
-        .paint_background(origin, line_height, window, cx)
+        .paint_background(origin, line_height, TextAlign::default(), None, window, cx)
         .map_err(|error| format!("background: {error}"))?;
     shaped
-        .paint(origin, line_height, window, cx)
+        .paint(origin, line_height, TextAlign::default(), None, window, cx)
         .map_err(|error| format!("text: {error}"))
 }
 
@@ -792,24 +928,31 @@ fn run_key(row: usize, column: u16, run: &Run) -> u64 {
 /// This window's own cursor-fade state (TASK-1.127's plan): when the current fade cycle
 /// started, whatever wake is currently scheduled for it (dropping it cancels it outright -
 /// "if you drop a task it will be cancelled immediately", `gpui-0.2.2/src/executor.rs:54`,
-/// the doc comment directly on `Task`), and whether the *previous* paint found the window
+/// the doc comment directly on `Task`), whether the *previous* paint found the window
 /// active and this pane focused - compared against the current paint so a transition into
 /// focus can be told apart from an ordinary repaint while already focused, with no gpui
 /// subscription at all (0.2.2 exposes no public one for window activation; TASK-1.127's
-/// plan). One per window, held alongside [`RowCache`] for the same reason: it must survive
-/// across repaints, never rebuilt per paint.
+/// plan) - and the clock this task's own addition reads time from (R8), so the phase this
+/// state drives can be read from something other than the wall clock. One per window, held
+/// alongside [`RowCache`] for the same reason: it must survive across repaints, never
+/// rebuilt per paint.
 pub(crate) struct CursorFadeState {
     cycle_started_at: Instant,
     scheduled_wake: Option<Task<()>>,
     was_in_focus: bool,
+    clock: Rc<dyn Clock>,
 }
 
 impl Default for CursorFadeState {
+    /// Defaults to [`SystemClock`], the wall clock, so this file's own unit tests - built
+    /// before this task's seam existed - keep working unchanged (this task's own `task.md`).
     fn default() -> Self {
+        let clock: Rc<dyn Clock> = Rc::new(SystemClock);
         Self {
-            cycle_started_at: Instant::now(),
+            cycle_started_at: clock.now(),
             scheduled_wake: None,
             was_in_focus: false,
+            clock,
         }
     }
 }
@@ -821,9 +964,65 @@ impl CursorFadeState {
     /// next paint, triggered by the caller's own `cx.notify()`, re-arms a wake for the new
     /// cycle if the gate is still open.
     pub(crate) fn show_whole(&mut self) {
-        self.cycle_started_at = Instant::now();
+        self.cycle_started_at = self.clock.now();
         self.scheduled_wake = None;
     }
+}
+
+/// A transition into focus - the window regaining activation, or (once a later task adds
+/// a second focusable pane) this one gaining it - restarts the cycle from whole: decided
+/// by the orchestrator against the engineer's own "stops, whole, when the window loses
+/// focus" (regained focus starts fresh, never resumes a frozen mid-fade phase). Seen by
+/// comparing `now_in_focus` against the *previous* paint's own `was_in_focus`, not a gpui
+/// subscription (`CursorFadeState`'s own doc) - so this is noticed on whichever paint
+/// happens to run next, not at the exact instant of the OS event. Called from every paint
+/// unconditionally, before any early return on the cursor's own visibility (review
+/// finding, nit: calling this only when the cursor is visible left `was_in_focus` stale
+/// across a focus change that happened while the cursor was hidden).
+fn update_focus_tracking(fade: &Rc<RefCell<CursorFadeState>>, now_in_focus: bool) {
+    let mut fade_state = fade.borrow_mut();
+    // `fade_state`'s own `Clock` (R8), never `Instant::now()` directly, so a scenario
+    // holding or advancing its own clock sees the same regain-restarts-the-cycle
+    // behaviour a live run would, rather than this reading real wall time underneath it.
+    if now_in_focus && !fade_state.was_in_focus {
+        fade_state.cycle_started_at = fade_state.clock.now();
+    }
+    fade_state.was_in_focus = now_in_focus;
+}
+
+/// The scheduling decision [`paint_cursor`] itself acts on (review finding: AC#3's own
+/// "a test proves each case schedules no further frame" had nothing behind it beyond
+/// the old gate's own boolean - this is the seam that lets a test reach the actual
+/// mutation the gate drives, not just the gate's own value).
+/// `should_run` is `true` only when the fade is actually going to paint this frame
+/// (`matches!(cursor_paint_plan(...), CursorPaint::Dissolve)`, this task's own
+/// replacement for the old `cursor.shape == CursorShape::Block &&
+/// should_show_cursor_fade(...)`); when it is
+/// `false`, whatever wake was pending is cleared - dropping the `Task` (`CursorFadeState`'s
+/// own doc: "if you drop a task it will be cancelled immediately") cancels it outright, so
+/// nothing further wakes the app for this window's cursor. No gpui `Window`/`Task`
+/// construction is needed to prove this from a test: `Task::ready(())` (gpui's own
+/// context-free constructor) stands in for a real pending wake, and this function treats
+/// it the same either way - only whether `scheduled_wake` ends up `None` is observed.
+///
+/// Returns `should_run` unchanged - review finding, continued: this is also what
+/// [`paint_cursor`] branches on to decide whether to call [`paint_cursor_fade`], the one
+/// function that ever calls [`schedule_fade_wake`] (the only place `scheduled_wake` is
+/// ever set to `Some`). By making the branch use *this call's own return value*, rather
+/// than a second, separately-computed `should_run` that merely happens to agree with it,
+/// the two conditions cannot drift apart - there is exactly one decision, read twice, not
+/// two decisions that could disagree. A test cannot drive `paint_cursor_fade`/
+/// `schedule_fade_wake` themselves without a real gpui `Window` (the same limitation
+/// `every_glyph_sits_on_its_own_column` already has, TASK-1.126) - verified by the live
+/// run instead, not a unit test - but this return value, asserted on directly below, is
+/// what makes "the arm-a-new-wake path is only reachable when this returns `true`" a
+/// property of the code's own structure, not an argument about it.
+#[must_use]
+fn apply_fade_schedule_decision(fade: &Rc<RefCell<CursorFadeState>>, should_run: bool) -> bool {
+    if !should_run {
+        fade.borrow_mut().scheduled_wake = None;
+    }
+    should_run
 }
 
 /// Drives TASK-1.127's own cursor fade and paints the cursor - the six-piece dissolve for
@@ -852,28 +1051,21 @@ fn paint_cursor(
     entity: &Entity<AppWindow>,
 ) {
     let cursor = model.cursor();
-    if !cursor.visible {
-        fade.borrow_mut().scheduled_wake = None;
-        return;
-    }
 
+    // Review finding (nit): this ran only after the `!cursor.visible` early return
+    // below, which meant a focus loss/regain while the cursor happened to be hidden
+    // left `was_in_focus` stale - a cursor that later becomes visible again could then
+    // skip the intended refocus-restarts-the-cycle behaviour. Read fresh and applied
+    // here, before any early return, so every paint updates it regardless of whether
+    // the cursor is visible this frame.
     let window_active = window.is_window_active();
     let pane_focused = focus_handle.is_focused(window);
     let now_in_focus = window_active && pane_focused;
-    {
-        let mut fade_state = fade.borrow_mut();
-        // A transition into focus - the window regaining activation, or (once a later
-        // task adds a second focusable pane) this one gaining it - restarts the cycle
-        // from whole: decided by the orchestrator against the engineer's own "stops,
-        // whole, when the window loses focus" (regained focus starts fresh, never
-        // resumes a frozen mid-fade phase). Seen by comparing against the *previous*
-        // paint's own state, not a gpui subscription (`CursorFadeState`'s own doc) -
-        // so this is noticed on whichever paint happens to run next, not at the exact
-        // instant of the OS event.
-        if now_in_focus && !fade_state.was_in_focus {
-            fade_state.cycle_started_at = Instant::now();
-        }
-        fade_state.was_in_focus = now_in_focus;
+    update_focus_tracking(fade, now_in_focus);
+
+    if !cursor.visible {
+        let _ = apply_fade_schedule_decision(fade, false);
+        return;
     }
 
     let origin = cell_origin(
@@ -886,33 +1078,67 @@ fn paint_cursor(
     let size = gpui::size(metrics.cell_width, metrics.line_height);
     let colour = theme.cursor;
 
-    let gate = should_show_cursor_fade(
+    let plan = cursor_paint_plan(
+        cursor.shape,
+        cursor.visible,
         window_active,
         pane_focused,
-        cursor.visible,
         cursor.blinking,
         reduce_motion_enabled(),
         ended,
     );
+    // The one call that decides whether to arm a new wake - `paint_cursor_fade` (the
+    // only function that ever calls `schedule_fade_wake`) is reached only through this
+    // exact return value, below, never a second, separately-computed condition that
+    // could disagree with it (`apply_fade_schedule_decision`'s own doc). `plan` is also
+    // what the match below paints from - the wake-cancel decision and the paint decision
+    // both come from this one plan, preserving PR 101's own "one decision, read twice".
+    let should_run = apply_fade_schedule_decision(fade, matches!(plan, CursorPaint::Dissolve));
 
-    if cursor.shape == CursorShape::Block && gate {
+    if should_run {
         paint_cursor_fade(
             model, metrics, theme, origin, cursor, window, cx, row_cache, fade, entity,
         );
         return;
     }
 
-    fade.borrow_mut().scheduled_wake = None;
-    match cursor.shape {
-        CursorShape::Block => window.paint_quad(fill(Bounds::new(origin, size), colour)),
-        CursorShape::BlockHollow => {
+    match plan {
+        // The early return on `!cursor.visible` above already handles `Hidden`, and the
+        // `should_run` branch above already handles `Dissolve` - neither reaches here.
+        CursorPaint::Hidden | CursorPaint::Dissolve => {
+            unreachable!(
+                "Hidden is handled by the !cursor.visible return above, and Dissolve \
+                          by the should_run branch above - cursor_paint_plan never returns \
+                          either of them past that point"
+            )
+        }
+        CursorPaint::Steady => {
+            // The same opaque fill a focused, non-dissolving block has always drawn -
+            // but, unlike before this task, followed by the same glyph reveal the fade
+            // uses (R1), so the character under the cursor is never fully hidden.
+            window.paint_quad(fill(Bounds::new(origin, size), colour));
+            let piece_bounds = cursor_piece_bounds(origin, metrics.cell_width, metrics.line_height);
+            paint_cursor_glyph_reveal(
+                model,
+                metrics,
+                theme,
+                origin,
+                cursor,
+                &[PieceState::Whole; 6],
+                &piece_bounds,
+                window,
+                cx,
+                row_cache,
+            );
+        }
+        CursorPaint::Hollow => {
             window.paint_quad(gpui::outline(
                 Bounds::new(origin, size),
                 colour,
                 gpui::BorderStyle::default(),
             ));
         }
-        CursorShape::Underline => {
+        CursorPaint::Underline => {
             let bar_height = px(2.0);
             let bar_origin = point(origin.x, origin.y + size.height - bar_height);
             window.paint_quad(fill(
@@ -920,7 +1146,7 @@ fn paint_cursor(
                 colour,
             ));
         }
-        CursorShape::Bar => {
+        CursorPaint::Bar => {
             let bar_width = px(2.0);
             window.paint_quad(fill(
                 Bounds::new(origin, gpui::size(bar_width, size.height)),
@@ -928,6 +1154,18 @@ fn paint_cursor(
             ));
         }
     }
+}
+
+/// The animation [`paint_cursor_fade`] actually paints with (review finding 3, continued):
+/// a named indirection with exactly one production caller, so a test can assert against
+/// *this function's own return value* and know it is asserting against what production
+/// uses - not a second, independent read of the same constant that merely happens to
+/// agree with it today. Still the real, generated `steg_ui::foundations::MOTION_CURSOR_
+/// FADE_SHADED_DISSOLVE` (doc-17 R121; TASK-1.136's own export) - this adds no logic, only
+/// one name both the production call site and the table test go through.
+#[must_use]
+fn active_cursor_fade_pattern() -> steg_ui::foundations::MotionCursorFadeShadedDissolve {
+    steg_ui::foundations::MOTION_CURSOR_FADE_SHADED_DISSOLVE
 }
 
 /// The six-piece dissolve itself, once [`paint_cursor`] has decided the gate is open and
@@ -952,15 +1190,16 @@ fn paint_cursor_fade(
     fade: &Rc<RefCell<CursorFadeState>>,
     entity: &Entity<AppWindow>,
 ) {
-    let pattern = steg_ui::foundations::MOTION_CURSOR_FADE_SHADED_DISSOLVE;
-    let cycle_started_at = fade.borrow().cycle_started_at;
-    let elapsed_seconds = cycle_started_at.elapsed().as_secs_f32();
-    let cycle_seconds = pattern.cycle.as_secs_f32();
-    let fraction = if cycle_seconds > 0.0 {
-        (elapsed_seconds / cycle_seconds).rem_euclid(1.0)
-    } else {
-        0.0
+    let pattern = active_cursor_fade_pattern();
+    // The clock read once, here, in the imperative shell (module doc) - this task's own
+    // addition (R8): `fade`'s own `Clock` rather than `Instant::now()` directly, so a
+    // scenario can hold or advance what this reads. Everything downstream of `now` is the
+    // plain, pure `fraction_through_cycle`.
+    let (now, cycle_started_at) = {
+        let fade_state = fade.borrow();
+        (fade_state.clock.now(), fade_state.cycle_started_at)
     };
+    let fraction = fraction_through_cycle(now, cycle_started_at, pattern.cycle);
 
     let states = piece_states_at(
         fraction,
@@ -1068,7 +1307,16 @@ fn paint_cursor_glyph_reveal(
             bounds: piece_bounds[index],
         };
         window.with_content_mask(Some(mask), |window| {
-            let _ = shaped.paint(origin, metrics.line_height, window, cx);
+            // Same no-op alignment as `paint_shaped_line` above: the mask already confines
+            // this piece, so there is no wider box for `TextAlign` to align within.
+            let _ = shaped.paint(
+                origin,
+                metrics.line_height,
+                TextAlign::default(),
+                None,
+                window,
+                cx,
+            );
         });
     }
 }
@@ -1113,6 +1361,7 @@ fn schedule_fade_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     // --- cell_origin (AC#3): the placement function, with no window at all -------------
 
@@ -1276,6 +1525,20 @@ mod tests {
 
     #[test]
     fn piece_states_at_matches_the_engineers_own_table() {
+        // Review finding (Important): the approved plan's own proof design read
+        // `steg_ui::foundations::MOTION_CURSOR_FADE_SHADED_DISSOLVE` directly, "not
+        // literals in the test" - as first built this read the local `ORDER`/`STEP`/
+        // `PHASE_WHOLE`/`PHASE_RETURNING` consts instead, so a wrong exported value
+        // would animate incorrectly with this test still green. Fixed, and tightened
+        // further at review: calling `active_cursor_fade_pattern()` - the one function
+        // `paint_cursor_fade` itself calls for this - rather than re-reading the same
+        // named constant independently. Two separate reads of one global would still
+        // agree today by construction (there is only one constant), which proves the
+        // table against *a* value, not against what production is actually wired to;
+        // going through the one production call site instead means a corruption of
+        // that call site is what this test would catch, not a second copy of it.
+        let pattern = active_cursor_fade_pattern();
+
         // Each row is a fraction at one of the cycle's own 14 boundaries, and the state
         // of pieces 0 through 5 at that instant - worked out independently from the
         // engineer's own per-rank table (TASK-1.127's plan), not from this function's own
@@ -1299,7 +1562,13 @@ mod tests {
         ];
         for (fraction, expected) in cases {
             assert_eq!(
-                piece_states_at(*fraction, &ORDER, STEP, PHASE_WHOLE, PHASE_RETURNING),
+                piece_states_at(
+                    *fraction,
+                    &pattern.order,
+                    pattern.step_fraction,
+                    pattern.phase_whole,
+                    pattern.phase_returning,
+                ),
                 *expected,
                 "at fraction {fraction}"
             );
@@ -1395,55 +1664,281 @@ mod tests {
         );
     }
 
-    // --- should_show_cursor_fade (AC#3): the gate, one isolated case per test ----------
+    // --- cursor_paint_plan (R1, R2, R3): the pure plan, against the engineer's own table,
+    // --- in the same style as piece_states_at_matches_the_engineers_own_table above ----
+
+    const EVERY_COMBO_OF_THREE: [(bool, bool, bool); 8] = [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ];
 
     #[test]
-    fn the_fade_shows_when_every_gate_is_open() {
-        assert!(should_show_cursor_fade(
-            true, true, true, true, false, false
-        ));
+    fn cursor_paint_plan_matches_the_engineers_own_table() {
+        // shape = Block, focused (window_active && pane_focused both true): R1 - every
+        // row reveals the character, either by Dissolve (blink requested, Reduce Motion
+        // off, not ended) or Steady (every other combination - the row that used to fall
+        // through to the opaque, non-revealing fill).
+        for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            let expected = if blink_requested && !reduce_motion && !ended {
+                CursorPaint::Dissolve
+            } else {
+                CursorPaint::Steady
+            };
+            assert_eq!(
+                cursor_paint_plan(
+                    CursorShape::Block,
+                    true,
+                    true,
+                    true,
+                    blink_requested,
+                    reduce_motion,
+                    ended,
+                ),
+                expected,
+                "focused (true, true), blink_requested={blink_requested}, \
+                 reduce_motion={reduce_motion}, ended={ended}"
+            );
+        }
+
+        // shape = Block, unfocused one of the two separate ways a window/pane can be
+        // unfocused (R2; the orchestrator's own instruction that the table still prove the
+        // gate needs BOTH booleans, the proof `should_show_cursor_fade`'s own two deleted
+        // tests - "the window is not active" and "the pane is not focused" - each held
+        // separately): the window inactive with the pane still focused, and the window
+        // active with the pane not focused, plus both false together, each across every
+        // other dimension, including reduce_motion = true (R2, Q4 - unfocused is hollow
+        // either way).
+        for &(window_active, pane_focused) in &[(false, true), (true, false), (false, false)] {
+            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::Block,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Hollow,
+                    "window_active={window_active}, pane_focused={pane_focused}, \
+                     blink_requested={blink_requested}, reduce_motion={reduce_motion}, \
+                     ended={ended}"
+                );
+            }
+        }
+
+        // shape = BlockHollow: Hollow for every other input (unchanged) - every focus
+        // combination crossed with every (blink_requested, reduce_motion, ended) row.
+        for &(window_active, pane_focused) in
+            &[(true, true), (false, true), (true, false), (false, false)]
+        {
+            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::BlockHollow,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Hollow,
+                    "BlockHollow, window_active={window_active}, pane_focused={pane_focused}, \
+                     blink_requested={blink_requested}, reduce_motion={reduce_motion}, \
+                     ended={ended}"
+                );
+            }
+        }
+
+        // shape = Underline / Bar (R3): their own shape for every other input - never
+        // covered the whole cell, so nothing here changes them.
+        for &(window_active, pane_focused) in
+            &[(true, true), (false, true), (true, false), (false, false)]
+        {
+            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::Underline,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Underline,
+                );
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::Bar,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Bar,
+                );
+            }
+        }
+
+        // visible = false: Hidden for every shape, regardless of anything else.
+        for shape in [
+            CursorShape::Block,
+            CursorShape::BlockHollow,
+            CursorShape::Underline,
+            CursorShape::Bar,
+        ] {
+            assert_eq!(
+                cursor_paint_plan(shape, false, true, true, true, false, false),
+                CursorPaint::Hidden,
+                "visible = false, shape = {shape:?}"
+            );
+        }
+    }
+
+    // --- apply_fade_schedule_decision (AC#3): the mechanism behind "schedules no
+    // --- further frame", one closed case per test, not just the boolean gate ----------
+    //
+    // Review finding (Important): AC#3's own "a test proves each case schedules no
+    // further frame" had nothing behind it - only the old `should_show_cursor_fade`'s
+    // own boolean-gate tests existed (now deleted - see this task's own pull request for
+    // the mapping from each of its seven cases onto a row of
+    // `cursor_paint_plan_matches_the_engineers_own_table` above). These chain the real
+    // plan function into the real scheduling-decision function `paint_cursor` itself
+    // calls, and check the thing that actually stops a further wake: `scheduled_wake`
+    // ending up `None`.
+
+    /// Seeds a fresh [`CursorFadeState`] with a wake already pending - `Task::ready(())`
+    /// needs no window or executor (gpui's own public constructor, confirmed by reading
+    /// `executor.rs`), standing in for a real one so clearing it is actually exercised.
+    /// The wall clock (`SystemClock`) is fine here: this helper's own tests never read
+    /// `cycle_started_at` back, only `scheduled_wake`.
+    fn fade_state_with_a_pending_wake() -> Rc<RefCell<CursorFadeState>> {
+        let fade = cursor_fade_state(Rc::new(SystemClock));
+        fade.borrow_mut().scheduled_wake = Some(Task::ready(()));
+        fade
     }
 
     #[test]
-    fn the_fade_does_not_show_when_the_window_is_not_active() {
-        assert!(!should_show_cursor_fade(
-            false, true, true, true, false, false
-        ));
+    fn a_closed_gate_clears_any_pending_wake_for_every_named_case() {
+        // Each row is one of the old `should_show_cursor_fade`'s own six named cases
+        // (window not active, pane not focused, cursor hidden, no blink requested,
+        // Reduce Motion on, ended) - the same six argument tuples its own now-deleted
+        // tests used, reused here rather than restated, so this is provably the same
+        // cases, now read through `cursor_paint_plan` (`paint_cursor`'s own real
+        // replacement for that gate): `gate` is `matches!(plan, CursorPaint::Dissolve)`,
+        // exactly what `paint_cursor` itself passes to `apply_fade_schedule_decision`.
+        let closed_gate_cases: &[(bool, bool, bool, bool, bool, bool)] = &[
+            (false, true, true, true, false, false),
+            (true, false, true, true, false, false),
+            (true, true, false, true, false, false),
+            (true, true, true, false, false, false),
+            (true, true, true, true, true, false),
+            (true, true, true, true, false, true),
+        ];
+        for &(window_active, pane_focused, cursor_visible, blink_requested, reduce_motion, ended) in
+            closed_gate_cases
+        {
+            let plan = cursor_paint_plan(
+                CursorShape::Block,
+                cursor_visible,
+                window_active,
+                pane_focused,
+                blink_requested,
+                reduce_motion,
+                ended,
+            );
+            let gate = matches!(plan, CursorPaint::Dissolve);
+            assert!(!gate, "this case should be closed: {closed_gate_cases:?}");
+            let fade = fade_state_with_a_pending_wake();
+            let should_run = apply_fade_schedule_decision(&fade, gate);
+            // The return value, not only the side effect: `paint_cursor` branches to
+            // `paint_cursor_fade` (the only caller of `schedule_fade_wake`, the only
+            // place that ever arms a new wake) on this exact value - asserting it is
+            // `false` here is what proves that branch is not reachable for this case,
+            // not merely that the field this call also touches ended up `None`.
+            assert!(
+                !should_run,
+                "a closed gate must never decide to run, case {gate:?} \
+                 ({window_active}, {pane_focused}, {cursor_visible}, {blink_requested}, \
+                 {reduce_motion}, {ended})"
+            );
+            assert!(
+                fade.borrow().scheduled_wake.is_none(),
+                "a closed gate must clear any pending wake, case {gate:?} \
+                 ({window_active}, {pane_focused}, {cursor_visible}, {blink_requested}, \
+                 {reduce_motion}, {ended})"
+            );
+        }
     }
 
     #[test]
-    fn the_fade_does_not_show_when_the_pane_is_not_focused() {
-        assert!(!should_show_cursor_fade(
-            true, false, true, true, false, false
-        ));
+    fn an_open_gate_leaves_a_pending_wake_alone() {
+        // The complement of the test above: `apply_fade_schedule_decision` only ever
+        // clears, never arms (`schedule_fade_wake` is the one place that arms, and it is
+        // not this function's job) - an open decision must leave whatever was already
+        // pending untouched.
+        let fade = fade_state_with_a_pending_wake();
+        let should_run = apply_fade_schedule_decision(&fade, true);
+        assert!(
+            should_run,
+            "an open decision must say so in its own return value"
+        );
+        assert!(fade.borrow().scheduled_wake.is_some());
+    }
+
+    // --- fraction_through_cycle (R8): the phase arithmetic, pure - no Clock, no window --
+
+    #[test]
+    fn fraction_through_cycle_at_the_moment_the_cycle_starts_is_zero() {
+        let start = Instant::now();
+        assert_eq!(
+            fraction_through_cycle(start, start, Duration::from_secs(2)),
+            0.0
+        );
     }
 
     #[test]
-    fn the_fade_does_not_show_when_the_cursor_is_hidden() {
-        assert!(!should_show_cursor_fade(
-            true, true, false, true, false, false
-        ));
+    fn fraction_through_cycle_a_quarter_in_is_one_quarter() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(500);
+        let fraction = fraction_through_cycle(now, start, Duration::from_secs(2));
+        assert!((fraction - 0.25).abs() < 1e-6, "got {fraction}");
     }
 
     #[test]
-    fn the_fade_does_not_show_when_the_program_has_not_asked_for_blinking() {
-        assert!(!should_show_cursor_fade(
-            true, true, true, false, false, false
-        ));
+    fn fraction_through_cycle_past_a_full_turn_wraps_mod_one() {
+        let start = Instant::now();
+        // 2500ms into a 2000ms cycle is 1.25 turns through - wraps to 0.25, the same
+        // fraction a scenario holding the clock one full cycle later would see, so the
+        // dissolve never drifts across cycle boundaries.
+        let now = start + Duration::from_millis(2500);
+        let fraction = fraction_through_cycle(now, start, Duration::from_secs(2));
+        assert!((fraction - 0.25).abs() < 1e-6, "got {fraction}");
     }
 
     #[test]
-    fn the_fade_does_not_show_when_reduce_motion_is_on() {
-        assert!(!should_show_cursor_fade(
-            true, true, true, true, true, false
-        ));
-    }
-
-    #[test]
-    fn the_fade_does_not_show_once_the_pane_has_ended() {
-        assert!(!should_show_cursor_fade(
-            true, true, true, true, false, true
-        ));
+    fn fraction_through_cycle_before_the_cycle_started_saturates_to_zero() {
+        // Defensive, not reachable from the wall clock (time only ever moves forward
+        // there): a fake or scenario-controlled clock could still report `now` earlier
+        // than `cycle_started_at` was recorded. `saturating_duration_since` keeps this at
+        // the cycle's own start rather than go negative or panic.
+        let now = Instant::now();
+        let cycle_started_at = now + Duration::from_millis(1);
+        assert_eq!(
+            fraction_through_cycle(now, cycle_started_at, Duration::from_secs(2)),
+            0.0
+        );
     }
 
     // --- next_wake (AC#3): the schedule itself, pure, no window -------------------------
@@ -1668,5 +2163,107 @@ mod tests {
              clock), never backward"
         );
         assert!(state.scheduled_wake.is_none());
+    }
+
+    // --- update_focus_tracking (review nit): a stale `was_in_focus` across a hidden
+    // --- cursor is fixed structurally (called unconditionally, before any early return
+    // --- on the cursor's own visibility) - this is what proves the function itself
+    // --- carries no notion of "hidden" to go stale on in the first place.
+
+    #[test]
+    fn update_focus_tracking_resets_the_cycle_only_on_the_false_to_true_transition() {
+        let fade = cursor_fade_state(Rc::new(SystemClock));
+        // A fresh `CursorFadeState` starts with `was_in_focus: false` (its own
+        // `Default`), so this first call is itself a false-to-true transition - this
+        // establishes the baseline the rest of the test builds on, rather than
+        // asserting anything about it.
+        update_focus_tracking(&fade, true);
+        let baseline = fade.borrow().cycle_started_at;
+
+        // Already in focus, called again with no transition: no reset.
+        update_focus_tracking(&fade, true);
+        assert_eq!(fade.borrow().cycle_started_at, baseline);
+        assert!(fade.borrow().was_in_focus);
+
+        // Loses focus: no reset (losing focus is handled by the schedule stopping, not
+        // by moving the cycle's own origin).
+        update_focus_tracking(&fade, false);
+        assert_eq!(fade.borrow().cycle_started_at, baseline);
+        assert!(!fade.borrow().was_in_focus);
+
+        // Regains focus - the one transition that resets the cycle to whole, per the
+        // orchestrator's own decision against "stops, whole, when the window loses
+        // focus" (module doc).
+        update_focus_tracking(&fade, true);
+        assert!(fade.borrow().cycle_started_at >= baseline);
+        assert!(fade.borrow().was_in_focus);
+    }
+
+    // --- CursorFadeState reads its own clock, not the wall clock (R8) -------------------
+
+    /// A `Clock` the test sets directly - a `Cell<Instant>`, since there is never more
+    /// than one outstanding access: the test only ever gets or sets the one instant it
+    /// holds (this task's own `task.md`).
+    struct FakeClock(Cell<Instant>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+    }
+
+    #[test]
+    fn show_whole_reads_the_states_own_clock() {
+        let first = Instant::now();
+        let fake: Rc<FakeClock> = Rc::new(FakeClock(Cell::new(first)));
+        let clock: Rc<dyn Clock> = fake.clone();
+        let mut state = CursorFadeState {
+            cycle_started_at: first,
+            scheduled_wake: Some(Task::ready(())),
+            was_in_focus: false,
+            clock,
+        };
+
+        // Advance the fake clock by an hour - real wall time has not moved anywhere
+        // close to that in the time this test takes to run, so `cycle_started_at`
+        // landing on this exact instant (not merely "close to now") shows `show_whole`
+        // read the fake, not `Instant::now()`.
+        let an_hour_later = first + Duration::from_secs(60 * 60);
+        fake.0.set(an_hour_later);
+        state.show_whole();
+        assert_eq!(state.cycle_started_at, an_hour_later);
+        assert!(state.scheduled_wake.is_none());
+    }
+
+    // `update_focus_tracking`'s own focus-regain re-target (`fade_state.cycle_started_at
+    // = fade_state.clock.now();`) becomes reachable from a test once pull request 101's
+    // own `update_focus_tracking(fade, now_in_focus)` gives that branch a function of its
+    // own with no `Window` parameter to call through `paint_cursor` for (named, not
+    // built, by R8's own task - task 08 in this intent's plan carries the merge that
+    // brings the two together). `paint_cursor_fade`'s own clock read (just above its call
+    // to `fraction_through_cycle`) is still unreached by any test in this file: reaching
+    // that branch needs a real gpui `Window` and `FocusHandle` (`paint_cursor`'s own
+    // parameters), which `main.rs` cannot open in a test run (`.claude/rules/app.md`).
+
+    #[test]
+    fn update_focus_tracking_reads_the_states_own_clock_on_regaining_focus() {
+        let first = Instant::now();
+        let fake: Rc<FakeClock> = Rc::new(FakeClock(Cell::new(first)));
+        let clock: Rc<dyn Clock> = fake.clone();
+        let fade = Rc::new(RefCell::new(CursorFadeState {
+            cycle_started_at: first,
+            scheduled_wake: None,
+            was_in_focus: false,
+            clock,
+        }));
+
+        // Advance the fake clock by an hour - real wall time has not moved anywhere
+        // close to that in the time this test takes to run, so `cycle_started_at`
+        // landing on this exact instant (not merely "close to now") shows the
+        // false-to-true transition read the fake, not `Instant::now()`.
+        let an_hour_later = first + Duration::from_secs(60 * 60);
+        fake.0.set(an_hour_later);
+        update_focus_tracking(&fade, true);
+        assert_eq!(fade.borrow().cycle_started_at, an_hour_later);
     }
 }

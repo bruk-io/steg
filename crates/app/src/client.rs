@@ -4,16 +4,18 @@
 //! dedicated thread owns the write half (review finding 1, `Writer` below): no socket
 //! write ever happens on the UI thread, for input or for declared sizes alike.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use futures::channel::mpsc::UnboundedSender;
-use steg_sdk::{Connection, EndReason, Incoming, ScreenUpdate};
+use serde_json::{Map, Value};
+use steg_sdk::{ApiError, Connection, EndReason, Incoming, Page, Response, RowId, ScreenUpdate};
 
 /// What the reader thread, and now the writer thread too, hand the foreground task - one
 /// shared channel, so either side reporting the connection lost reaches the window through
@@ -30,13 +32,40 @@ pub enum ClientEvent {
     /// it decodes this (`Connection::close_stream`), and `crates/app/src/main.rs`'s own
     /// handler stops reading further events once it has this one.
     Ended(EndReason),
+    /// A `pane.page` request's own reply (TASK-1.115's own app-side half): `Ok` with the
+    /// page the server actually found, or `Err` with the refusal it answered instead (an
+    /// out-of-range `epoch`/`offset`/`rows`, among others - `crates/sdk/src/description/
+    /// methods/pane.rs`'s own doc on `pane.page`). Never a stand-in for "no more rows": a
+    /// non-empty page can still be shorter than asked for while more exist, and only an
+    /// empty one means scrollback is exhausted there - `Scrollback::apply_page`
+    /// (`crates/app/src/scrollback.rs`) is what turns that distinction into what to ask
+    /// for next, not this event.
+    Page(Result<Page, ApiError>),
     /// The connection ended - a clean EOF, a write that failed, this task's own writer
     /// queue filling up behind a peer that never reads (`Writer`'s own module doc), or a
-    /// frame this read-only app's own design does not expect after startup (TASK-1.117's
-    /// plan §1: part 1 makes no call at all once attached, so anything but a
-    /// `StreamControl` on the one open stream is a protocol-level surprise, not specially
-    /// recovered from).
+    /// frame this read-only app's own design does not expect at all: a genuine protocol-
+    /// level surprise, not specially recovered from. A reply to a `tab.declare-size` or
+    /// `pane.page` call this app's own writer thread made (TASK-1.121, TASK-1.115) is not
+    /// one of those any more, now that this connection makes calls once attached - `drain`'s
+    /// own handling of `Incoming::Reply`, below, is what tells a page reply apart from a
+    /// declared size's own (which still has no event of its own at all, `Writer`'s own
+    /// doc: "this app acts the same way whether it succeeds or not").
     Disconnected,
+}
+
+/// Ids a `pane.page` request has minted and is still waiting on its own reply for - shared
+/// between [`Writer`]'s own write loop (inserts, before the frame for that request is
+/// actually written, so the id is published before a reply naming it could possibly race
+/// in) and the reader thread's own `drain` (checks and removes): the only way to tell a
+/// `pane.page` reply apart from `tab.declare-size`'s own once both share this one
+/// connection (this task's own review finding) - `Incoming::Reply` carries no method name,
+/// only the id whichever request minted it.
+pub(crate) type PendingPages = Arc<Mutex<HashSet<u64>>>;
+
+/// A fresh, empty [`PendingPages`] - one per attachment, shared between [`Client::start`]
+/// and [`Writer::new`] the same way `events` already is.
+pub(crate) fn pending_pages() -> PendingPages {
+    Arc::new(Mutex::new(HashSet::new()))
 }
 
 /// The connection's own reader thread, kept only so [`Client::stop`] can end it - the
@@ -51,14 +80,16 @@ impl Client {
     /// Starts the reader thread, which owns `stream` and `connection` from here on - this
     /// call never touches either again. `shutdown_handle` is a clone of the same socket,
     /// kept only so [`Client::stop`] can unblock the reader's own `read()`. `events` is
-    /// the shared sender [`Writer::new`] also holds a clone of.
+    /// the shared sender [`Writer::new`] also holds a clone of; `pending_pages` is the
+    /// shared [`PendingPages`] [`Writer::new`] also holds a clone of (its own doc).
     pub fn start(
         stream: UnixStream,
         connection: Connection,
         shutdown_handle: UnixStream,
         events: UnboundedSender<ClientEvent>,
+        pending_pages: PendingPages,
     ) -> Self {
-        let reader = thread::spawn(move || read_loop(stream, connection, &events));
+        let reader = thread::spawn(move || read_loop(stream, connection, &events, &pending_pages));
         Self {
             shutdown_handle,
             reader: Some(reader),
@@ -91,7 +122,18 @@ impl Drop for Client {
 /// separate queues could not promise that once either one's own write actually blocks.
 enum WriterCommand {
     Input(Vec<u8>),
-    DeclareSize { columns: u16, rows: u16 },
+    DeclareSize {
+        columns: u16,
+        rows: u16,
+    },
+    /// A `pane.page` request (TASK-1.115's own app-side half): `first` names the starting
+    /// row by its own absolute identity, `max_rows` how many to fetch from there -
+    /// `write_loop`'s own job is turning this into the wire request, the same transport
+    /// `Input`/`DeclareSize` already use.
+    Page {
+        first: RowId,
+        max_rows: u16,
+    },
 }
 
 /// How many commands the writer's own queue holds before a sender is told it is full
@@ -136,14 +178,22 @@ pub(crate) struct Writer {
 impl Writer {
     /// `connection` must already have `stream` open (`Connection::open_stream`), mirroring
     /// what the reader's own `Connection` did with the same id - two independent sdk state
-    /// objects representing the one logical attachment, seeded the same way. `events` is
-    /// the shared sender [`Client::start`] also holds a clone of (module doc).
+    /// objects representing the one logical attachment, seeded the same way. `tab_target`
+    /// is `declare_size`'s own target; `pane_target` is `page`'s own (TASK-1.115's own
+    /// app-side half: `pane.page` has no per-connection default to fall back on, unlike
+    /// a CLI run inside a pane - `startup.rs`'s own `Attached::pane_target` doc has the
+    /// full reasoning), so both are carried in rather than one standing in for the other.
+    /// `events` is the shared sender [`Client::start`] also holds a clone of (module doc);
+    /// `pending_pages` is the shared [`PendingPages`] [`Client::start`] also holds a clone
+    /// of (its own doc).
     pub(crate) fn new(
         handle: UnixStream,
         connection: Connection,
         stream: u32,
         tab_target: String,
+        pane_target: String,
         events: UnboundedSender<ClientEvent>,
+        pending_pages: PendingPages,
     ) -> Self {
         let shutdown_handle = handle
             .try_clone()
@@ -153,14 +203,19 @@ impl Writer {
         let reported = Arc::new(AtomicBool::new(false));
         let thread_reported = Arc::clone(&reported);
         let thread = thread::spawn(move || {
+            let context = WriteLoopContext {
+                events: &thread_events,
+                reported: &thread_reported,
+                pending_pages: &pending_pages,
+            };
             write_loop(
                 handle,
                 connection,
                 stream,
                 tab_target,
+                pane_target,
                 &commands_rx,
-                &thread_events,
-                &thread_reported,
+                context,
             );
         });
         Self {
@@ -187,6 +242,17 @@ impl Writer {
     /// the same single queue, which is what keeps the two in the order the UI issued them.
     pub(crate) fn declare_size(&mut self, columns: u16, rows: u16) {
         self.try_send(WriterCommand::DeclareSize { columns, rows });
+    }
+
+    /// Hands a `pane.page` request to the writer thread (TASK-1.115's own app-side half):
+    /// the same non-blocking enqueue `send_input`/`declare_size` use, through the same
+    /// single queue, so a page request never jumps ahead of input or a declared size the
+    /// UI already issued first. `first` names the starting row by its own absolute
+    /// identity; `max_rows` is how many to ask for (`steg_sdk::MAX_PAGE_ROWS` is the most
+    /// the server will ever accept - enforced there, not here, the same "refused, not
+    /// clamped" contract its own doc states).
+    pub(crate) fn page(&mut self, first: RowId, max_rows: u16) {
+        self.try_send(WriterCommand::Page { first, max_rows });
     }
 
     /// Makes every later `send_input`/`declare_size` call a silent no-op, with no
@@ -245,6 +311,17 @@ impl Drop for Writer {
     }
 }
 
+/// What `write_loop` needs beyond the socket, the connection and the two string targets
+/// it already takes by value - bundled into one borrow so this task's own addition
+/// (`pending_pages`) does not push the function's own argument count past clippy's
+/// `too_many_arguments` threshold, the same reason `Writer`'s own fields are a struct and
+/// not five more parameters to every method.
+struct WriteLoopContext<'a> {
+    events: &'a UnboundedSender<ClientEvent>,
+    reported: &'a Arc<AtomicBool>,
+    pending_pages: &'a PendingPages,
+}
+
 /// The writer thread's own body: blocks on `commands.recv()` (no polling, no timer) until
 /// there is something to send, builds the frame for it, and writes it - ending the moment
 /// either the channel closes (nothing further can ever arrive, module doc on
@@ -256,9 +333,9 @@ fn write_loop(
     mut connection: Connection,
     stream: u32,
     tab_target: String,
+    pane_target: String,
     commands: &Receiver<WriterCommand>,
-    events: &UnboundedSender<ClientEvent>,
-    reported: &Arc<AtomicBool>,
+    context: WriteLoopContext<'_>,
 ) {
     while let Ok(command) = commands.recv() {
         let frame = match command {
@@ -267,6 +344,40 @@ fn write_loop(
                 .declare_size(Some(&tab_target), columns, rows)
                 .ok()
                 .map(|(_id, frame)| frame),
+            WriterCommand::Page { first, max_rows } => {
+                let mut params = Map::new();
+                params.insert("target".to_owned(), Value::String(pane_target.clone()));
+                params.insert("epoch".to_owned(), Value::Number(first.epoch.into()));
+                params.insert("offset".to_owned(), Value::Number(first.offset.into()));
+                params.insert("rows".to_owned(), Value::Number(max_rows.into()));
+                match connection.call("pane.page", params) {
+                    Ok((id, frame)) => {
+                        // Published before the frame is actually written (this module's
+                        // own `PendingPages` doc): a reply racing in ahead of this insert
+                        // would otherwise land on `drain` as an unrecognised id and be
+                        // ignored, the same as a `tab.declare-size` reply - silently
+                        // dropping the one call this task exists to make observable.
+                        context
+                            .pending_pages
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id);
+                        Some(frame)
+                    }
+                    Err(error) => {
+                        // Validation failed against this task's own well-formed request
+                        // (never expected in practice - `pane_target`/`first`/`max_rows`
+                        // are always well-formed values; the server's own out-of-range
+                        // refusal is a different thing entirely, answered later as a
+                        // `Response::Error` this same connection's `drain` turns into this
+                        // event too) - still surfaced, never silently skipped: a `pane.
+                        // page` caller must never read "nothing happened" as "no more
+                        // rows" (this task's own brief).
+                        let _ = context.events.unbounded_send(ClientEvent::Page(Err(error)));
+                        None
+                    }
+                }
+            }
         };
         let Some(frame) = frame else {
             // Validation failed against this task's own well-formed input (never expected
@@ -274,11 +385,12 @@ fn write_loop(
             // reaching here, and `send_data` only refuses a stream this connection has not
             // itself opened, which this one always has) - best-effort, same as before this
             // task's own writer thread existed: skip this one command, keep serving the
-            // queue rather than treating a validation bug as a dead connection.
+            // queue rather than treating a validation bug as a dead connection. A `Page`
+            // command's own refusal was already reported above, before reaching here.
             continue;
         };
         if handle.write_all(&frame).is_err() {
-            report_disconnected(events, reported);
+            report_disconnected(context.events, context.reported);
             return;
         }
     }
@@ -297,6 +409,7 @@ fn read_loop(
     mut stream: UnixStream,
     mut connection: Connection,
     sender: &UnboundedSender<ClientEvent>,
+    pending_pages: &PendingPages,
 ) {
     let mut buf = [0_u8; 65536];
     loop {
@@ -306,7 +419,7 @@ fn read_loop(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
-        if !drain(&mut connection, sender) {
+        if !drain(&mut connection, sender, pending_pages) {
             break;
         }
     }
@@ -317,7 +430,11 @@ fn read_loop(
 /// backlog collapses into however many events this batch actually needs, not one
 /// `read()`/wake per frame). Returns `false` when the connection should stop - a
 /// surprising frame, same as an I/O error above.
-fn drain(connection: &mut Connection, sender: &UnboundedSender<ClientEvent>) -> bool {
+fn drain(
+    connection: &mut Connection,
+    sender: &UnboundedSender<ClientEvent>,
+    pending_pages: &PendingPages,
+) -> bool {
     while let Some(incoming) = connection.poll() {
         let update = match incoming {
             Incoming::StreamControl { stream, payload } => {
@@ -343,13 +460,43 @@ fn drain(connection: &mut Connection, sender: &UnboundedSender<ClientEvent>) -> 
                     Err(_) => return false,
                 }
             }
-            // TASK-1.121's own writer thread calls `tab.declare-size` after startup, whose
-            // reply lands here, on the reader's own decode-only `Connection` - ignored,
-            // not correlated to anything (this app acts the same way whether it succeeds
-            // or not, `Writer`'s own doc), and not the protocol-level surprise it would
-            // have been before this task, when nothing on this connection ever called
-            // again.
-            Incoming::Reply { .. } => continue,
+            // Two different requests' own replies land here, on the reader's own decode-
+            // only `Connection`, and `Incoming::Reply` carries no method name to tell them
+            // apart by (TASK-1.115's own review finding) - only the id each request's own
+            // `connection.call` minted does, so `pending_pages` (this module's own doc) is
+            // checked first. A `tab.declare-size` reply's id was never inserted there
+            // (TASK-1.121's own writer thread still only fires and forgets it, `Writer`'s
+            // own doc: "this app acts the same way whether it succeeds or not") and is
+            // still ignored exactly as before; a `pane.page` reply's id was, and is now an
+            // ordinary case - no longer the protocol-level surprise it would have been
+            // before this task, when nothing on this connection ever called again.
+            Incoming::Reply { id, response } => {
+                let is_page_reply = pending_pages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+                if !is_page_reply {
+                    continue;
+                }
+                let page = match response {
+                    Response::Ok(value) => match serde_json::from_value::<Page>(value) {
+                        Ok(page) => Ok(page),
+                        // The server's own reply to a call this task's own `pending_pages`
+                        // tracked did not decode as a `Page` at all - a genuine protocol-
+                        // level surprise (a version skew or a server bug), not the ordinary
+                        // refusal `Response::Error` already carries below, so this is
+                        // treated the same as any other frame this connection's own design
+                        // does not expect: `drain` stops, `read_loop`'s own cleanup line
+                        // reports `Disconnected`.
+                        Err(_) => return false,
+                    },
+                    Response::Error(error) => Err(error),
+                };
+                if sender.unbounded_send(ClientEvent::Page(page)).is_err() {
+                    return false;
+                }
+                continue;
+            }
             // Still a protocol-level surprise this app's own design does not produce or
             // expect: no event subscription, no second attachment, no handshake replay.
             Incoming::Hello(_)
@@ -375,7 +522,8 @@ mod tests {
     use futures::channel::mpsc::UnboundedReceiver;
     use serde_json::Value;
     use steg_sdk::{
-        Connection, Description, Frame, Response, ScreenUpdate, WireRole, encode_frame,
+        Connection, Description, ErrorCode, Frame, Request, Response, ScreenUpdate, WireRole,
+        encode_frame,
     };
 
     use super::*;
@@ -406,7 +554,13 @@ mod tests {
         let mut connection = Connection::new(WireRole::Client, description_with_no_methods());
         connection.open_stream(7);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let client = Client::start(app_side, connection, shutdown_handle, events);
+        let client = Client::start(
+            app_side,
+            connection,
+            shutdown_handle,
+            events,
+            pending_pages(),
+        );
         (server_side, client, receiver)
     }
 
@@ -559,7 +713,9 @@ mod tests {
             writer_connection,
             stream,
             "sess/tab-1".to_owned(),
+            "sess/tab-1/pane-1".to_owned(),
             events,
+            pending_pages(),
         );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
@@ -729,7 +885,9 @@ mod tests {
             writer_connection,
             stream,
             "sess/tab-1".to_owned(),
+            "sess/tab-1/pane-1".to_owned(),
             events,
+            pending_pages(),
         );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
@@ -839,7 +997,9 @@ mod tests {
             writer_connection,
             stream,
             "sess/tab-1".to_owned(),
+            "sess/tab-1/pane-1".to_owned(),
             events,
+            pending_pages(),
         );
         (server_side, writer, receiver)
     }
@@ -929,5 +1089,258 @@ mod tests {
         // is what keeps this test from hanging if `shutdown()` ever stopped unblocking a
         // writer thread stuck in its own `write_all` (the mechanism this proves).
         bounded(move || writer.stop());
+    }
+
+    // --- TASK-1.115: `pane.page`'s own reply, as its own `ClientEvent`, not a protocol-
+    // level surprise, and not confused with `tab.declare-size`'s own (this task's own
+    // review finding: `Incoming::Reply` carries no method name, only the id its own
+    // request minted) ---------------------------------------------------------------------
+
+    /// Like [`start_writer`], but with a *real* reader thread ([`Client::start`]) behind
+    /// it too, sharing the one [`PendingPages`] `Writer::new` and `Client::start` each take
+    /// a clone of - what a `pane.page` reply actually has to travel through to become a
+    /// [`ClientEvent::Page`], not merely a raw frame [`try_read_reply`] decodes by hand:
+    /// the ambiguity with `tab.declare-size`'s own reply only exists once both go through
+    /// this same, real `drain`.
+    fn start_writer_and_client(
+        stream: u32,
+    ) -> (
+        UnixStream,
+        Connection,
+        Client,
+        Writer,
+        UnboundedReceiver<ClientEvent>,
+    ) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let reader_handle = app_side.try_clone().expect("clone for the reader");
+        let shutdown_handle = app_side.try_clone().expect("clone for shutdown");
+
+        let mut reader_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        reader_connection.open_stream(stream);
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        writer_connection.open_stream(stream);
+
+        let (events, receiver) = futures::channel::mpsc::unbounded();
+        let pages = pending_pages();
+        let client = Client::start(
+            reader_handle,
+            reader_connection,
+            shutdown_handle,
+            events.clone(),
+            pages.clone(),
+        );
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            stream,
+            "sess/tab-1".to_owned(),
+            "sess/tab-1/pane-1".to_owned(),
+            events,
+            pages,
+        );
+
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(stream);
+        (server_side, server_connection, client, writer, receiver)
+    }
+
+    /// Reads from `server_side` until a request decodes, the same bounded, non-panicking-
+    /// on-a-transient-timeout shape `crates/server/tests/pane_page.rs`'s own `call_and_
+    /// read_reply` uses - never a sleep, only a short read timeout re-tried against one
+    /// overall deadline.
+    fn read_request(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+        timeout: Duration,
+    ) -> (u64, Request) {
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set a short read timeout");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(Incoming::Request { id, request }) = server_connection.poll() {
+                return (id, request);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no request arrived within the bound"
+            );
+            let mut buf = [0_u8; 65536];
+            match server_side.read(&mut buf) {
+                Ok(0) => panic!("the writer's own handle closed with nothing to read"),
+                Ok(n) => server_connection.receive(&buf[..n]),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(err) => panic!("read failed: {err}"),
+            }
+        }
+    }
+
+    /// Polls `events` for the next one, bounded - `UnboundedReceiver::try_recv` is
+    /// synchronous (no executor needed), so this waits on the event itself, in a tight
+    /// loop with no sleep, the same shape this file's own other `try_recv` polls already
+    /// use (`a_full_queue_reports_disconnected_exactly_once_even_across_many_further_calls`,
+    /// above).
+    fn wait_for_event(
+        events: &mut UnboundedReceiver<ClientEvent>,
+        timeout: Duration,
+    ) -> ClientEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(event) = events.try_recv() {
+                return event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no event arrived within the bound"
+            );
+        }
+    }
+
+    fn sample_page(rows: Vec<(RowId, steg_sdk::Row)>) -> Page {
+        Page { rows }
+    }
+
+    fn sample_row(text: &str) -> steg_sdk::Row {
+        vec![steg_sdk::Run {
+            text: text.to_owned(),
+            style: steg_sdk::CellStyle {
+                fg: None,
+                bg: None,
+                bold: false,
+                italic: false,
+                faint: false,
+                blink: false,
+                inverse: false,
+                invisible: false,
+                strikethrough: false,
+                overline: false,
+                underline: steg_sdk::Underline::None,
+                underline_colour: None,
+                wide: steg_sdk::Wide::Narrow,
+                link: false,
+            },
+        }]
+    }
+
+    #[test]
+    fn a_pane_page_replys_ok_value_decodes_into_a_successful_page_event() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.page(
+            RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            10,
+        );
+
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.page");
+
+        let reply_page = sample_page(vec![(
+            RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            sample_row("hello"),
+        )]);
+        let reply_bytes = Connection::reply(
+            id,
+            Response::Ok(serde_json::to_value(&reply_page).expect("Page always serialises")),
+        );
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the reply");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Page(Ok(page)) = event else {
+            panic!("expected a successful Page event, got {event:?}");
+        };
+        assert_eq!(page, reply_page);
+    }
+
+    #[test]
+    fn a_pane_page_calls_own_refusal_lands_as_a_page_event_carrying_the_error_never_a_panic_or_silence()
+     {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.page(
+            RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            steg_sdk::MAX_PAGE_ROWS + 1,
+        );
+
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.page");
+
+        let refusal = ApiError::new(ErrorCode::BadRequest, "rows must be between 1 and 128");
+        let reply_bytes = Connection::reply(id, Response::Error(refusal.clone()));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the reply");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Page(Err(error)) = event else {
+            panic!("expected a refused Page event, not a panic and not silence: {event:?}");
+        };
+        assert_eq!(error, refusal);
+    }
+
+    /// TASK-1.115's own review finding, proven directly: once a `pane.page` reply can
+    /// legitimately arrive on this connection, a `tab.declare-size` reply sharing the same
+    /// connection must still be told apart from it, by id (`PendingPages`'s own doc) - not
+    /// surfaced as a spurious `ClientEvent::Page`, which every window resize (`window.rs`'s
+    /// own `on_resize`) would otherwise produce the moment this task landed.
+    #[test]
+    fn a_tab_declare_sizes_reply_is_still_ignored_once_pane_page_shares_this_connection() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.declare_size(80, 24);
+
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "tab.declare-size");
+        let reply_bytes = Connection::reply(id, Response::Ok(serde_json::Value::Null));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the reply");
+
+        // Polled, not checked once (the same shape `writer_disarm`'s own test above uses):
+        // a real, bounded window for a wrongly-emitted event to show up in, rather than
+        // checking before the reader thread could possibly have decoded the reply at all.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut saw_event = None;
+        while Instant::now() < deadline {
+            if let Ok(event) = events.try_recv() {
+                saw_event = Some(event);
+                break;
+            }
+        }
+        assert!(
+            saw_event.is_none(),
+            "a tab.declare-size reply must still be silently ignored, never surfaced as a \
+             ClientEvent of any kind, got {saw_event:?}",
+        );
     }
 }

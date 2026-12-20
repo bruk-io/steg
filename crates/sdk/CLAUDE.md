@@ -7,4 +7,4 @@ protocol's logic - encoding, decoding, the handshake and each stream's state.
 - May not depend on: anything, steg's or external.
 - Tests: `just test` runs this crate's tests when a change touches it; `just check-packages` builds
   and tests every package alone, including this one.
-- Full spec: `backlog/docs/doc-16`.
+- Full spec: `docs/spec/doc-16`.

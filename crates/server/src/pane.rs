@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
-use steg_sdk::{EndReason, Frame, PaneId, Screen, ScreenUpdate, Size, encode_frame};
+use steg_sdk::{EndReason, Frame, Page, PaneId, RowId, Screen, ScreenUpdate, Size, encode_frame};
 
 use crate::error::Error;
 use crate::outbound::{EnqueueDataError, Outbound};
@@ -104,6 +104,17 @@ const RELAY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// capture_and_dispatch` (`crates/server/src/runtime/input.rs`) is the
 /// caller, in a different module.
 pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long [`PageSender::page`] waits for the pane's worker thread to
+/// answer a `pane.page` request (this intent's own task 04) - the same
+/// reasoning [`CAPTURE_TIMEOUT`] gives: a `pane.page` call is exactly one
+/// `Terminal::page` call, the same operation `render_capture`'s own
+/// `--scrollback` branch already times there, so this reuses that value
+/// rather than inventing a second one. `pub(crate)`, not private like its
+/// siblings here: `Runtime::page_and_dispatch`
+/// (`crates/server/src/runtime/input.rs`) is the caller, in a different
+/// module.
+pub(crate) const PAGE_TIMEOUT: Duration = CAPTURE_TIMEOUT;
 
 /// How often [`spawn_relay`] polls `portable_pty::Child::try_wait` while
 /// waiting to reap a run that the pty's own end-of-file has not yet
@@ -173,6 +184,12 @@ struct RunGate {
 struct GateState {
     generation: u64,
     pid: Option<u32>,
+    // `closing-an-idle-pane/01`: the current run's own pty-level
+    // foreground-process-group reader (`pty::SpawnedProgram::
+    // foreground_pgid`), read synchronously under this same lock by
+    // [`RunGate::has_foreground_job`] - never through the worker's
+    // command queue, the same reason `pid` above already is.
+    foreground_pgid: Option<Box<dyn Fn() -> Option<i32> + Send>>,
 }
 
 impl RunGate {
@@ -181,6 +198,7 @@ impl RunGate {
             state: Mutex::new(GateState {
                 generation: 0,
                 pid: None,
+                foreground_pgid: None,
             }),
             changed: Condvar::new(),
         }
@@ -191,14 +209,53 @@ impl RunGate {
     }
 
     /// Starts a new run: bumps the generation and records its pid (if
-    /// the OS gave one), returning the new generation for the relay
-    /// thread this run's own spawn is about to start with
-    /// ([`spawn_relay`]'s own `generation` parameter).
-    fn begin_run(&self, pid: Option<u32>) -> u64 {
+    /// the OS gave one) and its own foreground-process-group reader,
+    /// returning the new generation for the relay thread this run's own
+    /// spawn is about to start with ([`spawn_relay`]'s own `generation`
+    /// parameter). `foreground_pgid` is always given, even for a command
+    /// pane that never restarts (`PaneHandle::restart`'s own doc) -
+    /// this is the one call every pane's spawn goes through.
+    fn begin_run(
+        &self,
+        pid: Option<u32>,
+        foreground_pgid: Box<dyn Fn() -> Option<i32> + Send>,
+    ) -> u64 {
         let mut state = self.lock();
         state.generation += 1;
         state.pid = pid;
+        state.foreground_pgid = Some(foreground_pgid);
         state.generation
+    }
+
+    /// Whether the current run still has a foreground job
+    /// (`closing-an-idle-pane/01`, area of concern C2): `false` only
+    /// when a run is recorded, its own foreground-process-group reader
+    /// is recorded too, and the reader's current answer is still that
+    /// run's own pid (a shell pane back at its own prompt, which owns
+    /// the pty's foreground process group itself). `true` for
+    /// everything else, including no current run and an unreadable
+    /// foreground group (`None` either way): the conservative read, so
+    /// an unreadable foreground group is treated as "something is
+    /// running," never as idle.
+    ///
+    /// [`RunGate::signal_if_alive`]'s own shape: lock, read, done. But,
+    /// unlike that one, calling `foreground_pgid()` here does do I/O
+    /// under this lock (a `tcgetpgrp` through `pty::RealLauncher`'s own
+    /// `Mutex`-guarded `master`), cheap and never blocking on anything
+    /// else this lock could ever be held across. Lock order is always
+    /// this `RunGate`'s own `state` first, then `master`'s; the only
+    /// other taker of `master`'s lock is `resize`, which never takes
+    /// any lock of its own in turn, so there is no cycle.
+    /// `close_and_dispatch` (`closing-an-idle-pane/02`) calls this
+    /// while already holding `Runtime`'s own state lock, so the chain
+    /// is always `Runtime`'s lock, then this one, then `master`'s,
+    /// each acquired and dropped in turn, never nested the other way.
+    fn has_foreground_job(&self) -> bool {
+        let state = self.lock();
+        let (Some(pid), Some(foreground_pgid)) = (state.pid, &state.foreground_pgid) else {
+            return true;
+        };
+        foreground_pgid() != Some(pid as i32)
     }
 
     /// Signals `sig` to the current run's own pid, if `generation` is
@@ -238,9 +295,20 @@ impl GateState {
     /// [`spawn_relay`]'s own reap loop needs to call this from *inside*
     /// a critical section it is already holding for `child.try_wait()`,
     /// not acquire a second one.
+    ///
+    /// Also clears `foreground_pgid` (`closing-an-idle-pane/01`, review
+    /// finding): this run's own `Arc` clone of `master` lives inside
+    /// that closure, and on `main` today `master` was owned solely by
+    /// the `resize` closure inside `Running`, dropped the moment
+    /// `current.take()` runs on `PaneCommand::Exited` - i.e. at program
+    /// exit, not at pane close. Leaving `foreground_pgid` set here would
+    /// keep that `Arc` (and the pty master, and its `Mutex`) alive past
+    /// that point, outliving a run it used to die with, until the next
+    /// `begin_run` overwrites it or the whole `PaneHandle` drops.
     fn clear_if_current(&mut self, generation: u64) {
         if self.generation == generation {
             self.pid = None;
+            self.foreground_pgid = None;
         }
     }
 }
@@ -394,6 +462,22 @@ enum PaneCommand {
         scrollback: bool,
         /// Where the rendered text (or an engine failure) is sent back.
         reply: Sender<Result<String, Error>>,
+    },
+    /// Reads a page of rows by absolute identity, back through this reply
+    /// channel (this intent's own task 04, `pane.page`) - the same shape
+    /// as [`PaneCommand::Capture`], but answered with `Terminal::page`'s
+    /// own typed result directly, rather than rendered to text: handled
+    /// unconditionally, the same as [`PaneCommand::Capture`] and for the
+    /// same reason (doc-2 section 6: a pane's screen and scrollback stay
+    /// readable after its program ends). Read-only: never arms
+    /// [`maybe_arm_tick`]'s own periodic wake-up.
+    Page {
+        /// The first row wanted, by its own absolute identity.
+        first: RowId,
+        /// How many rows to fetch from there.
+        max_rows: u16,
+        /// Where the page (or an engine failure) is sent back.
+        reply: Sender<Result<Page, Error>>,
     },
     /// Resume with a freshly spawned program (a restart): the pieces
     /// [`SpawnedProgram`] splits apart, already spawned on the caller's
@@ -645,6 +729,17 @@ impl PaneHandle {
         CaptureSender(self.commands.clone())
     }
 
+    /// A cheap, cloneable handle onto just this pane's own command
+    /// channel, for `pane.page` (this intent's own task 04) - the same
+    /// reason and shape [`PaneHandle::capture_sender`] exists: a caller
+    /// clones this out from under `Runtime`'s state lock, drops the lock,
+    /// then calls [`PageSender::page`] unlocked, so a pane whose worker is
+    /// busy delays only its own page request, never every other request
+    /// on the server.
+    pub(crate) fn page_sender(&self) -> PageSender {
+        PageSender(self.commands.clone())
+    }
+
     /// Hands an already-registered attachment the `Outbound` it sends
     /// updates to (TASK-1.47) - see [`PaneCommand::Arm`]'s own doc for the
     /// ordering rule this is the second half of. `pub(crate)`, not `pub`:
@@ -719,7 +814,9 @@ impl PaneHandle {
         // is what stops a *stale* run's relay thread from ever clobbering
         // this new one (`RunGate`'s own doc; TASK-1.78's review, finding
         // 1's own nit).
-        let generation = self.gate.begin_run(spawned.child.process_id());
+        let generation = self
+            .gate
+            .begin_run(spawned.child.process_id(), spawned.foreground_pgid);
         let relay_handle = spawn_relay(
             spawned.reader,
             spawned.child,
@@ -788,6 +885,28 @@ impl PaneHandle {
     /// straggler (the review's finding 1).
     pub(crate) fn await_exit(&self, timeout: Duration) -> bool {
         self.gate.await_dead(timeout)
+    }
+
+    /// Whether this pane's current run still has a foreground job
+    /// (`closing-an-idle-pane/01`): through [`RunGate::has_foreground_job`],
+    /// never through `commands`, for the same reason
+    /// [`PaneHandle::signal_hangup`] is - a pane whose worker is busy
+    /// (a flooding run's own `PtyBytes` backlog) must never stall this,
+    /// or anything else, behind it. This task wires no production caller
+    /// yet - `closing-an-idle-pane/02` moves the close refusal here - so
+    /// the dead-code lint is suppressed only in the build where it would
+    /// actually fire: the plain lib build has no caller at all, but this
+    /// method's own unit tests (below) call it, so the test build needs
+    /// no suppression.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into Runtime::close_and_dispatch by closing-an-idle-pane/02"
+        )
+    )]
+    pub(crate) fn has_foreground_job(&self) -> bool {
+        self.gate.has_foreground_job()
     }
 
     /// Tells the worker thread its current run has ended and waits for
@@ -909,6 +1028,45 @@ impl CaptureSender {
     }
 }
 
+/// A cheap, cloneable handle onto one pane's own command channel (this
+/// intent's own task 04) - see [`PaneHandle::page_sender`]'s own doc for
+/// why this exists. Bounded the same way [`CaptureSender::capture`] is: a
+/// worker that stays busy past [`PAGE_TIMEOUT`] answers [`Error::Timeout`]
+/// rather than stalling the caller forever.
+#[derive(Clone)]
+pub(crate) struct PageSender(Sender<PaneCommand>);
+
+impl PageSender {
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneGone`] if the pane's worker thread is no
+    /// longer there, [`Error::Timeout`] if it did not answer within
+    /// `timeout`, or whatever the terminal itself failed with.
+    pub(crate) fn page(
+        &self,
+        first: RowId,
+        max_rows: u16,
+        timeout: Duration,
+    ) -> Result<Page, Error> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.0
+            .send(PaneCommand::Page {
+                first,
+                max_rows,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::PaneGone)?;
+        reply_rx
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                // Same busy-vs-gone distinction `CaptureSender::capture`'s
+                // own identical match gives.
+                RecvTimeoutError::Timeout => Error::Timeout,
+                RecvTimeoutError::Disconnected => Error::PaneGone,
+            })?
+    }
+}
+
 /// Renders a pane's terminal to plain text (TASK-1.139, `pane.capture`):
 /// the current screen alone, or - with `scrollback` - one
 /// [`Terminal::page`] call spanning scrollback and the active area
@@ -987,7 +1145,7 @@ pub fn start(
     // same `Arc`) even exists - TASK-1.78 §1, and `RunGate`'s own doc for
     // the review fix this and `spawn_relay`'s own reaping loop are.
     let gate = Arc::new(RunGate::new());
-    let generation = gate.begin_run(spawned.child.process_id());
+    let generation = gate.begin_run(spawned.child.process_id(), spawned.foreground_pgid);
     let relay_handle = spawn_relay(
         spawned.reader,
         spawned.child,
@@ -1132,6 +1290,13 @@ fn worker_loop(
             }
             PaneCommand::Capture { scrollback, reply } => {
                 let _ = reply.send(render_capture(&mut terminal, scrollback));
+            }
+            PaneCommand::Page {
+                first,
+                max_rows,
+                reply,
+            } => {
+                let _ = reply.send(terminal.page(first, max_rows).map_err(Error::from));
             }
             PaneCommand::Resume {
                 writer,
@@ -1812,7 +1977,7 @@ mod tests {
         let pid = spawned.child.process_id().unwrap();
         let (tx, rx) = mpsc::channel::<PaneCommand>();
         let gate = std::sync::Arc::new(super::RunGate::new());
-        let generation = gate.begin_run(spawned.child.process_id());
+        let generation = gate.begin_run(spawned.child.process_id(), spawned.foreground_pgid);
 
         let relay = spawn_relay(spawned.reader, spawned.child, tx, gate, generation);
         drop(rx); // the pane's worker is "gone" before the program ends
@@ -1879,8 +2044,8 @@ mod tests {
     #[test]
     fn a_stale_generations_own_mark_dead_never_clobbers_a_newer_run() {
         let gate = super::RunGate::new();
-        let old_generation = gate.begin_run(Some(100));
-        let new_generation = gate.begin_run(Some(200));
+        let old_generation = gate.begin_run(Some(100), Box::new(|| None));
+        let new_generation = gate.begin_run(Some(200), Box::new(|| None));
         assert_ne!(old_generation, new_generation);
 
         // The exact shared method `spawn_relay`'s own reap loop calls,
@@ -1897,6 +2062,39 @@ mod tests {
             Some(200),
             "a stale generation's own mark-dead must never clobber a \
              newer run's live pid"
+        );
+    }
+
+    /// `clear_if_current` clears `foreground_pgid` alongside `pid`
+    /// (`closing-an-idle-pane/01` review finding): this run's own `Arc`
+    /// clone of `master` lives inside that closure, and must not
+    /// outlive the run it belongs to any more than `pid` does - on
+    /// `main` before this fix, `master` was owned solely by the
+    /// `resize` closure inside `Running`, dropped at the same moment
+    /// `pid` is cleared here (program exit); leaving `foreground_pgid`
+    /// set would keep that `Arc` (and the pty master) alive past that
+    /// point instead.
+    #[test]
+    fn clear_if_current_also_drops_the_runs_own_foreground_pgid_reader() {
+        let gate = super::RunGate::new();
+        let generation = gate.begin_run(Some(100), Box::new(|| Some(100)));
+        assert!(
+            gate.lock().foreground_pgid.is_some(),
+            "begin_run must record the closure before this test clears it"
+        );
+
+        gate.lock().clear_if_current(generation);
+
+        assert!(
+            gate.lock().pid.is_none(),
+            "pid must be cleared, the existing behaviour this test does \
+             not change"
+        );
+        assert!(
+            gate.lock().foreground_pgid.is_none(),
+            "the run's own foreground_pgid reader - and the Arc clone of \
+             master it holds - must be dropped at the same moment pid is, \
+             not kept alive until the next begin_run or the pane's own drop"
         );
     }
 
@@ -2302,6 +2500,246 @@ mod ending_tests {
              was unaffected by - otherwise this test is not proving the \
              two mechanisms differ at all"
         );
+    }
+}
+
+/// `PaneHandle::has_foreground_job` (`closing-an-idle-pane/01`), through a
+/// real `/bin/zsh` - never this crate's shared `/bin/sh` test helpers,
+/// whose behaviour here (whether a non-interactive `sh` even turns job
+/// control on) is exactly what the spec's design left unconfirmed; `zsh`
+/// bare-invoked into a fresh pty is the shell the spec's own design
+/// confirmed has job control on. This task wires no production caller of
+/// `has_foreground_job` yet - these tests prove the mechanism in
+/// isolation, through `PaneHandle`'s real public method, the same
+/// "through the public handle" shape `ending_tests` already uses.
+#[cfg(test)]
+mod foreground_job_tests {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::start;
+    use crate::pty::{LaunchSpec, RealLauncher};
+
+    /// Bounded, never a bare wait - the same reasoning every other real-
+    /// process wait in this crate gives.
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A tiny `attach_tick` for every `start` in this module - none of
+    /// these tests attach to a pane.
+    const TEST_TICK: Duration = Duration::from_millis(1);
+
+    fn real_zsh_spec() -> LaunchSpec {
+        LaunchSpec {
+            // Bare-invoked, no `-i`/`-l` (exactly as `Runtime::launch_spec`
+            // starts a shell pane today: `argv: vec![self.login.argv0.
+            // clone()]`) - the spec's own confirmation that job control is
+            // on the moment a shell starts (`setsid()` then `TIOCSCTTY` in
+            // `portable-pty`'s own `spawn_command`) was run against exactly
+            // this invocation shape, never an interactive or login one.
+            argv: vec!["/bin/zsh".to_string()],
+            cwd: std::env::temp_dir().to_str().unwrap().to_string(),
+            // A working `PATH` is required (TASK-1.87): `RealLauncher::
+            // spawn`'s own `.env_clear()` means an empty `env` cannot
+            // resolve anything `sleep` needs either - this test's own
+            // ambient `PATH` is fine to read here (a test, not production
+            // code).
+            env: vec![(
+                std::ffi::OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            )],
+            size: (80, 24),
+        }
+    }
+
+    /// Polls `screen_text` until it contains `needle`. This only bounds
+    /// "the bytes `send_input` wrote have reached the pty" - confirmed
+    /// directly, by a probe run and discarded: the line it matches is
+    /// the tty's own line discipline echo of the *input*, which lands
+    /// before the shell has actually run anything at all. Waiting out
+    /// the real transition is `wait_for_foreground_job`'s own bounded
+    /// poll, below, not this one.
+    fn wait_for_screen_text(handle: &super::PaneHandle, needle: &str, what: &str) {
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        loop {
+            let screen = handle.snapshot().expect("the worker thread is still there");
+            if super::render_rows(screen.rows).contains(needle) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Polls `handle.has_foreground_job()` until it answers `expected` -
+    /// the same bounded-poll shape `signal_kill_ends_a_program_that_traps_
+    /// the_polite_signal` (`ending_tests`) already uses for a real
+    /// process's own state, rather than asserting once against whatever
+    /// the very first read happens to catch.
+    fn wait_for_foreground_job(handle: &super::PaneHandle, expected: bool, what: &str) {
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        loop {
+            if handle.has_foreground_job() == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// An idle shell, freshly started, has no foreground job: the shell
+    /// itself owns the pty's foreground process group the moment it
+    /// starts (the spec's own confirmation of `portable-pty`'s
+    /// `setsid()`+`TIOCSCTTY`), so this never needs to wait out a real
+    /// race - but still polls, not asserts once, against the one race
+    /// the design itself names (area of concern C2): a read right at
+    /// spawn, before `process_group_leader` can answer at all yet.
+    #[test]
+    fn an_idle_shell_has_no_foreground_job() {
+        let (events_tx, _events_rx) = mpsc::channel();
+        let handle = start(
+            real_zsh_spec(),
+            steg_sdk::PaneId::from_raw(100),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            TEST_TICK,
+        )
+        .unwrap();
+
+        wait_for_foreground_job(
+            &handle,
+            false,
+            "a freshly started, idle shell never reported having no foreground job",
+        );
+
+        handle.signal_kill();
+        handle.shutdown();
+    }
+
+    /// A shell sent `sleep 10\n` (no `&`) through the handle's own input
+    /// path answers `true` once the command has actually started.
+    /// `sleep 10`, not the design's own `sleep 100`: long enough that
+    /// this machine being busy with other work cannot make the sleep
+    /// finish on its own before the bounded poll below ever reads
+    /// `true` (the one real flake risk here), short enough that a job
+    /// this call cannot actually end (below) is not left running for
+    /// long. `PaneHandle::signal_kill` signals the *shell's own*
+    /// process group, which an interactive `zsh`'s own job control
+    /// gives this job a *different* one - confirmed directly, by a
+    /// probe run and discarded, not assumed - so this cannot reliably
+    /// end the sleep itself, only the shell; the short duration is
+    /// this test's only real cleanup.
+    #[test]
+    fn a_foreground_job_reports_true() {
+        let (events_tx, _events_rx) = mpsc::channel();
+        let handle = start(
+            real_zsh_spec(),
+            steg_sdk::PaneId::from_raw(101),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            TEST_TICK,
+        )
+        .unwrap();
+        wait_for_foreground_job(
+            &handle,
+            false,
+            "the shell never settled idle before this test's own input",
+        );
+
+        handle.send_input(b"sleep 10\n".to_vec()).unwrap();
+        wait_for_screen_text(
+            &handle,
+            "sleep 10",
+            "the shell never echoed the submitted line",
+        );
+
+        wait_for_foreground_job(
+            &handle,
+            true,
+            "a foreground sleep was never reported as a foreground job",
+        );
+
+        handle.signal_kill();
+        handle.shutdown();
+    }
+
+    /// The same shape, but the shell's own foreground `sleep` is let run
+    /// to its own natural end rather than signalled - R1's "a job
+    /// ended" case, and a genuine `true`-then-`false` transition on one
+    /// handle, not a `false` read that was never preceded by a `true`
+    /// one. `sleep 2`, short on purpose: this is the one test in this
+    /// module that actually waits out a real process ending, so nothing
+    /// is gained by a longer one.
+    #[test]
+    fn a_foreground_job_that_ends_naturally_returns_to_no_foreground_job() {
+        let (events_tx, _events_rx) = mpsc::channel();
+        let handle = start(
+            real_zsh_spec(),
+            steg_sdk::PaneId::from_raw(102),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            TEST_TICK,
+        )
+        .unwrap();
+
+        handle.send_input(b"sleep 2\n".to_vec()).unwrap();
+        wait_for_screen_text(
+            &handle,
+            "sleep 2",
+            "the shell never echoed the submitted line",
+        );
+
+        wait_for_foreground_job(
+            &handle,
+            true,
+            "the foreground sleep was never reported as a foreground job",
+        );
+        wait_for_foreground_job(
+            &handle,
+            false,
+            "the shell never regained the pty's foreground process group \
+             once its own sleep ended",
+        );
+
+        handle.shutdown();
+    }
+
+    /// Once the pane's own program has actually exited - the shell
+    /// itself, not merely a job inside it ending - `has_foreground_job`
+    /// answers `true`, the conservative read (area of concern C2):
+    /// `GateState::clear_if_current` clears both `pid` and
+    /// `foreground_pgid` on exit (the review finding this task's own
+    /// pull request fixed), so neither is `Some`, and `None` either way
+    /// counts as "something is running." Doc-15 R97 already closes a
+    /// shell pane the instant its own shell exits, before any `pane
+    /// close` could ever reach this method on a dead run - this test
+    /// is about `has_foreground_job`'s own correctness in isolation,
+    /// not a path anything in this crate's own dispatch takes today.
+    #[test]
+    fn a_shell_that_has_exited_answers_true_the_conservative_read() {
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(
+            real_zsh_spec(),
+            steg_sdk::PaneId::from_raw(103),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            TEST_TICK,
+        )
+        .unwrap();
+
+        handle.send_input(b"exit\n".to_vec()).unwrap();
+        events_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("the shell's own exit, within the bound");
+
+        assert!(
+            handle.has_foreground_job(),
+            "an ended run must answer true, the conservative read - never \
+             false, which would wrongly suggest nothing is running when \
+             in fact the whole pane's program has gone"
+        );
+
+        handle.shutdown();
     }
 }
 
@@ -2832,7 +3270,7 @@ mod attach_tests {
     ///
     /// Control: reverting `run_tick`'s own `needs_size_catch_up` to a
     /// bare `false` (ignoring `size_stale` entirely) makes this test fail
-    /// - recorded through `asdlc record-check`, both ways.
+    /// - recorded as a pair of pull request comments, both ways.
     #[test]
     fn a_stale_recorded_size_gets_a_fresh_screen_even_with_nothing_else_to_report() {
         let mut terminal = Terminal::new(10, 2, 100).unwrap();

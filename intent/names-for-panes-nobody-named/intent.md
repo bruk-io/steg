@@ -12,6 +12,8 @@ On 2026-12-20, Bruk first asked for a shorter way to type an id: "the other thin
 
 He then asked for something broader: "I think we also need to be able to generate some sort of human label for unnamed panes. Think about how docker and docker compose work for container naming when none are given. Also when you are trying to stop a container, you often dont need the entire id - i think it will assume the pattern of the id is what you are trying to match on when given like 3 chars. not sure if i am making sense". He also asked, of the id scheme itself: "is there a reason we went with hex vs a uuid?"
 
+He also finds the target's written form hard to read: "i find the / format hard to read.. can we use a scheme path? something with steg://". A target written as `session/tab/pane` is hard for him to read, and he asks whether a URL-like form beginning `steg://` could be used instead.
+
 Checking the product spec and the code turned up context for these questions, recorded here, not as the problem itself and not as a solution:
 
 - The product spec already defines a short way to type a target. `docs/spec/doc-2 - Spec-CLI.md` section 4, and doc-15 R10: each part of a target is a full identifier, a label, a position (1, 2, ...), or the last four or more characters of an identifier, tried in that order. Checked on a running server: positions work today (`steg pane show 1/1/1` resolves session 1, tab 1, pane 1). So part of what Bruk asked for already exists; he did not know it did.
@@ -26,6 +28,7 @@ Checking the product spec and the code turned up context for these questions, re
 - A person can discover, from the CLI's help or from an error message, that a position and a label are already a shorter way to type a target than the full id.
 - Typing part of an identifier, as R10's suffix rule intends, reliably picks out exactly one thing when it should, rather than being silently read as a position; when a target matches more than one thing it is refused, naming the candidates.
 - The full id and a label a person chose keep working exactly as they do today.
+- A person reading a written target can tell which part is the session, which the tab and which the pane.
 
 ## Affected users and systems
 
@@ -61,3 +64,19 @@ Steg's ids are sequential and zero-padded, so every id sharing a counter shares 
 ### Q7: What happens when a person's own label equals a generated name, or looks like an id or a position?
 
 ### Q8: Does a script get a stable, fixed-shape form to depend on, given `--quiet` prints ids today?
+
+### Q9: Does a `steg://` form replace the `session/tab/pane` path, or is it accepted alongside it?
+
+### Q10: Is the real difficulty the `/` separator, or that three bare numbers look alike once written down?
+
+A `steg://` form would still need to separate its session, tab and pane parts somehow, most likely still with `/`. Whether that leaves the problem unchanged, or whether `steg://` itself (as a visual cue that this is a target) is what Bruk is after, is the orchestrator's reading, not confirmed by him.
+
+### Q11: What should the spec weigh as alternatives for telling a target's parts apart?
+
+Candidates raised in this intent, none decided and none Bruk's own: tmux's `session:tab.pane` form, parts that say what they are (such as `s1/t2/p3`, or ids that carry their own kind), and generated names (this intent's other item) making bare numbers rare enough that the problem matters less, are all raised by the orchestrator, not by Bruk.
+
+### Q12: Should a `steg://` form leave room for a host?
+
+M3 is remote and shared (doc-1 section 6); a scheme form decided now might need to carry a host later.
+
+### Q13: Does the existing grammar (doc-2 section 4) stay as an accepted form for scripts that already depend on it, or does it get migrated deliberately?

@@ -440,11 +440,18 @@ impl Pane {
 
     /// Sets or clears this pane's label.
     ///
+    /// `pub(crate)`, not `pub` (R7): `Tree::set_pane_label` is the one
+    /// place outside this struct that may set a pane's label, since it is
+    /// also the one place the collision check runs - every dispatch path
+    /// (`set`, `unset`, `split`) now calls that instead, so the compiler,
+    /// not a convention, stops a future one from skipping the check
+    /// (`rust.md`: "reach for `pub(crate)` before `pub`").
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidLabel`] if `label` contains `/`, or is made
     /// only of digits (doc-2 section 4).
-    pub fn set_label(&mut self, label: Option<String>) -> Result<(), Error> {
+    pub(crate) fn set_label(&mut self, label: Option<String>) -> Result<(), Error> {
         self.label = label::validate(label)?;
         Ok(())
     }

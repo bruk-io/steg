@@ -5,7 +5,7 @@ use steg_sdk::{ApiError, Direction, PaneKind, PaneRecord, Program, ProgramStatus
 
 use super::outcome::Outcome;
 use super::{
-    Context, bad_request, find_tab, map_kernel_error, not_implemented_yet, pane_mut, param_bool,
+    Context, bad_request, find_tab, map_kernel_error, not_implemented_yet, param_bool,
     param_present, param_str, resolve_pane_str, target_pane, target_tab,
 };
 
@@ -201,15 +201,15 @@ fn split(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
         .map_err(map_kernel_error)?;
 
     if let Some(label) = param_str(request, "label") {
-        let labelled = pane_mut(tree, new_pane).and_then(|pane| {
-            pane.set_label(Some(label.to_string()))
-                .map_err(map_kernel_error)
-        });
+        let labelled = tree
+            .set_pane_label(new_pane, Some(label.to_string()))
+            .map_err(map_kernel_error);
         if let Err(error) = labelled {
-            // A rejected label (doc-2 section 4: contains `/`, or is all
-            // digits) must not leave the split half-done - the pane this
-            // call minted is closed again, and the tab's current pane
-            // restored to what it was before the split, so the caller's
+            // A rejected label (doc-2 section 4: the widened bans in
+            // `label.rs`, or a collision with another pane's current name,
+            // R7) must not leave the split half-done - the pane this call
+            // minted is closed again, and the tab's current pane restored
+            // to what it was before the split, so the caller's
             // `BadRequest` is paired with a tree that looks exactly as it
             // did before this call, not with a pane nobody asked to keep.
             tree.close_pane(new_pane)

@@ -382,6 +382,44 @@ fn pane_split_with_an_invalid_label_leaves_the_tree_exactly_as_it_was() {
 }
 
 #[test]
+fn pane_split_with_a_label_colliding_with_another_panes_name_leaves_the_tree_exactly_as_it_was() {
+    let (mut tree, context, api) = fresh();
+    tree.set_pane_label(context.default_pane.unwrap(), Some("logs".to_string()))
+        .unwrap();
+    let before = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap()
+        .clone();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.split",
+            vec![("direction", json!("right")), ("label", json!("logs"))],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    let after = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap();
+    assert_eq!(
+        after, &before,
+        "a label collision must not leave the split half-done - the same rollback \
+         already proven for today's shape-only refusal above: the new pane is gone \
+         and the tab's current pane is restored"
+    );
+}
+
+#[test]
 fn pane_split_with_a_program_mints_a_pane_but_does_not_start_it() {
     // TASK-1.76: `dispatch` stays I/O-free and does not call
     // `Tree::start_program` itself - that is `Runtime`'s own job, right

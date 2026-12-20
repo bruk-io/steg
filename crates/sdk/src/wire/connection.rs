@@ -559,6 +559,7 @@ mod tests {
                     value: ValueKind::Text,
                     required: true,
                     summary: String::new(),
+                    off_summary: None,
                 }],
                 returns: Returns::Text,
                 follows: Follows::Nothing,

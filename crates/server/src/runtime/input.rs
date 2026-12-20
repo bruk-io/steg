@@ -4,13 +4,13 @@ use std::time::Instant;
 
 use steg_kernel::{Moment, SizeChanged};
 use steg_sdk::{
-    ApiError, ClientId, Description, ErrorCode, PaneId, Request, Response, Size, validate,
+    ApiError, ClientId, Description, ErrorCode, PaneId, Request, Response, RowId, Size, validate,
 };
 
 use super::attach::map_pane_error;
 use super::{Runtime, State};
 use crate::dispatch::{self, Context};
-use crate::pane::CAPTURE_TIMEOUT;
+use crate::pane::{CAPTURE_TIMEOUT, PAGE_TIMEOUT};
 
 impl Runtime {
     /// `pane.send` (TASK-1.90, AC #1): validates and resolves the target
@@ -160,6 +160,85 @@ impl Runtime {
 
         match capture_sender.capture(scrollback, CAPTURE_TIMEOUT) {
             Ok(text) => Response::Ok(serde_json::Value::String(text)),
+            Err(error) => Response::Error(map_pane_error(error)),
+        }
+    }
+}
+
+impl Runtime {
+    /// `pane.page` (this intent's own task 04): validates and resolves the
+    /// target through `dispatch::dispatch_raw`'s own pure, I/O-free arm
+    /// (`dispatch::pane::page` - target resolution only), clones the
+    /// target's own `PageSender` under the same lock, then releases the
+    /// lock before reading the terminal on the pane's own worker thread -
+    /// the exact hand-off shape [`Runtime::capture_and_dispatch`] already
+    /// uses, bounded the same way (`PAGE_TIMEOUT`, which is `CAPTURE_
+    /// TIMEOUT`'s own value - see its doc for why).
+    pub(super) fn page_and_dispatch(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+    ) -> Response {
+        let (page_sender, first, max_rows) = {
+            let mut state = self.lock();
+            let outcome = {
+                let state: &mut State = &mut state;
+                let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+                dispatch::dispatch_raw(
+                    &mut state.tree,
+                    &mut state.settings,
+                    description,
+                    context,
+                    request,
+                    now,
+                )
+            };
+            if let Err(error) = outcome {
+                return Response::Error(error);
+            }
+
+            // Re-resolves the same target `dispatch_raw` just validated,
+            // still under the one lock it used - the same reasoning
+            // `capture_and_dispatch`'s own identical comment gives.
+            let Ok(pane) = dispatch::target_pane(&state.tree, context, request) else {
+                // Never in practice: see `capture_and_dispatch`'s own
+                // identical comment.
+                return Response::Ok(serde_json::Value::Null);
+            };
+            let Some(handle) = state.panes.get(&pane) else {
+                // Every pane in the tree has a worker, started in the same
+                // step it was minted - never in practice, the same
+                // defensive reasoning `capture_and_dispatch`'s own
+                // identical check gives.
+                return Response::Error(ApiError::new(
+                    ErrorCode::NoSuchTarget,
+                    "this pane has no running worker to page",
+                ));
+            };
+
+            // `validate`, inside `dispatch_raw` above, already confirmed
+            // `epoch`/`offset`/`rows` are present and each an integer (the
+            // description's own `pane.page` marks all three required), so
+            // these three reads cannot find any of them missing. A value
+            // that does not fit the field it becomes (negative, or too
+            // large for `rows`' own `u16`) is read as the smallest safe
+            // answer, `0` - never an invented large one - rather than
+            // refusing a request `validate` already accepted.
+            let epoch = dispatch::param_i64(request, "epoch").unwrap_or_default();
+            let offset = dispatch::param_i64(request, "offset").unwrap_or_default();
+            let rows = dispatch::param_i64(request, "rows").unwrap_or_default();
+            let first = RowId {
+                epoch: u64::try_from(epoch).unwrap_or(0),
+                offset: u64::try_from(offset).unwrap_or(0),
+            };
+            let max_rows = u16::try_from(rows).unwrap_or(0);
+
+            (handle.page_sender(), first, max_rows)
+        };
+
+        match page_sender.page(first, max_rows, PAGE_TIMEOUT) {
+            Ok(page) => Response::Ok(serde_json::to_value(page).expect("a Page always serialises")),
             Err(error) => Response::Error(map_pane_error(error)),
         }
     }

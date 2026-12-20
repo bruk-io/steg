@@ -38,8 +38,8 @@ zig := `mise which zig 2>/dev/null || true`
 default:
     @just --list
 
-# what a change must pass before it is called done: format, lint, boundaries, licences, the affected tests, every package alone, the tools' own tests, the architecture model, this file's own recipe names, the design's data file against the saved pages, and steg-ui's levels and named values (doc-17 R119, R120, R121, R122, R123)
-check: check-fmt lint check-boundaries check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
+# what a change must pass before it is called done: format, lint, boundaries, licences, the affected tests, every package alone, the tools' own tests, the architecture model, this file's own recipe names, the design's data file against the saved pages, steg-ui's levels and named values (doc-17 R119, R120, R121, R122, R123), and that the shipped app never carries GPUI's test-support feature (doc-16 R12)
+check: check-fmt lint check-boundaries check-shipped-features check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
 
 # Seeds Zig's own package cache (`ZIG_GLOBAL_CACHE_DIR`, .cargo/config.toml) from the
 # committed, read-only tarballs in third_party/ghostty-vt-zig-deps/p/, so a real build never
@@ -181,6 +181,10 @@ deny:
 # refuse a crate dependency that crosses the boundaries in .claude/rules/architecture.md (boundaries.toml)
 check-boundaries:
     @if [ "{{rust}}" = no ]; then echo "skip    boundaries: no Rust workspace yet"; else {{quiet}} "boundaries" -- uv run --quiet --project tools steg-boundaries; fi
+
+# refuse a declared steg-app/steg-ui dependency edge that carries GPUI's test-support feature on anything but [dev-dependencies] (doc-16 R12)
+check-shipped-features:
+    @if [ "{{rust}}" = no ]; then echo "skip    shipped features: no Rust workspace yet"; else {{quiet}} "shipped features" -- uv run --quiet --project tools steg-shipped-features; fi
 
 # write crates/ui/src/foundations/generated.rs from crates/ui/design/foundations.json (doc-17 R121), then format it - run this, then commit, whenever the data file changes
 generate-foundations:

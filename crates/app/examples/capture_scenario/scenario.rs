@@ -23,6 +23,31 @@ pub struct Scenario {
     pub steps: Vec<Step>,
 }
 
+/// How a scenario's own author says a [`Step::Key`]'s effect is to be confirmed before the
+/// sampler captures it (TASK-1.161) - named explicitly, by the scenario itself, never
+/// guessed by the tool from the key's own name.
+pub enum Confirm {
+    /// The common case (an echoed arrow, a key that moves the cursor): the sampler waits,
+    /// bounded (R6), for the harness's own second connection to see the server send a new
+    /// pane-wide sequence number, *and* for `AppWindow`'s own model - fed by its own,
+    /// separate connection - to report having applied an update at or past that same
+    /// sequence number, before it captures anything. Never a fixed sleep, and never a
+    /// capture gated on elapsed time alone (the finding this replaces, named on this task's
+    /// own pull request).
+    SeqAdvances,
+    /// This key's own point is that it produces no pane output at all
+    /// (`echoed-keys.toml`'s own first step, a backspace on an empty line, erasing nothing
+    /// by design) - there is nothing to wait for on the harness's own connection, so the
+    /// sampler captures as soon as gpui's own executor has run once (this key's *own*
+    /// immediate, synchronous effect, `AppWindow::on_key_down`'s `show_whole`/`cx.notify()`,
+    /// which never touches the pane at all). The claim itself - that nothing arrives - is
+    /// checked separately, over the `Step::Wait` [`Scenario::load`] requires to follow a
+    /// step confirmed this way: if the model's own sequence number has moved by the end of
+    /// that wait, the run fails, naming this step, rather than silently keeping a still that
+    /// contradicts the scenario's own data.
+    NoOutput,
+}
+
 /// One step of a scenario's scripted timeline.
 pub enum Step {
     /// A keystroke, in [`gpui::Keystroke::parse_with_os`]'s own syntax (e.g. `"left"`,
@@ -31,16 +56,10 @@ pub enum Step {
     /// injection, R1).
     Key {
         key: String,
-        /// Whether the sampler should expect this key to produce real pane output it can
-        /// wait on (R6) - true for almost every key (an echoed arrow, a typed character),
-        /// but a scenario can set this `false` for a key whose own point is that it
-        /// produces *no* pane output at all (`echoed-keys.toml`'s own first step, a
-        /// backspace on an empty line, erasing nothing by design). When `false`, the
-        /// sampler never waits for a pane event that was never going to arrive - it takes
-        /// exactly one sample, after letting gpui's own executor run once, so this key's
-        /// *own* immediate effect (`AppWindow::on_key_down`'s `show_whole`/`cx.notify()`,
-        /// which happens synchronously on every key, independent of the pane) still shows.
-        expect_pane_output: bool,
+        /// How this key's own effect is confirmed before it is captured ([`Confirm`]'s own
+        /// doc) - almost always [`Confirm::SeqAdvances`]; a scenario opts a key *out* with
+        /// [`Confirm::NoOutput`] explicitly, never the other way round.
+        confirm: Confirm,
     },
     /// A quiet wait: nothing sent, for this long on the scenario's own clock - sampled at
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
@@ -72,7 +91,7 @@ struct RawFile {
     step: Vec<RawStep>,
 }
 
-/// One `[[step]]` table: `key = "..."` (optionally with `expect_pane_output = false`),
+/// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
 /// `wait_ms = ...`, or `text = "..."` - exactly one of the three, never more than one and
 /// never none - `untagged` picks the matching shape by which field is present, so a scenario
 /// author's mistake (two, or neither) is a parse error naming the step, not a silently wrong
@@ -82,8 +101,8 @@ struct RawFile {
 enum RawStep {
     Key {
         key: String,
-        #[serde(default = "default_expect_pane_output")]
-        expect_pane_output: bool,
+        #[serde(default)]
+        confirm: RawConfirm,
     },
     Wait {
         wait_ms: u64,
@@ -93,11 +112,15 @@ enum RawStep {
     },
 }
 
-/// Almost every key does produce real pane output - a scenario opts a key *out* of the
-/// wait explicitly, never the other way round, so the common case needs no extra line in
-/// the TOML.
-fn default_expect_pane_output() -> bool {
-    true
+/// `confirm`'s own two spellings in the TOML ([`Confirm`]'s own doc) - almost every key
+/// leaves this out, which is why [`Default`] picks the common case rather than requiring it
+/// on every `[[step]]`.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+enum RawConfirm {
+    #[default]
+    SeqAdvances,
+    NoOutput,
 }
 
 /// R5's own stated default.
@@ -135,16 +158,16 @@ impl Scenario {
             !raw.step.is_empty(),
             "scenario {path:?} names no steps at all"
         );
-        let steps = raw
+        let steps: Vec<Step> = raw
             .step
             .into_iter()
             .map(|step| match step {
-                RawStep::Key {
+                RawStep::Key { key, confirm } => Step::Key {
                     key,
-                    expect_pane_output,
-                } => Step::Key {
-                    key,
-                    expect_pane_output,
+                    confirm: match confirm {
+                        RawConfirm::SeqAdvances => Confirm::SeqAdvances,
+                        RawConfirm::NoOutput => Confirm::NoOutput,
+                    },
                 },
                 RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
                 RawStep::Type { text } => {
@@ -156,6 +179,26 @@ impl Scenario {
                 }
             })
             .collect();
+        // `Confirm::NoOutput`'s own claim ("this key produces no pane output at all") is
+        // checked at run time over the `Step::Wait` immediately following it (`Confirm`'s
+        // own doc) - enforced here, at load time, so the sampler never has to guess whether
+        // one exists or silently skip the check when it doesn't.
+        for (index, step) in steps.iter().enumerate() {
+            if matches!(
+                step,
+                Step::Key {
+                    confirm: Confirm::NoOutput,
+                    ..
+                }
+            ) {
+                assert!(
+                    matches!(steps.get(index + 1), Some(Step::Wait(_))),
+                    "scenario {path:?}: step {index} is confirmed `no-output`, which needs a \
+                     `Step::Wait` immediately after it to check that claim against - add one, \
+                     or confirm this step `seq-advances` instead"
+                );
+            }
+        }
         Self {
             program: raw.program,
             interval: Duration::from_millis(interval_ms),

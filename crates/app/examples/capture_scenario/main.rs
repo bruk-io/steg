@@ -214,7 +214,7 @@ fn main() {
         gpui_platform::current_headless_renderer,
     );
     let scenario_clock = Rc::new(sampler::ScenarioClock::new());
-    let window: AnyWindowHandle = cx
+    let typed_window = cx
         .open_window(size(px(900.0), px(600.0)), |window, app| {
             app.new(|cx| {
                 AppWindow::new(
@@ -225,21 +225,26 @@ fn main() {
                 )
             })
         })
-        .expect("opening an unshown headless window never touches the screen")
-        .into();
+        .expect("opening an unshown headless window never touches the screen");
+    // `capture_screenshot`/`dispatch_keystroke` take gpui's own type-erased handle;
+    // `AppWindow::last_applied_seq` (`sampler::model_seq`'s own doc) needs the typed one back
+    // - both name the same window, kept as two handles rather than downcasting on every call.
+    let window: AnyWindowHandle = typed_window.into();
 
     let out_dir = workspace_root.join("target/scenarios").join(&name);
 
     let mut drawing = sampler::Drawing {
         cx: &mut cx,
         window,
+        typed_window,
         clock: &scenario_clock,
     };
 
     // Nothing has been seen on the wait connection yet - the attach wait's own first frame
-    // seeds this (`wait.rs`'s own doc on `last_cursor`), and the scripted timeline below
-    // keeps comparing against it rather than starting over at `None`.
-    let mut last_cursor = None;
+    // seeds this (`wait.rs`'s own doc: `0` is never a real `seq`), and the scripted timeline
+    // below keeps comparing against it rather than starting over at `0` as if nothing had
+    // happened yet.
+    let mut last_seq: u64 = 0;
     // Waits (bounded, R6) for `AppWindow`'s own startup thread to attach and declare its
     // size - this run's own connection never declares one itself, so the next real frame
     // on `attached.stream` can only be that (the module doc on `sampler::wait_for_attach`).
@@ -250,7 +255,7 @@ fn main() {
         &mut stream,
         &mut connection,
         attached.stream,
-        &mut last_cursor,
+        &mut last_seq,
         scenario.interval,
     );
 
@@ -263,7 +268,7 @@ fn main() {
         &mut stream,
         &mut connection,
         attached.stream,
-        &mut last_cursor,
+        &mut last_seq,
         &scenario,
         &out_dir,
     );

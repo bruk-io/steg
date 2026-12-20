@@ -22,15 +22,21 @@
 //! caught exactly this way, as a frame that silently failed to reflect its own key, byte
 //! for byte identical to the frame before it, and reproducibly so (not a timing fluke - the
 //! same two-run comparison this scenario's own evidence runs). The real discriminator this
-//! module uses instead: the decoded cursor position itself, compared against what it was
-//! the last time this module looked (`last_cursor`) - a frame whose own cursor has not
-//! actually moved is exactly as uninformative as no frame at all, whatever else it carries.
+//! module uses instead: the pane-wide sequence number itself (`seq`,
+//! `crates/kernel/src/terminal.rs`'s own `tracked_seq`), compared against what it was the
+//! last time this module looked (`last_seq`) - a frame whose own `seq` has not moved past
+//! that is exactly as uninformative as no frame at all, whatever else it carries. `seq` is
+//! pane-wide, not per-attachment (`tracked_seq`'s own doc, confirmed by reading `pane.rs`'s
+//! own `run_tick`), so a value this module sees on its own, independent connection is the
+//! same value `AppWindow`'s own, separate connection will eventually see too - what lets
+//! `sampler.rs`'s own `wait_for_model_seq` wait on that model for this exact number, rather
+//! than merely "some update, at some point" (TASK-1.161).
 
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use steg_sdk::{Connection, Cursor, Incoming, ScreenUpdate};
+use steg_sdk::{Connection, Incoming, ScreenUpdate};
 
 /// A stuck wait fails the scenario loudly within this bound (R3), rather than hanging -
 /// generous enough for a real attach, a real pane and a real server on a loaded machine
@@ -39,13 +45,12 @@ use steg_sdk::{Connection, Cursor, Incoming, ScreenUpdate};
 /// not for a person to wait out by hand.
 pub const WAIT_BOUND: Duration = Duration::from_secs(20);
 
-/// The cursor a decoded update itself carries, if it carries one at all - `Unchanged` and
-/// `Ended` report nothing new (`steg_sdk::screen::ScreenUpdate`'s own doc), so they are
-/// never informative here either way.
-fn cursor_of(update: &ScreenUpdate) -> Option<Cursor> {
+/// The `seq` a decoded update itself carries, if it carries one at all - `Unchanged` and
+/// `Ended` carry none (`steg_sdk::screen::ScreenUpdate`'s own doc), so they are never
+/// informative here either way.
+fn seq_of(update: &ScreenUpdate) -> Option<u64> {
     match update {
-        ScreenUpdate::Full { screen, .. } => Some(screen.cursor),
-        ScreenUpdate::Delta { cursor, .. } => Some(*cursor),
+        ScreenUpdate::Full { seq, .. } | ScreenUpdate::Delta { seq, .. } => Some(*seq),
         ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. } => None,
     }
 }
@@ -59,10 +64,10 @@ fn cursor_of(update: &ScreenUpdate) -> Option<Cursor> {
 const QUIET_WINDOW: Duration = Duration::from_millis(50);
 
 /// Discards every frame for `wanted_stream` arriving over a quiet window of real time
-/// ([`QUIET_WINDOW`]), updating `last_cursor` from whichever of them carries one - called
-/// right before dispatching a key, so the *next* call to [`wait_for_pane_output`] compares
-/// against the cursor this pane was already at, not a stale value from several steps ago, or
-/// from a backlog this call quit draining too early.
+/// ([`QUIET_WINDOW`]), updating `last_seq` from whichever of them carries one - called right
+/// before dispatching a key, so the *next* call to [`wait_for_pane_output`] compares against
+/// the `seq` this pane was already at, not a stale value from several steps ago, or from a
+/// backlog this call quit draining too early.
 ///
 /// Bounded for the same reason every wait in this module is (R3): a pane producing output
 /// faster than this drains it would otherwise loop here without end; one second is generous
@@ -71,7 +76,7 @@ pub fn drain_pending(
     stream: &mut UnixStream,
     connection: &mut Connection,
     wanted_stream: u32,
-    last_cursor: &mut Option<Cursor>,
+    last_seq: &mut u64,
 ) {
     let overall_deadline = Instant::now() + Duration::from_secs(1);
     let mut quiet_since = Instant::now();
@@ -83,8 +88,8 @@ pub fn drain_pending(
             }) if frame_stream == wanted_stream => {
                 let update: ScreenUpdate = serde_json::from_slice(&payload)
                     .expect("a screen update always deserialises (decision-2 section 3)");
-                if let Some(cursor) = cursor_of(&update) {
-                    *last_cursor = Some(cursor);
+                if let Some(seq) = seq_of(&update) {
+                    *last_seq = seq;
                 }
                 quiet_since = Instant::now();
                 continue;
@@ -123,12 +128,13 @@ pub fn drain_pending(
 }
 
 /// Blocks until a real, *new* frame for `wanted_stream` is decoded off `stream` - one whose
-/// own cursor differs from `last_cursor` (or, when `last_cursor` is `None`, the first frame
-/// carrying a cursor at all - the attach wait's own case, where there is nothing yet to
-/// compare against and any real frame confirms the window attached). Updates `last_cursor`
-/// to what it finds before returning, so the caller's next wait compares against this
-/// frame's own cursor, not a stale one (the module doc explains why "any next frame" is not
-/// enough on its own).
+/// own `seq` is past `last_seq` (starting at `0`, the attach wait's own case: nothing yet to
+/// compare against, so any real frame with a `seq` at all confirms the window attached,
+/// `seq`'s own "`0` is never handed out" convention, `crates/kernel/src/terminal.rs`'s own
+/// doc). Updates `last_seq` to what it finds, and returns that same value, so the caller can
+/// both compare its *next* wait against it and hand it to `sampler.rs`'s own
+/// `wait_for_model_seq` - the harness's own proof that the *server* sent this, never proof
+/// that `AppWindow`'s own model has applied it (module doc).
 ///
 /// Calls `on_tick` once for every `interval` of real time spent waiting with nothing yet
 /// decoded - the sampler's own hook to advance the scenario's clock and capture a frame
@@ -151,9 +157,9 @@ pub fn wait_for_pane_output(
     connection: &mut Connection,
     wanted_stream: u32,
     interval: Duration,
-    last_cursor: &mut Option<Cursor>,
+    last_seq: &mut u64,
     mut on_tick: impl FnMut(),
-) {
+) -> u64 {
     let deadline = Instant::now() + WAIT_BOUND;
     loop {
         match connection.poll() {
@@ -163,17 +169,17 @@ pub fn wait_for_pane_output(
             }) if frame_stream == wanted_stream => {
                 let update: ScreenUpdate = serde_json::from_slice(&payload)
                     .expect("a screen update always deserialises (decision-2 section 3)");
-                if let Some(cursor) = cursor_of(&update)
-                    && Some(cursor) != *last_cursor
+                if let Some(seq) = seq_of(&update)
+                    && seq > *last_seq
                 {
-                    *last_cursor = Some(cursor);
-                    return;
+                    *last_seq = seq;
+                    return seq;
                 }
-                // Either carries no cursor at all (`Unchanged`/`Ended`), or the same one
-                // already seen - the pane's own worker tick producing real, decodable
-                // traffic for a reason unrelated to the key this wait is about (the module
-                // doc's own finding). Either way, equally uninformative: keep waiting for a
-                // frame whose own cursor actually differs.
+                // Either carries no `seq` at all (`Unchanged`/`Ended`), or one already seen
+                // - the pane's own worker tick producing real, decodable traffic for a
+                // reason unrelated to the key this wait is about (the module doc's own
+                // finding). Either way, equally uninformative: keep waiting for a frame
+                // whose own `seq` actually moves past `last_seq`.
             }
             Some(_) => {} // some other frame - fine, keep waiting for `wanted_stream`
             None => {

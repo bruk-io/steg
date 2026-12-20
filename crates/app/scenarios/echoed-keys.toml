@@ -74,15 +74,18 @@
 # out, since none ever arrives). `down` first gives `up` somewhere real to move back from.
 program = ["sh", "-c", "stty -echoctl; exec cat"]
 
-# `expect_pane_output = false`: this backspace's own point is that it produces no pane
-# output at all (the comment above explains why) - there is genuinely nothing for the
-# sampler to wait for on the pane's own stream, so it does not try to (`scenario.rs`'s own
-# doc on this field). The still still shows this key's own immediate, synchronous effect
-# (`AppWindow::on_key_down`'s `show_whole`/`cx.notify()`, which happens on every key
-# regardless of the pane).
+# `confirm = "no-output"`: this backspace's own point is that it produces no pane output at
+# all (the comment above explains why) - there is genuinely nothing for the sampler to wait
+# for on the pane's own stream, so it does not try to (`scenario.rs`'s own doc on `Confirm`).
+# The still still shows this key's own immediate, synchronous effect (`AppWindow::
+# on_key_down`'s `show_whole`/`cx.notify()`, which happens on every key regardless of the
+# pane). The claim itself - that nothing arrives - is checked against the window's own model
+# at the end of the `wait_ms` step right after this one, which is why `confirm = "no-output"`
+# may only ever be followed by a `[[step]] wait_ms = ...` (`Scenario::load` refuses this file
+# otherwise).
 [[step]]
 key = "backspace"
-expect_pane_output = false
+confirm = "no-output"
 
 [[step]]
 wait_ms = 500

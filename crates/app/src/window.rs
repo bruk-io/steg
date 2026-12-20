@@ -292,6 +292,31 @@ impl AppWindow {
         }
     }
 
+    /// The pane-wide sequence number ([`steg_sdk::ScreenUpdate`]'s own `seq`) of the last
+    /// update this window's own model has actually applied - `None` before this window has
+    /// attached to anything, `Some(0)` from the moment it attaches until its first real
+    /// update lands (`Model::last_seq`'s own doc: `0` is never a real `seq`).
+    ///
+    /// Read-only, no setter, added for exactly one reason: TASK-1.161's own pull request
+    /// (`crates/app/examples/capture_scenario`) found that a capture tool's own, independent
+    /// second connection to the same pane can prove the *server* sent a given update, but
+    /// has no way at all to tell whether *this* window's own connection - fed by its own
+    /// real OS thread (`crates/app/src/client.rs::read_loop`), decoded and applied on gpui's
+    /// own executor (`handle_client_event`'s `Update` arm, above) - has actually applied it
+    /// yet. Before this existed, that tool approximated "probably applied by now" with a
+    /// fixed sleep, which a reviewer found could silently write a wrong still and still
+    /// exit `0` on a sufficiently loaded machine. This is a disclosed, narrow departure from
+    /// R11's "no surface only for a tool" (named on that task's own pull request): three
+    /// lines, nothing but a plain read, no hook, no callback, no way for a caller to change
+    /// anything through it.
+    #[must_use]
+    pub fn last_applied_seq(&self) -> Option<u64> {
+        match &self.phase {
+            Phase::Attached(state) => Some(state.model.borrow().last_seq()),
+            Phase::Connecting | Phase::Disconnected(_) => None,
+        }
+    }
+
     /// Stops the client (if attached) and, if the startup thread hasn't resolved yet,
     /// marks it cancelled and lets go of it - called from `on_window_should_close`, so
     /// closing the window never blocks the main thread on a thread that might still be

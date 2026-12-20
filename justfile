@@ -365,8 +365,28 @@ capture-scenario name: zig-deps-seeded
     export STEG_SERVER="$sock_dir/s.sock"
     # Ends this run's own server and removes its socket directory on every exit path - a
     # failed capture, a failed check inside the example, or this script itself being
-    # killed - never only the happy path (c).
-    trap '"$STEG_BINARY" server stop --force --no-autostart >/dev/null 2>&1 || true; rm -rf "$sock_dir"' EXIT
+    # killed - never only the happy path (c). Also reaches the scenario process itself if
+    # it is still running: a signal delivered only to this script's own pid, never its
+    # whole process group (a plain `kill -INT <this script's pid>`, as opposed to a
+    # terminal's own Ctrl-C, which signals the whole foreground group), does not reach a
+    # synchronous foreground child at all - checked directly, against this exact script,
+    # before writing this comment: three seconds after such a signal, this script, its
+    # server and the still-running scenario were all unaffected. `trap ... EXIT` alone
+    # does not fix that, because bash never interrupts its own wait for a *synchronous*
+    # foreground command to run a trap - only `trap ... INT`/`TERM` do that, and only for
+    # a child bash is waiting on through the `wait` builtin, not through a bare foreground
+    # statement. Hence `scenario_pid`, below: the scenario runs backgrounded and is waited
+    # on by its own pid, so an incoming trapped signal interrupts that wait immediately.
+    cleanup() {
+        if [ -n "${scenario_pid:-}" ] && kill -0 "$scenario_pid" 2>/dev/null; then
+            kill "$scenario_pid" 2>/dev/null || true
+        fi
+        "$STEG_BINARY" server stop --force --no-autostart >/dev/null 2>&1 || true
+        rm -rf "$sock_dir"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     "$STEG_BINARY" server start --on-demand < /dev/null > /dev/null 2>&1 &
     started=0
     for _ in $(seq 1 100); do
@@ -389,7 +409,9 @@ capture-scenario name: zig-deps-seeded
     # anything depends on it, the same kind of margin `capture-gallery`'s own window-polling
     # loop already takes between attempts.
     sleep 0.5
-    {{quiet}} "capture-scenario ({{name}})" -- cargo run --example capture_scenario -p steg-app -- "{{name}}"
+    {{quiet}} "capture-scenario ({{name}})" -- cargo run --example capture_scenario -p steg-app -- "{{name}}" &
+    scenario_pid=$!
+    wait "$scenario_pid"
 
 # which crates this change affects: all, none, or the -p flags `just test` passes to cargo
 show-affected:

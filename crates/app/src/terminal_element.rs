@@ -46,10 +46,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncWindowContext, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle,
-    FontStyle, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Styled as _, Task, TextAlign, TextRun, UnderlineStyle,
-    Window, canvas, div, fill, point, px,
+    App, AsyncWindowContext, Bounds, ContentMask, DispatchPhase, ElementInputHandler, Entity,
+    FocusHandle, FontStyle, FontWeight, Hsla, IntoElement, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Styled as _,
+    Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
 };
 use steg_sdk::{CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
 use steg_ui::foundations::TerminalTheme;
@@ -134,6 +134,29 @@ impl RowCache {
 /// is the other: the live cursor's own `(x, y)` only means anything against the live
 /// screen's own rows, so it is never painted while the anchor is holding somewhere back in
 /// history instead - painting it anyway would place a blinking cursor over the wrong row.
+/// Task 10's own review round 3 (the second Important finding's own fix): this element's
+/// own paint closure also registers two window-level mouse listeners afresh every frame,
+/// `window.on_mouse_event::<MouseMoveEvent>`/`::<MouseUpEvent>` ("register a mouse event
+/// listener on the window for the next frame... cleared" when the next one paints,
+/// `gpui`'s own doc - confirmed directly against the pinned source, never adapted from
+/// Zed's own `terminal_view` crate, which this module's own doc already disclaims reading
+/// for the mechanism, not the code), calling straight into `AppWindow::on_mouse_move`/
+/// `on_mouse_up` through `entity`. Round 2's own fix instead called `Window::
+/// capture_pointer` with the `gpui::HitboxId` *this* element's own canvas inserted - but
+/// `on_mouse_move`/`on_mouse_up` were registered on the outer container `div` in
+/// `window.rs::render`, a *different* element with its own, separate hitbox, so capturing
+/// this one never helped them at all, and would have gone stale after one repaint anyway
+/// (`next_hitbox_id` mints a fresh id every single `insert_hitbox` call, confirmed
+/// directly against the pinned source - the Important finding on this task's second pull
+/// request). Window-level listeners need no hitbox at all: they run for every matching
+/// event the window receives, regardless of where the pointer is, which is exactly why
+/// gpui's own terminal and editor crates reach for this mechanism for a drag that leaves
+/// an element's own bounds (read for the mechanism and the dispatch phase they use, never
+/// copied - R59, `.claude/rules/licence.md`) - macOS keeps delivering `mouseDragged:`/
+/// `mouseUp:` to the window that received the matching `mouseDown:` even once the pointer
+/// has left it, so no capture is needed for that either. The press itself stays an
+/// ordinary element-level listener on the outer container (`window.rs::render`'s own
+/// doc) - it must still land on this element's own grid to mean anything at all.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct, named input the grid, the input handler and the \
@@ -161,6 +184,27 @@ pub fn terminal(
                     ElementInputHandler::new(bounds, entity.clone()),
                     cx,
                 );
+                // Window-level, re-registered every paint (this function's own doc) - the
+                // drag and the release a captured pointer used to exist for, now reached
+                // regardless of any hitbox at all.
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |event: &MouseMoveEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        entity.update(cx, |view, _cx| view.on_mouse_move(event));
+                    }
+                });
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |event: &MouseUpEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        entity.update(cx, |view, _cx| view.on_mouse_up(event));
+                    }
+                });
                 last_bounds.set(Some(bounds));
                 let model_ref = model.borrow();
                 let scrollback_ref = scrollback.borrow();

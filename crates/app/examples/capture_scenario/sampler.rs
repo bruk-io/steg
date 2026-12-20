@@ -32,15 +32,16 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, HeadlessAppContext, Keystroke, Modifiers, OperatingSystem, PlatformInput,
-    ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WindowHandle, point, px,
+    AnyWindowHandle, HeadlessAppContext, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, OperatingSystem, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchPhase, WindowHandle, point, px,
 };
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, RgbaImage};
 use steg_app::AppWindow;
 use steg_sdk::Connection;
 
-use crate::scenario::{Confirm, Scenario, Step};
+use crate::scenario::{Confirm, MouseAction, Scenario, Step};
 use crate::wait;
 
 /// A scenario-only clock (R8): a plain [`Cell<Instant>`], advanced one fixed tick at a time
@@ -274,11 +275,17 @@ fn dispatch(drawing: &mut Drawing<'_>, key: &str) {
 /// gesture, so the carry this phase resets is never an issue here either way - the same
 /// sign `on_scroll`'s own doc already gives, confirmed against the pinned gpui commit
 /// there: positive scrolls further back into history, negative toward the live screen.
-fn dispatch_scroll(drawing: &mut Drawing<'_>, lines: i32) {
+/// `shift` is task 10's own addition: held, the same modifier `AppWindow::on_scroll`'s own
+/// `mouse::decide` call reads to override an active mouse mode back to this same plain
+/// scroll (`Step::Scroll`'s own doc).
+fn dispatch_scroll(drawing: &mut Drawing<'_>, lines: i32, shift: bool) {
     let event = ScrollEvent {
         position: point(px(450.0), px(300.0)),
         delta: ScrollDelta::Lines(point(0.0, lines as f32)),
-        modifiers: Modifiers::default(),
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
         touch_phase: TouchPhase::Started,
         source: ScrollSource::default(),
     };
@@ -288,6 +295,141 @@ fn dispatch_scroll(drawing: &mut Drawing<'_>, lines: i32) {
             window.dispatch_event(PlatformInput::Scroll(event), cx);
         })
         .expect("dispatch the scripted scroll");
+}
+
+/// The scenario's own [`crate::scenario::MouseButton`] (that type's own doc on why this
+/// example keeps a button of its own, never `gpui::MouseButton` directly in the TOML) to
+/// the real `gpui::MouseButton` a dispatched event carries.
+fn gpui_mouse_button(button: crate::scenario::MouseButton) -> gpui::MouseButton {
+    match button {
+        crate::scenario::MouseButton::Left => gpui::MouseButton::Left,
+        crate::scenario::MouseButton::Right => gpui::MouseButton::Right,
+        crate::scenario::MouseButton::Middle => gpui::MouseButton::Middle,
+    }
+}
+
+/// The real pixel position of grid cell `(column, row)`, read through `AppWindow::
+/// pixel_for_cell` (that method's own doc on why it exists at all).
+///
+/// # Panics
+/// If no frame has painted this attachment's grid yet - the same "fail loudly with the
+/// real reason" choice `Scenario::load` itself makes (that type's own doc).
+fn cell_position(drawing: &mut Drawing<'_>, column: u16, row: u16) -> gpui::Point<gpui::Pixels> {
+    drawing
+        .typed_window
+        .update(drawing.cx, |view, _window, _cx| {
+            view.pixel_for_cell(column, row)
+        })
+        .expect("the headless window is still open")
+        .unwrap_or_else(|| {
+            panic!(
+                "cell ({column}, {row}) has no pixel position yet - no frame has painted \
+                 this attachment's grid"
+            )
+        })
+}
+
+/// Dispatches a mouse button press at grid cell `(column, row)` through gpui's own,
+/// always-public `Window::dispatch_event(PlatformInput::MouseDown(MouseDownEvent { .. }),
+/// cx)` - the same mechanism [`dispatch`]/[`dispatch_scroll`] are, never OS-level input
+/// injection (R1), so this reaches `AppWindow::on_mouse_down` exactly the way a real click
+/// would, never a back door straight into `mouse::decide`.
+fn dispatch_mouse_down(
+    drawing: &mut Drawing<'_>,
+    column: u16,
+    row: u16,
+    button: crate::scenario::MouseButton,
+    shift: bool,
+) {
+    let position = cell_position(drawing, column, row);
+    let event = MouseDownEvent {
+        button: gpui_mouse_button(button),
+        position,
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
+        click_count: 1,
+        first_mouse: false,
+    };
+    drawing
+        .cx
+        .update_window(drawing.window, |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseDown(event), cx);
+        })
+        .expect("dispatch the scripted mouse-down");
+}
+
+/// [`dispatch_mouse_down`]'s own sibling for a release.
+fn dispatch_mouse_up(
+    drawing: &mut Drawing<'_>,
+    column: u16,
+    row: u16,
+    button: crate::scenario::MouseButton,
+    shift: bool,
+) {
+    let position = cell_position(drawing, column, row);
+    let event = MouseUpEvent {
+        button: gpui_mouse_button(button),
+        position,
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
+        click_count: 1,
+    };
+    drawing
+        .cx
+        .update_window(drawing.window, |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseUp(event), cx);
+        })
+        .expect("dispatch the scripted mouse-up");
+}
+
+/// [`dispatch_mouse_down`]'s own sibling for a drag: the pointer moving with `button` held
+/// (`MouseMoveEvent::pressed_button`, `Some(button)` - `gpui::MouseMoveEvent::dragging`'s
+/// own doc on what that means), never a plain hover move (`crate::scenario::MouseAction::
+/// Move`'s own doc on why this is the only move this harness simulates).
+fn dispatch_mouse_move(
+    drawing: &mut Drawing<'_>,
+    column: u16,
+    row: u16,
+    button: crate::scenario::MouseButton,
+    shift: bool,
+) {
+    let position = cell_position(drawing, column, row);
+    let event = MouseMoveEvent {
+        position,
+        pressed_button: Some(gpui_mouse_button(button)),
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
+    };
+    drawing
+        .cx
+        .update_window(drawing.window, |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseMove(event), cx);
+        })
+        .expect("dispatch the scripted mouse-move");
+}
+
+/// Dispatches one [`crate::scenario::MouseAction`] through whichever of [`dispatch_mouse_
+/// down`]/[`dispatch_mouse_up`]/[`dispatch_mouse_move`] it names - the one place `Step::
+/// Mouse`'s own two confirm arms (`run`'s own match, below) share the dispatch itself.
+fn dispatch_mouse(
+    drawing: &mut Drawing<'_>,
+    action: MouseAction,
+    column: u16,
+    row: u16,
+    button: crate::scenario::MouseButton,
+    shift: bool,
+) {
+    match action {
+        MouseAction::Down => dispatch_mouse_down(drawing, column, row, button, shift),
+        MouseAction::Up => dispatch_mouse_up(drawing, column, row, button, shift),
+        MouseAction::Move => dispatch_mouse_move(drawing, column, row, button, shift),
+    }
 }
 
 /// Blocks (bounded, R6) until `drawing`'s own window reports, through [`AppWindow::
@@ -545,21 +687,54 @@ pub fn run(
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }
-            Step::Scroll(lines) => {
-                // This task's own addition: a scroll never sends anything to the pane
-                // program (R3's own guarantee, confirmed on this task's own pull request -
-                // "nothing reaches the program on any wheel path"), so unlike a `Step::Key`
-                // this never touches `wait::wait_for_pane_output` - there is no pane output
-                // of this step's own to wait for. What it *can* trigger is a `pane.page`
-                // request, confirmed answered and applied by `wait_for_scrollback` instead
-                // (that function's own doc on why the wait connection cannot be used for
-                // this).
-                dispatch_scroll(drawing, *lines);
+            Step::Scroll {
+                lines,
+                report: false,
+                shift,
+            } => {
+                // Task 08's own case (R3's own guarantee: this never sends anything to the
+                // pane program on this path), so unlike a `Step::Key` this never touches
+                // `wait::wait_for_pane_output` - there is no pane output of this step's own
+                // to wait for. What it *can* trigger is a `pane.page` request, confirmed
+                // answered and applied by `wait_for_scrollback` instead (that function's own
+                // doc on why the wait connection cannot be used for this). `shift` can still
+                // be `true` here - task 10's own "Shift overrides an active mode back to a
+                // plain scroll" case lands on this exact same arm, since it ends in the same
+                // `Decision::Scroll` task 08's own plain case does (`mouse::decide`'s own doc).
+                dispatch_scroll(drawing, *lines, *shift);
                 wait_for_scrollback(
                     drawing,
                     wait_stream,
                     wait_connection,
-                    &format!("step {index} (scroll {lines})"),
+                    &format!("step {index} (scroll {lines}, shift={shift})"),
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::Scroll {
+                lines,
+                report: true,
+                shift,
+            } => {
+                // Task 10's own new case: a wheel tick that reports to the program, or
+                // sends it the alternate screen's own plain arrow keys - both *do* send
+                // pane output, so this is confirmed the same way a `Step::Key` already is,
+                // never `wait_for_scrollback` (nothing is scrolled on this path at all).
+                wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
+                dispatch_scroll(drawing, *lines, *shift);
+                let target_seq = wait::wait_for_pane_output(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    scenario.interval,
+                    last_seq,
+                    || {},
+                );
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    target_seq,
+                    &format!("step {index} (scroll {lines}, report, shift={shift})"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }
@@ -595,6 +770,65 @@ pub fn run(
                     &format!("step {index} (pane_input {text:?})"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::Mouse {
+                action,
+                column,
+                row,
+                button,
+                shift,
+                confirm: Confirm::SeqAdvances,
+            } => {
+                // The same confirmed-wait shape a `Step::Key` confirmed `seq-advances`
+                // already is (R5's own event half: a report, or the alternate screen's
+                // own arrow keys through `on_scroll`'s own gesture fields - `AppWindow::
+                // on_mouse_down`/`on_mouse_up`/`on_mouse_move`'s own doc): drain anything
+                // stale, dispatch, wait for the server to have sent it, then for this
+                // window's own model to have applied it, then exactly one tick.
+                wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
+                dispatch_mouse(drawing, *action, *column, *row, *button, *shift);
+                let target_seq = wait::wait_for_pane_output(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    scenario.interval,
+                    last_seq,
+                    || {},
+                );
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    target_seq,
+                    &format!("step {index} (mouse {action:?} at ({column}, {row}))"),
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::Mouse {
+                action,
+                column,
+                row,
+                button,
+                shift,
+                confirm: Confirm::NoOutput,
+            } => {
+                // `Step::Key`'s own `Confirm::NoOutput` arm's doc explains the shape this
+                // mirrors: task 11 is not built, so `mouse::decide`'s own "select" answer
+                // sends nothing at all yet - confirmed caught up first, then a baseline,
+                // then the dispatch, then the quiet wait this scenario's own `Step::Wait`
+                // checks the claim against.
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    *last_seq,
+                    &format!("step {index} (catching up before a no-output mouse gesture)"),
+                );
+                let baseline = model_seq(drawing);
+                dispatch_mouse(drawing, *action, *column, *row, *button, *shift);
+                let frame = tick(drawing, scenario.interval, &mut frames);
+                pending_no_output_check = Some((index, baseline));
+                frame
             }
         };
         write_png(out_dir, index, &boundary);

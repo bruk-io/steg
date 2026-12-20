@@ -1,0 +1,28 @@
+# Task 10's own second fixture (a-terminal-to-use-every-day/10-app-mouse-events, R6's own
+# "no scrollback to scroll into" case): proves a wheel tick over the alternate screen,
+# with no mouse reporting on, arrives at the program as plain Up/Down arrow key presses
+# instead of moving steg's own scrollback (which the alternate screen has none of) or
+# reporting (nothing here ever turns a mouse mode on) - through the app's own real
+# `on_scroll` handler.
+#
+# `program`: enters the alternate screen (`\e[?1049h`, the standard DEC private mode xterm
+# and every full-screen program such as `less`/`vim` already uses) before anything else,
+# then `stty raw -echo` and `exec`s into the same one-byte-per-line `hexdump` dump
+# `mouse-report.toml` uses and explains (that scenario's own finding: this machine's BSD
+# `od` has no `-w1` at all) - no mouse mode is ever turned on here, which is this
+# scenario's own point.
+program = ["bash", "-c", "printf '\\033[?1049h'; stty raw -echo; exec hexdump -v -e '1/1 \"%u\\n\"'"]
+
+# Settles entering the alternate screen - the same blind settle wait every other
+# scenario's own first step already is.
+[[step]]
+wait_ms = 300
+
+# A plain wheel tick, no mouse mode, the alternate screen active: R6's own case this
+# scenario exists to show. `report = true`: this step *does* send the program bytes (the
+# plain arrow key `keys::key_to_bytes` already maps, `mouse::decide`'s own `ArrowKeys`
+# answer), so it is confirmed the same way a key is, never `wait_for_scrollback` (there is
+# no scrollback here for a `pane.page` request to ever ask for).
+[[step]]
+scroll = 3
+report = true

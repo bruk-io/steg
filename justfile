@@ -182,7 +182,7 @@ deny:
 check-boundaries:
     @if [ "{{rust}}" = no ]; then echo "skip    boundaries: no Rust workspace yet"; else {{quiet}} "boundaries" -- uv run --quiet --project tools steg-boundaries; fi
 
-# refuse a declared steg-app/steg-ui dependency edge that carries GPUI's test-support feature on anything but [dev-dependencies] (doc-16 R12)
+# refuse any workspace member's own declared dependency edge, or [features] table entry, that carries GPUI's test-support feature anywhere but a [dev-dependencies] edge (doc-16 R12)
 check-shipped-features:
     @if [ "{{rust}}" = no ]; then echo "skip    shipped features: no Rust workspace yet"; else {{quiet}} "shipped features" -- uv run --quiet --project tools steg-shipped-features; fi
 

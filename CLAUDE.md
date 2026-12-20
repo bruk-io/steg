@@ -17,3 +17,8 @@ Run project commands through `just`, never cargo directly; `just` lists them.
 - `just check` - what a change must pass before it is called done: format, lint, crate boundaries, licences, the affected tests, the tools' own tests, the architecture model, and the justfile's own recipe names.
 - `just test` - only the tests for the crates the change touches and the crates that depend on them. `tools/` chooses them from the diff against `origin/main`; do not choose tests by hand. `just test-all` runs everything and is for CI and for doubting the selection.
 - Output is quiet: a passing step prints one line, a failing step prints the end of its output and the path of the full log under `.quiet/`. Read the log only when the tail is not enough. `STEG_VERBOSE=1` shows everything.
+
+## Before specifying or building
+
+- Anything that changes how the app looks or is laid out starts from the design artifact (`docs/decisions/` decision-10 links it). Read it with the Artifact tool before writing the intent, spec, plan, task or review, and cite what it says for the thing being changed, or say plainly that it is silent. No visual value is invented; a value taken from the artifact's markup is cited to the passage it came from, and a value the artifact names as a token is read by that name.
+- A document's claim about what the design, another spec or the code says is checked at its source before the document is offered, and names where it was read. An earlier review or summary is not a source. Two requirements were accepted on "the design draws no padding" when it draws two.

@@ -435,11 +435,66 @@ fn rollback_mint(tree: &mut Tree, method: &str, new_pane: PaneId) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use super::super::testing::{TEST_GRACE, TEST_TICK, login};
     use super::super::{LoginShell, Runtime};
     use crate::pty::RealLauncher;
+
+    /// A unique suffix for a throwaway path - `line!()` alone is not
+    /// enough, since the one call site below is inside this helper's own
+    /// function body (not at each call site), so a second call from the
+    /// same test binary would expand to the exact same line number;
+    /// combined with `cargo test`'s own default parallelism (many tests,
+    /// one process, one pid), that is exactly the collision
+    /// `login_env.rs`'s own `unique_suffix` doc records - pre-empted here
+    /// the same way, rather than relying on there being only one call
+    /// site today.
+    fn unique_suffix() -> u64 {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A throwaway `$HOME` with its own `.zshrc` exporting a marker -
+    /// never this machine's own real home, so this test never reads,
+    /// prints or depends on the real environment's own shell files.
+    /// `PROMPT` is set to a fixed, neutral string before the marker is
+    /// exported: macOS's own `/etc/zshrc` default prompt expands `%n`/`%m`
+    /// (the real account name and hostname, read straight from the OS,
+    /// never from the environment this test already controls) - sourced
+    /// *before* `~/.zshrc`, so this throwaway file's own `PROMPT=` line
+    /// overrides it, keeping the real login name and host off this test's
+    /// own screen output. Private to this module, matching this crate's
+    /// existing per-module test-helper style (`runtime/testing.rs`'s own
+    /// doc) rather than sharing `login_env.rs`'s own
+    /// `ThrowawayHome::with_zprofile`, which proves a different
+    /// (`.zprofile`) fixture for a different test. Removed on drop,
+    /// including when a panicking assertion unwinds past it.
+    struct ThrowawayHome {
+        path: PathBuf,
+    }
+
+    impl ThrowawayHome {
+        fn with_zshrc() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "steg-shell-pane-zshrc-test-{}-{}",
+                std::process::id(),
+                unique_suffix()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(".zshrc"), "PROMPT='> '\nexport MARK_ZSHRC=1\n").unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for ThrowawayHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     /// AC #3: `STEG_*` and `TERM` always win, even when a captured login
     /// shell's own profile happens to export a conflicting value for one
@@ -613,6 +668,111 @@ mod tests {
         assert!(
             text.contains("TERM=xterm-256color"),
             "a shell pane must get the server's own TERM too: {text}"
+        );
+    }
+
+    /// R2: a shell pane reads the person's own `.zshrc`, not only their
+    /// `.zprofile` - the per-pane shell this task changes, never the
+    /// server's own once-per-start environment capture
+    /// (`capture_login_environment_sources_the_login_profile_not_the_
+    /// interactive_one` in `login_env.rs`, left exactly as it is, which
+    /// proves a different, already-accepted limit on that one-time
+    /// capture). Proven with a real `zsh` (never `/bin/sh`, which
+    /// `runtime/testing.rs`'s own `login()` uses) and a throwaway `$HOME`
+    /// (never this machine's own), through `session.new` with no
+    /// `program` at all (the same shell-pane path
+    /// `a_shell_pane_not_only_a_command_pane_gets_the_same_composed_
+    /// environment` above already takes), sending real input to the real
+    /// shell and polling its screen the same way that test's sibling
+    /// (`steg_vars_and_term_always_win_over_a_conflicting_value_from_
+    /// the_login_shells_own_base_env`) already polls for one.
+    #[test]
+    fn a_shell_pane_started_with_a_real_zsh_sources_the_persons_own_zshrc() {
+        let home = ThrowawayHome::with_zshrc();
+        let login = LoginShell {
+            argv0: "/bin/zsh".to_string(),
+            home: home.path.to_str().unwrap().to_string(),
+            user: None,
+            base_env: vec![
+                (
+                    OsString::from("HOME"),
+                    OsString::from(home.path.as_os_str()),
+                ),
+                (
+                    OsString::from("PATH"),
+                    std::env::var_os("PATH").unwrap_or_default(),
+                ),
+            ],
+        };
+
+        let runtime = Runtime::new(
+            std::sync::Arc::new(RealLauncher::default()),
+            login,
+            TEST_GRACE,
+            TEST_TICK,
+        );
+        let description = steg_sdk::description();
+        let no_context = crate::dispatch::Context::none();
+
+        let session = match runtime.handle(
+            &description,
+            &no_context,
+            &steg_sdk::Request {
+                method: "session.new".to_string(),
+                params: serde_json::Map::new(),
+            },
+        ) {
+            steg_sdk::Response::Ok(value) => value,
+            steg_sdk::Response::Error(error) => panic!("session.new failed: {error:?}"),
+        };
+        let session_id: steg_sdk::SessionId = session["id"].as_str().unwrap().parse().unwrap();
+
+        let pane = {
+            let state = runtime.state.lock().unwrap();
+            state.tree.session(session_id).unwrap().tabs()[0].panes()[0].id()
+        };
+
+        {
+            let state = runtime.state.lock().unwrap();
+            state
+                .panes
+                .get(&pane)
+                .unwrap()
+                .send_input(b"echo MARK=$MARK_ZSHRC\n".to_vec())
+                .unwrap();
+        }
+
+        let start = std::time::Instant::now();
+        let text = loop {
+            let state = runtime.state.lock().unwrap();
+            let screen = state.panes[&pane].snapshot().unwrap();
+            let text = screen
+                .rows
+                .iter()
+                .map(|row| row.iter().map(|run| run.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            drop(state);
+            // The pty's own line discipline echoes the typed input
+            // (`echo MARK=$MARK_ZSHRC`) back to the screen as soon as it
+            // is read, well before the shell has actually run it - so
+            // this waits for the *expanded* result the shell itself
+            // prints, `MARK=1`, never merely `MARK=` (which the echoed
+            // command line alone already contains).
+            if text.contains("MARK=1") {
+                break text;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the shell pane's own echo never printed MARK=1 within the bound; \
+                 last screen: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!(
+            text.contains("MARK=1"),
+            "a shell pane started with a real zsh must source the person's own .zshrc: {text}"
         );
     }
 

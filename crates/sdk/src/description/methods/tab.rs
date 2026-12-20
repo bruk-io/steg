@@ -119,7 +119,8 @@ pub(super) fn tab_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The tab to close. Defaults to the current tab"),
-                switch("force", "Close it even though programs are still running"),
+                switch("force", "Close it even though programs are still running")
+                    .with_off_summary("Refuse while a program is still running (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![

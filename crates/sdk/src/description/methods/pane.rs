@@ -130,7 +130,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The pane to close. Defaults to the current pane"),
-                switch("force", "Close it even though a program is still running"),
+                switch("force", "Close it even though a program is still running")
+                    .with_off_summary("Refuse while a program is still running (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![

@@ -58,7 +58,10 @@ pub(super) fn server_methods() -> Vec<Method> {
             name: method("server", "stop"),
             summary: "Stop the server".into(),
             details: String::new(),
-            params: vec![switch("force", "Stop it even though sessions exist")],
+            params: vec![
+                switch("force", "Stop it even though sessions exist")
+                    .with_off_summary("Refuse while sessions exist (the default)"),
+            ],
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest, ErrorCode::ProgramRunning],
             follows: Follows::Nothing,

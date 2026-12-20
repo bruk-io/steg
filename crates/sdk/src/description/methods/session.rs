@@ -101,7 +101,8 @@ pub(super) fn session_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The session to close. Defaults to the current session"),
-                switch("force", "Close it even though programs are still running"),
+                switch("force", "Close it even though programs are still running")
+                    .with_off_summary("Refuse while a program is still running (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![

@@ -191,12 +191,22 @@ fn a_switchs_off_help_describes_what_turning_it_off_does() {
             let on_help = verb_command
                 .get_arguments()
                 .find(|a| a.get_id().as_str() == on_id)
-                .unwrap_or_else(|| panic!("no {on_id} arg on {}.{}", method.name.noun, method.name.verb))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {on_id} arg on {}.{}",
+                        method.name.noun, method.name.verb
+                    )
+                })
                 .get_help();
             let off_help = verb_command
                 .get_arguments()
                 .find(|a| a.get_id().as_str() == off_id)
-                .unwrap_or_else(|| panic!("no {off_id} arg on {}.{}", method.name.noun, method.name.verb))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {off_id} arg on {}.{}",
+                        method.name.noun, method.name.verb
+                    )
+                })
                 .get_help();
 
             assert_ne!(

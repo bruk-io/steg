@@ -260,6 +260,20 @@ pub struct MouseMode {
 ///   `first` was already at or after the `oldest_row` known at the moment
 ///   the reply is judged, not merely the one known when the request was
 ///   sent.
+/// - **An empty reply while `alternate_screen` is `true` is neither of the
+///   above - do not treat it as exhaustion, and do not re-ask against a
+///   newer `oldest_row` either.** `Terminal::page` refuses every request
+///   while the alternate screen is active, whatever `first` is, even an
+///   id equal to the most recently reported `top_row`/`oldest_row`
+///   themselves: the engine cannot serve the primary screen's own content
+///   then (confirmed by reading it - `crates/kernel/src/terminal.rs`'s
+///   own `Terminal::primary_total_rows` doc has the citations), so there
+///   is nothing it could return that would not risk naming a different
+///   row than the id does before and after. A client already knows this
+///   is coming, from the same report `top_row`/`oldest_row` arrived on -
+///   wait for `alternate_screen` to go back to `false` and ask again; the
+///   fields themselves do not move while it is `true`, so nothing about
+///   the client's own held state needs to change meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     /// The screen's rows, top to bottom.
@@ -282,45 +296,61 @@ pub struct Screen {
     /// The absolute identity of the row drawn as `rows[0]` of this screen -
     /// the live screen's own top row. Not the same as [`oldest_row`](
     /// Screen::oldest_row) on the primary screen once anything has
-    /// scrolled into history; on the alternate screen, which keeps no
-    /// scrollback of its own, the two are the same row (`Terminal::page`'s
-    /// own doc already says it "covers scrollback and the active area
-    /// alike - both are addressed the same way", so this holds with no
-    /// special case - confirmed by `crates/kernel/src/terminal.rs`'s own
-    /// `leaving_the_alternate_screen_restores_sensible_but_not_identical_
-    /// row_ids`). Entering the alternate screen also has a real, found-not-
-    /// assumed side effect on both fields together: switching to it makes
-    /// `Terminal::total_rows` drop to exactly its own viewport height (no
-    /// scrollback of its own), which the kernel's own pre-existing pruning
-    /// heuristic cannot tell apart from a real prune, so every primary row
-    /// that existed before entering is permanently retired, even though
-    /// nothing was actually lost on the primary screen itself. Leaving the
-    /// alternate screen restores *sensible* values for both fields - each
-    /// still resolves real, current content, and `top_row` still names the
-    /// live screen's own top row - but not the *same* values as before
-    /// entering: the pre-entry floor does not come back. Across a
-    /// column-count-changing resize, both fields
-    /// move to the new epoch together, but are only *equal* at that
-    /// instant when nothing existed behind the live screen before the
-    /// resize: ghostty's own reflow carries every previously-retained row
-    /// forward into the new epoch, not only the viewport, so a pane that
-    /// already had real scrollback starts its new epoch with that same
-    /// history already behind `top_row` too (found by this task's own
-    /// test run, not assumed - `crates/kernel/src/terminal.rs`'s own
+    /// scrolled into history.
+    ///
+    /// **While the alternate screen is active, both fields keep naming the
+    /// primary screen's own rows, frozen at exactly what they were the
+    /// instant the excursion began** - never the alternate screen's own,
+    /// momentary content, and never retired either (fixed by pull request
+    /// 133's own review, against this task's first cut, which found the
+    /// opposite: entering the alternate screen looked like a prune to the
+    /// kernel's own pre-existing heuristic, permanently retiring every
+    /// primary row that existed before, even though nothing was actually
+    /// lost - the kernel's own accounting bug, not a fact about the
+    /// engine). The two fields land *equal* to each other for the whole
+    /// excursion regardless, because the alternate screen keeps no
+    /// scrollback of its own (confirmed by reading the engine:
+    /// `third_party/ghostty/src/terminal/Terminal.zig`'s own `switchScreen`
+    /// always creates it with no scrollback allowance at all) - so its own
+    /// `total_rows` always equals its own viewport height, collapsing the
+    /// formula onto the frozen floor both fields already hold. Nothing can
+    /// actually be read under either id while the alternate screen is
+    /// active: `Terminal::page` (`crates/kernel/src/terminal.rs`) refuses
+    /// every request then, never the alternate screen's own content under
+    /// a primary-screen id - see its own doc for why, and `Terminal::
+    /// leaving_the_alternate_screen_restores_the_exact_same_row_ids_and_
+    /// content` for the proof that both fields, and every row they and
+    /// the rest of scrollback still name, come back exactly as they were.
+    ///
+    /// Across a column-count-changing resize, both fields move to the new
+    /// epoch together, but are only *equal* at that instant when nothing
+    /// existed behind the live screen before the resize: ghostty's own
+    /// reflow carries every previously-retained row forward into the new
+    /// epoch, not only the viewport, so a pane that already had real
+    /// scrollback starts its new epoch with that same history already
+    /// behind `top_row` too (found by this task's own test run, not
+    /// assumed - `crates/kernel/src/terminal.rs`'s own
     /// `a_column_changing_resize_bumps_both_top_row_and_oldest_rows_epoch_
     /// together` and `a_column_changing_resize_with_no_prior_scrollback_
-    /// lands_top_row_and_oldest_row_equal`). Across a row-count-only
-    /// resize, this one moves (the active area's own height changed)
-    /// while `oldest_row` does not.
+    /// lands_top_row_and_oldest_row_equal`). This holds even when the
+    /// resize happens mid-excursion, on the alternate screen (`crates/
+    /// kernel/src/terminal.rs`'s own `a_resize_during_the_excursion_
+    /// still_holds_the_epoch_rule_with_nothing_reused`): every id from
+    /// before the resize, on either screen, is retired outright, never
+    /// remapped - the epoch rule, not the excursion, decides this. Across
+    /// a row-count-only resize, this one moves (the active area's own
+    /// height changed) while `oldest_row` does not.
     pub top_row: RowId,
     /// The absolute identity of the oldest row the pane still retains in
     /// the current epoch - the wire-facing twin of `Terminal::oldest_row`.
     /// On the alternate screen, equal to [`top_row`](Screen::top_row) for
-    /// the same reason as above. Across a row-count-only resize, this one
-    /// does **not** move. Across a column-count-changing resize, it lands
-    /// on the new epoch's floor, the same instant `top_row` does. See the
-    /// module doc above ("Paging backward") for the contract a client
-    /// follows with both fields in hand.
+    /// the same reason as above - and, like `top_row`, still names the
+    /// primary screen's own real floor throughout, frozen rather than
+    /// retired. Across a row-count-only resize, this one does **not**
+    /// move. Across a column-count-changing resize, it lands on the new
+    /// epoch's floor, the same instant `top_row` does. See the module doc
+    /// above ("Paging backward") for the contract a client follows with
+    /// both fields in hand.
     pub oldest_row: RowId,
 }
 

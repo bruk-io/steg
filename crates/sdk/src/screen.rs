@@ -268,13 +268,26 @@ pub struct MouseMode {
 ///   own content then (confirmed by reading it - `crates/kernel/src/
 ///   terminal.rs`'s own `Terminal::primary_total_rows` doc has the
 ///   citations), so there is nothing it could return that would not risk
-///   naming a different row than the id does before and after.
-///   `oldest_row` - the one field this contract actually computes
-///   with - does not move while `alternate_screen` is `true`, so a
-///   client holding it needs no special handling beyond waiting: ask
-///   again once `alternate_screen` goes back to `false`. `top_row` is
-///   not part of this contract and is not safe to read for any other
-///   purpose during that window either - see [`Screen::top_row`]'s own
+///   naming a different row than the id does before and after. Across
+///   an excursion with no column-count-changing resize, every kept row
+///   keeps its identity, and `oldest_row` does not move while
+///   `alternate_screen` is `true` at all - a client holding it, and
+///   seeing no epoch change, needs no special handling beyond waiting
+///   for `alternate_screen` to go back to `false`. **A resize that ends
+///   the epoch while the alternate screen is active starts a new epoch
+///   exactly as it would at any other time** (`Terminal::resize`'s own
+///   doc; proved mid-excursion by `a_resize_during_the_excursion_still_
+///   holds_the_epoch_rule_with_nothing_reused`, `crates/kernel/src/
+///   terminal.rs`'s own test) - a client treats this the same way it
+///   treats any other epoch change, the general rule this contract
+///   already states above ("an epoch that has since ended" is one of
+///   the two reasons a page comes back empty): the moment it sees a
+///   newer `oldest_row` whose `epoch` differs from the one it is
+///   holding, the held `top_row`/`oldest_row` are from a retired epoch,
+///   and it discards them and starts again from the newly reported
+///   identities, rather than keep waiting on the stale pair. `top_row`
+///   is not part of this contract and is not safe to read for any other
+///   purpose during an excursion either - see [`Screen::top_row`]'s own
 ///   doc for precisely what it reports instead, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
@@ -357,15 +370,19 @@ pub struct Screen {
     /// The absolute identity of the oldest row the pane still retains in
     /// the current epoch - the wire-facing twin of `Terminal::oldest_row`.
     /// Frozen at its own real value for the whole duration of an
-    /// alternate-screen excursion - unlike [`top_row`](Screen::top_row),
-    /// which does not stay at its own value then; see that field's own
-    /// doc for precisely what it reports instead, and why the two still
-    /// read equal to each other throughout regardless. Across a
-    /// row-count-only resize, this one does **not** move. Across a
-    /// column-count-changing resize, it lands on the new epoch's floor,
-    /// the same instant `top_row` does. See the module doc above ("Paging
-    /// backward") for the contract a client follows with both fields in
-    /// hand.
+    /// alternate-screen excursion that stays within the epoch it began
+    /// in - unlike [`top_row`](Screen::top_row), which does not stay at
+    /// its own value then; see that field's own doc for precisely what
+    /// it reports instead, and why the two still read equal to each
+    /// other throughout regardless. Across a row-count-only resize, this
+    /// one does **not** move. Across a column-count-changing resize - no
+    /// less possible mid-excursion, on the alternate screen, than at any
+    /// other time - it lands on the new epoch's floor instead of its
+    /// pre-excursion value, the same instant `top_row` does: the epoch
+    /// rule, not the excursion, decides this, the same as `top_row`'s
+    /// own doc says. See the module doc above ("Paging backward") for
+    /// the contract a client follows with both fields in hand, including
+    /// this case.
     pub oldest_row: RowId,
 }
 

@@ -31,10 +31,14 @@
 //! anything else in between without risking exactly the reuse that review
 //! found. That review's own second round found this file then claiming
 //! both [`Terminal::top_row`] and [`Terminal::oldest_row`] frozen during
-//! the excursion - true only for the latter: [`Terminal::top_row`]
-//! collapses onto [`Terminal::oldest_row`]'s own value for the excursion's
-//! duration and springs back on exit, which is not the same thing, and
-//! each method's own doc says so precisely.
+//! the excursion - true only for the latter, and only when no
+//! column-count-changing resize ends the epoch meanwhile (the review's
+//! own third round): [`Terminal::top_row`] collapses onto [`Terminal::
+//! oldest_row`]'s own value for the excursion's duration and springs
+//! back on exit, which is not the same thing, and a resize that ends the
+//! epoch moves both to the new epoch's own floor instead, exactly as it
+//! would at any other time - the epoch rule, not the excursion, decides
+//! this, and each method's own doc says so precisely.
 
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
@@ -104,13 +108,20 @@ pub struct Terminal {
     /// the alternate screen is active can touch the primary's own buffer
     /// at all, confirmed the same way (`ScreenSet`'s own `active` pointer
     /// is the one thing every write dispatches through), so this field
-    /// simply stays frozen at the primary's last known total for the whole
-    /// excursion, which is exactly the right thing to compare against on
-    /// return, no matter how many `write` calls the excursion spans or
-    /// whether entering and leaving ever share one call with real primary
-    /// content (found by this task's own follow-up: pull request 133, the
-    /// review that found [`Terminal::write`]'s own prune heuristic reusing
-    /// a live `RowId` for different content across such an excursion).
+    /// simply stays frozen at the primary's last known total for as long
+    /// as the excursion stays within the epoch it began in - exactly the
+    /// right thing to compare against on return, no matter how many
+    /// `write` calls that span covers or whether entering and leaving
+    /// ever share one call with real primary content (found by this
+    /// task's own follow-up: pull request 133, the review that found
+    /// [`Terminal::write`]'s own prune heuristic reusing a live `RowId`
+    /// for different content across such an excursion). A column-count-
+    /// changing resize ends the epoch exactly as it would at any other
+    /// time, even while the alternate screen is active, and resets this
+    /// field to `None` instead of leaving it frozen - see [`Terminal::
+    /// resize`]'s own doc (found by the review's own third round, the
+    /// same unqualified-"whole excursion" shape as the wire-facing
+    /// fields' own docs).
     primary_total_rows: Option<u64>,
     /// Bumped by a column-count-changing resize, which reflows the
     /// primary screen and leaves no row at the position any previously
@@ -542,12 +553,20 @@ impl Terminal {
     ///
     /// While the alternate screen is active, this keeps naming the
     /// primary screen's own real floor, frozen at whatever it was the
-    /// instant the excursion began (`Terminal::write`'s own doc says why
-    /// that freeze is correct) - never the alternate screen's own
-    /// content, which [`Terminal::page`] refuses to serve under any id
-    /// while the alternate screen is active, for exactly this reason.
-    /// [`Terminal::top_row`] is **not** frozen the same way during that
-    /// window - see its own doc.
+    /// instant the excursion began, **as long as no column-count-changing
+    /// resize ends the epoch meanwhile** (`Terminal::write`'s own doc
+    /// says why the freeze itself is correct). A resize ends the epoch
+    /// exactly as it would at any other time, even while the alternate
+    /// screen is active (`Terminal::resize`'s own doc) - this method
+    /// then reports the *new* epoch's own floor instead of the one it
+    /// held before the excursion: the epoch rule, not the excursion,
+    /// decides this, proved by `a_resize_during_the_excursion_still_
+    /// holds_the_epoch_rule_with_nothing_reused` (this module's own
+    /// test). Never the alternate screen's own content either way, which
+    /// [`Terminal::page`] refuses to serve under any id while the
+    /// alternate screen is active, for exactly this reason. [`Terminal::
+    /// top_row`] is **not** frozen the same way during that window - see
+    /// its own doc.
     #[must_use]
     pub fn oldest_row(&self) -> RowId {
         oldest_row_of(self.epoch, self.rows_scrolled_off)
@@ -578,20 +597,33 @@ impl Terminal {
     /// method's own doc and the sdk's). `total` and `visible` above are
     /// read from the alternate screen, not the primary, and it never
     /// retains scrollback of its own (`Terminal::primary_total_rows`'s
-    /// own doc), so `total == visible` there always - landing this
-    /// exactly on [`Terminal::oldest_row`]'s own, frozen value for the
-    /// whole excursion, not on this method's own value from before it
-    /// began. A caller must not read anything from this method during
-    /// that window beyond "it reports whatever `oldest_row` does right
-    /// now" (which `Screen::alternate_screen`/`ScreenUpdate::Delta::
-    /// alternate_screen`, on the same report, already say is all it can
-    /// mean then), and must not expect it to have held the value it had
-    /// before: it springs back to exactly that value, recomputed fresh
-    /// with nothing cached, the moment the alternate screen stops being
-    /// active, since nothing about the primary screen can have changed
-    /// while away. Pinned by test, before/during/after: `crates/kernel/
-    /// src/terminal.rs`'s own `top_row_collapses_onto_oldest_row_during_
-    /// an_excursion_and_springs_back_on_exit`.
+    /// own doc), so `total == visible` there always - landing this on
+    /// [`Terminal::oldest_row`]'s own value for as long as the excursion
+    /// stays within the epoch it began in, not on this method's own
+    /// value from before it began. A caller must not read anything from
+    /// this method during that window beyond "it reports whatever
+    /// `oldest_row` does right now" (which `Screen::alternate_screen`/
+    /// `ScreenUpdate::Delta::alternate_screen`, on the same report,
+    /// already say is all it can mean then), and must not expect it to
+    /// have held the value it had before.
+    ///
+    /// **The exception, found by the review's own third round against
+    /// this correction's own first cut, which stated the spring-back
+    /// below as an unqualified "exactly":** a column-count-changing
+    /// resize ends the epoch exactly as it would at any other time, even
+    /// while the alternate screen is active (`Terminal::resize`'s own
+    /// doc) - this method then reports the *new* epoch's own floor, not
+    /// the value it held before the excursion. The epoch rule, not the
+    /// excursion, decides this, proved by `a_resize_during_the_
+    /// excursion_still_holds_the_epoch_rule_with_nothing_reused` (this
+    /// module's own test: a new epoch mid-excursion). Across an
+    /// excursion with **no** epoch-ending resize, this method does
+    /// spring back to exactly its own, unchanged pre-excursion value the
+    /// moment the alternate screen stops being active, since nothing
+    /// about the primary screen can have changed while away - pinned by
+    /// test, before/during/after: `crates/kernel/src/terminal.rs`'s own
+    /// `top_row_collapses_onto_oldest_row_during_an_excursion_and_
+    /// springs_back_on_exit` (which never resizes).
     ///
     /// # Errors
     ///
@@ -1761,12 +1793,22 @@ mod tests {
     /// reading the alternate screen's `total_rows`/`rows` instead of the primary's,
     /// and finding them equal, since the alternate screen keeps no scrollback of its
     /// own), then springs back to exactly its own, unchanged pre-excursion value the
-    /// moment the alternate screen stops being active. Measured by the review as
-    /// `offset: 18`, then `0`, then `18` again in this exact fixture. Pinned directly,
-    /// before/during/after, so the docs this finding corrected
-    /// (`Screen::top_row`/`ScreenUpdate::Delta::top_row`'s own doc, the "Paging
-    /// backward" contract, and this method's own doc) cannot drift back to claiming
-    /// `top_row` is frozen too.
+    /// moment the alternate screen stops being active - **true here because this
+    /// fixture never resizes; not true in general**, the review's own third round
+    /// found, the same shape as round one's own finding (a test's own comment
+    /// claiming something false, not its assertions, which are fine for the
+    /// scenario this test actually builds). A column-count-changing resize ends the
+    /// epoch exactly as it would at any other time, even while the alternate screen
+    /// is active, and both fields then report the *new* epoch's own floor instead
+    /// of springing back to their pre-excursion ones - the epoch rule, not the
+    /// excursion, decides this, proved separately by `a_resize_during_the_
+    /// excursion_still_holds_the_epoch_rule_with_nothing_reused`. Measured by the
+    /// review as `offset: 18`, then `0`, then `18` again in this exact,
+    /// never-resizing fixture. Pinned directly, before/during/after, so the docs
+    /// this finding corrected (`Screen::top_row`/`ScreenUpdate::Delta::top_row`'s
+    /// own doc, the "Paging backward" contract, and this method's own doc) cannot
+    /// drift back to claiming `top_row` is frozen too, or that either field's
+    /// spring-back holds across a resize.
     ///
     /// `top_row_of`'s own formula is unchanged by this fix, but this test still has
     /// a real negative control: reverting `Terminal::write`'s pruning inference to

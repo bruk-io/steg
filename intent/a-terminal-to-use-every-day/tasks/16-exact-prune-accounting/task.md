@@ -59,7 +59,7 @@ together - the existing coverage would not have caught this.
 ### What the engine exposes (read `ghostty_vt`'s own bindings and docs, `third_party/`, not
 built or patched)
 
-No exact count of rows pruned, or rows ever written, is exposed anywhere:
+No cumulative count of rows pruned, or rows ever written, is exposed anywhere:
 
 - The `Event` enum (`third_party/ghostty-vt-patched/src/terminal.rs`, `Terminal::events`) has
   nine variants - `PtyWrite`, `Bell`, `TitleChanged`, `PwdChanged`, `ClipboardWrite`,
@@ -71,87 +71,143 @@ No exact count of rows pruned, or rows ever written, is exposed anywhere:
   and `scrollback_rows()` is `total_rows() - rows()` by its own doc, so it carries no
   information `total_rows()` doesn't already give. No tag is a monotonic serial, a generation
   counter, or a cumulative "rows ever written/pruned" total.
-- `Terminal::track_grid_ref`/`TrackedGridRef` (`third_party/ghostty-vt-patched/src/screen.rs`)
-  comes closest: a tracked reference follows a cell across "scrolling, scrollback pruning,
-  resize/reflow", and `has_value()` turns `false` exactly when the cell it was anchored to was
-  pruned past. That is a real signal, but only a yes/no one for a single anchored row, not a
-  count - it would tell this task's own floor-tracking anchor "you are gone now" with no way to
-  learn how much further the real floor had moved, and using it to bisect toward the exact new
-  floor would mean extra engine calls on this same hot path for no exactness this task's chosen
-  approach (below) doesn't already get more cheaply. Not adopted for that reason, named here so
-  it isn't rediscovered and tried again.
+- `Terminal::track_grid_ref`/`TrackedGridRef`
+  (`third_party/ghostty-vt-patched/src/terminal.rs:366-387`,
+  `third_party/ghostty-vt-patched/src/screen.rs:132-268`) is the one piece that turns out to be
+  enough, used directly (not as a fallback): `track_grid_ref`'s own doc says the returned
+  handle "follows the referenced cell as the terminal's page list is modified: scrolling,
+  pruning, resize/reflow" - this task's chosen mechanism, below, not an inference once removed
+  from it.
 
-No exact signal exists. This task's approach is the bound, below.
+An earlier draft of this task proposed feeding the engine one byte at a time and re-reading
+`total_rows()` after each byte, to bound the inference exactly. **That approach is rejected,
+not built:** it puts two foreign calls on the output hot path per byte - a 64 KiB pty read
+(`spawn_relay`, above) becomes roughly 130,000 calls, on the same path `cat` of a large file
+runs through. The approach below replaces it.
 
-### The bound that makes the inference exact
+### The chosen approach: measure the prune, don't infer it
 
-Change `Terminal::write` to feed `self.engine.vt_write` one byte at a time (not the whole
-buffer in one call, as today), reading `self.engine.total_rows()` after every single byte and
-folding `before.saturating_sub(after)` into `rows_scrolled_off` after each one - the same
-accumulation `write` already does once per call, done once per byte instead. Keep the
-alternate-screen short-circuit (pull request 133's own fix) exactly as it is, checked once
-before the byte loop, not per byte - entering or leaving the alternate screen mid-buffer still
-has to be handled, but that is pull request 133's own mechanism and this task does not change
-it, only the granularity of the loop around it.
+Anchor a tracked reference on a row the kernel already knows the identity of before feeding a
+piece of output, and read where that same reference ends up afterward - since pruning only ever
+removes rows from the oldest end, the drop in the anchor's own position, counted from the
+oldest kept row, is exactly how many rows were pruned by that piece, whatever else was added
+below or above it in the same piece. One anchor and two reads per piece, not per byte:
 
-**Why this is exact for ordinary output, precisely:** a single byte fed to `vt_write` can
-complete at most one VT operation, and for ordinary input (a printable character, a UTF-8
-continuation byte, a C0 control, one byte of an escape or CSI sequence with no large numeric
-parameter) the most that one completed operation ever appends is one new row - regardless of
-how narrow the pane's columns are, since even a one-column pane wraps at most one new row per
-character. Eviction, by contrast, always removes a whole page at once (page granularity, cited
-above) - however small a page's own row count might be for very short lines, it is a bulk
-removal that happens far less than once per byte, so no single byte-sized step can ever supply
-enough newly-added rows to hide a same-step eviction behind them. Reading `total_rows()` after
-every byte therefore sees every eviction in its own step, separated from whatever growth
-happens in a later step, which is exactly what the current once-per-call comparison fails to
-do.
+1. Before the piece: read `self.engine.total_rows()` (the one read this task's write path
+   already keeps a copy of today, via `primary_total_rows`) to learn the current bottom
+   position, then `self.engine.track_grid_ref(Point::Screen(PointCoordinate { x: 0, y:
+   (total - 1) as u32 }))` - the row the kernel already knows the identity of, since it is
+   exactly the row `Terminal::top_row`'s own formula (task 15,
+   `crates/kernel/src/terminal.rs`) already names as the live screen's own bottom-most content
+   at this instant, at absolute identity `rows_scrolled_off + (total - 1)`.
+2. Feed the piece through `self.engine.vt_write`, then `drain_events` as today.
+3. After the piece: call the tracked reference's own `.point(PointSpace::Screen)`
+   (`screen.rs:219-245`). `Ok(None)` means the anchored row no longer has a meaningful value -
+   go to the fallback, below. `Ok(Some(coord))` means it survived, at `coord.y` - which, by the
+   same addressing `Terminal::page`/`Terminal::top_row` already rely on (position `p` in
+   `0..total` names absolute offset `rows_scrolled_off + p`, confirmed by the existing test
+   `a_page_spanning_the_seam_between_scrollback_and_the_active_screen_reads_consecutive_rows_
+   in_order`), means exactly `(total - 1) - coord.y` rows were pruned beneath it during this
+   piece, regardless of whatever was written above it in the same piece. Fold that count into
+   `rows_scrolled_off` the same way `write` already accumulates it.
 
-**A cheaper bound that is very likely also exact, named so it is not rediscovered the hard
-way, but not mandated here:** feeding in chunks bounded below one page's own row count,
-instead of one byte, follows from the identical argument - a chunk of `N` bytes of ordinary
-text adds at most `N` rows, so a chunk size kept safely under the smallest number of rows any
-one page eviction could ever remove would still make the comparison exact, at a fraction of
-byte-by-byte's own FFI-call count. This task does not mandate it because that "smallest number
-of rows per page" is not a value `ghostty_vt`'s own Rust bindings state anywhere this task
-found (the "~400 KiB" figure is a byte estimate, not a row count, and the per-row storage size
-behind it is an internal detail of `third_party/ghostty`'s own Zig implementation this task
-does not read to pin down) - using it without that number confirmed would be guessing at
-exactness, not proving it. If the measured cost of byte-by-byte (below) turns out to matter,
-this is the first thing to come back and justify properly, not a free upgrade to take now.
+**Confirm this by test, not only by reading the doc comment:** that `PointSpace::Screen`'s own
+`y` really is the same zero-is-oldest-kept-row counting `Terminal::page`'s existing formula
+uses (feed known content, prune some of it, read the tracked reference back, compare against
+`page()`'s own answer for the same row); that a tracked reference really does follow its row
+across a page eviction and a reflow (resize), not merely across ordinary scrolling (feed
+content past a real eviction boundary with the reference anchored on a row that survives it,
+and separately across a row-count-only resize); and what creating, holding and reading one
+costs, as part of the throughput budget below - `TrackedGridRef`'s own doc (`screen.rs:161-163`)
+says to "use them sparingly for long-lived anchors", which this task's one-per-piece, short-
+lived use is not quite either way this task found stated outright, so measure rather than
+assume the caution does or doesn't apply. Prefer reusing one `TrackedGridRef` across pieces via
+its own `.set()` (`screen.rs:247-267`) over creating and dropping a fresh one every piece, if
+the measurement favours it; state which was chosen and why.
 
-**The residual gap, named rather than chased:** a VT operation whose own numeric parameter is
-large (for example Insert Lines or Scroll Up with a large repeat count,
-`third_party/ghostty/src/terminal/Terminal.zig`'s `insertLines`/`scrollUp`) can still, in
-principle, complete atomically on the single byte that ends its escape sequence, adding more
-rows in that one step than one evicted page holds, and the engine gives no way to observe state
-midway through that one atomic step from outside it. Whether libghostty's own parser clamps such
-a parameter to a value too small for this to happen is a question about `third_party/ghostty`'s
-Zig source this task does not chase - editing or patching `third_party/` is not allowed (see
-Standing limits), and a definitive answer would mean reading deep into the Zig parser, which
-this intent's own plan has already declined to do elsewhere (C4's own risk note, plan.md). Name
-this gap in `write`'s own doc comment, as a known, out-of-scope limit, not a silent one - do not
-spend this task trying to close it.
+### The split bound: keeping the anchor itself safe to rely on
 
-**Cost, measured, not guessed:** per-byte `vt_write` plus a `total_rows()` read per byte turns
-one pair of engine calls per `write()` into up to 65,536 pairs for one full 64 KiB pty read.
-`crates/kernel/clippy.toml` disallows `std::time::Instant::now` inside this crate (doc-16 R110:
-no clock access in the kernel), so measure this from `crates/server`'s own tests, which already
-construct a bare `Terminal` directly (`crates/server/src/pane.rs`'s own test module, e.g.
-`terminal.write(b"hi")`) and already depend on the clock elsewhere - time a single `write` call
-with a large (tens of KiB), realistic buffer (plain numbered lines, not degenerate all-newline
-input) before and after this change, and report both numbers on this task's own pull request,
-the same way `Terminal::page`'s own doc already states a measured cost ("a few hundred
-microseconds for a 100-row, 80-column page against ~10,000 scrollback rows") rather than an
-assumed one. If the measured slowdown looks like it would visibly cost R19's 12 ms render
-budget (doc-9) under ordinary output, say so plainly on the pull request rather than deciding
-for Bruk whether it is acceptable - this task does not have the standing to make that call
-silently.
+A single piece that writes more new rows than the pane currently keeps can prune the anchor
+itself away before the piece finishes - pruning removes the oldest rows first, so if enough new
+content arrives in one piece, the engine's post-eviction steady state can end up built entirely
+from rows newer than the anchor, which sat at the bottom of the *pre-piece* content. A 64 KiB
+pty read can be tens of thousands of newlines, so this is not a remote case.
 
-**Stop and report, rather than improvise, if:** the chosen bound turns out not to be exact
-after all (a property test below finds a real, reproducible case where even byte-by-byte
-feeding still miscounts) - do not invent a second heuristic or patch `third_party/` to close it;
-report the finding and the options (the residual gap above, most likely) instead.
+This kernel's own `Terminal::new` (`crates/kernel/src/terminal.rs:203-222`) configures only a
+row cap, not a byte one: `set_scrollback_max_lines(Some(scrollback_lines))` (doc-9 R15, 10,000
+by default), with `set_scrollback_max_bytes(None)` explicitly disabling the byte limit, by its
+own comment, precisely so "the line limit [is] the only one in force." So the pane's own kept-
+row capacity is a row count this task can bound against directly, with no byte-to-row
+conversion to guess at: split an incoming buffer into pieces no larger than a conservative
+estimate of that capacity, since a piece can add at most one new row per byte of ordinary input
+(the same reasoning the rejected byte-by-byte draft already established, kept here for the
+upper bound on growth, not for the granularity of reading). State the exact formula chosen,
+with its own citations - built from `scrollback_lines` (the pane's own configured R15 limit),
+the active viewport's own height (`rows()`), and the "up to one page" of slop
+`set_scrollback_max_lines`'s own doc admits (`third_party/ghostty-vt-patched/src/
+terminal.rs:772-777`) - and confirm it by test: a piece sized exactly at the chosen bound, and
+one byte over it, against a pane actually configured at its cap, checking the anchor survives
+the first and is allowed to be lost on the second.
+
+### When the anchor is gone anyway: end the epoch, never guess
+
+If `.point()` reports the anchor gone after a piece - whether the split bound above was
+exceeded, or for any other reason - the kernel does not try to recover an exact count by any
+other means. It ends the current epoch exactly the way a column-count-changing resize already
+does (`Terminal::resize`'s own existing rule, `crates/kernel/src/terminal.rs`): bump `epoch`,
+and set `rows_scrolled_off` to a fresh, directly-read `total_rows()` as the new epoch's own
+floor - no inference needed, since nothing is carried across an epoch boundary. Every `RowId`
+issued before this point becomes unresolvable under `Terminal::page`'s own existing foreign-
+epoch rule, never silently reused. This drops the client's held scrollback rows rather than
+risking a wrong one - state this plainly as the safe floor this task relies on, not a last
+resort to avoid, and require a test that forces it (a piece deliberately larger than the split
+bound, or a pane configured with a deliberately tiny cap) and checks the epoch did bump and no
+pre-existing id now resolves to anything.
+
+**This closes the residual gap the rejected byte-by-byte draft could only name, not close:** a
+single VT operation whose own numeric parameter is enormous (Insert Lines or Scroll Up with a
+huge repeat count, `third_party/ghostty/src/terminal/Terminal.zig`'s `insertLines`/`scrollUp`)
+completing atomically and evicting more than one page at once no longer needs to be chased into
+the Zig parser to rule out, because this mechanism never depends on observing state *during*
+one atomic engine operation - only on whether the anchor is still there *after* it, with the
+epoch-ending fallback above as the answer either way. Say this explicitly, in `write`'s own doc
+comment and on this task's own pull request: the gap is closed, not merely narrowed.
+
+### The byte-by-byte feed: test-only, never shipped
+
+Keep a byte-by-byte reference implementation (feed `vt_write` one byte at a time, re-reading
+`total_rows()` after each) only as a differential test oracle, not as production code: run the
+same input through both it and the real, anchor-based `write`, and assert they produce
+identical resulting identities and content at every checkpoint. This is the simplest
+implementation to trust completely (one byte can add at most one row, as established above),
+which is exactly why it is worth keeping as the thing the real mechanism is checked against -
+never call it from anywhere `write` itself is reachable in production code.
+
+### Throughput budget
+
+Measure, from `crates/server`'s own tests (the kernel may not read the clock itself,
+`crates/kernel/clippy.toml`'s `disallowed-methods`, doc-16 R110), writing a large buffer (for
+example 50 MB of numbered lines) through `Terminal::write`, before this change and after it, on
+two panes: one with scrollback well under its configured cap, and one sitting at or over it -
+four numbers in total. If either "after" number is more than 10% slower than its own "before"
+pairing, stop and report rather than merging the cost in - do not average the two cases or
+report only the better one.
+
+The product spec names no separate throughput number in bytes or rows per second (checked:
+`docs/spec/` has no performance document; grepped every spec file for "throughput"/"MB/s"/
+"per second", found none) - the number this task is held to is doc-9's own R19: typed input is
+drawn into the next frame within 12 ms at the 95th percentile, and "printing a 100 MB file does
+not freeze the app or delay input to other panes" precisely because the app caps what it feeds
+the emulator in one frame and carries the rest over. A slower `write` directly shrinks how much
+the app can feed per 12 ms frame while still holding that cap, which is the product-level reason
+the 10% budget above matters, not a number this task invents independently of R19 - cite R19 by
+name when reporting the four measurements.
+
+**Stop and report, rather than improvise, if:** the throughput budget above is missed on either
+pane; a property test finds the mechanism miscounting in a case the epoch-ending fallback did
+not catch (which would mean the addressing assumption confirmed above was wrong, not that the
+mechanism itself needs a second heuristic bolted on); or only a change under `third_party/`
+could close some other gap this task's own tests turn up.
 
 ## What it must make true
 
@@ -163,16 +219,26 @@ report the finding and the options (the residual gap above, most likely) instead
   eviction boundary (the same technique the reviewer used, not guessed at), then one combined
   `write()` call spanning prune-and-regrowth is shown, before this task's fix, to reuse an id's
   content, and, after it, not to - kept as a permanent test, not a throwaway scratch check.
+- A differential test: the same input, fed through both the real anchor-based `write` and the
+  test-only byte-by-byte reference implementation, produces identical resulting identities and
+  content at every checkpoint.
+- A test for the split bound itself: a piece sized exactly at the chosen bound leaves the
+  anchor intact against a pane actually configured at its cap; one byte over it is allowed to
+  lose it (and is covered by the epoch-ending fallback test below, not left unchecked).
+- A test for the epoch-ending fallback: a piece deliberately larger than the split bound (or a
+  pane configured with a deliberately tiny cap) bumps the epoch exactly as a column-count resize
+  already does, and no id issued before that point resolves to anything afterward.
 - A property-style test, seeded and deterministic (the workspace has no `rand` dependency -
   confirmed by grep across every `Cargo.toml`; write a small, self-contained deterministic
   generator rather than adding one, since a new dependency needs its own licence and
   `boundaries.toml` review this task does not ask for): writes a bounded, large number of
   numbered lines (so each row's expected content is known in advance) through a pane sitting at
   its scrollback cap, in randomly sized chunks (mixing many small chunks with occasional large
-  ones so both the byte-by-byte path and realistic 64 KiB-sized pty reads are exercised), and
-  after every single write, pages every row the terminal currently reports as kept (`oldest_
-  row()` through `top_row()`) and asserts its content is exactly the line that id was first
-  given - bounded in total size/iterations, not by wall-clock sleeping (`testing-rust.md`).
+  ones so the split bound's own boundary and realistic 64 KiB-sized pty reads are both
+  exercised), and after every single write, pages every row the terminal currently reports as
+  kept (`oldest_row()` through `top_row()`) and asserts its content is exactly the line that id
+  was first given - bounded in total size/iterations, not by wall-clock sleeping
+  (`testing-rust.md`).
 - The same property test, with row-count-only and column-count-changing resizes mixed in at
   random points: a row-only resize must leave every surviving id's content exactly as it was;
   a column-count change ends the epoch (`Terminal::resize`'s own existing rule) and the
@@ -181,12 +247,13 @@ report the finding and the options (the residual gap above, most likely) instead
   stream, at random points, including entering and leaving inside the same chunk) mixed in
   too: the primary screen's ids must survive every excursion exactly as pull request 133's own
   tests already prove in isolation, now also under random chunking and concurrent pruning.
-- The hot path's cost, measured before and after this change with a timed write of a large
-  buffer from `crates/server`'s own tests, with both numbers reported on this task's own pull
-  request.
-- `Terminal::write`'s own doc comment states, in its own words: the bound this task chose, why
-  it is exact for ordinary output, and the residual gap named above - so the next reader does
-  not have to re-derive any of this from the diff.
+- The throughput budget above: four measured numbers (before/after, below-cap/at-cap) from
+  `crates/server`'s own tests, reported on this task's own pull request against doc-9's R19,
+  with the 10% stop-and-report threshold honoured, not relaxed.
+- `Terminal::write`'s own doc comment states, in its own words: the anchor-based mechanism, the
+  split bound and its formula, the epoch-ending fallback, and that it closes the residual gap
+  named in the rejected byte-by-byte draft - so the next reader does not have to re-derive any
+  of this from the diff.
 
 ## Standing limits
 
@@ -198,26 +265,38 @@ report the finding and the options (the residual gap above, most likely) instead
 - Never paste environment output or raw failing output into a commit, pull request or comment.
 - Do not add a new workspace dependency (such as a `rand` crate) for the property tests' own
   randomness; write a small deterministic generator instead.
+- The byte-by-byte feed is allowed only inside a test, as the differential oracle above; it is
+  never called from `write` or anywhere else reachable in production code.
 
 ## Done when
 
-- `Terminal::write` feeds the engine at the bound this task chose (byte-by-byte, or the cheaper
-  chunked bound above if its own row-count-per-page figure was confirmed and the reasoning
-  written down with the same rigour), reading `total_rows()` and folding every drop into
-  `rows_scrolled_off` at that granularity, with the alternate-screen short-circuit (pull request
-  133) kept exactly as it is.
+- `Terminal::write` measures each piece's own prune with a tracked reference anchored on a row
+  the kernel already knows the identity of, reads its position back after the piece, and folds
+  the exact drop into `rows_scrolled_off` - with the split bound keeping the anchor itself
+  reliable, and the epoch-ending fallback in place for when it is lost anyway. The
+  alternate-screen short-circuit (pull request 133) is kept exactly as it is.
+- `PointSpace::Screen`'s own addressing was confirmed, by test, to match `Terminal::page`'s
+  existing zero-is-oldest-kept-row formula; that a tracked reference follows its row across a
+  real page eviction and across a resize was confirmed, by test, not only by reading the doc
+  comment.
+- The split bound's own formula is stated with its citations (`scrollback_lines`, the active
+  viewport's height, the "up to one page" slop), and confirmed by test at its own boundary.
 - The regression test built from the reviewer's own reproducer exists, fails before the fix and
   passes after it.
+- The differential test, the split-bound test and the epoch-ending fallback test above all
+  exist and pass.
 - The three property tests above (plain chunking at the cap; with resizes mixed in; with
   alternate-screen excursions mixed in) exist, are seeded and deterministic, use no new
   workspace dependency, are bounded in size rather than wall-clock time, and pass.
-- The hot path's cost is measured before and after, from `crates/server`'s own tests (never
-  from inside `crates/kernel`, which may not read the clock), and both numbers are reported on
-  this task's own pull request, with a plain statement of whether the slowdown looks like it
-  could visibly cost R19's render budget.
-- `Terminal::write`'s own doc comment states the bound, why it is exact for ordinary output, and
-  the residual gap this task did not chase.
-- If the chosen bound was found, by a property test, not to be exact after all, this task stops
-  and reports that finding and the options instead of inventing a second heuristic or touching
-  `third_party/` - and this pull request says so plainly if it happened.
+- The throughput budget is measured (four numbers, below-cap and at-cap, before and after) from
+  `crates/server`'s own tests (never from inside `crates/kernel`, which may not read the
+  clock), reported on this task's own pull request against doc-9's R19, and the 10%
+  stop-and-report threshold was honoured - if either number missed it, this task stopped and
+  reported instead of merging the cost in, and says so plainly.
+- `Terminal::write`'s own doc comment states the mechanism, the split bound, the epoch-ending
+  fallback, and that the residual gap named in the rejected byte-by-byte draft is closed, not
+  merely narrowed.
+- If anything above forced a stop-and-report instead (the throughput budget, a property test
+  finding a real miscount, or a gap only `third_party/` could close), this task's own pull
+  request says so plainly, with the options, rather than inventing a second heuristic.
 - `just check` passes on this task's own branch, built on top of task 15.

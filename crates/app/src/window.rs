@@ -855,7 +855,7 @@ mod paste_keystroke_tests {
 #[cfg(test)]
 mod key_bytes_for_model_tests {
     use gpui::Modifiers;
-    use steg_sdk::{Cursor, CursorShape, Screen, Size};
+    use steg_sdk::{Cursor, CursorShape, RowId, Screen, Size};
 
     use super::{Model, key_bytes_for_model};
 
@@ -877,6 +877,17 @@ mod key_bytes_for_model_tests {
             bracketed_paste: false,
             application_cursor_keys,
             alternate_screen: false,
+            // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
+            // this module's own key-bytes wiring test - an arbitrary but valid value
+            // keeps this fixture compiling.
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
         })
     }
 
@@ -909,7 +920,7 @@ mod send_pasted_text_tests {
     use std::io::Read as _;
     use std::os::unix::net::UnixStream;
 
-    use steg_sdk::{Connection, Cursor, CursorShape, Incoming, Screen, Size, WireRole};
+    use steg_sdk::{Connection, Cursor, CursorShape, Incoming, RowId, Screen, Size, WireRole};
 
     use super::{
         Model, Writer, send_pasted_text, send_pasted_text_for_model, wrap_bracketed_paste,
@@ -933,6 +944,17 @@ mod send_pasted_text_tests {
             bracketed_paste,
             application_cursor_keys: false,
             alternate_screen: false,
+            // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
+            // this module's own bracketed-paste wiring test - an arbitrary but valid
+            // value keeps this fixture compiling.
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
         })
     }
 

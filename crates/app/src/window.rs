@@ -53,13 +53,16 @@ struct AttachedState {
     /// nothing in this app's own design ever re-attaches this state to a
     /// different pane.
     ended: Option<steg_sdk::EndReason>,
-    /// This task's own addition (08-app-scroll-view, R3): the offset and the fetched rows
-    /// behind the live screen a wheel/trackpad scroll moves - `render`'s own `Scrollback::
-    /// rows_to_draw` call reads it, `on_scroll` moves it, a key press or a paste resets it
-    /// (`send_bytes`, `on_key_down`'s own paste branch), and a resize ends its epoch
-    /// (`on_resize`). C3 (decided): this is the only place the offset lives - nothing is
-    /// added to the server.
-    scrollback: Scrollback,
+    /// This task's own addition (08-app-scroll-view, R3), reworked after review against
+    /// task 15's `top_row`/`oldest_row`: the anchor and the fetched rows behind the live
+    /// screen a wheel/trackpad scroll moves. `Rc<RefCell<_>>`, the same shape `model`
+    /// already is - `terminal_element::terminal`'s own paint closure borrows it directly
+    /// at paint time, so a frame's own join (`Scrollback::rows_to_draw`) never clones the
+    /// rows it draws (item 7). `handle_client_event`'s `Update` arm calls `Scrollback::
+    /// observe_screen` on every update; `on_scroll` moves the anchor; a key press or a
+    /// paste resets it (`send_bytes`, `on_key_down`'s own paste branch). C3 (decided):
+    /// this is the only place the anchor lives - nothing is added to the server.
+    scrollback: Rc<RefCell<Scrollback>>,
     /// The fractional row this task's own wheel/trackpad accumulator (`accumulate_scroll_
     /// rows`) is still carrying between scroll events - a trackpad's own pixel deltas
     /// rarely land on a whole row, and momentum sends many more events after the fingers
@@ -252,6 +255,20 @@ impl AppWindow {
             }
         });
 
+        // Seeded from the attach snapshot's own fields, before anything else ever reads
+        // them - `observe_screen`'s own epoch/oldest_row bookkeeping starts here rather
+        // than the first `ClientEvent::Update`, the same way `Model::from_snapshot` itself
+        // does not wait for one.
+        let mut scrollback = Scrollback::new();
+        {
+            let model_ref = model.borrow();
+            scrollback.observe_screen(
+                model_ref.top_row(),
+                model_ref.oldest_row(),
+                model_ref.alternate_screen(),
+            );
+        }
+
         self.phase = Phase::Attached(Box::new(AttachedState {
             model,
             metrics,
@@ -264,7 +281,7 @@ impl AppWindow {
             _resize_subscription: resize_subscription,
             _receive_task: receive_task,
             ended: None,
-            scrollback: Scrollback::new(),
+            scrollback: Rc::new(RefCell::new(scrollback)),
             scroll_carry: Cell::new(0.0),
         }));
         cx.notify();
@@ -282,6 +299,19 @@ impl AppWindow {
             ClientEvent::Update(update) => {
                 if let Phase::Attached(state) = &self.phase {
                     state.model.borrow_mut().apply(update);
+                    // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
+                    // `oldest_row`/`alternate_screen` on every update - this is the one
+                    // call site that keeps it in step with the live screen (module doc on
+                    // `Scrollback`'s own fields): an epoch change, `oldest_row` advancing
+                    // past the anchor, and the alternate screen all get noticed here, not
+                    // reactively from `on_scroll` alone.
+                    let model_ref = state.model.borrow();
+                    state.scrollback.borrow_mut().observe_screen(
+                        model_ref.top_row(),
+                        model_ref.oldest_row(),
+                        model_ref.alternate_screen(),
+                    );
+                    drop(model_ref);
                     cx.notify();
                 }
                 false
@@ -315,19 +345,19 @@ impl AppWindow {
                 cx.notify();
                 true
             }
-            // This task's own replacement for Step 6's placeholder: folds the reply into
-            // `Scrollback` (success or refusal either way clears `in_flight` -
-            // `Scrollback::apply_page`/`fail_fetch`'s own doc), then repaints - a further
-            // fetch, if the offset is still near the edge of what landed, is `render`'s
-            // own job the next time it runs (`AppWindow::render`'s call to `Scrollback::
+            // Folds the reply into `Scrollback` (success or refusal either way clears
+            // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
+            // repaints - a further fetch, if the anchor is still near the edge of what
+            // landed, is `on_scroll`'s own job the next time it runs (`Scrollback::
             // fetch_decision`), not this handler's.
             ClientEvent::Page(result) => {
                 if let Phase::Attached(state) = &mut self.phase {
                     match result {
                         Ok(page) => {
-                            state.scrollback.apply_page(page);
+                            let visible_rows = visible_rows_for(state);
+                            state.scrollback.borrow_mut().apply_page(page, visible_rows);
                         }
-                        Err(_error) => state.scrollback.fail_fetch(),
+                        Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
                     }
                     cx.notify();
                 }
@@ -380,16 +410,16 @@ impl AppWindow {
         if let Some(next) = size::declare_if_changed(state.declared_size.get(), computed) {
             state.declared_size.set(next);
             state.writer.declare_size(next.columns, next.rows);
-            // This task's own reviewer decision 2: a declared size change may or may not
-            // actually be a column-count change that ends the kernel's own identity epoch
-            // (`crates/kernel/src/terminal.rs`'s own `RowId`/`resize` doc - a row-count-
-            // only resize does not), but this app has no way to tell which from here, and
-            // drawing an ended epoch's rows as if still contiguous with a resized screen
-            // would be silently wrong rather than loudly so. The simplest honest
-            // behaviour: treat every declared size change as ending it, returning to the
-            // live screen and dropping whatever was held - at the cost of occasionally
-            // discarding still-valid rows on a resize that only changed the row count.
-            state.scrollback.end_epoch();
+            // This task's own rework, replacing reviewer decision 2's unconditional
+            // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
+            // pull request): whether a declared size change is actually a column-count
+            // change that ends the kernel's own identity epoch is no longer this app's own
+            // guess to make. Task 15 put `top_row`/`oldest_row` on every update, so
+            // `Scrollback::observe_screen` (called from `handle_client_event`'s own
+            // `Update` arm, right after the server's own reply to this size change lands)
+            // detects a real epoch change directly, by comparing `top_row.epoch` - a
+            // row-count-only resize, which never changes the epoch, correctly keeps every
+            // held row instead of discarding them for nothing.
         }
     }
 
@@ -408,7 +438,7 @@ impl AppWindow {
             // byte this app ever sends to the program goes through this one function
             // (the IME's committed-text path included), so this is the one place that
             // guarantee needs stating once.
-            state.scrollback.reset();
+            state.scrollback.borrow_mut().reset();
             state.writer.send_input(bytes);
         }
     }
@@ -448,7 +478,7 @@ impl AppWindow {
                 // `send_pasted_text` goes straight to `Writer::send_input`, never through
                 // `send_bytes`, so this needs its own call (`send_bytes`'s own doc on the
                 // other one).
-                state.scrollback.reset();
+                state.scrollback.borrow_mut().reset();
                 let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
                 send_pasted_text_for_model(
                     &mut state.writer,
@@ -490,9 +520,19 @@ impl AppWindow {
         let Phase::Attached(state) = &mut self.phase else {
             return;
         };
-        if !wheel_scrolls_steg_scrollback(&state.model.borrow()) {
-            return;
-        }
+        let (top_row, oldest_row) = {
+            let model_ref = state.model.borrow();
+            if !wheel_scrolls_steg_scrollback(&model_ref) {
+                return;
+            }
+            (model_ref.top_row(), model_ref.oldest_row())
+        };
+        // This task's own case to handle (review nit): claims the gesture the moment the
+        // gate above passes, the same way `on_key_down` stops propagation once it has
+        // actually mapped a keystroke to something - everything the gate above refuses is
+        // left exactly alone, for Task 10 to decide, so propagation only stops here, never
+        // before the gate.
+        cx.stop_propagation();
         // Only the vertical component: this app has no horizontal scroll to speak of,
         // and `ScrollDelta::pixel_delta` gives pixels for both axes in one call either
         // way, so there is nothing to gain from reading `.x` here too.
@@ -504,11 +544,19 @@ impl AppWindow {
         if whole_rows == 0 {
             return;
         }
-        let moved = state.scrollback.scroll_by(whole_rows);
+        let moved = state
+            .scrollback
+            .borrow_mut()
+            .scroll_by(whole_rows, top_row, oldest_row);
         if state.ended.is_none() {
             let visible_rows = visible_rows_for(state);
-            if let Some((first, max_rows)) = state.scrollback.fetch_decision(visible_rows) {
-                state.scrollback.begin_fetch();
+            let decision =
+                state
+                    .scrollback
+                    .borrow()
+                    .fetch_decision(top_row, oldest_row, visible_rows);
+            if let Some((first, max_rows)) = decision {
+                state.scrollback.borrow_mut().begin_fetch(first, max_rows);
                 Scrollback::request_page(&mut state.writer, first, max_rows);
             }
         }
@@ -817,16 +865,6 @@ impl Render for AppWindow {
                     Appearance::Dark => foundations::steg_dark(theme.session()),
                     Appearance::Light => foundations::steg_light(theme.session()),
                 };
-                // This task's own addition (08-app-scroll-view, R3): which rows
-                // `terminal_element::terminal` draws - the live screen unchanged at
-                // offset `0`, or `Scrollback`'s own spliced rows otherwise - decided
-                // once here, the same way for either branch below (`terminal`'s own
-                // doc on why this element itself never makes the decision).
-                let scrolled = state.scrollback.offset() != 0;
-                let visible_rows = visible_rows_for(state);
-                let rows = state
-                    .scrollback
-                    .rows_to_draw(state.model.borrow().rows(), visible_rows);
                 // TASK-1.129: when `ended` is `None` (the ordinary case, for the whole
                 // of this attachment's life until its pane ends, if ever), this branch
                 // is unchanged from before this task - same chain, same arguments, no
@@ -845,7 +883,7 @@ impl Render for AppWindow {
                         .on_scroll(cx.listener(Self::on_scroll))
                         .child(div().flex_1().child(terminal_element::terminal(
                             Rc::clone(&state.model),
-                            rows,
+                            Rc::clone(&state.scrollback),
                             state.metrics.clone(),
                             terminal_theme,
                             Rc::clone(&state.row_cache),
@@ -854,7 +892,6 @@ impl Render for AppWindow {
                             Rc::clone(&state.last_bounds),
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
-                            scrolled,
                         )))
                         .child(
                             div()
@@ -871,7 +908,7 @@ impl Render for AppWindow {
                         .on_scroll(cx.listener(Self::on_scroll))
                         .child(terminal_element::terminal(
                             Rc::clone(&state.model),
-                            rows,
+                            Rc::clone(&state.scrollback),
                             state.metrics.clone(),
                             terminal_theme,
                             Rc::clone(&state.row_cache),
@@ -880,7 +917,6 @@ impl Render for AppWindow {
                             Rc::clone(&state.last_bounds),
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
-                            scrolled,
                         ))
                 }
             }
@@ -1378,13 +1414,17 @@ mod send_pasted_text_tests {
 #[cfg(test)]
 mod wheel_scroll_tests {
     use gpui::TouchPhase;
-    use steg_sdk::{Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Screen, Size};
+    use steg_sdk::{
+        Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, RowId, Screen, Size,
+    };
 
     use super::{Model, accumulate_scroll_rows, carry_for_phase, wheel_scrolls_steg_scrollback};
 
     /// A model built straight from a snapshot, with mouse mode and the alternate screen
     /// the two fields R6's gate reads - the same shape `key_bytes_for_model_tests`'s own
     /// `model_with` uses, duplicated here for the same reason that module's own doc gives.
+    /// `top_row`/`oldest_row` are literal placeholders (task 15 merged in after this
+    /// fixture was first written) - `wheel_scrolls_steg_scrollback` reads neither.
     fn model_with(mouse: Option<MouseMode>, alternate_screen: bool) -> Model {
         Model::from_snapshot(Screen {
             rows: Vec::new(),
@@ -1400,6 +1440,14 @@ mod wheel_scroll_tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
         })
     }
 

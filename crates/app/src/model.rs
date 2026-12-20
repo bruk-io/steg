@@ -133,32 +133,19 @@ impl Model {
     }
 
     /// The absolute identity of the live screen's own top row - `Screen::top_row`'s own
-    /// doc says precisely what this means and how it moves (R4; this task,
-    /// "a-terminal-to-use-every-day/15-top-row-identity").
+    /// doc says precisely what this means and how it moves (R4; task 15,
+    /// "a-terminal-to-use-every-day/15-top-row-identity"). Read by `window.rs`'s own
+    /// `Scrollback::observe_screen` call site and by `terminal_element::terminal`'s own
+    /// paint closure (08-app-scroll-view's rework).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
-                      fetch to it"
-        )
-    )]
     pub fn top_row(&self) -> RowId {
         self.top_row
     }
 
     /// The absolute identity of the oldest row the pane still retains in the current
-    /// epoch - `Screen::oldest_row`'s own doc (R4; this task).
+    /// epoch - `Screen::oldest_row`'s own doc (R4; task 15). Read the same way `top_row`
+    /// is (above).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
-                      fetch to it"
-        )
-    )]
     pub fn oldest_row(&self) -> RowId {
         self.oldest_row
     }

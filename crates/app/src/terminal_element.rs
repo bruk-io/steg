@@ -57,6 +57,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::AppWindow;
 use crate::accessibility::reduce_motion_enabled;
+use crate::clock::{Clock, SystemClock};
 use crate::metrics::CellMetrics;
 use crate::model::{Model, run_columns};
 
@@ -182,8 +183,17 @@ pub fn row_cache() -> Rc<RefCell<RowCache>> {
 }
 
 /// A fresh cursor-fade state - one per window, created once, alongside [`row_cache`].
-pub fn cursor_fade_state() -> Rc<RefCell<CursorFadeState>> {
-    Rc::new(RefCell::new(CursorFadeState::default()))
+/// `clock` is this task's own addition (R8): the shipped app passes [`SystemClock`]
+/// (`main.rs`'s one call site), the wall clock, so the dissolve looks and behaves exactly
+/// as it does today; a scenario passes a clock of its own instead, so the same phase
+/// arithmetic reaches a scripted point deterministically.
+pub fn cursor_fade_state(clock: Rc<dyn Clock>) -> Rc<RefCell<CursorFadeState>> {
+    Rc::new(RefCell::new(CursorFadeState {
+        cycle_started_at: clock.now(),
+        scheduled_wake: None,
+        was_in_focus: false,
+        clock,
+    }))
 }
 
 fn paint_grid(
@@ -404,6 +414,30 @@ fn should_show_cursor_fade(
     ended: bool,
 ) -> bool {
     window_active && pane_focused && cursor_visible && blink_requested && !reduce_motion && !ended
+}
+
+/// How far through the dissolve's own cycle `now` falls, given when the current cycle
+/// started and the cycle's own length (`0.0` to `1.0`, reduced mod 1) - this task's own
+/// addition (R8): the one place the phase arithmetic lives, pulled out of
+/// [`paint_cursor_fade`] because `Instant::elapsed()` always calls the real
+/// `Instant::now()` internally, no matter what `cycle_started_at` holds, so it can never be
+/// made to read a clock the caller controls. A plain subtraction instead - `now` is read
+/// once, by the caller, from whatever [`Clock`] `CursorFadeState` holds, so this function
+/// itself takes no `Clock` and reads no time of its own; passing two plain `Instant`s a
+/// known `Duration` apart proves it without one. Saturates rather than go negative if `now`
+/// is somehow before `cycle_started_at` (`Instant::saturating_duration_since`) - the wall
+/// clock cannot do that, but a fake or scenario-controlled one could.
+#[must_use]
+fn fraction_through_cycle(now: Instant, cycle_started_at: Instant, cycle: Duration) -> f32 {
+    let elapsed_seconds = now
+        .saturating_duration_since(cycle_started_at)
+        .as_secs_f32();
+    let cycle_seconds = cycle.as_secs_f32();
+    if cycle_seconds > 0.0 {
+        (elapsed_seconds / cycle_seconds).rem_euclid(1.0)
+    } else {
+        0.0
+    }
 }
 
 /// The duration from `fraction_through_cycle` to the next of the cycle's own boundaries,
@@ -794,24 +828,31 @@ fn run_key(row: usize, column: u16, run: &Run) -> u64 {
 /// This window's own cursor-fade state (TASK-1.127's plan): when the current fade cycle
 /// started, whatever wake is currently scheduled for it (dropping it cancels it outright -
 /// "if you drop a task it will be cancelled immediately", `gpui-0.2.2/src/executor.rs:54`,
-/// the doc comment directly on `Task`), and whether the *previous* paint found the window
+/// the doc comment directly on `Task`), whether the *previous* paint found the window
 /// active and this pane focused - compared against the current paint so a transition into
 /// focus can be told apart from an ordinary repaint while already focused, with no gpui
 /// subscription at all (0.2.2 exposes no public one for window activation; TASK-1.127's
-/// plan). One per window, held alongside [`RowCache`] for the same reason: it must survive
-/// across repaints, never rebuilt per paint.
+/// plan) - and the clock this task's own addition reads time from (R8), so the phase this
+/// state drives can be read from something other than the wall clock. One per window, held
+/// alongside [`RowCache`] for the same reason: it must survive across repaints, never
+/// rebuilt per paint.
 pub(crate) struct CursorFadeState {
     cycle_started_at: Instant,
     scheduled_wake: Option<Task<()>>,
     was_in_focus: bool,
+    clock: Rc<dyn Clock>,
 }
 
 impl Default for CursorFadeState {
+    /// Defaults to [`SystemClock`], the wall clock, so this file's own unit tests - built
+    /// before this task's seam existed - keep working unchanged (this task's own `task.md`).
     fn default() -> Self {
+        let clock: Rc<dyn Clock> = Rc::new(SystemClock);
         Self {
-            cycle_started_at: Instant::now(),
+            cycle_started_at: clock.now(),
             scheduled_wake: None,
             was_in_focus: false,
+            clock,
         }
     }
 }
@@ -823,7 +864,7 @@ impl CursorFadeState {
     /// next paint, triggered by the caller's own `cx.notify()`, re-arms a wake for the new
     /// cycle if the gate is still open.
     pub(crate) fn show_whole(&mut self) {
-        self.cycle_started_at = Instant::now();
+        self.cycle_started_at = self.clock.now();
         self.scheduled_wake = None;
     }
 }
@@ -873,7 +914,7 @@ fn paint_cursor(
         // so this is noticed on whichever paint happens to run next, not at the exact
         // instant of the OS event.
         if now_in_focus && !fade_state.was_in_focus {
-            fade_state.cycle_started_at = Instant::now();
+            fade_state.cycle_started_at = fade_state.clock.now();
         }
         fade_state.was_in_focus = now_in_focus;
     }
@@ -955,14 +996,15 @@ fn paint_cursor_fade(
     entity: &Entity<AppWindow>,
 ) {
     let pattern = steg_ui::foundations::MOTION_CURSOR_FADE_SHADED_DISSOLVE;
-    let cycle_started_at = fade.borrow().cycle_started_at;
-    let elapsed_seconds = cycle_started_at.elapsed().as_secs_f32();
-    let cycle_seconds = pattern.cycle.as_secs_f32();
-    let fraction = if cycle_seconds > 0.0 {
-        (elapsed_seconds / cycle_seconds).rem_euclid(1.0)
-    } else {
-        0.0
+    // The clock read once, here, in the imperative shell (module doc) - this task's own
+    // addition (R8): `fade`'s own `Clock` rather than `Instant::now()` directly, so a
+    // scenario can hold or advance what this reads. Everything downstream of `now` is the
+    // plain, pure `fraction_through_cycle`.
+    let (now, cycle_started_at) = {
+        let fade_state = fade.borrow();
+        (fade_state.clock.now(), fade_state.cycle_started_at)
     };
+    let fraction = fraction_through_cycle(now, cycle_started_at, pattern.cycle);
 
     let states = piece_states_at(
         fraction,
@@ -1124,6 +1166,7 @@ fn schedule_fade_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     // --- cell_origin (AC#3): the placement function, with no window at all -------------
 
@@ -1457,6 +1500,50 @@ mod tests {
         ));
     }
 
+    // --- fraction_through_cycle (R8): the phase arithmetic, pure - no Clock, no window --
+
+    #[test]
+    fn fraction_through_cycle_at_the_moment_the_cycle_starts_is_zero() {
+        let start = Instant::now();
+        assert_eq!(
+            fraction_through_cycle(start, start, Duration::from_secs(2)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn fraction_through_cycle_a_quarter_in_is_one_quarter() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(500);
+        let fraction = fraction_through_cycle(now, start, Duration::from_secs(2));
+        assert!((fraction - 0.25).abs() < 1e-6, "got {fraction}");
+    }
+
+    #[test]
+    fn fraction_through_cycle_past_a_full_turn_wraps_mod_one() {
+        let start = Instant::now();
+        // 2500ms into a 2000ms cycle is 1.25 turns through - wraps to 0.25, the same
+        // fraction a scenario holding the clock one full cycle later would see, so the
+        // dissolve never drifts across cycle boundaries.
+        let now = start + Duration::from_millis(2500);
+        let fraction = fraction_through_cycle(now, start, Duration::from_secs(2));
+        assert!((fraction - 0.25).abs() < 1e-6, "got {fraction}");
+    }
+
+    #[test]
+    fn fraction_through_cycle_before_the_cycle_started_saturates_to_zero() {
+        // Defensive, not reachable from the wall clock (time only ever moves forward
+        // there): a fake or scenario-controlled clock could still report `now` earlier
+        // than `cycle_started_at` was recorded. `saturating_duration_since` keeps this at
+        // the cycle's own start rather than go negative or panic.
+        let now = Instant::now();
+        let cycle_started_at = now + Duration::from_millis(1);
+        assert_eq!(
+            fraction_through_cycle(now, cycle_started_at, Duration::from_secs(2)),
+            0.0
+        );
+    }
+
     // --- next_wake (AC#3): the schedule itself, pure, no window -------------------------
 
     #[test]
@@ -1679,5 +1766,53 @@ mod tests {
              clock), never backward"
         );
         assert!(state.scheduled_wake.is_none());
+    }
+
+    // --- CursorFadeState reads its own clock, not the wall clock (R8) -------------------
+
+    /// A `Clock` the test sets directly - a `Cell<Instant>`, since there is never more
+    /// than one outstanding access: the test only ever gets or sets the one instant it
+    /// holds (this task's own `task.md`).
+    struct FakeClock(Cell<Instant>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+    }
+
+    #[test]
+    fn show_whole_and_the_focus_regain_retarget_both_read_the_states_own_clock() {
+        let first = Instant::now();
+        let fake: Rc<FakeClock> = Rc::new(FakeClock(Cell::new(first)));
+        let clock: Rc<dyn Clock> = fake.clone();
+        let mut state = CursorFadeState {
+            cycle_started_at: first,
+            scheduled_wake: Some(Task::ready(())),
+            was_in_focus: false,
+            clock,
+        };
+
+        // Advance the fake clock by an hour - real wall time has not moved anywhere
+        // close to that in the time this test takes to run, so `cycle_started_at`
+        // landing on this exact instant (not merely "close to now") shows `show_whole`
+        // read the fake, not `Instant::now()`.
+        let an_hour_later = first + Duration::from_secs(60 * 60);
+        fake.0.set(an_hour_later);
+        state.show_whole();
+        assert_eq!(state.cycle_started_at, an_hour_later);
+        assert!(state.scheduled_wake.is_none());
+
+        // `paint_cursor`'s own focus-regain re-target makes exactly this one assignment
+        // (`fade_state.cycle_started_at = fade_state.clock.now()`) - reproduced directly
+        // on the state here, since `main.rs` cannot open a window in a test run
+        // (`.claude/rules/app.md`) and this task extracts no function around that single
+        // line (only `fraction_through_cycle`, named in its own `task.md`). Advance the
+        // fake again, to a second instant equally implausible to reach by real-time
+        // drift within one test.
+        let two_hours_later = an_hour_later + Duration::from_secs(60 * 60);
+        fake.0.set(two_hours_later);
+        state.cycle_started_at = state.clock.now();
+        assert_eq!(state.cycle_started_at, two_hours_later);
     }
 }

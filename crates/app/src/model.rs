@@ -16,7 +16,7 @@
 //! Plain data: no `gpui::Window`/`Context` parameter anywhere in this file, which is what
 //! lets it be tested without a window (TASK-1.117's plan, §4).
 
-use steg_sdk::{Cursor, EndReason, MouseMode, Row, Screen, ScreenUpdate, Size, Wide};
+use steg_sdk::{Cursor, EndReason, MouseMode, Row, RowId, Screen, ScreenUpdate, Size, Wide};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many columns one run's own text spans: one cell per grapheme cluster it covers,
@@ -57,6 +57,8 @@ pub struct Model {
     bracketed_paste: bool,
     application_cursor_keys: bool,
     alternate_screen: bool,
+    top_row: RowId,
+    oldest_row: RowId,
 }
 
 impl Model {
@@ -74,6 +76,8 @@ impl Model {
             bracketed_paste: screen.bracketed_paste,
             application_cursor_keys: screen.application_cursor_keys,
             alternate_screen: screen.alternate_screen,
+            top_row: screen.top_row,
+            oldest_row: screen.oldest_row,
         }
     }
 
@@ -128,6 +132,37 @@ impl Model {
         self.alternate_screen
     }
 
+    /// The absolute identity of the live screen's own top row - `Screen::top_row`'s own
+    /// doc says precisely what this means and how it moves (R4; this task,
+    /// "a-terminal-to-use-every-day/15-top-row-identity").
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
+                      fetch to it"
+        )
+    )]
+    pub fn top_row(&self) -> RowId {
+        self.top_row
+    }
+
+    /// The absolute identity of the oldest row the pane still retains in the current
+    /// epoch - `Screen::oldest_row`'s own doc (R4; this task).
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
+                      fetch to it"
+        )
+    )]
+    pub fn oldest_row(&self) -> RowId {
+        self.oldest_row
+    }
+
     /// Applies one update: only the rows a `Delta` names, or the whole grid on a `Full`
     /// resync - O(rows changed), never O(screen), on a delta (TASK-1.117's plan §2). A
     /// `Full` resync's own `size` replaces this model's size, since a fresh `Screen` always
@@ -142,6 +177,8 @@ impl Model {
                 bracketed_paste,
                 application_cursor_keys,
                 alternate_screen,
+                top_row,
+                oldest_row,
                 ..
             } => {
                 for (index, row) in rows {
@@ -154,6 +191,8 @@ impl Model {
                 self.bracketed_paste = bracketed_paste;
                 self.application_cursor_keys = application_cursor_keys;
                 self.alternate_screen = alternate_screen;
+                self.top_row = top_row;
+                self.oldest_row = oldest_row;
             }
             ScreenUpdate::Full { screen, .. } => {
                 self.size = screen.size;
@@ -163,6 +202,8 @@ impl Model {
                 self.bracketed_paste = screen.bracketed_paste;
                 self.application_cursor_keys = screen.application_cursor_keys;
                 self.alternate_screen = screen.alternate_screen;
+                self.top_row = screen.top_row;
+                self.oldest_row = screen.oldest_row;
             }
             // A no-op, by design, not a placeholder (TASK-1.129): "ended"
             // is connection-lifecycle state, not terminal-grid state - it
@@ -288,6 +329,18 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            // This task's own two row identities ("a-terminal-to-use-every-day/
+            // 15-top-row-identity"): a placeholder, the same way the four mode facts
+            // above are off by default - `snapshot_with_row_ids`, below, is for the
+            // tests that are about these two fields themselves.
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
         }
     }
 
@@ -300,14 +353,35 @@ mod tests {
         }
     }
 
+    /// Two row ids distinct from each other and from `snapshot_with_size`'s own
+    /// placeholder - what the top_row/oldest_row tests below build from, the same reason
+    /// `mouse_mode`, above, exists for the mode facts.
+    fn top_and_oldest_row() -> (RowId, RowId) {
+        (
+            RowId {
+                epoch: 2,
+                offset: 9,
+            },
+            RowId {
+                epoch: 2,
+                offset: 3,
+            },
+        )
+    }
+
     /// `snapshot_with_size` with all four R4 mode facts on, instead of the off default every
-    /// other test in this module wants - what the mode-fact tests below build from.
+    /// other test in this module wants, and both row ids set to `top_and_oldest_row`'s own
+    /// distinct values instead of the placeholder - what the mode-fact and row-id tests
+    /// below build from.
     fn snapshot_with_modes_on(rows: Vec<Row>, size: Size) -> Screen {
+        let (top_row, oldest_row) = top_and_oldest_row();
         Screen {
             mouse: Some(mouse_mode()),
             bracketed_paste: true,
             application_cursor_keys: true,
             alternate_screen: true,
+            top_row,
+            oldest_row,
             ..snapshot_with_size(rows, size)
         }
     }
@@ -322,6 +396,9 @@ mod tests {
         assert!(model.bracketed_paste());
         assert!(model.application_cursor_keys());
         assert!(model.alternate_screen());
+        let (top_row, oldest_row) = top_and_oldest_row();
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
     }
 
     #[test]
@@ -331,6 +408,20 @@ mod tests {
         assert!(!model.bracketed_paste());
         assert!(!model.application_cursor_keys());
         assert!(!model.alternate_screen());
+        assert_eq!(
+            model.top_row(),
+            RowId {
+                epoch: 0,
+                offset: 0
+            }
+        );
+        assert_eq!(
+            model.oldest_row(),
+            RowId {
+                epoch: 0,
+                offset: 0
+            }
+        );
     }
 
     /// A `Delta` with no rows at all - a mode flipping with no cell content changed under
@@ -340,6 +431,7 @@ mod tests {
     #[test]
     fn a_delta_with_no_rows_still_changes_the_mode_facts() {
         let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        let (top_row, oldest_row) = top_and_oldest_row();
         model.apply(ScreenUpdate::Delta {
             rows: Vec::new(),
             cursor: cursor(),
@@ -347,12 +439,16 @@ mod tests {
             bracketed_paste: true,
             application_cursor_keys: true,
             alternate_screen: true,
+            top_row,
+            oldest_row,
             seq: 1,
         });
         assert_eq!(model.mouse(), Some(mouse_mode()));
         assert!(model.bracketed_paste());
         assert!(model.application_cursor_keys());
         assert!(model.alternate_screen());
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
     }
 
     /// A `Delta` that reports the same mode facts the model already holds leaves them
@@ -364,6 +460,7 @@ mod tests {
             vec![row(vec![narrow_run("aaaaa")])],
             Size::new(5, 1),
         ));
+        let (top_row, oldest_row) = top_and_oldest_row();
         model.apply(ScreenUpdate::Delta {
             rows: Vec::new(),
             cursor: cursor(),
@@ -371,12 +468,16 @@ mod tests {
             bracketed_paste: true,
             application_cursor_keys: true,
             alternate_screen: true,
+            top_row,
+            oldest_row,
             seq: 1,
         });
         assert_eq!(model.mouse(), Some(mouse_mode()));
         assert!(model.bracketed_paste());
         assert!(model.application_cursor_keys());
         assert!(model.alternate_screen());
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
     }
 
     /// A `Full` resync replaces every mode fact with its own screen's values, the same way
@@ -396,6 +497,9 @@ mod tests {
         assert!(model.bracketed_paste());
         assert!(model.application_cursor_keys());
         assert!(model.alternate_screen());
+        let (top_row, oldest_row) = top_and_oldest_row();
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
     }
 
     #[test]
@@ -461,6 +565,14 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
             seq: 1,
         });
         assert_eq!(model.rows()[0], row(vec![narrow_run("aaaaa")]));
@@ -492,6 +604,14 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
             seq: 1,
         });
         assert_eq!(model.cursor(), moved);

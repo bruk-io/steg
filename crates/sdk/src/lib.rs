@@ -37,7 +37,8 @@ pub use client_kind::ClientKind;
 pub use colour::Colour;
 pub use description::{
     ApiError, Description, ErrorCode, ErrorRecord, Event, Field, Follows, Method, MethodName,
-    Param, Request, Response, Returns, Role, ValueKind, Version, description, validate,
+    Param, Request, Response, Returns, Role, ValueKind, Version, description, noun_summary,
+    validate,
 };
 pub use ids::{ClientId, PaneId, SessionId, TabId};
 pub use keys::{key_names, named_key_bytes};

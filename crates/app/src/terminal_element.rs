@@ -145,6 +145,7 @@ pub fn terminal(
     scrollback: Rc<RefCell<Scrollback>>,
     metrics: CellMetrics,
     theme: TerminalTheme,
+    unfocused_outline_colour: Hsla,
     row_cache: Rc<RefCell<RowCache>>,
     focus_handle: FocusHandle,
     entity: Entity<AppWindow>,
@@ -186,6 +187,7 @@ pub fn terminal(
                         &model_ref,
                         &metrics,
                         &theme,
+                        unfocused_outline_colour,
                         bounds,
                         window,
                         cx,
@@ -479,6 +481,28 @@ fn cursor_paint_plan(
         return CursorPaint::Hollow;
     }
     CursorPaint::Steady
+}
+
+/// The one place that decides which colour a given `plan` paints with (review finding
+/// against PR 156/task 01: the outline painted in the session colour, not the design's
+/// `text.secondary` - Atoms.dc.html, card 07, "Filled in the session colour when active; a
+/// hollow outline otherwise"). This changes no decision about *which* `CursorPaint` variant
+/// is chosen - `cursor_paint_plan` above is untouched - only what colour `Hollow` paints
+/// with once chosen. `Hollow` is shared between an unfocused pane (R2) and an explicit
+/// `CursorShape::BlockHollow` request (C2, above): this function reads only `plan`, never
+/// why it is `Hollow`, so `hollow_colour` reaches both causes alike, the same way the shape
+/// already did before this fix.
+#[must_use]
+fn cursor_paint_colour(plan: CursorPaint, session_colour: Hsla, hollow_colour: Hsla) -> Hsla {
+    match plan {
+        CursorPaint::Hidden | CursorPaint::Dissolve => unreachable!(
+            "Hidden is handled by the !cursor.visible return above, and Dissolve by the \
+             should_run branch above - cursor_paint_plan never returns either of them past \
+             that point"
+        ),
+        CursorPaint::Hollow => hollow_colour,
+        CursorPaint::Steady | CursorPaint::Underline | CursorPaint::Bar => session_colour,
+    }
 }
 
 /// The six rectangles the cursor's own cell is divided into for the fade (TASK-1.127's
@@ -1041,6 +1065,7 @@ fn paint_cursor(
     model: &Model,
     metrics: &CellMetrics,
     theme: &TerminalTheme,
+    unfocused_outline_colour: Hsla,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -1134,7 +1159,7 @@ fn paint_cursor(
         CursorPaint::Hollow => {
             window.paint_quad(gpui::outline(
                 Bounds::new(origin, size),
-                colour,
+                cursor_paint_colour(plan, colour, unfocused_outline_colour),
                 gpui::BorderStyle::default(),
             ));
         }
@@ -1802,6 +1827,29 @@ mod tests {
                 cursor_paint_plan(shape, false, true, true, true, false, false),
                 CursorPaint::Hidden,
                 "visible = false, shape = {shape:?}"
+            );
+        }
+    }
+
+    // --- cursor_paint_colour: the one place that picks which colour a plan paints with --
+
+    #[test]
+    fn cursor_paint_colour_only_hollow_uses_the_hollow_colour() {
+        let session: Hsla = gpui::rgb(0x00_ff_00).into();
+        let hollow: Hsla = gpui::rgb(0xff_00_ff).into();
+
+        assert_eq!(
+            cursor_paint_colour(CursorPaint::Hollow, session, hollow),
+            hollow,
+            "Hollow paints with the colour its caller gave it for hollow, not the session \
+             colour"
+        );
+
+        for plan in [CursorPaint::Steady, CursorPaint::Underline, CursorPaint::Bar] {
+            assert_eq!(
+                cursor_paint_colour(plan, session, hollow),
+                session,
+                "{plan:?} is unaffected by this fix and still paints the session colour"
             );
         }
     }

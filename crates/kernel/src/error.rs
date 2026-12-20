@@ -11,10 +11,11 @@ use crate::target::Candidate;
 /// One variant per thing a caller can tell apart (rust.md).
 ///
 /// Not `Copy` (the former derive, kept while every variant was a plain id
-/// or two `usize`s): `InvalidLabel`, `InvalidTargetPath`, `TargetNotFound`
-/// and `TargetAmbiguous` each own a `String` or a `Vec`, and nothing in
-/// this crate relies on `Error` being `Copy` — every use is `?`,
-/// `.ok_or(...)`, `.expect(...)` or `assert_eq!`.
+/// or two `usize`s): `InvalidLabel`, `LabelCollidesWithPaneName`,
+/// `InvalidTargetPath`, `TargetNotFound` and `TargetAmbiguous` each own a
+/// `String` or a `Vec`, and nothing in this crate relies on `Error` being
+/// `Copy` — every use is `?`, `.ok_or(...)`, `.expect(...)` or
+/// `assert_eq!`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No session in the tree has this id.
@@ -31,9 +32,19 @@ pub enum Error {
         /// The position that was asked for.
         position: usize,
     },
-    /// A label contained `/`, or was made only of digits (doc-2 section 4;
-    /// see `label::validate`).
+    /// A label contained `/`, `:` or `.`, began with `@`, was made only of
+    /// digits, or was eight or more hexadecimal digits (doc-2 section 4,
+    /// R7; see `label::validate`).
     InvalidLabel(String),
+    /// A new label equalled another pane's current name - generated or
+    /// chosen (R7). New information, not a reuse of `InvalidLabel`, which
+    /// is about a label's own shape, never about what else holds it.
+    LabelCollidesWithPaneName {
+        /// The label that was asked for.
+        label: String,
+        /// The other pane that already holds it as its name.
+        holder: PaneId,
+    },
     /// A target path had the wrong number of `/`-separated segments, or an
     /// empty one — bad usage (doc-2 section 6's status 2), never "matched
     /// nothing" (status 3): an empty segment can never come from a real
@@ -146,8 +157,13 @@ impl fmt::Display for Error {
             Error::InvalidLabel(label) => {
                 write!(
                     f,
-                    "{label:?} is not a valid label: a label may not contain '/' or be made only of digits"
+                    "{label:?} is not a valid label: a label may not contain '/', ':' or '.', \
+                     begin with '@', be made only of digits, or be eight or more hexadecimal \
+                     digits"
                 )
+            }
+            Error::LabelCollidesWithPaneName { label, holder } => {
+                write!(f, "{label:?} is already pane {holder}'s current name")
             }
             Error::InvalidTargetPath(path) => {
                 write!(f, "{path:?} is not a valid target path")
@@ -227,6 +243,7 @@ impl std::error::Error for Error {
             | Error::PaneNotFound(_)
             | Error::PositionOutOfRange { .. }
             | Error::InvalidLabel(_)
+            | Error::LabelCollidesWithPaneName { .. }
             | Error::InvalidTargetPath(_)
             | Error::TargetNotFound { .. }
             | Error::TargetAmbiguous { .. }

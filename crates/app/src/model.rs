@@ -111,29 +111,19 @@ impl Model {
     }
 
     /// The pane's program's mouse-reporting mode, or `None` when it has not turned one on
-    /// (R4) - stored here for Step 10's mouse-event decision function; no caller yet.
+    /// (R4) - read by `window.rs`'s own wheel gating (R6: a program with mouse reporting
+    /// on is not this task's wheel case to handle at all, Task 10's own job) and, in
+    /// full, by Step 10's mouse-event decision function once that lands.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until Step 10 wires mouse-event handling to it"
-        )
-    )]
     pub fn mouse(&self) -> Option<MouseMode> {
         self.mouse
     }
 
-    /// Whether the alternate screen is the one currently active (R4) - stored here for Step
-    /// 10's "no scrollback to scroll into" case; no caller yet.
+    /// Whether the alternate screen is the one currently active (R4) - read by
+    /// `window.rs`'s own wheel gating (R6: the alternate screen has no scrollback of its
+    /// own to scroll into, so a wheel event over it is not this task's case to scroll
+    /// steg's own scrollback with).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until Step 10 wires mouse-event handling to it"
-        )
-    )]
     pub fn alternate_screen(&self) -> bool {
         self.alternate_screen
     }

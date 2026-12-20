@@ -547,12 +547,47 @@ mod tests {
         );
     }
 
+    /// `resolve_pane_str`'s own *first* fallback - the session check, hit
+    /// by a pane target of one segment (a bare pane id) from a connection
+    /// with no default session at all, before its own tab check (the
+    /// next test below) is ever reached. Review finding on this task's
+    /// own pull request: the sibling pane test (below) sets
+    /// `default_session: Some(session)`, which skips straight past this
+    /// branch to the tab one, leaving this call site - a bare pane id run
+    /// outside any pane, or an explicit `tab/pane` with no session
+    /// context - unproven by either existing test.
+    #[test]
+    fn a_partial_pane_target_omitting_the_session_part_from_context_none_is_bad_request() {
+        let (tree, _session, _tab, pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let pane_str = pane.to_string();
+
+        let error = resolve_pane_str(&tree, &context, &pane_str).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains(&pane_str),
+            "message should name the target given: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("session"),
+            "message should name the missing part (session): {}",
+            error.message
+        );
+        assert_ne!(
+            error.message,
+            "no target given, and this connection has no session context to fall back on",
+            "a target was given, so this must not be missing_context's own text"
+        );
+    }
+
     /// The pane equivalent, omitting both the session and tab parts (a
     /// bare pane id) with a real `default_session` but no `default_tab` -
     /// the session resolves for real, then the tab lookup is the one that
-    /// hits the missing default. Refused with a message naming the target
-    /// given and the part it is missing ("tab"), not the old "no target
-    /// given" text (R7).
+    /// hits the missing default (`resolve_pane_str`'s own *second*
+    /// fallback). Refused with a message naming the target given and the
+    /// part it is missing ("tab"), not the old "no target given" text
+    /// (R7).
     #[test]
     fn a_partial_pane_target_omitting_the_tab_part_from_context_with_no_tab_is_bad_request() {
         let (tree, session, _tab, pane) = tree_with_one_of_each();

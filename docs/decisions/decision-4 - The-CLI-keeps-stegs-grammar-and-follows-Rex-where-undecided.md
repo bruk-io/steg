@@ -65,7 +65,7 @@ Answered by Bruk on 2026-11-15:
 
 | Point | Answer |
 |---|---|
-| A2 and B10 | Not as Rex: a list is tab-separated, with full identifiers, no header and no alignment, the same piped or not |
+| A2 and B10 | Reversed on 2026-12-20: the orchestrator said "I lean towards the same output everywhere plus `--json` for scripts", and Bruk replied "agreed and we can reverse that earlier decision". The list is now a readable, aligned table with a header, the same piped or not, and `--json` is the form a script uses instead |
 | B2 | As Rex: `-q` prints identifiers only, one per line |
 | B4 | As Rex: `api list`, `api show` (steg's verb for Rex's `describe`), and `api call` |
 
@@ -93,19 +93,27 @@ against doc-1 and against Rex, and have not been put to you before.
 
 ### A2. A header line on lists
 
-- **Recommended:** never print one. doc-2 section 1 defines predictable as "no behaviour
-  that depends on whether a person is watching", and a header that appears only on a
-  terminal is exactly that. Never printing one makes a list's bytes identical piped or
-  not, and a person who wants names has `--json` or `show`.
-- **Alternative:** doc-2's proposal, a header only when stdout is a terminal. More
-  readable at a prompt, and it contradicts the document's own first principle.
-- **Cost of the wrong choice:** every script that reads a list has to know whether to
-  skip a line, and the answer depends on where it runs. That is the expensive mistake,
-  so it argues for never.
+- **Recommended:** print one. The original recommendation here was never to print a
+  header, so a list's bytes stayed identical piped or not, and a person who wanted names
+  used `--json` or `show`. **Reversed on 2026-12-20:** the orchestrator said "I lean
+  towards the same output everywhere plus `--json` for scripts", and Bruk replied "agreed
+  and we can reverse that earlier decision". The table, with its header, is now printed
+  the same piped or not - doc-2 section 1's own "no behaviour that depends on whether a
+  person is watching" still holds, since the header appears either way - and `--json` is
+  the form a script uses instead.
+- **Alternative:** doc-2's original proposal, a header only when stdout is a terminal,
+  was rejected because it contradicted the document's own first principle. The 2026-12-20
+  reversal does not choose this alternative either: the header is printed every time,
+  piped or not, never only on a terminal.
+- **Cost of the wrong choice:** unchanged in kind, reversed in direction: a script that
+  reads a list still must not have to guess whether a header line is there. Printing it
+  every time, piped or not, is what now guarantees that, the same way never printing one
+  used to.
 - **Note:** Rex does the readable thing: "Most commands print a table meant for reading",
   and its lists show short IDs by default. steg's section 6 chooses tab-separated full
   identifiers instead, which already favours the script over the reader.
-- **Related:** B10, whether columns are aligned on a terminal. Answer them together.
+- **Related:** B10, whether columns are aligned on a terminal, was answered the same way
+  and reversed the same day.
 
 ### A3. Short flags
 
@@ -338,11 +346,17 @@ The skill says only colour and alignment change when output is piped. doc-2 sect
 says a list is tab-separated and that "piping changes nothing else", and never mentions
 alignment.
 
-- **Recommended:** no alignment, ever. Tab-separated in both cases, so `cut`, `awk` and a
-  person all see the same thing, and the only terminal-dependent behaviour left in the
-  CLI is colour.
-- **Alternative:** align on a terminal. Then two of the three terminal-dependent
-  behaviours stay, and section 1's principle needs the exception written down twice.
+- **Recommended:** aligned, always. The original recommendation here was no alignment,
+  ever, so `cut`, `awk` and a person all saw the same tab-separated thing. **Reversed on
+  2026-12-20:** the orchestrator said "I lean towards the same output everywhere plus
+  `--json` for scripts", and Bruk replied "agreed and we can reverse that earlier
+  decision". Columns are now aligned the same piped or not, so a person and a script
+  reading plain text see the same table either way; the only terminal-dependent behaviour
+  left in the CLI is still colour, since alignment no longer depends on it at all.
+- **Alternative:** align on a terminal only, leaving it unaligned when piped. Rejected,
+  as before: two of the three terminal-dependent behaviours would stay, and section 1's
+  principle would need the exception written down twice. The 2026-12-20 reversal does not
+  choose this; it aligns every time instead.
 - **Answer with A2.**
 
 ## B. Edits to doc-2 that need no decision

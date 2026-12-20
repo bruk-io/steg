@@ -4,6 +4,7 @@
 
 mod accessibility;
 mod client;
+mod clock;
 mod ime;
 mod keys;
 mod metrics;
@@ -156,7 +157,9 @@ impl AppWindow {
         let metrics = CellMetrics::measure(window);
         let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
         let row_cache = terminal_element::row_cache();
-        let cursor_fade = terminal_element::cursor_fade_state();
+        // The shipped app's own clock: always the wall clock (R8), through the same
+        // `cursor_fade_state` a scenario drives with a clock of its own.
+        let cursor_fade = terminal_element::cursor_fade_state(Rc::new(clock::SystemClock));
 
         // One shared event channel for both threads (review finding 1): the reader's own
         // `Disconnected` and the writer thread's own now travel the exact same path to the

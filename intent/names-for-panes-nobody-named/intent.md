@@ -14,6 +14,10 @@ He then asked for something broader: "I think we also need to be able to generat
 
 He also finds the target's written form hard to read: "i find the / format hard to read.. can we use a scheme path? something with steg://". A target written as `session/tab/pane` is hard for him to read, and he asks whether a URL-like form beginning `steg://` could be used instead.
 
+On 2026-12-20, after reading the options, he answered in two messages, one after the other: "I think generated names and tmux style makes sense" and then "actually im between tmux and steg://". Together these settle that he wants generated names; what they leave open is how a target is written, where he is undecided between tmux's style (`session:tab.pane`) and a `steg://` form. The self-describing-parts idea (`s1/t2/p3`) was the orchestrator's suggestion, not his, and he did not pick it.
+
+The orchestrator then put that suggestion to him directly: tmux style is what a person types; a `steg://` form is the same target printed in links and logs, with room for a host, for example `steg://1:2.1`. He answered, on 2026-12-20: "ok i agree with your suggestion. lets make that change - consider how that id change impacts the different packages like the ui, sdk, server, cli and so on". This settles that he wants generated names; that a target is typed tmux-style (`session:tab.pane`); and that the same target is written with a `steg://` scheme where it is printed for links and logs. The suggestion was the orchestrator's, and he agreed to it.
+
 Checking the product spec and the code turned up context for these questions, recorded here, not as the problem itself and not as a solution:
 
 - The product spec already defines a short way to type a target. `docs/spec/doc-2 - Spec-CLI.md` section 4, and doc-15 R10: each part of a target is a full identifier, a label, a position (1, 2, ...), or the last four or more characters of an identifier, tried in that order. Checked on a running server: positions work today (`steg pane show 1/1/1` resolves session 1, tab 1, pane 1). So part of what Bruk asked for already exists; he did not know it did.
@@ -28,7 +32,9 @@ Checking the product spec and the code turned up context for these questions, re
 - A person can discover, from the CLI's help or from an error message, that a position and a label are already a shorter way to type a target than the full id.
 - Typing part of an identifier, as R10's suffix rule intends, reliably picks out exactly one thing when it should, rather than being silently read as a position; when a target matches more than one thing it is refused, naming the candidates.
 - The full id and a label a person chose keep working exactly as they do today.
-- A person reading a written target can tell which part is the session, which the tab and which the pane.
+- A target can be typed tmux-style, as `session:tab.pane`.
+- A target can be written and accepted as `steg://...`, carrying the same session, tab and pane parts, for use in links and logs.
+- The change is worked through every part of steg that reads, prints, stores or passes a target or an id - the window (app), the SDK, the server, the kernel, the command line, the wire protocol, the environment variables set inside a pane, the docs and the tests - with nothing left on the old form by accident.
 
 ## Affected users and systems
 
@@ -39,7 +45,7 @@ Checking the product spec and the code turned up context for these questions, re
 
 ## Constraints
 
-- Existing targets keep working: a full id, a label a person chose, and a `session/tab/pane` path, exactly as `docs/spec/doc-2 - Spec-CLI.md` section 4 and doc-15 R10 describe them today.
+- Existing targets keep working: a full id and a label a person chose, exactly as `docs/spec/doc-2 - Spec-CLI.md` section 4 and doc-15 R10 describe them today.
 
 ## Open questions
 
@@ -63,20 +69,22 @@ Steg's ids are sequential and zero-padded, so every id sharing a counter shares 
 
 ### Q7: What happens when a person's own label equals a generated name, or looks like an id or a position?
 
-### Q8: Does a script get a stable, fixed-shape form to depend on, given `--quiet` prints ids today?
+### Q8: What do `--quiet` and `--json` print now that a target can be typed tmux-style and written as `steg://`?
 
-### Q9: Does a `steg://` form replace the `session/tab/pane` path, or is it accepted alongside it?
+Both print bare ids today. Does a script get a stable, fixed-shape form it can depend on?
 
-### Q10: Is the real difficulty the `/` separator, or that three bare numbers look alike once written down?
+### Q9: Does the `session/tab/pane` path form stay accepted alongside the new tmux-style and `steg://` forms, for how long, or is it removed?
 
-A `steg://` form would still need to separate its session, tab and pane parts somehow, most likely still with `/`. Whether that leaves the problem unchanged, or whether `steg://` itself (as a visual cue that this is a target) is what Bruk is after, is the orchestrator's reading, not confirmed by him.
+Scripts and the CLI's own tests use the `/` form today.
 
-### Q11: What should the spec weigh as alternatives for telling a target's parts apart?
+### Q10: What is the exact shape of a `steg://` target?
 
-Candidates raised in this intent, none decided and none Bruk's own: tmux's `session:tab.pane` form, parts that say what they are (such as `s1/t2/p3`, or ids that carry their own kind), and generated names (this intent's other item) making bare numbers rare enough that the problem matters less, are all raised by the orchestrator, not by Bruk.
+Where does a host go, and is the part after the scheme `1:2.1` (tmux-style), or something path-like? M3 is remote and shared (doc-1 section 6), so this needs to leave room for a host.
 
-### Q12: Should a `steg://` form leave room for a host?
+### Q11: How is a partial target written tmux-style - a pane alone, a tab alone, `:2`, `.1`?
 
-M3 is remote and shared (doc-1 section 6); a scheme form decided now might need to carry a host later.
+### Q12: May a label contain `:` or `.`, now that those characters mark the tmux-style parts, and what happens to an existing label that does?
 
-### Q13: Does the existing grammar (doc-2 section 4) stay as an accepted form for scripts that already depend on it, or does it get migrated deliberately?
+### Q13: Do the environment variables steg sets inside a pane keep carrying bare ids, or do they change too?
+
+### Q14: Does the existing grammar (doc-2 section 4) stay as an accepted form for scripts that already depend on it, or does it get migrated deliberately?

@@ -61,7 +61,7 @@ This is the outcome the intent's own Q2 named as not independently checkable aga
 code, and it is **not met by this spec alone**. Delivering it needs a fact - "has the program
 asked for steady, for blinking, or made no request" - that the vendored engine's public
 surface does not expose at the pinned version (Design, "The program's own choice"); how the
-kernel obtains it is carried to area of concern C1, owned by Bruk, not decided here. Once that
+kernel obtains it is carried to area of concern C2, owned by Bruk, not decided here. Once that
 fact exists, in whatever shape the owner's decision gives it: a `Block` cursor whose most
 recent explicit request was steady, with no intervening blinking request, mode-12 set, or
 reset to default, paints `Steady` regardless of the `cursor-animation` setting and regardless
@@ -161,7 +161,7 @@ adds a second, scope-free broadcast, `broadcast_to_every_subscriber(state, event
 &TreeEvent)`, used for `setting.changed` alone: it iterates `state.subscribers.values()` the
 same way `broadcast` does, and delivers to every one whose `filter.name` allows the name,
 `filter.session` never checked at all - a deliberate asymmetry from every other event (named
-in area of concern C2, since it means a plain `event.watch` on one session also receives every
+in area of concern C3, since it means a plain `event.watch` on one session also receives every
 setting change, not only a global one via `--all`).
 
 **The app's own subscription.** `startup.rs`'s `run()` already does a sequence of blocking
@@ -234,7 +234,7 @@ Two candidate sources exist, and this spec decides neither:
    real ways for this second, partial parser to disagree with the real one over bytes they
    both see.
 
-Carried to area of concern C1, owner Bruk.
+Carried to area of concern C2, owner Bruk.
 
 ### Slices
 
@@ -254,8 +254,8 @@ painting change (R1). Four slices, each leaving `main` green, in this order:
    is the only escape hatch for a program, or a person, that wants a steady cursor - making it
    the right second slice, not the third. This is also where the app's first `event.watch`
    subscription is built, which is why folding `appearance` in (recommended, area of concern
-   C3) is cheapest here.
-3. **The fact and the wire** (R5). Waits on C1's owner decision. A required new field on
+   C4) is cheapest here.
+3. **The fact and the wire** (R5). Waits on C2's owner decision. A required new field on
    `Cursor` (`crates/sdk/src/screen.rs:133-144`) is a wire-shape change every build from this
    point on expects - decision-2's own addendum precedent applies (a screen gaining its `size`
    field did not bump the protocol version, "nothing built against version 1 has shipped," the
@@ -264,16 +264,71 @@ painting change (R1). Four slices, each leaving `main` green, in this order:
    the owner restarts the server after taking the new build; this spec adds no version
    negotiation.
 4. **`appearance` through the same subscription** (recommended, not required - area of concern
-   C3).
+   C4).
+
+### Lineage: requirements in force this spec touches
+
+`asdlc requirement list` read in full, then checked individually with `asdlc requirement show`
+against every requirement that names the cursor, capture-scenario stills, or a setting. None of
+R1-R7 above carries a `- replaces:` line, because none of them ends a requirement in force -
+checked, not assumed:
+
+- **`drawing-defects-seen-on-first-use.R1`** ("The character under a block cursor is legible
+  whenever the pane holds keyboard focus"): not replaced. Its own checkable claim - the glyph
+  is never fully hidden under a focused `Block` cursor - holds for every outcome
+  `cursor_paint_plan` can reach after this spec, `Dissolve` and `Steady` alike, exactly as it
+  does today: that requirement's own design already gives `Steady` the same glyph-reveal
+  `Dissolve` has (`paint_cursor_glyph_reveal` with `[PieceState::Whole; 6]`). This spec's R1-R5
+  change only *which* of `Dissolve`/`Steady` is chosen, never whether the chosen one reveals
+  the glyph. That requirement's own design prose also describes today's gate as "exactly
+  `should_show_cursor_fade`'s own gate" (`blink_requested && !reduce_motion && !ended`) - this
+  spec's own R1 changes that gate, but the description of *how* the gate worked is prose inside
+  that requirement's design, not its checkable clause, so changing the gate does not falsify
+  the requirement.
+- **`drawing-defects-seen-on-first-use.R2`** ("A pane without keyboard focus draws its block
+  cursor hollow"): not replaced. R7 above keeps `cursor_paint_plan`'s `!focused` arm untouched.
+- **`drawing-defects-seen-on-first-use.R3`** ("Bar and underline cursors are unaffected"): not
+  replaced, for the same reason R7 states: nothing here touches the non-`Block` shape arms.
+- **`a-terminal-to-use-every-day`**: every requirement in force read (`R1`-`R4`, `R9`-`R11`
+  built; `R5`-`R8`, `R12` in tasks). Only `R8` ("A cursor move with no cell change still
+  reaches the window at once") names the cursor at all, and it is about cursor *position*
+  reaching the window promptly over an unrelated path (a mouse-driven move with no cell
+  change), not about animation or a default blink state. Not replaced, not narrowed, not
+  touched by anything here.
+- **`record-the-app-without-a-window.R7`** ("The first two scenarios prove pull requests 99 and
+  101") and **`.R8`** ("The cursor dissolve's phase reads from a clock the app owns"): neither
+  replaced. `R8`'s own clock-seam claim is relied on unchanged (constraint table, row 1). `R7`'s
+  claim is about what `cursor-dissolve.toml`/`echoed-keys.toml` proved, historically, about two
+  pull requests (the capture tool's own determinism; the dissolve mechanism's existence) - that
+  stays true even though C5 above names `echoed-keys.toml`'s own stills as a slice-1 candidate
+  for re-capture. A still changing is not the same as this requirement becoming false: `R7`
+  never claims those stills are frozen forever, only that those two scenarios are what proved
+  those two historical pull requests.
+- **doc-9 (`Spec: terminal`) and doc-14 (`Spec: wire-protocol`)**: grepped both for
+  "cursor"/"Cursor". doc-14 has no mention at all. doc-9's only mention is an unchecked
+  checklist item naming a future task (TASK-1.39, the cell model), not a numbered requirement.
+  Neither names a numbered requirement this spec ends or rewords.
+- **doc-10 (`Spec: app`) R24 and R80**: both already cited above (Design, "The setting";
+  area of concern C4) as the convention R2-R4 copy, not as requirements this spec ends. R80
+  ("a setting is changed from the palette, applies at once... an override the server
+  remembers") is the general rule R2-R4 add a second instance of, and R4's own general
+  subscription mechanism is new work toward it, not a reworded restatement of it. R24 ("the app
+  follows the system's light and dark setting and can be pinned to either") stays exactly as
+  written whether or not C4's `appearance` slice is accepted - this spec does not change its
+  words, only (if accepted) builds code that makes it true for the first time.
+
+`asdlc requirement list --all`, run on this branch after the edit above, shows every one of the
+checked requirements unchanged - still `built` or `in tasks`, none moved to `replaced`,
+`replaced-by` or `retired-by` for any of them.
 
 ## How each constraint in the intent is met
 
 | Constraint | Met by |
 |---|---|
 | Time is read only through the app's own clock seam, never the wall clock directly. | Unchanged. `CursorFadeState`'s existing clock (`cursor_fade_state`, `terminal_element.rs:220-221`, already `Rc<dyn Clock>`) keeps governing the dissolve's own phase; no requirement here reads a clock of its own. |
-| The headless capture scenarios stay deterministic. `crates/app/scenarios/echoed-keys.toml` never requests a blinking cursor, which is exactly why its own comment in `focus-change-dissolve.toml` notes that scenario's stills were unchanged by an earlier task; once the cursor animates with no request at all, that scenario is no longer insulated from this change and its stills need re-checking. Not run against this change: most of its stills follow a key press, which restarts the cycle at whole (`CursorFadeState::show_whole`) regardless of the default, so they may be unaffected; the one candidate is its single idle `wait_ms = 500` step before the first `text` step, which this intent has not measured against the dissolve's own `phase_whole` plateau (roughly 602ms of a 1400ms cycle). Finding out, and updating any still that changes, belongs to the task that makes this change, not to this document. | Area of concern C4 names every candidate scenario (`echoed-keys.toml`, `scrollback.toml`; `cursor-dissolve.toml` and `focus-change-dissolve.toml` are confirmed unaffected, both already sending an explicit DECSCUSR) and says the task building slice 1 must run each and update whichever stills actually change - this spec does not compute that outcome blind, matching the repository's own stated norm. |
-| No wire shape is removed. A field may be added, if that is what answering Q2 needs. | R5/Design adds a field to `Cursor`, once slice 3's owner decision (C1) is made; nothing in any slice removes one. |
-| `crates/app/src/accessibility.rs`'s `reduce_motion_enabled` is a stub that always returns `false`, until TASK-1.63 gives it a real system read. The Reduce Motion outcome above can be proven today against `cursor_paint_plan` directly, with Reduce Motion passed in as `true`, but not yet against an actual system Reduce Motion toggle. | R6: provable only against `cursor_paint_plan` directly, exactly as the constraint allows; the real system read stays out of scope (area of concern C5). |
+| The headless capture scenarios stay deterministic. `crates/app/scenarios/echoed-keys.toml` never requests a blinking cursor, which is exactly why its own comment in `focus-change-dissolve.toml` notes that scenario's stills were unchanged by an earlier task; once the cursor animates with no request at all, that scenario is no longer insulated from this change and its stills need re-checking. Not run against this change: most of its stills follow a key press, which restarts the cycle at whole (`CursorFadeState::show_whole`) regardless of the default, so they may be unaffected; the one candidate is its single idle `wait_ms = 500` step before the first `text` step, which this intent has not measured against the dissolve's own `phase_whole` plateau (roughly 602ms of a 1400ms cycle). Finding out, and updating any still that changes, belongs to the task that makes this change, not to this document. | Area of concern C5 names every candidate scenario (`echoed-keys.toml`, `scrollback.toml`; `cursor-dissolve.toml` and `focus-change-dissolve.toml` are confirmed unaffected, both already sending an explicit DECSCUSR) and says the task building slice 1 must run each and update whichever stills actually change - this spec does not compute that outcome blind, matching the repository's own stated norm. |
+| No wire shape is removed. A field may be added, if that is what answering Q2 needs. | R5/Design adds a field to `Cursor`, once slice 3's owner decision (C2) is made; nothing in any slice removes one. |
+| `crates/app/src/accessibility.rs`'s `reduce_motion_enabled` is a stub that always returns `false`, until TASK-1.63 gives it a real system read. The Reduce Motion outcome above can be proven today against `cursor_paint_plan` directly, with Reduce Motion passed in as `true`, but not yet against an actual system Reduce Motion toggle. | R6: provable only against `cursor_paint_plan` directly, exactly as the constraint allows; the real system read stays out of scope (area of concern C6). |
 | A setting lasts only until the server stops; a permanent preference belongs to the configuration file, which is M2 and out of scope here. | R2/R3: no file write, the same override-map mechanism `appearance` already uses (`crates/kernel/src/setting.rs:26-28`), nothing new. |
 
 ## Open questions from intent
@@ -299,7 +354,7 @@ Not with today's wire shape, confirmed directly (Design, "The program's own choi
 them, and the engine's own internal flag that could (`cursor.is_default`) is never exposed
 through the FFI. The intent's own framing - "either the wire shape grows, or one of the two
 outcomes gives way" - is answered as: the wire shape grows (R5), but only once the owner
-decides how the kernel obtains the fact (area of concern C1); until then, the outcome gives
+decides how the kernel obtains the fact (area of concern C2); until then, the outcome gives
 way, on purpose and by name (R5, slices 1-2 of the Design's own ordering), not silently.
 
 ### Q3: Should the setting instead be three-valued - always, when the program allows, never - rather than a plain on/off?
@@ -324,7 +379,75 @@ today), only the registry and server halves the intent's own Problem section alr
 
 ## Areas of concern
 
-### C1: R5's fact is not decided by this spec
+### C1: R1 reverses a rule the Design artifact itself states for the Cursor atom
+- owner: Bruk
+
+Read directly from the Design artifact (decision-10 makes it the app's design;
+`https://claude.ai/artifact/Ex9HHnDNY8C8fxV6BR4WVZ`, `project/Atoms.dc.html`, the Cursor
+atom's own "Rules" list - fetched and read, not taken on anyone's report): "It moves only in
+the active pane of the focused window, and only when the program has asked for a blinking
+cursor. Everywhere else it is filled and steady, or the hollow outline." R1 states the
+opposite default. These cannot both be true: either the artifact's rule is wrong once this
+intent ships, or R1 is.
+
+The intent's own Problem section already quotes Bruk asking for the new default in his own
+words, 2026-12-20 ("small change but we should animate by default"); nothing in that section,
+or anywhere else checked, shows he had this specific rule in front of him when he said it.
+This spec proceeds on his words, as the intent instructs, but the conflict itself is not
+something this spec or the orchestrator resolves - decision-10 makes the artifact his, changed
+by him or on his explicit instruction, never by a builder. Reconciling the two - by changing
+the artifact's own rule, or by not building R1 as written, or some third reading neither this
+spec nor the artifact states today - is his call, to make when he reviews this pull request;
+nothing here claims he already has, and no slice that depends on R1 should be treated as design-
+approved before he does.
+
+If he accepts R1, the sentence that becomes wrong, and proposed replacement wording for his own
+edit (not made by this spec, since the artifact is his to change): "It moves only in the active
+pane of the focused window. It animates by default, and is steady when the program has asked
+for a steady cursor, when cursor animation is switched off in settings, or when Reduce Motion is
+on." No new decision record is needed either way: decision-10 already states "the design is the
+artifact," and editing the artifact's own page is not a change to a file under
+`docs/decisions/` - decision-10 itself does not change.
+
+Checked against the design for everything else this spec touches, independently, not by
+report:
+
+- **The dissolve's own look and timing.** The artifact's own numbers ("One cycle is 1.4
+  seconds: whole for about 600 ms, out over 250 ms, empty for about 300 ms, back over 250 ms,"
+  same card) match what is already built: `MOTION_CURSOR_FADE_SHADED_DISSOLVE`'s `cycle` of
+  1400ms and `phase_whole` of 0.43 (0.43 x 1400 = 602ms, "about 600 ms"). Nothing here changes
+  either number.
+- **The unfocused hollow cursor's colour - a pre-existing mismatch, not caused by this
+  intent.** The artifact's own rendered swatch for "in any other pane" draws `border: 1px
+  solid {{c.ink2}}` (a muted ink token) on a transparent fill. The shipped code
+  (`crates/app/src/terminal_element.rs:1134-1139`'s `CursorPaint::Hollow`, painted with
+  `colour = theme.cursor`, `:1079`) outlines in `theme.cursor`, which `crates/ui/src/
+  foundations/generated.rs:766` and `:795` set to `session` - the session colour, the same
+  colour the filled, focused cursor uses. The artifact's own Rules text already says "a hollow
+  outline otherwise, as terminals have always done" without naming its colour in words, but
+  its own rendered swatch uses the muted token, not the session one. This is a real,
+  independently-confirmed divergence between the artifact and the merged code - R7 keeps it
+  exactly as it is today, since nothing in this intent's own outcomes touches it; fixing it, if
+  it is a defect rather than the artifact's swatch being stale, belongs to a task of its own,
+  named here so it is not lost, not built by this one.
+- **`appearance` (C4).** The artifact names the states as a demo prop, not as its own
+  dedicated page: `project/Organisms.dc.html`'s own prop table for a bar-layout demo reads
+  `theme: dark, light; follows macOS`, default `dark` (that default is the demo widget's own
+  illustrative default, not evidence of what the shipped setting's default should be - doc-10
+  R24 and the sdk's own registry independently settle that at `system`). The artifact describes
+  the third state's behaviour ("follows macOS") rather than naming it; `system` is doc-10's and
+  the sdk's own name for it, not a word the artifact itself uses.
+
+Where the artifact is silent on something this spec decides, in one line each: it names no
+`cursor-animation` setting, or any setting, by that mechanism at all (settings are described in
+doc-10/decision-9, never in this artifact's own pages, as far as this spec checked); it says
+nothing about Reduce Motion's or a setting's precedence over an explicit program request (R5's
+"never overridden" rule is this spec's own, reasoned from R6's existing relationship, not the
+artifact's words); and it says nothing about the three-valued DECSCUSR fact C2 discusses - the
+artifact's own Cursor rule is stated at the level of "asked for blinking or not," the same two-
+valued view today's wire shape already has.
+
+### C2: R5's fact is not decided by this spec
 - owner: Bruk
 
 The engine's public surface at the pinned version cannot tell "no DECSCUSR request" apart from
@@ -337,7 +460,7 @@ decision to make (not the orchestrator's), and the second carries a real, named 
 disagreeing with the engine it watches alongside. R5 is not met until this is decided and
 built.
 
-### C2: A setting's own event reaches a subscriber no other event does
+### C3: A setting's own event reaches a subscriber no other event does
 - owner: whoever plans the task that builds R4
 
 `setting.changed` is delivered to every subscriber whose `filter.name` allows it, with
@@ -348,7 +471,7 @@ with no `--all`, still receives every setting change, global by nature. Say this
 own `details` string), not only in code, so a future CLI user watching one session is not
 surprised to see a setting change arrive too.
 
-### C3: Whether `appearance` is wired through the same path in this intent
+### C4: Whether `appearance` is wired through the same path in this intent
 - owner: Bruk
 
 Recommended: yes, in slice 2, as one more match arm on the same `ClientEvent::Setting` this
@@ -362,7 +485,7 @@ discard the override, or vice versa), which R24/R80 (doc-10) already ask for in 
 no code answers today. If accepted, this is its own requirement and its own task, not folded
 silently into R4's; if declined, it is a named follow-up intent, not quietly dropped.
 
-### C4: Which existing stills change, and when the stated remedy actually works
+### C5: Which existing stills change, and when the stated remedy actually works
 - owner: whoever builds slice 1's task
 
 Every scenario whose cursor sits idle, focused, long enough is a candidate: `cursor-dissolve.
@@ -388,7 +511,7 @@ distinction it asks for. Before slice 3, the only lever for a scenario that want
 non-animating cursor is its own clock seam (keeping every idle wait inside `phase_whole`) or
 accepting a still needs re-capturing when the default changes under it.
 
-### C5: Reduce Motion's real system read stays out of scope
+### C6: Reduce Motion's real system read stays out of scope
 - owner: Bruk (tracks TASK-1.63)
 
 R6 is checked only against `cursor_paint_plan` directly, with `reduce_motion` passed in by a
@@ -397,7 +520,7 @@ test - never against a real "System Settings > Accessibility > Reduce Motion" to
 (constraint table, row 4). Nothing here changes that stub; whoever picks up TASK-1.63 is the
 one place this gets a real system read.
 
-### C6: Work already in flight on the same files
+### C7: Work already in flight on the same files
 - owner: whoever plans each of this intent's tasks
 
 `terminal_element.rs`'s `cursor_paint_plan` and its caller are also where `drawing-defects-

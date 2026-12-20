@@ -39,15 +39,16 @@
 
 use steg_sdk::BlinkRequest;
 
-/// A bound on how many bytes [`CursorBlinkRequest::transition_csi`]
-/// accumulates between `CSI` and a final byte before giving up on the
-/// sequence - comfortably larger than any of the four recognised
-/// sequences' own longest realistic form (mode 12 combined with one
-/// unrelated mode, a handful of bytes), and far short of the real
-/// engine's own `Parser.MAX_PARAMS` (24) times the width an `i64`
-/// needs to overflow, so this never rejects anything the engine itself
-/// would still dispatch.
-const MAX_CSI_BUFFER_LEN: usize = 64;
+/// The engine's own cap on how many parameters one CSI sequence carries
+/// (`Parser.zig:209`, `pub const MAX_PARAMS = 24`) - reached, a sequence
+/// still dispatches with all 24; exceeded, nothing dispatches at all
+/// (`stream.zig:1504-1538`'s own `csiDispatchFinal`, "Ignore sequences
+/// with too many parameters, matching the parser's behavior of dropping
+/// the dispatch entirely" - the check at `:1510-1512` runs *before* the
+/// pending parameter is finalised, so it is the count of parameters
+/// already finalised by an earlier separator that this compares against,
+/// not the total once the last one is counted too).
+const MAX_PARAMS: u8 = 24;
 
 /// A VT100.net string type the engine skips over without inspecting
 /// (spec.md's Design, "What it deliberately does not watch"): OSC, DCS,
@@ -70,33 +71,178 @@ enum StringKind {
     Apc,
 }
 
-/// Whatever partial-sequence state a scan leaves mid-piece, carried
-/// across calls to [`CursorBlinkRequest::observe`] so a sequence split
-/// at any byte boundary still resolves once the rest arrives (illegal
-/// states are not representable: this is a closed enum, not a loose set
-/// of booleans, `.claude/rules/rust.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ScanState {
-    /// Not inside anything this watcher tracks.
-    Ground,
-    /// A lone `ESC` (`0x1B`) was the last byte seen; the next byte
-    /// decides whether this starts a CSI sequence, one of the five
-    /// string types, RIS, or nothing recognised at all.
-    Escape,
-    /// Inside a CSI sequence (`ESC [` already consumed), accumulating
-    /// its private marker, parameters and intermediates - every byte in
-    /// the `0x20..=0x3F` range seen so far - up to the final byte
-    /// (`0x40..=0x7E`) that ends it.
-    Csi(Vec<u8>),
-    /// Inside one of the five string types.
-    String(StringKind),
+/// Where a CSI sequence's own scan has got to - enough of
+/// `Parser.zig`'s own `csi_entry`/`csi_param`/`csi_intermediate`/
+/// `csi_ignore` states to resolve the same four sequences, with no
+/// buffer: a marker and intermediates are collected into
+/// [`CsiState`]'s own fixed fields rather than an array, and
+/// parameters are never stored at all, only the two running facts the
+/// four sequences' own dispatch conditions need (`CsiState`'s own
+/// doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CsiPhase {
+    /// Right after `CSI` - nothing collected yet (`csi_entry`).
+    #[default]
+    Entry,
+    /// Collecting parameters (`csi_param`).
+    Param,
+    /// Collecting intermediates, after at least one
+    /// (`csi_intermediate`).
+    Intermediate,
+    /// A byte appeared somewhere this grammar never allows one (a
+    /// second marker, a parameter after an intermediate, a bare `:`
+    /// right at entry) - frozen until the final byte, which then
+    /// dispatches nothing at all, the same outcome `Parser.zig`'s own
+    /// `csi_ignore` state reaches (`parse_table.zig`'s own `=>
+    /// csi_ignore` arms in the `csi_param`/`csi_intermediate`/
+    /// `csi_entry` blocks). [`CsiState::resolve`] also treats "more
+    /// than [`MAX_PARAMS`]" this same way, since the real engine's own
+    /// freeze-and-refuse for that case is observationally identical
+    /// (no dispatch, ever, regardless of what the final byte is) even
+    /// though the engine does not transition to `csi_ignore` to reach
+    /// it.
+    Doomed,
 }
 
-/// What a complete CSI sequence - its private marker, parameters and
-/// intermediates, plus its final byte - resolved to: confidently one of
-/// the three CSI-based forms this watcher recognises, or not
-/// confidently any of them, in which case the fact is left exactly as
-/// it was (the conservative fallback, spec.md's Design section).
+/// A running scan of one CSI sequence (`ESC [` already consumed), fixed
+/// in size - no allocation, on any path. Mirrors enough of
+/// `Parser.zig`'s own fields to resolve the same four sequences the
+/// engine would dispatch, without storing every byte or every
+/// parameter:
+///
+/// - a marker and intermediates, each at most one byte for every
+///   sequence this watcher recognises, held directly rather than in
+///   the engine's own shared, four-byte `intermediates` array
+///   (`Parser.zig:214-215`);
+/// - parameters, tracked as the two facts mode 12 and DECSCUSR's own
+///   dispatch conditions actually need - whether any parameter so far
+///   has equalled 12, and the most recently finalised parameter's own
+///   value together with how many have been finalised - rather than
+///   the engine's own `[u16; 24]` array (`Parser.zig:219`);
+/// - the parameter accumulator itself, the engine's own width and the
+///   engine's own saturating arithmetic (`Parser.zig:222`, `param_acc:
+///   u16`; `Parser.zig`'s own `.param` action, `self.param_acc *|=
+///   10; self.param_acc +|= c - '0';` - saturating multiply then
+///   saturating add, never a wrapping or panicking one), so a
+///   parameter long enough to overflow saturates the same way the
+///   engine's own accumulator does, rather than wrapping around to a
+///   small value that could falsely match one of the four sequences,
+///   or panicking in a debug build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CsiState {
+    phase: CsiPhase,
+    /// The private marker (`<`, `=`, `>`, `?`), if the very first byte
+    /// after `CSI` was one.
+    marker: Option<u8>,
+    /// How many intermediate bytes (`0x20..=0x2F`) have been
+    /// collected, capped at `2` (meaning "two or more") - none of the
+    /// four sequences this watcher recognises ever needs more than
+    /// one, so a second already resolves `Unrecognised` regardless of
+    /// its value.
+    intermediate_count: u8,
+    /// The first intermediate byte, meaningful only when
+    /// `intermediate_count == 1`.
+    first_intermediate: u8,
+    /// How many parameters have been finalised by a separator so far,
+    /// capped at [`MAX_PARAMS`] - matches the engine's own freeze
+    /// (`stream.zig`'s own fast path, `':', ';' => if (self.parser.
+    /// params_idx < Parser.MAX_PARAMS) {...}`, no `else`: once at the
+    /// cap, a separator does nothing at all, not even resetting the
+    /// parameter being accumulated).
+    params_idx: u8,
+    /// The most recently finalised parameter's own value, meaningful
+    /// only once `params_idx >= 1`.
+    last_finalized_param: u16,
+    /// The parameter currently being accumulated (not yet finalised
+    /// by a separator).
+    param_acc: u16,
+    /// Whether the parameter currently being accumulated has seen at
+    /// least one digit (`Parser.zig`'s own `param_acc_idx > 0`,
+    /// tracked here as a plain flag since the exact digit count is
+    /// never needed, only "zero or more than zero").
+    param_has_digit: bool,
+    /// Whether any parameter so far - finalised by a separator, or
+    /// still being accumulated - has equalled `12`.
+    saw_param_12: bool,
+}
+
+impl CsiState {
+    /// A digit (`0x30..=0x39`) for the parameter currently being
+    /// accumulated.
+    fn accumulate_digit(&mut self, byte: u8) {
+        if self.params_idx >= MAX_PARAMS {
+            // Frozen: matches the fast path's own digit gate above.
+            return;
+        }
+        self.param_acc = self
+            .param_acc
+            .saturating_mul(10)
+            .saturating_add(u16::from(byte - b'0'));
+        self.param_has_digit = true;
+    }
+
+    /// A separator (`;` or `:`): finalises the parameter currently
+    /// being accumulated (an empty one, if there were no digits at
+    /// all, finalises as `0` - the engine's own reset-to-zero
+    /// accumulator does the same).
+    fn finalize_param(&mut self) {
+        if self.params_idx >= MAX_PARAMS {
+            // Frozen: matches the fast path's own separator gate
+            // (`stream.zig`'s own `':', ';' => if (... < MAX_PARAMS)
+            // {...}`, no `else`).
+            return;
+        }
+        if self.param_acc == 12 {
+            self.saw_param_12 = true;
+        }
+        self.last_finalized_param = self.param_acc;
+        self.params_idx += 1;
+        self.param_acc = 0;
+        self.param_has_digit = false;
+    }
+
+    /// Resolves this sequence against its final byte, to one of the
+    /// four recognised forms or [`CsiOutcome::Unrecognised`]. Does not
+    /// mutate `self` - the watcher's own fact is set from the result,
+    /// by [`CursorBlinkRequest::transition_csi`], not from here.
+    fn resolve(mut self, final_byte: u8) -> CsiOutcome {
+        if self.phase == CsiPhase::Doomed || self.params_idx >= MAX_PARAMS {
+            // Over the engine's own limit, or doomed by an
+            // out-of-grammar byte already seen: no dispatch at all,
+            // regardless of marker, intermediates or final byte -
+            // `MAX_PARAMS`'s own doc has the reasoning for the first
+            // half of this condition.
+            return CsiOutcome::Unrecognised;
+        }
+
+        if self.param_has_digit && self.param_acc == 12 {
+            self.saw_param_12 = true;
+        }
+        let total_params = self.params_idx + u8::from(self.param_has_digit);
+        let single_param_value = if self.params_idx == 0 {
+            self.param_acc
+        } else {
+            self.last_finalized_param
+        };
+
+        match (self.marker, self.intermediate_count, final_byte) {
+            (None, 1, b'q') if self.first_intermediate == b' ' => {
+                decscusr_outcome(total_params, single_param_value)
+            }
+            (Some(b'?'), 0, b'h') if self.saw_param_12 => CsiOutcome::Mode12Set,
+            (Some(b'?'), 0, b'l') if self.saw_param_12 => CsiOutcome::Mode12Reset,
+            (None, 1, b'p') if self.first_intermediate == b'!' && total_params == 0 => {
+                CsiOutcome::Decstr
+            }
+            _ => CsiOutcome::Unrecognised,
+        }
+    }
+}
+
+/// What a complete CSI sequence resolved to: confidently one of the
+/// three CSI-based forms this watcher recognises, or not confidently
+/// any of them, in which case the fact is left exactly as it was (the
+/// conservative fallback, spec.md's Design section).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CsiOutcome {
     /// DECSCUSR, no params or an explicit `0` - the engine's own
@@ -137,96 +283,42 @@ impl CsiOutcome {
     }
 }
 
-/// A parameter byte: a digit, or either separator the engine's own
-/// `csi_param` state accepts (`parse_table.zig`'s own module doc: both
-/// `;` and `:`, general to the state, not SGR-specific) - the watcher
-/// splits on either, uniformly, for both DECSCUSR and mode 12
-/// (spec.md's Design, "Parameter splitting, decided once").
-fn is_param_byte(byte: u8) -> bool {
-    byte.is_ascii_digit() || byte == b';' || byte == b':'
-}
-
-/// An intermediate byte, in the VT100.net grammar's own sense.
-fn is_intermediate_byte(byte: u8) -> bool {
-    (0x20..=0x2F).contains(&byte)
-}
-
-/// A CSI private-marker byte (`<`, `=`, `>`, `?`) - only ever the very
-/// first byte after `CSI`.
-fn is_marker_byte(byte: u8) -> bool {
-    (0x3C..=0x3F).contains(&byte)
-}
-
-/// A CSI final byte - the one that ends the sequence and dispatches it.
-fn is_final_byte(byte: u8) -> bool {
-    (0x40..=0x7E).contains(&byte)
-}
-
-/// Whether `Pm` (parameters separated by `;` or `:`) names mode `12`
-/// anywhere in the list - scanning every parameter, wherever it falls,
-/// the same way the engine applies each one independently
-/// (`stream.zig`'s own `for (input.params) |mode_int|`).
-fn names_mode_12(params: &[u8]) -> bool {
-    params.split(|&b| b == b';' || b == b':').any(|token| {
-        !token.is_empty()
-            && std::str::from_utf8(token)
-                .ok()
-                .and_then(|text| text.parse::<u32>().ok())
-                == Some(12)
-    })
-}
-
-/// DECSCUSR's own `Ps`: absent or `0` is the engine's own default; `1`,
-/// `3` or `5` is blinking; `2`, `4` or `6` is steady; anything else -
-/// more than one parameter, or a single parameter outside this range -
-/// is invalid, and the engine does nothing at all (`stream.zig:2417-
-/// 2425`: `handler.vt` is never even called).
-fn decscusr_outcome(params: &[u8]) -> CsiOutcome {
-    if params.is_empty() {
-        return CsiOutcome::DecscusrDefault;
-    }
-    let Ok(text) = std::str::from_utf8(params) else {
-        return CsiOutcome::Unrecognised;
-    };
-    match text.parse::<u32>() {
-        Ok(0) => CsiOutcome::DecscusrDefault,
-        Ok(1 | 3 | 5) => CsiOutcome::DecscusrBlinking,
-        Ok(2 | 4 | 6) => CsiOutcome::DecscusrSteady,
+/// DECSCUSR's own `Ps`: absent (`total_params == 0`) or `0` is the
+/// engine's own default; `1`, `3` or `5` is blinking; `2`, `4` or `6`
+/// is steady; anything else - more than one parameter, or a single
+/// parameter outside this range - is invalid, and the engine does
+/// nothing at all (`stream.zig:2417-2425`: `handler.vt` is never even
+/// called).
+fn decscusr_outcome(total_params: u8, single_param_value: u16) -> CsiOutcome {
+    match total_params {
+        0 => CsiOutcome::DecscusrDefault,
+        1 => match single_param_value {
+            0 => CsiOutcome::DecscusrDefault,
+            1 | 3 | 5 => CsiOutcome::DecscusrBlinking,
+            2 | 4 | 6 => CsiOutcome::DecscusrSteady,
+            _ => CsiOutcome::Unrecognised,
+        },
         _ => CsiOutcome::Unrecognised,
     }
 }
 
-/// Resolves a complete CSI sequence - everything collected since `CSI`
-/// up to, but not including, `final_byte` - to one of the four
-/// recognised forms, or [`CsiOutcome::Unrecognised`].
-fn classify_csi(buffer: &[u8], final_byte: u8) -> CsiOutcome {
-    let (marker, rest) = match buffer.first() {
-        Some(&byte) if is_marker_byte(byte) => (Some(byte), &buffer[1..]),
-        _ => (None, buffer),
-    };
-
-    let param_end = rest
-        .iter()
-        .position(|&byte| !is_param_byte(byte))
-        .unwrap_or(rest.len());
-    let (params, intermediates) = rest.split_at(param_end);
-
-    if !intermediates.iter().copied().all(is_intermediate_byte) {
-        // An out-of-grammar byte between the parameters and the final
-        // byte - not confidently any of the four sequences in this
-        // exact form (the residual named in spec.md's Design section:
-        // the real engine's own `csi_ignore` would discard this too,
-        // for reasons this simplified check does not reproduce exactly).
-        return CsiOutcome::Unrecognised;
-    }
-
-    match (marker, intermediates, final_byte) {
-        (None, [b' '], b'q') => decscusr_outcome(params),
-        (Some(b'?'), [], b'h') if names_mode_12(params) => CsiOutcome::Mode12Set,
-        (Some(b'?'), [], b'l') if names_mode_12(params) => CsiOutcome::Mode12Reset,
-        (None, [b'!'], b'p') if params.is_empty() => CsiOutcome::Decstr,
-        _ => CsiOutcome::Unrecognised,
-    }
+/// Whatever partial-sequence state a scan leaves mid-piece, carried
+/// across calls to [`CursorBlinkRequest::observe`] so a sequence split
+/// at any byte boundary still resolves once the rest arrives (illegal
+/// states are not representable: this is a closed enum, not a loose set
+/// of booleans, `.claude/rules/rust.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScanState {
+    /// Not inside anything this watcher tracks.
+    Ground,
+    /// A lone `ESC` (`0x1B`) was the last byte seen; the next byte
+    /// decides whether this starts a CSI sequence, one of the five
+    /// string types, RIS, or nothing recognised at all.
+    Escape,
+    /// Inside a CSI sequence (`ESC [` already consumed).
+    Csi(CsiState),
+    /// Inside one of the five string types.
+    String(StringKind),
 }
 
 /// The watcher's own running state: the current fact, and whatever
@@ -257,9 +349,8 @@ impl CursorBlinkRequest {
     /// its one other caller) feeds the engine - updating the fact on
     /// every recognised sequence, and carrying any partial sequence
     /// left at the end of `bytes` to the next call. No I/O, no
-    /// allocation beyond the small, bounded buffer a partial CSI
-    /// sequence needs; logic only, over bytes and this watcher's own
-    /// state (`.claude/rules/kernel.md`).
+    /// allocation at all, on any path; logic only, over bytes and this
+    /// watcher's own, fixed-size state (`.claude/rules/kernel.md`).
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.observe_byte(byte);
@@ -271,7 +362,7 @@ impl CursorBlinkRequest {
         self.state = match state {
             ScanState::Ground => Self::transition_ground(byte),
             ScanState::Escape => self.transition_escape(byte),
-            ScanState::Csi(buffer) => self.transition_csi(buffer, byte),
+            ScanState::Csi(csi) => self.transition_csi(csi, byte),
             ScanState::String(kind) => Self::transition_string(kind, byte),
         };
     }
@@ -286,7 +377,7 @@ impl CursorBlinkRequest {
 
     fn transition_escape(&mut self, byte: u8) -> ScanState {
         match byte {
-            b'[' => ScanState::Csi(Vec::new()),
+            b'[' => ScanState::Csi(CsiState::default()),
             b'c' => {
                 // RIS - full equivalent to DECSCUSR 0/absent
                 // (`Terminal.fullReset`'s own `setCursorStyle(.default)`
@@ -310,41 +401,78 @@ impl CursorBlinkRequest {
         }
     }
 
-    fn transition_csi(&mut self, mut buffer: Vec<u8>, byte: u8) -> ScanState {
+    /// `parse_table.zig`'s own `csi_entry`/`csi_param`/
+    /// `csi_intermediate` blocks, translated byte-by-byte: a marker
+    /// only right at entry; `:` alone right at entry dooms it (`single
+    /// (0x3A, csi_entry, ..., .csi_ignore)` - a specific quirk, not a
+    /// mirror of the ordinary separator handling); a second marker, or
+    /// a parameter/marker byte once intermediates have started, dooms
+    /// it the same way (`csi_param`'s and `csi_intermediate`'s own `=>
+    /// csi_ignore` arms). The "anywhere" rules - `ESC`, `CAN`/`SUB`,
+    /// and a raw byte `0x80..=0xFF` - are checked first, before any of
+    /// that, exactly as `parse_table.zig`'s own "anywhere" transitions
+    /// apply regardless of state.
+    fn transition_csi(&mut self, mut csi: CsiState, byte: u8) -> ScanState {
         match byte {
-            0x1B => ScanState::Escape,
-            0x18 | 0x1A => ScanState::Ground, // CAN/SUB: abort, discard
+            0x1B => return ScanState::Escape,
+            0x18 | 0x1A => return ScanState::Ground, // CAN/SUB: abort, discard
+            // A raw byte `0x80..=0xFF` mid-CSI aborts with no dispatch,
+            // the same "anywhere => ground" transition the engine's
+            // own table gives it (`parse_table.zig`'s "anywhere"
+            // block: `0x80..=0x8F`/`0x91..=0x97`/`0x99`/`0x9A` go to
+            // ground with an `execute` action; `0x9C` with none) -
+            // never silently dropped while carrying on, which would
+            // let a sequence the engine never dispatched still
+            // resolve here. This watcher does not distinguish those
+            // from the handful of high bytes the real engine instead
+            // redirects into a *new* 8-bit-introduced structure
+            // (`0x90`/`0x98`/`0x9B`/`0x9D`/`0x9E`/`0x9F`): it already
+            // does not honour any 8-bit C1 introducer at all (spec.md's
+            // Design), so "abort to Ground" is the correct,
+            // conservative outcome either way.
+            0x80..=0xFF => return ScanState::Ground,
             _ if is_final_byte(byte) => {
-                if let Some(fact) = classify_csi(&buffer, byte).into_fact() {
+                if let Some(fact) = csi.resolve(byte).into_fact() {
                     self.fact = fact;
                 }
-                ScanState::Ground
+                return ScanState::Ground;
             }
-            _ if buffer.len() >= MAX_CSI_BUFFER_LEN => {
-                // None of the four sequences this watcher recognises
-                // ever needs more than a handful of bytes between `CSI`
-                // and its final byte - the longest, mode 12 combined
-                // with one unrelated mode, is a few bytes. A real,
-                // unbounded run of parameter bytes with no final byte
-                // in sight is never one of the four, so this gives up
-                // confidently here rather than growing the buffer
-                // without bound on what is a hot write path (task 02):
-                // the conservative fallback, applied early instead of
-                // at the final byte that may never come.
-                ScanState::Ground
-            }
-            _ if is_marker_byte(byte) || is_param_byte(byte) || is_intermediate_byte(byte) => {
-                buffer.push(byte);
-                ScanState::Csi(buffer)
-            }
-            // Any other byte (an ordinary C0 control, or a stray byte
-            // outside the CSI grammar) does not belong to the sequence
-            // this watcher is accumulating; it is neither part of it
-            // nor ends it, so the accumulation continues unchanged -
-            // the same "execute without leaving the state" the real
-            // engine gives a C0 control received mid-parameter-list.
-            _ => ScanState::Csi(buffer),
+            _ => {}
         }
+
+        if csi.phase != CsiPhase::Doomed {
+            match (csi.phase, byte) {
+                (CsiPhase::Entry, b':') => csi.phase = CsiPhase::Doomed,
+                (CsiPhase::Entry, 0x3C..=0x3F) => {
+                    csi.marker = Some(byte);
+                    csi.phase = CsiPhase::Param;
+                }
+                (CsiPhase::Param, 0x3C..=0x3F) => csi.phase = CsiPhase::Doomed,
+                (CsiPhase::Entry | CsiPhase::Param, b';' | b':') => {
+                    csi.finalize_param();
+                    csi.phase = CsiPhase::Param;
+                }
+                (CsiPhase::Entry | CsiPhase::Param, b'0'..=b'9') => {
+                    csi.accumulate_digit(byte);
+                    csi.phase = CsiPhase::Param;
+                }
+                (CsiPhase::Intermediate, 0x30..=0x3F) => csi.phase = CsiPhase::Doomed,
+                (CsiPhase::Entry | CsiPhase::Param | CsiPhase::Intermediate, 0x20..=0x2F) => {
+                    if csi.intermediate_count == 0 {
+                        csi.first_intermediate = byte;
+                    }
+                    csi.intermediate_count = csi.intermediate_count.saturating_add(1);
+                    csi.phase = CsiPhase::Intermediate;
+                }
+                // An ordinary C0 control, or 0x7F: no effect, the
+                // sequence continues exactly as it was - the same
+                // "execute without leaving the state" the real engine
+                // gives a C0 control received mid-parameter-list.
+                _ => {}
+            }
+        }
+
+        ScanState::Csi(csi)
     }
 
     fn transition_string(kind: StringKind, byte: u8) -> ScanState {
@@ -355,6 +483,11 @@ impl CursorBlinkRequest {
             _ => ScanState::String(kind),     // payload - not scanned
         }
     }
+}
+
+/// A CSI final byte - the one that ends the sequence and dispatches it.
+fn is_final_byte(byte: u8) -> bool {
+    (0x40..=0x7E).contains(&byte)
 }
 
 #[cfg(test)]
@@ -645,33 +778,6 @@ mod tests {
         }
     }
 
-    /// A pathological run of parameter bytes with no final byte in
-    /// sight must not grow the watcher's own buffer without bound -
-    /// [`super::MAX_CSI_BUFFER_LEN`]'s own doc has the reasoning. Once
-    /// past the cap, the sequence is abandoned (the conservative
-    /// fallback, applied early): a later, otherwise well-formed
-    /// sequence must still resolve normally once it starts a fresh
-    /// `CSI` of its own.
-    #[test]
-    fn a_csi_sequence_longer_than_the_buffer_cap_is_abandoned_not_unbounded() {
-        let mut watcher = CursorBlinkRequest::new();
-        let mut bytes = b"\x1b[".to_vec();
-        bytes.extend(std::iter::repeat_n(b'1', super::MAX_CSI_BUFFER_LEN + 8));
-        bytes.extend_from_slice(b" q"); // would have been DECSCUSR, if read
-        watcher.observe(&bytes);
-        assert_eq!(
-            watcher.current(),
-            BlinkRequest::NoRequest,
-            "an over-long run of parameter bytes must not resolve to anything"
-        );
-
-        // The watcher must have returned to Ground, not stay stuck
-        // waiting on the abandoned sequence's own final byte: a fresh,
-        // well-formed sequence right after still resolves normally.
-        watcher.observe(b"\x1b[2 q");
-        assert_eq!(watcher.current(), BlinkRequest::Steady);
-    }
-
     /// The flip side of the test above: a literal `ESC` genuinely does
     /// exit a string and start a fresh escape sequence from scratch
     /// (spec.md's Design: "the same way the real engine would") - a
@@ -690,5 +796,142 @@ mod tests {
         // reprocessed fresh.
         watcher.observe(b"\x1b]0;title\x1b[2 q");
         assert_eq!(watcher.current(), BlinkRequest::Steady);
+    }
+
+    /// A mode-12 sequence with 23 total parameters - one under the
+    /// engine's own `MAX_PARAMS` (24, `Parser.zig:209`) - dispatches in
+    /// the real engine; the PR's own, now-removed 64-byte buffer cap
+    /// abandoned this at 64 bytes and left the fact unchanged, which
+    /// disagreed with the engine on input the engine fully dispatches
+    /// (review finding, PR #182). 22 unrelated filler parameters
+    /// (`999`, never `12`) plus mode 12 itself as the 23rd.
+    #[test]
+    fn a_23_parameter_mode_set_sequence_dispatches_as_blinking() {
+        let mut watcher = CursorBlinkRequest::new();
+        let mut bytes = b"\x1b[?".to_vec();
+        for _ in 0..22 {
+            bytes.extend_from_slice(b"999;");
+        }
+        bytes.extend_from_slice(b"12h");
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "a 23-parameter mode-12-set sequence must dispatch, bytes: {bytes:?}"
+        );
+    }
+
+    /// A single parameter padded with a hundred leading zeros still
+    /// accumulates to exactly `12` under the engine's own saturating,
+    /// digit-by-digit accumulation (`Parser.zig`'s own `.param` action:
+    /// each leading `0` leaves `param_acc` at `0`) - no fixed byte cap
+    /// can be engine-faithful against this shape of input, since a
+    /// single parameter's own digit run is unbounded in the real
+    /// grammar (review finding, PR #182).
+    #[test]
+    fn a_single_parameter_padded_with_a_hundred_leading_zeros_still_dispatches_as_blinking() {
+        let mut watcher = CursorBlinkRequest::new();
+        let mut bytes = b"\x1b[?".to_vec();
+        bytes.extend(std::iter::repeat_n(b'0', 100));
+        bytes.extend_from_slice(b"12h");
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "a single, 102-digit, zero-padded parameter equal to 12 must dispatch, bytes.len() \
+             = {}",
+            bytes.len()
+        );
+    }
+
+    /// Exactly `MAX_PARAMS` (24) parameters still dispatches, with all
+    /// 24 present: the engine's own "too many parameters" check runs
+    /// *before* the pending (24th) one is finalised
+    /// (`stream.zig:1504-1538`'s own `csiDispatchFinal`,
+    /// `:1510-1512`: `if (p.params_idx >= Parser.MAX_PARAMS) { return;
+    /// }`, then `:1515-1518` finalises the pending parameter only
+    /// after that check passes) - so reaching the cap exactly, with
+    /// the last parameter supplied by the final byte's own arrival,
+    /// still dispatches. Mode 12 is the 24th (last, still-pending)
+    /// parameter.
+    #[test]
+    fn exactly_24_parameters_with_mode_12_last_still_dispatches_as_blinking() {
+        let mut watcher = CursorBlinkRequest::new();
+        let mut bytes = b"\x1b[?".to_vec();
+        for _ in 0..23 {
+            bytes.extend_from_slice(b"999;");
+        }
+        bytes.extend_from_slice(b"12h");
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "exactly 24 parameters, mode 12 last, must dispatch, bytes: {bytes:?}"
+        );
+    }
+
+    /// One more than `MAX_PARAMS` - 25 total, reached by a 24th
+    /// *separator* arriving before the final byte, so `params_idx`
+    /// itself reaches 24 ahead of time - dispatches nothing at all:
+    /// `stream.zig:1510-1512`'s own check sees `params_idx >= 24`
+    /// *before* it would finalise the 25th, still-pending parameter,
+    /// and refuses the whole dispatch, discarding that 25th parameter
+    /// (here, mode 12 itself) along with everything else. The fact
+    /// must be left exactly as it was - never guessed - matching the
+    /// engine's own "no dispatch" by coincidence, not by this
+    /// watcher's own fallback alone.
+    #[test]
+    fn exactly_25_parameters_with_mode_12_last_dispatches_nothing_and_leaves_the_fact_unchanged() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1 q"); // establish Blinking first, from an unrelated sequence
+        let mut bytes = b"\x1b[?".to_vec();
+        for _ in 0..24 {
+            bytes.extend_from_slice(b"999;");
+        }
+        bytes.extend_from_slice(b"12h");
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "25 parameters, mode 12 last, must dispatch nothing - the fact must stay exactly \
+             as the unrelated sequence before it left it, bytes: {bytes:?}"
+        );
+    }
+
+    /// A raw byte in `0x80..=0x8F` mid-CSI aborts with no dispatch in
+    /// the real engine (`parse_table.zig`'s own "anywhere" transitions,
+    /// review finding, PR #182). `DECSCUSR 2` with such a byte between
+    /// its parameter and its own intermediate space must not resolve
+    /// to `Steady`, since the engine never dispatches it at all.
+    #[test]
+    fn a_raw_high_byte_mid_csi_aborts_with_no_dispatch() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x85 q");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "a stray 0x85 mid-CSI must abort the sequence, not resolve it as DECSCUSR steady"
+        );
+    }
+
+    /// A parameter long enough to overflow `u16` must saturate, the
+    /// same way the engine's own `param_acc: u16` does (`Parser.zig:
+    /// 222`, `*|=`/`+|=`), rather than wrap around to a small value
+    /// that could falsely match DECSCUSR's own `0..=6`, or panic on
+    /// overflow in a debug build. 20 nines is far past `u16::MAX`
+    /// (65535) under ordinary multiply-and-add.
+    #[test]
+    fn a_parameter_value_that_saturates_does_not_panic_or_falsely_match() {
+        let mut watcher = CursorBlinkRequest::new();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'9', 20));
+        bytes.extend_from_slice(b" q");
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "a saturated parameter value must not match any of DECSCUSR's own 0..=6, bytes: \
+             {bytes:?}"
+        );
     }
 }

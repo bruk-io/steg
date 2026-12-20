@@ -60,6 +60,7 @@ use crate::accessibility::reduce_motion_enabled;
 use crate::clock::{Clock, SystemClock};
 use crate::metrics::CellMetrics;
 use crate::model::{Model, run_columns};
+use crate::scrollback::Scrollback;
 
 fn rgb_to_hsla(rgb: Rgb) -> Hsla {
     gpui::rgb(u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b)).into()
@@ -101,8 +102,21 @@ impl RowCache {
     }
 }
 
-/// Renders the fixed grid as one element: the window's own background first, then the
-/// grid from the model, cropped to whatever of it fits `bounds` (TASK-1.117's plan §2).
+/// Renders the fixed grid as one element: the window's own background first, then
+/// whichever rows the current anchor calls for, cropped to whatever of it fits `bounds`
+/// (TASK-1.117's plan §2).
+///
+/// Which rows those are - the live screen's own, unchanged, or `Scrollback::rows_to_draw`'s
+/// own join otherwise (08-app-scroll-view, R3, reworked after review) - is computed inside
+/// the paint closure below, at the moment of painting, from `model` and `scrollback`
+/// together: the decision itself (`rows_to_draw`) still lives in `scrollback.rs`, tested
+/// there with no window and no `Writer` (`app.md`), only *where it is called from* moved -
+/// item 7's own fix. `rows_to_draw` borrows rather than clones every row's own content, so
+/// this element must call it from somewhere that borrow can live exactly as long as the
+/// paint itself and no longer; a canvas closure painting from an owned `Vec<Row>` captured
+/// by `move`, the shape this had before this rework, would have needed that `Vec` cloned
+/// fresh on every single frame instead (a real per-frame heap allocation for what is, most
+/// of the time, exactly the live screen already sitting in `model`).
 ///
 /// `focus_handle`/`entity` are TASK-1.121's own addition, for the one call in this crate
 /// that must run from inside a real paint phase: `window.handle_input` ("should only be
@@ -116,7 +130,10 @@ impl RowCache {
 /// cursor cell - `None` only before the first paint.
 /// `cursor_fade`/`ended` are TASK-1.127's own addition - `cursor_fade` is this window's own
 /// fade state (below), `ended` is whether the pane has ended (TASK-1.129), one of the
-/// fade's own gates.
+/// fade's own gates. Whether `scrollback` is currently scrolled (`Scrollback::is_scrolled`)
+/// is the other: the live cursor's own `(x, y)` only means anything against the live
+/// screen's own rows, so it is never painted while the anchor is holding somewhere back in
+/// history instead - painting it anyway would place a blinking cursor over the wrong row.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct, named input the grid, the input handler and the \
@@ -125,6 +142,7 @@ impl RowCache {
 )]
 pub fn terminal(
     model: Rc<RefCell<Model>>,
+    scrollback: Rc<RefCell<Scrollback>>,
     metrics: CellMetrics,
     theme: TerminalTheme,
     row_cache: Rc<RefCell<RowCache>>,
@@ -144,28 +162,40 @@ pub fn terminal(
                     cx,
                 );
                 last_bounds.set(Some(bounds));
-                paint_grid(
-                    &model.borrow(),
-                    &metrics,
-                    &theme,
-                    &row_cache,
-                    bounds,
-                    window,
-                    cx,
+                let model_ref = model.borrow();
+                let scrollback_ref = scrollback.borrow();
+                // The viewport's own row budget, read fresh from this exact frame's
+                // `bounds` rather than a previous frame's approximation - `u16::MAX` as
+                // `max_rows` since this call wants the raw fit, not `model.row_count()`'s
+                // own cap (`rows_to_draw` crops to whatever it actually has regardless).
+                let viewport_rows = metrics.visible_rows(bounds, u16::MAX);
+                let rows = scrollback_ref.rows_to_draw(
+                    model_ref.top_row(),
+                    model_ref.rows(),
+                    viewport_rows,
                 );
-                paint_cursor(
-                    &model.borrow(),
-                    &metrics,
-                    &theme,
-                    bounds,
-                    window,
-                    cx,
-                    &row_cache,
-                    &cursor_fade,
-                    &focus_handle,
-                    ended,
-                    &entity,
-                );
+                paint_grid(&rows, &metrics, &theme, &row_cache, bounds, window, cx);
+                // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
+                // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
+                // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
+                // doc), nowhere near the per-frame row-cloning item 7 exists to avoid, so
+                // this keeps the two calls independent and simple rather than threading a
+                // shared result through for one saved lookup.
+                if !scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows) {
+                    paint_cursor(
+                        &model_ref,
+                        &metrics,
+                        &theme,
+                        bounds,
+                        window,
+                        cx,
+                        &row_cache,
+                        &cursor_fade,
+                        &focus_handle,
+                        ended,
+                        &entity,
+                    );
+                }
             },
         )
         // `Canvas` carries its own `StyleRefinement`, empty by default (confirmed from
@@ -196,8 +226,27 @@ pub fn cursor_fade_state(clock: Rc<dyn Clock>) -> Rc<RefCell<CursorFadeState>> {
     }))
 }
 
+/// Draws `rows` - the live screen's own, or `Scrollback::rows_to_draw`'s joined result,
+/// whichever the caller decided on (`terminal`'s own doc) - never reading a `Model`
+/// itself (Task 08: "`paint_grid`'s own `model.rows().iter()` becomes a parameter the
+/// caller supplies"). Each entry is a borrow, never an owned clone (item 7, this task's
+/// own rework): `rows.len()` stands in for `model.row_count()`'s old role, exactly equal
+/// to it when `rows` is the live screen unchanged, and already capped to at most
+/// `visible_rows` otherwise (`Scrollback::rows_to_draw`'s own doc), so this crops to
+/// whichever is smaller the same way it always has.
+///
+/// Not unit-tested directly, and could not be made so without changing what it is: it
+/// needs a real `Window` for `shape_and_check_run` (the same reason `every_glyph_sits_on_
+/// its_own_column`, below, is not unit-tested either). What rows end up in its `rows`
+/// parameter - the live screen, while following it, or scrollback joined in front of
+/// however much of it is still visible otherwise - is the decision this task moved out to
+/// be testable without one:
+/// `scrollback.rs`'s own `rows_to_draw` tests prove exactly that, with no `Window` and no
+/// `Writer` in sight, which is what R3's own acceptance test actually asks for ("the app's
+/// model, given rows behind the live screen, draws them in place of the current screen
+/// with no call to the writer").
 fn paint_grid(
-    model: &Model,
+    rows: &[&Row],
     metrics: &CellMetrics,
     theme: &TerminalTheme,
     row_cache: &Rc<RefCell<RowCache>>,
@@ -205,15 +254,15 @@ fn paint_grid(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let visible_rows = metrics.visible_rows(bounds, model.row_count());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a terminal's own row count never approaches u16::MAX"
+    )]
+    let row_count = rows.len() as u16;
+    let visible_rows = metrics.visible_rows(bounds, row_count);
     let visible_columns = metrics.visible_columns(bounds);
 
-    for (index, row) in model
-        .rows()
-        .iter()
-        .enumerate()
-        .take(usize::from(visible_rows))
-    {
+    for (index, row) in rows.iter().enumerate().take(usize::from(visible_rows)) {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a row index on a terminal screen never approaches u16::MAX"
@@ -221,7 +270,7 @@ fn paint_grid(
         let row_index = index as u16;
 
         let mut column: u16 = 0;
-        for run in row {
+        for run in row.iter() {
             let width = run_columns(run);
             if column >= visible_columns {
                 break;

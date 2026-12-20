@@ -251,14 +251,6 @@ impl Writer {
     /// identity; `max_rows` is how many to ask for (`steg_sdk::MAX_PAGE_ROWS` is the most
     /// the server will ever accept - enforced there, not here, the same "refused, not
     /// clamped" contract its own doc states).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by Scrollback::request_page, wired into the window by Task \
-                      08 (intent a-terminal-to-use-every-day, 08-app-scroll-view)"
-        )
-    )]
     pub(crate) fn page(&mut self, first: RowId, max_rows: u16) {
         self.try_send(WriterCommand::Page { first, max_rows });
     }

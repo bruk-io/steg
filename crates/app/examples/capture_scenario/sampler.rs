@@ -31,7 +31,10 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, HeadlessAppContext, Keystroke, OperatingSystem, WindowHandle};
+use gpui::{
+    AnyWindowHandle, HeadlessAppContext, Keystroke, Modifiers, OperatingSystem, PlatformInput,
+    ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WindowHandle, point, px,
+};
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, RgbaImage};
 use steg_app::AppWindow;
@@ -256,6 +259,82 @@ fn dispatch(drawing: &mut Drawing<'_>, key: &str) {
         .expect("dispatch the scripted keystroke");
 }
 
+/// Dispatches a wheel/trackpad scroll of `lines` whole lines through gpui's own, always-
+/// public `Window::dispatch_event(PlatformInput::Scroll(ScrollEvent { .. }), cx)` - the
+/// same mechanism [`dispatch`] is for a keystroke, never OS-level input injection (R1).
+/// `position` is a point inside the real window's own terminal element (`main.rs`'s own
+/// `open_window` size, `900x600` - the centre, `(450, 300)`, is comfortably inside it, not
+/// over any titlebar or edge gpui itself might reserve), so this reaches `AppWindow::
+/// on_scroll` exactly the way a real gesture would, never a back door straight into
+/// `Scrollback`. `ScrollDelta::Lines`, not `Pixels`: `on_scroll`'s own
+/// `event.delta.pixel_delta(line_height)` multiplies a `Lines` delta by `line_height` and
+/// divides straight back out again, so a whole-number `lines` here survives as exactly
+/// that many whole rows with no fractional carry to account for (`accumulate_scroll_rows`'s
+/// own doc). `TouchPhase::Started`: a single discrete event, not a drag's own multi-event
+/// gesture, so the carry this phase resets is never an issue here either way - the same
+/// sign `on_scroll`'s own doc already gives, confirmed against the pinned gpui commit
+/// there: positive scrolls further back into history, negative toward the live screen.
+fn dispatch_scroll(drawing: &mut Drawing<'_>, lines: i32) {
+    let event = ScrollEvent {
+        position: point(px(450.0), px(300.0)),
+        delta: ScrollDelta::Lines(point(0.0, lines as f32)),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Started,
+        source: ScrollSource::default(),
+    };
+    drawing
+        .cx
+        .update_window(drawing.window, |_, window, cx| {
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+        })
+        .expect("dispatch the scripted scroll");
+}
+
+/// Blocks (bounded, R6) until `drawing`'s own window reports, through [`AppWindow::
+/// scrollback_request_in_flight`], that no `pane.page` request is outstanding any more -
+/// the [`Step::Scroll`] equivalent of [`wait_for_model_seq`]. A scroll's own effect never
+/// reaches the harness's own wait connection at all (unlike ordinary pane output, and
+/// unlike a focus change, which has nothing to wait for in the first place): a `pane.page`
+/// reply travels only over the real window's own attachment stream, matched by request id,
+/// never broadcast, so there is nothing on `wait_stream` for this to check against the way
+/// [`wait_for_model_seq`] checks `target_seq` - only `AppWindow`'s own state. The same
+/// bounded-loop shape as `wait_for_model_seq` otherwise, including its own server-gone
+/// fail-fast and its own refusal to advance either clock (that function's own module doc's
+/// reasoning applies here unchanged).
+///
+/// # Panics
+/// If the request does not clear within [`MODEL_CONFIRM_BOUND`], or the harness's own
+/// connection closes first - names `step` in the message either way.
+fn wait_for_scrollback(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    step: &str,
+) {
+    let deadline = Instant::now() + MODEL_CONFIRM_BOUND;
+    loop {
+        drawing.cx.run_until_parked();
+        let in_flight = drawing
+            .typed_window
+            .update(drawing.cx, |view, _window, _cx| {
+                view.scrollback_request_in_flight()
+            })
+            .expect("the headless window is still open")
+            .unwrap_or(false);
+        if !in_flight {
+            return;
+        }
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
+        assert!(
+            Instant::now() < deadline,
+            "{step}: the window's own Scrollback still has a pane.page request outstanding \
+             after {MODEL_CONFIRM_BOUND:?} - refusing to capture a still that might not \
+             reflect this step's own effect (R6)"
+        );
+        std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
 /// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
 /// [`Keystroke::parse_with_os`] expects.
 ///
@@ -463,6 +542,57 @@ pub fn run(
                     } else {
                         "the decoy"
                     }
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::Scroll(lines) => {
+                // This task's own addition: a scroll never sends anything to the pane
+                // program (R3's own guarantee, confirmed on this task's own pull request -
+                // "nothing reaches the program on any wheel path"), so unlike a `Step::Key`
+                // this never touches `wait::wait_for_pane_output` - there is no pane output
+                // of this step's own to wait for. What it *can* trigger is a `pane.page`
+                // request, confirmed answered and applied by `wait_for_scrollback` instead
+                // (that function's own doc on why the wait connection cannot be used for
+                // this).
+                dispatch_scroll(drawing, *lines);
+                wait_for_scrollback(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    &format!("step {index} (scroll {lines})"),
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::PaneInput(text) => {
+                // This task's own second addition: sends `text` through the harness's own
+                // second connection (`wait::send_pane_input`), never through the real
+                // window's own input path, so `Scrollback`'s own anchor is never reset by
+                // this - the one way to confirm "new output arrives while scrolled back,
+                // and the view does not move" deterministically (that function's own doc).
+                // Otherwise the same confirmed-wait shape a `Step::Key` already is: drain
+                // anything stale first, send, wait for the server to have sent it, then
+                // for this window's own model to have applied it, then exactly one tick.
+                wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
+                wait::send_pane_input(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    text.as_bytes(),
+                );
+                let target_seq = wait::wait_for_pane_output(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    scenario.interval,
+                    last_seq,
+                    || {},
+                );
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    target_seq,
+                    &format!("step {index} (pane_input {text:?})"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }

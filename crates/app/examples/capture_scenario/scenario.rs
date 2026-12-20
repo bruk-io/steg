@@ -88,6 +88,33 @@ pub enum Step {
     /// pane output to wait for and never touches the wait connection
     /// (`sampler::run`'s own doc on this step's arm).
     Focus(bool),
+    /// A wheel/trackpad scroll of this many whole lines - positive further back into
+    /// history, negative toward the live screen, the same sign `AppWindow::on_scroll`'s
+    /// own doc already gives (`crates/app/src/window.rs`, confirmed against the pinned
+    /// gpui commit there). Dispatched through `Window::dispatch_event(PlatformInput::
+    /// Scroll(ScrollEvent { .. }), cx)` - gpui's own public, always-available method for
+    /// simulating any mouse/keyboard/touch event in process (the same shape [`Step::Key`]'s
+    /// own `dispatch_keystroke` is, never OS-level input injection, R1), at a position
+    /// inside the terminal element so the real `on_scroll` handler is what receives it,
+    /// never a back door straight into `Scrollback`. Carries no pane output of its own to
+    /// wait for (R3's own guarantee: a scroll never sends anything to the program) - what
+    /// it *can* trigger is a `pane.page` request, confirmed answered and applied through
+    /// `AppWindow::scrollback_request_in_flight` instead (`sampler::run`'s own doc on this
+    /// step's arm), never the wait connection.
+    Scroll(i32),
+    /// Sends this text straight to the pane through the harness's own *second* connection
+    /// (`wait::send_pane_input`), never through the real window's own input path - this
+    /// task's own addition, confirmed necessary while building `scrollback.toml`, not
+    /// assumed: a `Step::Key`/`Step::Type` would also reset `Scrollback`'s own anchor
+    /// (`send_bytes`'s own doc), the one thing a "new output arrives while scrolled back,
+    /// unmoved" step must not do, and there is no way for a pane's own program to produce
+    /// new output entirely on its own that this harness could wait on deterministically
+    /// otherwise (a real sleep inside the pane's own program, raced against this
+    /// scenario's scripted steps, was tried first and found non-deterministic between two
+    /// runs - this task's own pull request has the measured difference). Confirmed through
+    /// the same `wait::wait_for_pane_output`/`sampler::wait_for_model_seq` pair a
+    /// `Step::Key` already is (`sampler::run`'s own doc on this step's arm).
+    PaneInput(String),
 }
 
 #[derive(Deserialize)]
@@ -100,20 +127,21 @@ struct RawFile {
 }
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
-/// `wait_ms = ...`, `text = "..."`, or `focus = true`/`focus = false` - exactly one of the
-/// four, never more than one and never none - `untagged` picks the matching shape by which
-/// field is present, so a scenario author's mistake (two, or neither) is a parse error naming
-/// the step, not a silently wrong one.
+/// `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`, or
+/// `pane_input = "..."` - exactly one of the six, never more than one and never none -
+/// `untagged` picks the matching shape by which field is present, so a scenario author's
+/// mistake (two, or neither) is a parse error naming the step, not a silently wrong one.
 ///
 /// `deny_unknown_fields` on the enum itself (task 09's own addition, confirmed directly
 /// against this crate's own `toml`/`serde` versions before relying on it, not assumed from
-/// `untagged`'s own name): without it, a step naming two of the four fields at once (e.g.
+/// `untagged`'s own name): without it, a step naming two of the fields at once (e.g.
 /// `key = "left"` alongside `wait_ms = 100`) silently parses as whichever variant `untagged`
 /// tries first that happens to need none of the extra ones - `Key`, here - with the other
 /// field ignored, never refused; `deny_unknown_fields` at the container level applies to
 /// every variant alike, so a step naming exactly one variant's own field(s) (e.g. `key`
 /// together with its own optional `confirm`) still parses, while one naming a field that
-/// does not belong to the variant `untagged` is trying no longer does.
+/// does not belong to the variant `untagged` is trying no longer does - re-confirmed below
+/// for `scroll` specifically, not only inherited by extension from `key`/`wait_ms`.
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum RawStep {
@@ -130,6 +158,12 @@ enum RawStep {
     },
     Focus {
         focus: bool,
+    },
+    Scroll {
+        scroll: i32,
+    },
+    PaneInput {
+        pane_input: String,
     },
 }
 
@@ -164,6 +198,8 @@ fn step_from_raw(raw: RawStep) -> Step {
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
         RawStep::Focus { focus } => Step::Focus(focus),
+        RawStep::Scroll { scroll } => Step::Scroll(scroll),
+        RawStep::PaneInput { pane_input } => Step::PaneInput(pane_input),
     }
 }
 
@@ -205,6 +241,12 @@ impl Scenario {
                 assert!(
                     !text.is_empty(),
                     "scenario {path:?}: step {index} names an empty `text` step"
+                );
+            }
+            if let Step::PaneInput(text) = step {
+                assert!(
+                    !text.is_empty(),
+                    "scenario {path:?}: step {index} names an empty `pane_input` step"
                 );
             }
         }
@@ -292,6 +334,58 @@ mod tests {
         assert!(
             result.is_err(),
             "a step naming none of the four fields should be refused"
+        );
+    }
+
+    /// `scroll = 5` (positive, further back into history) parses to the right [`Step::
+    /// Scroll`] value - this task's own addition, the same shape the `focus` pair above
+    /// already proves for their own variant.
+    #[test]
+    fn scroll_positive_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("scroll = 5").expect("a bare `scroll = 5` step");
+        assert!(matches!(step_from_raw(raw), Step::Scroll(5)));
+    }
+
+    /// The other direction of the same pair (R6's own "a branch... has its own test"):
+    /// `scroll = -3` parses to the opposite sign, not merely to *some* [`Step::Scroll`].
+    #[test]
+    fn scroll_negative_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("scroll = -3").expect("a bare `scroll = -3` step");
+        assert!(matches!(step_from_raw(raw), Step::Scroll(-3)));
+    }
+
+    /// A `[[step]]` naming `scroll` alongside another variant's own field is refused -
+    /// confirmed directly for this specific new variant, not only inherited by extension
+    /// from the `key`/`wait_ms` case above (`RawStep`'s own doc comment).
+    #[test]
+    fn step_naming_scroll_and_another_field_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("scroll = 5\nwait_ms = 100\n");
+        assert!(
+            result.is_err(),
+            "a step naming scroll alongside another variant's own field should be refused, \
+             not silently parsed as one of them with the other field ignored"
+        );
+    }
+
+    /// `pane_input = "..."` parses to the right [`Step::PaneInput`] value - this task's own
+    /// second addition, the same shape every other variant above already proves for its own.
+    #[test]
+    fn pane_input_parses_to_the_right_step() {
+        let raw: RawStep =
+            toml::from_str("pane_input = \"hi\"\n").expect("a bare `pane_input` step");
+        assert!(matches!(step_from_raw(raw), Step::PaneInput(text) if text == "hi"));
+    }
+
+    /// A `[[step]]` naming `pane_input` alongside another variant's own field is refused -
+    /// confirmed directly for this specific new variant, the same as `scroll`'s own
+    /// malformed case above.
+    #[test]
+    fn step_naming_pane_input_and_another_field_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("pane_input = \"hi\"\nfocus = true\n");
+        assert!(
+            result.is_err(),
+            "a step naming pane_input alongside another variant's own field should be \
+             refused, not silently parsed as one of them with the other field ignored"
         );
     }
 }

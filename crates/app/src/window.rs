@@ -403,6 +403,23 @@ impl AppWindow {
         }
     }
 
+    /// Whether this window's own `Scrollback` currently has a `pane.page` request
+    /// outstanding - `None` before this window has attached to anything. A second,
+    /// disclosed, narrow, read-only departure from R11, the same shape as [`Self::
+    /// last_applied_seq`] and for the same reason (named on this task's own pull
+    /// request): the capture harness's own scroll step needs to know when the request a
+    /// scroll can trigger has been answered and applied, and nothing about that ever
+    /// reaches the harness's own second connection - a `pane.page` reply travels only
+    /// over this window's own attachment stream, matched by request id, never broadcast,
+    /// unlike ordinary pane output.
+    #[must_use]
+    pub fn scrollback_request_in_flight(&self) -> Option<bool> {
+        match &self.phase {
+            Phase::Attached(state) => Some(state.scrollback.borrow().is_request_in_flight()),
+            Phase::Connecting | Phase::Disconnected(_) => None,
+        }
+    }
+
     /// Stops the client (if attached) and, if the startup thread hasn't resolved yet,
     /// marks it cancelled and lets go of it - called from `on_window_should_close`, so
     /// closing the window never blocks the main thread on a thread that might still be

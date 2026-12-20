@@ -305,6 +305,17 @@ impl Scrollback {
         self.drawn_anchor(wanted, top_row, visible_rows) != top_row
     }
 
+    /// Whether a `pane.page` request is currently outstanding - `window.rs`'s own
+    /// `AppWindow::scrollback_request_in_flight`, the capture harness's one way to know a
+    /// scroll step's own request has been answered and applied before it is safe to
+    /// capture a still: unlike ordinary pane output, a `pane.page` reply travels only over
+    /// this attachment's own stream, matched by request id, never broadcast - there is
+    /// nothing on the harness's own second ("wait") connection for a scroll step to wait
+    /// on at all.
+    pub(crate) fn is_request_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     /// Returns the viewport to the live screen (R3: "typing a key or pasting returns the
     /// view to the live screen first", "scrolling down past the bottom... returns to the
     /// live screen too" - the latter via [`Scrollback::scroll_by`]'s own clamp, not this

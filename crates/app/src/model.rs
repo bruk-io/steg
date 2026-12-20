@@ -16,7 +16,7 @@
 //! Plain data: no `gpui::Window`/`Context` parameter anywhere in this file, which is what
 //! lets it be tested without a window (TASK-1.117's plan, §4).
 
-use steg_sdk::{Cursor, EndReason, Row, Screen, ScreenUpdate, Size, Wide};
+use steg_sdk::{Cursor, EndReason, MouseMode, Row, Screen, ScreenUpdate, Size, Wide};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many columns one run's own text spans: one cell per grapheme cluster it covers,
@@ -45,24 +45,35 @@ pub(crate) fn run_columns(run: &steg_sdk::Run) -> u16 {
     }
 }
 
-/// The terminal's drawable state: a grid, its own size as the server last reported it, and
-/// its rows and cursor.
+/// The terminal's drawable state: a grid, its own size as the server last reported it, its
+/// rows and cursor, and R4's own four input-mode facts (doc-16; `Screen`'s own doc on each
+/// field). `mouse` has no reader yet - Step 10 wires it into the mouse-event decision
+/// function (`crates/app/src/mouse.rs`'s own module doc names the same task).
 pub struct Model {
     size: Size,
     grid: Vec<Row>,
     cursor: Cursor,
+    mouse: Option<MouseMode>,
+    bracketed_paste: bool,
+    application_cursor_keys: bool,
+    alternate_screen: bool,
 }
 
 impl Model {
     /// Builds the model from `pane.attach`'s own snapshot: its size comes straight from
     /// `screen.size` (module doc - never derived from a row's own content, which may
-    /// legitimately be blank).
+    /// legitimately be blank). The four R4 facts come straight from the same snapshot, the
+    /// same way.
     #[must_use]
     pub fn from_snapshot(screen: Screen) -> Self {
         Self {
             size: screen.size,
             grid: screen.rows,
             cursor: screen.cursor,
+            mouse: screen.mouse,
+            bracketed_paste: screen.bracketed_paste,
+            application_cursor_keys: screen.application_cursor_keys,
+            alternate_screen: screen.alternate_screen,
         }
     }
 
@@ -83,6 +94,50 @@ impl Model {
         self.cursor
     }
 
+    /// Whether the pane's program has application cursor keys (DECCKM) on, as `Screen`'s own
+    /// field last reported it (R10, R4) - what `on_key_down`'s raw key path reads in place
+    /// of Step 6's placeholder.
+    #[must_use]
+    pub fn application_cursor_keys(&self) -> bool {
+        self.application_cursor_keys
+    }
+
+    /// Whether the pane's program has bracketed paste on, as `Screen`'s own field last
+    /// reported it (R11, R4) - what `send_pasted_text`'s call site reads in place of Step
+    /// 6's placeholder.
+    #[must_use]
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// The pane's program's mouse-reporting mode, or `None` when it has not turned one on
+    /// (R4) - stored here for Step 10's mouse-event decision function; no caller yet.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until Step 10 wires mouse-event handling to it"
+        )
+    )]
+    pub fn mouse(&self) -> Option<MouseMode> {
+        self.mouse
+    }
+
+    /// Whether the alternate screen is the one currently active (R4) - stored here for Step
+    /// 10's "no scrollback to scroll into" case; no caller yet.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until Step 10 wires mouse-event handling to it"
+        )
+    )]
+    pub fn alternate_screen(&self) -> bool {
+        self.alternate_screen
+    }
+
     /// Applies one update: only the rows a `Delta` names, or the whole grid on a `Full`
     /// resync - O(rows changed), never O(screen), on a delta (TASK-1.117's plan §2). A
     /// `Full` resync's own `size` replaces this model's size, since a fresh `Screen` always
@@ -90,18 +145,34 @@ impl Model {
     pub fn apply(&mut self, update: ScreenUpdate) {
         match update {
             ScreenUpdate::Unchanged => {}
-            ScreenUpdate::Delta { rows, cursor, .. } => {
+            ScreenUpdate::Delta {
+                rows,
+                cursor,
+                mouse,
+                bracketed_paste,
+                application_cursor_keys,
+                alternate_screen,
+                ..
+            } => {
                 for (index, row) in rows {
                     if let Some(slot) = self.grid.get_mut(usize::from(index)) {
                         *slot = row;
                     }
                 }
                 self.cursor = cursor;
+                self.mouse = mouse;
+                self.bracketed_paste = bracketed_paste;
+                self.application_cursor_keys = application_cursor_keys;
+                self.alternate_screen = alternate_screen;
             }
             ScreenUpdate::Full { screen, .. } => {
                 self.size = screen.size;
                 self.grid = screen.rows;
                 self.cursor = screen.cursor;
+                self.mouse = screen.mouse;
+                self.bracketed_paste = screen.bracketed_paste;
+                self.application_cursor_keys = screen.application_cursor_keys;
+                self.alternate_screen = screen.alternate_screen;
             }
             // A no-op, by design, not a placeholder (TASK-1.129): "ended"
             // is connection-lifecycle state, not terminal-grid state - it
@@ -132,7 +203,7 @@ pub(crate) fn describe_end(reason: EndReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::{CellStyle, CursorShape, Run, Size, Underline};
+    use steg_sdk::{CellStyle, CursorShape, MouseFormat, MouseTracking, Run, Size, Underline};
 
     use super::*;
 
@@ -228,6 +299,113 @@ mod tests {
             application_cursor_keys: false,
             alternate_screen: false,
         }
+    }
+
+    /// A mouse mode distinct from `None`, for the R4 mode-fact tests below - the exact
+    /// value doesn't matter to this module, only that it round-trips.
+    fn mouse_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Button,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    /// `snapshot_with_size` with all four R4 mode facts on, instead of the off default every
+    /// other test in this module wants - what the mode-fact tests below build from.
+    fn snapshot_with_modes_on(rows: Vec<Row>, size: Size) -> Screen {
+        Screen {
+            mouse: Some(mouse_mode()),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            ..snapshot_with_size(rows, size)
+        }
+    }
+
+    #[test]
+    fn from_snapshot_reads_the_four_mode_facts_from_the_snapshot() {
+        let model = Model::from_snapshot(snapshot_with_modes_on(
+            vec![row(vec![narrow_run("aaaaa")])],
+            Size::new(5, 1),
+        ));
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+    }
+
+    #[test]
+    fn from_snapshot_reads_the_four_mode_facts_off_when_the_snapshot_says_so() {
+        let model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        assert_eq!(model.mouse(), None);
+        assert!(!model.bracketed_paste());
+        assert!(!model.application_cursor_keys());
+        assert!(!model.alternate_screen());
+    }
+
+    /// A `Delta` with no rows at all - a mode flipping with no cell content changed under
+    /// it (`ScreenUpdate::Delta`'s own doc: "a mode can flip with no cell changing under
+    /// it") - still updates every mode fact, the same unconditional way it already updates
+    /// the cursor (`a_delta_with_no_rows_still_moves_the_cursor`, above).
+    #[test]
+    fn a_delta_with_no_rows_still_changes_the_mode_facts() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: cursor(),
+            mouse: Some(mouse_mode()),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            seq: 1,
+        });
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+    }
+
+    /// A `Delta` that reports the same mode facts the model already holds leaves them
+    /// exactly as they were - guards against a future change that resets a field instead
+    /// of assigning the value a `Delta` actually carries.
+    #[test]
+    fn a_delta_that_repeats_the_same_mode_facts_leaves_them_unchanged() {
+        let mut model = Model::from_snapshot(snapshot_with_modes_on(
+            vec![row(vec![narrow_run("aaaaa")])],
+            Size::new(5, 1),
+        ));
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: cursor(),
+            mouse: Some(mouse_mode()),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            seq: 1,
+        });
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+    }
+
+    /// A `Full` resync replaces every mode fact with its own screen's values, the same way
+    /// it replaces the grid and the size (`a_full_update_replaces_the_whole_grid_and_its_
+    /// own_reported_size`, below) - proved from a model that starts with every mode off, so
+    /// a resync that leaves them untouched would still pass the simpler per-field
+    /// assertions above; starting "off" and resyncing to "on" is what actually proves the
+    /// `Full` arm writes them, not merely that it leaves an already-matching default alone.
+    #[test]
+    fn a_full_update_replaces_the_mode_facts_too() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        model.apply(ScreenUpdate::Full {
+            screen: snapshot_with_modes_on(vec![row(vec![narrow_run("aaaaa")])], Size::new(5, 1)),
+            seq: 7,
+        });
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
     }
 
     #[test]

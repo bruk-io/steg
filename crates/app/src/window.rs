@@ -12,9 +12,9 @@ use std::thread::JoinHandle;
 use futures::StreamExt as _;
 use gpui::{
     App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task,
-    TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, Styled as _,
+    Subscription, Task, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use steg_ui::foundations::{self, Appearance, Theme};
 
@@ -386,25 +386,58 @@ impl AppWindow {
                 && state.ended.is_none()
             {
                 let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-                // Step 13 wires the model's own bracketed-paste field in here; this literal
-                // `false` is an explicitly temporary placeholder (Task 06's own plan text).
-                send_pasted_text(&mut state.writer, clipboard_text.as_deref(), false);
+                send_pasted_text_for_model(
+                    &mut state.writer,
+                    &state.model.borrow(),
+                    clipboard_text.as_deref(),
+                );
             }
             cx.stop_propagation();
             return;
         }
-        if let Some(bytes) = keys::key_to_bytes(
-            &keystroke.key,
-            keystroke.key_char.as_deref(),
-            keystroke.modifiers,
-            // Step 13 wires the model's own DECCKM field in here; this literal `false` is an
-            // explicitly temporary placeholder (Task 06's own plan text).
-            false,
-        ) {
+        let bytes = if let Phase::Attached(state) = &self.phase {
+            key_bytes_for_model(
+                &state.model.borrow(),
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+            )
+        } else {
+            keys::key_to_bytes(
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+                false,
+            )
+        };
+        if let Some(bytes) = bytes {
             self.send_bytes(bytes);
             cx.stop_propagation();
         }
     }
+}
+
+/// `on_key_down`'s raw key path, joined with where its fourth argument (`application_cursor_
+/// keys`, R10) comes from: `Model`'s own accessor, read at the moment the key is handled,
+/// rather than Step 6's literal `false` placeholder. Pulled out of the handler into its own
+/// plain function - the same shape `app.md` asks any window-touching decision to have - so
+/// this join itself has a test that runs without a window, not only `key_to_bytes` on its
+/// own with a literal bool (`keys.rs`'s own tests already cover that half).
+fn key_bytes_for_model(
+    model: &Model,
+    key: &str,
+    key_char: Option<&str>,
+    modifiers: Modifiers,
+) -> Option<Vec<u8>> {
+    keys::key_to_bytes(key, key_char, modifiers, model.application_cursor_keys())
+}
+
+/// `on_key_down`'s paste gesture, joined with where [`send_pasted_text`]'s third argument
+/// (`bracketed_paste`, R11) comes from: `Model`'s own accessor, read at the moment the paste
+/// is handled, rather than Step 6's literal `false` placeholder. The same extraction
+/// [`key_bytes_for_model`] gets, for the same reason.
+fn send_pasted_text_for_model(writer: &mut Writer, model: &Model, clipboard_text: Option<&str>) {
+    send_pasted_text(writer, clipboard_text, model.bracketed_paste());
 }
 
 /// A plain Cmd-V: the command key and nothing else besides the key itself (not Cmd-Shift-V,
@@ -803,13 +836,88 @@ mod paste_keystroke_tests {
 }
 
 #[cfg(test)]
+mod key_bytes_for_model_tests {
+    use gpui::Modifiers;
+    use steg_sdk::{Cursor, CursorShape, Screen, Size};
+
+    use super::{Model, key_bytes_for_model};
+
+    /// A model built straight from a snapshot - the same `Model::from_snapshot` every real
+    /// attachment goes through - with `application_cursor_keys` the one field this test
+    /// varies; every other field is a plain, unexercised default.
+    fn model_with(application_cursor_keys: bool) -> Model {
+        Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys,
+            alternate_screen: false,
+        })
+    }
+
+    /// Step 9's own wiring (plan.md, Step 9's proof for R10): the real value `on_key_down`
+    /// now hands `key_to_bytes` comes from `Model`'s own field, not Step 6's `false`
+    /// placeholder - proved by building the bytes for the same bare arrow with the model
+    /// set each way, the same two cases `keys.rs`'s own `bare_arrow_home_end_sends_*` tests
+    /// already prove for `key_to_bytes` in isolation. Reverting `key_bytes_for_model`'s own
+    /// body to pass a literal `false` instead of `model.application_cursor_keys()` makes
+    /// this test fail (the `true` case would still read `\x1b[A`), which is exactly the
+    /// mechanism this test is for - `key_to_bytes`'s own tests, with a literal bool handed
+    /// in directly, would keep passing either way.
+    #[test]
+    fn key_bytes_for_model_reads_the_models_own_application_cursor_keys() {
+        assert_eq!(
+            key_bytes_for_model(&model_with(true), "up", None, Modifiers::none()).as_deref(),
+            Some(b"\x1bOA".as_slice()),
+            "application_cursor_keys on: the SS3 form"
+        );
+        assert_eq!(
+            key_bytes_for_model(&model_with(false), "up", None, Modifiers::none()).as_deref(),
+            Some(b"\x1b[A".as_slice()),
+            "application_cursor_keys off: the CSI form"
+        );
+    }
+}
+
+#[cfg(test)]
 mod send_pasted_text_tests {
     use std::io::Read as _;
     use std::os::unix::net::UnixStream;
 
-    use steg_sdk::{Connection, Incoming, WireRole};
+    use steg_sdk::{Connection, Cursor, CursorShape, Incoming, Screen, Size, WireRole};
 
-    use super::{Writer, send_pasted_text, wrap_bracketed_paste};
+    use super::{
+        Model, Writer, send_pasted_text, send_pasted_text_for_model, wrap_bracketed_paste,
+    };
+
+    /// A model built straight from a snapshot, with `bracketed_paste` the one field this
+    /// module's wiring test varies - the same shape `key_bytes_for_model_tests`'s own
+    /// `model_with` uses, duplicated here since it is private to that module's own tests.
+    fn model_with_bracketed_paste(bracketed_paste: bool) -> Model {
+        Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste,
+            application_cursor_keys: false,
+            alternate_screen: false,
+        })
+    }
 
     /// A real socket pair standing in for the server (testing-rust.md: a real socket in
     /// one process is cheap and is not a double) - the same shape `client.rs`'s own
@@ -955,6 +1063,44 @@ mod send_pasted_text_tests {
             panic!("expected a data frame, not something else decoded off the same bytes");
         };
         assert_eq!(bytes, b"\x1b[200~pasted\x1b[201~");
+    }
+
+    /// Step 9's own wiring (plan.md, Step 9's proof for R11): the real value `on_key_down`'s
+    /// paste gesture now hands `send_pasted_text` comes from `Model`'s own field, not Step
+    /// 6's `false` placeholder - proved by sending the same clipboard text with the model
+    /// set each way and reading back what actually arrived. Reverting `send_pasted_text_
+    /// for_model`'s own body to pass a literal `false` instead of `model.bracketed_paste()`
+    /// makes the "on" case of this test fail (it would arrive unwrapped), which is exactly
+    /// the mechanism this test is for - `send_pasted_text`'s own tests, with a literal bool
+    /// handed in directly, would keep passing either way.
+    #[test]
+    fn send_pasted_text_for_model_reads_the_models_own_bracketed_paste() {
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server();
+        send_pasted_text_for_model(
+            &mut writer,
+            &model_with_bracketed_paste(true),
+            Some("pasted"),
+        );
+        let Incoming::Data { bytes, .. } = read_one(&mut server_side, &mut server_connection)
+        else {
+            panic!("expected a data frame, not something else decoded off the same bytes");
+        };
+        assert_eq!(
+            bytes, b"\x1b[200~pasted\x1b[201~",
+            "bracketed_paste on: wrapped"
+        );
+
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server();
+        send_pasted_text_for_model(
+            &mut writer,
+            &model_with_bracketed_paste(false),
+            Some("pasted"),
+        );
+        let Incoming::Data { bytes, .. } = read_one(&mut server_side, &mut server_connection)
+        else {
+            panic!("expected a data frame, not something else decoded off the same bytes");
+        };
+        assert_eq!(bytes, b"pasted", "bracketed_paste off: unwrapped");
     }
 
     /// `wrap_bracketed_paste` itself, both states (R11's own proof, Done-when's own

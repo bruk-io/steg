@@ -876,14 +876,16 @@ mod tests {
     /// `stream.zig:1510-1512`'s own check sees `params_idx >= 24`
     /// *before* it would finalise the 25th, still-pending parameter,
     /// and refuses the whole dispatch, discarding that 25th parameter
-    /// (here, mode 12 itself) along with everything else. The fact
-    /// must be left exactly as it was - never guessed - matching the
-    /// engine's own "no dispatch" by coincidence, not by this
-    /// watcher's own fallback alone.
+    /// (here, mode 12 itself) along with everything else. The baseline
+    /// is established as `Steady`, not `Blinking` - a wrong dispatch
+    /// here would set `Blinking`, so only a genuine "no dispatch"
+    /// leaves `Steady` in place; a baseline of `Blinking` could not
+    /// tell the two apart, since mode 12 set and "left unchanged after
+    /// already being `Blinking`" would look identical.
     #[test]
     fn exactly_25_parameters_with_mode_12_last_dispatches_nothing_and_leaves_the_fact_unchanged() {
         let mut watcher = CursorBlinkRequest::new();
-        watcher.observe(b"\x1b[1 q"); // establish Blinking first, from an unrelated sequence
+        watcher.observe(b"\x1b[2 q"); // establish Steady first, from an unrelated sequence
         let mut bytes = b"\x1b[?".to_vec();
         for _ in 0..24 {
             bytes.extend_from_slice(b"999;");
@@ -892,7 +894,7 @@ mod tests {
         watcher.observe(&bytes);
         assert_eq!(
             watcher.current(),
-            BlinkRequest::Blinking,
+            BlinkRequest::Steady,
             "25 parameters, mode 12 last, must dispatch nothing - the fact must stay exactly \
              as the unrelated sequence before it left it, bytes: {bytes:?}"
         );

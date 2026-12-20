@@ -892,19 +892,12 @@ impl PaneHandle {
     /// never through `commands`, for the same reason
     /// [`PaneHandle::signal_hangup`] is - a pane whose worker is busy
     /// (a flooding run's own `PtyBytes` backlog) must never stall this,
-    /// or anything else, behind it. This task wires no production caller
-    /// yet - `closing-an-idle-pane/02` moves the close refusal here - so
-    /// the dead-code lint is suppressed only in the build where it would
-    /// actually fire: the plain lib build has no caller at all, but this
-    /// method's own unit tests (below) call it, so the test build needs
-    /// no suppression.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into Runtime::close_and_dispatch by closing-an-idle-pane/02"
-        )
-    )]
+    /// or anything else, behind it. Its one production caller is
+    /// `Runtime::close_and_dispatch` (`closing-an-idle-pane/02`), which
+    /// reads it, per shell pane in a close's own scope, under the same
+    /// state lock that already gives it `state.panes` - no new
+    /// `PaneCommand`, no round trip through this pane's own worker
+    /// thread.
     pub(crate) fn has_foreground_job(&self) -> bool {
         self.gate.has_foreground_job()
     }
@@ -2518,7 +2511,7 @@ mod foreground_job_tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use super::start;
+    use super::{PaneEvent, start};
     use crate::pty::{LaunchSpec, RealLauncher};
 
     /// Bounded, never a bare wait - the same reasoning every other real-
@@ -2728,9 +2721,25 @@ mod foreground_job_tests {
         .unwrap();
 
         handle.send_input(b"exit\n".to_vec()).unwrap();
-        events_rx
-            .recv_timeout(EVENT_TIMEOUT)
-            .expect("the shell's own exit, within the bound");
+
+        // Not a bare `recv_timeout`: a fresh run can also send a
+        // `PaneEvent::OpenRetried` (an open that took more than one
+        // attempt) ahead of its eventual `Exited`, and this test's own
+        // point is the state *after* the real exit, so it has to wait
+        // for that event specifically, never whichever one happens to
+        // arrive first (a review of `closing-an-idle-pane/01` found this
+        // test could be handed `OpenRetried` instead, and fail for the
+        // wrong reason).
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = events_rx
+                .recv_timeout(remaining)
+                .expect("the shell's own exit, within the bound");
+            if matches!(event, PaneEvent::Exited { .. }) {
+                break;
+            }
+        }
 
         assert!(
             handle.has_foreground_job(),

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use gpui::{Bounds, Pixels, SharedString, Window, px};
+use gpui::{Bounds, Pixels, Point, SharedString, Window, px};
 use steg_ui::foundations;
 
 /// A terminal font's own metrics, measured once (this task never resizes the font), and the
@@ -130,6 +130,81 @@ pub(crate) fn terminal_font_features() -> gpui::FontFeatures {
     ]))
 }
 
+/// The 0-based cell `(column, row)` that pixel point `point` falls in, inside `bounds` -
+/// the exact inverse of `terminal_element::cell_origin` ("the one place that arithmetic is
+/// done" for placing a cell, that function's own doc), used by task 10's mouse-event
+/// handlers (`window.rs`) to turn a gesture's own pixel position into the column/row both
+/// [`crate::mouse::mouse_report_bytes`] and the decision function's window-touching glue
+/// want. `None` if `point` falls outside `bounds` altogether (`gpui::Bounds::contains`'s
+/// own half-open convention: the grid's own letterboxed margin, or anywhere at or past its
+/// last painted row/column) - a gesture this task has nowhere on the grid to place at all.
+#[must_use]
+pub fn cell_at_point(
+    point: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+) -> Option<(u16, u16)> {
+    if !bounds.contains(&point) {
+        return None;
+    }
+    let column = columns_that_fit(point.x - bounds.origin.x, cell_width);
+    let row = columns_that_fit(point.y - bounds.origin.y, line_height);
+    Some((column, row))
+}
+
+/// The 0-based cell `(column, row)` pixel point `point` maps to, clamped to the nearest
+/// cell still on a `max_columns` x `max_rows` grid instead of refusing it the way
+/// [`cell_at_point`] does - task 10's second pull request, the Important finding's own
+/// fix: once a button is captured (`window.rs`'s own `Window::capture_pointer`), a drag
+/// or a release can report a real position anywhere on screen, even outside this
+/// window's own bounds entirely (negative, or past its far edge) - xterm's own published
+/// convention is to clamp such a gesture to the nearest edge cell, never to drop it, so
+/// this is the one case [`cell_at_point`]'s own "nowhere to report" answer would be
+/// wrong. `max_columns`/`max_rows` of `0` clamp to column/row `0` - there is no cell on a
+/// grid with no columns or no rows at all, and `0` is the least wrong single answer.
+#[must_use]
+pub fn cell_at_point_clamped(
+    point: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    max_columns: u16,
+    max_rows: u16,
+) -> (u16, u16) {
+    (
+        clamped_cell_index(point.x - bounds.origin.x, cell_width, max_columns),
+        clamped_cell_index(point.y - bounds.origin.y, line_height, max_rows),
+    )
+}
+
+/// One axis of [`cell_at_point_clamped`] - floors `offset / cell_size` the same way
+/// [`columns_that_fit`] does, but signed (`offset` can be negative: the point is before
+/// `bounds`'s own origin on this axis) and clamped into `0..max` instead of letting a
+/// negative or an overflowing value reach an unsigned cast at all.
+fn clamped_cell_index(offset: Pixels, cell_size: Pixels, max: u16) -> u16 {
+    if cell_size <= px(0.0) || max == 0 {
+        return 0;
+    }
+    let index = (offset / cell_size).floor();
+    if index <= 0.0 {
+        return 0;
+    }
+    let last = f32::from(max - 1);
+    if index >= last {
+        return max - 1;
+    }
+    // SAFETY-free: `index` is checked above to sit strictly inside `0.0..last`, and
+    // `last` is itself `max - 1` cast up from `u16`, so this cast back down can neither
+    // truncate nor wrap.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "index is already clamped into 0..=max-1, a valid u16 range, just above"
+    )]
+    let clamped = index as u16;
+    clamped
+}
+
 /// How many whole cells of `cell_size` fit in `available` - the pure arithmetic half of
 /// `CellMetrics::visible_grid`, pulled out so it has its own tests with no `Window` at all.
 #[must_use]
@@ -192,6 +267,239 @@ mod tests {
     #[test]
     fn a_zero_sized_cell_fits_nothing_rather_than_dividing_by_zero() {
         assert_eq!(columns_that_fit(px(100.0), px(0.0)), 0);
+    }
+
+    // --- cell_at_point (task 10): the pixel-to-cell conversion, at cell edges and
+    // outside the grid -------------------------------------------------------------
+
+    fn grid() -> Bounds<Pixels> {
+        Bounds::new(
+            gpui::point(px(10.0), px(20.0)),
+            gpui::size(px(80.0), px(60.0)),
+        )
+    }
+
+    #[test]
+    fn the_grids_own_top_left_corner_is_cell_zero_zero() {
+        assert_eq!(
+            cell_at_point(gpui::point(px(10.0), px(20.0)), grid(), px(8.0), px(10.0)),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn a_point_just_short_of_the_next_cell_still_belongs_to_the_first() {
+        // One pixel inside the first cell's own right/bottom edge (8px wide, 10px tall)
+        // still floors to (0, 0) - the same floor, never round, rule `columns_that_fit`
+        // already proves.
+        assert_eq!(
+            cell_at_point(gpui::point(px(17.9), px(29.9)), grid(), px(8.0), px(10.0)),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn a_point_exactly_on_a_cell_boundary_belongs_to_the_next_cell() {
+        // Exactly one cell width/height past the origin - the boundary itself belongs to
+        // cell (1, 1), not (0, 0): `columns_that_fit`'s own floor rule applied at the
+        // point a whole cell's worth of pixels has already been crossed.
+        assert_eq!(
+            cell_at_point(gpui::point(px(18.0), px(30.0)), grid(), px(8.0), px(10.0)),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn a_point_before_the_grids_own_origin_is_outside_it() {
+        assert_eq!(
+            cell_at_point(gpui::point(px(9.0), px(20.0)), grid(), px(8.0), px(10.0)),
+            None
+        );
+        assert_eq!(
+            cell_at_point(gpui::point(px(10.0), px(19.0)), grid(), px(8.0), px(10.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_point_one_pixel_inside_the_grids_own_far_edge_is_the_last_cell() {
+        // `grid()` is 80x60 at an 8x10 cell, so its last cell is (9, 5); one pixel inside
+        // its own far corner (89, 79) must still land there.
+        assert_eq!(
+            cell_at_point(gpui::point(px(89.0), px(79.0)), grid(), px(8.0), px(10.0)),
+            Some((9, 5))
+        );
+    }
+
+    #[test]
+    fn a_point_at_or_past_the_grids_own_far_edge_is_outside_it() {
+        // `Bounds::contains`'s own half-open convention (gpui's own doc on that method):
+        // the far edge itself (origin + size, 90x80 here) is already outside.
+        assert_eq!(
+            cell_at_point(gpui::point(px(90.0), px(50.0)), grid(), px(8.0), px(10.0)),
+            None
+        );
+        assert_eq!(
+            cell_at_point(gpui::point(px(50.0), px(80.0)), grid(), px(8.0), px(10.0)),
+            None
+        );
+        assert_eq!(
+            cell_at_point(gpui::point(px(200.0), px(200.0)), grid(), px(8.0), px(10.0)),
+            None
+        );
+    }
+
+    // --- cell_at_point_clamped (task 10's second pull request): the clamp a captured
+    // drag/release reads once the pointer has left the window entirely - never `None`
+    // the way `cell_at_point` answers, always the nearest cell still on the grid. -------
+
+    #[test]
+    fn inside_the_grid_clamped_answers_the_same_as_the_refusing_version() {
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(18.0), px(30.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                6
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn before_the_grids_own_origin_clamps_to_column_and_row_zero() {
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(-500.0), px(-500.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                6
+            ),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn past_the_grids_own_far_edge_clamps_to_the_last_cell() {
+        // `grid()` is 80x60 at an 8x10 cell: 10 columns, 6 rows, so the last cell is
+        // (9, 5) - a point far past the far edge still lands there, never refused and
+        // never wrapped past it.
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(5000.0), px(5000.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                6
+            ),
+            (9, 5)
+        );
+    }
+
+    #[test]
+    fn one_axis_outside_and_the_other_inside_clamp_independently() {
+        // Far to the right, but a real row inside the grid (origin.y=20, offset 15,
+        // floors to row 1) - each axis answers on its own, never both clamped just
+        // because one of them was.
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(5000.0), px(35.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                6
+            ),
+            (9, 1)
+        );
+    }
+
+    #[test]
+    fn a_grid_with_no_columns_or_no_rows_clamps_to_zero_rather_than_underflowing() {
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(18.0), px(30.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                0,
+                6
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(18.0), px(30.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                0
+            ),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn a_zero_sized_cell_clamps_to_zero_rather_than_dividing_by_zero() {
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(18.0), px(30.0)),
+                grid(),
+                px(0.0),
+                px(10.0),
+                10,
+                6
+            ),
+            (0, 1)
+        );
+    }
+
+    // --- CellMetrics::visible_rows feeding cell_at_point_clamped (task 10's review round
+    // 3, nit 2): a captured event's own row clamp must read the viewport's own visible
+    // rows, never a model's row count directly - `CellMetrics`'s own fields are public
+    // (this module's own doc), so this needs no `Window` at all, only `grid()`'s own
+    // fixture bounds. The model can carry far more rows than the window currently shows
+    // (history, or a resize the model has not caught up to yet); clamping to its own,
+    // higher count instead of what is actually painted could clamp a release below the
+    // bottom of the real viewport - the bug the review named. ---------------------------
+
+    #[test]
+    fn visible_rows_caps_a_captured_events_own_row_clamp_to_what_the_viewport_actually_shows() {
+        let metrics = CellMetrics {
+            cell_width: px(8.0),
+            line_height: px(10.0),
+            family: "test".into(),
+        };
+        // `grid()` is 60px tall at a 10px line height - 6 rows actually fit on screen,
+        // whatever the model itself claims to hold.
+        let model_row_count = 500;
+        let max_rows = metrics.visible_rows(grid(), model_row_count);
+        assert_eq!(
+            max_rows, 6,
+            "the viewport's own fit must win, not the model's own row count"
+        );
+
+        // A release reported far below the grid clamps to the viewport's own last row (5,
+        // 0-based) when `max_rows` comes from `visible_rows` - clamping to
+        // `model_row_count` directly instead (what `cell_for_captured_event` did before
+        // this fix) would have answered row 499 instead, well past the real viewport.
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(18.0), px(5000.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                max_rows
+            ),
+            (1, 5)
+        );
     }
 
     // --- terminal_font_features (R4): operator ligatures off by default ----------------

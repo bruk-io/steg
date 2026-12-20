@@ -39,27 +39,15 @@
 //! deliberately left-open case, not an oversight - see the task's own pull request for the
 //! note.
 
-// `cargo clippy --workspace --all-targets --all-features -- -D warnings` (the `lint` recipe
-// `just check` runs) does flag this module's dead code on the plain, non-test build: every
-// item here is reached only from `mouse_report_bytes`, and nothing outside this module's own
-// `#[cfg(test)]` block calls that yet (Task 10's job). One module-level `#[expect]`, not one
-// per item, since reachability is all-or-nothing here - once Task 10 adds a real caller,
-// every item below becomes reachable in the same build and this attribute itself starts
-// failing (an `#[expect]` that never fires is an error), forcing its own removal rather than
-// going stale. `cfg_attr(not(test), ...)`, not a bare `#[expect]`, because the test build's
-// own `#[cfg(test)] mod tests` already calls every item here, so the expectation would go
-// unfulfilled (itself a hard error under `-D warnings`) in that build - the same two-build
-// split `just check-packages` already exercises for other lints.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by Task 10's mouse event handling, not yet wired"
-    )
-)]
+// This task (10-app-mouse-events) is the real caller `mouse_report_bytes`'s own module
+// doc, above, named as still missing: `decide`, below, calls it from `window.rs`'s mouse
+// event handlers now, so the `#[expect(dead_code)]` that used to live here (Task 06's own
+// placeholder, removed by this task per its own doc: "once Task 10 adds a real caller...
+// this attribute itself starts failing") is gone - every item in this module is reachable
+// in the plain, non-test build too.
 
 use gpui::Modifiers;
-use steg_sdk::{MouseFormat, MouseMode};
+use steg_sdk::{MouseFormat, MouseMode, MouseTracking};
 
 /// What happened to a button (or, for [`Action::Drag`], what happened while one was held).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +93,217 @@ pub(crate) fn mouse_report_bytes(
         MouseFormat::Sgr => sgr_bytes(action, button, modifiers, column, row),
         MouseFormat::Normal => legacy_bytes(action, button, modifiers, column, row),
         MouseFormat::Utf8 | MouseFormat::Urxvt => None,
+    }
+}
+
+/// Which of `window.rs`'s own mouse-event handlers is asking [`decide`] what to do (R5/R6's
+/// own event half, task 10) - the third axis beside the model's own mouse mode and whether
+/// the alternate screen is active, since a wheel tick and a drag answer differently under
+/// the same mode and the same held Shift ([`reports`]'s own doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    /// A button went down or came up (`on_mouse_down`/`on_mouse_up`) - reportable under
+    /// any [`MouseTracking`] level (xterm ctlseqs, "Mouse Tracking": mode 1000 alone
+    /// already "reports button press and release events").
+    Button,
+    /// The pointer moved while a button was held (`on_mouse_move`'s own
+    /// `MouseMoveEvent::dragging`) - reportable only under [`MouseTracking::Button`] or
+    /// [`MouseTracking::Any`] ([`reports`]'s own doc).
+    Motion,
+    /// A wheel or trackpad tick (`on_scroll`) - reportable under any tracking level, the
+    /// same as a button (xterm ctlseqs treats the wheel as buttons 4/5, with no separate
+    /// tracking requirement of its own).
+    Wheel,
+}
+
+/// What one mouse gesture should do, decided once by [`decide`] for every one of
+/// `window.rs`'s own mouse-event handlers (R5/R6, task 10's own job, task.md's own four
+/// names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// The pane's program asked for mouse reports and gets one (R5): encode with
+    /// [`mouse_report_bytes`] and send it, in place of any local behaviour.
+    Report,
+    /// Moves steg's own scrollback view instead (R3/R6): the primary screen, with no
+    /// mouse reporting on for this gesture, or Shift held regardless of mode.
+    Scroll,
+    /// Sends the pane's own program a plain arrow key in the wheel's own direction
+    /// instead (R6): the alternate screen's own case, which has no scrollback of its own
+    /// to move into.
+    ArrowKeys,
+    /// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on for this
+    /// gesture, or Shift held regardless of mode. This task only recognises it and hands
+    /// off - `window.rs`'s own named seam, which does nothing yet.
+    Select,
+}
+
+/// Decides what one mouse `gesture` should do, given the pane's own mouse mode (`None` if
+/// its program never turned one on), whether the alternate screen is active, and whether
+/// Shift is held (R5/R6; task.md's own four names) - pure, no `gpui::Window` or socket
+/// (`app.md`), so every one of `window.rs`'s own mouse-event handlers is a thin call into
+/// this.
+///
+/// Shift always wins, over every mode and every tracking level (R6: "Holding Shift while
+/// dragging always selects locally, even over a pane whose program has mouse reporting
+/// on") - the one case task.md's own acceptance criteria name directly ("Shift overriding
+/// an active mouse mode"): with Shift held, [`reports`] is never even consulted, so a
+/// program that asked for mouse reports never gets one for this gesture, and the gesture
+/// falls straight to the same local answer it would have gotten with no mouse mode at all.
+#[must_use]
+pub(crate) fn decide(
+    gesture: Gesture,
+    mode: Option<MouseMode>,
+    alternate_screen: bool,
+    shift: bool,
+) -> Decision {
+    if !shift && reports(gesture, mode) {
+        return Decision::Report;
+    }
+    match gesture {
+        Gesture::Wheel => {
+            if alternate_screen {
+                Decision::ArrowKeys
+            } else {
+                Decision::Scroll
+            }
+        }
+        Gesture::Button | Gesture::Motion => Decision::Select,
+    }
+}
+
+/// Whether `mode` reports `gesture` at all - `false` for every gesture when `mode` is
+/// `None` (the pane's program never turned one on), and for [`Gesture::Motion`] alone,
+/// `false` again under [`MouseTracking::Normal`] (that variant's own doc, `steg_sdk::
+/// screen`: "mode 1000: a button press or release only" - no drag). Read by [`decide`]
+/// only: `mouse_report_bytes` itself never consults `mode.tracking` at all (this module's
+/// own `tracking_field_is_never_consulted` test, above) - deciding *whether* a gesture
+/// reports is this function's job, never *how* one already decided to report is encoded.
+fn reports(gesture: Gesture, mode: Option<MouseMode>) -> bool {
+    let Some(mode) = mode else {
+        return false;
+    };
+    match gesture {
+        Gesture::Button | Gesture::Wheel => true,
+        Gesture::Motion => matches!(mode.tracking, MouseTracking::Button | MouseTracking::Any),
+    }
+}
+
+/// One button currently held by this window's own pointer (`PointerCapture`'s own doc) -
+/// the button itself, the last cell a move or a press reported it at, and whether the
+/// press was reported: `Some(mode)` carries the exact mode it was reported under (R5/R6's
+/// Important finding, task 10's second pull request: a later *forced* release, with no
+/// real release event to encode from, must still match the format the press itself went
+/// out in, never whatever the live mode happens to be by the time it fires - which may by
+/// then be `None`, or a different format, entirely); `None` if `mouse::decide` answered
+/// "select" for the press, which this struct still tracks (for `PointerCapture::release`'s
+/// own hand-off to task 11), but never manufactures a report for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    button: Button,
+    cell: (u16, u16),
+    reported: Option<MouseMode>,
+}
+
+/// This window's own stuck-button state, kept beside [`decide`] (no `gpui::Window`, no
+/// socket) so every path is testable without one - R5/R6's event half, the Important
+/// finding on task 10's first pull request: "a drag that leaves the window while its
+/// button is held never delivers the release report." Round 2's own fix captured the
+/// wrong `gpui::HitboxId` (a second Important finding) and was dropped outright, not
+/// repaired: `window.rs`'s own `on_mouse_move`/`on_mouse_up` are window-level listeners
+/// now (`terminal_element::terminal`'s own doc), reached for every such event the window
+/// receives regardless of any hitbox - gpui keeps delivering them to the window that
+/// received the matching press even once the pointer has left it (confirmed macOS
+/// behaviour), so nothing here needs to touch a capture at all any more. This struct only
+/// ever decides *whether* a release is owed and in what format.
+///
+/// One button tracked at a time, xterm's own convention this app already follows
+/// elsewhere (`mouse.rs`'s own module doc on the published convention, never adapted from
+/// a GPL source): [`press`](Self::press) while another button is already held replaces it
+/// outright, with no release of its own for the one it replaces - a deliberate choice,
+/// not a derivation from any named acceptance criterion, named as such on this task's own
+/// pull request. A second button genuinely held at once (chording) is left for whoever
+/// needs it next; nothing here claims to report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PointerCapture {
+    held: Option<Held>,
+}
+
+impl PointerCapture {
+    /// A button went down at `cell` (0-based, already decided by [`decide`]) -
+    /// `reported` is the mode it was reported under (`Decision::Report`), or `None` for
+    /// `Decision::Select`. Replaces whatever was already held outright (struct doc).
+    pub(crate) fn press(&mut self, button: Button, cell: (u16, u16), reported: Option<MouseMode>) {
+        self.held = Some(Held {
+            button,
+            cell,
+            reported,
+        });
+    }
+
+    /// The pointer moved to `cell` while a button is held - updates the last known cell
+    /// [`force_release`](Self::force_release) reports from if nothing else ever does. A
+    /// no-op if nothing is held.
+    pub(crate) fn moved(&mut self, cell: (u16, u16)) {
+        if let Some(held) = &mut self.held {
+            held.cell = cell;
+        }
+    }
+
+    /// A button came up at `cell` - `Some((button, cell, reported))` if `button` matches
+    /// what was held (clearing it), carrying the same `reported` [`press`](Self::press)
+    /// was given; `None` either if nothing is held, or the released button does not match
+    /// the held one (xterm's own single-tracked-button convention, struct doc: an
+    /// unrelated button's own release while a different one is held is not this struct's
+    /// to clear - this and "release with nothing held" answer the same way, on purpose).
+    pub(crate) fn release(
+        &mut self,
+        button: Button,
+        cell: (u16, u16),
+    ) -> Option<(Button, (u16, u16), Option<MouseMode>)> {
+        let held = self.held?;
+        if held.button != button {
+            return None;
+        }
+        self.held = None;
+        Some((held.button, cell, held.reported))
+    }
+
+    /// The window lost active status while possibly reported - `Some((button, cell,
+    /// mode))`, the mode the press was reported under, if a *reported* press is still
+    /// held (`window.rs`'s own `Render::render` sends this task's own release report at
+    /// the last known cell, so the program is never left believing the button is still
+    /// down); `None` either if nothing is held, or what is held was never reported in the
+    /// first place (`Held`'s own doc: a press `decide` answered "select" for never had
+    /// anything to report, so losing it later must never manufacture a release the
+    /// program never asked for). Clears the held state either way, so calling this again
+    /// with nothing new pressed in between answers `None` - `window.rs`'s own
+    /// at-most-once property, since `render` calls this on every render while the window
+    /// stays inactive. The *only* trigger this answers a release for: the pane's own
+    /// mouse mode turning off or the pane ending use [`clear`](Self::clear) instead,
+    /// which never sends anything (orchestrator's own decision, task 10's review round
+    /// 3: xterm does not synthesise a release on a mode change, and there is nothing to
+    /// send to once the pane has ended).
+    pub(crate) fn force_release(&mut self) -> Option<(Button, (u16, u16), MouseMode)> {
+        let held = self.held.take()?;
+        held.reported.map(|mode| (held.button, held.cell, mode))
+    }
+
+    /// Clears whatever is held, sending nothing regardless of whether it was reported -
+    /// used when the pane's own mouse mode turns off or the pane ends while a button is
+    /// held (orchestrator's own decision, task 10's review round 3): unlike
+    /// [`force_release`](Self::force_release), which still answers a release for the
+    /// window merely losing active status (the program is still there, still potentially
+    /// mid-drag), these two triggers never get one - xterm's own convention does not
+    /// synthesise a release on a mode change, and there is nothing left to send to once
+    /// the pane has ended either.
+    pub(crate) fn clear(&mut self) {
+        self.held = None;
+    }
+
+    /// Whether a button is currently held at all - `window.rs`'s own gate for whether a
+    /// move has anything to update.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
     }
 }
 
@@ -233,8 +432,6 @@ fn legacy_bytes(
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::MouseTracking;
-
     use super::*;
 
     fn modifiers(shift: bool, alt: bool, control: bool) -> Modifiers {
@@ -761,5 +958,343 @@ mod tests {
             );
             assert_eq!(actual, expected, "tracking={tracking:?}");
         }
+    }
+
+    // --- decide (task 10, R5/R6): the full table named on task.md - gesture (button/
+    // motion/wheel) x mode (none, or tracking x format) x alternate screen x Shift -------
+
+    fn mode_with(tracking: MouseTracking, format: MouseFormat) -> MouseMode {
+        MouseMode { tracking, format }
+    }
+
+    struct DecisionRow {
+        name: &'static str,
+        gesture: Gesture,
+        mode: Option<MouseMode>,
+        alternate_screen: bool,
+        shift: bool,
+        expected: Decision,
+    }
+
+    fn decision_table() -> Vec<DecisionRow> {
+        vec![
+            // --- report: mouse mode on, no Shift (R5) - format and alternate_screen
+            // both irrelevant once a gesture reports at all ---
+            DecisionRow {
+                name: "a button press reports when mode is on (sgr, primary screen)",
+                gesture: Gesture::Button,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a button press reports when mode is on, legacy format, alternate screen too",
+                gesture: Gesture::Button,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Normal)),
+                alternate_screen: true,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a wheel tick reports when mode is on, even under Normal tracking \
+                       (xterm treats the wheel as ordinary buttons, no drag involved)",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a wheel tick reports on the alternate screen too, once mode is on",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Button, MouseFormat::Sgr)),
+                alternate_screen: true,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a drag reports under Button tracking",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Button, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a drag reports under Any tracking too, legacy format",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Any, MouseFormat::Normal)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                // mouse.rs's own module doc on `reports`: "mode 1000: a button press or
+                // release only" - Normal tracking never reports a drag, so this falls to
+                // the same local answer a drag with no mouse mode at all would get.
+                name: "a drag under Normal tracking does not report - falls to select",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Select,
+            },
+            // --- no mouse mode at all (R6) ---
+            DecisionRow {
+                name: "a button press with no mouse mode selects",
+                gesture: Gesture::Button,
+                mode: None,
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "a drag with no mouse mode selects",
+                gesture: Gesture::Motion,
+                mode: None,
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "a wheel tick with no mouse mode scrolls, on the primary screen",
+                gesture: Gesture::Wheel,
+                mode: None,
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Scroll,
+            },
+            DecisionRow {
+                name: "a wheel tick with no mouse mode sends arrow keys, on the alternate \
+                       screen (no scrollback of its own to scroll into)",
+                gesture: Gesture::Wheel,
+                mode: None,
+                alternate_screen: true,
+                shift: false,
+                expected: Decision::ArrowKeys,
+            },
+            // --- Shift overrides an active mouse mode (task.md's own acceptance
+            // criterion, R6: "holding Shift while dragging always selects locally, even
+            // over a pane whose program has mouse reporting on") ---
+            DecisionRow {
+                name: "shift with mode on, button press: never reports, selects instead",
+                gesture: Gesture::Button,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "shift overrides even Any tracking's own drag report",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Any, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "shift with mode on, wheel tick, primary screen: scrolls, never reports",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Scroll,
+            },
+            DecisionRow {
+                name: "shift with mode on, wheel tick, alternate screen: arrow keys, never reports",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: true,
+                shift: true,
+                expected: Decision::ArrowKeys,
+            },
+            DecisionRow {
+                name: "shift with no mouse mode at all still selects a button press",
+                gesture: Gesture::Button,
+                mode: None,
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "shift with no mouse mode at all still sends arrow keys on the \
+                       alternate screen",
+                gesture: Gesture::Wheel,
+                mode: None,
+                alternate_screen: true,
+                shift: true,
+                expected: Decision::ArrowKeys,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_row_in_the_decision_table_answers_as_task_10_says() {
+        for row in decision_table() {
+            let actual = decide(row.gesture, row.mode, row.alternate_screen, row.shift);
+            assert_eq!(
+                actual, row.expected,
+                "row {:?}: gesture={:?} mode={:?} alternate_screen={} shift={}",
+                row.name, row.gesture, row.mode, row.alternate_screen, row.shift,
+            );
+        }
+    }
+
+    // --- PointerCapture (the Important finding's own fix): press-drag-release inside;
+    // release outside (`metrics::cell_at_point_clamped`'s own tests cover the clamp
+    // itself - what this struct is handed either way is just a cell); the window losing
+    // active status while down, sent at most once; the mode turning off or the pane
+    // ending while down, both via `clear`, sending nothing either way (review round 3's
+    // own decision, replacing round 2's "force_release for every trigger" design);
+    // second button pressed while one is down; release with nothing down - every row the
+    // review named, across both rounds. -------------------------------------------------
+
+    fn sgr_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Button,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    /// Press, drag, release, all inside the grid - the ordinary case, named first because
+    /// it is what every other row below is a variation on.
+    #[test]
+    fn press_then_drag_then_release_delivers_the_release_at_the_dragged_to_cell() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        assert!(capture.is_held());
+        capture.moved((14, 5));
+        let released = capture.release(Button::Left, (15, 5));
+        assert_eq!(
+            released,
+            Some((Button::Left, (15, 5), Some(sgr_mode()))),
+            "the release reports at the cell it actually came up at, not where it was pressed"
+        );
+        assert!(!capture.is_held(), "released clears the held state");
+    }
+
+    /// The same drag, but the release lands at a cell `window.rs`'s own clamp already
+    /// pushed back onto the grid from somewhere outside it (`metrics::cell_at_point_
+    /// clamped`'s own job) - this struct itself does not know or care that the cell was
+    /// clamped; it reports whatever cell it is handed, which is the point of pulling the
+    /// clamp out as its own, separately tested function.
+    #[test]
+    fn release_outside_the_grid_still_reports_at_whatever_cell_its_caller_already_clamped_to() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        capture.moved((79, 5)); // the clamped far edge, not the real, off-grid position
+        let released = capture.release(Button::Left, (79, 5));
+        assert_eq!(released, Some((Button::Left, (79, 5), Some(sgr_mode()))));
+    }
+
+    /// The window loses active status while a *reported* button is still held - R5/R6's
+    /// own Important finding: `force_release` answers with the button, its last known
+    /// cell, and the exact mode the press itself was reported under, so `window.rs`'s own
+    /// `Render::render` can send the program the release it is owed.
+    #[test]
+    fn force_release_sends_the_release_for_a_reported_button_still_held_when_the_window_loses_active_status()
+     {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        capture.moved((20, 8));
+        let forced = capture.force_release();
+        assert_eq!(forced, Some((Button::Left, (20, 8), sgr_mode())));
+        assert!(!capture.is_held());
+    }
+
+    /// `window.rs`'s own `Render::render` calls `force_release` on every render while the
+    /// window stays inactive (review round 3's own "sent at most once" requirement) -
+    /// proved directly here, at the pure level: a second call with nothing re-pressed in
+    /// between finds nothing held.
+    #[test]
+    fn force_release_sends_the_release_at_most_once() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        assert_eq!(
+            capture.force_release(),
+            Some((Button::Left, (10, 5), sgr_mode()))
+        );
+        assert_eq!(
+            capture.force_release(),
+            None,
+            "nothing is held any more - the first call already cleared it"
+        );
+    }
+
+    /// The pane's own mouse mode turns off while a button is still held - orchestrator's
+    /// own decision, review round 3: xterm does not synthesise a release on a mode
+    /// change, so `window.rs` calls `clear`, not `force_release`, here - nothing is sent,
+    /// even though the press itself was reported.
+    #[test]
+    fn clear_sends_nothing_for_a_reported_press_when_the_mode_turns_off() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Right, (3, 3), Some(sgr_mode()));
+        capture.clear();
+        assert!(!capture.is_held());
+        assert_eq!(
+            capture.force_release(),
+            None,
+            "cleared - nothing left to force-release either"
+        );
+    }
+
+    /// The same `clear` call `window.rs` makes when the pane ends - there is nothing left
+    /// to send to either way, reported or not.
+    #[test]
+    fn clear_sends_nothing_for_an_unreported_press_when_the_pane_ends() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), None);
+        capture.clear();
+        assert!(!capture.is_held());
+    }
+
+    /// A press `decide` answered "select" for (`reported: None`) is never force-released
+    /// as a report - `Held`'s own doc: nothing was ever sent for it, so losing it later
+    /// must never manufacture a release the program never asked for. Still clears the
+    /// held state, though - `is_held` is `false` afterwards either way.
+    #[test]
+    fn an_unreported_press_force_released_sends_nothing() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), None);
+        assert_eq!(capture.force_release(), None);
+        assert!(!capture.is_held(), "still clears the held state");
+    }
+
+    /// A second button pressed while one is already held replaces it outright - this
+    /// struct's own documented, deliberate choice (struct doc), not a derivation: no
+    /// release is manufactured for the first button, and the second is now the one
+    /// `release`/`force_release` answer about.
+    #[test]
+    fn a_second_press_while_one_is_held_replaces_it_without_releasing_the_first() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        capture.press(Button::Right, (12, 6), Some(sgr_mode()));
+        // The first button's own release is never answered - it is no longer what is held.
+        assert_eq!(capture.release(Button::Left, (12, 6)), None);
+        assert!(
+            capture.is_held(),
+            "the second press's own hold survived the first button's own ignored release"
+        );
+        assert_eq!(
+            capture.release(Button::Right, (12, 6)),
+            Some((Button::Right, (12, 6), Some(sgr_mode())))
+        );
+    }
+
+    /// A release with nothing held at all answers the same way a mismatched button does
+    /// (`release`'s own doc) - `None`, not a panic and not a guess.
+    #[test]
+    fn release_with_nothing_held_reports_nothing() {
+        let mut capture = PointerCapture::default();
+        assert_eq!(capture.release(Button::Left, (10, 5)), None);
+    }
+
+    /// `force_release` with nothing held is also a quiet `None`, the same shape every
+    /// other "nothing to do" case above answers.
+    #[test]
+    fn force_release_with_nothing_held_sends_nothing() {
+        let mut capture = PointerCapture::default();
+        assert_eq!(capture.force_release(), None);
     }
 }

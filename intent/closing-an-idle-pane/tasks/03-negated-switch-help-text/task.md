@@ -95,9 +95,9 @@ then land the four call sites and confirm it passes.
 
 ## Done when
 
-- `Param` carries `off_summary: Option<String>` with `#[serde(default)]`, and every
-  existing constructor in `crates/sdk/src/description/methods/` sets it explicitly
-  (`None` for every switch but the four below).
+- `Param` carries `off_summary: Option<String>` with `#[serde(default)]`, and every one
+  of the API description's 17 `Role::Switch` parameters sets its own `off_summary`
+  explicitly, widened from the four below (see "Amended 2026-12-20").
 - `pane.close`'s, `tab.close`'s, `session.close`'s and `server.stop`'s own `force`
   switches each carry a distinct `off_summary` that states the refusal fact, not the
   `--force` sentence restated.
@@ -106,10 +106,35 @@ then land the four call sites and confirm it passes.
 - `crates/steg/tests/cli_drift.rs` has a new test asserting `on.get_help() !=
   off.get_help()` for every `Role::Switch` param in the whole generated tree, written and
   confirmed to fail before the four call sites existed, and passing after they do - both
-  states recorded on the pull request, not only the final green run.
+  states recorded on the pull request, not only the final green run. It also asserts that
+  no switch in the build's own description lacks an `off_summary` of its own (see
+  "Amended 2026-12-20").
 - `steg pane close --help`'s `--no-force` line no longer repeats the `--force` sentence,
   shown on the pull request as real CLI output.
 - No new workspace dependency, and no change to `--autostart`/`--json`/`--quiet`/
   `--verbose`/`--colour`, which stay hand-written `Arg`s outside this mechanism.
 - No image is owed on this pull request: nothing here changes a drawing.
 - `just check` passes on this task's own branch.
+
+## Amended 2026-12-20
+
+Widened from the four `force` switches this task named to every `Role::Switch`
+parameter in the whole API description (17 in all), each setting its own
+`off_summary`, with a second assertion in
+`a_switchs_off_help_describes_what_turning_it_off_does` that no switch in the build's
+own description lacks an off sentence. The task as written named four switches while
+also requiring the same `on.get_help() != off.get_help()` test across the whole
+generated tree, which no build could satisfy at once: `off_summary: None`'s own
+fallback makes an untouched switch's on and off help identical by construction - a
+genuine self-contradiction in this document, caught and reported on the pull request
+before the fix was widened. `closing-an-idle-pane.R6` ("Every negated switch's help
+text describes what turning it off does") already said every switch, not four, so
+this widening brings the task back in line with the requirement already in force,
+rather than changing what R6 asks for.
+
+This changed the two "Done when" lines above about `off_summary`'s own default and the
+`cli_drift.rs` test's scope, reworded to say 17 switches rather than four, and to add
+the "no switch lacks an `off_summary`" assertion.
+
+The orchestrator decided this, standing in for the owner, on 2026-12-20. Built in pull
+request 157 (bruk-io/steg).

@@ -76,7 +76,7 @@ Each has the same shape: scope, requirements, open questions, out of scope. Requ
 
 | Spec | Covers | Requirements |
 |---|---|---|
-| doc-15, domain | The things steg is made of and the rules between them: structure, layout, focus, clients, a pane's program | R8-R12, R78, R85-R91, R93-R97, R100, R109, R112-R115 |
+| doc-15, domain | The things steg is made of and the rules between them: structure, layout, focus, clients, a pane's program | R8-R12, R78, R85-R91, R93-R97, R100, R109, R112-R115, R127 |
 | doc-8, server and sessions | The server as a running thing, and the API | R1-R7, R36-R39, R99 |
 | doc-16, repository architecture | The things that run, the packages they are built from and which may depend on which, at the levels of the C4 model | R98, R101-R108, R110, R111 |
 | doc-14, wire protocol | What travels between the server and a client | Serves the above |

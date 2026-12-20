@@ -521,6 +521,561 @@ fn id_of_session(id: SessionId) -> String {
     id.to_string()
 }
 
+// --- closing-an-idle-pane/02: a shell pane's own close rule ---------------
+
+/// A fresh, empty `$HOME`, with no `.zshrc`/`.zshenv` of its own - the
+/// same precaution `crate::runtime::start`'s own `ThrowawayHome` already
+/// takes (`a_shell_pane_started_with_a_real_zsh_sources_the_persons_
+/// own_zshrc`'s own doc explains why): a bare-invoked `zsh`, attached to
+/// a real pty with no arguments, detects itself as interactive and
+/// sources the person's own `.zshrc` - found out here the hard way,
+/// first-hand: without this, that is *this machine's own developer*
+/// `.zshrc`, not a controlled fixture, and its own startup hooks (a
+/// prompt, completion, a version manager's activation) fork helper
+/// processes that transiently hold the pty's foreground process group
+/// for reasons that have nothing to do with anything this file ever
+/// sent - `session_with_a_foreground_job`'s own debounce exists because
+/// of exactly this, found while building this task.
+struct ThrowawayZshHome {
+    path: std::path::PathBuf,
+}
+
+impl ThrowawayZshHome {
+    fn new() -> Self {
+        static UNIQUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = UNIQUE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "steg-close-rule-zsh-home-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    /// A second `LoginShell`, pointed at a real `zsh` (closing-an-idle-
+    /// pane's own spec, "The foreground-job check": `/bin/zsh` is the
+    /// shell its design confirmed has job control on the moment it
+    /// starts, bare-invoked into a fresh pty - never this file's own
+    /// shared `login_for_force_tests()`, which is `/bin/sh`, the shell
+    /// whose behaviour here the spec never confirmed), with `HOME`
+    /// pointed at this fixture's own empty directory rather than left
+    /// unset (which would fall back to this machine's real account).
+    fn login(&self) -> LoginShell {
+        LoginShell {
+            argv0: "/bin/zsh".to_string(),
+            home: self.path.to_str().unwrap().to_string(),
+            user: None,
+            base_env: vec![
+                (
+                    std::ffi::OsString::from("HOME"),
+                    std::ffi::OsString::from(self.path.as_os_str()),
+                ),
+                (
+                    std::ffi::OsString::from("PATH"),
+                    std::env::var_os("PATH").unwrap_or_default(),
+                ),
+            ],
+        }
+    }
+}
+
+impl Drop for ThrowawayZshHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A plain shell pane (no `program`) - `closing-an-idle-pane`'s own
+/// R1/R2 branch, as opposed to [`session_with_a_long_running_pane`]'s
+/// command pane (R3's).
+fn session_with_a_shell_pane(runtime: &Runtime, api: &Description) -> (SessionId, TabId) {
+    let session = ok(runtime.handle(api, &no_context(), &request("session.new", vec![])));
+    let session_id: SessionId = id_of(&session).parse().unwrap();
+    let shown = ok(runtime.handle(
+        api,
+        &no_context(),
+        &request("session.show", vec![("target", json!(id_of(&session)))]),
+    ));
+    let tab_id: TabId = shown["current_tab"].as_str().unwrap().parse().unwrap();
+    (session_id, tab_id)
+}
+
+/// `pane.capture`'s own reply is a bare string (`Runtime::capture_and_
+/// dispatch`), not an object - read it out the same way every call site
+/// below needs to.
+fn capture_text(runtime: &Runtime, api: &Description, context: &Context) -> String {
+    ok(runtime.handle(
+        api,
+        context,
+        &request("pane.capture", vec![("target", json!("1"))]),
+    ))
+    .as_str()
+    .expect("pane.capture answers a plain string")
+    .to_string()
+}
+
+/// Polls `pane.capture` (bounded, `.claude/rules/testing-rust.md`: never
+/// a bare sleep-to-wait) until its text contains `marker` - the same
+/// "wait for a marker in the screen" shape `tests/pane_capture.rs`'s and
+/// `tests/pane_send.rs`'s own `wait_for_marker` use, over this file's own
+/// `Runtime::handle`-only `pane.capture` instead of a real attached
+/// stream.
+fn wait_for_marker(runtime: &Runtime, api: &Description, context: &Context, marker: &str) {
+    poll(|| {
+        capture_text(runtime, api, context)
+            .contains(marker)
+            .then_some(())
+    });
+}
+
+/// How many consecutive `pane.close` refusals, each separated by
+/// [`POLL_INTERVAL`], [`session_with_a_foreground_job`] requires before
+/// it accepts the foreground job as genuinely, stably there - a single
+/// refusal is not enough: a bare-invoked login shell's own startup (zsh
+/// in particular) can itself briefly hold the pty's foreground process
+/// group for its own reasons before it has even read the `sleep 100`
+/// this test sent, which reads identically to a real foreground job for
+/// one check and then clears on the next, well before `sleep` could
+/// possibly have ended on its own.
+const FOREGROUND_JOB_CONFIRMATIONS: u32 = 10;
+
+/// The overall bound [`session_with_a_foreground_job`] gives its own
+/// warm-up backoff - generous, and well past [`POLL_TIMEOUT`], because
+/// what it is waiting out is not this file's own event delivery but a
+/// freshly forked shell actually getting a scheduler timeslice on a
+/// machine that may be running several other builds at once (found
+/// while building this task: under load, a brand `zsh` can go
+/// unscheduled for whole seconds before it ever reads the `sleep 100`
+/// this file just sent it).
+const FOREGROUND_JOB_OVERALL_BOUND: Duration = Duration::from_secs(90);
+
+/// The longest warm-up [`session_with_a_foreground_job`]'s own backoff
+/// grows to between a fresh pane's `sleep 100` and its first check.
+const FOREGROUND_JOB_WARM_UP_CAP: Duration = Duration::from_secs(4);
+
+/// Starts a fresh shell pane, sends it `sleep 100\n`, and returns once
+/// `pane.close` (no `--force`) has refused it with `ProgramRunning`
+/// [`FOREGROUND_JOB_CONFIRMATIONS`] times in a row - the real OS fact R2
+/// depends on (the pty's foreground process group is no longer the
+/// shell's own) takes a moment to land, and a `pane.close` attempt is
+/// the only signal this black-box, `Runtime::handle`-only test file has
+/// for it: `pane.send`'s own delivery is asynchronous (`Runtime::send_
+/// and_dispatch`'s own doc: "a plain, non-blocking `mpsc::Sender::
+/// send`"). Two different false signals look the same from here and are
+/// both handled by retrying with a fresh pane rather than trusting one
+/// lucky refusal: the shell's own startup can transiently hold the
+/// foreground process group for reasons that have nothing to do with
+/// `sleep` (see [`FOREGROUND_JOB_CONFIRMATIONS`]'s own doc), and under
+/// real machine load a freshly forked shell may not even have been
+/// scheduled once yet, so the very first check still finds it idle (see
+/// [`FOREGROUND_JOB_OVERALL_BOUND`]'s own doc - found the hard way while
+/// building this task). Neither is a production bug - task 01's own
+/// `PaneHandle`-level tests already prove the underlying OS fact
+/// directly and synchronously, with no such gap. The wait before each
+/// fresh pane's first check doubles every time the previous one came
+/// back empty (a real, growing wait on the event this file can actually
+/// observe - never a fixed guess), capped at
+/// [`FOREGROUND_JOB_WARM_UP_CAP`]; overall bounded by
+/// [`FOREGROUND_JOB_OVERALL_BOUND`]. Returns the pane in its refused
+/// (still open, still running) state, ready for the caller's own
+/// assertions.
+fn session_with_a_foreground_job(
+    runtime: &Runtime,
+    api: &Description,
+) -> (SessionId, TabId, Context) {
+    let deadline = std::time::Instant::now() + FOREGROUND_JOB_OVERALL_BOUND;
+    let mut warm_up = POLL_INTERVAL;
+    loop {
+        let (session_id, tab_id) = session_with_a_shell_pane(runtime, api);
+        let context = Context {
+            default_session: Some(session_id),
+            default_tab: Some(tab_id),
+            default_pane: Some(PaneId::from_raw(0)),
+        };
+        ok(runtime.handle(
+            api,
+            &context,
+            &request(
+                "pane.send",
+                vec![("target", json!("1")), ("text", json!("sleep 100\n"))],
+            ),
+        ));
+
+        std::thread::sleep(warm_up);
+
+        let mut confirmed_in_a_row = 0_u32;
+        let confirmed = loop {
+            match runtime.handle(
+                api,
+                &context,
+                &request("pane.close", vec![("target", json!("1"))]),
+            ) {
+                Response::Error(error) if error.code == ErrorCode::ProgramRunning => {
+                    confirmed_in_a_row += 1;
+                    if confirmed_in_a_row == FOREGROUND_JOB_CONFIRMATIONS {
+                        break true;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Response::Ok(_) => break false,
+                other => panic!("pane.close failed for an unexpected reason: {other:?}"),
+            }
+        };
+        if confirmed {
+            return (session_id, tab_id, context);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the foreground job never stayed refused for \
+             {FOREGROUND_JOB_CONFIRMATIONS} checks in a row, within \
+             {FOREGROUND_JOB_OVERALL_BOUND:?}"
+        );
+        warm_up = (warm_up * 2).min(FOREGROUND_JOB_WARM_UP_CAP);
+    }
+}
+
+/// R1, R2: the three login-shell-dependent behaviours the spec's design
+/// names, each on its own fresh session/pane (a plain close consumes
+/// the pane, so the three cannot share one) - run once per login shell
+/// by this file's own two `#[test]` wrappers below, which must see the
+/// same outcome from both (the task's own stop-and-report clause if they
+/// ever do not).
+fn close_rule_behaviours_for_login(login: LoginShell) {
+    // 1. An idle shell closes with no `--force` (R1).
+    {
+        let runtime = Runtime::new(
+            Arc::new(RealLauncher::default()),
+            login.clone(),
+            TEST_GRACE,
+            TEST_TICK,
+        );
+        let api = description();
+        let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
+        let context = Context {
+            default_session: Some(session_id),
+            default_tab: Some(tab_id),
+            default_pane: Some(PaneId::from_raw(0)),
+        };
+
+        ok(runtime.handle(
+            &api,
+            &context,
+            &request("pane.close", vec![("target", json!("1"))]),
+        ));
+    }
+
+    // 2. A foreground job refuses, and is still running afterwards (R2).
+    {
+        let runtime = Runtime::new(
+            Arc::new(RealLauncher::default()),
+            login.clone(),
+            TEST_GRACE,
+            TEST_TICK,
+        );
+        let api = description();
+        let (_session_id, _tab_id, context) = session_with_a_foreground_job(&runtime, &api);
+
+        // Still running afterwards - polled across several more
+        // attempts, not asserted once (`.claude/rules/testing.md`): a
+        // single refusal would not tell "the job is really running"
+        // apart from "the one close call happened to land mid-race."
+        for _ in 0..5 {
+            let error = err(runtime.handle(
+                &api,
+                &context,
+                &request("pane.close", vec![("target", json!("1"))]),
+            ));
+            assert_eq!(error.code, ErrorCode::ProgramRunning);
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        // Cleanup: end the real `sleep` rather than leaving it behind.
+        ok(runtime.handle(
+            &api,
+            &context,
+            &request(
+                "pane.close",
+                vec![("target", json!("1")), ("force", json!(true))],
+            ),
+        ));
+    }
+
+    // 3. A background-only job closes clean, once the shell is back at
+    // its own prompt (R1).
+    {
+        let runtime = Runtime::new(
+            Arc::new(RealLauncher::default()),
+            login.clone(),
+            TEST_GRACE,
+            TEST_TICK,
+        );
+        let api = description();
+        let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
+        let context = Context {
+            default_session: Some(session_id),
+            default_tab: Some(tab_id),
+            default_pane: Some(PaneId::from_raw(0)),
+        };
+
+        // One line, not two: `cmd &` hands the pty back to the shell at
+        // once, so the `echo` right after it runs as soon as the shell
+        // is back at its own prompt, giving a marker to poll for that
+        // needs no assumption about this shell's own prompt string.
+        ok(runtime.handle(
+            &api,
+            &context,
+            &request(
+                "pane.send",
+                vec![
+                    ("target", json!("1")),
+                    ("text", json!("sleep 100 & echo steg-backgrounded-02\n")),
+                ],
+            ),
+        ));
+        wait_for_marker(&runtime, &api, &context, "steg-backgrounded-02");
+
+        ok(runtime.handle(
+            &api,
+            &context,
+            &request("pane.close", vec![("target", json!("1"))]),
+        ));
+    }
+}
+
+#[test]
+fn close_rule_matches_for_a_real_zsh() {
+    // `home` must outlive the call below: its own directory is what
+    // `login()`'s `HOME` points at, read once when each pane's `zsh`
+    // actually starts.
+    let home = ThrowawayZshHome::new();
+    close_rule_behaviours_for_login(home.login());
+}
+
+#[test]
+fn close_rule_matches_for_a_real_sh() {
+    close_rule_behaviours_for_login(login_for_force_tests());
+}
+
+/// R3: the two branches `close_and_dispatch` picks between really
+/// differ for the same reason (a foreground `sleep 100`), inside the
+/// very same tab, through the very same close check - not just two
+/// separate tests that could coincidentally agree. A command pane's own
+/// program (`closes_on_exit() == false`) still refuses exactly as
+/// before this task (`program_status() == Running`, unchanged); a shell
+/// pane beside it, idle, closes clean (R1) - `has_foreground_job` is
+/// never even consulted for the first, and `program_status` is never
+/// consulted for the second. The three pre-existing refusal tests
+/// above (`pane_close_refuses_while_its_program_is_running_and_touches_
+/// nothing` and its siblings) already prove the command-pane branch on
+/// its own and stay green, unmodified, by this task (the plan's own C3
+/// finding: they never exercised a shell pane's refusal to begin with,
+/// so nothing there needed moving).
+///
+/// Negative control for this test (recorded on the pull request):
+/// deciding every pane by `has_foreground_job` alone, instead of
+/// branching on `closes_on_exit` first, must make the command pane's
+/// own refusal below fail - `sh -c "sleep 100"` execs `sleep` in place
+/// (the same pid the pane started with), so `has_foreground_job` would
+/// then read this pane as idle.
+#[test]
+fn a_command_panes_foreground_job_still_refuses_unlike_a_shell_pane_in_the_same_tab() {
+    let (runtime, api) = runtime();
+    let session = ok(runtime.handle(
+        &api,
+        &no_context(),
+        &request(
+            "session.new",
+            vec![("program", json!(["sh", "-c", "sleep 100"]))],
+        ),
+    ));
+    let session_id: SessionId = id_of(&session).parse().unwrap();
+    let shown = ok(runtime.handle(
+        &api,
+        &no_context(),
+        &request("session.show", vec![("target", json!(id_of(&session)))]),
+    ));
+    let tab_id: TabId = shown["current_tab"].as_str().unwrap().parse().unwrap();
+    let context = Context {
+        default_session: Some(session_id),
+        default_tab: Some(tab_id),
+        default_pane: Some(PaneId::from_raw(0)),
+    };
+
+    // A second, idle shell pane in the same tab - R1's own branch,
+    // right beside the command pane's R3 branch.
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "pane.split",
+            vec![("target", json!("1")), ("direction", json!("right"))],
+        ),
+    ));
+
+    let error = err(runtime.handle(
+        &api,
+        &context,
+        &request("pane.close", vec![("target", json!("1"))]),
+    ));
+    assert_eq!(error.code, ErrorCode::ProgramRunning);
+
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request("pane.close", vec![("target", json!("2"))]),
+    ));
+}
+
+/// R4: `tab.close`/`session.close` apply R1 and R2 the same way `pane.
+/// close` does, per pane in their own scope - `panes_in_close_scope`
+/// unchanged, only `close_and_dispatch`'s own per-pane check reused.
+#[test]
+fn tab_close_with_only_an_idle_shell_pane_closes_with_no_force() {
+    let (runtime, api) = runtime();
+    let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
+    let context = Context {
+        default_session: Some(session_id),
+        default_tab: Some(tab_id),
+        default_pane: Some(PaneId::from_raw(0)),
+    };
+
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request("tab.close", vec![("target", json!(tab_id.to_string()))]),
+    ));
+}
+
+#[test]
+fn session_close_with_only_an_idle_shell_pane_closes_with_no_force() {
+    let (runtime, api) = runtime();
+    let (session_id, _tab_id) = session_with_a_shell_pane(&runtime, &api);
+    let context = Context {
+        default_session: Some(session_id),
+        default_tab: Some(TabId::from_raw(0)),
+        default_pane: Some(PaneId::from_raw(0)),
+    };
+
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "session.close",
+            vec![("target", json!(id_of_session(session_id)))],
+        ),
+    ));
+}
+
+/// R4: a tab with a foreground job in one of several panes does not
+/// close, mirroring R2 one level up - its own negative control, the
+/// same mechanism as R2's own (recorded on the pull request): with
+/// `close_and_dispatch`'s `has_foreground_job` check removed and the
+/// old `any_pane_running`-only check left in its place, this must be
+/// seen to succeed instead of refusing.
+#[test]
+fn tab_close_refuses_while_one_of_its_panes_has_a_foreground_job() {
+    let (runtime, api) = runtime();
+    let (_session_id, tab_id, context) = session_with_a_foreground_job(&runtime, &api);
+
+    // A second, already-idle pane in the same tab - the refusal must
+    // still trigger because of the *other* pane, not only when every
+    // pane in the tab is blocking.
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "pane.split",
+            vec![("target", json!("1")), ("direction", json!("right"))],
+        ),
+    ));
+
+    let error = err(runtime.handle(
+        &api,
+        &context,
+        &request("tab.close", vec![("target", json!(tab_id.to_string()))]),
+    ));
+    assert_eq!(error.code, ErrorCode::ProgramRunning);
+
+    // Cleanup: end the real `sleep` rather than leaving it behind.
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "tab.close",
+            vec![
+                ("target", json!(tab_id.to_string())),
+                ("force", json!(true)),
+            ],
+        ),
+    ));
+}
+
+#[test]
+fn session_close_refuses_while_one_of_its_panes_has_a_foreground_job() {
+    let (runtime, api) = runtime();
+    let (session_id, _tab_id, context) = session_with_a_foreground_job(&runtime, &api);
+
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "pane.split",
+            vec![("target", json!("1")), ("direction", json!("right"))],
+        ),
+    ));
+
+    let error = err(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "session.close",
+            vec![("target", json!(id_of_session(session_id)))],
+        ),
+    ));
+    assert_eq!(error.code, ErrorCode::ProgramRunning);
+
+    // Cleanup: end the real `sleep` rather than leaving it behind.
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "session.close",
+            vec![
+                ("target", json!(id_of_session(session_id))),
+                ("force", json!(true)),
+            ],
+        ),
+    ));
+}
+
+/// R5: `pane send` to an idle shell still succeeds - a regression test,
+/// since this is existing, unchanged behaviour this task must not
+/// break (`any_pane_running`, which `pane.send`'s own refusal still
+/// calls exactly as before, is untouched, in body and in meaning).
+/// Negative control (recorded on the pull request): pointing `pane.
+/// send`'s own refusal at the new `has_foreground_job`-based check
+/// instead of `any_pane_running` must make this fail - typing into an
+/// idle shell would then be wrongly refused.
+#[test]
+fn pane_send_to_an_idle_shell_pane_still_succeeds() {
+    let (runtime, api) = runtime();
+    let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
+    let context = Context {
+        default_session: Some(session_id),
+        default_tab: Some(tab_id),
+        default_pane: Some(PaneId::from_raw(0)),
+    };
+
+    ok(runtime.handle(
+        &api,
+        &context,
+        &request(
+            "pane.send",
+            vec![("target", json!("1")), ("text", json!("echo hi\n"))],
+        ),
+    ));
+}
+
 /// Whether a process with this id still exists, reaped or not - the same
 /// `kill -0` probe `crate::pane`'s own tests already use.
 fn process_exists(pid: u32) -> bool {

@@ -96,12 +96,31 @@ pub enum Step {
     /// simulating any mouse/keyboard/touch event in process (the same shape [`Step::Key`]'s
     /// own `dispatch_keystroke` is, never OS-level input injection, R1), at a position
     /// inside the terminal element so the real `on_scroll` handler is what receives it,
-    /// never a back door straight into `Scrollback`. Carries no pane output of its own to
-    /// wait for (R3's own guarantee: a scroll never sends anything to the program) - what
-    /// it *can* trigger is a `pane.page` request, confirmed answered and applied through
-    /// `AppWindow::scrollback_request_in_flight` instead (`sampler::run`'s own doc on this
-    /// step's arm), never the wait connection.
-    Scroll(i32),
+    /// never a back door straight into `Scrollback`.
+    ///
+    /// `report` is task 10's own addition: task 08's own case (`false`, the default - a
+    /// plain scroll over the primary screen with no mouse reporting on) carries no pane
+    /// output of its own to wait for (R3's own guarantee), so this never touches
+    /// `wait::wait_for_pane_output` - what it *can* trigger is a `pane.page` request,
+    /// confirmed answered and applied through `AppWindow::scrollback_request_in_flight`
+    /// instead (`sampler::run`'s own doc on this step's arm), never the wait connection.
+    /// `true` names task 10's own two other wheel cases instead - a program with mouse
+    /// reporting on, or the alternate screen's own plain arrow keys - both of which *do*
+    /// send the program bytes, so this step is confirmed the same way a `Step::Key` is
+    /// (`sampler::run`'s own doc on that arm): never a fixed sleep, and never silently
+    /// skipping the wait for a scenario author who forgot to set it.
+    ///
+    /// `shift` is task 10's own second addition, defaulting to `false` (every scenario
+    /// written before this task says nothing about it): held, the same gesture task 10's
+    /// own decision function reads as overriding an active mouse mode back to a plain
+    /// scroll (`mouse::decide`'s own doc) - a scenario demonstrating exactly that case
+    /// sets this `true` and `report` `false`, since Shift means this wheel tick scrolls
+    /// steg's own view, not a report, even over a pane whose program asked for one.
+    Scroll {
+        lines: i32,
+        report: bool,
+        shift: bool,
+    },
     /// Sends this text straight to the pane through the harness's own *second* connection
     /// (`wait::send_pane_input`), never through the real window's own input path - this
     /// task's own addition, confirmed necessary while building `scrollback.toml`, not
@@ -115,6 +134,55 @@ pub enum Step {
     /// the same `wait::wait_for_pane_output`/`sampler::wait_for_model_seq` pair a
     /// `Step::Key` already is (`sampler::run`'s own doc on this step's arm).
     PaneInput(String),
+    /// A mouse press, release or drag-step at grid cell `(column, row)` (task 10's own
+    /// addition, R5/R6's event half), with `button` held and `shift` the one modifier
+    /// task 10's own decision function reads. Dispatched through `Window::dispatch_event`,
+    /// the same mechanism every other step above uses, at the real pixel position
+    /// `AppWindow::pixel_for_cell` reports for that cell (that method's own doc) - never a
+    /// fixed point, so a scenario naming a cell actually lands there, through the app's own
+    /// real `on_mouse_down`/`on_mouse_up`/`on_mouse_move` handlers, never a back door
+    /// straight into `mouse::decide`.
+    ///
+    /// `confirm` is the same choice [`Step::Key`] already gives a scenario author
+    /// ([`Confirm`]'s own doc): a gesture task 10's own decision reports sends the pane
+    /// program bytes it echoes back (`Confirm::SeqAdvances`, almost always right here); one
+    /// that decides "select" instead sends nothing at all yet (task 11's own job, not built
+    /// here), the same shape a key with no mapped effect has, so a scenario demonstrating
+    /// that case says `Confirm::NoOutput` and is checked the same way.
+    Mouse {
+        action: MouseAction,
+        column: u16,
+        row: u16,
+        button: MouseButton,
+        shift: bool,
+        confirm: Confirm,
+    },
+}
+
+/// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
+/// `steg_app::mouse`'s own `Action`/`Button` (private to that crate, R11: no surface only
+/// for a tool) and never `gpui::MouseButton` directly in the TOML (R1: the scenario format
+/// is this example's own, not a pass-through of gpui's own types).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAction {
+    /// A button going down (`gpui::PlatformInput::MouseDown`).
+    Down,
+    /// A button coming up (`gpui::PlatformInput::MouseUp`).
+    Up,
+    /// The pointer moving with `button` held (`gpui::PlatformInput::MouseMove`, its own
+    /// `pressed_button` set to `Some(button)`) - a drag, never a plain hover move (nothing
+    /// in `AppWindow::on_mouse_move` reports or selects on one, so there is nothing for
+    /// this example to usefully simulate either).
+    Move,
+}
+
+/// Which button a [`Step::Mouse`] names - this example's own small, closed set (`MouseAction`'s
+/// own doc on why).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
 }
 
 #[derive(Deserialize)]
@@ -127,10 +195,12 @@ struct RawFile {
 }
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
-/// `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`, or
-/// `pane_input = "..."` - exactly one of the six, never more than one and never none -
-/// `untagged` picks the matching shape by which field is present, so a scenario author's
-/// mistake (two, or neither) is a parse error naming the step, not a silently wrong one.
+/// `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`
+/// (optionally with `report = true`), `pane_input = "..."`, or `mouse = "down"`/`"up"`/
+/// `"move"` with `column`/`row` and optionally `button`/`shift`/`confirm` - exactly one of
+/// the eight, never more than one and never none - `untagged` picks the matching shape by
+/// which field is present, so a scenario author's mistake (two, or neither) is a parse
+/// error naming the step, not a silently wrong one.
 ///
 /// `deny_unknown_fields` on the enum itself (task 09's own addition, confirmed directly
 /// against this crate's own `toml`/`serde` versions before relying on it, not assumed from
@@ -141,7 +211,8 @@ struct RawFile {
 /// every variant alike, so a step naming exactly one variant's own field(s) (e.g. `key`
 /// together with its own optional `confirm`) still parses, while one naming a field that
 /// does not belong to the variant `untagged` is trying no longer does - re-confirmed below
-/// for `scroll` specifically, not only inherited by extension from `key`/`wait_ms`.
+/// for `scroll`/`pane_input`/`mouse` specifically, not only inherited by extension from
+/// `key`/`wait_ms`.
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum RawStep {
@@ -161,9 +232,30 @@ enum RawStep {
     },
     Scroll {
         scroll: i32,
+        /// Task 10's own addition ([`Step::Scroll`]'s own doc) - defaults to `false`,
+        /// task 08's own unchanged behaviour, so every scenario written before this task
+        /// (`scrollback.toml` among them) parses exactly as it always has.
+        #[serde(default)]
+        report: bool,
+        /// Task 10's own second addition ([`Step::Scroll`]'s own doc) - defaults to
+        /// `false`, for the same reason.
+        #[serde(default)]
+        shift: bool,
     },
     PaneInput {
         pane_input: String,
+    },
+    /// Task 10's own addition ([`Step::Mouse`]'s own doc).
+    Mouse {
+        mouse: RawMouseAction,
+        column: u16,
+        row: u16,
+        #[serde(default)]
+        button: RawMouseButton,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        confirm: RawConfirm,
     },
 }
 
@@ -178,8 +270,39 @@ enum RawConfirm {
     NoOutput,
 }
 
+/// `mouse`'s own three spellings in the TOML ([`MouseAction`]'s own doc) - no default: a
+/// `[[step]]` naming `mouse` at all must say which of the three, never guessed.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RawMouseAction {
+    Down,
+    Up,
+    Move,
+}
+
+/// `button`'s own three spellings in the TOML ([`MouseButton`]'s own doc) - almost every
+/// mouse step leaves this out, which is why [`Default`] picks the ordinary left button
+/// rather than requiring it on every `[[step]]`.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+enum RawMouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
 /// R5's own stated default.
 const DEFAULT_INTERVAL_MS: u64 = 100;
+
+/// `RawConfirm` -> `Confirm`, shared by both [`Step::Key`] and [`Step::Mouse`] (`step_from_
+/// raw`'s own two call sites below).
+fn confirm_from_raw(raw: RawConfirm) -> Confirm {
+    match raw {
+        RawConfirm::SeqAdvances => Confirm::SeqAdvances,
+        RawConfirm::NoOutput => Confirm::NoOutput,
+    }
+}
 
 /// Converts one parsed `[[step]]` into its [`Step`] value - a pure, infallible mapping with
 /// no file or path involved, pulled out of [`Scenario::load`] so it has its own unit tests
@@ -190,16 +313,44 @@ fn step_from_raw(raw: RawStep) -> Step {
     match raw {
         RawStep::Key { key, confirm } => Step::Key {
             key,
-            confirm: match confirm {
-                RawConfirm::SeqAdvances => Confirm::SeqAdvances,
-                RawConfirm::NoOutput => Confirm::NoOutput,
-            },
+            confirm: confirm_from_raw(confirm),
         },
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
         RawStep::Focus { focus } => Step::Focus(focus),
-        RawStep::Scroll { scroll } => Step::Scroll(scroll),
+        RawStep::Scroll {
+            scroll,
+            report,
+            shift,
+        } => Step::Scroll {
+            lines: scroll,
+            report,
+            shift,
+        },
         RawStep::PaneInput { pane_input } => Step::PaneInput(pane_input),
+        RawStep::Mouse {
+            mouse,
+            column,
+            row,
+            button,
+            shift,
+            confirm,
+        } => Step::Mouse {
+            action: match mouse {
+                RawMouseAction::Down => MouseAction::Down,
+                RawMouseAction::Up => MouseAction::Up,
+                RawMouseAction::Move => MouseAction::Move,
+            },
+            column,
+            row,
+            button: match button {
+                RawMouseButton::Left => MouseButton::Left,
+                RawMouseButton::Right => MouseButton::Right,
+                RawMouseButton::Middle => MouseButton::Middle,
+            },
+            shift,
+            confirm: confirm_from_raw(confirm),
+        },
     }
 }
 
@@ -250,18 +401,25 @@ impl Scenario {
                 );
             }
         }
-        // `Confirm::NoOutput`'s own claim ("this key produces no pane output at all") is
+        // `Confirm::NoOutput`'s own claim ("this step produces no pane output at all") is
         // checked at run time over the `Step::Wait` immediately following it (`Confirm`'s
         // own doc) - enforced here, at load time, so the sampler never has to guess whether
-        // one exists or silently skip the check when it doesn't.
+        // one exists or silently skip the check when it doesn't. `Step::Mouse` is task 10's
+        // own addition to this check, not only `Step::Key`: a mouse gesture `mouse::decide`
+        // answers "select" for sends nothing either (task 11's own job, not built yet), the
+        // same `Confirm::NoOutput` shape a key with no mapped effect already has.
         for (index, step) in steps.iter().enumerate() {
-            if matches!(
+            let no_output = matches!(
                 step,
                 Step::Key {
                     confirm: Confirm::NoOutput,
                     ..
+                } | Step::Mouse {
+                    confirm: Confirm::NoOutput,
+                    ..
                 }
-            ) {
+            );
+            if no_output {
                 assert!(
                     matches!(steps.get(index + 1), Some(Step::Wait(_))),
                     "scenario {path:?}: step {index} is confirmed `no-output`, which needs a \
@@ -280,7 +438,7 @@ impl Scenario {
 
 #[cfg(test)]
 mod tests {
-    use super::{RawStep, Step, step_from_raw};
+    use super::{Confirm, MouseAction, MouseButton, RawStep, Step, step_from_raw};
 
     /// `focus = true` parses, through [`RawStep`] and [`step_from_raw`], to the right
     /// [`Step::Focus`] value - no file involved (task 09's own "Done when").
@@ -339,19 +497,71 @@ mod tests {
 
     /// `scroll = 5` (positive, further back into history) parses to the right [`Step::
     /// Scroll`] value - this task's own addition, the same shape the `focus` pair above
-    /// already proves for their own variant.
+    /// already proves for their own variant. `report` defaults to `false` - task 10's own
+    /// property protecting every scenario written before this task (`Step::Scroll`'s own
+    /// doc): a bare `scroll = N`, with nothing said about `report`, must keep meaning
+    /// exactly what it always has, or `scrollback.toml` would start waiting on pane output
+    /// that never arrives until it times out.
     #[test]
     fn scroll_positive_parses_to_the_right_step() {
         let raw: RawStep = toml::from_str("scroll = 5").expect("a bare `scroll = 5` step");
-        assert!(matches!(step_from_raw(raw), Step::Scroll(5)));
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Scroll {
+                lines: 5,
+                report: false,
+                shift: false,
+            }
+        ));
     }
 
     /// The other direction of the same pair (R6's own "a branch... has its own test"):
-    /// `scroll = -3` parses to the opposite sign, not merely to *some* [`Step::Scroll`].
+    /// `scroll = -3` parses to the opposite sign, not merely to *some* [`Step::Scroll`] -
+    /// `report`/`shift` still default to `false`.
     #[test]
     fn scroll_negative_parses_to_the_right_step() {
         let raw: RawStep = toml::from_str("scroll = -3").expect("a bare `scroll = -3` step");
-        assert!(matches!(step_from_raw(raw), Step::Scroll(-3)));
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Scroll {
+                lines: -3,
+                report: false,
+                shift: false,
+            }
+        ));
+    }
+
+    /// `report = true` alongside `scroll` parses to the opposite of the default above - task
+    /// 10's own new case, a wheel tick expected to send the pane program bytes rather than
+    /// move steg's own scrollback.
+    #[test]
+    fn scroll_with_report_true_parses_to_the_right_step() {
+        let raw: RawStep =
+            toml::from_str("scroll = 2\nreport = true\n").expect("scroll with report = true");
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Scroll {
+                lines: 2,
+                report: true,
+                shift: false,
+            }
+        ));
+    }
+
+    /// `shift = true` alongside `scroll` parses to its own opposite - task 10's own other
+    /// new case, Shift overriding an active mouse mode back to a plain scroll.
+    #[test]
+    fn scroll_with_shift_true_parses_to_the_right_step() {
+        let raw: RawStep =
+            toml::from_str("scroll = 2\nshift = true\n").expect("scroll with shift = true");
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Scroll {
+                lines: 2,
+                report: false,
+                shift: true,
+            }
+        ));
     }
 
     /// A `[[step]]` naming `scroll` alongside another variant's own field is refused -
@@ -386,6 +596,94 @@ mod tests {
             result.is_err(),
             "a step naming pane_input alongside another variant's own field should be \
              refused, not silently parsed as one of them with the other field ignored"
+        );
+    }
+
+    /// `mouse = "down"` with `column`/`row` parses to the right [`Step::Mouse`] value -
+    /// task 10's own addition. `button` defaults to `Left` and `shift` to `false`, neither
+    /// named here, the same "almost every step leaves this out" shape `confirm` already
+    /// has on [`Step::Key`].
+    #[test]
+    fn mouse_down_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("mouse = \"down\"\ncolumn = 5\nrow = 3\n")
+            .expect("a bare mouse-down step with column/row");
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Mouse {
+                action: MouseAction::Down,
+                column: 5,
+                row: 3,
+                button: MouseButton::Left,
+                shift: false,
+                confirm: Confirm::SeqAdvances,
+            }
+        ));
+    }
+
+    /// `mouse = "up"` parses to the opposite action - R6's own "a branch... has its own
+    /// test", the same pair `focus`/`scroll` above already prove for their own variant.
+    #[test]
+    fn mouse_up_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("mouse = \"up\"\ncolumn = 1\nrow = 1\n")
+            .expect("a bare mouse-up step with column/row");
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Mouse {
+                action: MouseAction::Up,
+                ..
+            }
+        ));
+    }
+
+    /// `mouse = "move"` parses to the third action - a drag, the one `Step::Mouse`'s own
+    /// doc names as the only kind of move this harness simulates.
+    #[test]
+    fn mouse_move_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("mouse = \"move\"\ncolumn = 1\nrow = 1\n")
+            .expect("a bare mouse-move step with column/row");
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Mouse {
+                action: MouseAction::Move,
+                ..
+            }
+        ));
+    }
+
+    /// Every optional field named explicitly - `button = "right"`, `shift = true`,
+    /// `confirm = "no-output"` - all parse to their own non-default value, not merely to
+    /// *some* `Step::Mouse`.
+    #[test]
+    fn mouse_steps_own_optional_fields_all_parse_to_their_named_value() {
+        let raw: RawStep = toml::from_str(
+            "mouse = \"down\"\ncolumn = 7\nrow = 2\nbutton = \"right\"\nshift = true\n\
+             confirm = \"no-output\"\n",
+        )
+        .expect("a mouse step naming every optional field");
+        assert!(matches!(
+            step_from_raw(raw),
+            Step::Mouse {
+                action: MouseAction::Down,
+                column: 7,
+                row: 2,
+                button: MouseButton::Right,
+                shift: true,
+                confirm: Confirm::NoOutput,
+            }
+        ));
+    }
+
+    /// A `[[step]]` naming `mouse` alongside another variant's own field is refused -
+    /// confirmed directly for this specific new variant, the same as `scroll`'s and
+    /// `pane_input`'s own malformed cases above.
+    #[test]
+    fn step_naming_mouse_and_another_field_is_refused() {
+        let result: Result<RawStep, _> =
+            toml::from_str("mouse = \"down\"\ncolumn = 1\nrow = 1\nfocus = true\n");
+        assert!(
+            result.is_err(),
+            "a step naming mouse alongside another variant's own field should be refused, \
+             not silently parsed as one of them with the other field ignored"
         );
     }
 }

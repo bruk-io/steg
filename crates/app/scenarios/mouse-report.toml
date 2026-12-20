@@ -1,0 +1,73 @@
+# Task 10's own fixture (a-terminal-to-use-every-day/10-app-mouse-events, R5/R6's event
+# half): proves a click, a drag, a release and a wheel tick really reach the program as
+# SGR mouse reports once it asks for them (R5), and that Shift overrides an active mode
+# back to a plain scroll of steg's own view instead (R6) - through the app's own real
+# `on_mouse_down`/`on_mouse_up`/`on_mouse_move`/`on_scroll` handlers, never a back door
+# straight into `mouse::decide`.
+#
+# `program`: prints 200 numbered lines first - plenty of scrollback for the Shift-wheel
+# step below to move into, the same technique `scrollback.toml` already uses and for the
+# same reason (a screenful or two is not enough to show the view actually moving). Then
+# `stty raw -echo` (no tty-driven line editing or local echo of the raw bytes this step
+# sends), then turns on SGR extended mouse reports (`\e[?1006h`) and button-event
+# tracking (`\e[?1002h` - press, release, *and* motion while a button is held, xterm's own
+# "mode 1002" - the one DEC mode this scenario's own drag step needs to report at all,
+# `mouse::reports`'s own doc), then `exec`s into `hexdump`, which prints one line per byte
+# it reads from then on - `-v` (never collapses a repeated line with a `*`, so every
+# byte's own value is always shown, not assumed from the line above it), `-e '1/1
+# "%u\n"'` (one byte, formatted as plain decimal, one per output line - never GNU `od`'s
+# own `-w1`, which this machine's BSD `od` does not have at all, confirmed directly: the
+# first version of this scenario used it and the pane exited at once with `od`'s own
+# usage error, this scenario's own finding, not assumed). One byte a line, not sixteen,
+# matters here: a single short mouse report held back waiting for a wider line to fill
+# would leave this scenario's own first few steps with nothing to wait for on the
+# harness's own connection at all.
+program = ["bash", "-c", "for i in $(seq 1 200); do echo \"line $i\"; done; stty raw -echo; printf '\\033[?1006h\\033[?1002h'; exec hexdump -v -e '1/1 \"%u\\n\"'"]
+
+# Settles the 200-line burst and the mode-enabling printf (the same blind settle wait
+# `scrollback.toml`'s own first step already is, for the same reason - confirmed by
+# looking at this step's own still, not computed and trusted blind).
+[[step]]
+wait_ms = 500
+
+# A left button press at cell (10, 5) - R5's own "a click... reaches the program as the
+# byte sequence its own mode expects". `od`'s own dump shows the SGR press's own bytes
+# (`\e[<0;11;6M` - 1-based column/row).
+[[step]]
+mouse = "down"
+column = 10
+row = 5
+
+# The pointer moving with the same button still held - a drag, reported under mode 1002
+# exactly as the press was (`mouse::reports`'s own doc: "Button tracking... plus movement
+# while a button is held").
+[[step]]
+mouse = "move"
+column = 14
+row = 5
+
+# The button coming up - SGR's own release form (`\e[<0;15;6m`, lower-case `m`).
+[[step]]
+mouse = "up"
+column = 14
+row = 5
+
+# A plain wheel tick, with mode on and no Shift - R5's own "a wheel gesture... reaches the
+# program" too, not only a click or a drag. `report = true`: this step *does* send the
+# pane program bytes, so it is confirmed the same way a key is (`Step::Scroll`'s own doc).
+[[step]]
+scroll = 3
+report = true
+
+# Shift held while scrolling - R6's own "holding Shift... always selects locally, even
+# over a pane whose program has mouse reporting on" extended to the wheel (`mouse::
+# decide`'s own doc: Shift means the terminal's own behaviour, never a report, which for a
+# wheel is scrolling steg's own view). `report` stays `false` (the default): nothing
+# reaches the pane on this step at all, only `Scrollback`'s own anchor moves. A large
+# scroll (40 lines), deliberately, not a small one: it lands the view back among the
+# plain "line N" text the program's own 200-line startup burst left behind, visibly
+# different from the decimal byte dump every earlier still shows - "the view moved into
+# history" has to be legible from the image alone, not inferred from the byte count.
+[[step]]
+scroll = 60
+shift = true

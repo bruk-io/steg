@@ -1,8 +1,7 @@
 # The harness's own proof (a real pane behind a real pty, real motion, nothing timed by the
 # pane program itself) and the proof of pull request 99 (R7's first half): the cursor is
-# seen to follow arrow keys and backspace, with the still images showing the cursor at
-# distinct positions after left/right/up/down that change no cell, and a backspace that
-# erases nothing.
+# seen moving over a fixed line of visible text that never itself changes, at a distinct
+# column after each left/right press, and a backspace that erases nothing.
 #
 # `program`: `sh -c "stty -echoctl; exec cat"` - a fixed, explicit argv (R4), never `$SHELL`.
 # It reads no startup files and prints no prompt (a non-interactive `sh -c` with a literal
@@ -10,7 +9,16 @@
 # e.g. `crates/server/tests/attach.rs`'s own `vec!["sh", "-c", "printf ...; exec sleep
 # 100"]`); it prints nothing from its environment or working directory. It needs a line
 # editor, in the sense the task's own brief names: not a program of its own, but the pty's
-# own kernel-level line discipline, in canonical mode, with only `echoctl` turned off.
+# own kernel-level line discipline, in canonical (cooked) mode, with only `echoctl` turned
+# off.
+#
+# Cooked mode's own default - ECHO on - is exactly what makes the `text` step below visible
+# at all: every printable character this scenario types is echoed back to the pane's own
+# screen by the kernel's line discipline itself, before `cat` (the reading program) ever sees
+# it - none of this scenario's visible text is drawn by `cat`'s own output. The same cooked
+# line stays open, unsent (no newline anywhere in this scenario), for every step after the
+# text is typed, which is what lets the arrow keys below move the reported cursor across it
+# without the pane program itself ever acting on the line.
 #
 # Why `echoctl` has to go: with it on (the pty's own default), a lone ESC byte - the first
 # byte of every arrow key's own CSI sequence, `crates/app/src/keys.rs`'s own
@@ -22,26 +30,48 @@
 # `echoctl` off and nothing else changed, the same three raw bytes echo unmolested and the
 # terminal engine interprets them as the real CSI cursor-left they are - checked the same
 # way, giving exactly the cursor movement this scenario is about, with no cell changed.
+# `echoctl` has no effect on a plain printable character either way - turning it off changes
+# nothing about how the `text` step below is echoed.
 #
-# Why backspace comes *first*, and only once: canonical mode's own erase (VERASE, whose
-# default erase character is DEL/0x7f - the same byte `crates/app/src/keys.rs` sends for
-# `backspace`) only erases something when the kernel's own line buffer already holds a
-# character to erase. On a totally untouched line it is a true no-op: nothing echoed, no
-# cell changed, cursor unmoved - checked directly against the real server. Once anything
-# else has been typed into that same line (an arrow key's own raw bytes, in particular),
-# a second backspace stops being a no-op: it destructively erases the line's own last
-# echoed byte with the kernel's own BS-SP-BS sequence, wherever the terminal's cursor
-# happens to be after the arrows moved it - checked directly too (it turned "hello" into
-# "he lo", overwriting a cell that was never meant to change). Reordering these steps, or
-# adding a second backspace after the arrows, would silently break this scenario's own
-# "erases nothing" proof; this comment is why, not an accident of ordering.
+# Why backspace comes *first*, and only once, *before* any text is typed: canonical mode's
+# own erase (VERASE, whose default erase character is DEL/0x7f - the same byte
+# `crates/app/src/keys.rs` sends for `backspace`) only erases something when the kernel's own
+# line buffer already holds a character to erase. On a totally untouched line it is a true
+# no-op: nothing echoed, no cell changed, cursor unmoved - checked directly against the real
+# server. Placed instead *after* the `text` step, the same backspace would destructively
+# erase the typed line's own last character with the kernel's own BS-SP-BS sequence - a real
+# cell change, and not the no-op this scenario is about proving; that is a different scenario
+# this one does not attempt.
 #
 # The quiet wait right after backspace is R5's own required proof that the sampler produces
-# more than one frame across a wait, not only at the end of it; placed here, before the
-# first arrow key, it also gives `sh -c "stty -echoctl; exec cat"` real time to actually run
-# `stty` and exec into `cat` before anything time-sensitive is sent - the scripted keys
-# below do not depend on that ordering for correctness (the backspace above does not, by
-# construction), but the arrow keys' own CSI bytes do depend on `echoctl` already being off.
+# more than one frame across a wait, not only at the end of it; placed here, before anything
+# is typed, it also gives `sh -c "stty -echoctl; exec cat"` real time to actually run `stty`
+# and exec into `cat` before anything time-sensitive is sent.
+#
+# The fixed line itself, `Steg 0123 [ok] {a-z} => fi`, is chosen to exercise the font broadly
+# in one short run: mixed case, digits, brackets, braces, a hyphen, and punctuation, with no
+# newline - the whole line stays in the kernel's own cooked-mode edit buffer, 26 characters
+# wide, cursor landing one cell past the last one (`i`) once it is fully typed.
+#
+# `left` three times then `right` once walks the cursor back across the line's own last three
+# characters (`i`, `f`, the space before them) and one cell forward again, with a still after
+# each - the text itself must stay pixel-identical outside the cursor's own cell at every one
+# of these stills (checked directly, posted on the pull request). The `right` step's own
+# still lands back on the same column as the still after the *second* `left` (three lefts
+# then one right nets two columns left of where typing left the cursor) - an artifact of this
+# exact, requested key sequence, not a determinism bug; said here and on the pull request so a
+# reviewer does not mistake it for one.
+#
+# `down` then `up`, kept from this scenario's earlier, textless form, still prove the cursor
+# can leave a row entirely without touching what's on it: `down` moves the cursor one row
+# below the typed line (a blank row - nothing here to be pixel-identical with), and `up`
+# brings it back to the typed line's own row, at the same column `right` already reached.
+# `down` before `up` stays deliberate: the cursor starts at row 0 (the pane's topmost row),
+# where the terminal engine clamps further upward movement - a plain `up` with nothing having
+# moved the cursor down first would be the same kind of no-op backspace already is, by
+# accident rather than by design (checked directly: this is exactly what an earlier version
+# of this scenario did, and the sampler's own bounded wait for `up`'s pane output then timed
+# out, since none ever arrives). `down` first gives `up` somewhere real to move back from.
 program = ["sh", "-c", "stty -echoctl; exec cat"]
 
 # `expect_pane_output = false`: this backspace's own point is that it produces no pane
@@ -58,21 +88,20 @@ expect_pane_output = false
 wait_ms = 500
 
 [[step]]
-key = "right"
-
-[[step]]
-key = "right"
+text = "Steg 0123 [ok] {a-z} => fi"
 
 [[step]]
 key = "left"
 
-# `down` before `up`, deliberately: the cursor starts at row 0 (the pane's topmost row),
-# where the terminal engine clamps further upward movement - a plain `up` here, before
-# anything has moved the cursor down, would be the same kind of no-op backspace already is,
-# by accident rather than by design (checked directly: this is exactly what the first
-# version of this scenario did, and the sampler's own bounded wait for `up`'s pane output
-# then timed out, since none ever arrives). `down` first gives `up` somewhere real to move
-# back from, so every arrow key in this scenario produces a genuine, observable movement.
+[[step]]
+key = "left"
+
+[[step]]
+key = "left"
+
+[[step]]
+key = "right"
+
 [[step]]
 key = "down"
 

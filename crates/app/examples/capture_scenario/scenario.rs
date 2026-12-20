@@ -46,6 +46,21 @@ pub enum Step {
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
     /// own fixed-interval mechanism independently of any key.
     Wait(Duration),
+    /// Types a fixed line of plain text, one character at a time: each character is
+    /// dispatched and waited on exactly like a [`Step::Key`] whose `expect_pane_output` is
+    /// `true` (the tty's own cooked-mode echo prints it), but this step writes only one
+    /// step-boundary still - the state after the whole line - while every character's own
+    /// tick still feeds the recording, so the line's own appearance is visible in
+    /// `recording.gif` without inflating the still count.
+    ///
+    /// Never sent with a trailing newline: the line stays in the pty's own canonical-mode
+    /// edit buffer, unsent to the pane program, which is what lets a later `Step::Key`
+    /// sequence move the reported cursor across it with arrow keys without the pane program
+    /// itself ever seeing or acting on the line. A [`Step::Key`] backspace placed *before*
+    /// this step, on the still-empty line, is the no-op `echoed-keys.toml` proves; one placed
+    /// *after* this step would erase the line's own last character - a cell change, not a
+    /// cursor-only move, and not what this step exists to show.
+    Type(String),
 }
 
 #[derive(Deserialize)]
@@ -57,10 +72,11 @@ struct RawFile {
     step: Vec<RawStep>,
 }
 
-/// One `[[step]]` table: either `key = "..."` (optionally with `expect_pane_output = false`)
-/// or `wait_ms = ...`, never both `key`/`wait_ms` together and never neither - `untagged`
-/// picks the matching shape by which field is present, so a scenario author's mistake (both,
-/// or neither) is a parse error naming the step, not a silently wrong one.
+/// One `[[step]]` table: `key = "..."` (optionally with `expect_pane_output = false`),
+/// `wait_ms = ...`, or `text = "..."` - exactly one of the three, never more than one and
+/// never none - `untagged` picks the matching shape by which field is present, so a scenario
+/// author's mistake (two, or neither) is a parse error naming the step, not a silently wrong
+/// one.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawStep {
@@ -71,6 +87,9 @@ enum RawStep {
     },
     Wait {
         wait_ms: u64,
+    },
+    Type {
+        text: String,
     },
 }
 
@@ -128,6 +147,13 @@ impl Scenario {
                     expect_pane_output,
                 },
                 RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
+                RawStep::Type { text } => {
+                    assert!(
+                        !text.is_empty(),
+                        "scenario {path:?} names an empty `text` step"
+                    );
+                    Step::Type(text)
+                }
             })
             .collect();
         Self {

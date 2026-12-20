@@ -130,6 +130,25 @@ fn dispatch(drawing: &mut Drawing<'_>, key: &str) {
         .expect("dispatch the scripted keystroke");
 }
 
+/// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
+/// [`Keystroke::parse_with_os`] expects.
+///
+/// Every character this tool's scenarios type is plain ASCII, so this never needs more than
+/// gpui's own named `"space"` key and a bare single-character string: `Keystroke`'s own
+/// parser already turns a lone uppercase ASCII letter into shift plus its lowercase form
+/// (`S` becomes shift-s, read back out through `key_char` as `S` again), and turns a lone
+/// `"-"` into the literal hyphen key - its own documented special case for a key string that
+/// `ends_with('-')` - rather than an empty, invalid modifier list. Every other printable ASCII
+/// character (a digit, `[`, `]`, `{`, `}`, `=`, `>`, a lowercase letter) already parses as
+/// itself with no help from this function.
+fn keystroke_for_char(ch: char) -> String {
+    if ch == ' ' {
+        "space".to_string()
+    } else {
+        ch.to_string()
+    }
+}
+
 /// Runs every step of `scenario`, writing each step's own boundary still to
 /// `out_dir/<index>.png` and the full ordered sequence of every sampled frame to
 /// `out_dir/recording.gif` (R5). `wait_stream`/`wait_connection`/`wait_attachment` are the
@@ -205,6 +224,29 @@ pub fn run(
                     last = Some(tick(drawing, scenario.interval, &mut frames));
                 }
                 last.expect("a wait step samples at least one tick")
+            }
+            Step::Type(text) => {
+                // Same per-character mechanism as a `Step::Key` with `expect_pane_output`
+                // true (drain anything stale, dispatch, wait for the tty's own echo to
+                // actually land, then exactly one tick) - run once per character so the
+                // recording shows the line appear, but only the *last* character's tick is
+                // this step's own boundary still (`scenario.rs`'s own doc on `Step::Type`).
+                let mut boundary = None;
+                for ch in text.chars() {
+                    let key = keystroke_for_char(ch);
+                    wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_cursor);
+                    dispatch(drawing, &key);
+                    wait::wait_for_pane_output(
+                        wait_stream,
+                        wait_connection,
+                        wait_attachment,
+                        scenario.interval,
+                        last_cursor,
+                        || {},
+                    );
+                    boundary = Some(tick(drawing, scenario.interval, &mut frames));
+                }
+                boundary.expect("scenario.rs refuses an empty `text` step")
             }
         };
         write_png(out_dir, index, &boundary);

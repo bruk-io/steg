@@ -14,7 +14,7 @@
 //! module to make that true (R32's own "no catch-all" criterion).
 
 use serde_json::{Map, Value};
-use steg_sdk::{Field, Returns};
+use steg_sdk::{Field, Returns, ValueKind};
 
 /// The server's reply did not have the shape its own method declared -
 /// never a panic (see the module doc). Should never happen in practice
@@ -170,9 +170,7 @@ fn render_records(
     if json {
         return Ok(json_line(value));
     }
-    Ok(lines(
-        objects.iter().map(|object| record_row(fields, object)),
-    ))
+    Ok(render_table(fields, &objects))
 }
 
 /// `Returns::Text`: free text (`pane capture`'s own screen text is the
@@ -255,6 +253,163 @@ fn record_row(fields: &[Field], object: &Map<String, Value>) -> String {
         .join("\t")
 }
 
+/// `fields`, reordered for display (R5) - a pure, presentation-only
+/// function over a method's own declared fields, never a change to them:
+/// what the sdk declares (`pane_fields`, `session_fields`, and so on)
+/// stays exactly as it is, append-only, since `api show`'s own `--json`
+/// reply, `-q`'s `fields[0]` and every other reader of the description
+/// depend on that order unchanged. `fields[0]` (always the record's own
+/// identifying column, decision 4's own reasoning) stays first, always.
+/// Of the rest: a field named `name` moves to second if the method
+/// declares one; else a field named `label` moves to second if it
+/// declares one; else nothing moves for this step. Every other field
+/// keeps its declared relative order, except a field whose declared
+/// [`ValueKind`] is [`ValueKind::Path`] (today, only `pane_fields.cwd`),
+/// which moves to the very end, after everything else. Called once by
+/// both `render_table` (R1) and, from task `04-show-as-labelled-lines`,
+/// `show`'s own renderer, so the two never drift from each other.
+fn display_order(fields: &[Field]) -> Vec<&Field> {
+    let Some((first, rest)) = fields.split_first() else {
+        return Vec::new();
+    };
+
+    let promoted_name = rest
+        .iter()
+        .find(|field| field.name == "name")
+        .or_else(|| rest.iter().find(|field| field.name == "label"))
+        .map(|field| field.name.as_str());
+
+    let mut ordered: Vec<&Field> = vec![first];
+    if let Some(name) = promoted_name {
+        let promoted = rest
+            .iter()
+            .find(|field| field.name == name)
+            .expect("promoted_name was just found by the same search, above");
+        ordered.push(promoted);
+    }
+
+    let mut trailing: Vec<&Field> = Vec::new();
+    for field in rest {
+        if Some(field.name.as_str()) == promoted_name {
+            continue;
+        }
+        if field.value == ValueKind::Path {
+            trailing.push(field);
+        } else {
+            ordered.push(field);
+        }
+    }
+    ordered.extend(trailing);
+    ordered
+}
+
+/// One cell of `render_table` (R1) or `show`'s own field-line form (R4,
+/// task `04-show-as-labelled-lines`) - matches the real [`Value`]
+/// directly, the same way `scalar_text` already does, never the field's
+/// own declared `ValueKind`. `Value::Null`, or an absent field
+/// (`field_value`, below, already substitutes `Value::Null` for one) -
+/// `"-"`, not an empty run of spaces, which is harder to read at a
+/// glance (Bruk's own pasted output). `Value::Bool` - `"yes"`/`"no"`, not
+/// `"true"`/`"false"` - a new, table-only rendering rule; `scalar_text`
+/// itself, `-q`'s own call site (R6), is untouched. A JSON object with
+/// exactly the two integer keys `columns` and `rows` - the shape
+/// `pane_fields.size` actually carries - `"{columns}x{rows}"`, matching
+/// the shape, not the field's name, so the same rule reaches any future
+/// field of the same shape with no second case to add. Everything else
+/// falls back to `scalar_text`'s own existing sanitisation for a literal
+/// tab/newline/carriage-return, kept as a separate function from
+/// `scalar_text` itself for the same reason: `-q`'s own call site must
+/// never call this.
+fn table_cell_text(value: &Value) -> String {
+    match value {
+        Value::Null => "-".to_owned(),
+        Value::Bool(flag) => (if *flag { "yes" } else { "no" }).to_owned(),
+        Value::Object(map) if is_size_shape(map) => {
+            format!("{}x{}", map["columns"], map["rows"])
+        }
+        Value::Number(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
+            scalar_text(value)
+        }
+    }
+}
+
+/// `map` carries exactly the two integer keys `columns` and `rows` -
+/// `pane_fields.size`'s own real shape - and nothing else.
+fn is_size_shape(map: &Map<String, Value>) -> bool {
+    map.len() == 2 && is_integer(map.get("columns")) && is_integer(map.get("rows"))
+}
+
+fn is_integer(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Number(number)) if number.is_i64() || number.is_u64())
+}
+
+/// One upper-case header line (`display_order`'s own field names), then
+/// one row per object, each cell `table_cell_text`'s own text (R1): every
+/// column but the last two-space-padded to its own widest value, header
+/// included, counted in `char`s, not display cells (R3's own named
+/// limit) - the last column carries no trailing padding, since nothing
+/// follows it on the line. A zero-record list prints nothing at all, not
+/// even the header, exactly as before this task's own `render_records`
+/// with no elements already printed nothing; likewise for zero declared
+/// fields (not reachable through any method described today, the same
+/// caveat `render_record`/`render_records` already carry).
+fn render_table(fields: &[Field], objects: &[&Map<String, Value>]) -> Vec<u8> {
+    if fields.is_empty() || objects.is_empty() {
+        return Vec::new();
+    }
+
+    let ordered = display_order(fields);
+    let header: Vec<String> = ordered
+        .iter()
+        .map(|field| field.name.to_uppercase())
+        .collect();
+    let rows: Vec<Vec<String>> = objects
+        .iter()
+        .map(|object| {
+            ordered
+                .iter()
+                .map(|field| table_cell_text(&field_value(object, &field.name)))
+                .collect()
+        })
+        .collect();
+
+    let widths: Vec<usize> = header
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            rows.iter()
+                .map(|row| row[index].chars().count())
+                .chain(std::iter::once(name.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+
+    let mut bytes = table_row(&header, &widths);
+    for row in &rows {
+        bytes.extend(table_row(row, &widths));
+    }
+    bytes
+}
+
+/// One table row: every cell but the last padded with spaces to its own
+/// column's width, two literal spaces between columns, then a newline.
+fn table_row(cells: &[String], widths: &[usize]) -> Vec<u8> {
+    let mut text = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            text.push_str("  ");
+        }
+        text.push_str(cell);
+        if index + 1 < cells.len() {
+            let pad = widths[index].saturating_sub(cell.chars().count());
+            text.push_str(&" ".repeat(pad));
+        }
+    }
+    text.push('\n');
+    text.into_bytes()
+}
+
 /// `object`'s own value at `name`, or `Value::Null` when the key is
 /// absent (`pane_fields.exit_code` before a program has ended, for
 /// instance) - a missing field is an empty column, never a dropped one
@@ -322,10 +477,10 @@ fn expect_array(value: &Value) -> Result<&Vec<Value>, RenderError> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use steg_sdk::{Field, Returns, ValueKind};
 
-    use super::render;
+    use super::{display_order, render, render_table, table_cell_text};
 
     fn field(name: &str, kind: ValueKind) -> Field {
         Field {
@@ -486,8 +641,13 @@ mod tests {
 
     // --- Records ---------------------------------------------------------------
 
+    /// `render()`'s own `Records` plain-text branch is wired to
+    /// `render_table` (R1), proved here at `render()`'s own level, not
+    /// only by `render_table`'s own unit tests below: a bare header plus
+    /// two rows, each column two-space-padded to its own widest value
+    /// (header included), the last column carrying no trailing padding.
     #[test]
-    fn records_plain_is_one_line_per_record_nothing_for_zero() {
+    fn records_plain_is_a_table_nothing_for_zero() {
         let returns = Returns::Records {
             fields: id_label_fields(),
         };
@@ -499,7 +659,7 @@ mod tests {
             {"id": "s2", "label": "play"},
         ]);
         let bytes = render(&returns, &two, false, false).unwrap();
-        assert_eq!(as_text(bytes), "s1\twork\ns2\tplay\n");
+        assert_eq!(as_text(bytes), "ID  LABEL\ns1  work\ns2  play\n");
     }
 
     #[test]
@@ -735,4 +895,224 @@ mod tests {
     // plan names, performed by hand against a scratch edit of
     // `crates/sdk/src/description/shapes.rs`, confirmed, then reverted -
     // recorded on the task, not expressible as a `#[test]` in this crate.
+
+    // --- display_order (R5) --------------------------------------------------
+
+    fn names<'a>(fields: &[&'a Field]) -> Vec<&'a str> {
+        fields.iter().map(|field| field.name.as_str()).collect()
+    }
+
+    /// `fields[0]` always stays first, and with neither a `name` nor a
+    /// `label` field among the rest, nothing else moves.
+    #[test]
+    fn display_order_keeps_fields_zero_first_and_moves_nothing_with_no_name_or_label() {
+        let fields = vec![
+            field("version", ValueKind::Text),
+            field("uptime", ValueKind::Text),
+            field("sessions", ValueKind::Integer),
+            field("clients", ValueKind::Integer),
+        ];
+        assert_eq!(
+            names(&display_order(&fields)),
+            vec!["version", "uptime", "sessions", "clients"]
+        );
+    }
+
+    /// A field named `name` is promoted to second, ahead of a `label`
+    /// field that would otherwise have been promoted instead - `name`
+    /// wins when both are declared.
+    #[test]
+    fn display_order_promotes_name_to_second_over_label() {
+        let fields = vec![
+            field("id", ValueKind::Text),
+            field("title", ValueKind::Text),
+            field("label", ValueKind::Text),
+            field("name", ValueKind::Text),
+        ];
+        assert_eq!(
+            names(&display_order(&fields)),
+            vec!["id", "name", "title", "label"]
+        );
+    }
+
+    /// With no `name` field declared, `label` is promoted to second
+    /// instead - `client_fields()`'s own real case (`id`, `kind`,
+    /// `label`, `sessions`, `last_active`).
+    #[test]
+    fn display_order_promotes_label_to_second_with_no_name_field() {
+        let fields = vec![
+            field("id", ValueKind::Text),
+            field("kind", ValueKind::Text),
+            field("label", ValueKind::Text),
+            field("sessions", ValueKind::Text),
+            field("last_active", ValueKind::Text),
+        ];
+        assert_eq!(
+            names(&display_order(&fields)),
+            vec!["id", "label", "kind", "sessions", "last_active"]
+        );
+    }
+
+    /// A field declared `ValueKind::Path` moves to the very end, after
+    /// everything else, including a field promoted to second -
+    /// `pane_fields()`'s own real case (`id`, `label`, `title`, `kind`,
+    /// `cwd`, `program`, `exit_code`, `program_status`, `status`,
+    /// `size`).
+    #[test]
+    fn display_order_moves_a_path_field_to_the_very_end() {
+        let fields = vec![
+            field("id", ValueKind::Text),
+            field("label", ValueKind::Text),
+            field("title", ValueKind::Text),
+            field("kind", ValueKind::Choice(vec!["terminal".into()])),
+            field("cwd", ValueKind::Path),
+            field("program", ValueKind::Text),
+            field("exit_code", ValueKind::Integer),
+            field("program_status", ValueKind::Text),
+            field("status", ValueKind::Text),
+            field("size", ValueKind::Text),
+        ];
+        assert_eq!(
+            names(&display_order(&fields)),
+            vec![
+                "id",
+                "label",
+                "title",
+                "kind",
+                "program",
+                "exit_code",
+                "program_status",
+                "status",
+                "size",
+                "cwd",
+            ]
+        );
+    }
+
+    /// A field with no declared fields at all (not reachable through any
+    /// method described today) reorders to nothing, not a panic.
+    #[test]
+    fn display_order_with_no_fields_is_empty() {
+        let fields: Vec<Field> = Vec::new();
+        assert!(display_order(&fields).is_empty());
+    }
+
+    // Negative control, performed by hand and reverted before
+    // committing (not left as a second `#[test]`): with the `"label"`
+    // search in `display_order` removed (promotion only ever looks for
+    // `"name"`), `display_order_promotes_label_to_second_with_no_name_
+    // field` fails - `label` stays in its own declared position
+    // (third) instead of moving to second.
+
+    // --- table_cell_text (R3) -------------------------------------------------
+
+    #[test]
+    fn table_cell_text_prints_a_dash_for_null_or_an_absent_field() {
+        assert_eq!(table_cell_text(&Value::Null), "-");
+    }
+
+    #[test]
+    fn table_cell_text_prints_yes_or_no_for_a_boolean() {
+        assert_eq!(table_cell_text(&json!(true)), "yes");
+        assert_eq!(table_cell_text(&json!(false)), "no");
+    }
+
+    /// `pane_fields.size`'s own real shape: exactly the two integer keys
+    /// `columns` and `rows`.
+    #[test]
+    fn table_cell_text_prints_columns_by_rows_for_the_size_shape() {
+        assert_eq!(
+            table_cell_text(&json!({"columns": 115, "rows": 30})),
+            "115x30"
+        );
+    }
+
+    /// A near miss of the size shape - an extra key, or a non-integer
+    /// value - falls back to compact JSON, the same as any other object,
+    /// never a panic or a silently wrong `WxH`.
+    #[test]
+    fn table_cell_text_does_not_mistake_a_near_miss_for_the_size_shape() {
+        assert_eq!(
+            table_cell_text(&json!({"columns": 115, "rows": 30, "extra": 1})),
+            "{\"columns\":115,\"rows\":30,\"extra\":1}"
+        );
+        assert_eq!(
+            table_cell_text(&json!({"columns": 115.5, "rows": 30})),
+            "{\"columns\":115.5,\"rows\":30}"
+        );
+    }
+
+    /// Everything else - a string with a literal tab, newline or carriage
+    /// return - falls back to `scalar_text`'s own sanitisation.
+    #[test]
+    fn table_cell_text_sanitises_control_characters_like_scalar_text() {
+        assert_eq!(table_cell_text(&json!("a\tb\nc\rd")), "a b c d");
+    }
+
+    #[test]
+    fn table_cell_text_prints_a_number_or_plain_string_unaltered() {
+        assert_eq!(table_cell_text(&json!(42)), "42");
+        assert_eq!(table_cell_text(&json!("plain")), "plain");
+    }
+
+    // Negative control, performed by hand and reverted before
+    // committing (not left as a second `#[test]`): with
+    // `table_cell_text`'s `Value::Null` arm changed to `String::new()`
+    // (the old, empty-column behaviour), `table_cell_text_prints_a_
+    // dash_for_null_or_an_absent_field` fails - the cell is empty, not
+    // `"-"`.
+
+    // --- render_table (R1) -----------------------------------------------------
+
+    #[test]
+    fn render_table_header_is_upper_case_and_columns_are_padded_to_their_widest_value() {
+        let fields = id_label_fields();
+        let s1 = json!({"id": "s1", "label": "work"});
+        let s2 = json!({"id": "s2", "label": "play-longer"});
+        let objects = [s1.as_object().unwrap(), s2.as_object().unwrap()];
+        let bytes = render_table(&fields, &objects);
+        assert_eq!(
+            as_text(bytes),
+            "ID  LABEL\ns1  work\ns2  play-longer\n",
+            "id's own column is padded to its widest value (2), label (the last column) \
+             carries no trailing padding"
+        );
+    }
+
+    #[test]
+    fn render_table_prints_nothing_for_zero_records() {
+        let fields = id_label_fields();
+        let objects: [&Map<String, Value>; 0] = [];
+        assert!(render_table(&fields, &objects).is_empty());
+    }
+
+    #[test]
+    fn render_table_prints_nothing_for_zero_declared_fields() {
+        let fields: Vec<Field> = Vec::new();
+        let one = json!({"anything": "at all"});
+        let objects = [one.as_object().unwrap()];
+        assert!(render_table(&fields, &objects).is_empty());
+    }
+
+    /// A cell wider than its own header still sets the column's width -
+    /// not fixed to the header's own length.
+    #[test]
+    fn render_table_widens_a_column_past_its_header_when_a_value_is_wider() {
+        let fields = vec![field("id", ValueKind::Text), field("name", ValueKind::Text)];
+        let one = json!({"id": "a-rather-long-identifier", "name": "x"});
+        let objects = [one.as_object().unwrap()];
+        let bytes = render_table(&fields, &objects);
+        assert_eq!(
+            as_text(bytes),
+            "ID                        NAME\na-rather-long-identifier  x\n"
+        );
+    }
+
+    // Negative control, performed by hand and reverted before
+    // committing (not left as a second `#[test]`): with `render_table`'s
+    // own `if fields.is_empty() || objects.is_empty()` guard changed to
+    // `if fields.is_empty()` alone (zero records no longer short-
+    // circuited), `render_table_prints_nothing_for_zero_records` fails -
+    // a bare, empty header line (`"ID  LABEL\n"`) is printed instead of
+    // nothing at all.
 }

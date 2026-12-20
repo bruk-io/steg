@@ -63,7 +63,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, HeadlessAppContext, prelude::*, px, size};
+use gpui::{AnyWindowHandle, Empty, HeadlessAppContext, prelude::*, px, size};
 use serde_json::{Map, Value, json};
 use steg_app::AppWindow;
 use steg_sdk::{
@@ -231,12 +231,46 @@ fn main() {
     // - both name the same window, kept as two handles rather than downcasting on every call.
     let window: AnyWindowHandle = typed_window.into();
 
+    // (b) (task 09): a second, never-shown headless window, alongside the real one - any
+    // trivial `Render` (`gpui::Empty` is enough; it is never sampled, never attached to
+    // anything pane-side, and its only job is to exist as something `activate_window()` can
+    // be called on). Dropping the real window back to inactive needs a second window to
+    // hand `TestPlatform`'s one active-window slot to - there is no public "deactivate" call
+    // on `Window` or `HeadlessAppContext` at all (confirmed directly against the pinned
+    // gpui commit, this task's own pull request).
+    let decoy: AnyWindowHandle = cx
+        .open_window(size(px(1.0), px(1.0)), |_window, app| app.new(|_cx| Empty))
+        .expect("opening an unshown headless window never touches the screen")
+        .into();
+
+    // (a) (task 09): activate the real window once it is open, before the first scripted
+    // step, the same way a real launch does (`crates/app/src/window.rs::run`'s own
+    // `cx.activate(true)`, the nearest existing parallel, though a different, app-wide API
+    // on a different context - `Window::activate_window` is the per-window call that
+    // actually flips `is_window_active()` under `HeadlessAppContext`). Drained and confirmed
+    // immediately, rather than assumed: `TestPlatform::set_active_window` only flips the
+    // window's own `active` cell once its own spawned task is drained by
+    // `run_until_parked`, never synchronously inside `activate_window()` itself.
+    cx.update_window(window, |_, window, _cx| window.activate_window())
+        .expect("activate the real window before the scripted timeline starts");
+    cx.run_until_parked();
+    let activated = cx
+        .update_window(window, |_, window, _cx| window.is_window_active())
+        .expect("the headless window is still open");
+    assert!(
+        activated,
+        "activate_window() on the real window never flipped is_window_active() to true - \
+         refusing to start the scripted timeline against a window the harness cannot \
+         confirm is active"
+    );
+
     let out_dir = workspace_root.join("target/scenarios").join(&name);
 
     let mut drawing = sampler::Drawing {
         cx: &mut cx,
         window,
         typed_window,
+        decoy,
         clock: &scenario_clock,
     };
 

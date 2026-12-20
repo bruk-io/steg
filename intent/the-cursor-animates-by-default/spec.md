@@ -138,7 +138,9 @@ extended.
 String }`, declared the same way `PaneStatusChanged` already is (`:1-180`'s own `#[serde(tag =
 "event", content = "data")]` makes this mechanical: `to_wire`/`parse`, `:166-179`, need no
 change). `events()` gains a matching record, `setting.changed`, with `name`/`value` text
-fields.
+fields. `event.watch`'s own `for` parameter is declared `ValueKind::Choice(event_names.to_vec
+())`, built from this same `events()` list (`event.rs:16-24`) - adding the record is what
+makes `--for setting.changed` a legal value at all; no separate registration anywhere else.
 
 **Emitting it.** `Runtime::handle`'s generic dispatch arm (`crates/server/src/runtime/mod.rs:
 305-329`) already runs `emit_focus_event` after a successful response, for whichever request
@@ -241,9 +243,13 @@ app-side subscription mechanism and a new kind of server broadcast (R4), on top 
 painting change (R1). Four slices, each leaving `main` green, in this order:
 
 1. **Painting alone** (R1, R6, R7). `cursor_paint_plan` loses its dependence on the engine's
-   `blinking` field for gating; no wire change. The smallest slice that gives Bruk an animated
-   cursor by default. R5 is **not met** in this slice: an explicit DECSCUSR 2 still animates,
-   because the fact slice 3 would read does not exist yet - named here, not papered over.
+   `blinking` field for gating; no wire change. R2/R3/R4 do not exist yet either, so
+   `animation_enabled` is not a real parameter in this slice - the function animates
+   unconditionally once focused/visible/`Block`/not-reduce-motion/not-ended, the same as if
+   the setting were hardcoded `on` (slice 2 adds the parameter back as a real, caller-supplied
+   value). The smallest slice that gives Bruk an animated cursor by default. R5 is **not met**
+   in this slice: an explicit DECSCUSR 2 still animates, because the fact slice 3 would read
+   does not exist yet - named here, not papered over.
 2. **The setting** (R2, R3, R4). While slice 3 is still blocked on the owner's decision, this
    is the only escape hatch for a program, or a person, that wants a steady cursor - making it
    the right second slice, not the third. This is also where the app's first `event.watch`

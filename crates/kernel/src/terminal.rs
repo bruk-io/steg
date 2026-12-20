@@ -2247,6 +2247,96 @@ mod tests {
     }
 
     #[test]
+    fn decrst_of_the_active_mouse_mode_turns_tracking_off() {
+        // Only one DEC mode is ever set here, so this does not touch the
+        // Important review finding on `mouse_tracking_of`/`mouse_format_of`'s
+        // precedence (highest-capability-wins, which does not match the
+        // engine's own last-write-wins behaviour once a sibling mode is set
+        // without the first being cleared - see this task's pull request):
+        // with no sibling mode in play, "highest wins" and "last write wins"
+        // agree, so this case is decided the same way under either reading.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"\x1b[?1000h"); // DECSET 1000: normal mouse tracking on
+        assert_eq!(term.mouse_tracking().unwrap(), Some(MouseTracking::Normal));
+
+        term.write(b"\x1b[?1000l"); // DECRST 1000: the same mode, off
+        assert_eq!(
+            term.mouse_tracking().unwrap(),
+            None,
+            "resetting the only mode that was set must turn tracking off"
+        );
+    }
+
+    #[test]
+    fn full_reset_clears_all_four_mode_facts() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"\x1b[?1h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?1049h");
+        assert!(term.application_cursor_keys().unwrap());
+        assert!(term.bracketed_paste().unwrap());
+        assert!(term.alternate_screen().unwrap());
+        assert_eq!(term.mouse_tracking().unwrap(), Some(MouseTracking::Button));
+
+        term.write(b"\x1bc"); // ESC c: RIS, full reset
+
+        assert!(
+            !term.application_cursor_keys().unwrap(),
+            "a full reset must turn DECCKM off"
+        );
+        assert!(
+            !term.bracketed_paste().unwrap(),
+            "a full reset must turn bracketed paste off"
+        );
+        assert!(
+            !term.alternate_screen().unwrap(),
+            "a full reset must leave the alternate screen"
+        );
+        assert_eq!(
+            term.mouse_tracking().unwrap(),
+            None,
+            "a full reset must turn mouse tracking off"
+        );
+        assert_eq!(
+            term.mouse_format().unwrap(),
+            MouseFormat::Normal,
+            "a full reset must put the mouse format back to its default"
+        );
+    }
+
+    #[test]
+    fn leaving_the_alternate_screen_only_clears_alternate_screen() {
+        // A "never changes" test (`.claude/rules/testing.md`): DECCKM,
+        // bracketed paste and mouse mode are independent of which screen
+        // buffer is active, so leaving the alternate screen (DEC mode 1049)
+        // must flip `alternate_screen` alone, not any of the other three.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"\x1b[?1h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?1049h");
+        assert!(term.alternate_screen().unwrap());
+
+        term.write(b"\x1b[?1049l"); // leave the alternate screen
+
+        assert!(
+            !term.alternate_screen().unwrap(),
+            "left the alternate screen"
+        );
+        assert!(
+            term.application_cursor_keys().unwrap(),
+            "leaving the alternate screen must not touch DECCKM"
+        );
+        assert!(
+            term.bracketed_paste().unwrap(),
+            "leaving the alternate screen must not touch bracketed paste"
+        );
+        assert_eq!(
+            term.mouse_mode().unwrap(),
+            Some(MouseMode {
+                tracking: MouseTracking::Button,
+                format: MouseFormat::Sgr,
+            }),
+            "leaving the alternate screen must not touch mouse mode"
+        );
+    }
+
+    #[test]
     fn screen_reports_the_four_mode_facts_live_not_a_placeholder() {
         let mut term = Terminal::new(10, 2, 100).unwrap();
         term.write(b"\x1b[?1h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?1049h");

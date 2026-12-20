@@ -1,4 +1,4 @@
-//! Validating a label (doc-15 R10; doc-2 section 4).
+//! Validating a label (doc-15 R10; doc-2 section 4; R7).
 //!
 //! A label may not contain `/` — the path separator a target is split on —
 //! and may not be made only of digits, so a path always reads one way: a
@@ -7,25 +7,55 @@
 //! place a label is given at creation (`Tree::new_session`, `Tree::new_tab`)
 //! calls this one function, so the rule lives in exactly one place.
 //!
-//! These two bans are also what keeps `target.rs`'s match order coherent: a
+//! R7 widens this with four more bans, reserving the tmux-style grammar a
+//! later task makes real: a label may not contain `:` or `.` either (the
+//! separators that grammar gives those characters), may not begin with `@`
+//! (that grammar's own marked-id sigil), and may not be eight or more
+//! characters of nothing but hexadecimal digits (so a label can never be
+//! misread as a full identifier).
+//!
+//! These bans are also what keeps `target.rs`'s match order coherent: a
 //! numeric part can never be a label, so it is always free to match as a
 //! position (R10's third kind) once no identifier or label has claimed it.
+//!
+//! A label is matched without regard to case everywhere one is compared
+//! (doc-2 section 4; R10): `target.rs::resolve`'s own label kind, and
+//! `Tree::set_pane_label`'s uniqueness check (R7). [`eq_ignoring_case`] is
+//! the one place that fold is written, so the two cannot drift apart.
 
 use crate::error::Error;
+
+/// Whether `a` and `b` are the same label, without regard to case (R10;
+/// doc-2 section 4) - `to_lowercase`, not `eq_ignore_ascii_case`, so a
+/// non-ASCII label still folds correctly. Called by both
+/// `target.rs::resolve`'s label kind and `Tree::set_pane_label`'s
+/// uniqueness check (R7): the one comparison, so they cannot drift apart.
+#[must_use]
+pub(crate) fn eq_ignoring_case(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
 
 /// Validates a label before it is stored, passing `None` through unchanged.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidLabel`] if the label contains `/`, or is made
-/// only of digits (an empty string has no digits to be "only digits", and
-/// is left as a separate, undecided question — this function does not
-/// refuse it).
+/// Returns [`Error::InvalidLabel`] if the label contains `/`, `:` or `.`;
+/// begins with `@`; is made only of digits; or is eight or more characters
+/// of nothing but hexadecimal digits (R7). An empty string has no digits to
+/// be "only digits", and is left as a separate, undecided question — this
+/// function does not refuse it.
 pub(crate) fn validate(label: Option<String>) -> Result<Option<String>, Error> {
     match label {
         Some(label) => {
             let is_all_digits = !label.is_empty() && label.chars().all(|c| c.is_ascii_digit());
-            if label.contains('/') || is_all_digits {
+            let is_long_hex = label.len() >= 8 && label.chars().all(|c| c.is_ascii_hexdigit());
+            if label.contains('/')
+                || label.contains(':')
+                || label.contains('.')
+                || label.starts_with('@')
+                || is_all_digits
+                || is_long_hex
+            {
                 Err(Error::InvalidLabel(label))
             } else {
                 Ok(Some(label))
@@ -37,8 +67,19 @@ pub(crate) fn validate(label: Option<String>) -> Result<Option<String>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{eq_ignoring_case, validate};
     use crate::error::Error;
+
+    #[test]
+    fn eq_ignoring_case_matches_labels_differing_only_by_case() {
+        assert!(eq_ignoring_case("logs", "LOGS"));
+        assert!(eq_ignoring_case("Logs", "logs"));
+    }
+
+    #[test]
+    fn eq_ignoring_case_rejects_genuinely_different_labels() {
+        assert!(!eq_ignoring_case("logs", "errors"));
+    }
 
     #[test]
     fn rejects_a_label_containing_a_slash() {
@@ -53,6 +94,65 @@ mod tests {
         assert_eq!(
             validate(Some("123".to_string())),
             Err(Error::InvalidLabel("123".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_an_all_digit_label_under_eight_characters_the_same_as_before() {
+        // Seven digits: caught by the pre-existing all-digit ban, not by
+        // the new eight-or-more-hex-digit ban below, which needs eight.
+        // Proves the new guard has not replaced the old one.
+        assert_eq!(
+            validate(Some("1234567".to_string())),
+            Err(Error::InvalidLabel("1234567".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_a_label_containing_a_colon() {
+        assert_eq!(
+            validate(Some("work:logs".to_string())),
+            Err(Error::InvalidLabel("work:logs".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_a_label_containing_a_dot() {
+        assert_eq!(
+            validate(Some("work.logs".to_string())),
+            Err(Error::InvalidLabel("work.logs".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_a_label_beginning_with_at() {
+        assert_eq!(
+            validate(Some("@logs".to_string())),
+            Err(Error::InvalidLabel("@logs".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_a_label_of_eight_hexadecimal_digits() {
+        assert_eq!(
+            validate(Some("deadbeef".to_string())),
+            Err(Error::InvalidLabel("deadbeef".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_a_label_of_more_than_eight_hexadecimal_digits() {
+        assert_eq!(
+            validate(Some("deadbeef0".to_string())),
+            Err(Error::InvalidLabel("deadbeef0".to_string()))
+        );
+    }
+
+    #[test]
+    fn accepts_a_label_of_seven_hexadecimal_digits() {
+        assert_eq!(
+            validate(Some("deadbee".to_string())),
+            Ok(Some("deadbee".to_string()))
         );
     }
 

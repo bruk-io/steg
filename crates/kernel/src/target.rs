@@ -68,8 +68,9 @@ enum Resolution<Id> {
 ///
 /// Identifiers are matched case-sensitively, both as a full identifier and
 /// as a suffix: the spec grants case-insensitivity only to labels (R10;
-/// doc-2 section 4). A label is folded with `to_lowercase`, not
-/// `eq_ignore_ascii_case`, so a non-ASCII label still folds correctly.
+/// doc-2 section 4). A label is folded through [`crate::label::
+/// eq_ignoring_case`], the one comparison `Tree::set_pane_label`'s own
+/// uniqueness check (R7) also calls, so the two cannot drift apart.
 fn resolve<'a, T: 'a, Id>(
     part: &str,
     items: impl IntoIterator<Item = &'a T>,
@@ -105,11 +106,12 @@ where
     }
 
     // Kind 2: a label, ignoring case.
-    let lower = part.to_lowercase();
     let by_label: Vec<&T> = items
         .iter()
         .copied()
-        .filter(|item| label_of(item).is_some_and(|label| label.to_lowercase() == lower))
+        .filter(|item| {
+            label_of(item).is_some_and(|label| crate::label::eq_ignoring_case(label, part))
+        })
         .collect();
     match by_label.len() {
         0 => {}

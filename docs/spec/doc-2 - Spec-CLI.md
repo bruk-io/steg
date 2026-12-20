@@ -52,7 +52,7 @@ Agents and scripts are the main users. A person at a prompt is served by the sam
 steg <noun> <verb> [target] [flags]
 ```
 
-- Every command has a noun and a verb. `steg <noun>` alone lists that noun's verbs, and `steg` alone lists the nouns; both succeed, with status 0 (confirmed by Bruk on 2026-11-16 with TASK-1.49's plan: listing is what was asked for, so it is not a usage error).
+- Every command has a noun and a verb. `steg <noun>` alone lists that noun's verbs, and `steg` alone lists the nouns; both succeed, with status 0 (confirmed by Bruk on 2026-11-16 with TASK-1.49's plan: listing is what was asked for, so it is not a usage error), each word printed next to its own one-line description.
 - The one positional is the target: the thing the verb acts on. No command has a second, with one exception: a program to run is given after `--`, as in `steg pane split -- htop -d 5`.
 - Everything else is a flag.
 - There are no aliases and no abbreviations: `steg pane list`, never `steg ls`.

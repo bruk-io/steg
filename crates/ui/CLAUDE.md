@@ -6,7 +6,7 @@ test each level sets (doc-17). Holds the gallery (R124), the program that shows 
 component in every state, light and dark, and is the source of the image every UI pull
 request shows.
 
-- May depend on: `gpui`, and nothing of steg's (`boundaries.toml`'s `[steg-ui]`).
+- May depend on: `gpui`, `gpui_platform`, and nothing of steg's (`boundaries.toml`'s `[steg-ui]`).
 - May not depend on: `steg-sdk`, `steg-kernel`, `steg-server`, or `steg` - this package does
   no I/O and knows nothing of a session, tab, pane or client (R117, R118).
 - A level uses only the levels before it: organisms use molecules, atoms and foundations;

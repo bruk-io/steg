@@ -1782,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn show_whole_and_the_focus_regain_retarget_both_read_the_states_own_clock() {
+    fn show_whole_reads_the_states_own_clock() {
         let first = Instant::now();
         let fake: Rc<FakeClock> = Rc::new(FakeClock(Cell::new(first)));
         let clock: Rc<dyn Clock> = fake.clone();
@@ -1802,17 +1802,24 @@ mod tests {
         state.show_whole();
         assert_eq!(state.cycle_started_at, an_hour_later);
         assert!(state.scheduled_wake.is_none());
-
-        // `paint_cursor`'s own focus-regain re-target makes exactly this one assignment
-        // (`fade_state.cycle_started_at = fade_state.clock.now()`) - reproduced directly
-        // on the state here, since `main.rs` cannot open a window in a test run
-        // (`.claude/rules/app.md`) and this task extracts no function around that single
-        // line (only `fraction_through_cycle`, named in its own `task.md`). Advance the
-        // fake again, to a second instant equally implausible to reach by real-time
-        // drift within one test.
-        let two_hours_later = an_hour_later + Duration::from_secs(60 * 60);
-        fake.0.set(two_hours_later);
-        state.cycle_started_at = state.clock.now();
-        assert_eq!(state.cycle_started_at, two_hours_later);
     }
+
+    // `paint_cursor`'s own focus-regain re-target (`fade_state.cycle_started_at =
+    // fade_state.clock.now();`) and `paint_cursor_fade`'s own clock read
+    // (`fade_state.clock.now()`, just above its call to `fraction_through_cycle`) are
+    // both unreached by any test in this file: reaching the branch that performs either
+    // one needs a real gpui `Window` and `FocusHandle` (`paint_cursor`'s own parameters),
+    // which `main.rs` cannot open in a test run (`.claude/rules/app.md`). An earlier
+    // version of this test reproduced the focus-regain assignment directly on a
+    // `CursorFadeState` instead of calling `paint_cursor` - that only proved
+    // `FakeClock::now()` returns what `Cell::set` put there, not that `paint_cursor`'s own
+    // branch reads it: reverting *only* `paint_cursor`'s line back to `Instant::now()`,
+    // leaving everything else (including that reproduced assertion) unchanged, left the
+    // test passing, which is why it was removed rather than kept as false confidence
+    // (task's own evidence, posted on the pull request). Both reads become reachable from
+    // a test once pull request 101's own `update_focus_tracking(fade, now_in_focus)` gives
+    // the focus-regain branch a function of its own with no `Window` parameter to call
+    // through `paint_cursor` for - named here, not built here, since this task's own scope
+    // is the clock seam, not that extraction (task 08 in this intent's plan carries the
+    // merge that brings the two together).
 }

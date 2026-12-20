@@ -188,6 +188,105 @@ fn reports(gesture: Gesture, mode: Option<MouseMode>) -> bool {
     }
 }
 
+/// One button currently held by this window's own pointer (`PointerCapture`'s own doc) -
+/// the button itself, the last cell a move or a press reported it at, and whether the
+/// press was reported: `Some(mode)` carries the exact mode it was reported under (R5/R6's
+/// Important finding, task 10's second pull request: a later *forced* release, with no
+/// real release event to encode from, must still match the format the press itself went
+/// out in, never whatever the live mode happens to be by the time it fires - which may by
+/// then be `None`, or a different format, entirely); `None` if `mouse::decide` answered
+/// "select" for the press, which this struct still tracks (for `PointerCapture::release`'s
+/// own hand-off to task 11), but never manufactures a report for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    button: Button,
+    cell: (u16, u16),
+    reported: Option<MouseMode>,
+}
+
+/// This window's own pointer-capture and stuck-button state, kept beside [`decide`] (no
+/// `gpui::Window`, no socket) so every path is testable without one - R5/R6's event half,
+/// the Important finding on task 10's first pull request: "a drag that leaves the window
+/// while its button is held never delivers the release report." `window.rs`'s own glue
+/// captures the real pointer (`Window::capture_pointer`) the moment [`PointerCapture::
+/// press`] is called, and releases it the moment [`PointerCapture::release`]/[`PointerCapture::
+/// force_release`] answers `Some` - this struct only ever decides *whether* a release is
+/// owed and in what format, never touches the capture itself.
+///
+/// One button tracked at a time, xterm's own convention this app already follows
+/// elsewhere (`mouse.rs`'s own module doc on the published convention, never adapted from
+/// a GPL source): [`press`](Self::press) while another button is already held replaces it
+/// outright, with no release of its own for the one it replaces - a deliberate choice,
+/// not a derivation from any named acceptance criterion, named as such on this task's own
+/// pull request. A second button genuinely held at once (chording) is left for whoever
+/// needs it next; nothing here claims to report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PointerCapture {
+    held: Option<Held>,
+}
+
+impl PointerCapture {
+    /// A button went down at `cell` (0-based, already decided by [`decide`]) -
+    /// `reported` is the mode it was reported under (`Decision::Report`), or `None` for
+    /// `Decision::Select`. Replaces whatever was already held outright (struct doc).
+    pub(crate) fn press(&mut self, button: Button, cell: (u16, u16), reported: Option<MouseMode>) {
+        self.held = Some(Held {
+            button,
+            cell,
+            reported,
+        });
+    }
+
+    /// The pointer moved to `cell` while a button is held - updates the last known cell
+    /// [`force_release`](Self::force_release) reports from if nothing else ever does. A
+    /// no-op if nothing is held.
+    pub(crate) fn moved(&mut self, cell: (u16, u16)) {
+        if let Some(held) = &mut self.held {
+            held.cell = cell;
+        }
+    }
+
+    /// A button came up at `cell` - `Some((button, cell, reported))` if `button` matches
+    /// what was held (clearing it), carrying the same `reported` [`press`](Self::press)
+    /// was given; `None` either if nothing is held, or the released button does not match
+    /// the held one (xterm's own single-tracked-button convention, struct doc: an
+    /// unrelated button's own release while a different one is held is not this struct's
+    /// to clear - this and "release with nothing held" answer the same way, on purpose).
+    pub(crate) fn release(
+        &mut self,
+        button: Button,
+        cell: (u16, u16),
+    ) -> Option<(Button, (u16, u16), Option<MouseMode>)> {
+        let held = self.held?;
+        if held.button != button {
+            return None;
+        }
+        self.held = None;
+        Some((held.button, cell, held.reported))
+    }
+
+    /// Whatever was held is gone - the window lost active status, the pane's mouse mode
+    /// turned off, or the pane ended - while possibly reported. `Some((button, cell,
+    /// mode))`, the mode the press was reported under, if a *reported* press is still
+    /// held (`window.rs`'s own glue sends this task's own release report at the last
+    /// known cell, so the program is never left believing the button is still down);
+    /// `None` either if nothing is held, or what is held was never reported in the first
+    /// place (`Held`'s own doc: a press `decide` answered "select" for never had anything
+    /// to report, so losing it later must never manufacture a release the program never
+    /// asked for). Clears the held state either way - whatever forced this call also
+    /// ends this struct's own interest in it, reported or not.
+    pub(crate) fn force_release(&mut self) -> Option<(Button, (u16, u16), MouseMode)> {
+        let held = self.held.take()?;
+        held.reported.map(|mode| (held.button, held.cell, mode))
+    }
+
+    /// Whether a button is currently held at all - `window.rs`'s own gate for whether a
+    /// move has anything to update.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
 /// A button's own base event code - xterm ctlseqs, "Mouse Tracking": "the low two bits of
 /// _Cb_ encode button information: 0=MB1 pressed, 1=MB2 pressed, 2=MB3 pressed" (so `Cb` is
 /// `button - 1` for the three ordinary buttons), and "wheel mice may return buttons 4 and
@@ -1020,5 +1119,124 @@ mod tests {
                 row.name, row.gesture, row.mode, row.alternate_screen, row.shift,
             );
         }
+    }
+
+    // --- PointerCapture (task 10's second pull request, the Important finding's own
+    // fix): press-drag-release inside; release outside (`metrics::cell_at_point_clamped`'s
+    // own tests cover the clamp itself - what this struct is handed either way is just a
+    // cell); focus lost while down; mode off while down; second button pressed while one
+    // is down; release with nothing down - every row the review named. ------------------
+
+    fn sgr_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Button,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    /// Press, drag, release, all inside the grid - the ordinary case, named first because
+    /// it is what every other row below is a variation on.
+    #[test]
+    fn press_then_drag_then_release_delivers_the_release_at_the_dragged_to_cell() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        assert!(capture.is_held());
+        capture.moved((14, 5));
+        let released = capture.release(Button::Left, (15, 5));
+        assert_eq!(
+            released,
+            Some((Button::Left, (15, 5), Some(sgr_mode()))),
+            "the release reports at the cell it actually came up at, not where it was pressed"
+        );
+        assert!(!capture.is_held(), "released clears the held state");
+    }
+
+    /// The same drag, but the release lands at a cell `window.rs`'s own clamp already
+    /// pushed back onto the grid from somewhere outside it (`metrics::cell_at_point_
+    /// clamped`'s own job) - this struct itself does not know or care that the cell was
+    /// clamped; it reports whatever cell it is handed, which is the point of pulling the
+    /// clamp out as its own, separately tested function.
+    #[test]
+    fn release_outside_the_grid_still_reports_at_whatever_cell_its_caller_already_clamped_to() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        capture.moved((79, 5)); // the clamped far edge, not the real, off-grid position
+        let released = capture.release(Button::Left, (79, 5));
+        assert_eq!(released, Some((Button::Left, (79, 5), Some(sgr_mode()))));
+    }
+
+    /// The window loses active status while a *reported* button is still held - R5/R6's
+    /// own Important finding: `force_release` answers with the button, its last known
+    /// cell, and the exact mode the press itself was reported under, so `window.rs`'s own
+    /// glue can send the program the release it is owed.
+    #[test]
+    fn force_release_sends_the_release_for_a_reported_button_still_held_when_focus_is_lost() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        capture.moved((20, 8));
+        let forced = capture.force_release();
+        assert_eq!(forced, Some((Button::Left, (20, 8), sgr_mode())));
+        assert!(!capture.is_held());
+    }
+
+    /// The pane's own mouse mode turns off while a reported button is still held - the
+    /// same mechanism as the row above (`force_release` does not know or care *why* it
+    /// was called), named as its own row because the review named it as its own case:
+    /// both are "whatever was held is gone" to this struct.
+    #[test]
+    fn force_release_sends_the_release_for_a_reported_button_still_held_when_the_mode_turns_off() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Right, (3, 3), Some(sgr_mode()));
+        let forced = capture.force_release();
+        assert_eq!(forced, Some((Button::Right, (3, 3), sgr_mode())));
+    }
+
+    /// A press `decide` answered "select" for (`reported: None`) is never force-released
+    /// as a report - `Held`'s own doc: nothing was ever sent for it, so losing it later
+    /// must never manufacture a release the program never asked for. Still clears the
+    /// held state, though - `is_held` is `false` afterwards either way.
+    #[test]
+    fn an_unreported_press_force_released_sends_nothing() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), None);
+        assert_eq!(capture.force_release(), None);
+        assert!(!capture.is_held(), "still clears the held state");
+    }
+
+    /// A second button pressed while one is already held replaces it outright - this
+    /// struct's own documented, deliberate choice (struct doc), not a derivation: no
+    /// release is manufactured for the first button, and the second is now the one
+    /// `release`/`force_release` answer about.
+    #[test]
+    fn a_second_press_while_one_is_held_replaces_it_without_releasing_the_first() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        capture.press(Button::Right, (12, 6), Some(sgr_mode()));
+        // The first button's own release is never answered - it is no longer what is held.
+        assert_eq!(capture.release(Button::Left, (12, 6)), None);
+        assert!(
+            capture.is_held(),
+            "the second press's own hold survived the first button's own ignored release"
+        );
+        assert_eq!(
+            capture.release(Button::Right, (12, 6)),
+            Some((Button::Right, (12, 6), Some(sgr_mode())))
+        );
+    }
+
+    /// A release with nothing held at all answers the same way a mismatched button does
+    /// (`release`'s own doc) - `None`, not a panic and not a guess.
+    #[test]
+    fn release_with_nothing_held_reports_nothing() {
+        let mut capture = PointerCapture::default();
+        assert_eq!(capture.release(Button::Left, (10, 5)), None);
+    }
+
+    /// `force_release` with nothing held is also a quiet `None`, the same shape every
+    /// other "nothing to do" case above answers.
+    #[test]
+    fn force_release_with_nothing_held_sends_nothing() {
+        let mut capture = PointerCapture::default();
+        assert_eq!(capture.force_release(), None);
     }
 }

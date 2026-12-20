@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
+    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable, HitboxId,
     IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task,
     TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
@@ -27,7 +27,7 @@ use crate::ime::{self, ImeState};
 use crate::keys;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
-use crate::mouse::{self, Decision, Gesture};
+use crate::mouse::{self, Decision, Gesture, PointerCapture};
 use crate::scrollback::Scrollback;
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
@@ -74,6 +74,15 @@ struct AttachedState {
     /// between them. Reset to `0.0` at the start of each new gesture (`carry_for_phase`),
     /// not carried across one gesture into the next.
     scroll_carry: Cell<f32>,
+    /// The terminal element's own hitbox, refreshed every paint (`terminal_element::
+    /// terminal`'s own doc) - task 10's second pull request's own addition, the Important
+    /// finding's own fix: what `on_mouse_down` calls `Window::capture_pointer` with, so a
+    /// drag that leaves the window while a button is held still delivers its own move and
+    /// release. `None` only before the first paint.
+    grid_hitbox: Rc<Cell<Option<HitboxId>>>,
+    /// Which button this window's own pointer currently holds down, and whether its press
+    /// was reported - `mouse::PointerCapture`'s own doc (task 10's second pull request).
+    pointer_capture: PointerCapture,
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6).
@@ -248,9 +257,14 @@ impl AppWindow {
         let weak = cx.weak_entity();
         let receive_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
             while let Some(event) = receiver.next().await {
+                // `update_in`, not `update`: task 10's second pull request's own addition
+                // needs a real `&mut Window` to call `Window::release_pointer` with, from
+                // inside `handle_client_event`'s own mode-off/pane-ended force-release
+                // fix - the same `AsyncWindowContext` call `apply_startup_result` already
+                // makes for the identical reason.
                 let stop = weak
-                    .update(cx, |this: &mut Self, cx| {
-                        this.handle_client_event(event, cx)
+                    .update_in(cx, |this: &mut Self, window, cx| {
+                        this.handle_client_event(event, window, cx)
                     })
                     .unwrap_or(true);
                 if stop {
@@ -287,6 +301,8 @@ impl AppWindow {
             ended: None,
             scrollback: Rc::new(RefCell::new(scrollback)),
             scroll_carry: Cell::new(0.0),
+            grid_hitbox: Rc::new(Cell::new(None)),
+            pointer_capture: PointerCapture::default(),
         }));
         cx.notify();
     }
@@ -298,7 +314,12 @@ impl AppWindow {
     /// `apply_startup_result`, once `self.phase` already is `Attached`, and nothing moves
     /// it back) - handled as a no-op rather than assumed away, so a later change that did
     /// break that invariant would silently drop a frame instead of panicking.
-    fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
+    fn handle_client_event(
+        &mut self,
+        event: ClientEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match event {
             ClientEvent::Update(update) => {
                 if let Phase::Attached(state) = &mut self.phase {
@@ -315,12 +336,26 @@ impl AppWindow {
                         model_ref.oldest_row(),
                         model_ref.alternate_screen(),
                     );
+                    let mouse_mode = model_ref.mouse();
                     drop(model_ref);
                     // Round 2's own item 2: a screen update is one of the events that can
                     // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
                     // advancing past the anchor), so it is re-driven here too, not only
                     // after a scroll.
                     drive_fetch(state);
+                    // Task 10's second pull request's own fix (Important finding): the
+                    // pane's own mouse mode turning off while a *reported* button is
+                    // still held must not leave the program believing it is still down.
+                    // Scoped narrowly to the mode going `None` outright, not every
+                    // tracking-level change - task.md's own literal wording ("the pane's
+                    // mouse mode turns off"), named as a disclosed scope choice on this
+                    // task's own pull request.
+                    if mouse_mode.is_none()
+                        && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
+                    {
+                        state.writer.send_input(bytes);
+                        window.release_pointer();
+                    }
                     cx.notify();
                 }
                 false
@@ -328,6 +363,19 @@ impl AppWindow {
             ClientEvent::Ended(reason) => {
                 if let Phase::Attached(state) = &mut self.phase {
                     state.ended = Some(reason);
+                    // Task 10's second pull request's own fix (Important finding): the
+                    // pane ending while a *reported* button is still held - this call's
+                    // own place in this arm is load-bearing, not incidental: it must run
+                    // before `disarm`, below, or `send_input` becomes a silent no-op and
+                    // the program never gets the release it is owed. A future reorganise
+                    // of this arm has to preserve that order, not only keep both calls in
+                    // it (`on_mouse_down`/`on_mouse_up`/`on_mouse_move` all return early on
+                    // `state.ended.is_some()`, which is exactly why this is the one and
+                    // only remaining chance to send it).
+                    if let Some(bytes) = force_release_bytes(&mut state.pointer_capture) {
+                        state.writer.send_input(bytes);
+                        window.release_pointer();
+                    }
                     // The backstop against sending anything further
                     // (TASK-1.129) - `Writer::disarm`, never `Writer::
                     // stop` (that method's own doc has the full
@@ -657,12 +705,24 @@ impl AppWindow {
     }
 
     /// A mouse button going down (R5's event half; R6's "select" case, recognised here and
-    /// handed off - task 11's own job to act on). Thin, as `app.md` asks: the decision is
-    /// `mouse::decide`, the encoding is `button_report_bytes`, both pure, below.
+    /// handed off - task 11's own job to act on). Refuses a press outside the terminal
+    /// grid's own painted margin outright - nothing is reported or selected there, so
+    /// nothing is claimed either (review nit, task 10's second pull request: "do not
+    /// claim presses that land outside the grid when nothing is reported"). Takes
+    /// keyboard focus explicitly, before stopping propagation (the same review's other
+    /// half of that nit: gpui's own click-to-focus listener, registered on this same
+    /// `track_focus`-ed element, runs *after* this one in the bubble phase's own
+    /// reverse-registration order, confirmed directly against the pinned source - an
+    /// unconditional `stop_propagation` would otherwise skip it, harmless only as long as
+    /// nothing else in this window is ever focusable). Captures the pointer
+    /// (`Window::capture_pointer`, the Important finding's own fix on this task's first
+    /// pull request): a drag or a release that later leaves the window must still be
+    /// delivered to `on_mouse_move`/`on_mouse_up`, not only while gpui's own hit-testing
+    /// still finds the pointer over this element's own hitbox.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Phase::Attached(state) = &mut self.phase else {
@@ -671,26 +731,46 @@ impl AppWindow {
         if state.ended.is_some() {
             return;
         }
+        let Some(bounds) = state.last_bounds.get() else {
+            return;
+        };
+        let Some(cell) = metrics::cell_at_point(
+            event.position,
+            bounds,
+            state.metrics.cell_width,
+            state.metrics.line_height,
+        ) else {
+            return;
+        };
+        window.focus(&self.focus_handle, cx);
         let mode = state.model.borrow().mouse();
         let alternate_screen = state.model.borrow().alternate_screen();
-        match mouse::decide(
+        let decision = mouse::decide(
             Gesture::Button,
             mode,
             alternate_screen,
             event.modifiers.shift,
-        ) {
+        );
+        let reported = if matches!(decision, Decision::Report) {
+            mode
+        } else {
+            None
+        };
+        if let Some(button) = mouse_button_for_gpui(event.button) {
+            state.pointer_capture.press(button, cell, reported);
+        }
+        if let Some(hitbox_id) = state.grid_hitbox.get() {
+            window.capture_pointer(hitbox_id);
+        }
+        cx.stop_propagation();
+        match decision {
             Decision::Report => {
-                // Claims the gesture the moment this is the decision (`on_scroll`'s own
-                // doc on the same fix) - never only once `button_report_bytes` happens
-                // to produce something.
-                cx.stop_propagation();
                 if let Some(mode) = mode
-                    && let Some(bytes) = button_report_bytes(
-                        state,
+                    && let Some(bytes) = mouse_report_bytes_for_cell(
                         mouse::Action::Press,
                         event.button,
                         event.modifiers,
-                        event.position,
+                        cell,
                         mode,
                     )
                 {
@@ -706,67 +786,79 @@ impl AppWindow {
         }
     }
 
-    /// A mouse button coming up - `on_mouse_down`'s own sibling, `Action::Release` in
-    /// place of `Action::Press` (R5's event half; R6's "select" case).
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// A mouse button coming up - releases the pointer capture `on_mouse_down` took
+    /// (`Window::release_pointer`) and reports using whichever mode the matching press
+    /// itself went out under (`PointerCapture::release`'s own doc), never a fresh
+    /// `mouse::decide` call: a press/release pair must stay symmetric, or the program is
+    /// left believing a button it never released is still down - the Important finding
+    /// this task's second pull request fixes. Nothing to do (and nothing claimed) if
+    /// `button` does not match whatever `on_mouse_down` captured - `PointerCapture::
+    /// release`'s own doc on that and "nothing held at all" answering the same way.
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Phase::Attached(state) = &mut self.phase else {
             return;
         };
         if state.ended.is_some() {
             return;
         }
-        let mode = state.model.borrow().mouse();
-        let alternate_screen = state.model.borrow().alternate_screen();
-        match mouse::decide(
-            Gesture::Button,
-            mode,
-            alternate_screen,
-            event.modifiers.shift,
-        ) {
-            Decision::Report => {
-                cx.stop_propagation();
-                if let Some(mode) = mode
-                    && let Some(bytes) = button_report_bytes(
-                        state,
-                        mouse::Action::Release,
-                        event.button,
-                        event.modifiers,
-                        event.position,
-                        mode,
-                    )
-                {
-                    state.writer.send_input(bytes);
-                }
+        let Some(button) = mouse_button_for_gpui(event.button) else {
+            return;
+        };
+        // The clamped cell (`cell_for_captured_event`'s own doc): a release reached
+        // through the captured pointer can land anywhere on screen, even outside this
+        // window entirely - clamped to the nearest edge cell, xterm's own convention,
+        // never refused the way a press is.
+        let cell = cell_for_captured_event(state, event.position);
+        let Some((_, cell, reported)) = state.pointer_capture.release(button, cell) else {
+            return;
+        };
+        window.release_pointer();
+        cx.stop_propagation();
+        if let Some(mode) = reported {
+            if let Some(bytes) = mouse_report_bytes_for_cell(
+                mouse::Action::Release,
+                event.button,
+                event.modifiers,
+                cell,
+                mode,
+            ) {
+                state.writer.send_input(bytes);
             }
-            Decision::Select => handle_select_gesture(),
-            Decision::Scroll | Decision::ArrowKeys => {
-                // `mouse::decide` never returns these for `Gesture::Button` either.
-            }
+        } else {
+            handle_select_gesture();
         }
     }
 
     /// The pointer moving while a button is held - a drag (R5's event half; R6's "select"
-    /// case, recognised here and handed off). A plain move with no button held is not a
-    /// gesture R5/R6 says anything about at all - `mouse.rs`'s own module doc: no
-    /// convention exists for reporting one, and nothing here selects without a button
-    /// held either - so this returns before `mouse::decide` is even consulted, the one
-    /// gate this handler alone needs (`on_mouse_down`/`on_mouse_up`/`on_scroll` each
-    /// already know their own gesture is real the moment they are called at all).
+    /// case, recognised here and handed off). Only ever runs for a gesture `on_mouse_down`
+    /// already recognised as this task's own (`PointerCapture::is_held`'s own gate) - a
+    /// plain hover move with no button held is not a gesture R5/R6 says anything about at
+    /// all (`mouse.rs`'s own module doc: no convention exists for reporting a button-less
+    /// drag either). A disclosed behaviour change from this task's own first pull request,
+    /// found while fixing the Important finding: a press whose own cell fell outside the
+    /// terminal grid now returns before ever calling `PointerCapture::press` (this task's
+    /// second pull request, `on_mouse_down`'s own doc), so a drag that started there no
+    /// longer reports anything even once the pointer moves onto the grid - previously, a
+    /// move was gated only on `event.pressed_button` being `Some`, with no memory of where
+    /// the press itself landed.
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(button) = event.pressed_button else {
-            return;
-        };
         let Phase::Attached(state) = &mut self.phase else {
             return;
         };
-        if state.ended.is_some() {
+        if state.ended.is_some() || !state.pointer_capture.is_held() {
             return;
         }
+        let Some(button) = event.pressed_button else {
+            return;
+        };
+        cx.stop_propagation();
+        let cell = cell_for_captured_event(state, event.position);
+        state.pointer_capture.moved(cell);
         let mode = state.model.borrow().mouse();
         let alternate_screen = state.model.borrow().alternate_screen();
         match mouse::decide(
@@ -776,14 +868,12 @@ impl AppWindow {
             event.modifiers.shift,
         ) {
             Decision::Report => {
-                cx.stop_propagation();
                 if let Some(mode) = mode
-                    && let Some(bytes) = button_report_bytes(
-                        state,
+                    && let Some(bytes) = mouse_report_bytes_for_cell(
                         mouse::Action::Drag,
                         button,
                         event.modifiers,
-                        event.position,
+                        cell,
                         mode,
                     )
                 {
@@ -924,20 +1014,32 @@ fn send_wheel_arrow_keys(state: &mut AttachedState, event: &ScrollEvent) {
     let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
     let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
     state.scroll_carry.set(remainder);
+    let application_cursor_keys = state.model.borrow().application_cursor_keys();
+    if let Some(bytes) = arrow_key_bytes_for_whole_rows(whole_rows, application_cursor_keys) {
+        state.writer.send_input(bytes);
+    }
+}
+
+/// `send_wheel_arrow_keys`'s own join with where `application_cursor_keys` comes from,
+/// pulled into its own function so the threading has a test with no window at all (review
+/// nit, task 10's second pull request: "gets a row in the unit table") - the same shape
+/// `key_bytes_for_model` already is. `None` if `whole_rows` is `0` (nothing moved this
+/// event) or `keys::key_to_bytes` has nothing to map "up"/"down" to (never happens in
+/// practice - both are always mapped - but matched rather than assumed).
+fn arrow_key_bytes_for_whole_rows(
+    whole_rows: i64,
+    application_cursor_keys: bool,
+) -> Option<Vec<u8>> {
     if whole_rows == 0 {
-        return;
+        return None;
     }
     let key = if whole_rows > 0 { "up" } else { "down" };
-    let application_cursor_keys = state.model.borrow().application_cursor_keys();
-    let Some(one_press) = keys::key_to_bytes(key, None, Modifiers::none(), application_cursor_keys)
-    else {
-        return;
-    };
+    let one_press = keys::key_to_bytes(key, None, Modifiers::none(), application_cursor_keys)?;
     let mut bytes = Vec::new();
     for _ in 0..whole_rows.unsigned_abs() {
         bytes.extend_from_slice(&one_press);
     }
-    state.writer.send_input(bytes);
+    Some(bytes)
 }
 
 /// R5's own "wheel" case: the bytes to send for a wheel tick task 10's decision says to
@@ -953,21 +1055,59 @@ fn wheel_report_bytes(
     event: &ScrollEvent,
     mode: steg_sdk::MouseMode,
 ) -> Option<Vec<u8>> {
-    let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
-    let delta_rows = delta_pixels.y / state.metrics.line_height;
-    let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
-    let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
-    state.scroll_carry.set(remainder);
-    if whole_rows == 0 {
-        return None;
-    }
-    let bounds = state.last_bounds.get()?;
-    let (column, row) = metrics::cell_at_point(
-        event.position,
-        bounds,
+    let (bytes, carry) = wheel_report(
+        state.last_bounds.get(),
         state.metrics.cell_width,
         state.metrics.line_height,
-    )?;
+        event.position,
+        event.delta,
+        event.touch_phase,
+        event.modifiers,
+        state.scroll_carry.get(),
+        mode,
+    );
+    state.scroll_carry.set(carry);
+    bytes
+}
+
+/// `wheel_report_bytes`'s own pure half - no `gpui::Window`, no socket, so the carry fix
+/// has a test with no window at all (review nit, task 10's second pull request). Returns
+/// the bytes to send, if any, and the carry to store afterward: resolves `last_bounds`/
+/// `cell_at_point` *before* ever touching `carry`, so a wheel tick that arrives before the
+/// first paint, or whose position falls outside the grid, returns the *same* `carry` it
+/// was given, untouched, with no bytes sent either - the bug the first version of this
+/// function had, found on review: it updated the carry unconditionally, before either of
+/// those two checks, so a tick that could not be reported still silently consumed the
+/// accumulated row count.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per plain field the real gpui::ScrollEvent carries, plus the four pieces of state (bounds, metrics, carry, mode) that do not come from the event itself - bundling any of these into a struct would not make the function any more testable, only add a type whose only caller is this one"
+)]
+fn wheel_report(
+    last_bounds: Option<Bounds<Pixels>>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    position: Point<Pixels>,
+    delta: gpui::ScrollDelta,
+    touch_phase: TouchPhase,
+    modifiers: Modifiers,
+    carry: f32,
+    mode: steg_sdk::MouseMode,
+) -> (Option<Vec<u8>>, f32) {
+    let Some(bounds) = last_bounds else {
+        return (None, carry);
+    };
+    let Some((column, row)) = metrics::cell_at_point(position, bounds, cell_width, line_height)
+    else {
+        return (None, carry);
+    };
+    let delta_pixels = delta.pixel_delta(line_height);
+    let delta_rows = delta_pixels.y / line_height;
+    let carry = carry_for_phase(touch_phase, carry);
+    let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
+    if whole_rows == 0 {
+        return (None, remainder);
+    }
     let button = if whole_rows > 0 {
         mouse::Button::WheelUp
     } else {
@@ -975,17 +1115,19 @@ fn wheel_report_bytes(
     };
     let mut bytes = Vec::new();
     for _ in 0..whole_rows.unsigned_abs() {
-        let one = mouse::mouse_report_bytes(
+        let Some(one) = mouse::mouse_report_bytes(
             mouse::Action::Press,
             Some(button),
-            event.modifiers,
+            modifiers,
             column.saturating_add(1),
             row.saturating_add(1),
             mode,
-        )?;
+        ) else {
+            return (None, remainder);
+        };
         bytes.extend_from_slice(&one);
     }
-    Some(bytes)
+    (Some(bytes), remainder)
 }
 
 /// `on_mouse_down`'s own `gpui::MouseButton` -> `mouse::Button` mapping, R5's event half:
@@ -1001,32 +1143,84 @@ fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
     }
 }
 
-/// The bytes to send for a button-based gesture (a press, a release, or a drag) task 10's
-/// own decision says to report (R5) - `None` if no frame has painted this attachment's
-/// grid yet, the point falls outside it (`metrics::cell_at_point`'s own doc), or the
-/// pressed button has no xterm convention at all (`mouse_button_for_gpui`'s own doc).
-fn button_report_bytes(
-    state: &AttachedState,
-    action: mouse::Action,
-    button: gpui::MouseButton,
-    modifiers: Modifiers,
-    position: Point<Pixels>,
-    mode: steg_sdk::MouseMode,
-) -> Option<Vec<u8>> {
-    let bounds = state.last_bounds.get()?;
-    let (column, row) = metrics::cell_at_point(
+/// The cell a captured move/release event's own `position` falls in, clamped to the
+/// nearest cell still on the grid (`metrics::cell_at_point_clamped`'s own doc) instead of
+/// refused the way a press is (`metrics::cell_at_point`) - task 10's second pull request,
+/// the Important finding's own decision: once the pointer is captured, a move or a
+/// release can report a real position anywhere on screen, even outside this window
+/// entirely, and xterm's own convention is to clamp such a gesture to the nearest edge
+/// cell, never to drop it. `(0, 0)` if no frame has painted this attachment's grid yet -
+/// unreachable in practice (nothing is ever held for this to be called about before the
+/// press that started it, which always requires `last_bounds` to already be `Some`), kept
+/// as an honest fallback rather than a panic.
+fn cell_for_captured_event(state: &AttachedState, position: Point<Pixels>) -> (u16, u16) {
+    let Some(bounds) = state.last_bounds.get() else {
+        return (0, 0);
+    };
+    let max_columns = state.metrics.visible_columns(bounds);
+    let max_rows = state.model.borrow().row_count();
+    metrics::cell_at_point_clamped(
         position,
         bounds,
         state.metrics.cell_width,
         state.metrics.line_height,
-    )?;
+        max_columns,
+        max_rows,
+    )
+}
+
+/// The bytes to send for a button-based gesture (a press, a release, or a drag) at
+/// `cell` (0-based - `cell_at_point`/`cell_at_point_clamped`'s own convention), task 10's
+/// own decision says to report (R5) - `None` if `button` has no xterm convention at all
+/// (`mouse_button_for_gpui`'s own doc). Task 10's second pull request's own refactor: the
+/// cell is now always resolved once by the caller (a press refuses one outside the grid;
+/// a drag/release reached through a captured pointer clamps to the nearest edge cell
+/// instead - `on_mouse_down`/`on_mouse_up`/`on_mouse_move`'s own doc), never recomputed
+/// here a second time from a raw pixel position the way the first version of this
+/// function did.
+fn mouse_report_bytes_for_cell(
+    action: mouse::Action,
+    button: gpui::MouseButton,
+    modifiers: Modifiers,
+    cell: (u16, u16),
+    mode: steg_sdk::MouseMode,
+) -> Option<Vec<u8>> {
     let button = mouse_button_for_gpui(button)?;
     mouse::mouse_report_bytes(
         action,
         Some(button),
         modifiers,
-        column.saturating_add(1),
-        row.saturating_add(1),
+        cell.0.saturating_add(1),
+        cell.1.saturating_add(1),
+        mode,
+    )
+}
+
+/// `PointerCapture::force_release`'s own bytes, turned into a report - task 10's second
+/// pull request, the Important finding's own fix: the window losing active status, the
+/// pane's mouse mode turning off, or the pane ending, while a *reported* button is still
+/// held. `None` either if nothing was held, or what was held was never reported in the
+/// first place (`PointerCapture::force_release`'s own doc) - pure, no `gpui::Window`, so
+/// it is testable the same way `mouse::mouse_report_bytes` itself already is; only *which*
+/// of the three triggers calls it is window-touching glue (`handle_client_event`'s `Update`
+/// and `Ended` arms, `Render::render`'s own activation check).
+fn force_release_bytes(capture: &mut PointerCapture) -> Option<Vec<u8>> {
+    let (button, cell, mode) = capture.force_release()?;
+    let button = match button {
+        mouse::Button::Left => gpui::MouseButton::Left,
+        mouse::Button::Middle => gpui::MouseButton::Middle,
+        mouse::Button::Right => gpui::MouseButton::Right,
+        // A wheel is never `PointerCapture::press`ed (`on_scroll` never calls it - only
+        // `on_mouse_down` does, for an ordinary button), so this is unreachable in
+        // practice; matched rather than wildcarded (rust.md) since `mouse::Button` is a
+        // closed set this crate owns.
+        mouse::Button::WheelUp | mouse::Button::WheelDown => return None,
+    };
+    mouse_report_bytes_for_cell(
+        mouse::Action::Release,
+        button,
+        Modifiers::none(),
+        cell,
         mode,
     )
 }
@@ -1269,7 +1463,24 @@ impl Focusable for AppWindow {
 }
 
 impl Render for AppWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Task 10's second pull request's own fix (Important finding): the window losing
+        // active status while a *reported* button is still held must not leave the
+        // program believing it is still down. Checked here, not through a dedicated
+        // observer, because none exists at the pinned gpui commit (confirmed directly
+        // against the source: `Window::activation_observers` is `pub(crate)`, with no
+        // public registration method) - `render` is instead guaranteed to run again after
+        // any activation change (the platform's own `on_active_status_change` callback
+        // always calls `Window::refresh`, which marks the window dirty), so this is the
+        // one place that change is ever actually observable. A no-op the moment nothing
+        // is held, so this costs nothing on every ordinary render.
+        if let Phase::Attached(state) = &mut self.phase
+            && !window.is_window_active()
+            && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
+        {
+            state.writer.send_input(bytes);
+            window.release_pointer();
+        }
         let theme = Theme::with_default_session(self.appearance);
         match &self.phase {
             Phase::Connecting => placeholder(&theme, "connecting…"),
@@ -1324,6 +1535,7 @@ impl Render for AppWindow {
                             Rc::clone(&state.last_bounds),
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
+                            Rc::clone(&state.grid_hitbox),
                         )))
                         .child(
                             div()
@@ -1356,6 +1568,7 @@ impl Render for AppWindow {
                         Rc::clone(&state.last_bounds),
                         Rc::clone(&state.cursor_fade),
                         state.ended.is_some(),
+                        Rc::clone(&state.grid_hitbox),
                     ))
                 }
             }
@@ -1852,9 +2065,14 @@ mod send_pasted_text_tests {
 
 #[cfg(test)]
 mod wheel_scroll_tests {
-    use gpui::TouchPhase;
+    use gpui::{Bounds, Modifiers, Pixels, ScrollDelta, TouchPhase, point, px, size};
+    use steg_sdk::{MouseFormat, MouseMode, MouseTracking};
 
-    use super::{accumulate_scroll_rows, carry_for_phase};
+    use super::{
+        accumulate_scroll_rows, arrow_key_bytes_for_whole_rows, carry_for_phase,
+        force_release_bytes, wheel_report,
+    };
+    use crate::mouse;
 
     // The four cases `wheel_scrolls_steg_scrollback` (task 08) used to prove here -
     // primary/no-mode scrolls, alternate/no-mode does not, mode-on scrolls neither
@@ -1935,5 +2153,148 @@ mod wheel_scroll_tests {
             "trunc rounds -1.2 toward zero to -1.0, leaving -0.2 carried forward, not 0.0 - \
              got {carry_2}"
         );
+    }
+
+    // --- wheel_report (review nit, task 10's second pull request): the carry fix, with
+    // no window at all - resolves the grid *before* ever touching the carry. ------------
+
+    fn sgr_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Normal,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    fn grid_bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)))
+    }
+
+    /// The bug the first version of `wheel_report_bytes` had, found on review: before the
+    /// first paint (`last_bounds` is `None`), nothing can be reported - and the carry
+    /// this call was given must come back exactly as it was, not silently consumed.
+    #[test]
+    fn wheel_report_before_the_first_paint_sends_nothing_and_leaves_the_carry_untouched() {
+        let (bytes, carry) = wheel_report(
+            None,
+            px(8.0),
+            px(10.0),
+            point(px(50.0), px(50.0)),
+            ScrollDelta::Lines(point(0.0, 5.0)),
+            TouchPhase::Started,
+            Modifiers::none(),
+            0.3,
+            sgr_mode(),
+        );
+        assert_eq!(bytes, None);
+        assert_eq!(carry, 0.3, "the carry this call was given, untouched");
+    }
+
+    /// The same bug's other half: a position outside the grid also sends nothing and
+    /// also leaves the carry untouched - `metrics::cell_at_point`'s own "nowhere to
+    /// report" answer, reached here before the carry is ever read or written.
+    #[test]
+    fn wheel_report_outside_the_grid_sends_nothing_and_leaves_the_carry_untouched() {
+        let (bytes, carry) = wheel_report(
+            Some(grid_bounds()),
+            px(8.0),
+            px(10.0),
+            point(px(-50.0), px(50.0)),
+            ScrollDelta::Lines(point(0.0, 5.0)),
+            TouchPhase::Started,
+            Modifiers::none(),
+            0.3,
+            sgr_mode(),
+        );
+        assert_eq!(bytes, None);
+        assert_eq!(carry, 0.3);
+    }
+
+    /// The ordinary case, inside the grid: a whole row's worth of delta reports, and the
+    /// carry this time *is* updated (nothing left over, since this delta was exactly one
+    /// row) - the two rows above are about what happens *before* this point is ever
+    /// reached, not that the carry never changes at all.
+    #[test]
+    fn wheel_report_inside_the_grid_reports_and_updates_the_carry() {
+        let (bytes, carry) = wheel_report(
+            Some(grid_bounds()),
+            px(8.0),
+            px(10.0),
+            point(px(50.0), px(50.0)),
+            ScrollDelta::Lines(point(0.0, 1.0)),
+            TouchPhase::Started,
+            Modifiers::none(),
+            0.0,
+            sgr_mode(),
+        );
+        assert!(bytes.is_some(), "a whole row's worth of delta reports");
+        assert_eq!(carry, 0.0, "exactly one whole row, nothing left over");
+    }
+
+    // --- arrow_key_bytes_for_whole_rows (R6's "no scrollback to scroll into" case) -----
+
+    #[test]
+    fn arrow_key_bytes_for_whole_rows_sends_one_up_per_row_in_the_csi_form_by_default() {
+        assert_eq!(
+            arrow_key_bytes_for_whole_rows(2, false).as_deref(),
+            Some(b"\x1b[A\x1b[A".as_slice())
+        );
+    }
+
+    #[test]
+    fn arrow_key_bytes_for_whole_rows_sends_down_for_a_negative_delta() {
+        assert_eq!(
+            arrow_key_bytes_for_whole_rows(-1, false).as_deref(),
+            Some(b"\x1b[B".as_slice())
+        );
+    }
+
+    #[test]
+    fn arrow_key_bytes_for_whole_rows_sends_nothing_for_zero_rows() {
+        assert_eq!(arrow_key_bytes_for_whole_rows(0, false), None);
+    }
+
+    /// Review nit, task 10's second pull request: "wheel-to-arrow-keys with application
+    /// cursor keys on (SS3 form) gets a row in the unit table" - the one case nothing
+    /// reached before this task's second pull request.
+    #[test]
+    fn arrow_key_bytes_for_whole_rows_sends_the_ss3_form_when_application_cursor_keys_is_on() {
+        assert_eq!(
+            arrow_key_bytes_for_whole_rows(1, true).as_deref(),
+            Some(b"\x1bOA".as_slice())
+        );
+        assert_eq!(
+            arrow_key_bytes_for_whole_rows(-1, true).as_deref(),
+            Some(b"\x1bOB".as_slice())
+        );
+    }
+
+    // --- force_release_bytes (the Important finding's own fix, task 10's second pull
+    // request): the stuck-button mechanism's own window-touching glue, pure enough to
+    // test without a window regardless (it takes `&mut mouse::PointerCapture` directly,
+    // never the whole `AttachedState`). -------------------------------------------------
+
+    #[test]
+    fn force_release_bytes_encodes_the_release_for_a_reported_button_still_held() {
+        let mut capture = mouse::PointerCapture::default();
+        capture.press(mouse::Button::Left, (10, 5), Some(sgr_mode()));
+        let bytes = force_release_bytes(&mut capture);
+        assert_eq!(bytes.as_deref(), Some(b"\x1b[<0;11;6m".as_slice()));
+        assert!(
+            !capture.is_held(),
+            "force_release always clears the held state"
+        );
+    }
+
+    #[test]
+    fn force_release_bytes_sends_nothing_for_an_unreported_press() {
+        let mut capture = mouse::PointerCapture::default();
+        capture.press(mouse::Button::Left, (10, 5), None);
+        assert_eq!(force_release_bytes(&mut capture), None);
+    }
+
+    #[test]
+    fn force_release_bytes_sends_nothing_when_nothing_is_held() {
+        let mut capture = mouse::PointerCapture::default();
+        assert_eq!(force_release_bytes(&mut capture), None);
     }
 }

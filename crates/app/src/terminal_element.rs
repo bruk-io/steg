@@ -47,9 +47,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AsyncWindowContext, Bounds, ContentMask, ElementInputHandler, Entity, FocusHandle,
-    FontStyle, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Styled as _, Task, TextAlign, TextRun, UnderlineStyle,
-    Window, canvas, div, fill, point, px,
+    FontStyle, FontWeight, HitboxBehavior, HitboxId, Hsla, IntoElement, ParentElement as _, Pixels,
+    Point, ShapedLine, SharedString, StrikethroughStyle, Styled as _, Task, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, div, fill, point, px,
 };
 use steg_sdk::{CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
 use steg_ui::foundations::TerminalTheme;
@@ -134,6 +134,11 @@ impl RowCache {
 /// is the other: the live cursor's own `(x, y)` only means anything against the live
 /// screen's own rows, so it is never painted while the anchor is holding somewhere back in
 /// history instead - painting it anyway would place a blinking cursor over the wrong row.
+/// `grid_hitbox` is task 10's second pull request's own addition (the Important finding's
+/// own fix): a hitbox inserted fresh every prepaint, over this element's own `bounds`,
+/// purely so `window.rs`'s own mouse-down handler has a `gpui::HitboxId` to call `Window::
+/// capture_pointer` with - nothing here registers a listener on it, and nothing paints
+/// because of it; it exists only to be captured.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct, named input the grid, the input handler and the \
@@ -151,10 +156,15 @@ pub fn terminal(
     last_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     cursor_fade: Rc<RefCell<CursorFadeState>>,
     ended: bool,
+    grid_hitbox: Rc<std::cell::Cell<Option<HitboxId>>>,
 ) -> impl IntoElement {
     div().size_full().bg(theme.bg).child(
         canvas(
-            move |_bounds, _window, _cx| (),
+            move |bounds, window, _cx| {
+                grid_hitbox.set(Some(
+                    window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+                ));
+            },
             move |bounds, (), window, cx| {
                 window.handle_input(
                     &focus_handle,

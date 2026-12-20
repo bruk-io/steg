@@ -67,8 +67,8 @@ use gpui::{AnyWindowHandle, HeadlessAppContext, prelude::*, px, size};
 use serde_json::{Map, Value, json};
 use steg_app::AppWindow;
 use steg_sdk::{
-    ClientKind, ConnectOptions, Connection, Incoming, PaneAttached, Response, WireRole,
-    connect, description, parse_server_hello,
+    ClientKind, ConnectOptions, Connection, Incoming, PaneAttached, Response, WireRole, connect,
+    description, parse_server_hello,
 };
 
 /// The label `crates/app/src/startup.rs`'s own `SESSION_LABEL` constant names - duplicated
@@ -104,13 +104,15 @@ fn main() {
     // socket path the recipe already set, failing loudly if it is missing, rather than
     // falling through to whatever a bare, path-less `connect()` would otherwise resolve
     // (a real server, on a real socket, elsewhere).
-    let socket_path = std::env::var_os("STEG_SERVER").map(PathBuf::from).unwrap_or_else(|| {
-        panic!(
-            "STEG_SERVER must be set to this run's own fresh socket path - the justfile's \
+    let socket_path = std::env::var_os("STEG_SERVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "STEG_SERVER must be set to this run's own fresh socket path - the justfile's \
              own capture-scenario recipe starts the server and sets this; this tool must \
              never fall back to a server it did not just start itself"
-        )
-    });
+            )
+        });
 
     // Never autostarts: the recipe has already started this run's own server (this
     // example's own module doc explains why the autostart moved there) - a missing socket
@@ -135,15 +137,19 @@ fn main() {
         Incoming::Hello(payload) => Some(payload),
         _ => None,
     });
-    parse_server_hello(&hello_reply).expect("the server's hello should match this sdk's own protocol version");
+    parse_server_hello(&hello_reply)
+        .expect("the server's hello should match this sdk's own protocol version");
 
     // (b), second half: this run's own fresh server must never already hold a session -
     // if it does, something is wrong with (b)'s first half above, and this refuses rather
     // than ever drawing a session this tool did not itself just create.
-    let sessions = ok_value(call(&mut stream, &mut connection, "session.list", Map::new()));
-    let sessions = sessions
-        .as_array()
-        .expect("session.list returns an array");
+    let sessions = ok_value(call(
+        &mut stream,
+        &mut connection,
+        "session.list",
+        Map::new(),
+    ));
+    let sessions = sessions.as_array().expect("session.list returns an array");
     assert!(
         sessions.is_empty(),
         "refusing to run: this run's own fresh server at {socket_path:?} already has a \
@@ -172,12 +178,19 @@ fn main() {
         .to_string();
 
     let tab_target = format!("{session_id}/{tab_id}");
-    let pane_id = verify_pane_running_the_scenario(&mut stream, &mut connection, &tab_target, &scenario.program);
+    let pane_id = verify_pane_running_the_scenario(
+        &mut stream,
+        &mut connection,
+        &tab_target,
+        &scenario.program,
+    );
     let pane_target = format!("{tab_target}/{pane_id}");
 
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane_target));
-    let (id, bytes) = connection.call("pane.attach", params).expect("a valid call");
+    let (id, bytes) = connection
+        .call("pane.attach", params)
+        .expect("a valid call");
     stream.write_all(&bytes).expect("send pane.attach");
     let attached_value = ok_value(block_until_reply(&mut stream, &mut connection, id));
     let attached: PaneAttached =
@@ -208,9 +221,7 @@ fn main() {
         .expect("opening an unshown headless window never touches the screen")
         .into();
 
-    let out_dir = workspace_root
-        .join("target/scenarios")
-        .join(&name);
+    let out_dir = workspace_root.join("target/scenarios").join(&name);
 
     let mut drawing = sampler::Drawing {
         cx: &mut cx,
@@ -305,14 +316,16 @@ fn verify_pane_running_the_scenario(
 }
 
 fn resolve_binary() -> PathBuf {
-    std::env::var_os("STEG_BINARY").map(PathBuf::from).unwrap_or_else(|| {
-        panic!(
-            "STEG_BINARY must be set to the built steg binary - this example's own directory \
+    std::env::var_os("STEG_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "STEG_BINARY must be set to the built steg binary - this example's own directory \
              (target/<profile>/examples/) never holds it beside itself the way \
              crates/app/src/startup.rs::resolve_binary's other fallback assumes; the \
              justfile's own capture-scenario recipe builds steg and sets this"
-        )
-    })
+            )
+        })
 }
 
 fn workspace_root() -> PathBuf {
@@ -347,7 +360,9 @@ fn call(
     let (id, bytes) = connection
         .call(method, params)
         .unwrap_or_else(|error| panic!("{method}: {error:?}"));
-    stream.write_all(&bytes).unwrap_or_else(|error| panic!("sending {method}: {error}"));
+    stream
+        .write_all(&bytes)
+        .unwrap_or_else(|error| panic!("sending {method}: {error}"));
     block_until_reply(stream, connection, id)
 }
 
@@ -395,4 +410,3 @@ fn block_until<T>(
         }
     }
 }
-

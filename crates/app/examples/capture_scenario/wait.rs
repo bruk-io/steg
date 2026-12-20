@@ -186,9 +186,9 @@ pub fn wait_for_pane_output(
                     {
                         on_tick();
                     }
-                    Err(error) => panic!(
-                        "reading from the server while waiting for pane output: {error}"
-                    ),
+                    Err(error) => {
+                        panic!("reading from the server while waiting for pane output: {error}")
+                    }
                 }
             }
         }

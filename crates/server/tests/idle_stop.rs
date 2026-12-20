@@ -239,6 +239,11 @@ impl FakeDriver {
 /// the receiver [`FakeLauncher::new`] returns.
 struct FakeLauncher {
     drivers: Mutex<mpsc::Sender<FakeDriver>>,
+    // `closing-an-idle-pane/01`: `None` by default, overridable per test
+    // through `set_foreground_pgid` without editing this definition again
+    // - the same shape `FakeDriver`'s own `exit` sender already gives a
+    // test for the exit code, a value set after `spawn` has already run.
+    foreground_pgid: Arc<Mutex<Option<i32>>>,
 }
 
 impl FakeLauncher {
@@ -247,9 +252,23 @@ impl FakeLauncher {
         (
             Self {
                 drivers: Mutex::new(tx),
+                foreground_pgid: Arc::new(Mutex::new(None)),
             },
             rx,
         )
+    }
+
+    #[expect(
+        dead_code,
+        reason = "no test in this file needs a foreground job yet - the \
+                   setter exists so a later test can use it without \
+                   editing this fake again (closing-an-idle-pane/01)"
+    )]
+    fn set_foreground_pgid(&self, pid: Option<i32>) {
+        *self
+            .foreground_pgid
+            .lock()
+            .expect("not poisoned: nothing else locks this") = pid;
     }
 }
 
@@ -266,10 +285,16 @@ impl ProgramLauncher for FakeLauncher {
             .expect("not poisoned: nothing else locks this")
             .send(driver)
             .expect("the test still holds the matching receiver");
+        let foreground_pgid = Arc::clone(&self.foreground_pgid);
         Ok(SpawnedProgram {
             writer: Box::new(std::io::sink()),
             reader: Box::new(reader),
             resize: Box::new(|_cols, _rows| Ok(())),
+            foreground_pgid: Box::new(move || {
+                *foreground_pgid
+                    .lock()
+                    .expect("not poisoned: nothing else locks this")
+            }),
             child: Box::new(FakeChild {
                 exit_code: Mutex::new(exit_rx),
             }),

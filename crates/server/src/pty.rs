@@ -15,6 +15,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 
 use crate::error::Error;
 
@@ -63,6 +64,12 @@ pub struct SpawnedProgram {
     pub reader: Box<dyn Read + Send>,
     /// Resizes the pseudo-terminal.
     pub resize: Box<dyn Fn(u16, u16) -> Result<(), Error> + Send>,
+    /// The pid of the process group currently holding the pty's foreground
+    /// (`tcgetpgrp` on the master fd) - `None` if the pty is already gone,
+    /// or on a platform that cannot answer. `closing-an-idle-pane/01`:
+    /// `crate::pane::RunGate` reads this synchronously, under its own
+    /// lock, never through a pane's worker thread.
+    pub foreground_pgid: Box<dyn Fn() -> Option<i32> + Send>,
     /// A handle to wait for the program's exit code, or to kill it.
     pub child: Box<dyn portable_pty::Child + Send + Sync>,
     /// How many attempts opening this pane's pseudo-terminal took
@@ -339,10 +346,25 @@ impl ProgramLauncher for RealLauncher {
             .master
             .take_writer()
             .map_err(|cause| Error::Pty(cause.into()))?;
-        let master = pair.master;
+        // `closing-an-idle-pane/01`'s own probe (recorded on that task's
+        // pull request): `portable-pty` 0.9.0's Unix `MasterPty` is `Send`
+        // but not `Sync` (`Box<dyn MasterPty + Send>` is not `Sync`), so
+        // `resize` and `foreground_pgid` cannot each move an `Arc`-shared
+        // clone of `master` into their own closure - that only compiles
+        // if the trait object is `Sync` too, and it is not. One `Mutex`
+        // around the one `master`, shared by `Arc`, is the fix: `Mutex<T>`
+        // is `Sync` whenever `T: Send`, with no `Sync` bound on `T` itself
+        // (the same reasoning `OPENPTY_LOCK`, above, already rests on),
+        // so each closure below locks it for the length of its own call
+        // and never holds it across anything else.
+        let master = Arc::new(Mutex::new(pair.master));
+
+        let resize_master = Arc::clone(&master);
         let resize: Box<dyn Fn(u16, u16) -> Result<(), Error> + Send> =
             Box::new(move |cols, rows| {
-                master
+                resize_master
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .resize(portable_pty::PtySize {
                         rows,
                         cols,
@@ -352,10 +374,19 @@ impl ProgramLauncher for RealLauncher {
                     .map_err(|cause| Error::Pty(cause.into()))
             });
 
+        let foreground_pgid: Box<dyn Fn() -> Option<i32> + Send> = Box::new(move || {
+            master
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_group_leader()
+                .map(|pid| pid as i32)
+        });
+
         Ok(SpawnedProgram {
             writer,
             reader,
             resize,
+            foreground_pgid,
             child,
             open_attempts,
         })

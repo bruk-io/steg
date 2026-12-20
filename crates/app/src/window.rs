@@ -235,10 +235,19 @@ impl AppWindow {
 
         // Declared once on open (TASK-1.121 plan §4), from whatever the window's own
         // viewport already is - before any resize has happened, so the grid starts
-        // filling the window rather than waiting for the first one.
+        // filling the window rather than waiting for the first one. Composed through
+        // `size::padded_bounds` - the same function, and the same two composed insets,
+        // the paint closure uses (`terminal_element.rs`), rather than the raw viewport -
+        // so the grid declared here never disagrees with the smaller area actually
+        // painted into (`padding-the-design-draws.R2`).
+        let padded = size::padded_bounds(
+            Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size()),
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_HORIZONTAL,
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_VERTICAL,
+        );
         let declared_size = size::grid_size(
-            f32::from(window.viewport_size().width),
-            f32::from(window.viewport_size().height),
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
             f32::from(metrics.cell_width),
             f32::from(metrics.line_height),
         );
@@ -501,9 +510,17 @@ impl AppWindow {
             return;
         }
         let viewport = window.viewport_size();
+        // The same one function, and the same two composed insets, `apply_startup_result`
+        // and the paint closure both use (`terminal_element.rs`; `padding-the-design-
+        // draws.R2`), never the raw viewport.
+        let padded = size::padded_bounds(
+            Bounds::new(gpui::point(px(0.0), px(0.0)), viewport),
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_HORIZONTAL,
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_VERTICAL,
+        );
         let computed = size::grid_size(
-            f32::from(viewport.width),
-            f32::from(viewport.height),
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
             f32::from(state.metrics.cell_width),
             f32::from(state.metrics.line_height),
         );

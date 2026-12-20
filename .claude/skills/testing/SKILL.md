@@ -155,10 +155,11 @@ check can show ("every test in `test_status.py` passes", "the lint command exits
 the pull request is ready to merge is for its reviewer to say; the person merging decides last.
 
 A change to what a person sees needs to be seen. When the change alters anything an app draws,
-its pull request's description carries an image of the result, taken from the built app and not
-from a design or a mock-up, placed so a reviewer sees it without checking the branch out. When
-the change is motion or a sequence, such as an animation, a drag or a flow through several
-states, it carries a recording as well. Show the state the change is about, and the state
+its pull request's description carries an image of the result, placed so a reviewer sees it
+without checking the branch out. A UI pull request's image (and, for motion, its recording)
+comes from `just capture-gallery` for a component shown in the gallery, or from
+`just capture-scenario <name>` for the app's own running terminal view, never from a worker
+launching the app or capturing the screen. Show the state the change is about, and the state
 before it when the difference is the point. A diff cannot show that a pane is drawn in the
 right place; a picture can, and the person merging may be reading on a phone.
 

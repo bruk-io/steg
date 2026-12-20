@@ -46,9 +46,10 @@ pub(crate) fn run_columns(run: &steg_sdk::Run) -> u16 {
 }
 
 /// The terminal's drawable state: a grid, its own size as the server last reported it, its
-/// rows and cursor, and R4's own four input-mode facts (doc-16; `Screen`'s own doc on each
-/// field). `mouse` has no reader yet - Step 10 wires it into the mouse-event decision
-/// function (`crates/app/src/mouse.rs`'s own module doc names the same task).
+/// rows and cursor, R4's own four input-mode facts (doc-16; `Screen`'s own doc on each
+/// field), and the pane-wide sequence number of the last update actually applied. `mouse`
+/// has no reader yet - Step 10 wires it into the mouse-event decision function
+/// (`crates/app/src/mouse.rs`'s own module doc names the same task).
 pub struct Model {
     size: Size,
     grid: Vec<Row>,
@@ -59,13 +60,26 @@ pub struct Model {
     alternate_screen: bool,
     top_row: RowId,
     oldest_row: RowId,
+    /// The `seq` of the last [`ScreenUpdate::Delta`] or [`ScreenUpdate::Full`] this model has
+    /// applied - `0` until the first one (`crates/kernel/src/terminal.rs`'s own `tracked_seq`
+    /// doc: "`0`, a value never handed out to a caller"). `ScreenUpdate::Unchanged` and
+    /// `ScreenUpdate::Ended` carry no `seq` of their own and never touch this (`apply`'s own
+    /// doc). Read by [`crate::window::AppWindow::last_applied_seq`] - a capture tool's own
+    /// second, independent connection to the same pane can prove the *server* sent a given
+    /// update, never that *this* model has applied it; this field, and the accessor that
+    /// reads it, are what let a caller tell those two things apart instead of guessing from
+    /// elapsed time (a disclosed R11 departure, named on this task's own pull request).
+    last_seq: u64,
 }
 
 impl Model {
     /// Builds the model from `pane.attach`'s own snapshot: its size comes straight from
     /// `screen.size` (module doc - never derived from a row's own content, which may
     /// legitimately be blank). The four R4 facts come straight from the same snapshot, the
-    /// same way.
+    /// same way. `pane.attach`'s own reply carries no `seq` (only a [`ScreenUpdate`] does),
+    /// so `last_seq` starts at `0`, same as a model that has not applied anything yet -
+    /// correct either way, since the first real update this model ever applies always
+    /// carries a `seq` greater than `0`.
     #[must_use]
     pub fn from_snapshot(screen: Screen) -> Self {
         Self {
@@ -78,6 +92,7 @@ impl Model {
             alternate_screen: screen.alternate_screen,
             top_row: screen.top_row,
             oldest_row: screen.oldest_row,
+            last_seq: 0,
         }
     }
 
@@ -173,10 +188,17 @@ impl Model {
         self.oldest_row
     }
 
+    /// The `seq` of the last update this model has applied - `0` if none yet (struct doc).
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
     /// Applies one update: only the rows a `Delta` names, or the whole grid on a `Full`
     /// resync - O(rows changed), never O(screen), on a delta (TASK-1.117's plan §2). A
     /// `Full` resync's own `size` replaces this model's size, since a fresh `Screen` always
-    /// carries one; a `Delta` never does (module doc).
+    /// carries one; a `Delta` never does (module doc). `last_seq` follows whichever of the
+    /// two actually carried one - never touched by `Unchanged`/`Ended`, which carry none.
     pub fn apply(&mut self, update: ScreenUpdate) {
         match update {
             ScreenUpdate::Unchanged => {}
@@ -189,7 +211,7 @@ impl Model {
                 alternate_screen,
                 top_row,
                 oldest_row,
-                ..
+                seq,
             } => {
                 for (index, row) in rows {
                     if let Some(slot) = self.grid.get_mut(usize::from(index)) {
@@ -203,8 +225,9 @@ impl Model {
                 self.alternate_screen = alternate_screen;
                 self.top_row = top_row;
                 self.oldest_row = oldest_row;
+                self.last_seq = seq;
             }
-            ScreenUpdate::Full { screen, .. } => {
+            ScreenUpdate::Full { screen, seq } => {
                 self.size = screen.size;
                 self.grid = screen.rows;
                 self.cursor = screen.cursor;
@@ -214,6 +237,7 @@ impl Model {
                 self.alternate_screen = screen.alternate_screen;
                 self.top_row = screen.top_row;
                 self.oldest_row = screen.oldest_row;
+                self.last_seq = seq;
             }
             // A no-op, by design, not a placeholder (TASK-1.129): "ended"
             // is connection-lifecycle state, not terminal-grid state - it
@@ -663,5 +687,68 @@ mod tests {
         let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
         model.apply(ScreenUpdate::Unchanged);
         assert_eq!(model.rows(), &[row(vec![narrow_run("aaaaa")])]);
+    }
+
+    #[test]
+    fn a_fresh_model_reports_last_seq_zero() {
+        let model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        assert_eq!(model.last_seq(), 0);
+    }
+
+    #[test]
+    fn a_delta_updates_last_seq_to_its_own() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: cursor(),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            seq: 5,
+        });
+        assert_eq!(model.last_seq(), 5);
+    }
+
+    #[test]
+    fn a_full_update_updates_last_seq_to_its_own() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        model.apply(ScreenUpdate::Full {
+            screen: snapshot(vec![row(vec![narrow_run("zzzzz")])]),
+            seq: 9,
+        });
+        assert_eq!(model.last_seq(), 9);
+    }
+
+    #[test]
+    fn unchanged_never_touches_last_seq() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: cursor(),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            seq: 3,
+        });
+        model.apply(ScreenUpdate::Unchanged);
+        assert_eq!(model.last_seq(), 3);
     }
 }

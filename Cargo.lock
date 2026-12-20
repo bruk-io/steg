@@ -5110,9 +5110,12 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "image",
+ "serde",
  "serde_json",
  "steg-sdk",
  "steg-ui",
+ "toml 0.8.23",
  "unicode-segmentation",
 ]
 

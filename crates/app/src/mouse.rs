@@ -410,6 +410,30 @@ mod tests {
                 expected: None,
             },
             Row {
+                // nit: the same `button?` early return the two rows above exercise, for
+                // the third action this module's `button: None` is never defined for
+                name: "sgr drag with no button sends nothing (no convention for a button-less drag either)",
+                action: Action::Drag,
+                button: None,
+                modifiers: modifiers(false, false, false),
+                column: 10,
+                row: 20,
+                format: MouseFormat::Sgr,
+                expected: None,
+            },
+            Row {
+                // nit: a wheel button combined with a modifier - button_event_code(64) +
+                // modifier_bits(shift=4) = 68, no +32 offset in sgr
+                name: "sgr press wheel-up with shift",
+                action: Action::Press,
+                button: Some(Button::WheelUp),
+                modifiers: modifiers(true, false, false),
+                column: 10,
+                row: 20,
+                format: MouseFormat::Sgr,
+                expected: Some(b"\x1b[<68;10;20M"),
+            },
+            Row {
                 name: "sgr press left with shift",
                 action: Action::Press,
                 button: Some(Button::Left),
@@ -557,6 +581,19 @@ mod tests {
                 expected: None,
             },
             Row {
+                // nit: the same `button?` early return the row above exercises, for the
+                // third action this module's `button: None` is never defined for
+                name: "legacy drag with no button sends nothing (no convention for a \
+                       button-less drag either)",
+                action: Action::Drag,
+                button: None,
+                modifiers: modifiers(false, false, false),
+                column: 1,
+                row: 1,
+                format: MouseFormat::Normal,
+                expected: None,
+            },
+            Row {
                 name: "legacy press wheel-up",
                 action: Action::Press,
                 button: Some(Button::WheelUp),
@@ -585,6 +622,19 @@ mod tests {
                 row: 1,
                 format: MouseFormat::Normal,
                 expected: None,
+            },
+            Row {
+                // nit: a wheel button combined with a modifier - button_event_code(64) +
+                // modifier_bits(shift=4) = 68, +32 = 100 = 0x64, the same offset every
+                // other legacy row above already uses
+                name: "legacy press wheel-up with shift",
+                action: Action::Press,
+                button: Some(Button::WheelUp),
+                modifiers: modifiers(true, false, false),
+                column: 1,
+                row: 1,
+                format: MouseFormat::Normal,
+                expected: Some(b"\x1b[M\x64\x21\x21"),
             },
             Row {
                 name: "legacy press left with shift",

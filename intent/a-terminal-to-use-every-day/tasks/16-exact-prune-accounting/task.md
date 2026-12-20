@@ -3,11 +3,16 @@ kind: task
 step: 3
 delivers: [R4]
 depends: [15-top-row-identity]
-size: 8
+size: 5
 ---
 # Task: kernel: Terminal::write infers exactly how many rows a prune retired, even when the same call also regrows past it
 
 ## What to build
+
+This task is sized 5, not split: the write-path change (one function,
+`Terminal::write`) and the tests that prove it are one indivisible fix, the same reasoning
+tasks 03 and 15 already used for not splitting a one-function kernel change - splitting the
+property tests out from the change they prove would mean landing half a fix.
 
 Found reviewing pull request 133 ("a-terminal-to-use-every-day/15-top-row-identity"), by the
 reviewer's own stress-testing, not by this task's own first draft: `Terminal::write`
@@ -28,19 +33,25 @@ combined `write()` call spanning it resolved an id to `"line004055"` before the 
 `"line004356"` after - the id stayed live, naming different content, with the kernel never
 reporting an error.
 
-**This is not a contrived case.** The relay thread that feeds `Terminal::write` reads the pty
-in up to 64 KiB chunks and forwards each chunk as one `write` call unchanged (`spawn_relay`,
-`crates/server/src/pane.rs`, the `buf = vec![0u8; 64 * 1024]` read loop feeding
-`PaneCommand::PtyBytes`, consumed as `terminal.write(&bytes)`). The engine prunes a full page at
-a time, documented as "about 400 KiB" (`third_party/ghostty-vt-patched/src/terminal.rs`,
-`set_scrollback_max_bytes`'s own doc) even when only a line count is configured
-(`set_scrollback_max_lines`'s own doc: "libghostty prunes at page granularity, so the actual
-retained could exceed max by up to one page"). A pane sitting at its scrollback cap under
-continuous output therefore evicts a page roughly once every several 64 KiB reads (very
-roughly, page bytes over chunk bytes), and *every* `write` call in a continuous stream also
-writes new rows by definition - so the call that happens to cross a page boundary is, in
-ordinary use, exactly the kind of call this bug mis-measures, not a rare coincidence that needs
-a crafted escape sequence to hit. The existing kernel test that prunes scrollback
+**This is not a contrived case, and the error does not self-correct.** The relay thread that
+feeds `Terminal::write` reads the pty in up to 64 KiB chunks and forwards each chunk as one
+`write` call unchanged (`spawn_relay`, `crates/server/src/pane.rs`, the `buf = vec![0u8; 64 *
+1024]` read loop feeding `PaneCommand::PtyBytes`, consumed as `terminal.write(&bytes)`). The
+engine prunes a full page at a time, documented as "about 400 KiB"
+(`third_party/ghostty-vt-patched/src/terminal.rs`, `set_scrollback_max_bytes`'s own doc) even
+when only a line count is configured (`set_scrollback_max_lines`'s own doc: "libghostty prunes
+at page granularity, so the actual retained could exceed max by up to one page"). Page bytes
+over chunk bytes is roughly 400 KiB / 64 KiB - about one write in six, for a pane at its cap
+under continuous output, lands on a call that crosses an eviction boundary - and in a
+continuous stream, *every* write also adds rows, by definition. So it is not merely that the
+bug fires "sometimes": essentially every eviction-crossing write under continuous output at the
+cap mis-counts, each time by however many rows that call's own chunk added before the
+eviction's net effect was observed. Because `rows_scrolled_off` is accumulated, not
+recomputed from scratch, each mis-count compounds onto the last - the kernel's own floor falls
+further and further behind the engine's real one the longer output continues, never catching
+back up on its own. That accumulation, not an occasional glitch, is what turns this into the
+`RowId` invariant being gone rather than merely bent, and is why this task exists. The existing
+kernel test that prunes scrollback
 (`every_row_id_grows_and_is_never_reused_for_different_content`) never actually exercises this:
 it calls `write` once per short line, so no single call in it ever spans a prune and a regrowth
 together - the existing coverage would not have caught this.
@@ -96,6 +107,19 @@ every byte therefore sees every eviction in its own step, separated from whateve
 happens in a later step, which is exactly what the current once-per-call comparison fails to
 do.
 
+**A cheaper bound that is very likely also exact, named so it is not rediscovered the hard
+way, but not mandated here:** feeding in chunks bounded below one page's own row count,
+instead of one byte, follows from the identical argument - a chunk of `N` bytes of ordinary
+text adds at most `N` rows, so a chunk size kept safely under the smallest number of rows any
+one page eviction could ever remove would still make the comparison exact, at a fraction of
+byte-by-byte's own FFI-call count. This task does not mandate it because that "smallest number
+of rows per page" is not a value `ghostty_vt`'s own Rust bindings state anywhere this task
+found (the "~400 KiB" figure is a byte estimate, not a row count, and the per-row storage size
+behind it is an internal detail of `third_party/ghostty`'s own Zig implementation this task
+does not read to pin down) - using it without that number confirmed would be guessing at
+exactness, not proving it. If the measured cost of byte-by-byte (below) turns out to matter,
+this is the first thing to come back and justify properly, not a free upgrade to take now.
+
 **The residual gap, named rather than chased:** a VT operation whose own numeric parameter is
 large (for example Insert Lines or Scroll Up with a large repeat count,
 `third_party/ghostty/src/terminal/Terminal.zig`'s `insertLines`/`scrollUp`) can still, in
@@ -122,9 +146,7 @@ microseconds for a 100-row, 80-column page against ~10,000 scrollback rows") rat
 assumed one. If the measured slowdown looks like it would visibly cost R19's 12 ms render
 budget (doc-9) under ordinary output, say so plainly on the pull request rather than deciding
 for Bruk whether it is acceptable - this task does not have the standing to make that call
-silently. A cheaper bound that is still provably exact, by the same kind of reasoning as above,
-may be used instead of strict byte-by-byte if one is found and the reasoning is written down
-with the same rigor; absent that, ship the byte-by-byte version and report its cost.
+silently.
 
 **Stop and report, rather than improvise, if:** the chosen bound turns out not to be exact
 after all (a property test below finds a real, reproducible case where even byte-by-byte
@@ -179,8 +201,9 @@ report the finding and the options (the residual gap above, most likely) instead
 
 ## Done when
 
-- `Terminal::write` feeds the engine at the bound this task chose (byte-by-byte, or a cheaper
-  bound proven exact by the same reasoning), reading `total_rows()` and folding every drop into
+- `Terminal::write` feeds the engine at the bound this task chose (byte-by-byte, or the cheaper
+  chunked bound above if its own row-count-per-page figure was confirmed and the reasoning
+  written down with the same rigour), reading `total_rows()` and folding every drop into
   `rows_scrolled_off` at that granularity, with the alternate-screen short-circuit (pull request
   133) kept exactly as it is.
 - The regression test built from the reviewer's own reproducer exists, fails before the fix and

@@ -35,10 +35,15 @@
 //!   are exactly Shift-Up/Down's), `kHOM`/`kEND`, `kPRV`/`kNXT` (Shift-Page Up/Down), `kDC`
 //!   (Shift-Delete) - every one of them literally `...;2...`, confirming this terminfo entry
 //!   agrees with xterm's own documented code 2.
-//! - the bare-arrow `SS3` form (R10, `bare_arrow_bytes`) is the same `infocmp`'s own
+//! - the bare-arrow `SS3` form (R10, `bare_cursor_key_bytes`) is the same `infocmp`'s own
 //!   `kcuu1=\EOA`, `kcud1=\EOB`, `kcuf1=\EOC`, `kcub1=\EOD` - the sequences this terminfo
 //!   entry's own `smkx` (`\E[?1h\E=`, DECCKM plus keypad application mode) switches a
-//!   program into expecting, confirmed against the same `infocmp` run.
+//!   program into expecting, confirmed against the same `infocmp` run. Review finding: the
+//!   same `infocmp` run's own `khome=\EOH`/`kend=\EOF` show Home and End gaining the
+//!   identical application form under the same `smkx`, so `bare_cursor_key_bytes` covers
+//!   them too, not only the four arrows R10's own text names - a disclosed departure from
+//!   R10's literal "arrows" wording, read against R12 (vim and less usable in a pane)
+//!   instead, and recorded as such on the pull request.
 //! - Alt-Left/Alt-Right/Alt-Backspace (the one exception to the xterm convention above) and
 //!   a plain Alt-letter's own `ESC`-prefixed byte are this intent's own spec, R9 - macOS
 //!   Terminal.app's default ("word back"/"word forward"/"delete word back"), and the
@@ -74,10 +79,12 @@ use gpui::Modifiers;
 ///    Page Up, Page Down or Delete (R9) -> the xterm modifier convention: `CSI 1 ; n <letter>`
 ///    for the four arrows plus Home/End, `CSI <code> ; n ~` for Page Up/Down/Delete, `n = 1 +
 ///    shift + alt*2 + ctrl*4`.
-/// 5. A bare, unmodified arrow (R10) -> the `SS3` form when `application_cursor_keys` is
-///    `true`, the `CSI` form (today's behaviour) when `false`. Reached only once step 4 has
-///    already said no modifier is held - a *modified* arrow always sends `CSI` regardless of
-///    this parameter, since the `SS3` form has no parameter slot for a modifier.
+/// 5. A bare, unmodified arrow, Home or End (R10, extended past its own literal "arrows"
+///    wording - see `bare_cursor_key_bytes`'s own doc) -> the `SS3` form when
+///    `application_cursor_keys` is `true`, the `CSI` form (today's behaviour) when `false`.
+///    Reached only once step 4 has already said no modifier is held - a *modified* arrow,
+///    Home or End always sends `CSI` regardless of this parameter, since the `SS3` form has
+///    no parameter slot for a modifier.
 /// 6. A named, non-printable key -> its own fixed byte sequence, regardless of any modifier
 ///    steps 3-5 don't specially encode (Shift beyond Tab's own case) - "no xterm
 ///    modifier-CSI table is built for this key" is a dropped modifier, not a dropped
@@ -120,7 +127,7 @@ pub(crate) fn key_to_bytes(
     if !modifiers.shift
         && !modifiers.control
         && !modifiers.alt
-        && let Some(bytes) = bare_arrow_bytes(key, application_cursor_keys)
+        && let Some(bytes) = bare_cursor_key_bytes(key, application_cursor_keys)
     {
         return Some(bytes);
     }
@@ -232,24 +239,32 @@ fn modified_named_key_bytes(key: &str, modifiers: Modifiers) -> Option<Vec<u8>> 
     Some(format!("\x1b[{code};{n}~").into_bytes())
 }
 
-/// A bare, unmodified arrow key, honouring whether the program has asked for application
-/// cursor keys (R10, DECCKM): the `SS3` form when `application_cursor_keys` is `true`, the
-/// `CSI` form (today's behaviour, unconditionally) when `false`. `None` for every other key.
+/// A bare, unmodified arrow, Home or End key, honouring whether the program has asked for
+/// application cursor keys (R10, DECCKM): the `SS3` form when `application_cursor_keys` is
+/// `true`, the `CSI` form (today's behaviour, unconditionally) when `false`. `None` for
+/// every other key.
 ///
-/// Scoped to exactly the bare arrows, as R10's own design text states ("threaded only into
-/// the bare-arrow case of the named-key table"): Home and End keep sending `CSI H`/`CSI F`
-/// either way, a discrepancy from this machine's own `infocmp xterm-256color` (`khome=\EOH`,
-/// `kend=\EOF` - the same application form the arrows get) that this task does not close,
-/// since R10 does not ask it to.
+/// R10's own design text scoped this to "the bare-arrow case of the named-key table" - the
+/// four arrows only. Review found that too narrow: this machine's own `infocmp
+/// xterm-256color` gives Home and End their own application-mode capabilities, `khome=\EOH`
+/// and `kend=\EOF`, under the exact same `smkx` (`\E[?1h\E=`) that switches the arrows into
+/// their own `SS3` forms - so a program that asks for application cursor keys (`vim`,
+/// `less`, R12's own two named examples) expects Home and End to switch too, and without
+/// this, a bare Home or End press would not be recognised as Home/End at all while that mode
+/// is on. This is a disclosed departure from R10's literal "arrows" wording, made because R12
+/// cannot pass without it, and is recorded as such on the pull request rather than resting
+/// only in this comment.
 ///
-/// A *modified* arrow never reaches this function at all: [`modified_named_key_bytes`] (R9)
-/// is checked first in [`key_to_bytes`] and always sends `CSI`, whichever this is (R9's own
-/// design text: "the `SS3` form has no parameter slot" for a modifier).
+/// A *modified* arrow, Home or End never reaches this function at all:
+/// [`modified_named_key_bytes`] (R9) is checked first in [`key_to_bytes`] and always sends
+/// `CSI`, whichever this is (R9's own design text: "the `SS3` form has no parameter slot" for
+/// a modifier).
 ///
 /// Source: this machine's own `infocmp xterm-256color` - `kcuu1=\EOA`, `kcud1=\EOB`,
-/// `kcuf1=\EOC`, `kcub1=\EOD`, the sequences this terminfo entry's own `smkx` (`\E[?1h\E=`)
-/// switches a program into expecting.
-fn bare_arrow_bytes(key: &str, application_cursor_keys: bool) -> Option<Vec<u8>> {
+/// `kcuf1=\EOC`, `kcub1=\EOD` (the arrows), `khome=\EOH`, `kend=\EOF` (Home/End, this fix),
+/// the sequences this terminfo entry's own `smkx` (`\E[?1h\E=`) switches a program into
+/// expecting.
+fn bare_cursor_key_bytes(key: &str, application_cursor_keys: bool) -> Option<Vec<u8>> {
     if !application_cursor_keys {
         return None;
     }
@@ -258,6 +273,8 @@ fn bare_arrow_bytes(key: &str, application_cursor_keys: bool) -> Option<Vec<u8>>
         "down" => Some(b"\x1bOB".to_vec()),
         "right" => Some(b"\x1bOC".to_vec()),
         "left" => Some(b"\x1bOD".to_vec()),
+        "home" => Some(b"\x1bOH".to_vec()),
+        "end" => Some(b"\x1bOF".to_vec()),
         _ => None,
     }
 }
@@ -1111,16 +1128,21 @@ mod tests {
         }
     }
 
-    /// R10: a bare, unmodified arrow sends the `SS3` form once `application_cursor_keys` is
+    /// R10, extended past its own literal "arrows" wording (review finding 2): a bare,
+    /// unmodified arrow, Home or End sends the `SS3` form once `application_cursor_keys` is
     /// `true` - source: this machine's own `infocmp xterm-256color` (`kcuu1=\EOA`,
-    /// `kcud1=\EOB`, `kcuf1=\EOC`, `kcub1=\EOD`).
+    /// `kcud1=\EOB`, `kcuf1=\EOC`, `kcub1=\EOD` for the arrows; `khome=\EOH`, `kend=\EOF` for
+    /// Home/End - the same application form under the same `smkx`, run myself, not quoted
+    /// from memory).
     #[test]
-    fn bare_arrow_sends_ss3_when_application_cursor_keys_is_on() {
+    fn bare_arrow_home_end_sends_ss3_when_application_cursor_keys_is_on() {
         let cases: &[(&str, &[u8])] = &[
             ("up", b"\x1bOA"),
             ("down", b"\x1bOB"),
             ("right", b"\x1bOC"),
             ("left", b"\x1bOD"),
+            ("home", b"\x1bOH"),
+            ("end", b"\x1bOF"),
         ];
         for (key, expected) in cases {
             let actual = key_to_bytes(key, None, none(), true);
@@ -1132,16 +1154,18 @@ mod tests {
         }
     }
 
-    /// R10's other state: the same bare arrow sends the plain `CSI` form (today's
-    /// behaviour, the same bytes the plan's own table above already checks) once
+    /// R10's other state: the same bare arrow, Home or End sends the plain `CSI` form
+    /// (today's behaviour, the same bytes the plan's own table above already checks) once
     /// `application_cursor_keys` is `false`.
     #[test]
-    fn bare_arrow_sends_csi_when_application_cursor_keys_is_off() {
+    fn bare_arrow_home_end_sends_csi_when_application_cursor_keys_is_off() {
         let cases: &[(&str, &[u8])] = &[
             ("up", b"\x1b[A"),
             ("down", b"\x1b[B"),
             ("right", b"\x1b[C"),
             ("left", b"\x1b[D"),
+            ("home", b"\x1b[H"),
+            ("end", b"\x1b[F"),
         ];
         for (key, expected) in cases {
             let actual = key_to_bytes(key, None, none(), false);
@@ -1153,20 +1177,32 @@ mod tests {
         }
     }
 
-    /// R10's own stated scope: a *modified* arrow always sends `CSI`, with its own modifier
-    /// parameter, whichever `application_cursor_keys` is - the `SS3` form has no parameter
-    /// slot for a modifier, so `application_cursor_keys` is never consulted once a modifier
-    /// is held (R9's own design text).
+    /// R10's own stated scope, now including Home and End (review finding 2's own closing
+    /// clause - "Modified Home and End keep the `CSI 1 ; n H` / `F` form in both modes"): a
+    /// *modified* arrow, Home or End always sends `CSI`, with its own modifier parameter,
+    /// whichever `application_cursor_keys` is - the `SS3` form has no parameter slot for a
+    /// modifier, so `application_cursor_keys` is never consulted once a modifier is held
+    /// (R9's own design text). Without Home/End in this loop, `application_cursor_keys =
+    /// true` was only ever exercised against `ctrl-left`, leaving the exact branch review
+    /// flagged - a modified Home/End falling into [`bare_cursor_key_bytes`]'s new `SS3` arm
+    /// instead of staying on `CSI` - unproven; the table above only ever runs with the flag
+    /// pinned `false` ([`key_to_bytes_default`]).
     #[test]
-    fn modified_arrow_ignores_application_cursor_keys_either_way() {
-        let ctrl_left = modifiers(true, false, false, false, false);
-        for application_cursor_keys in [true, false] {
-            let actual = key_to_bytes("left", None, ctrl_left, application_cursor_keys);
-            assert_eq!(
-                actual.as_deref(),
-                Some(&b"\x1b[1;5D"[..]),
-                "ctrl-left with application_cursor_keys={application_cursor_keys}",
-            );
+    fn modified_arrow_home_end_ignores_application_cursor_keys_either_way() {
+        let cases: &[(&str, Modifiers, &[u8])] = &[
+            ("left", modifiers(true, false, false, false, false), b"\x1b[1;5D"),
+            ("home", modifiers(true, false, false, false, false), b"\x1b[1;5H"),
+            ("end", modifiers(true, false, false, false, false), b"\x1b[1;5F"),
+        ];
+        for (key, held, expected) in cases {
+            for application_cursor_keys in [true, false] {
+                let actual = key_to_bytes(key, None, *held, application_cursor_keys);
+                assert_eq!(
+                    actual.as_deref(),
+                    Some(*expected),
+                    "ctrl-{key} with application_cursor_keys={application_cursor_keys}",
+                );
+            }
         }
     }
 

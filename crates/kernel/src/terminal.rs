@@ -231,7 +231,19 @@ impl Terminal {
         let rows = all_rows(&snapshot, &palette)?;
         let cursor = read_cursor(&snapshot)?;
         let size = self.current_size()?;
-        Ok(Screen { rows, cursor, size })
+        // R4's own four input-mode facts are not this task's own job to read (task 03,
+        // "kernel - reading the engine's own input-mode state", does that): every pane
+        // reports all four off, regardless of what its program has actually turned on,
+        // until that task replaces these placeholders with real reads.
+        Ok(Screen {
+            rows,
+            cursor,
+            size,
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+        })
     }
 
     /// The terminal's current size, read fresh from the engine (TASK-1.114;
@@ -330,6 +342,12 @@ impl Terminal {
                 ScreenUpdate::Delta {
                     rows,
                     cursor,
+                    // R4's four facts: placeholders here too, for the same reason `screen`
+                    // (above) reports them off - task 03's own job.
+                    mouse: None,
+                    bracketed_paste: false,
+                    application_cursor_keys: false,
+                    alternate_screen: false,
                     seq: self.seq,
                 }
             }
@@ -340,6 +358,10 @@ impl Terminal {
                         rows,
                         cursor,
                         size: self.current_size()?,
+                        mouse: None,
+                        bracketed_paste: false,
+                        application_cursor_keys: false,
+                        alternate_screen: false,
                     },
                     seq: self.seq,
                 }

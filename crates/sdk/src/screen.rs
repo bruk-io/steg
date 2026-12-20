@@ -9,8 +9,8 @@
 //! "whichever task" - this is it, R106): every shape an attachment's own
 //! stream carries (the snapshot, and the updates that follow it) derives
 //! `serde`, already allowed in this crate for exactly this (`boundaries.
-//! toml`'s `[steg-sdk]`). `RowId`/`Page` stay undecorated here - scrollback
-//! paging is TASK-1.115's own.
+//! toml`'s `[steg-sdk]`). `RowId`/`Page` now derive it too (TASK-1.115,
+//! `pane.page`'s own wire shape).
 
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +143,53 @@ pub struct Cursor {
     pub shape: CursorShape,
 }
 
+/// Which mouse events a pane's program has asked to be told about (R4, R5;
+/// DEC private modes 1000/1002/1003).
+///
+/// Mode 9 (X10, the oldest and least capable) is deliberately left out of
+/// this cut's own enum: no program R12 names (vim, tmux, htop, less) ever
+/// asks for only X10 on its own terminfo-driven `smkx`-class entry into
+/// mouse mode (confirmed against `infocmp`'s own capabilities for each, the
+/// same way R10's module doc confirms `smkx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseTracking {
+    /// Mode 1000: a button press or release only.
+    Normal,
+    /// Mode 1002: [`Normal`](MouseTracking::Normal), plus movement while a
+    /// button is held.
+    Button,
+    /// Mode 1003: every movement, button held or not.
+    Any,
+}
+
+/// How a mouse report a pane's program asked for is encoded on the wire
+/// back to it (R4, R5; DEC private modes 1005/1006/1015).
+///
+/// Mode 1016 (SGR-pixels) is deliberately left out, for the same reason
+/// [`MouseTracking`] leaves out X10: no named program asks for only it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseFormat {
+    /// The original byte-encoded format, limited to coordinates below 223.
+    Normal,
+    /// Mode 1005: coordinates encoded as UTF-8.
+    Utf8,
+    /// Mode 1006: coordinates encoded as decimal text (SGR), with no
+    /// coordinate limit.
+    Sgr,
+    /// Mode 1015: urxvt's own decimal-text encoding.
+    Urxvt,
+}
+
+/// A pane's program's mouse-reporting mode: which events it asked to be
+/// told about, and in which format (R4, R5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseMode {
+    /// Which events are reported.
+    pub tracking: MouseTracking,
+    /// How each report is encoded.
+    pub format: MouseFormat,
+}
+
 /// A terminal's screen: every row, the cursor, and the terminal's size (AC
 /// #1; decision-2 section 3: "Snapshot, as plain data... sequence number,
 /// size, the screen as rows... the cursor" - `size` closes a field
@@ -163,6 +210,11 @@ pub struct Cursor {
 /// caller sharing this terminal's single `changes_since`). Attaching
 /// always reads a fresh `Screen` already, so no caller is ever left
 /// without a size at all.
+///
+/// Also carries the four input-mode facts R4 names (doc-16 R105): a
+/// pane's program can turn any of these on or off at any time, with no
+/// cell changing under it, so each is its own field rather than something
+/// read back out of the cells or the cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     /// The screen's rows, top to bottom.
@@ -172,6 +224,16 @@ pub struct Screen {
     /// The terminal's size in whole cells, read fresh at the moment this
     /// `Screen` was built (doc-14: "the snapshot already carries a size").
     pub size: Size,
+    /// The pane's program's mouse-reporting mode, or `None` when it has
+    /// not turned one on (R4, R5).
+    pub mouse: Option<MouseMode>,
+    /// Whether the pane's program has bracketed paste on (R4, R11).
+    pub bracketed_paste: bool,
+    /// Whether the pane's program has application cursor keys on (R4, R10;
+    /// DECCKM).
+    pub application_cursor_keys: bool,
+    /// Whether the alternate screen is the one currently active (R4).
+    pub alternate_screen: bool,
 }
 
 /// `pane.attach`'s own reply (decision-2 section 3; TASK-1.46's
@@ -208,7 +270,7 @@ pub struct PaneAttached {
 /// Ordered by `epoch` first, then `offset`, so a later epoch always
 /// compares greater regardless of its own offsets, and within one epoch a
 /// caller can tell whether one id is ahead of or behind another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RowId {
     /// Which identity epoch this id belongs to.
     pub epoch: u64,
@@ -267,6 +329,20 @@ pub enum ScreenUpdate {
         rows: Vec<(u16, Row)>,
         /// The cursor, read on every call.
         cursor: Cursor,
+        /// The pane's program's mouse-reporting mode, read on every call
+        /// the same way `cursor` is (R4, R5): a mode can flip with no cell
+        /// changing under it, so a `Delta` with no field of its own would
+        /// leave a client's copy stale the moment that happens.
+        mouse: Option<MouseMode>,
+        /// Whether the pane's program has bracketed paste on, read on
+        /// every call the same way `cursor` is (R4, R11).
+        bracketed_paste: bool,
+        /// Whether the pane's program has application cursor keys on, read
+        /// on every call the same way `cursor` is (R4, R10; DECCKM).
+        application_cursor_keys: bool,
+        /// Whether the alternate screen is the one currently active, read
+        /// on every call the same way `cursor` is (R4).
+        alternate_screen: bool,
         /// The point to hold and give back on the next call.
         seq: u64,
     },
@@ -293,7 +369,7 @@ pub enum ScreenUpdate {
 /// A page of rows fetched by absolute identity (AC #2, #3; decision-2
 /// section 3's "a page request says which rows it wants and the answer
 /// says which rows it got").
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     /// The rows this page actually holds, each with its own id.
     ///
@@ -307,8 +383,8 @@ pub struct Page {
 #[cfg(test)]
 mod tests {
     use super::{
-        CellStyle, Cursor, CursorShape, EndReason, PaneAttached, Rgb, Run, Screen, ScreenUpdate,
-        Underline, Wide,
+        CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode, MouseTracking, Page,
+        PaneAttached, Rgb, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
     };
     use crate::layout::Size;
 
@@ -393,6 +469,10 @@ mod tests {
                 shape: CursorShape::BlockHollow,
             },
             size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
         }
     }
 
@@ -429,7 +509,152 @@ mod tests {
         round_trips(&ScreenUpdate::Delta {
             rows: vec![(0, sample_screen().rows[0].clone()), (2, vec![])],
             cursor: sample_screen().cursor,
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
             seq: 42,
+        });
+    }
+
+    /// `RowId` and `Page` both just gained `Serialize`/`Deserialize` (this
+    /// task's own job) - exercises both derives at once, since `Page::
+    /// rows` is `Vec<(RowId, Row)>`: a non-empty page, several rows,
+    /// several distinct `RowId`s (different `offset`s, and one from a
+    /// different `epoch`, so neither field round-tripping by coincidence
+    /// of both sides defaulting to the same value would pass unnoticed).
+    #[test]
+    fn a_page_with_several_rows_from_different_epochs_round_trips() {
+        round_trips(&Page {
+            rows: vec![
+                (
+                    RowId {
+                        epoch: 0,
+                        offset: 1,
+                    },
+                    vec![Run {
+                        text: "a".to_string(),
+                        style: every_underline_and_wide_style()[0].clone(),
+                    }],
+                ),
+                (
+                    RowId {
+                        epoch: 0,
+                        offset: 2,
+                    },
+                    vec![],
+                ),
+                (
+                    RowId {
+                        epoch: 1,
+                        offset: 0,
+                    },
+                    vec![Run {
+                        text: "b".to_string(),
+                        style: every_underline_and_wide_style()[1].clone(),
+                    }],
+                ),
+            ],
+        });
+    }
+
+    /// `Page::rows` empty is a real, meaningful value (every row asked for
+    /// is gone - the module's own doc), not a placeholder, so it gets its
+    /// own round trip rather than being left to `serde`'s default handling
+    /// of an empty `Vec`.
+    #[test]
+    fn a_page_with_every_row_gone_round_trips() {
+        round_trips(&Page { rows: Vec::new() });
+    }
+
+    /// Exercises every `MouseTracking` variant, so a forgotten
+    /// `#[derive(Serialize, Deserialize)]` fails here rather than only
+    /// being skipped by a narrower test that never reaches it (the same
+    /// reason `every_underline_and_wide_style`, above, exists).
+    #[test]
+    fn every_mouse_tracking_variant_round_trips() {
+        for tracking in [
+            MouseTracking::Normal,
+            MouseTracking::Button,
+            MouseTracking::Any,
+        ] {
+            round_trips(&tracking);
+        }
+    }
+
+    /// Exercises every `MouseFormat` variant, for the same reason
+    /// `every_mouse_tracking_variant_round_trips` does.
+    #[test]
+    fn every_mouse_format_variant_round_trips() {
+        for format in [
+            MouseFormat::Normal,
+            MouseFormat::Utf8,
+            MouseFormat::Sgr,
+            MouseFormat::Urxvt,
+        ] {
+            round_trips(&format);
+        }
+    }
+
+    /// Every `MouseTracking` crossed with every `MouseFormat`, so a
+    /// `MouseMode` that only round-trips for one particular pairing (the
+    /// kind of bug a derive on the outer struct alone would not catch)
+    /// fails here.
+    #[test]
+    fn every_mouse_mode_combination_round_trips() {
+        for tracking in [
+            MouseTracking::Normal,
+            MouseTracking::Button,
+            MouseTracking::Any,
+        ] {
+            for format in [
+                MouseFormat::Normal,
+                MouseFormat::Utf8,
+                MouseFormat::Sgr,
+                MouseFormat::Urxvt,
+            ] {
+                round_trips(&MouseMode { tracking, format });
+            }
+        }
+    }
+
+    /// `a_screen_with_every_cell_style_round_trips` only ever sees the four
+    /// input-mode facts at their off value (`sample_screen`'s own
+    /// default) - this is the same `Screen`, but with every one of them
+    /// turned on, so a field that happens to round-trip correctly only
+    /// when `false`/`None` (the common bug for a newly added `bool` whose
+    /// `Deserialize` impl is otherwise untested at `true`) fails here.
+    #[test]
+    fn a_screen_with_every_input_mode_fact_on_round_trips() {
+        round_trips(&Screen {
+            mouse: Some(MouseMode {
+                tracking: MouseTracking::Any,
+                format: MouseFormat::Sgr,
+            }),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            ..sample_screen()
+        });
+    }
+
+    /// The `Delta` sibling of `a_screen_with_every_input_mode_fact_on_round_trips`:
+    /// `Delta` carries its own copies of the four fields (module doc,
+    /// "not only to `Full`"), so this is its own test, not implied by the
+    /// `Screen`-level one above.
+    #[test]
+    fn screen_update_delta_with_every_input_mode_fact_on_round_trips() {
+        round_trips(&ScreenUpdate::Delta {
+            rows: vec![(0, sample_screen().rows[0].clone())],
+            cursor: sample_screen().cursor,
+            mouse: Some(MouseMode {
+                tracking: MouseTracking::Button,
+                format: MouseFormat::Utf8,
+            }),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            seq: 43,
         });
     }
 

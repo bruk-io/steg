@@ -3,10 +3,12 @@ use std::collections::HashSet;
 use super::description;
 use crate::description::shapes::Role;
 
-/// doc-2 section 8's table, as `(noun, verb)` pairs — the list this
-/// module is checked against. `version` and `completion` are not API
-/// methods (doc-2 section 2) and are not here.
-fn doc_2_section_8() -> Vec<(&'static str, &'static str)> {
+/// doc-2 section 8's table, as `(noun, verb)` pairs, plus `pane.page`
+/// (TASK-1.115: the description gains it ahead of the spec document - see
+/// this task's own pull request) - the list this module is checked
+/// against. `version` and `completion` are not API methods (doc-2 section
+/// 2) and are not here.
+fn doc_2_section_8_plus_pane_page() -> Vec<(&'static str, &'static str)> {
     vec![
         ("session", "list"),
         ("session", "show"),
@@ -37,6 +39,7 @@ fn doc_2_section_8() -> Vec<(&'static str, &'static str)> {
         ("pane", "swap"),
         ("pane", "send"),
         ("pane", "capture"),
+        ("pane", "page"),
         ("pane", "wait"),
         ("pane", "attach"),
         ("pane", "detach"),
@@ -56,13 +59,20 @@ fn doc_2_section_8() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// doc-2 section 8 itself still lists 45 methods; TASK-1.115 adds
+/// `pane.page` to the description as a 46th, ahead of the spec document
+/// (see this task's own pull request) - so this checks the description
+/// against `doc_2_section_8_plus_pane_page()`, not against doc-2's own 45,
+/// and is named for what it actually asserts rather than for doc-2 alone.
 #[test]
-fn the_method_set_is_exactly_doc_2_section_8s_45_pairs() {
+fn the_method_set_is_exactly_doc_2_section_8s_45_pairs_plus_pane_page() {
     let api = description();
     assert_eq!(
         api.methods.len(),
-        45,
-        "doc-2 section 8 lists 45 methods (TASK-1.114 added tab.declare-size)"
+        46,
+        "doc-2 section 8 lists 45 methods; TASK-1.115 adds pane.page to the description as a \
+         46th (doc-2's own spec document is not updated by this task - see its own pull \
+         request)"
     );
 
     let described: HashSet<(String, String)> = api
@@ -72,7 +82,7 @@ fn the_method_set_is_exactly_doc_2_section_8s_45_pairs() {
         .collect();
     assert_eq!(described.len(), api.methods.len(), "no duplicate method");
 
-    let expected: HashSet<(String, String)> = doc_2_section_8()
+    let expected: HashSet<(String, String)> = doc_2_section_8_plus_pane_page()
         .into_iter()
         .map(|(noun, verb)| (noun.to_string(), verb.to_string()))
         .collect();
@@ -374,7 +384,7 @@ fn only_event_watch_and_pane_attach_have_anything_following_their_reply() {
 fn every_nested_reply_and_stream_item_names_a_real_sdk_type() {
     use crate::description::shapes::{Follows, Returns};
 
-    const KNOWN_NESTED_TYPES: &[&str] = &["TreeSnapshot", "PaneAttached", "ScreenUpdate"];
+    const KNOWN_NESTED_TYPES: &[&str] = &["TreeSnapshot", "PaneAttached", "ScreenUpdate", "Page"];
 
     fn assert_known(of: &str, dotted: &str) {
         assert!(
@@ -434,6 +444,10 @@ fn pane_attachs_stream_id_field_names_a_real_field_of_its_own_reply() {
                 shape: crate::screen::CursorShape::Block,
             },
             size: crate::layout::Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
         },
     };
     let value = serde_json::to_value(&sample).unwrap();
@@ -467,6 +481,8 @@ fn pane_wait_for_is_exactly_the_one_value_doc_2_section_8_gives_it() {
 /// description") gives it a default, and `value` is `ValueKind::Target`
 /// for a session/tab/pane/client path and `ValueKind::Text` for the
 /// two whose target is a bare method name (`api show`/`api call`).
+/// Plus `pane.page` (TASK-1.115), not yet in doc-2's own column - the
+/// same departure `doc_2_section_8_plus_pane_page` names.
 fn doc_2_section_8_targets() -> Vec<(
     &'static str,
     Option<(bool, crate::description::shapes::ValueKind)>,
@@ -503,6 +519,7 @@ fn doc_2_section_8_targets() -> Vec<(
         ("pane.swap", Some((false, ValueKind::Target))),
         ("pane.send", Some((false, ValueKind::Target))),
         ("pane.capture", Some((false, ValueKind::Target))),
+        ("pane.page", Some((false, ValueKind::Target))),
         ("pane.wait", Some((false, ValueKind::Target))),
         ("server.show", None),
         ("server.start", None),

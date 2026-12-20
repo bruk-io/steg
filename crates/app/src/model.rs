@@ -219,6 +219,14 @@ mod tests {
             rows,
             cursor: cursor(),
             size,
+            // R4's four input-mode facts: off for every test in this module, which is about
+            // row/cursor/size tracking, not these - not this crate's own job to compute a real
+            // value for them either (task.md: "every pane reports all four modes off ...
+            // until Task 03 ... and later app tasks replace the two app-side placeholders").
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
         }
     }
 
@@ -281,6 +289,10 @@ mod tests {
         model.apply(ScreenUpdate::Delta {
             rows: vec![(1, row(vec![narrow_run("BBBBB")]))],
             cursor: cursor(),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
             seq: 1,
         });
         assert_eq!(model.rows()[0], row(vec![narrow_run("aaaaa")]));
@@ -308,6 +320,10 @@ mod tests {
         model.apply(ScreenUpdate::Delta {
             rows: Vec::new(),
             cursor: moved,
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
             seq: 1,
         });
         assert_eq!(model.cursor(), moved);

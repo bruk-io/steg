@@ -28,6 +28,7 @@ pub(super) fn target_of_kind(value: ValueKind, required: bool, summary: &str) ->
         value,
         required,
         summary: summary.into(),
+        off_summary: None,
     }
 }
 
@@ -55,6 +56,7 @@ pub(super) fn method_target(summary: &str) -> Param {
         value: ValueKind::Text,
         required: true,
         summary: summary.into(),
+        off_summary: None,
     }
 }
 
@@ -65,6 +67,7 @@ pub(super) fn flag(name: &str, value: ValueKind, required: bool, summary: &str) 
         value,
         required,
         summary: summary.into(),
+        off_summary: None,
     }
 }
 
@@ -75,6 +78,7 @@ pub(super) fn switch(name: &str, summary: &str) -> Param {
         value: ValueKind::Boolean,
         required: false,
         summary: summary.into(),
+        off_summary: None,
     }
 }
 
@@ -85,6 +89,7 @@ pub(super) fn program() -> Param {
         value: ValueKind::Argv,
         required: false,
         summary: "The program to run, and its arguments. Defaults to the login shell".into(),
+        off_summary: None,
     }
 }
 

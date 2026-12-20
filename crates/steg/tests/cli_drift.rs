@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use clap::Command;
 use serde_json::json;
 use steg::cli::{NON_METHOD_COMMANDS, build, extract_params};
-use steg_sdk::{Description, description};
+use steg_sdk::{Description, Role, description};
 
 type Pair = (String, String);
 
@@ -161,4 +161,76 @@ fn a_switch_given_neither_way_is_absent_from_params() {
         !params.contains_key("label"),
         "a property left out must stay absent, not default to a value (doc-2 section 3)"
     );
+}
+
+/// R6: `--no-<flag>`'s own help text must describe what turning the
+/// switch off does, not repeat the `--<flag>` side's sentence
+/// (`steg pane close --help`'s `--no-force` line did exactly that before
+/// this fix). Every `Role::Switch` param in the whole generated tree is
+/// checked: first, that this build's own description sets `off_summary`
+/// on it at all (a new switch with none would otherwise silently fall
+/// back to `add_switch`'s older-server compatibility path and pass this
+/// test for the wrong reason); then that the two help texts actually
+/// differ.
+#[test]
+fn a_switchs_off_help_describes_what_turning_it_off_does() {
+    let api = description();
+    let tree = build(&api);
+
+    for method in &api.methods {
+        for param in method.params.iter().filter(|p| p.role == Role::Switch) {
+            assert!(
+                param.off_summary.is_some(),
+                "{}.{}'s --{} has no off_summary of its own; every switch this build's own \
+                 description declares must set one (R6) - add_switch's fallback to the \
+                 on-flag's summary is for a description from an older server, not for a \
+                 switch declared here",
+                method.name.noun,
+                method.name.verb,
+                param.flag()
+            );
+
+            let noun_command = tree
+                .find_subcommand(&method.name.noun)
+                .unwrap_or_else(|| panic!("no {} subcommand", method.name.noun));
+            let verb_command = noun_command
+                .find_subcommand(&method.name.verb)
+                .unwrap_or_else(|| {
+                    panic!("no {}.{} subcommand", method.name.noun, method.name.verb)
+                });
+
+            let on_id = param.name.as_str();
+            let off_id = format!("{on_id}__no");
+            let on_help = verb_command
+                .get_arguments()
+                .find(|a| a.get_id().as_str() == on_id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {on_id} arg on {}.{}",
+                        method.name.noun, method.name.verb
+                    )
+                })
+                .get_help();
+            let off_help = verb_command
+                .get_arguments()
+                .find(|a| a.get_id().as_str() == off_id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {off_id} arg on {}.{}",
+                        method.name.noun, method.name.verb
+                    )
+                })
+                .get_help();
+
+            assert_ne!(
+                on_help,
+                off_help,
+                "{}.{}'s --{} and --{} must not share the same help text",
+                method.name.noun,
+                method.name.verb,
+                param.flag(),
+                param.negated_flag()
+            );
+        }
+    }
 }

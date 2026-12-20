@@ -299,7 +299,7 @@ impl AppWindow {
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
             ClientEvent::Update(update) => {
-                if let Phase::Attached(state) = &self.phase {
+                if let Phase::Attached(state) = &mut self.phase {
                     state.model.borrow_mut().apply(update);
                     // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
                     // `oldest_row`/`alternate_screen` on every update - this is the one
@@ -314,6 +314,11 @@ impl AppWindow {
                         model_ref.alternate_screen(),
                     );
                     drop(model_ref);
+                    // Round 2's own item 2: a screen update is one of the events that can
+                    // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
+                    // advancing past the anchor), so it is re-driven here too, not only
+                    // after a scroll.
+                    drive_fetch(state);
                     cx.notify();
                 }
                 false
@@ -349,15 +354,20 @@ impl AppWindow {
             }
             // Folds the reply into `Scrollback` (success or refusal either way clears
             // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
-            // repaints - a further fetch, if the anchor is still near the edge of what
-            // landed, is `on_scroll`'s own job the next time it runs (`Scrollback::
-            // fetch_decision`), not this handler's.
+            // repaints. A landed, successful reply is one of round 2's own re-drive
+            // events (item 2): if the wanted anchor still needs more, the next request
+            // goes out at once, rather than waiting for a further scroll. A refusal is
+            // not re-driven here - `fail_fetch` leaves nothing about this struct's state
+            // changed, so an immediate re-drive would recompute and reissue the identical
+            // request on every refusal, forever; the next scroll or screen update already
+            // re-drives it once something has actually changed.
             ClientEvent::Page(result) => {
                 if let Phase::Attached(state) = &mut self.phase {
                     match result {
                         Ok(page) => {
                             let visible_rows = visible_rows_for(state);
                             state.scrollback.borrow_mut().apply_page(page, visible_rows);
+                            drive_fetch(state);
                         }
                         Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
                     }
@@ -575,21 +585,47 @@ impl AppWindow {
             .scrollback
             .borrow_mut()
             .scroll_by(whole_rows, top_row, oldest_row);
-        if state.ended.is_none() {
-            let visible_rows = visible_rows_for(state);
-            let decision =
-                state
-                    .scrollback
-                    .borrow()
-                    .fetch_decision(top_row, oldest_row, visible_rows);
-            if let Some((first, max_rows)) = decision {
-                state.scrollback.borrow_mut().begin_fetch(first, max_rows);
-                Scrollback::request_page(&mut state.writer, first, max_rows);
-            }
-        }
+        // Round 2's own item 2: a scroll is one of the events that can change `fetch_
+        // decision`'s own answer - re-driven through the same shared helper every other
+        // such event goes through, not inlined here any more.
+        drive_fetch(state);
         if moved {
             cx.notify();
         }
+    }
+}
+
+/// Re-drives [`Scrollback::fetch_decision`] and issues the request it returns, if any -
+/// the one place every event that can change the answer (a scroll, a landed reply, a
+/// screen update) goes through (round 2's own item 2, answering the second review round's
+/// Important finding: `fetch_decision` used to be driven from `on_scroll` alone, so a
+/// tick the one-at-a-time guard refused was never revisited once the gesture itself
+/// stopped). A no-op once the pane has ended (TASK-1.129) - the same guard `on_scroll`'s
+/// own fetch always had, stated once here instead of at every call site now that this is
+/// called from more than one. The first review round's own verified invariant ("`in_
+/// flight` can't strand a later fetch" - `ClientEvent::Ended` keeps `Scrollback` alive,
+/// but all fetching gates on `ended.is_none()`) still holds with this centralised: a
+/// `Page` reply for a request issued just before `Ended` still lands and is still applied
+/// (`handle_client_event`'s own `Page` arm calls `apply_page` unconditionally), but this
+/// function's own early return means `Writer::request_page` is never even attempted
+/// afterwards - `Writer::disarm`'s own no-op-on-every-later-send behaviour is never
+/// exercised through this path at all, not merely harmless if it were.
+fn drive_fetch(state: &mut AttachedState) {
+    if state.ended.is_some() {
+        return;
+    }
+    let (top_row, oldest_row) = {
+        let model_ref = state.model.borrow();
+        (model_ref.top_row(), model_ref.oldest_row())
+    };
+    let visible_rows = visible_rows_for(state);
+    let decision = state
+        .scrollback
+        .borrow()
+        .fetch_decision(top_row, oldest_row, visible_rows);
+    if let Some((first, max_rows)) = decision {
+        state.scrollback.borrow_mut().begin_fetch(first, max_rows);
+        Scrollback::request_page(&mut state.writer, first, max_rows);
     }
 }
 

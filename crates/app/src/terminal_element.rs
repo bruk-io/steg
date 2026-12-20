@@ -175,7 +175,13 @@ pub fn terminal(
                     viewport_rows,
                 );
                 paint_grid(&rows, &metrics, &theme, &row_cache, bounds, window, cx);
-                if !scrollback_ref.is_scrolled() {
+                // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
+                // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
+                // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
+                // doc), nowhere near the per-frame row-cloning item 7 exists to avoid, so
+                // this keeps the two calls independent and simple rather than threading a
+                // shared result through for one saved lookup.
+                if !scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows) {
                     paint_cursor(
                         &model_ref,
                         &metrics,

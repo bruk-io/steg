@@ -71,6 +71,47 @@
 //! Held rows are not dropped by this alone - an excursion with no epoch change keeps every
 //! id valid - only the anchor returns, exactly [`Scrollback::reset`] already does for a key
 //! or a paste (item 10).
+//!
+//! ## Round 2: the view could go blank, and fetching had exactly one driver
+//!
+//! The second review round found that `self.anchor` moving past the edge of what is held
+//! or in flight - the very first scroll of any session, or a fast gesture outrunning one
+//! round trip, or the gap a short reply leaves - drew nothing at all, because `Scrollback::
+//! fetch_decision` was only ever called from `on_scroll`: a tick it refused (the
+//! one-at-a-time guard) was never revisited once the gesture itself stopped.
+//!
+//! **What is drawn is clamped to what can actually be drawn** (item 1): `self.anchor` is
+//! where the person *asked* to be - the "wanted" row, unchanged by this round, still
+//! clamped only to `oldest_row`/`top_row` ([`Scrollback::scroll_by`]). [`Scrollback::
+//! rows_to_draw`] and [`Scrollback::is_scrolled`] instead draw from [`Scrollback::
+//! drawn_anchor`]: the wanted row if it is held, else the nearest held row whose own
+//! contiguous run still fills the viewport ([`Scrollback::candidate_run_len`] - never a
+//! one- or two-row orphan with the live screen's own full screenful suppressed behind it),
+//! else the live screen itself. The view is never blank, and the cursor shows exactly when
+//! what is drawn really is the live screen (`is_scrolled`'s own new parameters) - the
+//! drawn position catches up to the wanted one as rows arrive, with no further input,
+//! because of item 2.
+//!
+//! **Fetching is re-driven after every event that can change its answer, not only a
+//! scroll** (item 2): `window.rs`'s own `drive_fetch` calls `fetch_decision` again after
+//! `observe_screen` (a screen update, an epoch change, `oldest_row` advancing) and after a
+//! landed reply (`apply_page`), never only from `on_scroll`. A tick the one-at-a-time
+//! guard refused is no longer stranded until the next wheel tick happens to retry; the
+//! very next event that could change the answer re-asks it. Still never more than one
+//! request outstanding, and an empty reply still ends fetching in that direction for the
+//! epoch, exactly as before.
+//!
+//! **Fetching ahead by a margin** (item 3) is unchanged from round 1: [`request_size`]
+//! already asks for more than the exact viewport needs, within [`MAX_PAGE_ROWS`], so a
+//! steady scroll rarely reaches the edge of what is held between one re-drive and the
+//! next.
+//!
+//! **A reply that adds nothing new is treated like an empty one** (item 4), guarding
+//! against the request loop re-driving on every event could otherwise risk: `apply_page`
+//! compares `self.rows.len()` before and after inserting a non-empty reply's own rows - no
+//! growth means every row it carried was already held, so recomputing the identical
+//! request from this struct's own extremes would ask for it again forever. Remembered the
+//! same way a genuinely empty, floor-reached reply already is ([`Scrollback::last_empty`]).
 
 use std::collections::BTreeMap;
 
@@ -245,12 +286,23 @@ impl Scrollback {
         }
     }
 
-    /// Whether the viewport is following the live screen (`false`) or holding still at a
-    /// particular row (`true`) - `window.rs`'s own `scrolled` flag, and the one thing
-    /// `terminal_element::terminal` needs to know to decide whether the live cursor's own
-    /// `(x, y)` still means anything.
-    pub(crate) fn is_scrolled(&self) -> bool {
-        self.anchor != Anchor::Live
+    /// Whether the viewport is actually *drawing* the live screen (`false`) or something
+    /// else (`true`) - `window.rs`'s own `scrolled` flag, and the one thing `terminal_
+    /// element::terminal` needs to know to decide whether the live cursor's own `(x, y)`
+    /// still means anything. Answers from [`Scrollback::drawn_anchor`], not the wanted
+    /// `self.anchor` directly (round 2's own fix): while the wanted row is not yet held -
+    /// the very first scroll of a session, say - what is actually drawn is the live screen
+    /// itself (`drawn_anchor`'s own fallback), and the content shown really is the live
+    /// screen then, so the cursor belongs on it; suppressing it from the wanted anchor
+    /// alone would hide it over content that is not scrolled back at all.
+    pub(crate) fn is_scrolled(&self, top_row: RowId, visible_rows: u16) -> bool {
+        let Anchor::At(wanted) = self.anchor else {
+            return false;
+        };
+        if wanted.epoch != top_row.epoch {
+            return false;
+        }
+        self.drawn_anchor(wanted, top_row, visible_rows) != top_row
     }
 
     /// Returns the viewport to the live screen (R3: "typing a key or pasting returns the
@@ -363,6 +415,15 @@ impl Scrollback {
     /// was already held above them - would never be revisited: nothing about the held
     /// range's own minimum or maximum alone reveals that a hole was left in the middle of
     /// what looks, from the outside, like one contiguous backward extension.
+    ///
+    /// A non-empty reply that inserts nothing new at all (round 2, item 4: every row it
+    /// carried was already held) is treated the same as a genuinely empty, floor-reached
+    /// reply - remembered in [`Scrollback::last_empty`], with no continuation offered -
+    /// rather than left to recompute the identical request from this struct's own
+    /// extremes, which would ask for it again forever. Checked by comparing `self.rows`'s
+    /// own length before and after inserting, cheaper than comparing each id by hand and
+    /// exact either way (`BTreeMap::insert` only grows the map for a key it did not
+    /// already have).
     pub(crate) fn apply_page(&mut self, page: Page, visible_rows: u16) {
         let Some(in_flight) = self.in_flight.take() else {
             return;
@@ -381,9 +442,15 @@ impl Scrollback {
             }
             return;
         }
+        let before = self.rows.len();
         let last_received = page.rows.last().map(|(id, _)| *id);
         for (id, row) in page.rows {
             self.rows.insert(id, row);
+        }
+        if self.rows.len() == before {
+            self.last_empty = Some(in_flight.first);
+            self.continuation = None;
+            return;
         }
         self.last_empty = None;
         self.continuation = last_received.and_then(|last| {
@@ -521,42 +588,45 @@ impl Scrollback {
     }
 
     /// Which rows the window should draw right now (module doc): the live screen's own
-    /// rows, unchanged, while following it; otherwise this struct's own held rows, joined
-    /// to `live` by absolute identity - `live[0]` is `top_row` (the caller's own
-    /// guarantee, read off `Model::rows`/`Model::top_row` together), so a row older than
-    /// `top_row` is looked up in `self.rows`, and a row at or after it is read straight out
-    /// of `live` at its own position past `top_row`. Stops, cropping the result short,
-    /// the moment a wanted row is in neither set - a hole, never papered over by drawing
-    /// the wrong content or skipping to a different one (item 2).
+    /// rows, unchanged, while following it; otherwise [`Scrollback::drawn_anchor`]'s own
+    /// row, joined to `live` by absolute identity - `live[0]` is `top_row` (the caller's
+    /// own guarantee, read off `Model::rows`/`Model::top_row` together), so a row older
+    /// than `top_row` is looked up in `self.rows`, and a row at or after it is read
+    /// straight out of `live` at its own position past `top_row`. Stops, cropping the
+    /// result short, the moment a wanted row is in neither set - a hole, never papered
+    /// over by drawing the wrong content or skipping to a different one (item 2); this can
+    /// still happen past `drawn_anchor`'s own starting row (which is never itself a hole,
+    /// round 2's own fix), the same "crops, never pads" rule as always.
     ///
     /// Borrows rather than clones every row's own content (item 7: a `Row` is a `Vec<Run>`,
     /// so cloning the whole visible set every render is a real per-frame allocation);
     /// `terminal_element::terminal`'s own canvas closure is what actually owns the borrows
     /// this returns for long enough to paint from them.
     ///
-    /// Refuses to join when `anchor.epoch` disagrees with `top_row.epoch`, the same as
-    /// following the live screen - defensive, not reachable today: `observe_screen` always
-    /// runs on a fresh `top_row`/`oldest_row` before anything else reads them
-    /// (`window.rs`'s own `ClientEvent::Update` arm), so the anchor and `top_row` already
-    /// agree by the time this is called. Kept anyway, rather than leaning on that call
-    /// order alone - `on_resize` no longer forces every declared size change to end the
-    /// epoch (this task's own rework, review's own forward flag against the earlier cut:
-    /// a real epoch change is detected from `top_row.epoch` directly now, so nothing else
-    /// keeps the two in step by construction if that order were ever disturbed), and
-    /// joining a stale epoch's own ids against a fresh `top_row` would otherwise mean
-    /// nothing at all.
+    /// Refuses to join when the wanted anchor's own epoch disagrees with `top_row.epoch`,
+    /// the same as following the live screen - defensive, not reachable today:
+    /// `observe_screen` always runs on a fresh `top_row`/`oldest_row` before anything else
+    /// reads them (`window.rs`'s own `ClientEvent::Update` arm), so the anchor and
+    /// `top_row` already agree by the time this is called. Kept anyway, rather than
+    /// leaning on that call order alone - `on_resize` no longer forces every declared size
+    /// change to end the epoch (this task's own rework, review's own forward flag against
+    /// the earlier cut: a real epoch change is detected from `top_row.epoch` directly now,
+    /// so nothing else keeps the two in step by construction if that order were ever
+    /// disturbed), and joining a stale epoch's own ids against a fresh `top_row` would
+    /// otherwise mean nothing at all.
     pub(crate) fn rows_to_draw<'a>(
         &'a self,
         top_row: RowId,
         live: &'a [Row],
         visible_rows: u16,
     ) -> Vec<&'a Row> {
-        let Anchor::At(anchor) = self.anchor else {
+        let Anchor::At(wanted) = self.anchor else {
             return live.iter().collect();
         };
-        if anchor.epoch != top_row.epoch {
+        if wanted.epoch != top_row.epoch {
             return live.iter().collect();
         }
+        let anchor = self.drawn_anchor(wanted, top_row, visible_rows);
         let mut out = Vec::with_capacity(usize::from(visible_rows));
         for step in 0..u64::from(visible_rows) {
             let offset = anchor.offset.saturating_add(step);
@@ -581,6 +651,76 @@ impl Scrollback {
             out.push(row);
         }
         out
+    }
+
+    /// Where the viewport actually starts drawing from, given the wanted row (`self.
+    /// anchor`, already confirmed `At` and in the same epoch as `top_row` by both of this
+    /// struct's own callers) and the live screen's own current `top_row` - round 2's own
+    /// item 1 ("split 'where the user asked to be' from 'what is shown'"). In order:
+    ///
+    /// - The wanted row itself, if it is held - the ordinary case once enough has been
+    ///   fetched, found with a single map lookup.
+    /// - Otherwise, the nearest held row *at or after* the wanted one
+    ///   (`BTreeMap::range`, a single `O(log n)` lookup, never a linear walk back from
+    ///   `top_row` - the candidate is found exactly as fast however far back the person
+    ///   scrolled and however little is held), but only if drawing from it would actually
+    ///   fill the viewport: its own contiguous run reaches either `visible_rows` or the
+    ///   live screen itself ([`Scrollback::candidate_run_len`]). A short run - one or two
+    ///   orphan rows before a hole, with the live screen's own full screenful sitting
+    ///   right behind it - is never preferred over just showing the live screen.
+    /// - Otherwise, `top_row`: the live screen itself. Never blank - the fix round 2's own
+    ///   review round found missing: the very first scroll of a session (nothing held at
+    ///   all yet) and a fast gesture or a short reply landing the wanted row in a gap both
+    ///   used to draw nothing here until the next wheel tick happened to retry the fetch;
+    ///   now the view simply shows the live screen until the gap is filled, and moves to
+    ///   the wanted row the moment it is (no further input needed, since item 2 re-drives
+    ///   fetching from every event that could fill it, not only a further scroll).
+    fn drawn_anchor(&self, wanted: RowId, top_row: RowId, visible_rows: u16) -> RowId {
+        if self.rows.contains_key(&wanted) {
+            return wanted;
+        }
+        let candidate = self
+            .rows
+            .range(wanted..)
+            .next()
+            .map(|(id, _)| *id)
+            .filter(|id| id.offset < top_row.offset);
+        match candidate {
+            Some(candidate)
+                if self.candidate_run_len(candidate, top_row, visible_rows) >= visible_rows =>
+            {
+                candidate
+            }
+            _ => top_row,
+        }
+    }
+
+    /// How many rows, starting at `start` and capped at `limit`, are actually drawable
+    /// before either a hole or the live screen takes over seamlessly - [`Scrollback::
+    /// drawn_anchor`]'s own helper. Reaching `top_row` before `limit` counts as the rest
+    /// already being covered (the live screen always has whatever `limit` (`visible_rows`)
+    /// asks for, barring an unusually short pane); a hole short of that stops the count
+    /// right there. Bounded by `limit` itself - realistically tens of rows - never by how
+    /// much history exists behind `start`, which is what keeps [`Scrollback::drawn_anchor`]
+    /// a cheap, bounded check rather than a walk proportional to however far back the
+    /// person scrolled.
+    fn candidate_run_len(&self, start: RowId, top_row: RowId, limit: u16) -> u16 {
+        let mut len: u16 = 0;
+        while len < limit {
+            let offset = start.offset.saturating_add(u64::from(len));
+            if offset >= top_row.offset {
+                return limit;
+            }
+            let id = RowId {
+                epoch: start.epoch,
+                offset,
+            };
+            if !self.rows.contains_key(&id) {
+                break;
+            }
+            len += 1;
+        }
+        len
     }
 
     /// Removes rows over [`MAX_HELD_ROWS`], farthest from the current viewport first
@@ -1035,12 +1175,12 @@ mod tests {
     fn reset_returns_a_moved_anchor_to_live_and_keeps_the_held_rows() {
         let mut scrollback = seeded(5);
         scrollback.scroll_by(3, row_id(0, 1005), row_id(0, 0));
-        assert!(scrollback.is_scrolled());
+        assert!(scrollback.is_scrolled(row_id(0, 1005), 24));
 
         scrollback.reset();
 
         assert!(
-            !scrollback.is_scrolled(),
+            !scrollback.is_scrolled(row_id(0, 1005), 24),
             "R3: a key or a paste returns to the live screen"
         );
         assert_eq!(
@@ -1081,7 +1221,7 @@ mod tests {
         scrollback.observe_screen(row_id(1, 50), row_id(1, 10), false);
 
         assert!(
-            !scrollback.is_scrolled(),
+            !scrollback.is_scrolled(row_id(1, 50), 24),
             "an epoch change returns the view to the live screen"
         );
         assert_eq!(
@@ -1129,7 +1269,7 @@ mod tests {
             "a reply from a retired epoch must never be inserted into the new epoch's map"
         );
         assert!(
-            !scrollback.is_scrolled(),
+            !scrollback.is_scrolled(row_id(1, 50), 24),
             "the epoch change itself already returned this to the live screen"
         );
     }
@@ -1172,7 +1312,7 @@ mod tests {
 
         assert!(changed);
         assert!(
-            !scrollback.is_scrolled(),
+            !scrollback.is_scrolled(row_id(0, 1010), 24),
             "R3: scrolling down past the bottom returns to the live screen, as its own \
              state - not a RowId that merely equals top_row"
         );
@@ -1558,12 +1698,12 @@ mod tests {
     fn entering_the_alternate_screen_returns_the_view_to_live_but_keeps_held_rows() {
         let mut scrollback = seeded(5);
         scrollback.scroll_by(2, row_id(0, 1005), row_id(0, 0));
-        assert!(scrollback.is_scrolled());
+        assert!(scrollback.is_scrolled(row_id(0, 1005), 24));
 
         scrollback.observe_screen(row_id(0, 1005), row_id(0, 0), true);
 
         assert!(
-            !scrollback.is_scrolled(),
+            !scrollback.is_scrolled(row_id(0, 1005), 24),
             "item 9: the alternate screen has no scrollback view of its own"
         );
         assert_eq!(
@@ -1771,5 +1911,430 @@ mod tests {
             ],
             "exactly the 3 held rows plus all 5 live rows - 8 total, never padded to 24"
         );
+    }
+
+    // --- Round 2: the drawn/wanted split, re-driven fetching, and the no-progress guard,
+    // --- the second review round's own Important finding and nit --------------------------
+
+    #[test]
+    fn drawn_anchor_prefers_the_live_screen_over_a_short_orphan_run() {
+        // A candidate can exist without being worth preferring: an isolated two-row
+        // island, with a hole between it and the live screen, is a worse frame than the
+        // live screen's own full view - this is what `Scrollback::candidate_run_len`
+        // exists to catch (a scratch edit that skips this check would instead draw the
+        // two-row island, the negative control posted for this test's own mechanism).
+        let mut scrollback = Scrollback::new();
+        scrollback.observe_screen(row_id(0, 1000), row_id(0, 0), false);
+        scrollback.begin_fetch(row_id(0, 500), 2);
+        scrollback.apply_page(
+            Page {
+                rows: vec![
+                    (row_id(0, 500), sample_row("island 0")),
+                    (row_id(0, 501), sample_row("island 1")),
+                ],
+            },
+            24,
+        );
+        scrollback.scroll_by(600, row_id(0, 1000), row_id(0, 0)); // wanted = 400, below the island
+        assert_eq!(scrollback.anchor_row(), Some(row_id(0, 400)));
+
+        let live = live_rows(24);
+        let drawn = scrollback.rows_to_draw(row_id(0, 1000), &live, 24);
+
+        assert_eq!(
+            drawn,
+            live.iter().collect::<Vec<_>>(),
+            "a two-row orphan, with a hole before reaching the live screen, must not be \
+             preferred over the live screen's own full view"
+        );
+        assert!(
+            !scrollback.is_scrolled(row_id(0, 1000), 24),
+            "what is actually drawn is the live screen"
+        );
+    }
+
+    #[test]
+    fn a_fresh_scrollback_with_nothing_held_draws_live_and_still_owes_a_request() {
+        // The Important finding itself: the very first scroll of a session must not draw
+        // an empty Vec while the fetch it needs is still in flight.
+        let mut scrollback = Scrollback::new();
+        scrollback.observe_screen(row_id(0, 1000), row_id(0, 0), false);
+        scrollback.scroll_by(5, row_id(0, 1000), row_id(0, 0)); // wanted = 995, nothing held
+        assert_eq!(
+            scrollback.anchor_row(),
+            Some(row_id(0, 995)),
+            "control: scrolled"
+        );
+        let live = live_rows(24);
+
+        let drawn = scrollback.rows_to_draw(row_id(0, 1000), &live, 24);
+        assert_eq!(
+            drawn,
+            live.iter().collect::<Vec<_>>(),
+            "the live screen, never an empty Vec, while the wanted row is not yet drawable"
+        );
+        assert!(
+            !scrollback.is_scrolled(row_id(0, 1000), 24),
+            "what is actually drawn is the live screen, so the cursor belongs on it"
+        );
+
+        assert!(
+            scrollback
+                .fetch_decision(row_id(0, 1000), row_id(0, 0), 24)
+                .is_some(),
+            "a request to fill the wanted row is still owed"
+        );
+    }
+
+    #[test]
+    fn applying_the_owed_reply_moves_the_drawn_view_to_the_wanted_anchor_with_no_further_scroll() {
+        let mut scrollback = Scrollback::new();
+        scrollback.observe_screen(row_id(0, 1000), row_id(0, 0), false);
+        scrollback.scroll_by(5, row_id(0, 1000), row_id(0, 0)); // wanted = 995
+        let wanted = scrollback.anchor_row().expect("scrolled");
+        let (first, count) = scrollback
+            .fetch_decision(row_id(0, 1000), row_id(0, 0), 24)
+            .expect("a request is owed");
+        scrollback.begin_fetch(first, count);
+
+        let reply = Page {
+            rows: (0..u64::from(count))
+                .map(|index| {
+                    (
+                        row_id(0, first.offset + index),
+                        sample_row(&format!("fetched {index}")),
+                    )
+                })
+                .collect(),
+        };
+        scrollback.apply_page(reply, 24);
+
+        assert_eq!(
+            scrollback.anchor_row(),
+            Some(wanted),
+            "no further scroll happened - the wanted row itself is unchanged"
+        );
+        let live = live_rows(24);
+        let drawn = scrollback.rows_to_draw(row_id(0, 1000), &live, 24);
+        let wanted_index = wanted.offset - first.offset;
+        assert_eq!(
+            drawn[0],
+            &sample_row(&format!("fetched {wanted_index}")),
+            "the drawn view moved to exactly the wanted row, not merely to somewhere drawable"
+        );
+    }
+
+    #[test]
+    fn a_fast_gesture_far_past_one_page_stays_non_empty_until_the_wanted_anchor_is_drawable() {
+        // The review's own "momentum gesture" scenario: the anchor moves far in one jump
+        // (as a fast gesture's own many wheel ticks would, faster than any one round trip),
+        // then fetching is driven in a loop the way `window.rs`'s own `drive_fetch` now is
+        // after every event - never only after a further scroll - checking at every single
+        // step that the drawn view is never empty.
+        let mut scrollback = Scrollback::new();
+        scrollback.observe_screen(row_id(0, 600), row_id(0, 0), false);
+        scrollback.scroll_by(500, row_id(0, 600), row_id(0, 0)); // wanted = 100, far back
+        assert_eq!(scrollback.anchor_row(), Some(row_id(0, 100)));
+        let live = live_rows(24);
+
+        for step in 0..20 {
+            let drawn = scrollback.rows_to_draw(row_id(0, 600), &live, 24);
+            assert!(
+                !drawn.is_empty(),
+                "step {step}: the view must never be empty"
+            );
+
+            let Some((first, count)) = scrollback.fetch_decision(row_id(0, 600), row_id(0, 0), 24)
+            else {
+                break;
+            };
+            scrollback.begin_fetch(first, count);
+            let reply = Page {
+                rows: (0..u64::from(count))
+                    .map(|index| {
+                        let offset = first.offset + index;
+                        (row_id(0, offset), sample_row(&format!("fetched {offset}")))
+                    })
+                    .collect(),
+            };
+            scrollback.apply_page(reply, 24);
+        }
+
+        assert_eq!(
+            scrollback.fetch_decision(row_id(0, 600), row_id(0, 0), 24),
+            None,
+            "fully caught up - nothing further to fetch"
+        );
+        let drawn = scrollback.rows_to_draw(row_id(0, 600), &live, 24);
+        assert_eq!(
+            drawn[0],
+            &sample_row("fetched 100"),
+            "the drawn view caught up to exactly the wanted row, with no further scroll input"
+        );
+    }
+
+    #[test]
+    fn a_short_replys_own_gap_is_filled_by_the_next_request_with_no_further_scroll_and_the_drawn_view_catches_up()
+     {
+        let mut scrollback = seeded_from(990, 10); // rows 990..999, adjacent to top_row 1000
+        scrollback.observe_screen(row_id(0, 1000), row_id(0, 900), false);
+        scrollback.scroll_by(25, row_id(0, 1000), row_id(0, 900)); // wanted = 975
+        assert_eq!(scrollback.anchor_row(), Some(row_id(0, 975)));
+
+        let (first, count) = scrollback
+            .fetch_decision(row_id(0, 1000), row_id(0, 900), 24)
+            .expect("more is owed, down toward oldest_row");
+        assert_eq!((first, count), (row_id(0, 942), 48), "covers [942, 990)");
+        scrollback.begin_fetch(first, count);
+
+        // Short reply: only 20 of the 48 asked for (942..961) - short of the wanted row
+        // (975), leaving a gap (962..989) strictly between this reply and the row 990
+        // already held.
+        let short_reply = Page {
+            rows: (0..20)
+                .map(|index| {
+                    (
+                        row_id(0, 942 + index),
+                        sample_row(&format!("short {index}")),
+                    )
+                })
+                .collect(),
+        };
+        scrollback.apply_page(short_reply, 24);
+        assert_eq!(
+            scrollback.anchor_row(),
+            Some(row_id(0, 975)),
+            "control: no scroll has happened - the wanted row is unchanged"
+        );
+
+        // Before the gap is filled: the wanted row (975) is not held, but the view is
+        // still not blank - it shows the nearest drawable position, the already-seeded
+        // block starting at 990 (a full screenful, live picking up seamlessly from 1000).
+        let live = live_rows(24);
+        let drawn_before = scrollback.rows_to_draw(row_id(0, 1000), &live, 24);
+        assert_eq!(
+            drawn_before[0],
+            &sample_row("row 0"),
+            "draws from row 990 (seeded_from's own index 0), the nearest drawable position"
+        );
+
+        // The next request, with no further scroll, fills exactly the remaining gap.
+        let continuation = scrollback
+            .fetch_decision(row_id(0, 1000), row_id(0, 900), 24)
+            .expect("the short reply's own gap is still owed");
+        assert_eq!(
+            continuation,
+            (row_id(0, 962), 28),
+            "962..989, exactly the gap"
+        );
+        scrollback.begin_fetch(continuation.0, continuation.1);
+        let fill = Page {
+            rows: (0..28)
+                .map(|index| (row_id(0, 962 + index), sample_row(&format!("fill {index}"))))
+                .collect(),
+        };
+        scrollback.apply_page(fill, 24);
+
+        let drawn_after = scrollback.rows_to_draw(row_id(0, 1000), &live, 24);
+        assert_eq!(
+            drawn_after[0],
+            &sample_row("fill 13"), // 975 - 962
+            "the drawn view caught up to exactly the wanted row, with no further scroll input"
+        );
+    }
+
+    #[test]
+    fn apply_page_with_a_non_empty_reply_that_adds_nothing_new_is_not_asked_for_again() {
+        // Item 4's own guard: a reply that is not empty but inserts nothing new (every row
+        // it carried was already held) must not be reissued identically forever.
+        let mut scrollback = seeded(50); // rows 1000..1049
+        scrollback.scroll_by(50, row_id(0, 1050), row_id(0, 0)); // anchor at 1000
+        let (first, count) = scrollback
+            .fetch_decision(row_id(0, 1050), row_id(0, 0), 24)
+            .expect("more should be requested");
+        scrollback.begin_fetch(first, count);
+
+        // A reply entirely of rows this struct already held - nothing new.
+        let stale_reply = Page {
+            rows: vec![(row_id(0, 1000), sample_row("row 0"))],
+        };
+        scrollback.apply_page(stale_reply, 24);
+
+        assert_eq!(
+            scrollback.fetch_decision(row_id(0, 1050), row_id(0, 0), 24),
+            None,
+            "a reply that made no progress must not be asked for again identically"
+        );
+    }
+
+    #[test]
+    fn property_rows_to_draw_is_never_empty_contiguous_and_one_request_outstanding() {
+        // Deterministic pseudo-random sequence (xorshift32, fixed seed - no external crate
+        // dependency) of scroll/output/prune/epoch/issue/resolve events, checking three
+        // invariants after every single step: the drawn view is never empty while the live
+        // screen has rows (it always does here - `live_rows_at` is never empty), the rows
+        // it returns are contiguous by their own absolute identity (content-encoded as the
+        // offset itself, so this is checked directly rather than assumed), and
+        // `fetch_decision` never offers a second request while one is already outstanding
+        // - "issue" and "resolve" are separate events, so a request can stay outstanding
+        // across several unrelated events before its reply lands, the same way a real
+        // round trip does.
+        fn offset_row(offset: u64) -> Row {
+            sample_row(&offset.to_string())
+        }
+        fn live_rows_at(top_row_offset: u64, count: u16) -> Vec<Row> {
+            (0..u64::from(count))
+                .map(|index| offset_row(top_row_offset + index))
+                .collect()
+        }
+        fn next(state: &mut u32) -> u32 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *state = x;
+            x
+        }
+
+        let mut rng: u32 = 0xC0FF_EE01;
+        let mut scrollback = Scrollback::new();
+        let mut epoch: u64 = 0;
+        let mut top_row_offset: u64 = 2000;
+        let mut oldest_row_offset: u64 = 0;
+        scrollback.observe_screen(
+            row_id(epoch, top_row_offset),
+            row_id(epoch, oldest_row_offset),
+            false,
+        );
+        let mut outstanding: Option<(RowId, u16)> = None;
+
+        for step in 0..400 {
+            match next(&mut rng) % 6 {
+                0 => {
+                    let delta = i64::from(next(&mut rng) % 400) - 200;
+                    scrollback.scroll_by(
+                        delta,
+                        row_id(epoch, top_row_offset),
+                        row_id(epoch, oldest_row_offset),
+                    );
+                }
+                1 => {
+                    top_row_offset += u64::from(next(&mut rng) % 20);
+                    scrollback.observe_screen(
+                        row_id(epoch, top_row_offset),
+                        row_id(epoch, oldest_row_offset),
+                        false,
+                    );
+                }
+                2 => {
+                    let room = top_row_offset.saturating_sub(oldest_row_offset);
+                    oldest_row_offset += u64::from(next(&mut rng) % 10).min(room);
+                    scrollback.observe_screen(
+                        row_id(epoch, top_row_offset),
+                        row_id(epoch, oldest_row_offset),
+                        false,
+                    );
+                }
+                3 => {
+                    epoch += 1;
+                    top_row_offset += 1000;
+                    oldest_row_offset = top_row_offset.saturating_sub(5);
+                    scrollback.observe_screen(
+                        row_id(epoch, top_row_offset),
+                        row_id(epoch, oldest_row_offset),
+                        false,
+                    );
+                    // `outstanding` is deliberately left as it is: `observe_screen` never
+                    // clears `in_flight` on a real epoch change either (module doc) - a
+                    // still-pending `outstanding` here models exactly that, and its own
+                    // "stale" resolution below (case 3) already proves the discard works.
+                }
+                4 => {
+                    let top_row = row_id(epoch, top_row_offset);
+                    let oldest_row = row_id(epoch, oldest_row_offset);
+                    let decision = scrollback.fetch_decision(top_row, oldest_row, 24);
+                    if outstanding.is_some() {
+                        assert!(
+                            decision.is_none(),
+                            "step {step}: offered a request while one was already outstanding"
+                        );
+                    } else if let Some((first, count)) = decision {
+                        scrollback.begin_fetch(first, count);
+                        outstanding = Some((first, count));
+                    }
+                }
+                _ => {
+                    if let Some((first, count)) = outstanding.take() {
+                        match next(&mut rng) % 4 {
+                            0 => {
+                                let reply = Page {
+                                    rows: (0..u64::from(count))
+                                        .map(|index| {
+                                            let offset = first.offset + index;
+                                            (row_id(first.epoch, offset), offset_row(offset))
+                                        })
+                                        .collect(),
+                                };
+                                scrollback.apply_page(reply, 24);
+                            }
+                            1 => {
+                                let short_count = u64::from(count / 2).max(1);
+                                let reply = Page {
+                                    rows: (0..short_count)
+                                        .map(|index| {
+                                            let offset = first.offset + index;
+                                            (row_id(first.epoch, offset), offset_row(offset))
+                                        })
+                                        .collect(),
+                                };
+                                scrollback.apply_page(reply, 24);
+                            }
+                            2 => {
+                                scrollback.apply_page(Page { rows: Vec::new() }, 24);
+                            }
+                            _ => {
+                                epoch += 1;
+                                top_row_offset += 500;
+                                oldest_row_offset = top_row_offset.saturating_sub(5);
+                                scrollback.observe_screen(
+                                    row_id(epoch, top_row_offset),
+                                    row_id(epoch, oldest_row_offset),
+                                    false,
+                                );
+                                scrollback.apply_page(
+                                    Page {
+                                        rows: vec![(first, offset_row(first.offset))],
+                                    },
+                                    24,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let top_row = row_id(epoch, top_row_offset);
+            let live = live_rows_at(top_row_offset, 24);
+            let drawn = scrollback.rows_to_draw(top_row, &live, 24);
+            assert!(
+                !drawn.is_empty(),
+                "step {step}: live always has rows, drawn must not be empty"
+            );
+            let mut previous: Option<u64> = None;
+            for row in &drawn {
+                let offset: u64 = row[0]
+                    .text
+                    .parse()
+                    .expect("rows are content-encoded as their own absolute offset");
+                if let Some(prev) = previous {
+                    assert_eq!(
+                        offset,
+                        prev + 1,
+                        "step {step}: drawn rows must be contiguous by identity"
+                    );
+                }
+                previous = Some(offset);
+            }
+        }
     }
 }

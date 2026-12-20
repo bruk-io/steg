@@ -73,6 +73,22 @@ fn missing_context(kind: &str) -> ApiError {
     ))
 }
 
+/// Refused when a request's `target` was given, but is too short for this
+/// connection's context to complete it (`resolve_tab_str`'s and
+/// `resolve_pane_str`'s own fallbacks, TASK 04 §R7): a target *was* given,
+/// unlike [`missing_context`]'s own case, so the message names it and says
+/// what part of it is missing, rather than saying none was given at all.
+/// Deliberately does not spell out the `/` a full target would use between
+/// its parts: doc-2 section 4's own separator is about to change under a
+/// sibling intent (`names-for-panes-nobody-named`), and a message that
+/// showed one today would read as instructions for a syntax this fix has
+/// no stake in.
+fn incomplete_target(part: &str, kind: &str) -> ApiError {
+    bad_request(format!(
+        "target `{part}` has no {kind}, and this connection has no {kind} context to fall back on"
+    ))
+}
+
 /// Resolves `request`'s `target` as a session, falling back to
 /// `context.default_session` when it is left out.
 pub(crate) fn target_session(
@@ -227,7 +243,7 @@ pub(crate) fn resolve_tab_str(
     let default_session = if segments_exactly(part, 1) {
         context
             .default_session
-            .ok_or_else(|| missing_context("session"))?
+            .ok_or_else(|| incomplete_target(part, "session"))?
     } else {
         context.default_session.unwrap_or(SessionId::from_raw(0))
     };
@@ -250,12 +266,14 @@ pub(crate) fn resolve_pane_str(
     let default_session = if segments_exactly(part, 1) || segments_exactly(part, 2) {
         context
             .default_session
-            .ok_or_else(|| missing_context("session"))?
+            .ok_or_else(|| incomplete_target(part, "session"))?
     } else {
         context.default_session.unwrap_or(SessionId::from_raw(0))
     };
     let default_tab = if segments_exactly(part, 1) {
-        context.default_tab.ok_or_else(|| missing_context("tab"))?
+        context
+            .default_tab
+            .ok_or_else(|| incomplete_target(part, "tab"))?
     } else {
         context.default_tab.unwrap_or(TabId::from_raw(0))
     };
@@ -473,16 +491,33 @@ mod tests {
     }
 
     /// A partial target (just the tab) that omits the session part it
-    /// would need, from a connection with no session context: refused the
-    /// same way as giving no target at all, not "session not found" about
-    /// a number nobody named.
+    /// would need, from a connection with no session context: refused with
+    /// a message naming the target it was given and the part it is
+    /// missing, not the `missing_context` text for "no target given at
+    /// all" (R7) - a target *was* given here.
     #[test]
     fn a_partial_tab_target_omitting_the_session_part_from_context_none_is_bad_request() {
         let (tree, _session, tab, _pane) = tree_with_one_of_each();
         let context = Context::none();
+        let tab_str = tab.to_string();
 
-        let error = resolve_tab_str(&tree, &context, &tab.to_string()).unwrap_err();
+        let error = resolve_tab_str(&tree, &context, &tab_str).unwrap_err();
         assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains(&tab_str),
+            "message should name the target given: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("session"),
+            "message should name the missing part (session): {}",
+            error.message
+        );
+        assert_ne!(
+            error.message,
+            "no target given, and this connection has no session context to fall back on",
+            "a target was given, so this must not be missing_context's own text"
+        );
     }
 
     /// The decision is made from the path's own shape before the kernel
@@ -512,10 +547,47 @@ mod tests {
         );
     }
 
+    /// `resolve_pane_str`'s own *first* fallback - the session check, hit
+    /// by a pane target of one segment (a bare pane id) from a connection
+    /// with no default session at all, before its own tab check (the
+    /// next test below) is ever reached. Review finding on this task's
+    /// own pull request: the sibling pane test (below) sets
+    /// `default_session: Some(session)`, which skips straight past this
+    /// branch to the tab one, leaving this call site - a bare pane id run
+    /// outside any pane, or an explicit `tab/pane` with no session
+    /// context - unproven by either existing test.
+    #[test]
+    fn a_partial_pane_target_omitting_the_session_part_from_context_none_is_bad_request() {
+        let (tree, _session, _tab, pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let pane_str = pane.to_string();
+
+        let error = resolve_pane_str(&tree, &context, &pane_str).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains(&pane_str),
+            "message should name the target given: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("session"),
+            "message should name the missing part (session): {}",
+            error.message
+        );
+        assert_ne!(
+            error.message,
+            "no target given, and this connection has no session context to fall back on",
+            "a target was given, so this must not be missing_context's own text"
+        );
+    }
+
     /// The pane equivalent, omitting both the session and tab parts (a
     /// bare pane id) with a real `default_session` but no `default_tab` -
     /// the session resolves for real, then the tab lookup is the one that
-    /// hits the missing default.
+    /// hits the missing default (`resolve_pane_str`'s own *second*
+    /// fallback). Refused with a message naming the target given and the
+    /// part it is missing ("tab"), not the old "no target given" text
+    /// (R7).
     #[test]
     fn a_partial_pane_target_omitting_the_tab_part_from_context_with_no_tab_is_bad_request() {
         let (tree, session, _tab, pane) = tree_with_one_of_each();
@@ -524,9 +596,62 @@ mod tests {
             default_tab: None,
             default_pane: None,
         };
+        let pane_str = pane.to_string();
 
-        let error = resolve_pane_str(&tree, &context, &pane.to_string()).unwrap_err();
+        let error = resolve_pane_str(&tree, &context, &pane_str).unwrap_err();
         assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains(&pane_str),
+            "message should name the target given: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("tab"),
+            "message should name the missing part (tab): {}",
+            error.message
+        );
+        assert_ne!(
+            error.message,
+            "no target given, and this connection has no tab context to fall back on",
+            "a target was given, so this must not be missing_context's own text"
+        );
+    }
+
+    /// The exact case the intent itself asked to keep (R7, Q5): `pane
+    /// list` given a bare tab identifier, run outside a steg pane (no
+    /// default session), through `target_tab` - the entry point a
+    /// dispatch arm actually calls, not only the lower-level
+    /// `resolve_tab_str`. Gets the new named-part message, not "no target
+    /// given".
+    #[test]
+    fn pane_list_with_a_bare_tab_identifier_and_no_default_session_names_what_is_missing() {
+        let (tree, _session, tab, _pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let tab_str = tab.to_string();
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(tab_str));
+        let request = Request {
+            method: "pane.list".to_string(),
+            params,
+        };
+
+        let error = target_tab(&tree, &context, &request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains(&tab_str),
+            "message should name the target given: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("session"),
+            "message should name the missing part (session): {}",
+            error.message
+        );
+        assert_ne!(
+            error.message,
+            "no target given, and this connection has no session context to fall back on",
+            "a target was given, so this must not be missing_context's own text"
+        );
     }
 
     /// `target_tab`/`target_pane` themselves (not just the lower-level

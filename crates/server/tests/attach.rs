@@ -231,7 +231,7 @@ fn new_pane_running(
 
     // A bare tab id needs this connection's own session context to
     // resolve, which this socket-only connection has none of
-    // (`dispatch/lookup.rs`'s own missing-context refusal, the same gap
+    // (`dispatch/lookup.rs`'s own incomplete-target refusal, the same gap
     // `routing.rs`'s own `tab_list_tab_show_and_pane_list_answer_over_a_
     // real_socket` names) - the full `session/tab` path resolves with no
     // context at all.

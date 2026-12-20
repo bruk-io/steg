@@ -174,6 +174,7 @@ mod tests {
             value,
             required,
             summary: String::new(),
+            off_summary: None,
         }
     }
 

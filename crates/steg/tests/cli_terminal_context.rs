@@ -270,6 +270,47 @@ fn pane_show_with_no_target_outside_a_pane_is_status_2_and_says_so() {
     );
 }
 
+// --- R7 (`closing-an-idle-pane`, task 04): a partial target names what it
+// --- is missing, instead of saying no target was given --------------------
+
+/// The intent's own example: `steg pane list <bare tab id>`, run outside
+/// any pane - no `STEG_SESSION`/`TAB`/`PANE` at all, the nearest honest
+/// equivalent this file's own helpers give for "outside a pane", the same
+/// one the test above uses for AC #2's "no target given at all" case.
+/// Here a target *was* given (the tab id), only its session part is
+/// missing, so the refusal names the tab id and "session" rather than
+/// repeating AC #2's "no target given" text.
+#[test]
+fn pane_list_with_a_bare_tab_identifier_outside_a_pane_names_the_missing_session() {
+    let temp_dir = ScopedTempDir::new();
+    let socket = temp_dir.path("s.sock");
+    let _server_guard = ServerAtSocket(socket.clone());
+
+    let real = new_pane_running(&socket, &["sh", "-c", "sleep 100"]);
+
+    let output = run_steg(&["pane", "list", &real.tab_id], &socket);
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr was {}",
+        stderr_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains(&real.tab_id),
+        "stderr should name the target given: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("session"),
+        "stderr should name the missing part (session): {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("no target given"),
+        "a target was given, so this must not be AC #2's missing-context text: {stderr:?}"
+    );
+}
+
 // --- AC #1's tab and session clauses, and a second look at its pane clause,
 // --- through a hand-set environment -----------------------------------------
 

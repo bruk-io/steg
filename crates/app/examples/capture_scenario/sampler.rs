@@ -26,6 +26,7 @@
 //! and conflict with the wait connection being borrowed for the same call.
 
 use std::cell::Cell;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -134,6 +135,12 @@ const MODEL_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// never a person's own patience.
 const MODEL_CONFIRM_BOUND: Duration = Duration::from_secs(20);
 
+/// How long [`fail_fast_if_server_gone`] waits on one read before giving the model another
+/// chance - short enough that it adds nothing noticeable to [`MODEL_POLL_INTERVAL`]'s own
+/// cadence, long enough to be a real read, not a busy spin: `set_read_timeout` refuses a
+/// zero duration outright (`UnixStream`'s own documented panic-free `Err`, not assumed).
+const CONNECTION_POLL_TIMEOUT: Duration = Duration::from_millis(1);
+
 /// Blocks (bounded, R6) until `drawing`'s own window reports, through [`AppWindow::
 /// last_applied_seq`] (a disclosed, read-only departure from R11 - this task's own pull
 /// request names the reason), that its model has applied an update at or past `target_seq` -
@@ -154,6 +161,16 @@ const MODEL_CONFIRM_BOUND: Duration = Duration::from_secs(20);
 /// checkable fact and the loop can only ever end two ways, confirmed or loudly failed, never
 /// by assuming.
 ///
+/// Each pass also checks `wait_stream` for a clean EOF (`fail_fast_if_server_gone`) - a
+/// re-review finding on this task's own pull request: this loop's own condition
+/// (`AppWindow`'s model) never touches a socket at all, so losing the server mid-wait went
+/// unnoticed here until the full `MODEL_CONFIRM_BOUND` ran out - up to twenty seconds of
+/// this same loop spinning gpui's own executor for a server that was already gone, on every
+/// recipe exit path that left the example process orphaned instead of killing it outright.
+/// This reuses the harness's own existing second connection (`wait.rs`'s own module doc:
+/// proving only that the *server* sent something, never reading or applying it) rather than
+/// adding anything new to read `AppWindow` with.
+///
 /// Advances neither clock (R2): the scenario's own clock and gpui's own dispatcher clock
 /// each advance exactly once, by the caller, strictly after this returns - advancing either
 /// one inside this loop would make the cursor-fade dissolve's own phase depend on how many
@@ -161,10 +178,16 @@ const MODEL_CONFIRM_BOUND: Duration = Duration::from_secs(20);
 /// rules out.
 ///
 /// # Panics
-/// If the model does not report reaching `target_seq` within [`MODEL_CONFIRM_BOUND`] -
-/// names `step` in the message, so a stuck run says which step it stuck on, never merely
-/// that it stuck.
-fn wait_for_model_seq(drawing: &mut Drawing<'_>, target_seq: u64, step: &str) {
+/// If the model does not report reaching `target_seq` within [`MODEL_CONFIRM_BOUND`], or the
+/// harness's own connection closes first - names `step` in the message either way, so a stuck
+/// or abandoned run says which step it was on, never merely that it stuck.
+fn wait_for_model_seq(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    target_seq: u64,
+    step: &str,
+) {
     let deadline = Instant::now() + MODEL_CONFIRM_BOUND;
     loop {
         drawing.cx.run_until_parked();
@@ -172,6 +195,7 @@ fn wait_for_model_seq(drawing: &mut Drawing<'_>, target_seq: u64, step: &str) {
         if current >= target_seq {
             return;
         }
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
         assert!(
             Instant::now() < deadline,
             "{step}: the window's own model never reported applying seq {target_seq} (last \
@@ -179,6 +203,39 @@ fn wait_for_model_seq(drawing: &mut Drawing<'_>, target_seq: u64, step: &str) {
              that might not reflect this step's own effect (R6)"
         );
         std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
+/// A short, non-blocking-in-practice read of `stream` (bounded by
+/// [`CONNECTION_POLL_TIMEOUT`]) to notice this run's own server disappearing out from under
+/// [`wait_for_model_seq`] promptly, instead of only once its full bound runs out (this
+/// function's own caller, above, has the rest of the reasoning). Any bytes actually read are
+/// handed to `connection`, exactly as every other read in this crate does, so nothing this
+/// call happens to pick up is ever lost for a later, real poll of the same connection.
+///
+/// # Panics
+/// If `stream` reports a clean EOF (the server closed it) or any other read error.
+fn fail_fast_if_server_gone(stream: &mut UnixStream, connection: &mut Connection, step: &str) {
+    stream
+        .set_read_timeout(Some(CONNECTION_POLL_TIMEOUT))
+        .expect("set a read timeout");
+    let mut buf = [0_u8; 65536];
+    match stream.read(&mut buf) {
+        Ok(0) => panic!(
+            "{step}: the server closed this run's own harness connection while waiting on \
+             the window's own model - refusing to spin out the rest of \
+             {MODEL_CONFIRM_BOUND:?} waiting on a server that is already gone (R3, R6)"
+        ),
+        Ok(n) => connection.receive(&buf[..n]),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        Err(error) => panic!(
+            "{step}: reading this run's own harness connection while waiting on the window's \
+             own model: {error}"
+        ),
     }
 }
 
@@ -277,7 +334,13 @@ pub fn run(
                 );
                 // The other half of R6 (this task's own review finding): the server having
                 // sent it is not this *window's* own model having applied it.
-                wait_for_model_seq(drawing, target_seq, &format!("step {index} ({key:?})"));
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    target_seq,
+                    &format!("step {index} ({key:?})"),
+                );
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::Key {
@@ -304,6 +367,8 @@ pub fn run(
                 // `seq` at the end of the `Step::Wait` `scenario.rs` requires to follow it.
                 wait_for_model_seq(
                     drawing,
+                    wait_stream,
+                    wait_connection,
                     *last_seq,
                     &format!("step {index} (catching up before a no-output key)"),
                 );
@@ -353,6 +418,8 @@ pub fn run(
                     );
                     wait_for_model_seq(
                         drawing,
+                        wait_stream,
+                        wait_connection,
                         target_seq,
                         &format!("step {index} (typing {ch:?})"),
                     );

@@ -354,6 +354,19 @@ capture-gallery: zig-deps-seeded
 # example's own process on this machine). Never part of `just check` - the same reason
 # `capture-gallery` isn't: `check`'s own `lint` step already compiles and lints the
 # example, not that it runs correctly.
+#
+# Runs the already-built example binary directly as this recipe's own child, never through
+# `cargo run` (a re-review finding on this task's own pull request): `cargo run` spawns the
+# compiled binary as *its own* child, so a signal reaching only `cargo run`'s pid - which is
+# all the previous shape of this recipe's `scenario_pid` ever was - never reaches the binary
+# underneath it, orphaning it; `{{quiet}}`'s own Python wrapper has the identical problem one
+# layer further up for the same reason (it spawns its own command in a fresh session so it
+# can `killpg` on its *own* timeout, which equally means `scenario_pid` was never this
+# wrapper's real child either way). `cargo build --message-format=json-render-diagnostics`
+# below reports the built binary's own path directly, rather than guessing the usual
+# `target/<profile>/examples/<name>` shape by convention (`capture-gallery`'s own
+# `./target/debug/gallery` does guess that shape, for its own differently-named binary target
+# - this recipe does not repeat that here, on request).
 capture-scenario name: zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
@@ -361,25 +374,45 @@ capture-scenario name: zig-deps-seeded
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
     {{quiet}} "build (steg)" -- cargo build -p steg
     export STEG_BINARY="$(pwd)/target/debug/steg"
+    mkdir -p .quiet
+    # Removed first, not merely overwritten: `STEG_VERBOSE=1` (CLAUDE.md's own supported
+    # mode) sends `{{quiet}}` down `run_live` instead, which never writes this log at all -
+    # without this, a verbose run would silently grep a *stale* log a previous, quiet run
+    # left behind, rather than failing with the message right below.
+    rm -f .quiet/build-capture-scenario.log
+    {{quiet}} "build (capture_scenario)" -- cargo build --example capture_scenario -p steg-app --message-format=json-render-diagnostics
+    # `|| true`: under `set -e -o pipefail`, a `var=$(pipeline)` that finds nothing is still
+    # a failing simple command - without this, the script would die right here, silently,
+    # never reaching the explicit, readable error just below.
+    scenario_binary="$(grep '"reason":"compiler-artifact"' .quiet/build-capture-scenario.log 2>/dev/null | grep '"name":"capture_scenario"' | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)" || true
+    if [ -z "$scenario_binary" ] || [ ! -x "$scenario_binary" ]; then
+        echo "error   capture-scenario: could not find capture_scenario's own built executable path in .quiet/build-capture-scenario.log" >&2
+        exit 1
+    fi
     sock_dir="$(mktemp -d)"
     export STEG_SERVER="$sock_dir/s.sock"
-    # Ends this run's own server and removes its socket directory on every exit path - a
-    # failed capture, a failed check inside the example, or this script itself being
-    # killed - never only the happy path (c). Also reaches the scenario process itself if
-    # it is still running: a signal delivered only to this script's own pid, never its
-    # whole process group (a plain `kill -INT <this script's pid>`, as opposed to a
-    # terminal's own Ctrl-C, which signals the whole foreground group), does not reach a
-    # synchronous foreground child at all - checked directly, against this exact script,
-    # before writing this comment: three seconds after such a signal, this script, its
-    # server and the still-running scenario were all unaffected. `trap ... EXIT` alone
-    # does not fix that, because bash never interrupts its own wait for a *synchronous*
-    # foreground command to run a trap - only `trap ... INT`/`TERM` do that, and only for
-    # a child bash is waiting on through the `wait` builtin, not through a bare foreground
-    # statement. Hence `scenario_pid`, below: the scenario runs backgrounded and is waited
-    # on by its own pid, so an incoming trapped signal interrupts that wait immediately.
+    run_log=".quiet/capture-scenario-{{name}}.log"
+    # Ends this run's own server, removes its socket directory, and reaches the scenario
+    # process itself if it is still running - on every exit path (a failed capture, a failed
+    # check inside the example, or this script itself being killed), never only the happy
+    # path. `scenario_pid`, below, is `$scenario_binary`'s own pid directly (no `cargo run`,
+    # no `{{quiet}}`, nothing between this script and it), so a plain `kill` here reaches the
+    # real process, not a wrapper several layers above it that was never going to forward
+    # anything down. `kill`'s own default signal (TERM) is given a bounded two seconds to let
+    # the example unwind its own panic and tear down gpui cleanly; a process that is still
+    # there after that is killed outright (`-KILL`) rather than left running - this is the
+    # one case this recipe prefers over the example's own bounded waits getting a chance to
+    # finish first, since a script being torn down is no longer waiting for anything.
     cleanup() {
         if [ -n "${scenario_pid:-}" ] && kill -0 "$scenario_pid" 2>/dev/null; then
-            kill "$scenario_pid" 2>/dev/null || true
+            kill -TERM "$scenario_pid" 2>/dev/null || true
+            for _ in $(seq 1 20); do
+                kill -0 "$scenario_pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            if kill -0 "$scenario_pid" 2>/dev/null; then
+                kill -KILL "$scenario_pid" 2>/dev/null || true
+            fi
         fi
         "$STEG_BINARY" server stop --force --no-autostart >/dev/null 2>&1 || true
         rm -rf "$sock_dir"
@@ -409,9 +442,23 @@ capture-scenario name: zig-deps-seeded
     # anything depends on it, the same kind of margin `capture-gallery`'s own window-polling
     # loop already takes between attempts.
     sleep 0.5
-    {{quiet}} "capture-scenario ({{name}})" -- cargo run --example capture_scenario -p steg-app -- "{{name}}" &
+    started_at="$(date +%s)"
+    "$scenario_binary" "{{name}}" > "$run_log" 2>&1 &
     scenario_pid=$!
-    wait "$scenario_pid"
+    if wait "$scenario_pid"; then
+        status=0
+    else
+        status=$?
+    fi
+    elapsed=$(( $(date +%s) - started_at ))
+    if [ "$status" -eq 0 ]; then
+        echo "ok      capture-scenario ({{name}}) (${elapsed}s)"
+    else
+        tail -n 60 "$run_log"
+        echo "FAILED  capture-scenario ({{name}}) (exit $status, ${elapsed}s)"
+        echo "full output: $run_log"
+        exit "$status"
+    fi
 
 # which crates this change affects: all, none, or the -p flags `just test` passes to cargo
 show-affected:

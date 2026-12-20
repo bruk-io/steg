@@ -86,6 +86,14 @@ pub fn drain_pending(
     let overall_deadline = Instant::now() + Duration::from_secs(1);
     let mut quiet_since = Instant::now();
     loop {
+        // Checked first, every pass, never only once the `None` arm below is reached (the
+        // same re-review finding `wait_for_pane_output` above now guards against): a run
+        // of `Some(_)` matches in a row must not let this loop outrun its own one-second
+        // bound before the overall deadline is ever consulted.
+        let overall_remaining = overall_deadline.saturating_duration_since(Instant::now());
+        if overall_remaining.is_zero() {
+            return;
+        }
         match connection.poll() {
             Some(Incoming::StreamControl {
                 stream: frame_stream,
@@ -106,10 +114,6 @@ pub fn drain_pending(
             None => {}
         }
         if quiet_since.elapsed() >= QUIET_WINDOW {
-            return;
-        }
-        let overall_remaining = overall_deadline.saturating_duration_since(Instant::now());
-        if overall_remaining.is_zero() {
             return;
         }
         stream
@@ -167,6 +171,18 @@ pub fn wait_for_pane_output(
 ) -> u64 {
     let deadline = Instant::now() + WAIT_BOUND;
     loop {
+        // Checked first, every pass, never only on the `None` arm below (a re-review
+        // finding on this task's own pull request): a real pane produces other,
+        // uninformative traffic of its own (the module doc's own finding, right above),
+        // so a run of `Some(_)` matches in a row must not let this loop outrun
+        // `WAIT_BOUND` before ever reaching the arm that used to be the only place this
+        // was checked.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "no new pane output arrived on stream {wanted_stream} within \
+             {WAIT_BOUND:?} - the scenario is stuck (R3, R6)"
+        );
         match connection.poll() {
             Some(Incoming::StreamControl {
                 stream: frame_stream,
@@ -188,12 +204,6 @@ pub fn wait_for_pane_output(
             }
             Some(_) => {} // some other frame - fine, keep waiting for `wanted_stream`
             None => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(
-                    !remaining.is_zero(),
-                    "no new pane output arrived on stream {wanted_stream} within \
-                     {WAIT_BOUND:?} - the scenario is stuck (R3, R6)"
-                );
                 let read_timeout = interval.min(remaining);
                 stream
                     .set_read_timeout(Some(read_timeout))

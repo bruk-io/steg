@@ -23,13 +23,24 @@
 //! An excursion into the alternate screen and back (what vim, less and
 //! htop do) must leave every primary row's identity exactly as it was
 //! (pull request 133's own review finding, against this task's first
-//! cut): [`Terminal::write`]'s pruning inference and [`Terminal::page`]'s
+//! cut): [`Terminal::write`]'s pruning measurement and [`Terminal::page`]'s
 //! own refusal to serve anything while the alternate screen is active are
-//! both written with that in mind - see [`Terminal::primary_total_rows`]
-//! for why a prune can only ever be inferred from the primary screen's own
-//! `total_rows`, and [`Terminal::page`]'s own doc for why it cannot serve
-//! anything else in between without risking exactly the reuse that review
-//! found. That review's own second round found this file then claiming
+//! both written with that in mind - see [`Terminal::prune_anchor`] for why
+//! a prune can only ever be measured against the primary screen's own page
+//! list, and [`Terminal::page`]'s own doc for why it cannot serve anything
+//! else in between without risking exactly the reuse that review found.
+//!
+//! Pull request 133's own fix left a separate, pre-existing bug named but
+//! not fixed: a single [`Terminal::write`] call that both prunes
+//! scrollback and writes enough further content to regrow `total_rows`
+//! back past that same eviction, before a before/after comparison of
+//! `total_rows` ever happens, could leave the inferred prune count smaller
+//! than the real one. This task ("a-terminal-to-use-every-day/16-exact-
+//! prune-accounting") replaces that inference with a measurement: see
+//! [`Terminal::write`]'s own doc for the mechanism, and [`Terminal::
+//! prune_anchor`] for the type that carries it.
+//!
+//! That review's own second round found this file then claiming
 //! both [`Terminal::top_row`] and [`Terminal::oldest_row`] frozen during
 //! the excursion - true only for the latter, and only when no
 //! column-count-changing resize ends the epoch meanwhile (the review's
@@ -43,11 +54,11 @@
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
 };
-use ghostty_vt::screen::{CellWide, Screen as EngineScreen};
+use ghostty_vt::screen::{CellWide, Screen as EngineScreen, TrackedGridRef};
 use ghostty_vt::style::{
     RgbColor as EngineRgb, Style as EngineStyle, StyleColor, Underline as EngineUnderline,
 };
-use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate};
+use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, PointSpace};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
     CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb, Row, RowId,
@@ -87,42 +98,42 @@ pub struct Terminal {
     /// since there is no way to tell a resize's own pruning from reflow
     /// alone growing or shrinking the row count.
     rows_scrolled_off: u64,
-    /// The primary screen's own `total_rows`, as last observed while the
-    /// primary screen was active, in the current [`epoch`](Terminal::epoch).
-    /// `None` until first observed (construction, or the moment right
-    /// after an epoch-ending resize, whose own fresh floor nothing in the
-    /// new epoch has been compared against yet).
+    /// One row the kernel already knows the identity of, anchored at the
+    /// primary screen's own current bottom-most position every time
+    /// [`Terminal::write`] can address it, and read back afterward to
+    /// measure exactly how many rows a piece pruned - the mechanism
+    /// "a-terminal-to-use-every-day/16-exact-prune-accounting" replaces
+    /// the old before/after `total_rows` inference with. `None` until the
+    /// primary screen has been addressable at least once since the current
+    /// epoch began (construction, or the moment right after an
+    /// epoch-ending resize or a lost anchor, whose own fresh floor nothing
+    /// has been anchored against yet).
     ///
-    /// [`Terminal::write`]'s own pruning inference reads and updates this
-    /// instead of whatever `total_rows` happens to read right now, because
-    /// that reads whichever screen the engine currently has active
-    /// (`ghostty_vt::Terminal::total_rows`'s own doc, "the active screen"),
-    /// and the alternate screen's is always far smaller, since it never
-    /// retains scrollback of its own (confirmed by reading the engine:
-    /// `third_party/ghostty/src/terminal/Terminal.zig`'s own `switchScreen`
-    /// always lazily creates it with `max_scrollback_bytes = 0`, and lines
-    /// 521-526, 2450-2452 say plainly "the alternate screen is
-    /// intentionally unaffected because it never retains scrollback"). A
-    /// read taken while the alternate screen is active says nothing about
-    /// whether the primary screen was pruned, and nothing written while
-    /// the alternate screen is active can touch the primary's own buffer
-    /// at all, confirmed the same way (`ScreenSet`'s own `active` pointer
-    /// is the one thing every write dispatches through), so this field
-    /// simply stays frozen at the primary's last known total for as long
-    /// as the excursion stays within the epoch it began in - exactly the
-    /// right thing to compare against on return, no matter how many
-    /// `write` calls that span covers or whether entering and leaving
-    /// ever share one call with real primary content (found by this
-    /// task's own follow-up: pull request 133, the review that found
-    /// [`Terminal::write`]'s own prune heuristic reusing a live `RowId`
-    /// for different content across such an excursion). A column-count-
-    /// changing resize ends the epoch exactly as it would at any other
-    /// time, even while the alternate screen is active, and resets this
-    /// field to `None` instead of leaving it frozen - see [`Terminal::
-    /// resize`]'s own doc (found by the review's own third round, the
-    /// same unqualified-"whole excursion" shape as the wire-facing
-    /// fields' own docs).
-    primary_total_rows: Option<u64>,
+    /// Stays bound to the primary screen's own page list even while the
+    /// alternate screen is active or becomes active partway through a
+    /// piece, and even across a piece that leaves the alternate screen and
+    /// writes primary content in the same call - confirmed by reading
+    /// `ghostty_vt::screen::TrackedGridRef`'s own doc ("belongs to the
+    /// terminal screen/page-list that was active when it was created or
+    /// last set... even if the terminal has since switched between
+    /// primary and alternate screens") and by a throwaway probe test run
+    /// before this mechanism was built: an anchor set while the primary
+    /// screen was active reported the exact same position before, during
+    /// and after an alternate-screen excursion, including a write made
+    /// while the alternate screen was active. That is what lets
+    /// [`Terminal::reconcile_prune`] run unconditionally, on every piece,
+    /// rather than needing its own freeze - unlike the field this
+    /// replaces, which had to be frozen by hand because a plain
+    /// `total_rows` read could not tell the two screens apart on its own.
+    /// A column-count-changing resize ends the epoch exactly as it would
+    /// at any other time, even while the alternate screen is active, and
+    /// clears this field to `None` instead of leaving a now-meaningless
+    /// anchor in place - see [`Terminal::resize`]'s own doc.
+    ///
+    /// [`Terminal::write`]'s own doc has the full mechanism: the anchor,
+    /// the split bound that keeps it safe to rely on, and the
+    /// epoch-ending fallback for when it is lost anyway.
+    prune_anchor: Option<PruneAnchor>,
     /// Bumped by a column-count-changing resize, which reflows the
     /// primary screen and leaves no row at the position any previously
     /// issued [`RowId`] named - an id from an earlier epoch is always
@@ -170,6 +181,22 @@ pub struct Terminal {
     /// written bytes - so nothing outside `write` needs to drain this
     /// list.
     command_marks: Vec<CommandMark>,
+}
+
+/// [`Terminal::prune_anchor`]'s own payload: the tracked reference, plus
+/// the one anchored row's own absolute identity, fixed the moment it is
+/// set. A row's identity never changes once assigned - only its
+/// *position* does, as pruning above it removes rows and shifts it down -
+/// so `floor` never needs to be read fresh from `anchor` itself; only
+/// `anchor`'s own *position* does, through [`TrackedGridRef::point`].
+#[derive(Debug)]
+struct PruneAnchor {
+    /// Tracks the anchored row across scrolling, pruning and reflow
+    /// (`TrackedGridRef`'s own doc).
+    anchor: TrackedGridRef,
+    /// The anchored row's own absolute identity (`RowId::offset`), as of
+    /// when `anchor` was last set.
+    floor: u64,
 }
 
 /// What [`Terminal::changes_since`] compares against on its next call to
@@ -243,7 +270,7 @@ impl Terminal {
             cwd: None,
             title: String::new(),
             rows_scrolled_off: 0,
-            primary_total_rows: None,
+            prune_anchor: None,
             epoch: 0,
             seq: 0,
             last_reported: None,
@@ -251,61 +278,284 @@ impl Terminal {
         })
     }
 
-    /// Feeds bytes through the engine's VT parser (doc-9 R14, R92).
+    /// Feeds bytes through the engine's VT parser (doc-9 R14, R92),
+    /// measuring exactly how many rows this call pruned from the primary
+    /// screen's own scrollback and folding the exact count into
+    /// [`Terminal::rows_scrolled_off`] - "a-terminal-to-use-every-day/
+    /// 16-exact-prune-accounting", replacing the inference an earlier cut
+    /// made from a before/after `total_rows` comparison taken once per
+    /// call.
     ///
-    /// Drains every event the write produced into this terminal's own
-    /// state (`cwd`, `title`): see [`Terminal::drain_events`]. Also
-    /// updates [`Terminal::rows_scrolled_off`] when this write pruned the
-    /// primary screen's own scrollback (a drop in the primary's own
-    /// `total_rows`, tracked in [`Terminal::primary_total_rows`], never a
-    /// drop in whatever `total_rows` reads right now, which was this
-    /// method's own bug (found reviewing pull request 133's own first cut,
-    /// "a-terminal-to-use-every-day/15-top-row-identity"): `total_rows`
-    /// reads whichever screen is currently active, and the alternate
-    /// screen's own is always far smaller, having no scrollback of its
-    /// own, so switching to it looked exactly like a prune, retiring real
-    /// primary rows that were never touched, and the bump was never undone
-    /// on the way back since `after` was then compared to the *alternate*
-    /// screen's own last total, not the primary's).
+    /// **The bug this replaces.** A single call spanning both a prune and
+    /// enough further content to regrow `total_rows` back past that same
+    /// eviction, before the one before/after comparison ever happened,
+    /// left the inferred count smaller than the real one - found reviewing
+    /// pull request 133, confirmed unrelated to and predating it (`write`
+    /// was byte-for-byte unchanged between `origin/main` and that task's
+    /// first commit). Because [`Terminal::rows_scrolled_off`] accumulates
+    /// rather than recomputes, each mis-count compounded onto the last,
+    /// eventually making a `RowId` resolve to different content - the
+    /// exact thing [`RowId`]'s own invariant forbids. This task closes
+    /// that gap, not merely narrows it: the mechanism below never depends
+    /// on observing the engine's state *during* one atomic operation, only
+    /// on whether an anchored row is still there *after* it, with the
+    /// epoch-ending fallback below as the answer either way - so even one
+    /// VT operation whose own numeric parameter is enormous (Insert Lines
+    /// or Scroll Up with a huge repeat count) completing atomically and
+    /// evicting more than one page at once needs no special case.
     ///
-    /// Confirmed only a real prune for a plain write ever moves the
-    /// primary's own `total_rows` down - never merely because the active
-    /// area grew into unused scrollback space, which is a resize's doing,
-    /// not a write's, and never merely because the alternate screen became
-    /// active or inactive, which this method no longer mistakes for one.
+    /// **The mechanism: measure the prune, don't infer it.** Pruning only
+    /// ever removes rows from the oldest end, so the drop in the position
+    /// of a row anchored at the primary screen's own current bottom - the
+    /// live screen's own newest content, the same row [`Terminal::
+    /// top_row`]'s own formula names - is exactly how many rows a piece
+    /// pruned beneath it, whatever else that piece also wrote above or
+    /// below it. [`Terminal::prune_anchor`] carries that anchor;
+    /// [`Terminal::reanchor`] moves it onto the current bottom before a
+    /// piece, and [`Terminal::reconcile_prune`] reads it back after and
+    /// folds the drop in. One anchor and two reads per piece, not per
+    /// byte - a 64 KiB pty read (`crates/server/src/pane.rs`'s own
+    /// `spawn_relay`) forwarded one byte at a time would put roughly
+    /// 130,000 foreign calls on the output hot path, the same path `cat`
+    /// of a large file runs through; that approach was drafted, then
+    /// rejected for exactly this cost, and is kept only as a test-only
+    /// differential oracle, never called from here.
     ///
-    /// Stays infallible, as before: reading `total_rows` around the write
-    /// is best-effort bookkeeping, not part of this method's contract, so
-    /// an engine error from that secondary read is swallowed rather than
-    /// surfaced here.
+    /// **The split bound: keeping the anchor itself safe to rely on.** A
+    /// piece that writes more new rows than the pane currently keeps can
+    /// prune the anchor itself away before the piece finishes, since
+    /// pruning removes the oldest rows first and the anchor sits at the
+    /// *newest* position before the piece - so [`Terminal::write`] never
+    /// feeds the engine more than [`Terminal::split_bound`] bytes in one
+    /// piece (a piece can add at most one new row per byte of ordinary
+    /// input, the same upper bound the rejected byte-by-byte draft already
+    /// established - kept here only to bound growth, not to decide
+    /// granularity).
+    ///
+    /// **When the anchor is gone anyway: end the epoch, never guess.**
+    /// Whether the split bound was exceeded or for any other reason, this
+    /// does not try to recover an exact count by any other means - see
+    /// [`Terminal::reconcile_prune`].
     pub fn write(&mut self, bytes: &[u8]) {
+        let piece_len = self.split_bound().max(1);
+        for piece in bytes.chunks(piece_len) {
+            self.write_piece(piece);
+        }
+    }
+
+    /// The largest number of bytes [`Terminal::write`] ever feeds the
+    /// engine in one piece - the split bound [`Terminal::write`]'s own doc
+    /// names, chosen so a piece can never add enough new rows to prune
+    /// [`Terminal::prune_anchor`] out from under itself before that same
+    /// piece's own [`Terminal::reconcile_prune`] reads it back.
+    ///
+    /// `scrollback_max_lines` (the pane's own configured R15 limit, read
+    /// back from the engine rather than duplicated in a field here) plus
+    /// the active viewport's own height (`rows()`, which pruning never
+    /// touches) is "the pane's own kept-row capacity" this task's own plan
+    /// names - a row count, with no byte-to-row conversion needed, since a
+    /// piece can add at most one new row per byte of ordinary input. **That
+    /// sum on its own is not a safe bound, found by test, not assumed**:
+    /// fed in one piece against a pane already at the top of its own
+    /// sawtooth (`scrollback_max_lines + rows()` itself, confirmed by
+    /// measuring it directly - `set_scrollback_max_lines`'s own "up to one
+    /// page" slop describes the oscillation *below* this ceiling, not
+    /// above it), a piece this large can require evicting several whole
+    /// pages at once to come back under the cap - enough, at a realistic
+    /// 10,000-line cap with 80-column lines, to prune everything the piece
+    /// found there, anchor included (measured directly: one page there is
+    /// 590 rows, and the catch-up eviction for a full-sum-sized piece
+    /// reaches close to the pane's entire pre-piece content). Halving the
+    /// sum keeps it conservative without computing a page's own row count
+    /// from its byte size at all: at the very top of the sawtooth, a piece
+    /// of exactly half still only forces catching up by roughly half the
+    /// cap's worth, confirmed by test to leave comfortable room (in the
+    /// thousands of rows, at that same configuration) before reaching back
+    /// far enough to prune the anchor.
+    ///
+    /// **That margin holds only while one page is a modest fraction of
+    /// the configured cap** - true of doc-9 R15's own real default
+    /// (10,000 lines; one page measured at 590 rows there, under 6% of
+    /// the cap), weaker at a cap configured well below one page's own row
+    /// count (confirmed by test at a 300-line cap, the property tests'
+    /// own `scrollback_lines`, where one page alone is nearly double the
+    /// cap: `repeated_split_bound_sized_pieces_can_still_lose_the_anchor_
+    /// at_a_tiny_cap`, below, finds exactly that - one piece of this
+    /// bound's own size still survives there too, but repeated ones, the
+    /// cumulative shape the property tests' own "occasional large chunk"
+    /// produces once `Terminal::write`'s own chunking turns it into
+    /// several, eventually cross one page's own threshold and lose it).
+    /// This bound is a throughput optimisation for the common,
+    /// realistically-configured case, not a correctness guarantee on its
+    /// own: the epoch-ending fallback ([`Terminal::reconcile_prune`]) is
+    /// what keeps every configuration correct regardless, by simply firing
+    /// more often at a cap this small - exactly the "drop scrollback
+    /// rather than risk a wrong id" trade this task's own plan accepts
+    /// as the safe floor, not a gap this bound needs to close on its
+    /// own.
+    ///
+    /// Best effort like the rest of this bookkeeping: an engine error
+    /// reading either number reads as `0` for that term, never as a
+    /// reason to fail - the caller's own `.max(1)` keeps a zero-sized
+    /// chunk from panicking `[T]::chunks`, at the cost of feeding the
+    /// engine one byte at a time only in that otherwise-unreachable
+    /// condition.
+    fn split_bound(&self) -> usize {
+        let scrollback_lines = self
+            .engine
+            .scrollback_max_lines()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let rows = self.engine.rows().map(usize::from).unwrap_or(0);
+        (scrollback_lines + rows) / 2
+    }
+
+    /// Feeds one piece - at most [`Terminal::split_bound`] bytes - through
+    /// the engine, then measures exactly how many rows it pruned
+    /// ([`Terminal::write`]'s own doc has the full mechanism).
+    ///
+    /// [`Terminal::reanchor`] runs first, before the piece, only when the
+    /// primary screen is addressable right now: `Point::Screen` always
+    /// resolves against whichever screen is currently active, so there is
+    /// no primary row to anchor while the alternate screen is - nothing
+    /// written then can touch the primary's own buffer at all
+    /// ([`Terminal::prune_anchor`]'s own doc), so skipping this is exactly
+    /// as safe as the short-circuit it replaces. [`Terminal::
+    /// reconcile_prune`] still runs unconditionally afterward, even on a
+    /// piece that skipped re-anchoring: the existing anchor, if any, stays
+    /// bound to the primary screen's own page list regardless of which
+    /// screen is current, so a piece that leaves the alternate screen and
+    /// writes primary content in the same call is still measured exactly,
+    /// against whichever anchor was last set.
+    fn write_piece(&mut self, bytes: &[u8]) {
+        if !self.alternate_screen().unwrap_or(false) {
+            self.reanchor();
+        }
+
         self.engine.vt_write(bytes);
         self.drain_events();
 
-        // Nothing written while the alternate screen is active can touch
-        // the primary's own scrollback (see `primary_total_rows`'s own
-        // doc for how this was confirmed by reading the engine), and
-        // `total_rows` would read the alternate screen's own tiny total
-        // instead, which says nothing about the primary - so leave
-        // `primary_total_rows` exactly as it was and reconcile the next
-        // time (this call or a later one) the primary screen is current
-        // again. An error reading which screen is active is treated the
-        // same as "not the alternate screen": this bookkeeping stays
-        // best-effort, the same as the `total_rows` read below.
-        if self.alternate_screen().unwrap_or(false) {
-            return;
-        }
+        self.reconcile_prune();
+    }
 
-        let Ok(after) = self.engine.total_rows() else {
+    /// Moves [`Terminal::prune_anchor`] onto the primary screen's own
+    /// current bottom-most row - position `total - 1`, absolute identity
+    /// `rows_scrolled_off + (total - 1)`, the same row [`Terminal::
+    /// top_row`]'s own formula already names as the live screen's own
+    /// newest content - right before a piece is fed, so the anchor starts
+    /// each piece as far as possible from the pruning frontier the split
+    /// bound protects against.
+    ///
+    /// Only called from [`Terminal::write_piece`] when the primary screen
+    /// is addressable. Reuses one `TrackedGridRef` across pieces via its
+    /// own [`TrackedGridRef::set`] rather than creating and dropping a
+    /// fresh one every piece - `screen.rs`'s own doc suggests sparing use
+    /// for a long-lived anchor, which a fresh one every piece is not, but
+    /// reusing one this short-lived costs less than repeatedly allocating
+    /// and freeing, confirmed by this task's own throughput measurement
+    /// (reported on this task's own pull request).
+    ///
+    /// Best effort, the same spirit the rest of this bookkeeping already
+    /// has: an engine error reading `total_rows` or moving the anchor
+    /// leaves [`Terminal::prune_anchor`] exactly as it was, to be retried
+    /// on the next piece.
+    fn reanchor(&mut self) {
+        let Ok(total) = self.engine.total_rows() else {
             return;
         };
-        let after = after as u64;
-        if let Some(before) = self.primary_total_rows
-            && after < before
-        {
-            self.rows_scrolled_off += before - after;
+        let total = total as u64;
+        let bottom = total.saturating_sub(1);
+        let point = Point::Screen(PointCoordinate {
+            x: 0,
+            y: u32::try_from(bottom).unwrap_or(u32::MAX),
+        });
+        let floor = self.rows_scrolled_off + bottom;
+
+        match &mut self.prune_anchor {
+            Some(existing) => {
+                if existing.anchor.set(&mut self.engine, point).is_ok() {
+                    existing.floor = floor;
+                }
+            }
+            None => {
+                if let Ok(anchor) = self.engine.track_grid_ref(point) {
+                    self.prune_anchor = Some(PruneAnchor { anchor, floor });
+                }
+            }
         }
-        self.primary_total_rows = Some(after);
+    }
+
+    /// Reads [`Terminal::prune_anchor`] back after a piece and folds
+    /// exactly how many rows moved out from under it into [`Terminal::
+    /// rows_scrolled_off`] - regardless of whatever else the same piece
+    /// also wrote above or below it ([`Terminal::write`]'s own doc).
+    ///
+    /// `Ok(Some(coord))`: the anchored row survived, at `coord.y` - which,
+    /// by the same addressing [`Terminal::page`]/[`Terminal::top_row`]
+    /// already rely on, means `floor - coord.y` rows were pruned beneath
+    /// it during this piece. A result *less* than [`Terminal::
+    /// rows_scrolled_off`]'s own current value is a contradiction, not a
+    /// real count - pruning only ever removes rows from the oldest end,
+    /// so the floor can never retreat; this task's own reading found one
+    /// way it still could, on paper, for the anchored row's own *position*
+    /// to move the other way (Insert Lines or Scroll Up inside a scroll
+    /// region that straddles the anchor) - so this is treated exactly like
+    /// losing the anchor outright, below, never averaged or clamped.
+    ///
+    /// `Ok(None)` or an engine error reading the position: the anchored
+    /// row no longer has a meaningful value, or this method cannot prove
+    /// it does - either way, [`Terminal::end_epoch_losing_the_anchor`]
+    /// ends the epoch rather than guessing.
+    ///
+    /// Runs unconditionally, even on a piece that skipped [`Terminal::
+    /// reanchor`] because the alternate screen was active at its start
+    /// ([`Terminal::write_piece`]'s own doc) - and does nothing when there
+    /// is no anchor at all (nothing has ever been anchored, or the
+    /// previous piece already ended the epoch): with no anchor, nothing
+    /// could have moved since the last time one was set, the same
+    /// reasoning that lets this run unconditionally in the first place.
+    fn reconcile_prune(&mut self) {
+        let Some(PruneAnchor { anchor, floor }) = &self.prune_anchor else {
+            return;
+        };
+        let floor = *floor;
+
+        match anchor.point(PointSpace::Screen) {
+            Ok(Some(coord)) => {
+                let measured = floor.saturating_sub(u64::from(coord.y));
+                if measured < self.rows_scrolled_off {
+                    self.end_epoch_losing_the_anchor();
+                } else {
+                    self.rows_scrolled_off = measured;
+                }
+            }
+            Ok(None) | Err(_) => self.end_epoch_losing_the_anchor(),
+        }
+    }
+
+    /// Ends the current identity epoch exactly the way a column-count-
+    /// changing [`Terminal::resize`] already does: every [`RowId`] issued
+    /// before this point is retired, never remapped, because [`Terminal::
+    /// reconcile_prune`] can no longer tell how many rows were really
+    /// pruned - the one anchor that measured it exactly is gone, or
+    /// reports a position this task's own reasoning says is impossible.
+    /// This drops the client's held scrollback rather than risking a wrong
+    /// one - the safe floor this mechanism relies on, not a last resort to
+    /// avoid.
+    ///
+    /// Best effort for the fresh floor itself, the same as every other
+    /// `total_rows` read in this file: an engine error here leaves
+    /// [`Terminal::rows_scrolled_off`] exactly as it was, already safely
+    /// retired by the epoch bump regardless of what value it holds, since
+    /// [`Terminal::page`]'s own foreign-epoch rule answers every
+    /// pre-epoch id as gone without ever consulting it.
+    fn end_epoch_losing_the_anchor(&mut self) {
+        self.epoch += 1;
+        if let Ok(total) = self.engine.total_rows() {
+            self.rows_scrolled_off = total as u64;
+        }
+        self.prune_anchor = None;
     }
 
     /// Drains whatever `ghostty_vt::Terminal::events` is holding into this
@@ -596,7 +846,7 @@ impl Terminal {
     /// fix's first cut, which found exactly this stated wrongly in this
     /// method's own doc and the sdk's). `total` and `visible` above are
     /// read from the alternate screen, not the primary, and it never
-    /// retains scrollback of its own (`Terminal::primary_total_rows`'s
+    /// retains scrollback of its own (`Terminal::prune_anchor`'s
     /// own doc), so `total == visible` there always - landing this on
     /// [`Terminal::oldest_row`]'s own value for as long as the excursion
     /// stays within the epoch it began in, not on this method's own
@@ -645,7 +895,7 @@ impl Terminal {
     ///   from the current epoch, or an epoch that has since ended; or
     /// - **the alternate screen is active.** Nothing can be read from the
     ///   primary screen while it is - confirmed by reading the engine
-    ///   (`Terminal::primary_total_rows`'s own doc): the active screen is
+    ///   (`Terminal::prune_anchor`'s own doc): the active screen is
     ///   the only one anything addresses, through one shared pointer, so
     ///   serving the alternate screen's own content under an id that
     ///   names a primary row before and after would be exactly the
@@ -783,6 +1033,26 @@ impl Terminal {
     /// reports) on queues one, and it must not wait for a later `write` to
     /// be drained.
     ///
+    /// Clears [`Terminal::prune_anchor`] to `None` before calling into the
+    /// engine at all, whether or not this turns out to be a column-count
+    /// change - found by test, not assumed, and surprising enough to
+    /// record here: a `TrackedGridRef` anchored on a row that has never
+    /// been written to (the live screen's own current bottom is exactly
+    /// that, most of the time - a cursor freshly moved there by `\r\n`,
+    /// with nothing drawn on it yet) measurably corrupts how the *next*
+    /// `resize` redistributes rows between scrollback and the active
+    /// area, for a row-count-only resize every bit as much as a
+    /// column-count-changing one - confirmed by a throwaway probe test
+    /// before this guard was added: the same fixture, resized the same
+    /// way, read back different content depending only on whether such an
+    /// anchor was live across the call, and read back *correctly* whether
+    /// there was no anchor at all or the anchor's own row already held
+    /// real content. Dropping the anchor first, unconditionally, is the
+    /// simplest guard that is also always correct: [`Terminal::reanchor`]
+    /// creates a fresh one on whichever piece next finds the primary
+    /// screen addressable, at no cost beyond that piece's own ordinary
+    /// anchoring.
+    ///
     /// Ends the current identity epoch when this resize changed the
     /// column count (confirmed by test: a column-count change reflows the
     /// primary screen, which can both inflate the row count with nothing
@@ -791,27 +1061,21 @@ impl Terminal {
     /// point is retired rather than guessed at). A row-count-only resize
     /// never does this: confirmed by test, it only moves rows between
     /// scrollback and the active area, never reflowing or pruning, so it
-    /// never changes `total_rows` either and leaves [`Terminal::
-    /// primary_total_rows`] untouched.
+    /// never changes `total_rows` either.
     ///
     /// A column-count change resizes both screens together (confirmed by
     /// reading the engine: `Terminal.zig`'s own `resize` reflows the
     /// primary screen, then resizes the alternate screen too, in the same
     /// call, regardless of which is active), so the fresh floor this sets
     /// is self-consistent for whichever screen happens to be active right
-    /// now even when that is the alternate screen - but it is a *new*
-    /// epoch's floor, not a reading of the primary's own `total_rows`, so
-    /// [`Terminal::primary_total_rows`] is reset to `None` rather than left
-    /// holding the previous epoch's value: nothing in the new epoch has
-    /// been compared against it yet, and comparing a future primary write
-    /// against a different epoch's number would be meaningless at best,
-    /// and a false prune at worst.
+    /// now even when that is the alternate screen.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Engine`] if the engine could not resize, or if its
     /// column count or row total could not be read back afterwards.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
+        self.prune_anchor = None;
         let cols_before = self.engine.cols().map_err(Error::Engine)?;
         let result = self.engine.resize(cols, rows, 0, 0).map_err(Error::Engine);
         self.drain_events();
@@ -821,7 +1085,6 @@ impl Terminal {
             if cols_after != cols_before {
                 self.epoch += 1;
                 self.rows_scrolled_off = self.engine.total_rows().map_err(Error::Engine)? as u64;
-                self.primary_total_rows = None;
             }
         }
 
@@ -1406,7 +1669,58 @@ mod tests {
         MouseFormat, MouseMode, MouseTracking, Rgb, RowId, ScreenUpdate, Underline, Wide,
     };
 
+    use ghostty_vt::screen::Screen as EngineScreen;
+    use ghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
+
     use super::{CommandMark, CursorShape, Terminal};
+
+    /// A small, self-contained, deterministic generator for the
+    /// differential and property tests below (task 16's own standing
+    /// limit: no new workspace dependency such as `rand` - confirmed by
+    /// grepping every `Cargo.toml` in the workspace) - splitmix64, chosen
+    /// for being cheap and well mixed, not for cryptographic strength,
+    /// which a reproducible test fixture never needs.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// A value in `[low, high)`.
+        fn range(&mut self, low: usize, high: usize) -> usize {
+            low + (self.next_u64() % (high - low) as u64) as usize
+        }
+
+        /// `true` about `percent` times out of 100.
+        fn percent(&mut self, percent: u64) -> bool {
+            self.next_u64() % 100 < percent
+        }
+    }
+
+    /// The property/differential tests' own numbered-line generator:
+    /// deterministic, and short enough never to wrap at any width these
+    /// tests use (confirmed: always well under 30, the smallest column
+    /// width used below), so every line becomes exactly one row - the
+    /// bytes fed to `Terminal::write`, ending in the real `\r\n` a line
+    /// would.
+    fn line_feed_bytes(i: u64) -> String {
+        format!("line{i:010}\r\n")
+    }
+
+    /// The same line's own rendered text, as a kept row must show it -
+    /// no `\r\n`, since neither is a printable cell.
+    fn line_rendered_text(i: u64) -> String {
+        format!("line{i:010}")
+    }
 
     // --- OSC 133 command marks (doc-9 R14; TASK-1.79) -----------------------
 
@@ -1717,7 +2031,7 @@ mod tests {
     /// alternate screen does **not** retire the primary screen's own rows -
     /// [`Terminal::write`]'s own prune heuristic merely *looked* like it did, by
     /// reading whichever screen's `total_rows` happened to be active rather than
-    /// the primary's own (see [`Terminal::primary_total_rows`]'s own doc for how
+    /// the primary's own (see [`Terminal::prune_anchor`]'s own doc for how
     /// this was confirmed by reading the engine). Every row the primary screen
     /// held before the excursion, and still holds after, keeps the exact same
     /// identity and the exact same content - proved here, not assumed - and
@@ -2063,8 +2377,8 @@ mod tests {
     /// A column-count-changing resize during the excursion widens the columns
     /// instead, which can make the primary screen's own reflowed `total_rows` come
     /// out *smaller* than whatever it was in the old epoch - proving
-    /// `Terminal::primary_total_rows` really is reset to `None` on the resize (not
-    /// merely left stale), since a stale pre-resize baseline compared against the
+    /// [`Terminal::prune_anchor`] really is cleared to `None` on the resize (not
+    /// merely left stale), since a stale pre-resize anchor compared against the
     /// new, smaller, post-return total would otherwise read as a further prune and
     /// wrongly push the new epoch's own floor forward past content that is still
     /// there.
@@ -2681,6 +2995,986 @@ mod tests {
             total,
             "a page request larger than what is kept must return only what exists, not pad or error"
         );
+    }
+
+    // --- task 16 ("a-terminal-to-use-every-day/16-exact-prune-accounting"):
+    // confirming `TrackedGridRef`'s own real behaviour by test, not only by
+    // reading its doc comment, before `write`/`reanchor`/`reconcile_prune`
+    // above rely on it ---
+
+    #[test]
+    fn tracked_grid_ref_screen_space_addressing_matches_pages_own_zero_is_oldest_row_formula() {
+        let mut term = Terminal::new(10, 3, 1000).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+        let floor = term.oldest_row();
+        let total = term.engine.total_rows().unwrap();
+
+        for position in 0..total {
+            let mut raw_text = String::new();
+            for x in 0..3u16 {
+                let grid_ref = term
+                    .engine
+                    .grid_ref(Point::Screen(PointCoordinate {
+                        x,
+                        y: position as u32,
+                    }))
+                    .unwrap();
+                let mut buf = [' '; 2];
+                let n = grid_ref.graphemes(&mut buf).unwrap();
+                raw_text.push_str(&buf[..n].iter().collect::<String>());
+            }
+
+            let id = RowId {
+                epoch: floor.epoch,
+                offset: floor.offset + position as u64,
+            };
+            let page = term.page(id, 1).unwrap();
+            let page_text = page.rows[0].1[0].text.clone();
+
+            assert_eq!(
+                raw_text, page_text,
+                "position {position}: Point::Screen's own addressing must name the same row \
+                 Terminal::page does"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tracked_grid_ref_follows_its_row_across_a_real_page_eviction_with_an_exact_drop() {
+        let mut term = Terminal::new(80, 24, 10_000).unwrap();
+        for i in 0..20_000u32 {
+            term.write(
+                format!("line{i:06}, realistic eighty column width filler text here\r\n")
+                    .as_bytes(),
+            );
+        }
+        let total_before = term.engine.total_rows().unwrap() as u64;
+        let anchor = term
+            .engine
+            .track_grid_ref(Point::Screen(PointCoordinate {
+                x: 0,
+                y: (total_before - 1) as u32,
+            }))
+            .unwrap();
+
+        // A modest follow-on batch: each line adds exactly one row (well
+        // under 80 columns, confirmed by construction), so whatever
+        // `total_rows` did not gain, a real eviction took - this task's
+        // own ground truth, independent of any bookkeeping this task
+        // adds (`write`'s own doc has the full reasoning for why a naive
+        // before/after diff cannot be trusted to be this, in general).
+        for i in 20_000..20_200u32 {
+            term.write(
+                format!("line{i:06}, realistic eighty column width filler text here\r\n")
+                    .as_bytes(),
+            );
+        }
+        let total_after = term.engine.total_rows().unwrap() as u64;
+        let net_change = total_after as i64 - total_before as i64;
+        let real_dropped = 200i64 - net_change;
+        assert!(
+            real_dropped > 0,
+            "this fixture must reach a real, partial eviction - found by this task's own \
+             probe to hold at this exact cap/line-length/batch-size combination"
+        );
+
+        let coord = anchor.point(PointSpace::Screen).unwrap().expect(
+            "a modest follow-on batch must not prune the anchored, newest pre-batch row away",
+        );
+        let measured_dropped = (total_before - 1) as i64 - i64::from(coord.y);
+
+        assert_eq!(
+            measured_dropped, real_dropped,
+            "the anchor's own position drop must equal exactly how many rows were really \
+             pruned, confirmed against ground truth independent of this task's own mechanism"
+        );
+    }
+
+    #[test]
+    fn a_tracked_grid_ref_survives_a_row_only_resize_at_the_same_position() {
+        let mut term = Terminal::new(10, 10, 100).unwrap();
+        for i in 0..30 {
+            term.write(format!("line{i:03}\r\n").as_bytes());
+        }
+        let total = term.engine.total_rows().unwrap();
+        let anchor = term
+            .engine
+            .track_grid_ref(Point::Screen(PointCoordinate {
+                x: 0,
+                y: (total - 1) as u32,
+            }))
+            .unwrap();
+
+        term.resize(10, 3).unwrap(); // rows only: never reflows or prunes
+
+        let coord = anchor.point(PointSpace::Screen).unwrap().unwrap();
+        assert_eq!(
+            coord.y,
+            (total - 1) as u32,
+            "a row-only resize must not move an existing row's own position, so an anchor \
+             set on it must stay exactly where it was"
+        );
+    }
+
+    #[test]
+    fn a_tracked_grid_ref_stays_bound_to_the_primary_screens_page_list_across_an_alternate_screen_excursion()
+     {
+        let mut term = Terminal::new(10, 3, 1000).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+        let total = term.engine.total_rows().unwrap();
+        let anchor = term
+            .engine
+            .track_grid_ref(Point::Screen(PointCoordinate {
+                x: 0,
+                y: (total - 1) as u32,
+            }))
+            .unwrap();
+        let before = anchor.point(PointSpace::Screen).unwrap();
+
+        term.write(b"\x1b[?1049h"); // enter the alternate screen
+        let during = anchor.point(PointSpace::Screen).unwrap();
+
+        term.write(b"ignored on the alternate screen\r\n");
+        let during_after_alt_write = anchor.point(PointSpace::Screen).unwrap();
+
+        term.write(b"\x1b[?1049l"); // leave the alternate screen
+        let after = anchor.point(PointSpace::Screen).unwrap();
+
+        assert_eq!(
+            before,
+            Some(PointCoordinate {
+                x: 0,
+                y: (total - 1) as u32
+            })
+        );
+        assert_eq!(
+            during, before,
+            "an anchor set on the primary screen must keep reporting the same position \
+             while the alternate screen is active, not go empty or shift"
+        );
+        assert_eq!(
+            during_after_alt_write, before,
+            "a write made entirely on the alternate screen must not move an anchor bound \
+             to the primary screen's own page list"
+        );
+        assert_eq!(
+            after, before,
+            "leaving the alternate screen must not have moved the anchor either, since \
+             nothing touched the primary screen while away"
+        );
+    }
+
+    /// The reviewer's own reproducer on pull request 133's "For the requester"
+    /// section, rebuilt here as a permanent regression test: a probe terminal
+    /// finds the real eviction boundary first (the same technique, not guessed
+    /// at), then one combined `write()` call is fed spanning exactly that
+    /// boundary and enough further regrowth to fully mask it under the old
+    /// before/after `total_rows` heuristic this task replaces - proving the
+    /// id that boundary retires is reported gone, never resolved to the
+    /// regrown content that took its place. This task's own negative control
+    /// (posted on the pull request) reverts `write`'s own mechanism in a
+    /// scratch edit and reruns this exact test to show it fails first, for
+    /// the right reason, before the fix.
+    #[test]
+    fn a_combined_write_spanning_a_real_eviction_and_enough_regrowth_to_mask_it_does_not_reuse_an_id()
+     {
+        let cols = 10;
+        let rows_h = 2;
+        let cap = 50;
+
+        // Probe: find the first line index whose own write call actually
+        // retires something - `Terminal::write` is already exact for a
+        // one-line-at-a-time feed in this sense (no single call spans more
+        // than one line's worth of change), so the probe's own floor is
+        // trustworthy for finding *where* the boundary is, which is all it
+        // is used for.
+        let mut probe = Terminal::new(cols, rows_h, cap).unwrap();
+        let mut boundary_line = None;
+        for i in 0..20_000u32 {
+            probe.write(format!("line{i:05}\r\n").as_bytes());
+            if probe.oldest_row().offset > 0 {
+                boundary_line = Some(i);
+                break;
+            }
+        }
+        let boundary_line =
+            boundary_line.expect("this fixture must reach a real eviction within 20,000 lines");
+        assert!(
+            boundary_line > 0,
+            "need real content fed before the boundary line itself, so there is a victim id \
+             to check"
+        );
+
+        // The victim: the real terminal's own oldest row, one line before
+        // the boundary - established one line at a time, the same safe
+        // granularity the probe above used, so this part is trustworthy.
+        let mut term = Terminal::new(cols, rows_h, cap).unwrap();
+        for i in 0..boundary_line {
+            term.write(format!("line{i:05}\r\n").as_bytes());
+        }
+        let victim_id = term.oldest_row();
+        assert_eq!(
+            victim_id,
+            RowId {
+                epoch: 0,
+                offset: 0
+            },
+            "with nothing retired yet, the victim must be the very first line fed"
+        );
+
+        // One combined write() call: the boundary line itself (which
+        // retires the victim), immediately followed by enough further
+        // lines to regrow total_rows back past where it started - under
+        // the old "compare total_rows once before and once after the
+        // whole call" heuristic, net growth here would read as "nothing
+        // pruned", leaving the victim looking still valid. How many extra
+        // lines that takes is found the same safe, one-at-a-time way as
+        // the boundary itself, continuing straight on from `probe` -
+        // which already holds exactly this fixture's own history up to
+        // and including the boundary line - rather than guessed at or
+        // oversupplied (this scrollback's own page-granularity pruning is
+        // lumpy enough that a merely generous guess either undershoots or
+        // prunes far harder than intended, confirmed by running this
+        // exact fixture).
+        let total_before_combined = term.engine.total_rows().unwrap() as u64;
+        let mut extra_lines_needed = 0u64;
+        let mut next_extra_line = boundary_line as u64 + 1;
+        loop {
+            probe.write(format!("line{next_extra_line:05}\r\n").as_bytes());
+            next_extra_line += 1;
+            extra_lines_needed += 1;
+            if probe.engine.total_rows().unwrap() as u64 >= total_before_combined {
+                break;
+            }
+            assert!(
+                extra_lines_needed < 1_000_000,
+                "must find the regrowth point within a bounded number of lines"
+            );
+        }
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(format!("line{boundary_line:05}\r\n").as_bytes());
+        for i in 0..extra_lines_needed {
+            let extra = boundary_line as u64 + 1 + i;
+            combined.extend_from_slice(format!("line{extra:05}\r\n").as_bytes());
+        }
+
+        term.write(&combined);
+        let total_after_combined = term.engine.total_rows().unwrap() as u64;
+        assert!(
+            total_after_combined >= total_before_combined,
+            "this fixture must regrow at least back to where it started, so the masking \
+             this test is named for is real, not merely a smaller-than-expected prune \
+             (before={total_before_combined}, after={total_after_combined})"
+        );
+
+        assert!(
+            term.page(victim_id, 1).unwrap().rows.is_empty(),
+            "the victim id must be reported gone, never resolved to whatever content the \
+             masking regrowth left in its place"
+        );
+    }
+
+    /// What chunking into split-bound-sized pieces actually buys, shown
+    /// directly: the exact same bytes - two split bounds' worth, fed
+    /// against a pane at the top of its own sawtooth - survive through
+    /// the real `Terminal::write` (which chunks them into two safe
+    /// pieces) and do not survive fed as one piece via `Terminal::
+    /// write_piece` directly (this module's own private helper, called
+    /// here only to prove the point, never how production code reaches
+    /// it). This is the split bound's own negative control: disabling
+    /// the chunking in `Terminal::write` reproduces exactly the "fed as
+    /// one piece" arm below failing, which the task's own plan's warning
+    /// about page-granularity catch-up eviction predicts.
+    #[test]
+    fn chunking_into_split_bound_sized_pieces_is_what_keeps_the_anchor_alive() {
+        let build_warmed_up_pane = || {
+            let mut term = Terminal::new(80, 24, 10_000).unwrap();
+            let mut total_at_peak = 0usize;
+            for i in 0..40_000u32 {
+                term.write(
+                    format!("line{i:06}, realistic eighty column width filler text here\r\n")
+                        .as_bytes(),
+                );
+                let total = term.engine.total_rows().unwrap();
+                if total < total_at_peak {
+                    break;
+                }
+                total_at_peak = total;
+            }
+            term
+        };
+
+        let mut chunked = build_warmed_up_pane();
+        let epoch_before = chunked.epoch;
+        let piece = vec![b'\n'; chunked.split_bound() * 2];
+        chunked.write(&piece); // the real, public API: chunks internally
+        assert_eq!(
+            chunked.epoch, epoch_before,
+            "the real write() must chunk this into two safe pieces and keep the anchor"
+        );
+
+        let mut whole = build_warmed_up_pane();
+        let epoch_before = whole.epoch;
+        whole.write_piece(&piece); // bypasses chunking entirely
+        assert!(
+            whole.epoch > epoch_before,
+            "the same bytes, fed as one piece with no chunking, must lose the anchor - \
+             proving the chunking above is what kept it alive, not mere chance"
+        );
+    }
+
+    /// `Terminal::split_bound`'s own formula confirmed at its own
+    /// boundary, at the worst case this task's own reasoning relies on: a
+    /// pane warmed up one line at a time (trustworthy - the same
+    /// reasoning `every_row_id_grows_and_is_never_reused_for_different_
+    /// content` already relies on for its own floor) to exactly the top
+    /// of its own sawtooth (`scrollback_max_lines + rows()` itself - the
+    /// instant one more line would prune, found by watching for the
+    /// first drop rather than assumed), then fed one piece of exactly
+    /// [`Terminal::split_bound`]'s own bytes (each a bare line feed - the
+    /// worst case, one new row per byte) must still have the anchor the
+    /// real `Terminal::write` sets survive. One byte over is not
+    /// asserted either way here - "allowed to lose it", per this task's
+    /// own plan - and is covered by the epoch-ending fallback test below,
+    /// not left unchecked.
+    #[test]
+    fn a_piece_sized_exactly_at_the_split_bound_leaves_the_anchor_intact() {
+        let mut term = Terminal::new(80, 24, 10_000).unwrap();
+        let mut total_at_peak = 0usize;
+        for i in 0..40_000u32 {
+            term.write(
+                format!("line{i:06}, realistic eighty column width filler text here\r\n")
+                    .as_bytes(),
+            );
+            let total = term.engine.total_rows().unwrap();
+            if total < total_at_peak {
+                break; // the previous write left it at the peak
+            }
+            total_at_peak = total;
+        }
+        assert!(
+            term.oldest_row().offset > 0,
+            "this fixture must reach real pruning before the boundary piece is fed"
+        );
+
+        let bound = term.split_bound();
+        let epoch_before = term.epoch;
+        let floor = term.oldest_row();
+        let newest_id_before = RowId {
+            epoch: floor.epoch,
+            offset: floor.offset + total_at_peak as u64 - 1,
+        };
+
+        term.write(&vec![b'\n'; bound]);
+
+        assert_eq!(
+            term.epoch, epoch_before,
+            "a piece sized exactly at the split bound must not lose the anchor and end the \
+             epoch, at the worst case (a pane right at the top of its own sawtooth)"
+        );
+        assert!(
+            !term.page(newest_id_before, 1).unwrap().rows.is_empty(),
+            "the row the anchor was set on, immediately before the boundary piece, must \
+             still resolve afterward"
+        );
+    }
+
+    /// The other half of the finding above, at the cap this task's own
+    /// property tests use (300 lines): one piece sized to exactly the
+    /// split bound still survives even there (checked below) - one page
+    /// (measured at 590 rows for this line length) is a high absolute
+    /// threshold a single such piece does not reach from a cold start.
+    /// What the property tests actually ran into is the *cumulative*
+    /// effect of several bound-sized pieces in a row (their own
+    /// "occasional large chunk", several times the bound, which
+    /// `Terminal::write`'s own chunking turns into exactly that):
+    /// confirmed here by feeding enough of them that accumulated growth
+    /// finally crosses one page's own threshold, at which point the
+    /// split bound's own margin no longer holds and the epoch-ending
+    /// fallback takes over - the honest result at this cap, not a bug
+    /// to fix, and exactly what `Terminal::split_bound`'s own doc now
+    /// says plainly: the bound is a throughput optimisation at a
+    /// realistically large cap, never a correctness requirement on its
+    /// own.
+    #[test]
+    fn repeated_split_bound_sized_pieces_can_still_lose_the_anchor_at_a_tiny_cap() {
+        let mut term = Terminal::new(80, 24, 300).unwrap();
+        for i in 0..1_200u32 {
+            term.write(
+                format!("line{i:06}, realistic eighty column width filler text here\r\n")
+                    .as_bytes(),
+            );
+        }
+        assert!(term.oldest_row().offset > 0);
+
+        let bound = term.split_bound();
+        let epoch_before = term.epoch;
+        let floor_before = term.oldest_row();
+        let top_before = term.top_row().unwrap();
+
+        // Exactly one bound-sized piece survives, confirmed first.
+        term.write(&vec![b'\n'; bound]);
+        assert_eq!(
+            term.epoch, epoch_before,
+            "exactly one split-bound-sized piece must still survive at this cap - the \
+             cumulative effect below is the thing that overruns it, not a single piece"
+        );
+
+        // Several more, matching the property tests' own "occasional
+        // large chunk" shape (several times the bound in one `write`
+        // call, which is internally chunked into bound-sized pieces).
+        term.write(&vec![b'\n'; bound * 10]);
+
+        assert!(
+            term.epoch > epoch_before,
+            "enough cumulative growth at this cap must eventually cross one page's own \
+             threshold and lose the anchor"
+        );
+        assert!(
+            term.page(floor_before, 1).unwrap().rows.is_empty(),
+            "every id from before the epoch-ending growth must be retired"
+        );
+        assert!(
+            term.page(top_before, 1).unwrap().rows.is_empty(),
+            "every id from before the epoch-ending growth must be retired, not only the floor"
+        );
+        let new_floor = term.oldest_row();
+        assert!(
+            !term.page(new_floor, 1).unwrap().rows.is_empty(),
+            "the new epoch's own floor must resolve to real content"
+        );
+    }
+
+    /// The epoch-ending fallback this task relies on, forced deliberately:
+    /// `Terminal::write` itself never feeds the engine more than
+    /// [`Terminal::split_bound`] bytes in one piece (confirmed safe at
+    /// exactly that bound by the test above), precisely so the fallback
+    /// below is rarely needed in practice - this task's own named,
+    /// residual gap is a *single* VT operation whose own parameter is
+    /// enormous (Insert Lines or Scroll Up with a huge repeat count,
+    /// completing atomically within one short escape sequence, however
+    /// small the piece carrying it is), which this mechanism closes by
+    /// never depending on observing the engine's state *during* such an
+    /// operation - only on whether the anchor is still there *after* it.
+    /// `Terminal::write_piece`, this module's own private helper, is
+    /// called directly here with a piece far larger than the bound - the
+    /// most direct way to prove the fallback itself, independent of
+    /// which real VT construct would ever hand it one this large.
+    ///
+    /// The epoch must move strictly forward - never assumed to be by
+    /// exactly one step, since nothing requires it - and no id issued
+    /// before the call may resolve to anything after, exactly as a
+    /// column-count-changing resize already retires its own prior ids.
+    #[test]
+    fn a_piece_far_larger_than_the_split_bound_ends_the_epoch_and_retires_every_prior_id() {
+        let mut term = Terminal::new(80, 24, 2_000).unwrap();
+        for i in 0..5_000u32 {
+            term.write(
+                format!("line{i:06}, realistic eighty column width filler text here\r\n")
+                    .as_bytes(),
+            );
+        }
+        let epoch_before = term.epoch;
+        let floor_before = term.oldest_row();
+        let top_before = term.top_row().unwrap();
+        assert!(
+            !term.page(floor_before, 1).unwrap().rows.is_empty(),
+            "the pre-piece floor must resolve before the epoch-ending piece is fed"
+        );
+
+        let bound = term.split_bound();
+        let piece = vec![b'\n'; bound * 20];
+        term.write_piece(&piece);
+
+        assert!(
+            term.epoch > epoch_before,
+            "a piece far larger than the split bound, fed as one piece, must end the epoch \
+             at least once"
+        );
+        assert!(
+            term.page(floor_before, 1).unwrap().rows.is_empty(),
+            "an id from before the epoch-ending piece must be reported gone"
+        );
+        assert!(
+            term.page(top_before, 1).unwrap().rows.is_empty(),
+            "every id from before the epoch-ending piece must be retired, not only the floor"
+        );
+        let new_floor = term.oldest_row();
+        assert_eq!(
+            new_floor.epoch, term.epoch,
+            "the new floor must belong to whichever epoch write() ended on"
+        );
+        assert!(
+            new_floor.epoch > epoch_before,
+            "the new floor must belong to a later epoch than the one this call started in"
+        );
+        assert!(
+            !term.page(new_floor, 1).unwrap().rows.is_empty(),
+            "the new epoch's own floor must resolve to real content"
+        );
+    }
+
+    /// Test-only byte-by-byte reference: feeds the engine one byte at a
+    /// time and infers pruning from a before/after `total_rows` compare,
+    /// the shape the rejected draft this task names proposed and this
+    /// task's own `write` replaces. Kept only as the differential oracle
+    /// below - the standing limit this task names forbids calling
+    /// anything like this from production code, and nothing here is
+    /// reachable from [`Terminal::write`] or anywhere else it is
+    /// reachable.
+    ///
+    /// Trusted because a single byte can add at most one new row - but
+    /// this task's own investigation (the probe behind `a_combined_
+    /// write_spanning_a_real_eviction_and_enough_regrowth_to_mask_it_
+    /// does_not_reuse_an_id`, above) found that even this one-byte
+    /// granularity can still mask a prune, when a single byte's own
+    /// scroll event also triggers an eviction within that same engine
+    /// operation - so the differential test below compares *resulting
+    /// identities and content*, the thing this task's own plan asks for,
+    /// never this oracle's own internal counter: a masked prune here
+    /// shows up as a disagreement to resolve against what the engine
+    /// actually holds live, not as a silent pass.
+    struct ByteByByteOracle {
+        engine: ghostty_vt::Terminal,
+        rows_scrolled_off: u64,
+        primary_total_rows: Option<u64>,
+    }
+
+    impl ByteByByteOracle {
+        fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Self {
+            let mut engine = ghostty_vt::Terminal::new(ghostty_vt::terminal::Options {
+                cols,
+                rows,
+                ..ghostty_vt::terminal::Options::default()
+            })
+            .unwrap();
+            engine
+                .set_scrollback_max_lines(Some(scrollback_lines))
+                .unwrap();
+            engine.set_scrollback_max_bytes(None).unwrap();
+            Self {
+                engine,
+                rows_scrolled_off: 0,
+                primary_total_rows: None,
+            }
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.engine.vt_write(&[byte]);
+                // Drain and discard: this oracle tracks no cwd/title, but
+                // the engine's own event queue must still be drained so
+                // it never grows unboundedly across many bytes.
+                let _ = self.engine.events().count();
+
+                let is_alternate = self
+                    .engine
+                    .active_screen()
+                    .map(|screen| screen == EngineScreen::Alternate)
+                    .unwrap_or(false);
+                if is_alternate {
+                    continue;
+                }
+                let Ok(after) = self.engine.total_rows() else {
+                    continue;
+                };
+                let after = after as u64;
+                if let Some(before) = self.primary_total_rows
+                    && after < before
+                {
+                    self.rows_scrolled_off += before - after;
+                }
+                self.primary_total_rows = Some(after);
+            }
+        }
+
+        fn oldest_offset(&self) -> u64 {
+            self.rows_scrolled_off
+        }
+
+        /// Reads one row's own rendered text at absolute `offset`,
+        /// mirroring `Terminal::page`'s own addressing exactly (`position
+        /// = offset - rows_scrolled_off`) - `None` when `offset` is
+        /// outside the currently kept range.
+        fn read_row_text(&self, offset: u64, cols: u16) -> Option<String> {
+            let total = self.engine.total_rows().ok()? as u64;
+            if offset < self.rows_scrolled_off {
+                return None;
+            }
+            let position = offset - self.rows_scrolled_off;
+            if position >= total {
+                return None;
+            }
+            let mut text = String::new();
+            for x in 0..cols {
+                let grid_ref = self
+                    .engine
+                    .grid_ref(Point::Screen(PointCoordinate {
+                        x,
+                        y: position as u32,
+                    }))
+                    .ok()?;
+                let mut buf = [' '; 8];
+                let n = grid_ref.graphemes(&mut buf).ok()?;
+                text.push_str(&buf[..n].iter().collect::<String>());
+            }
+            Some(text)
+        }
+    }
+
+    /// The differential test this task's own plan calls for: the same
+    /// input, fed through both the real anchor-based `Terminal::write`
+    /// and the test-only byte-by-byte reference above, checked for
+    /// agreement at every checkpoint - every row either side currently
+    /// keeps.
+    ///
+    /// **Found by running this exact test, not assumed**: the two do not
+    /// always agree, and the reference, not the real mechanism, is the
+    /// one that is wrong when they diverge. The oracle's own masking
+    /// limit (`ByteByByteOracle`'s own doc) can still fire even at one-
+    /// byte granularity, confirmed here directly, and because the
+    /// oracle's own floor accumulates (the same shape `rows_scrolled_off`
+    /// itself has), one masked byte does not merely misname one row - it
+    /// shifts *every* row the oracle reports from that point on by the
+    /// same constant amount, which is why this checks the shift itself
+    /// (`oracle floor` vs the real mechanism's own, both compared against
+    /// ground truth), not a per-row count that would scale with however
+    /// many rows happen to be kept. So this test's own ground truth is
+    /// independent of either mechanism's bookkeeping - the generator's
+    /// own deterministic content, `line_rendered_text(offset)`, true for
+    /// every offset in this fixture because it never resizes (one epoch,
+    /// offset equals feed index exactly throughout) - and checks: the
+    /// real mechanism matches that ground truth at every offset, always
+    /// (no drift tolerated, ever); the oracle's own floor, compared
+    /// against the real mechanism's own (both ultimately checked against
+    /// the same ground truth), only ever drifts by a small, bounded
+    /// amount, and never shrinks back down once drifted (a cumulative
+    /// bookkeeping error, not a transient one) - consistent with "exact
+    /// only up to one row per eviction event", not unbounded. Reported on
+    /// this task's own pull request: the final drift this fixture's own
+    /// seed produced.
+    #[test]
+    fn the_anchor_based_write_matches_a_byte_by_byte_reference_at_every_checkpoint() {
+        let cols = 30u16;
+        let rows_h = 8u16;
+        let cap = 300usize;
+        let mut rng = Lcg::new(0xD1FF_0001_A11C_E000);
+
+        let mut real = Terminal::new(cols, rows_h, cap).unwrap();
+        let mut oracle = ByteByByteOracle::new(cols, rows_h, cap);
+
+        let mut next_feed_index = 0u64;
+        let total_lines = 2_500u64;
+        let mut step = 0usize;
+        let mut max_drift_seen = 0i64;
+
+        while next_feed_index < total_lines {
+            step += 1;
+            let lines_this_chunk = rng.range(1, 40) as u64;
+            let mut bytes = Vec::new();
+            for _ in 0..lines_this_chunk {
+                if next_feed_index >= total_lines {
+                    break;
+                }
+                bytes.extend_from_slice(line_feed_bytes(next_feed_index).as_bytes());
+                next_feed_index += 1;
+            }
+            if bytes.is_empty() {
+                continue;
+            }
+
+            real.write(&bytes);
+            oracle.write(&bytes);
+
+            let real_floor = real.oldest_row();
+            let oracle_floor = oracle.oldest_offset();
+            let lo = real_floor.offset.max(oracle_floor);
+            let real_total = real.engine.total_rows().unwrap() as u64;
+            // Never past `next_feed_index`: the live screen's own current
+            // bottom row can be a fresh blank line the cursor just moved
+            // to (nothing written there yet), which both sides correctly
+            // report as kept but neither has given content matching any
+            // fed line - comparing it against ground truth would be
+            // comparing against a line that has not been fed yet, not a
+            // real disagreement.
+            let hi = (real_floor.offset + real_total)
+                .min(oracle_floor + oracle.engine.total_rows().map(|t| t as u64).unwrap_or(0))
+                .min(next_feed_index);
+            for offset in lo..hi {
+                let expected = line_rendered_text(offset);
+                let real_text = real
+                    .page(
+                        RowId {
+                            epoch: real_floor.epoch,
+                            offset,
+                        },
+                        1,
+                    )
+                    .unwrap()
+                    .rows
+                    .first()
+                    .map(|(_, row)| row.first().map_or(String::new(), |r| r.text.clone()));
+                assert_eq!(
+                    real_text.as_deref(),
+                    Some(expected.as_str()),
+                    "seed 0xD1FF0001A11CE000 step {step} offset {offset}: the real, anchor- \
+                     based write must always match this fixture's own ground truth"
+                );
+            }
+
+            // The oracle's own floor, checked against ground truth by
+            // parsing the feed index straight out of its own claimed
+            // content at that position - a drift here shifts every row
+            // the oracle reports by the same amount, so the floor alone
+            // already tells the whole story for this checkpoint.
+            if let Some(oracle_floor_text) = oracle.read_row_text(oracle_floor, cols) {
+                let parsed: Option<i64> = oracle_floor_text
+                    .strip_prefix("line")
+                    .and_then(|s| s.parse().ok());
+                if let Some(parsed) = parsed {
+                    let drift = parsed - oracle_floor as i64;
+                    max_drift_seen = max_drift_seen.max(drift.abs());
+                }
+            }
+        }
+
+        assert!(
+            max_drift_seen <= 50,
+            "seed 0xD1FF0001A11CE000: the byte-by-byte reference's own floor drifted by \
+             {max_drift_seen} rows from ground truth over the whole run - bounded drift \
+             from its own known masking limit is tolerated, this much is not"
+        );
+        println!(
+            "the byte-by-byte reference's own floor drifted by at most {max_drift_seen} rows \
+             from ground truth over {step} checkpoints (its own known masking limit, not a \
+             defect in the real mechanism - see this test's own doc)"
+        );
+    }
+
+    /// Tracks, for the property tests below, where the *current* epoch's
+    /// own floor and the generator's own feed index stood the instant
+    /// this epoch began - so a column-count-changing resize that ends the
+    /// epoch mid-run does not make checking kept rows against the
+    /// generator's own content meaningless, only rebased: this task's
+    /// own "checked fresh within the new epoch, not across it" rule.
+    struct EpochTracker {
+        epoch: u64,
+        offset_at_epoch_start: u64,
+        feed_index_at_epoch_start: u64,
+    }
+
+    impl EpochTracker {
+        fn new() -> Self {
+            Self {
+                epoch: 0,
+                offset_at_epoch_start: 0,
+                feed_index_at_epoch_start: 0,
+            }
+        }
+
+        /// Rebases on an epoch change, found by comparing against what
+        /// this tracker last saw - never assumed to land exactly on this
+        /// chunk's own boundary, since the real mechanism's own epoch-
+        /// ending fallback can fire on any of `Terminal::write`'s own
+        /// internal pieces, not only at the edges of whatever chunk size
+        /// this test's own generator happened to pick. So the new
+        /// epoch's own `feed_index_at_epoch_start` is never computed from
+        /// `next_feed_index` (which names where the *whole* chunk ends,
+        /// not where mid-chunk the epoch actually turned over) - it is
+        /// read back from the new epoch's own floor content directly,
+        /// the same real, already-proven-correct mechanism every other
+        /// check in this test trusts.
+        fn rebase_if_needed(&mut self, term: &mut Terminal, next_feed_index: u64) {
+            if term.epoch == self.epoch {
+                return;
+            }
+            self.epoch = term.epoch;
+            let oldest = term.oldest_row();
+            self.offset_at_epoch_start = oldest.offset;
+            self.feed_index_at_epoch_start = term
+                .page(oldest, 1)
+                .unwrap()
+                .rows
+                .first()
+                .and_then(|(_, row)| row.first())
+                .and_then(|run| run.text.strip_prefix("line"))
+                .and_then(|digits| digits.parse().ok())
+                .unwrap_or(next_feed_index);
+        }
+
+        fn expected_feed_index_for(&self, offset: u64) -> u64 {
+            self.feed_index_at_epoch_start + (offset - self.offset_at_epoch_start)
+        }
+    }
+
+    /// Checks every row `Terminal::oldest_row` through `Terminal::top_row`
+    /// currently names against the line the generator gave it, within the
+    /// current epoch (`tracker`'s own doc) - this task's own property, "a
+    /// `RowId` never names two different rows' content, and every row the
+    /// pane still retains has the identity it was first given", made
+    /// concrete and checkable. Does nothing while the alternate screen is
+    /// active: nothing can be read from the primary screen then, and
+    /// nothing primary-side could have changed anyway.
+    fn verify_kept_rows_match_their_generator_content(
+        term: &mut Terminal,
+        tracker: &mut EpochTracker,
+        next_feed_index: u64,
+        seed: u64,
+        step: usize,
+    ) {
+        if term.alternate_screen().unwrap() {
+            return;
+        }
+        tracker.rebase_if_needed(term, next_feed_index);
+
+        let oldest = term.oldest_row();
+        let top = term.top_row().unwrap();
+        assert_eq!(
+            oldest.epoch, top.epoch,
+            "seed {seed:#x} step {step}: oldest_row/top_row must agree on the current epoch"
+        );
+        let page = term.page(oldest, u16::MAX).unwrap();
+        for (id, row) in &page.rows {
+            let expected_feed_index = tracker.expected_feed_index_for(id.offset);
+            // The live screen's own current bottom row can be a fresh
+            // blank line the cursor just moved to (nothing written there
+            // yet, after a trailing `\r\n`) - not a row this epoch has
+            // actually given content, so nothing to check it against.
+            if expected_feed_index >= next_feed_index {
+                continue;
+            }
+            let text = row.first().map(|run| run.text.as_str()).unwrap_or("");
+            let expected_text = line_rendered_text(expected_feed_index);
+            assert_eq!(
+                text, expected_text,
+                "seed {seed:#x} step {step}: row {id:?} must hold the line this epoch's own \
+                 addressing says it should, not a reused or stale one"
+            );
+        }
+    }
+
+    /// This task's own three property tests, one driver: numbered lines
+    /// at the scrollback cap, fed in randomly sized chunks mixing many
+    /// small ones with occasional large ones (so the split bound's own
+    /// boundary and realistic 64 KiB-sized pty reads are both exercised),
+    /// checked after every single write - optionally with row-count-only
+    /// and column-count-changing resizes mixed in at random points, and
+    /// optionally with alternate-screen excursions (entering and leaving
+    /// mid-stream, including inside the same chunk) mixed in too.
+    /// Seeded and deterministic, bounded in total iterations rather than
+    /// wall-clock time, and every failure message names the seed and the
+    /// step so a failure can be replayed exactly.
+    fn run_numbered_lines_property_test(seed: u64, mix_resizes: bool, mix_excursions: bool) {
+        let mut rng = Lcg::new(seed);
+        let cap = 300usize;
+        let mut cols = 20u16;
+        let mut rows_h = 5u16;
+        let total_lines = 3_000u64;
+
+        let mut term = Terminal::new(cols, rows_h, cap).unwrap();
+        let mut tracker = EpochTracker::new();
+        let mut next_feed_index = 0u64;
+        let mut step = 0usize;
+        let mut in_alt = false;
+        let mut resizes_done = 0usize;
+        let mut same_chunk_excursions_done = 0usize;
+
+        while next_feed_index < total_lines {
+            step += 1;
+            let mut bytes = Vec::new();
+
+            // A resize is its own kernel call, never byte content -
+            // issued between chunks, not spliced into one.
+            if mix_resizes && rng.percent(8) {
+                let candidate_cols = [20u16, 25, 30, 40][rng.range(0, 4)];
+                let candidate_rows = [3u16, 5, 8, 10][rng.range(0, 4)];
+                if (candidate_cols, candidate_rows) != (cols, rows_h) {
+                    term.resize(candidate_cols, candidate_rows).unwrap();
+                    cols = candidate_cols;
+                    rows_h = candidate_rows;
+                    resizes_done += 1;
+                }
+            }
+
+            let entered_this_chunk = mix_excursions && !in_alt && rng.percent(12);
+            if entered_this_chunk {
+                bytes.extend_from_slice(b"\x1b[?1049h");
+                in_alt = true;
+            }
+
+            let lines_this_chunk = if rng.percent(15) {
+                rng.range(60, 200)
+            } else {
+                rng.range(1, 4)
+            };
+            for _ in 0..lines_this_chunk {
+                if in_alt {
+                    bytes.extend_from_slice(b"ignored on the alternate screen\r\n");
+                } else {
+                    if next_feed_index >= total_lines {
+                        break;
+                    }
+                    bytes.extend_from_slice(line_feed_bytes(next_feed_index).as_bytes());
+                    next_feed_index += 1;
+                }
+            }
+
+            let left_this_chunk = mix_excursions && in_alt && rng.percent(40);
+            if left_this_chunk {
+                bytes.extend_from_slice(b"\x1b[?1049l");
+                in_alt = false;
+            }
+            if entered_this_chunk && left_this_chunk {
+                same_chunk_excursions_done += 1;
+            }
+
+            if bytes.is_empty() {
+                continue;
+            }
+            term.write(&bytes);
+
+            verify_kept_rows_match_their_generator_content(
+                &mut term,
+                &mut tracker,
+                next_feed_index,
+                seed,
+                step,
+            );
+        }
+
+        if mix_resizes {
+            assert!(
+                resizes_done > 0,
+                "seed {seed:#x}: this run must actually exercise at least one resize"
+            );
+        }
+        if mix_excursions {
+            assert!(
+                same_chunk_excursions_done > 0,
+                "seed {seed:#x}: this run must actually exercise entering and leaving the \
+                 alternate screen inside the same chunk at least once"
+            );
+        }
+    }
+
+    #[test]
+    fn property_numbered_lines_at_the_cap_in_random_chunks_keep_every_identity() {
+        run_numbered_lines_property_test(0x5EED_0000_0000_0001, false, false);
+    }
+
+    #[test]
+    fn property_numbered_lines_with_resizes_mixed_in_keep_every_identity() {
+        run_numbered_lines_property_test(0x5EED_0000_0000_0002, true, false);
+    }
+
+    #[test]
+    fn property_numbered_lines_with_alternate_screen_excursions_mixed_in_keep_every_identity() {
+        run_numbered_lines_property_test(0x5EED_0000_0000_0003, false, true);
     }
 
     // --- AC #3: what a resize does to row identity ---

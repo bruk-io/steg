@@ -167,9 +167,11 @@ fn a_switch_given_neither_way_is_absent_from_params() {
 /// switch off does, not repeat the `--<flag>` side's sentence
 /// (`steg pane close --help`'s `--no-force` line did exactly that before
 /// this fix). Every `Role::Switch` param in the whole generated tree is
-/// checked, not just the ones `off_summary` is set on, since a switch
-/// that never sets it is proved by the same assertion to already read
-/// sensibly negated as plain description text.
+/// checked: first, that this build's own description sets `off_summary`
+/// on it at all (a new switch with none would otherwise silently fall
+/// back to `add_switch`'s older-server compatibility path and pass this
+/// test for the wrong reason); then that the two help texts actually
+/// differ.
 #[test]
 fn a_switchs_off_help_describes_what_turning_it_off_does() {
     let api = description();
@@ -177,6 +179,17 @@ fn a_switchs_off_help_describes_what_turning_it_off_does() {
 
     for method in &api.methods {
         for param in method.params.iter().filter(|p| p.role == Role::Switch) {
+            assert!(
+                param.off_summary.is_some(),
+                "{}.{}'s --{} has no off_summary of its own; every switch this build's own \
+                 description declares must set one (R6) - add_switch's fallback to the \
+                 on-flag's summary is for a description from an older server, not for a \
+                 switch declared here",
+                method.name.noun,
+                method.name.verb,
+                param.flag()
+            );
+
             let noun_command = tree
                 .find_subcommand(&method.name.noun)
                 .unwrap_or_else(|| panic!("no {} subcommand", method.name.noun));

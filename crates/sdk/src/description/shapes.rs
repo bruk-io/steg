@@ -145,12 +145,13 @@ pub struct Param {
     pub required: bool,
     /// One line, which reaches both `--help` and the docs.
     pub summary: String,
-    /// The line that describes what turning a switch off does, for a
-    /// `Role::Switch` param whose on-state `summary` does not read
-    /// sensibly negated. `#[serde(default)]` so a newer client reading an
-    /// older server's description (which lacks the key) deserialises it
-    /// as `None`, the same fallback `add_switch` uses for a switch that
-    /// never sets it.
+    /// The line that describes what turning a switch off does, for every
+    /// `Role::Switch` param this build's own description declares (R6).
+    /// `#[serde(default)]` so a newer client reading an older server's
+    /// description (which lacks the key on every param, old ones
+    /// included) deserialises it as `None`; `add_switch`'s own fallback to
+    /// `summary` exists only for that older-server case, never for a
+    /// switch declared here.
     #[serde(default)]
     pub off_summary: Option<String>,
 }
@@ -169,8 +170,7 @@ impl Param {
         format!("no-{}", self.flag())
     }
 
-    /// Sets the text that describes what turning this switch off does,
-    /// where the on-state `summary` does not read sensibly negated.
+    /// Sets the text that describes what turning this switch off does.
     pub(super) fn with_off_summary(mut self, off_summary: &str) -> Self {
         self.off_summary = Some(off_summary.into());
         self

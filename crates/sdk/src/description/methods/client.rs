@@ -32,10 +32,10 @@ pub(super) fn client_methods() -> Vec<Method> {
             name: method("client", "list"),
             summary: "Every client connected to the server".into(),
             details: String::new(),
-            params: vec![switch(
-                "all",
-                "Command line clients as well, not just the app's",
-            )],
+            params: vec![
+                switch("all", "Command line clients as well, not just the app's")
+                    .with_off_summary("Only the app's own clients (the default)"),
+            ],
             returns: Returns::Records {
                 fields: client_fields(),
             },

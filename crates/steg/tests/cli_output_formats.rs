@@ -154,30 +154,6 @@ fn json_of(output: &Output) -> serde_json::Value {
 /// specific field names, never re-derived from the running binary.
 const SESSION_FIELD_NAMES: &[&str] = &["id", "label", "position", "colour", "current_tab"];
 
-/// Builds the plain-text row this task's renderer is expected to
-/// produce for one record, from its own parsed `--json` object -
-/// derived from the real reply, not a value hand-typed in this test
-/// (which would make the colour kernel assigns, for instance, this
-/// test's own assumption rather than a fact it checked).
-///
-/// Pre-dates `output.rs`'s own table renderer (task
-/// `03-table-renderer`): the one surviving caller, `record_renders_
-/// plain_through_a_real_server` (`session show`, `Returns::Record`),
-/// still goes through `record_row`'s own tab-separated form - `show`'s
-/// own labelled-line rendering is task `04-show-as-labelled-lines`'s
-/// concern, not this one's.
-fn expected_plain_row(object: &serde_json::Value, field_names: &[&str]) -> String {
-    field_names
-        .iter()
-        .map(|name| match object.get(*name) {
-            None | Some(serde_json::Value::Null) => String::new(),
-            Some(serde_json::Value::String(text)) => text.clone(),
-            Some(other) => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\t")
-}
-
 /// One table cell's own expected text (R3), built independently of
 /// `output.rs::table_cell_text` - never by calling the renderer under
 /// test.
@@ -195,6 +171,37 @@ fn expected_cell_text(value: &serde_json::Value) -> String {
         | serde_json::Value::Array(_)
         | serde_json::Value::Object(_) => value.to_string(),
     }
+}
+
+/// Task `04-show-as-labelled-lines` (R4): the labelled-line form
+/// `render_fields` is expected to produce for one record, built
+/// independently of `output.rs` - never by calling the renderer under
+/// test: one `FIELD: value` line per name, upper-cased, every value's
+/// own starting column aligned to the widest name (the colon, then a
+/// two-space gap, the same convention `expected_table`'s own header
+/// uses between columns, counted in `char`s). None of `SESSION_FIELD_
+/// NAMES`'s own values is ever structured, so this helper has no
+/// nested form to build - `output.rs`'s own unit tests are what prove
+/// that half (a hand-built `layout`-shaped field, no real method
+/// returning one through this crate's own real server today).
+fn expected_fields(object: &serde_json::Value, field_names: &[&str]) -> String {
+    let header: Vec<String> = field_names.iter().map(|name| name.to_uppercase()).collect();
+    let width = header
+        .iter()
+        .map(|name| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut text = String::new();
+    for (name, label) in field_names.iter().zip(header.iter()) {
+        let prefix = format!("{label}:");
+        let pad = (width + 3).saturating_sub(prefix.chars().count());
+        let value = expected_cell_text(object.get(*name).unwrap_or(&serde_json::Value::Null));
+        text.push_str(&prefix);
+        text.push_str(&" ".repeat(pad));
+        text.push_str(&value);
+        text.push('\n');
+    }
+    text
 }
 
 /// The table `render_table` (R1) is expected to produce for `records`,
@@ -393,6 +400,11 @@ fn records_render_quiet_and_json_through_a_real_server() {
 
 // --- Record --------------------------------------------------------------------
 
+/// Task `04-show-as-labelled-lines` (R4), through the real binary:
+/// `session show`'s plain form is now `render_fields`'s own aligned
+/// `FIELD: value` lines, built independently of `output.rs`
+/// (`expected_fields`, above), never by calling the renderer under
+/// test.
 #[test]
 fn record_renders_plain_through_a_real_server() {
     let dir = ScopedTempDir::new();
@@ -411,11 +423,11 @@ fn record_renders_plain_through_a_real_server() {
     let shown_json = run_steg(&["session", "show", &session_id, "--json"], &socket);
     assert_success(&shown_json);
     let object = json_of(&shown_json);
-    let expected_plain = expected_plain_row(&object, SESSION_FIELD_NAMES);
+    let expected_plain = expected_fields(&object, SESSION_FIELD_NAMES);
 
     let plain = run_steg(&["session", "show", &session_id], &socket);
     assert_success(&plain);
-    assert_eq!(stdout_of(&plain), format!("{expected_plain}\n"));
+    assert_eq!(stdout_of(&plain), expected_plain);
 }
 
 #[test]
@@ -444,10 +456,20 @@ fn record_renders_quiet_through_a_real_server() {
 /// (`crates/kernel/src/label.rs` bans only `/` and an all-digits label -
 /// nothing about a tab, newline or carriage return) carries a literal
 /// `\t`/`\n`/`\r` all the way from `session new --label` to `session
-/// show`'s own plain-text row, where each becomes a single space;
+/// show`'s own plain-text form, where each becomes a single space;
 /// `--json` keeps the exact value, found by hand first (`xxd` on the
 /// real binary's own output) before writing this down as a test rather
 /// than assumed from `output.rs`'s own unit tests alone.
+///
+/// Departure from the spec's own text (Design, "`--quiet`/`--json`
+/// regression proof, named exactly"): that section names this test as
+/// one of two that "survive completely untouched" through this spec's
+/// work. That holds through task `03-table-renderer` (R1-R3, R5, R6),
+/// which never touches `render_record`'s own plain-text branch at all -
+/// but task `04-show-as-labelled-lines` (R4, this task) is exactly the
+/// one that does, so this test's own plain-text assertion changes here,
+/// to the new labelled-line form; its `--json` assertion (R6, genuinely
+/// untouched by R4) does not move at all.
 #[test]
 fn a_label_containing_a_tab_newline_and_carriage_return_is_sanitised_in_plain_text_only() {
     let dir = ScopedTempDir::new();
@@ -477,9 +499,13 @@ fn a_label_containing_a_tab_newline_and_carriage_return_is_sanitised_in_plain_te
     let plain = run_steg(&["session", "show", &session_id], &socket);
     assert_success(&plain);
     // Computed independently of `output.rs`'s own `sanitize_for_plain_text`
-    // (never calling it), the same way `expected_plain_row` above never
-    // calls the renderer's own `scalar_text`: this is what a column
+    // (never calling it), the same way `expected_fields` above never
+    // calls the renderer's own `table_cell_text`: this is what the line
     // *should* read, not a restatement of what the code under test does.
+    // Built from the real `--json` object (`shown_json`, above) with
+    // only `label` replaced by its own sanitised text, so every other
+    // field - `current_tab`'s own real id included, otherwise unknown to
+    // this test - still comes from the live reply, not a guess.
     let sanitised_label: String = label
         .chars()
         .map(|character| {
@@ -490,11 +516,13 @@ fn a_label_containing_a_tab_newline_and_carriage_return_is_sanitised_in_plain_te
             }
         })
         .collect();
-    let expected_row = format!("{session_id}\t{sanitised_label}\t1\tviolet\t");
-    let plain_text = stdout_of(&plain);
-    assert!(
-        plain_text.starts_with(&expected_row),
-        "expected a row starting with {expected_row:?}, got {plain_text:?}"
+    let mut expected_object = json_of(&shown_json);
+    expected_object["label"] = serde_json::Value::String(sanitised_label);
+    let expected_plain = expected_fields(&expected_object, SESSION_FIELD_NAMES);
+    assert_eq!(
+        stdout_of(&plain),
+        expected_plain,
+        "label's own \\t/\\n/\\r must each become a single space in plain text only"
     );
 }
 

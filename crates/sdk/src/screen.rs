@@ -9,8 +9,8 @@
 //! "whichever task" - this is it, R106): every shape an attachment's own
 //! stream carries (the snapshot, and the updates that follow it) derives
 //! `serde`, already allowed in this crate for exactly this (`boundaries.
-//! toml`'s `[steg-sdk]`). `RowId`/`Page` stay undecorated here - scrollback
-//! paging is TASK-1.115's own.
+//! toml`'s `[steg-sdk]`). `RowId`/`Page` now derive it too (TASK-1.115,
+//! `pane.page`'s own wire shape).
 
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +143,53 @@ pub struct Cursor {
     pub shape: CursorShape,
 }
 
+/// Which mouse events a pane's program has asked to be told about (R4, R5;
+/// DEC private modes 1000/1002/1003).
+///
+/// Mode 9 (X10, the oldest and least capable) is deliberately left out of
+/// this cut's own enum: no program R12 names (vim, tmux, htop, less) ever
+/// asks for only X10 on its own terminfo-driven `smkx`-class entry into
+/// mouse mode (confirmed against `infocmp`'s own capabilities for each, the
+/// same way R10's module doc confirms `smkx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseTracking {
+    /// Mode 1000: a button press or release only.
+    Normal,
+    /// Mode 1002: [`Normal`](MouseTracking::Normal), plus movement while a
+    /// button is held.
+    Button,
+    /// Mode 1003: every movement, button held or not.
+    Any,
+}
+
+/// How a mouse report a pane's program asked for is encoded on the wire
+/// back to it (R4, R5; DEC private modes 1005/1006/1015).
+///
+/// Mode 1016 (SGR-pixels) is deliberately left out, for the same reason
+/// [`MouseTracking`] leaves out X10: no named program asks for only it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseFormat {
+    /// The original byte-encoded format, limited to coordinates below 223.
+    Normal,
+    /// Mode 1005: coordinates encoded as UTF-8.
+    Utf8,
+    /// Mode 1006: coordinates encoded as decimal text (SGR), with no
+    /// coordinate limit.
+    Sgr,
+    /// Mode 1015: urxvt's own decimal-text encoding.
+    Urxvt,
+}
+
+/// A pane's program's mouse-reporting mode: which events it asked to be
+/// told about, and in which format (R4, R5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseMode {
+    /// Which events are reported.
+    pub tracking: MouseTracking,
+    /// How each report is encoded.
+    pub format: MouseFormat,
+}
+
 /// A terminal's screen: every row, the cursor, and the terminal's size (AC
 /// #1; decision-2 section 3: "Snapshot, as plain data... sequence number,
 /// size, the screen as rows... the cursor" - `size` closes a field
@@ -163,6 +210,85 @@ pub struct Cursor {
 /// caller sharing this terminal's single `changes_since`). Attaching
 /// always reads a fresh `Screen` already, so no caller is ever left
 /// without a size at all.
+///
+/// Also carries the four input-mode facts R4 names (doc-16 R105): a
+/// pane's program can turn any of these on or off at any time, with no
+/// cell changing under it, so each is its own field rather than something
+/// read back out of the cells or the cursor.
+///
+/// Also carries [`top_row`](Screen::top_row) and [`oldest_row`](Screen::
+/// oldest_row) (R4; this task, "a-terminal-to-use-every-day/
+/// 15-top-row-identity"): the two row identities a client needs before it
+/// can page backward into scrollback at all - `pane.page` takes a
+/// [`RowId`] to start from, but nothing a client received before this
+/// task carried one.
+///
+/// ## Paging backward: the contract a client follows
+///
+/// `Terminal::page` (`crates/kernel/src/terminal.rs`) answers completely
+/// empty, never a partial page clipped to the real floor, the moment a
+/// request's own first row is older than the currently reported
+/// `oldest_row` (or names a foreign epoch) - so a client computing "the
+/// next page's own first row" from `top_row` alone has no way to keep
+/// that computation from landing below the real floor as it nears the top
+/// of scrollback, and the empty reply it would get back is indistinguishable
+/// from "nothing more exists". With both fields in hand:
+///
+/// - A client asking for the page before what it already holds computes
+///   the next request's own first row as `RowId { epoch: oldest_row.epoch,
+///   offset: held_oldest.offset.saturating_sub(count).max(oldest_row.
+///   offset) }` - the *later* of "held-oldest minus count" and the most
+///   recently reported `oldest_row`, using the newest `oldest_row` the
+///   client has seen, never a stale one from an earlier report.
+/// - A client knows it has reached the real top exactly when what it
+///   already holds begins at an id equal to the most recently reported
+///   `oldest_row` - a definite stopping condition, not an inference from
+///   an empty reply.
+/// - **The race that remains, and how a client must treat it:** between
+///   the moment a screen report is read and the moment the next page
+///   request actually reaches the server, more lines can be pruned -
+///   `oldest_row` can have advanced past what the client computed `first`
+///   against. A page requested with the contract above can still come
+///   back empty, or shorter than asked for, purely because of this timing,
+///   with nothing wrong in the client's own math at the time it asked. A
+///   client must not treat an empty or short reply as "exhausted" on its
+///   own: it re-checks the request's own `first` against the *newest*
+///   `oldest_row` it has since seen (a later report may have already
+///   arrived with one) and, if `first` is now behind that newer
+///   `oldest_row`, asks again from the newer value rather than giving up.
+///   An empty reply means "truly exhausted" only once the request's own
+///   `first` was already at or after the `oldest_row` known at the moment
+///   the reply is judged, not merely the one known when the request was
+///   sent.
+/// - **An empty reply while `alternate_screen` is `true` is neither of the
+///   above - do not treat it as exhaustion, and do not re-ask against a
+///   newer `oldest_row` either.** `Terminal::page` refuses every request
+///   while the alternate screen is active, whatever `first` is, even
+///   `oldest_row` itself: the engine cannot serve the primary screen's
+///   own content then (confirmed by reading it - `crates/kernel/src/
+///   terminal.rs`'s own `Terminal::primary_total_rows` doc has the
+///   citations), so there is nothing it could return that would not risk
+///   naming a different row than the id does before and after. Across
+///   an excursion with no column-count-changing resize, every kept row
+///   keeps its identity, and `oldest_row` does not move while
+///   `alternate_screen` is `true` at all - a client holding it, and
+///   seeing no epoch change, needs no special handling beyond waiting
+///   for `alternate_screen` to go back to `false`. **A resize that ends
+///   the epoch while the alternate screen is active starts a new epoch
+///   exactly as it would at any other time** (`Terminal::resize`'s own
+///   doc; proved mid-excursion by `a_resize_during_the_excursion_still_
+///   holds_the_epoch_rule_with_nothing_reused`, `crates/kernel/src/
+///   terminal.rs`'s own test) - a client treats this the same way it
+///   treats any other epoch change, the general rule this contract
+///   already states above ("an epoch that has since ended" is one of
+///   the two reasons a page comes back empty): the moment it sees a
+///   newer `oldest_row` whose `epoch` differs from the one it is
+///   holding, the held `top_row`/`oldest_row` are from a retired epoch,
+///   and it discards them and starts again from the newly reported
+///   identities, rather than keep waiting on the stale pair. `top_row`
+///   is not part of this contract and is not safe to read for any other
+///   purpose during an excursion either - see [`Screen::top_row`]'s own
+///   doc for precisely what it reports instead, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     /// The screen's rows, top to bottom.
@@ -172,6 +298,92 @@ pub struct Screen {
     /// The terminal's size in whole cells, read fresh at the moment this
     /// `Screen` was built (doc-14: "the snapshot already carries a size").
     pub size: Size,
+    /// The pane's program's mouse-reporting mode, or `None` when it has
+    /// not turned one on (R4, R5).
+    pub mouse: Option<MouseMode>,
+    /// Whether the pane's program has bracketed paste on (R4, R11).
+    pub bracketed_paste: bool,
+    /// Whether the pane's program has application cursor keys on (R4, R10;
+    /// DECCKM).
+    pub application_cursor_keys: bool,
+    /// Whether the alternate screen is the one currently active (R4).
+    pub alternate_screen: bool,
+    /// The absolute identity of the row drawn as `rows[0]` of this screen -
+    /// the live screen's own top row. Not the same as [`oldest_row`](
+    /// Screen::oldest_row) on the primary screen once anything has
+    /// scrolled into history.
+    ///
+    /// **While the alternate screen is active, this is *not* the primary
+    /// screen's own top row, frozen or otherwise, and a client must not
+    /// read it for that meaning then.** Only [`oldest_row`](Screen::
+    /// oldest_row) stays frozen at the primary screen's own real value for
+    /// the whole excursion - this field does not: it collapses onto
+    /// [`oldest_row`](Screen::oldest_row)'s own value the instant the
+    /// excursion begins (not because the live screen's own top row happens
+    /// to sit there, but because the formula that computes it reads the
+    /// alternate screen's own `total_rows`/row count instead of the
+    /// primary's, and the alternate screen keeps no scrollback of its
+    /// own, confirmed by reading the engine (`third_party/ghostty/src/
+    /// terminal/Terminal.zig`'s own `switchScreen` always creates it with
+    /// no scrollback allowance at all, so its `total_rows` always equals
+    /// its own row count), then springs back to exactly its own,
+    /// unchanged pre-excursion value the instant the excursion ends -
+    /// never the alternate screen's own, momentary content either way,
+    /// and never retired (fixed by pull request 133's own review, against
+    /// this task's first cut, which found the opposite - entering the
+    /// alternate screen looked like a prune to the kernel's own
+    /// pre-existing heuristic, permanently retiring every primary row
+    /// that existed before, even though nothing was actually lost - the
+    /// kernel's own accounting bug, not a fact about the engine - and the
+    /// review's own second round, which found this doc itself then
+    /// claiming the opposite of what this field actually does). Nothing
+    /// can actually be read under any id while the alternate screen is
+    /// active, including whatever `top_row` currently equals: `Terminal::
+    /// page` (`crates/kernel/src/terminal.rs`) refuses every request
+    /// then, never the alternate screen's own content under a
+    /// primary-screen id - see its own doc for why, and `Terminal::
+    /// leaving_the_alternate_screen_restores_the_exact_same_row_ids_and_
+    /// content` plus `Terminal::top_row_collapses_onto_oldest_row_during_
+    /// an_excursion_and_springs_back_on_exit` for the proof that both
+    /// fields, and every row they and the rest of scrollback still name,
+    /// come back exactly as they were on leaving.
+    ///
+    /// Across a column-count-changing resize, both fields move to the new
+    /// epoch together, but are only *equal* at that instant when nothing
+    /// existed behind the live screen before the resize: ghostty's own
+    /// reflow carries every previously-retained row forward into the new
+    /// epoch, not only the viewport, so a pane that already had real
+    /// scrollback starts its new epoch with that same history already
+    /// behind `top_row` too (found by this task's own test run, not
+    /// assumed - `crates/kernel/src/terminal.rs`'s own
+    /// `a_column_changing_resize_bumps_both_top_row_and_oldest_rows_epoch_
+    /// together` and `a_column_changing_resize_with_no_prior_scrollback_
+    /// lands_top_row_and_oldest_row_equal`). This holds even when the
+    /// resize happens mid-excursion, on the alternate screen (`crates/
+    /// kernel/src/terminal.rs`'s own `a_resize_during_the_excursion_
+    /// still_holds_the_epoch_rule_with_nothing_reused`): every id from
+    /// before the resize, on either screen, is retired outright, never
+    /// remapped - the epoch rule, not the excursion, decides this. Across
+    /// a row-count-only resize, this one moves (the active area's own
+    /// height changed) while `oldest_row` does not.
+    pub top_row: RowId,
+    /// The absolute identity of the oldest row the pane still retains in
+    /// the current epoch - the wire-facing twin of `Terminal::oldest_row`.
+    /// Frozen at its own real value for the whole duration of an
+    /// alternate-screen excursion that stays within the epoch it began
+    /// in - unlike [`top_row`](Screen::top_row), which does not stay at
+    /// its own value then; see that field's own doc for precisely what
+    /// it reports instead, and why the two still read equal to each
+    /// other throughout regardless. Across a row-count-only resize, this
+    /// one does **not** move. Across a column-count-changing resize - no
+    /// less possible mid-excursion, on the alternate screen, than at any
+    /// other time - it lands on the new epoch's floor instead of its
+    /// pre-excursion value, the same instant `top_row` does: the epoch
+    /// rule, not the excursion, decides this, the same as `top_row`'s
+    /// own doc says. See the module doc above ("Paging backward") for
+    /// the contract a client follows with both fields in hand, including
+    /// this case.
+    pub oldest_row: RowId,
 }
 
 /// `pane.attach`'s own reply (decision-2 section 3; TASK-1.46's
@@ -208,7 +420,7 @@ pub struct PaneAttached {
 /// Ordered by `epoch` first, then `offset`, so a later epoch always
 /// compares greater regardless of its own offsets, and within one epoch a
 /// caller can tell whether one id is ahead of or behind another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RowId {
     /// Which identity epoch this id belongs to.
     pub epoch: u64,
@@ -267,6 +479,32 @@ pub enum ScreenUpdate {
         rows: Vec<(u16, Row)>,
         /// The cursor, read on every call.
         cursor: Cursor,
+        /// The pane's program's mouse-reporting mode, read on every call
+        /// the same way `cursor` is (R4, R5): a mode can flip with no cell
+        /// changing under it, so a `Delta` with no field of its own would
+        /// leave a client's copy stale the moment that happens.
+        mouse: Option<MouseMode>,
+        /// Whether the pane's program has bracketed paste on, read on
+        /// every call the same way `cursor` is (R4, R11).
+        bracketed_paste: bool,
+        /// Whether the pane's program has application cursor keys on, read
+        /// on every call the same way `cursor` is (R4, R10; DECCKM).
+        application_cursor_keys: bool,
+        /// Whether the alternate screen is the one currently active, read
+        /// on every call the same way `cursor` is (R4).
+        alternate_screen: bool,
+        /// The live screen's own top row **outside an alternate-screen
+        /// excursion** - read fresh on every call the same way `cursor`
+        /// is (this task, "a-terminal-to-use-every-day/15-top-row-
+        /// identity"; `Screen::top_row`'s own doc says precisely what it
+        /// reports instead while `alternate_screen` is `true`, and why -
+        /// not the frozen value a quick read of this field's name might
+        /// suggest).
+        top_row: RowId,
+        /// The oldest row the pane still retains in the current epoch,
+        /// read fresh on every call the same way `cursor` is (`Screen::
+        /// oldest_row`'s own doc).
+        oldest_row: RowId,
         /// The point to hold and give back on the next call.
         seq: u64,
     },
@@ -290,10 +528,43 @@ pub enum ScreenUpdate {
     },
 }
 
+/// The most rows a `pane.page` *request* may ask for (this task's own
+/// review finding: an earlier cut left `rows` unbounded on the wire).
+/// This is a request-size limit, not what keeps a reply under the wire's
+/// frame cap - a [`Page`]'s rows are the same `Vec<Run>` shape [`Screen`]
+/// carries, a full [`CellStyle`] per run, not `pane.capture`'s plain
+/// text, and nothing bounds a pane's own width (a client can declare a
+/// tab up to `u16::MAX` columns wide, `tab.declare-size`), so even a
+/// request within this bound can still build a reply over the cap. The
+/// byte budget a reply is actually trimmed to before it is sent
+/// (`PAGE_REPLY_BUDGET`, `crates/server/src/runtime/input.rs`) is what
+/// guarantees that; this constant only keeps one request from asking for
+/// an unreasonable row count in the first place, the same way a bound
+/// elsewhere in this API keeps a request sane without being the thing
+/// that proves a reply fits.
+///
+/// Arithmetic, for why 128 specifically: one run, with every `CellStyle`
+/// field populated (`fg` and `bg` both `Some`, every boolean `true`,
+/// `underline_colour` `Some`, and a multi-codepoint grapheme cluster
+/// such as a four-person family emoji in `text`) serialises, as plain
+/// JSON, to 322 bytes (measured, and confirmed independently on this
+/// pull request's own re-review). At `MAX_PAGE_ROWS` (128) rows, that
+/// worst case crosses [`crate::MAX_PAYLOAD`] at about 203 columns
+/// (`8_388_603 / 128 / 322 ≈ 203.7`) - which is exactly the scenario
+/// `PAGE_REPLY_BUDGET`'s own trim exists to catch, not a case this
+/// constant closes on its own. 128 is the smallest round number at or
+/// above the largest `rows` this crate's own functional tests already
+/// ask for (100), which is the actual reason for the number: a client
+/// asking for noticeably more than a screenful of scrollback at once is
+/// better served by asking again than by one request trying to carry an
+/// unbounded amount, however that request's own reply then gets kept
+/// under the cap.
+pub const MAX_PAGE_ROWS: u16 = 128;
+
 /// A page of rows fetched by absolute identity (AC #2, #3; decision-2
 /// section 3's "a page request says which rows it wants and the answer
 /// says which rows it got").
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     /// The rows this page actually holds, each with its own id.
     ///
@@ -301,14 +572,28 @@ pub struct Page {
     /// an epoch that has since ended - never a short page padded with
     /// substitutes, and never an error: asking for rows that are gone
     /// answers that they are gone.
+    ///
+    /// A page that is *not* empty can still hold fewer rows than were
+    /// asked for, while more exist right after the last one returned
+    /// (this task's own re-review finding): the server trims a reply
+    /// that would otherwise be too large to send over the wire,
+    /// dropping rows from the end furthest from the row asked to start
+    /// at, so what is kept is always a contiguous run beginning there,
+    /// never a hole in the middle and never the wrong end. Only an
+    /// empty page means nothing is there; a short, non-empty one means
+    /// "ask again". To continue, take the last row actually returned -
+    /// its own [`RowId`] is right there, carried alongside it - and ask
+    /// again from the same `epoch` at `offset + 1`; keep doing that
+    /// until a reply comes back empty, which is the only signal that
+    /// there is truly nothing more.
     pub rows: Vec<(RowId, Row)>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CellStyle, Cursor, CursorShape, EndReason, PaneAttached, Rgb, Run, Screen, ScreenUpdate,
-        Underline, Wide,
+        CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode, MouseTracking, Page,
+        PaneAttached, Rgb, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
     };
     use crate::layout::Size;
 
@@ -393,12 +678,42 @@ mod tests {
                 shape: CursorShape::BlockHollow,
             },
             size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 9,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 2,
+            },
         }
     }
 
     #[test]
     fn a_screen_with_every_cell_style_round_trips() {
         round_trips(&sample_screen());
+    }
+
+    /// `sample_screen`'s own `top_row` and `oldest_row` already differ (9
+    /// and 2) - this names that on purpose, so a bug that writes one
+    /// field's value into the other's slot (a transposed assignment, a
+    /// copy-pasted field name) fails here rather than passing by
+    /// coincidence of both sides agreeing on the same value.
+    #[test]
+    fn a_screens_top_row_and_oldest_row_round_trip_as_the_distinct_values_they_are() {
+        let screen = sample_screen();
+        assert_ne!(
+            screen.top_row, screen.oldest_row,
+            "this test's own fixture must give the two fields different values"
+        );
+        let json = serde_json::to_vec(&screen).unwrap();
+        let back: Screen = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.top_row, screen.top_row);
+        assert_eq!(back.oldest_row, screen.oldest_row);
     }
 
     #[test]
@@ -429,7 +744,168 @@ mod tests {
         round_trips(&ScreenUpdate::Delta {
             rows: vec![(0, sample_screen().rows[0].clone()), (2, vec![])],
             cursor: sample_screen().cursor,
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 9,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 2,
+            },
             seq: 42,
+        });
+    }
+
+    /// `RowId` and `Page` both just gained `Serialize`/`Deserialize` (this
+    /// task's own job) - exercises both derives at once, since `Page::
+    /// rows` is `Vec<(RowId, Row)>`: a non-empty page, several rows,
+    /// several distinct `RowId`s (different `offset`s, and one from a
+    /// different `epoch`, so neither field round-tripping by coincidence
+    /// of both sides defaulting to the same value would pass unnoticed).
+    #[test]
+    fn a_page_with_several_rows_from_different_epochs_round_trips() {
+        round_trips(&Page {
+            rows: vec![
+                (
+                    RowId {
+                        epoch: 0,
+                        offset: 1,
+                    },
+                    vec![Run {
+                        text: "a".to_string(),
+                        style: every_underline_and_wide_style()[0].clone(),
+                    }],
+                ),
+                (
+                    RowId {
+                        epoch: 0,
+                        offset: 2,
+                    },
+                    vec![],
+                ),
+                (
+                    RowId {
+                        epoch: 1,
+                        offset: 0,
+                    },
+                    vec![Run {
+                        text: "b".to_string(),
+                        style: every_underline_and_wide_style()[1].clone(),
+                    }],
+                ),
+            ],
+        });
+    }
+
+    /// `Page::rows` empty is a real, meaningful value (every row asked for
+    /// is gone - the module's own doc), not a placeholder, so it gets its
+    /// own round trip rather than being left to `serde`'s default handling
+    /// of an empty `Vec`.
+    #[test]
+    fn a_page_with_every_row_gone_round_trips() {
+        round_trips(&Page { rows: Vec::new() });
+    }
+
+    /// Exercises every `MouseTracking` variant, so a forgotten
+    /// `#[derive(Serialize, Deserialize)]` fails here rather than only
+    /// being skipped by a narrower test that never reaches it (the same
+    /// reason `every_underline_and_wide_style`, above, exists).
+    #[test]
+    fn every_mouse_tracking_variant_round_trips() {
+        for tracking in [
+            MouseTracking::Normal,
+            MouseTracking::Button,
+            MouseTracking::Any,
+        ] {
+            round_trips(&tracking);
+        }
+    }
+
+    /// Exercises every `MouseFormat` variant, for the same reason
+    /// `every_mouse_tracking_variant_round_trips` does.
+    #[test]
+    fn every_mouse_format_variant_round_trips() {
+        for format in [
+            MouseFormat::Normal,
+            MouseFormat::Utf8,
+            MouseFormat::Sgr,
+            MouseFormat::Urxvt,
+        ] {
+            round_trips(&format);
+        }
+    }
+
+    /// Every `MouseTracking` crossed with every `MouseFormat`, so a
+    /// `MouseMode` that only round-trips for one particular pairing (the
+    /// kind of bug a derive on the outer struct alone would not catch)
+    /// fails here.
+    #[test]
+    fn every_mouse_mode_combination_round_trips() {
+        for tracking in [
+            MouseTracking::Normal,
+            MouseTracking::Button,
+            MouseTracking::Any,
+        ] {
+            for format in [
+                MouseFormat::Normal,
+                MouseFormat::Utf8,
+                MouseFormat::Sgr,
+                MouseFormat::Urxvt,
+            ] {
+                round_trips(&MouseMode { tracking, format });
+            }
+        }
+    }
+
+    /// `a_screen_with_every_cell_style_round_trips` only ever sees the four
+    /// input-mode facts at their off value (`sample_screen`'s own
+    /// default) - this is the same `Screen`, but with every one of them
+    /// turned on, so a field that happens to round-trip correctly only
+    /// when `false`/`None` (the common bug for a newly added `bool` whose
+    /// `Deserialize` impl is otherwise untested at `true`) fails here.
+    #[test]
+    fn a_screen_with_every_input_mode_fact_on_round_trips() {
+        round_trips(&Screen {
+            mouse: Some(MouseMode {
+                tracking: MouseTracking::Any,
+                format: MouseFormat::Sgr,
+            }),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            ..sample_screen()
+        });
+    }
+
+    /// The `Delta` sibling of `a_screen_with_every_input_mode_fact_on_round_trips`:
+    /// `Delta` carries its own copies of the four fields (module doc,
+    /// "not only to `Full`"), so this is its own test, not implied by the
+    /// `Screen`-level one above.
+    #[test]
+    fn screen_update_delta_with_every_input_mode_fact_on_round_trips() {
+        round_trips(&ScreenUpdate::Delta {
+            rows: vec![(0, sample_screen().rows[0].clone())],
+            cursor: sample_screen().cursor,
+            mouse: Some(MouseMode {
+                tracking: MouseTracking::Button,
+                format: MouseFormat::Utf8,
+            }),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            top_row: RowId {
+                epoch: 1,
+                offset: 15,
+            },
+            oldest_row: RowId {
+                epoch: 1,
+                offset: 4,
+            },
+            seq: 43,
         });
     }
 

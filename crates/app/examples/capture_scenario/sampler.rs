@@ -1,0 +1,552 @@
+//! Advances the scenario's own clock, samples a frame at the fixed interval across every
+//! wait (R5), and writes the step-boundary stills and the full recording.
+//!
+//! `ScenarioClock` is the scenario-only [`steg_app::clock::Clock`] implementation the module
+//! docs on `crates/app/src/clock.rs` and this intent's own task point at - it lives here, in
+//! the example, never in `src/` (R8, R11). It is a bare `Cell<Instant>`: `now()` only ever
+//! reads it back, with no callback into anything else, so holding `CursorFadeState`'s own
+//! `RefCell` borrow while `paint_cursor_fade` calls `fade_state.clock.now()`
+//! (`crates/app/src/terminal_element.rs`) never re-enters that borrow.
+//!
+//! Two clocks advance together on every sampled tick, not one: this scenario's own
+//! [`ScenarioClock`] (what [`steg_app::terminal_element::paint_cursor_fade`] reads to
+//! compute the dissolve's phase) and gpui's own `HeadlessAppContext::advance_clock` (what
+//! wakes `schedule_fade_wake`'s pending timer, `cx.background_executor().timer(duration)`,
+//! so a *new* paint actually happens reflecting the new phase). `Window::render_to_image`
+//! only ever reads back the most recently painted frame
+//! (`crates/gpui/src/window.rs::render_to_image`, read directly at the pinned rev) - it
+//! never forces a fresh paint - so advancing only this scenario's own clock, with gpui's own
+//! dispatcher clock left untouched, would capture the same stale frame every time.
+//!
+//! [`Drawing`] (gpui's own window/executor) and the wait connection (`wait.rs`'s own
+//! parameters) are kept as separate function parameters throughout, rather than one struct
+//! holding both: a step's own key-wait needs to hand the wait connection to
+//! [`wait::wait_for_pane_output`] while a closure that only touches `Drawing` keeps
+//! capturing it - one struct spanning both would make that closure capture the whole thing
+//! and conflict with the wait connection being borrowed for the same call.
+
+use std::cell::Cell;
+use std::io::Read;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use gpui::{AnyWindowHandle, HeadlessAppContext, Keystroke, OperatingSystem, WindowHandle};
+use image::codecs::gif::GifEncoder;
+use image::{Delay, Frame, RgbaImage};
+use steg_app::AppWindow;
+use steg_sdk::Connection;
+
+use crate::scenario::{Confirm, Scenario, Step};
+use crate::wait;
+
+/// A scenario-only clock (R8): a plain [`Cell<Instant>`], advanced one fixed tick at a time
+/// by this module's own [`run`] - never the wall clock.
+pub struct ScenarioClock {
+    current: Cell<Instant>,
+}
+
+impl ScenarioClock {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            current: Cell::new(Instant::now()),
+        }
+    }
+
+    fn advance(&self, by: Duration) {
+        self.current.set(self.current.get() + by);
+    }
+}
+
+impl Default for ScenarioClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl steg_app::clock::Clock for ScenarioClock {
+    fn now(&self) -> Instant {
+        self.current.get()
+    }
+}
+
+/// The headless app, the window (both as the type-erased handle `capture_screenshot`/
+/// `dispatch_keystroke` need, and as the typed handle that reads `AppWindow`'s own state
+/// back - [`model_seq`]'s own doc), the never-shown decoy window a [`Step::Focus(false)`]
+/// activates in the real window's place (task 09's own addition - `main.rs`'s own module doc
+/// on why one exists at all), and the scenario's own clock - everything one sampled tick or
+/// one dispatched key touches. Kept separate from the wait connection (see the module doc).
+pub struct Drawing<'a> {
+    pub cx: &'a mut HeadlessAppContext,
+    pub window: AnyWindowHandle,
+    pub typed_window: WindowHandle<AppWindow>,
+    pub decoy: AnyWindowHandle,
+    pub clock: &'a ScenarioClock,
+}
+
+/// One tick: advances both clocks in lockstep, lets gpui's own executor run once (draining
+/// the now-due fade-wake timer, and whatever `AppWindow`'s own reader thread has *already*
+/// delivered by this moment), and captures a frame.
+///
+/// Callers owe this function one thing it does not check itself: by the time this is
+/// called, whatever this step's own boundary still needs to show must already be true of
+/// `AppWindow`'s own model - confirmed, not merely likely. For a step that dispatches a key
+/// expecting pane output, that confirmation is [`wait_for_model_seq`]; for a step that
+/// expects none (`Confirm::NoOutput`), there is nothing in flight to confirm in the first
+/// place (this function's own module doc on that arm of [`run`]). This function used to
+/// paper over that itself, with a fixed number of short sleeps before every single capture
+/// (`fd856b3b`'s own `SETTLE_PASSES`/`SETTLE_PAUSE`) - found, on review, to be exactly the
+/// "fixed sleep" R6 rules out: nothing stopped it from capturing before the model had
+/// actually caught up on a more loaded machine, silently, with no diagnostic and exit `0`.
+fn tick(drawing: &mut Drawing<'_>, interval: Duration, frames: &mut Vec<RgbaImage>) -> RgbaImage {
+    drawing.clock.advance(interval);
+    drawing.cx.advance_clock(interval);
+    drawing.cx.run_until_parked();
+    let frame = drawing
+        .cx
+        .capture_screenshot(drawing.window)
+        .expect("the headless renderer returns a frame for an unshown window");
+    frames.push(frame.clone());
+    frame
+}
+
+/// Reads `AppWindow`'s own [`AppWindow::last_applied_seq`] directly - `0` before it has
+/// attached to anything, matching `seq`'s own "`0` is never a real one" convention
+/// (`crate::wait`'s own module doc), so this is always safe to compare against a real
+/// `target_seq` with no `Option` handling at any call site.
+fn model_seq(drawing: &mut Drawing<'_>) -> u64 {
+    drawing
+        .typed_window
+        .update(drawing.cx, |view, _window, _cx| view.last_applied_seq())
+        .expect("the headless window is still open")
+        .unwrap_or(0)
+}
+
+/// How often [`wait_for_model_seq`] checks the model again between passes - real time,
+/// since what it is actually waiting on is a separate OS thread
+/// (`crates/app/src/client.rs::read_loop`) reading, decoding and handing a frame to gpui's
+/// own executor; this harness cannot block on that directly (`HeadlessAppContext`'s own
+/// executor is driven by this same, single calling thread, with no way to suspend it until
+/// a cross-thread wake arrives and still make progress on anything, this included).
+const MODEL_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// How long [`wait_for_model_seq`] waits, in total, before failing the run loudly (R3, R6) -
+/// the same generous order of magnitude `wait.rs`'s own `WAIT_BOUND` gives the harness's own
+/// connection, for the same reason: a real reader thread on a real, possibly loaded machine,
+/// never a person's own patience.
+const MODEL_CONFIRM_BOUND: Duration = Duration::from_secs(20);
+
+/// How long [`fail_fast_if_server_gone`] waits on one read before giving the model another
+/// chance - short enough that it adds nothing noticeable to [`MODEL_POLL_INTERVAL`]'s own
+/// cadence, long enough to be a real read, not a busy spin: `set_read_timeout` refuses a
+/// zero duration outright (`UnixStream`'s own documented panic-free `Err`, not assumed).
+const CONNECTION_POLL_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// Blocks (bounded, R6) until `drawing`'s own window reports, through [`AppWindow::
+/// last_applied_seq`] (a disclosed, read-only departure from R11 - this task's own pull
+/// request names the reason), that its model has applied an update at or past `target_seq` -
+/// the pane-wide sequence number `wait::wait_for_pane_output` already confirmed the *server*
+/// sent. That confirms only the server side; this is the other half, and the one this
+/// task's own review found missing - without it, nothing stopped a still from being
+/// captured before `AppWindow`'s own, separate connection (its own real OS thread, decoding
+/// on its own schedule) had actually caught up, silently.
+///
+/// A bounded loop, not a blind sleep: each pass turns gpui's own executor
+/// (`run_until_parked`, applying whatever that thread has *already* delivered by this
+/// moment) and checks the real condition before ever letting the caller capture anything -
+/// never because some fixed amount of time merely passed (`fd856b3b`'s own finding, which
+/// this replaces). The real OS thread this waits on still needs genuine wall-clock time to
+/// run, which is why this still sleeps a short, fixed real interval between checks
+/// ([`MODEL_POLL_INTERVAL`]) - a disclosed reading of R6's "never... a loop that polls":
+/// what makes this different from the sleep it replaces is that every pass checks an actual,
+/// checkable fact and the loop can only ever end two ways, confirmed or loudly failed, never
+/// by assuming.
+///
+/// Each pass also checks `wait_stream` for a clean EOF (`fail_fast_if_server_gone`) - a
+/// re-review finding on this task's own pull request: this loop's own condition
+/// (`AppWindow`'s model) never touches a socket at all, so losing the server mid-wait went
+/// unnoticed here until the full `MODEL_CONFIRM_BOUND` ran out - up to twenty seconds of
+/// this same loop spinning gpui's own executor for a server that was already gone, on every
+/// recipe exit path that left the example process orphaned instead of killing it outright.
+/// This reuses the harness's own existing second connection (`wait.rs`'s own module doc:
+/// proving only that the *server* sent something, never reading or applying it) rather than
+/// adding anything new to read `AppWindow` with.
+///
+/// Advances neither clock (R2): the scenario's own clock and gpui's own dispatcher clock
+/// each advance exactly once, by the caller, strictly after this returns - advancing either
+/// one inside this loop would make the cursor-fade dissolve's own phase depend on how many
+/// passes a real, scheduling-dependent wait happened to take, exactly the nondeterminism R2
+/// rules out.
+///
+/// # Panics
+/// If the model does not report reaching `target_seq` within [`MODEL_CONFIRM_BOUND`], or the
+/// harness's own connection closes first - names `step` in the message either way, so a stuck
+/// or abandoned run says which step it was on, never merely that it stuck.
+fn wait_for_model_seq(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    target_seq: u64,
+    step: &str,
+) {
+    let deadline = Instant::now() + MODEL_CONFIRM_BOUND;
+    loop {
+        drawing.cx.run_until_parked();
+        let current = model_seq(drawing);
+        if current >= target_seq {
+            return;
+        }
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
+        assert!(
+            Instant::now() < deadline,
+            "{step}: the window's own model never reported applying seq {target_seq} (last \
+             seen {current}) within {MODEL_CONFIRM_BOUND:?} - refusing to capture a still \
+             that might not reflect this step's own effect (R6)"
+        );
+        std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
+/// A short, non-blocking-in-practice read of `stream` (bounded by
+/// [`CONNECTION_POLL_TIMEOUT`]) to notice this run's own server disappearing out from under
+/// [`wait_for_model_seq`] promptly, instead of only once its full bound runs out (this
+/// function's own caller, above, has the rest of the reasoning). Any bytes actually read are
+/// handed to `connection`, exactly as every other read in this crate does, so nothing this
+/// call happens to pick up is ever lost for a later, real poll of the same connection.
+///
+/// # Panics
+/// If `stream` reports a clean EOF (the server closed it) or any other read error.
+fn fail_fast_if_server_gone(stream: &mut UnixStream, connection: &mut Connection, step: &str) {
+    stream
+        .set_read_timeout(Some(CONNECTION_POLL_TIMEOUT))
+        .expect("set a read timeout");
+    let mut buf = [0_u8; 65536];
+    match stream.read(&mut buf) {
+        Ok(0) => panic!(
+            "{step}: the server closed this run's own harness connection while waiting on \
+             the window's own model - refusing to spin out the rest of \
+             {MODEL_CONFIRM_BOUND:?} waiting on a server that is already gone (R3, R6)"
+        ),
+        Ok(n) => connection.receive(&buf[..n]),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        Err(error) => panic!(
+            "{step}: reading this run's own harness connection while waiting on the window's \
+             own model: {error}"
+        ),
+    }
+}
+
+/// Dispatches `key` through gpui's own, always-public `Window::dispatch_keystroke` - never
+/// OS-level input injection (R1): this calls into the window's existing key-handling chain
+/// exactly as a real keystroke would, in process, with nothing reaching the operating
+/// system's own event queue.
+fn dispatch(drawing: &mut Drawing<'_>, key: &str) {
+    let keystroke = Keystroke::parse_with_os(key, OperatingSystem::Mac)
+        .unwrap_or_else(|error| panic!("bad keystroke {key:?} in the scenario: {error}"));
+    drawing
+        .cx
+        .update_window(drawing.window, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        })
+        .expect("dispatch the scripted keystroke");
+}
+
+/// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
+/// [`Keystroke::parse_with_os`] expects.
+///
+/// Every character this tool's scenarios type is plain ASCII, so this never needs more than
+/// gpui's own named `"space"` key and a bare single-character string: `Keystroke`'s own
+/// parser already turns a lone uppercase ASCII letter into shift plus its lowercase form
+/// (`S` becomes shift-s, read back out through `key_char` as `S` again), and turns a lone
+/// `"-"` into the literal hyphen key - its own documented special case for a key string that
+/// `ends_with('-')` - rather than an empty, invalid modifier list. Every other printable ASCII
+/// character (a digit, `[`, `]`, `{`, `}`, `=`, `>`, a lowercase letter) already parses as
+/// itself with no help from this function.
+fn keystroke_for_char(ch: char) -> String {
+    if ch == ' ' {
+        "space".to_string()
+    } else {
+        ch.to_string()
+    }
+}
+
+/// Runs every step of `scenario`, writing each step's own boundary still to
+/// `out_dir/<index>.png` and the full ordered sequence of every sampled frame to
+/// `out_dir/recording.gif` (R5). `wait_stream`/`wait_connection`/`wait_attachment` are the
+/// harness's own second connection, attached to the same pane `drawing.window` is
+/// (`wait.rs`'s own doc) - used only to know when the server sent the pane's real output,
+/// never to read or apply its content; confirming that `drawing`'s own window has *applied*
+/// it is [`wait_for_model_seq`]'s own job, not this connection's. `last_seq` is the same
+/// cell [`wait_for_attach`] already seeded - carried in across the call so this run's own
+/// first key compares against the `seq` the attach wait last saw, never `0` again as if
+/// nothing had happened yet (`wait.rs`'s own doc). Returns the number of frames in the
+/// recording, for the caller's own report.
+pub fn run(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    scenario: &Scenario,
+    out_dir: &Path,
+) -> usize {
+    std::fs::create_dir_all(out_dir).expect("create the scenario's own output directory");
+    let mut frames: Vec<RgbaImage> = Vec::new();
+    // A `Confirm::NoOutput` step's own claim - checked, not assumed, over the `Step::Wait`
+    // `scenario.rs` requires to follow it (`Confirm`'s own doc): `Some((index, baseline))`
+    // from the moment such a step runs until the following `Step::Wait` has checked it.
+    let mut pending_no_output_check: Option<(usize, u64)> = None;
+
+    for (index, step) in scenario.steps.iter().enumerate() {
+        let boundary = match step {
+            Step::Key {
+                key,
+                confirm: Confirm::SeqAdvances,
+            } => {
+                // Discards anything already queued on the wait connection before this key
+                // is even sent, and updates `last_seq` from whichever of it carries one -
+                // otherwise the wait just below could resolve on a frame the pane's own
+                // worker tick produced earlier, for an unrelated reason, before this key's
+                // real effect ever arrives (`wait::drain_pending`'s own doc: found exactly
+                // this way, as a non-reproducible frame across two runs, R2).
+                wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
+                dispatch(drawing, key);
+                // R6: bounded wait on a *new* real event (its own `seq` past `last_seq` -
+                // `wait.rs`'s own doc explains why "any next frame" was not enough) - never
+                // a fixed sleep, never a poll-and-check loop. `on_tick` is a no-op here,
+                // deliberately (R2): how many times this read-with-timeout loop retries
+                // before the real event lands depends on real wall-clock scheduling, which
+                // varies run to run even on the same machine - sampling on every retry would
+                // make the recording's own frame count, and therefore this step's own
+                // boundary still, byte-identical only by chance. Only the *quiet* wait
+                // (`Step::Wait`, below) ticks a fixed, author-chosen number of times, which
+                // is deterministic by construction.
+                let target_seq = wait::wait_for_pane_output(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    scenario.interval,
+                    last_seq,
+                    || {},
+                );
+                // The other half of R6 (this task's own review finding): the server having
+                // sent it is not this *window's* own model having applied it.
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    target_seq,
+                    &format!("step {index} ({key:?})"),
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::Key {
+                key,
+                confirm: Confirm::NoOutput,
+            } => {
+                // This key's own point is that it produces no pane output at all
+                // (`scenario.rs`'s own doc on `Confirm::NoOutput`) - nothing to wait for on
+                // the harness's own connection, and nothing to confirm on `drawing`'s own
+                // model either: this key's whole effect, if any, is `AppWindow::
+                // on_key_down`'s own synchronous, in-process handling
+                // (`show_whole`/`cx.notify()`), never a round trip through the pane - there
+                // is no socket, no reader thread, nothing that could still be "in flight" by
+                // the time `dispatch` returns, so `tick`'s own single `run_until_parked` is
+                // already a positive confirmation, not a guess. Before taking the baseline
+                // that claim is checked against, though, `drawing`'s own model is first
+                // confirmed caught up to `last_seq` - everything the harness's own
+                // connection has already seen the server send as of this point - so that
+                // ordinary catch-up lag (the pane's own worker tick producing real traffic
+                // before any key is ever sent, `wait.rs`'s own module doc) is never mistaken
+                // for this key's own effect (found exactly this way, against the real
+                // server, before this comment was written). The claim this step actually
+                // makes - that nothing arrives - is checked below, against the model's own
+                // `seq` at the end of the `Step::Wait` `scenario.rs` requires to follow it.
+                wait_for_model_seq(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    *last_seq,
+                    &format!("step {index} (catching up before a no-output key)"),
+                );
+                let baseline = model_seq(drawing);
+                dispatch(drawing, key);
+                let frame = tick(drawing, scenario.interval, &mut frames);
+                pending_no_output_check = Some((index, baseline));
+                frame
+            }
+            Step::Wait(duration) => {
+                let ticks = ticks_for(*duration, scenario.interval);
+                let mut last = None;
+                for _ in 0..ticks {
+                    last = Some(tick(drawing, scenario.interval, &mut frames));
+                }
+                if let Some((no_output_index, baseline)) = pending_no_output_check.take() {
+                    let after = model_seq(drawing);
+                    assert_eq!(
+                        after, baseline,
+                        "step {no_output_index} is confirmed `no-output`, but the window's \
+                         own model moved from seq {baseline} to {after} during the quiet wait \
+                         that follows it - this scenario's own claim that this key produces \
+                         no pane output no longer holds"
+                    );
+                }
+                last.expect("a wait step samples at least one tick")
+            }
+            Step::Type(text) => {
+                // Same per-character mechanism as a `Step::Key` confirmed `seq-advances`
+                // (drain anything stale, dispatch, wait for the tty's own echo to actually
+                // reach the server, then confirm this window's own model caught up, then
+                // exactly one tick) - run once per character so the recording shows the line
+                // appear, but only the *last* character's tick is this step's own boundary
+                // still (`scenario.rs`'s own doc on `Step::Type`).
+                let mut boundary = None;
+                for ch in text.chars() {
+                    let key = keystroke_for_char(ch);
+                    wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
+                    dispatch(drawing, &key);
+                    let target_seq = wait::wait_for_pane_output(
+                        wait_stream,
+                        wait_connection,
+                        wait_attachment,
+                        scenario.interval,
+                        last_seq,
+                        || {},
+                    );
+                    wait_for_model_seq(
+                        drawing,
+                        wait_stream,
+                        wait_connection,
+                        target_seq,
+                        &format!("step {index} (typing {ch:?})"),
+                    );
+                    boundary = Some(tick(drawing, scenario.interval, &mut frames));
+                }
+                boundary.expect("scenario.rs refuses an empty `text` step")
+            }
+            Step::Focus(active) => {
+                // Task 09's own addition: a focus change carries no pane output at all, so
+                // unlike every other step above, this never touches the wait connection and
+                // never calls `wait::wait_for_pane_output`/`wait_for_model_seq` - there is
+                // nothing in flight on the pane to confirm, only the window's own active
+                // status, confirmed directly below instead (the same "confirm the real
+                // effect landed, never assume" discipline, carried to a window-level event
+                // that has no pane output to wait for).
+                let active = *active;
+                let target = if active {
+                    drawing.window
+                } else {
+                    drawing.decoy
+                };
+                drawing
+                    .cx
+                    .update_window(target, |_, window, _cx| window.activate_window())
+                    .expect("activate the real window or the decoy for this focus step");
+                drawing.cx.run_until_parked();
+                let now_active = drawing
+                    .cx
+                    .update_window(drawing.window, |_, window, _cx| window.is_window_active())
+                    .expect("the headless window is still open");
+                assert_eq!(
+                    now_active,
+                    active,
+                    "step {index}: activating {} never flipped the real window's own \
+                     is_window_active() to {active} - refusing to capture a still that might \
+                     not reflect this step's own effect",
+                    if active {
+                        "the real window"
+                    } else {
+                        "the decoy"
+                    }
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+        };
+        write_png(out_dir, index, &boundary);
+    }
+
+    write_gif(out_dir, &frames, scenario.interval);
+    frames.len()
+}
+
+/// Waits (bounded, R6) for `drawing`'s own window to finish attaching - the one event this
+/// module waits for that isn't part of the scripted timeline. `AppWindow`'s own startup
+/// (`crates/app/src/startup.rs::attach_over`) always declares a size immediately on a
+/// successful attach, which the kernel always broadcasts to every attachment, including
+/// this harness's own second one, as that pane's first-ever declared size - the real event
+/// this call waits for. `last_seq` starts `0` (nothing seen yet), so the first frame
+/// carrying any `seq` at all satisfies this wait (`wait.rs`'s own doc) - the caller keeps
+/// this same cell and passes it on to [`run`], so the scripted timeline's own first key
+/// compares against the `seq` this call last saw, never against `0` again as if nothing had
+/// happened yet. `on_tick` is a no-op (R2's own reasoning on the `Step::Key` branch above
+/// applies here too: how long this takes is real wall-clock-dependent, so sampling on every
+/// retry would make this run's own first frames non-reproducible) - one deterministic clock
+/// advance, once the real event has landed, lets gpui's own executor apply it before the
+/// scripted timeline ever reads the window. This step is harness setup, not a scripted
+/// step, so - unlike [`tick`] - it captures no frame of its own: there is nothing to put it
+/// in (no still, no recording slot) and nothing here ever reads one back. Nor does it wait
+/// on `drawing`'s own model the way [`wait_for_model_seq`] does: the scripted timeline's own
+/// first real step does that regardless (`model_seq` reads `0` from a window still
+/// `Connecting`, so that step's own wait simply keeps polling, bounded, until attach and its
+/// own target `seq` are both reached) - adding a second such wait here would only repeat it.
+pub fn wait_for_attach(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    interval: Duration,
+) {
+    wait::wait_for_pane_output(
+        wait_stream,
+        wait_connection,
+        wait_attachment,
+        interval,
+        last_seq,
+        || {},
+    );
+    drawing.clock.advance(interval);
+    drawing.cx.advance_clock(interval);
+    drawing.cx.run_until_parked();
+}
+
+/// How many fixed-interval ticks a wait of `duration` samples - at least one, even for a
+/// wait shorter than one interval, so every step contributes its own boundary frame.
+fn ticks_for(duration: Duration, interval: Duration) -> u32 {
+    let ticks = duration.as_millis() / interval.as_millis().max(1);
+    u32::try_from(ticks).unwrap_or(u32::MAX).max(1)
+}
+
+fn write_png(out_dir: &Path, index: usize, frame: &RgbaImage) {
+    let path = out_dir.join(format!("{index}.png"));
+    frame
+        .save(&path)
+        .unwrap_or_else(|error| panic!("write the still {path:?}: {error}"));
+}
+
+/// Writes every sampled frame, in order, as one animated GIF (never a recording naming or
+/// embedding anything from this machine - `image`'s own GIF encoder carries no such
+/// metadata).
+fn write_gif(out_dir: &Path, frames: &[RgbaImage], interval: Duration) {
+    let path = out_dir.join("recording.gif");
+    let file =
+        std::fs::File::create(&path).unwrap_or_else(|error| panic!("create {path:?}: {error}"));
+    let writer = std::io::BufWriter::new(file);
+    let mut encoder = GifEncoder::new(writer);
+    let delay = Delay::from_saturating_duration(interval);
+    let gif_frames = frames
+        .iter()
+        .map(|frame| Frame::from_parts(frame.clone(), 0, 0, delay));
+    encoder
+        .encode_frames(gif_frames)
+        .unwrap_or_else(|error| panic!("encode {path:?}: {error}"));
+    // `GifEncoder`'s own `Drop` writes the GIF trailer (the underlying `gif::Encoder`'s own
+    // `Drop`, `gif-0.14.2/src/encoder.rs::write_trailer`); the `BufWriter` beneath it flushes
+    // on drop too - both run here, at the end of this scope, before this function returns.
+    drop(encoder);
+}

@@ -665,6 +665,21 @@ fn extra_params_for(
                 ("for", json!("exit")),
             ]
         }
+        "pane.page" => {
+            let other_pane = tree
+                .split_pane(
+                    context.default_pane.unwrap(),
+                    Direction::Right,
+                    PaneKind::Terminal,
+                )
+                .unwrap();
+            vec![
+                ("target", json!(other_pane.to_string())),
+                ("epoch", json!(1)),
+                ("offset", json!(1)),
+                ("rows", json!(1)),
+            ]
+        }
 
         "event.watch" => {
             let other_session = tree.new_session(None).unwrap();

@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 gpui.workspace = true
+gpui_platform.workspace = true
 steg-sdk = { path = "../sdk", features = ["local-socket"] }
 steg-ui = { path = "../ui" }
 # Request/response params and ScreenUpdate decoding (doc-16 R102: the sdk does no
@@ -31,3 +32,49 @@ futures = "0.3"
 # grapheme clusters, not chars. Already resolved in the workspace's Cargo.lock at 1.13.3
 # (gpui's own examples/input.rs already depends on it directly, for the identical reason).
 unicode-segmentation = "1"
+
+[dev-dependencies]
+# R11's own isolation mechanism: `test-support` carries the off-screen drawing
+# `headless_smoke` and `capture_scenario` (task 06 extends it into the full scenario
+# runner) need, and reaches `steg-app` only through this `[dev-dependencies]` edge and the
+# `[[example]]` targets below - never through `[dependencies]` or `[build-dependencies]`,
+# which the shipped binary shares. `just check-shipped-features` (task 03) is the
+# standing, repeated check that this edge never moves.
+gpui_platform = { workspace = true, features = ["test-support"] }
+# Parses `capture_scenario`'s own scenario format (`crates/app/scenarios/*.toml`, R4) -
+# never reached by the shipped app, only by the example target. Pinned to the exact version
+# already resolved in this workspace's `Cargo.lock` (a pre-existing dev-dependency of some
+# other tool in the graph), so declaring it here adds nothing new to the licence graph.
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
+# `#[derive(Deserialize)]` on the scenario format's own raw shape (above) - `serde_json`
+# (`[dependencies]`, above) depends on plain `serde`, never its `derive` feature, which
+# this crate has never needed until now. Pinned to the exact version already resolved
+# (`serde_derive` is already in this workspace's `Cargo.lock` dependency list for it,
+# turned on by another crate's own edge), so declaring it here adds nothing new either.
+serde = { version = "=1.0.230", default-features = false, features = ["derive"] }
+# Writes `capture_scenario`'s own stills (PNG) and recording (GIF, R5) - never reached by
+# the shipped app. Pinned to the exact version already resolved transitively through
+# `gpui_platform`'s `test-support` chain (confirmed directly: `cargo tree -p steg-app -e
+# normal,dev -i image` shows `image v0.25.10`, reached from `gpui`'s own normal dependency
+# on it, which `HeadlessAppContext`'s own `RgbaImage` already needs) - declaring the same
+# version here adds nothing new to the licence graph. `gif`/`png` are already enabled by
+# that same edge (zed's own workspace `Cargo.toml` turns both on for its `image` dependency
+# unconditionally), named here anyway so this crate's own manifest says what it actually
+# uses rather than relying on a feature another crate happens to have turned on.
+image = { version = "=0.25.10", default-features = false, features = ["gif", "png"] }
+
+[[example]]
+name = "headless_smoke"
+path = "examples/headless_smoke.rs"
+
+[[example]]
+name = "capture_scenario"
+path = "examples/capture_scenario/main.rs"
+# Cargo's own default for an `[[example]]` target's `test` field is `false` (task 09's own
+# finding, confirmed directly): without this, `scenario.rs`'s own `#[cfg(test)]` module never
+# runs under `cargo test`/`just test` at all, regardless of which crates `just test`'s own
+# diff-based selection picks - the module is never even compiled. Confirmed this line alone
+# fixes it, and that it adds no new fallout under `cargo clippy --all-targets --all-features
+# -- -D warnings` (the same flags `just check`'s own `lint` step runs): the example's `main`
+# stays a used root either way, so turning this on does not newly orphan anything as dead code.
+test = true

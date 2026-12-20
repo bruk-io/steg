@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
-use steg_sdk::{EndReason, Frame, PaneId, Screen, ScreenUpdate, Size, encode_frame};
+use steg_sdk::{EndReason, Frame, Page, PaneId, RowId, Screen, ScreenUpdate, Size, encode_frame};
 
 use crate::error::Error;
 use crate::outbound::{EnqueueDataError, Outbound};
@@ -104,6 +104,17 @@ const RELAY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// capture_and_dispatch` (`crates/server/src/runtime/input.rs`) is the
 /// caller, in a different module.
 pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long [`PageSender::page`] waits for the pane's worker thread to
+/// answer a `pane.page` request (this intent's own task 04) - the same
+/// reasoning [`CAPTURE_TIMEOUT`] gives: a `pane.page` call is exactly one
+/// `Terminal::page` call, the same operation `render_capture`'s own
+/// `--scrollback` branch already times there, so this reuses that value
+/// rather than inventing a second one. `pub(crate)`, not private like its
+/// siblings here: `Runtime::page_and_dispatch`
+/// (`crates/server/src/runtime/input.rs`) is the caller, in a different
+/// module.
+pub(crate) const PAGE_TIMEOUT: Duration = CAPTURE_TIMEOUT;
 
 /// How often [`spawn_relay`] polls `portable_pty::Child::try_wait` while
 /// waiting to reap a run that the pty's own end-of-file has not yet
@@ -395,6 +406,22 @@ enum PaneCommand {
         /// Where the rendered text (or an engine failure) is sent back.
         reply: Sender<Result<String, Error>>,
     },
+    /// Reads a page of rows by absolute identity, back through this reply
+    /// channel (this intent's own task 04, `pane.page`) - the same shape
+    /// as [`PaneCommand::Capture`], but answered with `Terminal::page`'s
+    /// own typed result directly, rather than rendered to text: handled
+    /// unconditionally, the same as [`PaneCommand::Capture`] and for the
+    /// same reason (doc-2 section 6: a pane's screen and scrollback stay
+    /// readable after its program ends). Read-only: never arms
+    /// [`maybe_arm_tick`]'s own periodic wake-up.
+    Page {
+        /// The first row wanted, by its own absolute identity.
+        first: RowId,
+        /// How many rows to fetch from there.
+        max_rows: u16,
+        /// Where the page (or an engine failure) is sent back.
+        reply: Sender<Result<Page, Error>>,
+    },
     /// Resume with a freshly spawned program (a restart): the pieces
     /// [`SpawnedProgram`] splits apart, already spawned on the caller's
     /// thread by [`PaneHandle::restart`] - which also starts the new run
@@ -643,6 +670,17 @@ impl PaneHandle {
     /// request on the server.
     pub(crate) fn capture_sender(&self) -> CaptureSender {
         CaptureSender(self.commands.clone())
+    }
+
+    /// A cheap, cloneable handle onto just this pane's own command
+    /// channel, for `pane.page` (this intent's own task 04) - the same
+    /// reason and shape [`PaneHandle::capture_sender`] exists: a caller
+    /// clones this out from under `Runtime`'s state lock, drops the lock,
+    /// then calls [`PageSender::page`] unlocked, so a pane whose worker is
+    /// busy delays only its own page request, never every other request
+    /// on the server.
+    pub(crate) fn page_sender(&self) -> PageSender {
+        PageSender(self.commands.clone())
     }
 
     /// Hands an already-registered attachment the `Outbound` it sends
@@ -909,6 +947,45 @@ impl CaptureSender {
     }
 }
 
+/// A cheap, cloneable handle onto one pane's own command channel (this
+/// intent's own task 04) - see [`PaneHandle::page_sender`]'s own doc for
+/// why this exists. Bounded the same way [`CaptureSender::capture`] is: a
+/// worker that stays busy past [`PAGE_TIMEOUT`] answers [`Error::Timeout`]
+/// rather than stalling the caller forever.
+#[derive(Clone)]
+pub(crate) struct PageSender(Sender<PaneCommand>);
+
+impl PageSender {
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneGone`] if the pane's worker thread is no
+    /// longer there, [`Error::Timeout`] if it did not answer within
+    /// `timeout`, or whatever the terminal itself failed with.
+    pub(crate) fn page(
+        &self,
+        first: RowId,
+        max_rows: u16,
+        timeout: Duration,
+    ) -> Result<Page, Error> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.0
+            .send(PaneCommand::Page {
+                first,
+                max_rows,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::PaneGone)?;
+        reply_rx
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                // Same busy-vs-gone distinction `CaptureSender::capture`'s
+                // own identical match gives.
+                RecvTimeoutError::Timeout => Error::Timeout,
+                RecvTimeoutError::Disconnected => Error::PaneGone,
+            })?
+    }
+}
+
 /// Renders a pane's terminal to plain text (TASK-1.139, `pane.capture`):
 /// the current screen alone, or - with `scrollback` - one
 /// [`Terminal::page`] call spanning scrollback and the active area
@@ -1132,6 +1209,13 @@ fn worker_loop(
             }
             PaneCommand::Capture { scrollback, reply } => {
                 let _ = reply.send(render_capture(&mut terminal, scrollback));
+            }
+            PaneCommand::Page {
+                first,
+                max_rows,
+                reply,
+            } => {
+                let _ = reply.send(terminal.page(first, max_rows).map_err(Error::from));
             }
             PaneCommand::Resume {
                 writer,
@@ -2832,7 +2916,7 @@ mod attach_tests {
     ///
     /// Control: reverting `run_tick`'s own `needs_size_catch_up` to a
     /// bare `false` (ignoring `size_stale` entirely) makes this test fail
-    /// - recorded through `asdlc record-check`, both ways.
+    /// - recorded as a pair of pull request comments, both ways.
     #[test]
     fn a_stale_recorded_size_gets_a_fresh_screen_even_with_nothing_else_to_report() {
         let mut terminal = Terminal::new(10, 2, 100).unwrap();

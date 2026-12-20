@@ -59,8 +59,8 @@ mod tests {
     /// `sleep 1000` with this test binary's own stdout inherited; once
     /// that `sleep` outlived the test (the exact gap `send` was still a
     /// no-op stub for, at that point in the build), it kept the harness's
-    /// stdout pipe open, which hung `asdlc record-check`'s own blocking
-    /// read of it for several minutes, not the compiler. A guard that only
+    /// stdout pipe open, which would hang anything reading that pipe for
+    /// several minutes, not the compiler. A guard that only
     /// signals the process cannot fix a pipe already held open by
     /// inherited stdio - redirecting it in the first place is what does.
     struct KillOnDrop(u32);

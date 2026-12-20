@@ -107,6 +107,15 @@ pub struct Attached {
     /// `{session}/{tab}` - `tab.declare-size`'s own target (TASK-1.114 §2: declaring a
     /// size targets a tab, not the pane this startup attached to).
     pub tab_target: String,
+    /// `{session}/{tab}/{pane}` - the pane this startup actually attached to, and `pane.
+    /// page`'s own target (TASK-1.115's own app-side half): unlike `tab.declare-size`,
+    /// `pane.page` has no per-connection default to fall back on here (`Context::from_
+    /// hello` only ever fills one in for a client whose own hello carried `STEG_SESSION`/
+    /// `TAB`/`PANE`, which this app's own hello never does, `Connection::send_hello`'s own
+    /// call above) - so the target has to be named explicitly, the same `attach_target`
+    /// this function already resolved for `pane.attach` itself, carried forward rather
+    /// than thrown away once attached.
+    pub pane_target: String,
 }
 
 /// Resolves the binary `ConnectOptions::binary` autostarts (TASK-1.117's plan
@@ -164,8 +173,12 @@ pub fn interrupt(slot: &ShutdownSlot) {
 /// Starts the whole blocking sequence on its own dedicated thread and hands the result
 /// back over a oneshot the caller `.await`s - never gpui's own background executor
 /// (module doc). The third value is the [`ShutdownSlot`] a concurrent `teardown` locks to
-/// interrupt a still-running startup (module doc).
-pub fn spawn() -> (
+/// interrupt a still-running startup (module doc). `program` is the pane program a
+/// scenario chooses (R4, this intent's own spec) - empty keeps today's behaviour, the
+/// login shell, unchanged (`find_or_make_session`'s own doc).
+pub fn spawn(
+    program: Vec<String>,
+) -> (
     JoinHandle<()>,
     oneshot::Receiver<Result<Attached, StartupError>>,
     ShutdownSlot,
@@ -174,7 +187,7 @@ pub fn spawn() -> (
     let (sender, receiver) = oneshot::channel();
     let slot = Arc::clone(&shutdown_slot);
     let handle = thread::spawn(move || {
-        let _ = sender.send(run(&slot));
+        let _ = sender.send(run(&slot, program));
     });
     (handle, receiver, shutdown_slot)
 }
@@ -189,7 +202,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// independent of whether a racing `interrupt` ever manages to shut the socket down sooner.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn run(shutdown_slot: &ShutdownSlot) -> Result<Attached, StartupError> {
+fn run(shutdown_slot: &ShutdownSlot, program: Vec<String>) -> Result<Attached, StartupError> {
     let binary = resolve_binary()?;
     let options = ConnectOptions {
         binary,
@@ -198,7 +211,7 @@ fn run(shutdown_slot: &ShutdownSlot) -> Result<Attached, StartupError> {
         connect_timeout: CONNECT_TIMEOUT,
     };
     let stream = connect(&options).map_err(StartupError::Connect)?;
-    attach_over(stream, shutdown_slot, READ_TIMEOUT)
+    attach_over(stream, shutdown_slot, READ_TIMEOUT, &program)
 }
 
 /// Everything after `connect()` has a socket in hand: the handshake, finding or making the
@@ -206,11 +219,13 @@ fn run(shutdown_slot: &ShutdownSlot) -> Result<Attached, StartupError> {
 /// drive it directly over a real socket pair, with no real `connect()`/autostart involved
 /// (module doc's own second finding: this is also where the slot-clearing race is decided).
 /// `read_timeout` is a parameter (not always [`READ_TIMEOUT`]) so a test can use a short one
-/// and stay fast rather than waiting out a production-sized bound.
+/// and stay fast rather than waiting out a production-sized bound. `program` is threaded
+/// straight through to [`find_or_make_session`]'s own `session.new` call.
 fn attach_over(
     stream: UnixStream,
     shutdown_slot: &ShutdownSlot,
     read_timeout: Duration,
+    program: &[String],
 ) -> Result<Attached, StartupError> {
     stream.set_read_timeout(Some(read_timeout)).map_err(|err| {
         StartupError::Protocol(format!("could not set the socket's read timeout: {err}"))
@@ -270,7 +285,7 @@ fn attach_over(
         "session.list",
         Map::new(),
     )?)?;
-    let session_id = find_or_make_session(&mut stream, &mut connection, &sessions)?;
+    let session_id = find_or_make_session(&mut stream, &mut connection, &sessions, program)?;
 
     let tabs = ok_value(call(
         &mut stream,
@@ -357,15 +372,22 @@ fn attach_over(
         stream_id: attached.stream,
         write_handle,
         tab_target,
+        pane_target: attach_target,
     })
 }
 
 /// Finds a session labelled [`SESSION_LABEL`] (the server's own order, R6 - "take the
-/// first" is as far as this bare app arbitrates), or makes one.
+/// first" is as far as this bare app arbitrates), or makes one. `program` is a scenario's
+/// own pane program (R4, this intent's own spec), as a plain argv - included in
+/// `session.new`'s own `program` parameter only when non-empty, never as a present-but-
+/// empty array: an empty array is itself a deliberate `Program::Command` with no arguments,
+/// not "absent" (`crates/server/src/program_param.rs`'s own doc and tests), so leaving the
+/// key out entirely is what keeps an empty `program` the login shell, unchanged.
 fn find_or_make_session(
     stream: &mut UnixStream,
     connection: &mut Connection,
     sessions: &Value,
+    program: &[String],
 ) -> Result<String, StartupError> {
     let records = sessions
         .as_array()
@@ -380,12 +402,11 @@ fn find_or_make_session(
             .map(ToOwned::to_owned)
             .ok_or_else(|| StartupError::Protocol("session.list: a record with no id".into()));
     }
-    let created = ok_value(call(
-        stream,
-        connection,
-        "session.new",
-        params(&[("label", json!(SESSION_LABEL))]),
-    )?)?;
+    let mut new_session_params = params(&[("label", json!(SESSION_LABEL))]);
+    if !program.is_empty() {
+        new_session_params.insert("program".to_owned(), json!(program));
+    }
+    let created = ok_value(call(stream, connection, "session.new", new_session_params)?)?;
     created
         .get("id")
         .and_then(Value::as_str)
@@ -667,7 +688,7 @@ mod tests {
         let result = bounded(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            find_or_make_session(&mut stream, &mut connection, &sessions)
+            find_or_make_session(&mut stream, &mut connection, &sessions, &[])
         });
         // `_server_side` was never written to or read from - the only way this bound is
         // met at all is if this path never made a call (dropped alongside `client_side`'s
@@ -682,7 +703,7 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            find_or_make_session(&mut stream, &mut connection, &sessions)
+            find_or_make_session(&mut stream, &mut connection, &sessions, &[])
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_one(
@@ -691,6 +712,94 @@ mod tests {
             "session.new",
             json!({"id": "new-session"}),
         );
+        let result = bounded_join(worker);
+        assert_eq!(
+            result.expect("session.new's own id is returned"),
+            "new-session"
+        );
+    }
+
+    /// Reads one request off `server_side`, asserts its method, and returns its own
+    /// `params` without replying - `answer_one`'s own first half, duplicated here because
+    /// this test needs the request's params, not only its method, before it answers.
+    fn read_one_request(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+        method: &str,
+    ) -> (u64, Map<String, Value>) {
+        loop {
+            match server_connection.poll() {
+                Some(Incoming::Request { id, request }) => {
+                    assert_eq!(request.method, method, "an unexpected method was called");
+                    return (id, request.params);
+                }
+                Some(_) => continue,
+                None => {
+                    let mut buf = [0_u8; 65536];
+                    let n = server_side.read(&mut buf).expect("read the request");
+                    assert_ne!(
+                        n, 0,
+                        "the client side closed before sending the expected request"
+                    );
+                    server_connection.receive(&buf[..n]);
+                }
+            }
+        }
+    }
+
+    /// R4 (this intent's own spec): a non-empty `program` reaches `session.new` as its own
+    /// `program` argv parameter, the same shape `crates/server/src/program_param.rs`'s own
+    /// `program_from_request` reads (present names `Program::Command`, never `$SHELL`).
+    #[test]
+    fn a_non_empty_program_reaches_session_new_as_its_own_argv() {
+        let (client_side, mut server_side) = bounded_pair();
+        let sessions = json!([]);
+        let program = vec!["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()];
+        let worker = thread::spawn(move || {
+            let mut stream = client_side;
+            let mut connection = Connection::new(WireRole::Client, description());
+            find_or_make_session(&mut stream, &mut connection, &sessions, &program)
+        });
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        let (id, params) =
+            read_one_request(&mut server_side, &mut server_connection, "session.new");
+        assert_eq!(
+            params.get("program"),
+            Some(&json!(["sh", "-c", "echo hi"])),
+            "a non-empty program must reach session.new as its own argv, unchanged"
+        );
+        let bytes = Connection::reply(id, Response::Ok(json!({"id": "new-session"})));
+        server_side.write_all(&bytes).expect("write the reply");
+        let result = bounded_join(worker);
+        assert_eq!(
+            result.expect("session.new's own id is returned"),
+            "new-session"
+        );
+    }
+
+    /// The other half of R4: an *empty* `program` must never reach `session.new` as a
+    /// present-but-empty `program` key - `program_param.rs`'s own tests prove an empty
+    /// array is read as a deliberate `Program::Command` with no arguments, not "absent",
+    /// so a present empty array here would silently stop using the login shell.
+    #[test]
+    fn an_empty_program_reaches_session_new_with_no_program_key_at_all() {
+        let (client_side, mut server_side) = bounded_pair();
+        let sessions = json!([]);
+        let worker = thread::spawn(move || {
+            let mut stream = client_side;
+            let mut connection = Connection::new(WireRole::Client, description());
+            find_or_make_session(&mut stream, &mut connection, &sessions, &[])
+        });
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        let (id, params) =
+            read_one_request(&mut server_side, &mut server_connection, "session.new");
+        assert_eq!(
+            params.get("program"),
+            None,
+            "an empty program must leave the program key out entirely, not send an empty array"
+        );
+        let bytes = Connection::reply(id, Response::Ok(json!({"id": "new-session"})));
+        server_side.write_all(&bytes).expect("write the reply");
         let result = bounded_join(worker);
         assert_eq!(
             result.expect("session.new's own id is returned"),
@@ -779,6 +888,24 @@ mod tests {
                 // by this module's own attach/interrupt-race tests - an
                 // arbitrary valid size keeps this fixture compiling.
                 size: steg_sdk::Size::new(80, 24),
+                // R4's four input-mode facts: unused by this module's own
+                // attach/interrupt-race tests, same reason `size` above
+                // is arbitrary - off keeps this fixture compiling.
+                mouse: None,
+                bracketed_paste: false,
+                application_cursor_keys: false,
+                alternate_screen: false,
+                // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
+                // this module's own attach/interrupt-race tests, same reason `size` above
+                // is arbitrary - an arbitrary but valid value keeps this fixture compiling.
+                top_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+                oldest_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
             },
         }
     }
@@ -799,8 +926,9 @@ mod tests {
         let (client_side, mut server_side) = bounded_pair();
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
-        let worker =
-            thread::spawn(move || attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT));
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_hello(&mut server_side, &mut server_connection);
@@ -923,7 +1051,7 @@ mod tests {
         );
 
         let started = Instant::now();
-        let result = attach_over(client_side, &slot, TEST_READ_TIMEOUT);
+        let result = attach_over(client_side, &slot, TEST_READ_TIMEOUT, &[]);
         assert!(
             started.elapsed() < TEST_READ_TIMEOUT / 2,
             "a startup that finds the slot already cancelled before it could publish must \
@@ -963,8 +1091,9 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let started = Instant::now();
-        let worker =
-            thread::spawn(move || attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT));
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
 
         // Confirms the worker reached its first blocked read (waiting for a hello reply
         // the fake server never sends) before this test interrupts it - deterministic,

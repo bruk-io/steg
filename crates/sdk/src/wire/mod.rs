@@ -3,7 +3,7 @@
 //! returns bytes and events, with no socket, clock, thread or runtime
 //! anywhere in this module tree. Every test here needs none either.
 //!
-//! Decision record: `backlog/decisions/decision-2`. Spec: `backlog/docs/doc-14`.
+//! Decision record: `docs/decisions/decision-2`. Spec: `docs/spec/doc-14`.
 
 mod connection;
 mod control;

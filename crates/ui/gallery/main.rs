@@ -19,9 +19,9 @@
 //! window, and nothing in `cargo build`/`cargo test` executes this file's `main`.
 
 use gpui::{
-    App, Application, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, Pixels, Render,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, linear_color_stop, linear_gradient,
-    prelude::*, px, size,
+    App, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, Pixels, Render, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, linear_color_stop, linear_gradient, prelude::*, px,
+    size,
 };
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
@@ -294,7 +294,7 @@ struct Gallery {
 impl Gallery {
     fn new(window: &mut Window, cx: &mut Context<Self>, appearance: Appearance) -> Self {
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         let theme = Theme::with_default_session(appearance);
         cx.set_global(Theme::with_default_session(theme.appearance()));
         Self {
@@ -487,7 +487,7 @@ impl Render for Gallery {
 
 fn main() {
     let appearance = appearance_from_env(std::env::var("STEG_GALLERY_THEME").ok().as_deref());
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         let bounds = WindowBounds::centered(size(px(1240.0), px(1078.0)), cx);
         let result = cx.open_window(
             WindowOptions {

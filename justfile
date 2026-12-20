@@ -38,8 +38,8 @@ zig := `mise which zig 2>/dev/null || true`
 default:
     @just --list
 
-# what a change must pass before it is called done: format, lint, boundaries, licences, the affected tests, every package alone, the tools' own tests, the architecture model, this file's own recipe names, the design's data file against the saved pages, and steg-ui's levels and named values (doc-17 R119, R120, R121, R122, R123)
-check: check-fmt lint check-boundaries check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
+# what a change must pass before it is called done: format, lint, boundaries, licences, the affected tests, every package alone, the tools' own tests, the architecture model, this file's own recipe names, the design's data file against the saved pages, steg-ui's levels and named values (doc-17 R119, R120, R121, R122, R123), and that the shipped app never carries GPUI's test-support feature (doc-16 R12)
+check: check-fmt lint check-boundaries check-shipped-features check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
 
 # Seeds Zig's own package cache (`ZIG_GLOBAL_CACHE_DIR`, .cargo/config.toml) from the
 # committed, read-only tarballs in third_party/ghostty-vt-zig-deps/p/, so a real build never
@@ -150,7 +150,8 @@ check-packages: zig-deps-seeded
 # runs TASK-1.112's own ignored negative control on demand - not part of `just check`: its
 # pass/fail depends on what else this machine is doing with ptys at the moment it runs, not only
 # on this crate's own code (`tests/openpty_race.rs`'s own module doc has why), so it is read for
-# the record each time, through `asdlc record-check`, rather than trusted to gate every run
+# the record each time, as a comment on the task's pull request, rather than trusted to gate
+# every run
 test-openpty-race-control:
     @{{quiet}} "openpty race control" -- cargo test -p steg-server --features pty-race-fixture --test openpty_race -- --ignored --nocapture cross_process_opens_with_no_retry_the_permanent_control_eventually_fails
 
@@ -180,6 +181,10 @@ deny:
 # refuse a crate dependency that crosses the boundaries in .claude/rules/architecture.md (boundaries.toml)
 check-boundaries:
     @if [ "{{rust}}" = no ]; then echo "skip    boundaries: no Rust workspace yet"; else {{quiet}} "boundaries" -- uv run --quiet --project tools steg-boundaries; fi
+
+# refuse any workspace member's own declared dependency edge, or [features] table entry, that carries GPUI's test-support feature anywhere but a [dev-dependencies] edge (doc-16 R12)
+check-shipped-features:
+    @if [ "{{rust}}" = no ]; then echo "skip    shipped features: no Rust workspace yet"; else {{quiet}} "shipped features" -- uv run --quiet --project tools steg-shipped-features; fi
 
 # write crates/ui/src/foundations/generated.rs from crates/ui/design/foundations.json (doc-17 R121), then format it - run this, then commit, whenever the data file changes
 generate-foundations:
@@ -225,6 +230,43 @@ build: zig-deps-seeded
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
     {{quiet}} "build" -- cargo build --workspace
 
+# assemble target/release/steg-app.app (steg-app and steg side by side in Contents/MacOS/, a
+# minimal Info.plist) and copy it to `dest` as steg.app - `dest` defaults to ~/Applications,
+# the folder Spotlight indexes (made first with mkdir -p if it doesn't exist yet); override it
+# (`just build-app <path>`) to assemble into a throwaway directory instead, such as when
+# proving the recipe without touching the real ~/Applications. No icon (doc-10 puts one out of
+# scope) and no signing (R1's own Q2, answered: built locally, unsigned, for this machine
+# only) - `resolve_binary` (crates/app/src/startup.rs) already finds `steg` beside its own
+# binary with no new environment variable once the two sit side by side here.
+build-app dest=(env_var('HOME') + "/Applications"): zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{rust}}" = no ]; then echo "skip    build-app: no Rust workspace yet"; exit 0; fi
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "build (release, steg-app + steg)" -- cargo build --release -p steg-app -p steg
+    bundle="target/release/steg-app.app"
+    rm -rf "$bundle"
+    mkdir -p "$bundle/Contents/MacOS"
+    cp target/release/steg-app target/release/steg "$bundle/Contents/MacOS/"
+    cat > "$bundle/Contents/Info.plist" <<PLIST
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleExecutable</key>
+        <string>steg-app</string>
+        <key>CFBundleIdentifier</key>
+        <string>io.bruk.steg</string>
+        <key>CFBundleName</key>
+        <string>steg</string>
+    </dict>
+    </plist>
+    PLIST
+    mkdir -p "{{dest}}"
+    rm -rf "{{dest}}/steg.app"
+    cp -R "$bundle" "{{dest}}/steg.app"
+    echo "ok      build-app: {{dest}}/steg.app"
+
 # run the app - builds the steg binary the app autostarts from resolve_binary()
 run: zig-deps-seeded
     #!/usr/bin/env bash
@@ -248,9 +290,10 @@ run-gallery: zig-deps-seeded
 # Needs the invoking terminal to already hold a one-time, interactive Screen Recording
 # permission grant (crates/ui/CLAUDE.md); fails outright, naming that permission, rather
 # than attach a blank or wrong image, since `screencapture` exits 0 either way. Never part
-# of `just check`: GPUI 0.2.2 has no way to read a window's pixels except through OS screen
-# capture, which GitHub's hosted macOS runner cannot grant (crates/ui/CLAUDE.md) - `just
-# check` only ever compiles the gallery, never runs it.
+# of `just check`: the gallery stays on OS-level screen capture by design - it shows every
+# component in every state, not a running session - and GitHub's hosted macOS runner
+# cannot grant the Screen Recording permission that needs anyway (crates/ui/CLAUDE.md) -
+# `just check` only ever compiles the gallery, never runs it.
 capture-gallery: zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
@@ -296,6 +339,126 @@ capture-gallery: zig-deps-seeded
     # move with any layout change, this corner never does.
     capture_one light 241 239 236
     capture_one dark 14 13 16
+
+# write stills and (for a scenario with motion) a recording of the app's own running
+# terminal view to target/scenarios/<name>/, with no window shown on screen, no input
+# injected into the operating system, no screen capture and no clipboard use (this intent's
+# own spec, R1) - builds `steg` first and points STEG_BINARY at it, since the example's own
+# binary directory (target/<profile>/examples/) never holds `steg` beside it the way
+# `resolve_binary`'s other fallback assumes (`crates/app/src/startup.rs`). This recipe
+# starts this run's own throwaway server itself, on a fresh socket of its own, the same
+# shape `capture-gallery` already uses for its own background process (a `trap` that ends
+# it on every exit path) - `crates/app/examples/capture_scenario/main.rs`'s own module doc
+# explains why the server is started here rather than autostarted by the example (found
+# while building this task: the sdk's own autostart was unreliable called from that
+# example's own process on this machine). Never part of `just check` - the same reason
+# `capture-gallery` isn't: `check`'s own `lint` step already compiles and lints the
+# example, not that it runs correctly.
+#
+# Runs the already-built example binary directly as this recipe's own child, never through
+# `cargo run` (a re-review finding on this task's own pull request): `cargo run` spawns the
+# compiled binary as *its own* child, so a signal reaching only `cargo run`'s pid - which is
+# all the previous shape of this recipe's `scenario_pid` ever was - never reaches the binary
+# underneath it, orphaning it; `{{quiet}}`'s own Python wrapper has the identical problem one
+# layer further up for the same reason (it spawns its own command in a fresh session so it
+# can `killpg` on its *own* timeout, which equally means `scenario_pid` was never this
+# wrapper's real child either way). `cargo build --message-format=json-render-diagnostics`
+# below reports the built binary's own path directly, rather than guessing the usual
+# `target/<profile>/examples/<name>` shape by convention (`capture-gallery`'s own
+# `./target/debug/gallery` does guess that shape, for its own differently-named binary target
+# - this recipe does not repeat that here, on request).
+capture-scenario name: zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{rust}}" = no ]; then echo "skip    capture-scenario: no Rust workspace yet"; exit 0; fi
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "build (steg)" -- cargo build -p steg
+    export STEG_BINARY="$(pwd)/target/debug/steg"
+    mkdir -p .quiet
+    # Removed first, not merely overwritten: `STEG_VERBOSE=1` (CLAUDE.md's own supported
+    # mode) sends `{{quiet}}` down `run_live` instead, which never writes this log at all -
+    # without this, a verbose run would silently grep a *stale* log a previous, quiet run
+    # left behind, rather than failing with the message right below.
+    rm -f .quiet/build-capture-scenario.log
+    {{quiet}} "build (capture_scenario)" -- cargo build --example capture_scenario -p steg-app --message-format=json-render-diagnostics
+    # `|| true`: under `set -e -o pipefail`, a `var=$(pipeline)` that finds nothing is still
+    # a failing simple command - without this, the script would die right here, silently,
+    # never reaching the explicit, readable error just below.
+    scenario_binary="$(grep '"reason":"compiler-artifact"' .quiet/build-capture-scenario.log 2>/dev/null | grep '"name":"capture_scenario"' | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)" || true
+    if [ -z "$scenario_binary" ] || [ ! -x "$scenario_binary" ]; then
+        echo "error   capture-scenario: could not find capture_scenario's own built executable path in .quiet/build-capture-scenario.log" >&2
+        exit 1
+    fi
+    sock_dir="$(mktemp -d)"
+    export STEG_SERVER="$sock_dir/s.sock"
+    run_log=".quiet/capture-scenario-{{name}}.log"
+    # Ends this run's own server, removes its socket directory, and reaches the scenario
+    # process itself if it is still running - on every exit path (a failed capture, a failed
+    # check inside the example, or this script itself being killed), never only the happy
+    # path. `scenario_pid`, below, is `$scenario_binary`'s own pid directly (no `cargo run`,
+    # no `{{quiet}}`, nothing between this script and it), so a plain `kill` here reaches the
+    # real process, not a wrapper several layers above it that was never going to forward
+    # anything down. `kill`'s own default signal (TERM) is given a bounded two seconds to let
+    # the example unwind its own panic and tear down gpui cleanly; a process that is still
+    # there after that is killed outright (`-KILL`) rather than left running - this is the
+    # one case this recipe prefers over the example's own bounded waits getting a chance to
+    # finish first, since a script being torn down is no longer waiting for anything.
+    cleanup() {
+        if [ -n "${scenario_pid:-}" ] && kill -0 "$scenario_pid" 2>/dev/null; then
+            kill -TERM "$scenario_pid" 2>/dev/null || true
+            for _ in $(seq 1 20); do
+                kill -0 "$scenario_pid" 2>/dev/null || break
+                sleep 0.1
+            done
+            if kill -0 "$scenario_pid" 2>/dev/null; then
+                kill -KILL "$scenario_pid" 2>/dev/null || true
+            fi
+        fi
+        "$STEG_BINARY" server stop --force --no-autostart >/dev/null 2>&1 || true
+        rm -rf "$sock_dir"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    "$STEG_BINARY" server start --on-demand < /dev/null > /dev/null 2>&1 &
+    started=0
+    for _ in $(seq 1 100); do
+        if "$STEG_BINARY" server show --no-autostart >/dev/null 2>&1; then
+            started=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$started" -ne 1 ]; then
+        echo "error   capture-scenario: this run's own throwaway server never started within 10s" >&2
+        exit 1
+    fi
+    # A settle margin, not part of the scripted timeline's own bounded wait (R6 - that
+    # mechanism is `wait.rs`'s own, inside the example): found while building this task,
+    # against the real server, that a server which has only just started answering its very
+    # first probe can still be settling for a short real interval afterwards (a resize still
+    # catching up), which the scripted timeline's own first key then races against. This is
+    # the recipe giving a freshly-started process of its own a moment to settle before
+    # anything depends on it, the same kind of margin `capture-gallery`'s own window-polling
+    # loop already takes between attempts.
+    sleep 0.5
+    started_at="$(date +%s)"
+    "$scenario_binary" "{{name}}" > "$run_log" 2>&1 &
+    scenario_pid=$!
+    if wait "$scenario_pid"; then
+        status=0
+    else
+        status=$?
+    fi
+    elapsed=$(( $(date +%s) - started_at ))
+    if [ "$status" -eq 0 ]; then
+        echo "ok      capture-scenario ({{name}}) (${elapsed}s)"
+    else
+        tail -n 60 "$run_log"
+        echo "FAILED  capture-scenario ({{name}}) (exit $status, ${elapsed}s)"
+        echo "full output: $run_log"
+        exit "$status"
+    fi
 
 # which crates this change affects: all, none, or the -p flags `just test` passes to cargo
 show-affected:

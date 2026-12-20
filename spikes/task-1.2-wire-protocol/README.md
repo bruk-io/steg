@@ -12,8 +12,8 @@ mid-output is replaced by a new one showing the same screen and scrollback (R1, 
 
 ## The three scripts
 
-Each takes its arguments, runs, prints its own verdict and exits by itself, so `asdlc
-record-check` and a reviewer can run them unattended.
+Each takes its arguments, runs, prints its own verdict and exits by itself, so its exit status
+alone, posted on the task's pull request, is enough for a reviewer to run them unattended.
 
 ```sh
 ./reattach-demo [--mode bytes|deltas|screen] [--framing length|ndjson] [--lines N] [--interval-us U]
@@ -69,4 +69,4 @@ emulation library. The document says which findings are independent of that choi
 The tests run with `cargo test --manifest-path ...` rather than `just test`, a stated departure
 from `.claude/rules/testing-rust.md`: this crate is deliberately outside the workspace, and a
 justfile recipe would collide with TASK-1.5 and make `steg-affected` select every crate. Every
-run is recorded on the task through `asdlc record-check`.
+run is recorded as a comment on the task's pull request.

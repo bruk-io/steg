@@ -1,0 +1,28 @@
+//! Steg.app: a GPUI window with one terminal (TASK-1.117's bare, read-only window; typing,
+//! resizing and the IME, TASK-1.121; the latency budget, TASK-1.122). A client of the
+//! server like any other, through the sdk and the public API, with no private channel.
+//!
+//! `AppWindow`, [`run`] and `clock` are the one surface an example target reaches - the same
+//! surface `main.rs` itself already calls, not a wider one opened for the tool's own sake
+//! (R11, this intent's own spec). `main.rs` is a thin wrapper, `fn main() { steg_app::run();
+//! }`. `window.rs` holds the behaviour; this file only names the modules and re-exports
+//! exactly what `main.rs` and an example need (`.claude/rules/rust.md`: "`lib.rs` and
+//! `mod.rs` hold `mod` and `pub use` lines only"). `AppWindow` itself carries one later,
+//! disclosed exception to "not a wider one" - `window.rs`'s own doc on
+//! `AppWindow::last_applied_seq` says why.
+
+mod accessibility;
+mod client;
+pub mod clock;
+mod ime;
+mod keys;
+mod metrics;
+mod model;
+mod mouse;
+mod scrollback;
+mod size;
+mod startup;
+mod terminal_element;
+mod window;
+
+pub use window::{AppWindow, run};

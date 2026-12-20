@@ -8,6 +8,7 @@ mod ime;
 mod keys;
 mod metrics;
 mod model;
+mod mouse;
 mod size;
 mod startup;
 mod terminal_element;
@@ -373,7 +374,9 @@ impl AppWindow {
                 && state.ended.is_none()
             {
                 let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-                send_pasted_text(&mut state.writer, clipboard_text.as_deref());
+                // Step 13 wires the model's own bracketed-paste field in here; this literal
+                // `false` is an explicitly temporary placeholder (Task 06's own plan text).
+                send_pasted_text(&mut state.writer, clipboard_text.as_deref(), false);
             }
             cx.stop_propagation();
             return;
@@ -382,6 +385,9 @@ impl AppWindow {
             &keystroke.key,
             keystroke.key_char.as_deref(),
             keystroke.modifiers,
+            // Step 13 wires the model's own DECCKM field in here; this literal `false` is an
+            // explicitly temporary placeholder (Task 06's own plan text).
+            false,
         ) {
             self.send_bytes(bytes);
             cx.stop_propagation();
@@ -400,22 +406,39 @@ fn is_paste_keystroke(keystroke: &gpui::Keystroke) -> bool {
         && !keystroke.modifiers.function
 }
 
+/// Wraps `text` between the standard bracketed-paste markers (`CSI 200 ~` before, `CSI 201
+/// ~` after - DEC private mode 2004, xterm's own published convention) when
+/// `bracketed_paste` is `true`; returns it unchanged when `false` (R11's pure half). Beside
+/// `send_pasted_text`, which calls this on the clipboard text before normalising its line
+/// endings, so a program that turned the mode on sees the markers it asked for and a
+/// program that never did sees exactly what it sees today.
+fn wrap_bracketed_paste(text: &str, bracketed_paste: bool) -> String {
+    if bracketed_paste {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// The testable half of Cmd-V (review's own second round: "pull the mechanism out of the
 /// gpui handler into a function that takes the clipboard text as an argument... and the
-/// writer, so the handler is one line"). Plain bytes, no bracketed paste (approved plan's
-/// "For the engineer" §3): `clipboard_text`, normalised the same way a committed IME
-/// composition already is (`ime::normalize_line_endings`'s own doc - a pasted document is
-/// exactly the kind of text with CRLF or bare CR line endings that doc describes), sent as
-/// one `send_input` call on the same writer ordinary input already goes through - so a
+/// writer, so the handler is one line"). `clipboard_text`, wrapped in bracketed-paste
+/// markers when `bracketed_paste` is on (R11) and then normalised the same way a committed
+/// IME composition already is (`ime::normalize_line_endings`'s own doc - a pasted document
+/// is exactly the kind of text with CRLF or bare CR line endings that doc describes), sent
+/// as one `send_input` call on the same writer ordinary input already goes through - so a
 /// paste interleaved with typing keeps the order the UI issued them in, the same guarantee
 /// review finding 1 gave `Writer`'s own single queue. Sends nothing - not even an empty
 /// frame - when the clipboard held no text, or held an empty string: there is nothing a
-/// real paste of nothing would ever produce, so nothing is the honest thing to send.
-fn send_pasted_text(writer: &mut Writer, clipboard_text: Option<&str>) {
+/// real paste of nothing would ever produce, so nothing is the honest thing to send (checked
+/// before any wrapping, so an empty clipboard never produces a pair of markers around
+/// nothing either).
+fn send_pasted_text(writer: &mut Writer, clipboard_text: Option<&str>, bracketed_paste: bool) {
     let Some(text) = clipboard_text.filter(|text| !text.is_empty()) else {
         return;
     };
-    writer.send_input(ime::normalize_line_endings(text).into_bytes());
+    let text = wrap_bracketed_paste(text, bracketed_paste);
+    writer.send_input(ime::normalize_line_endings(&text).into_bytes());
 }
 
 impl EntityInputHandler for AppWindow {
@@ -722,7 +745,7 @@ mod send_pasted_text_tests {
 
     use steg_sdk::{Connection, Incoming, WireRole};
 
-    use super::{Writer, send_pasted_text};
+    use super::{Writer, send_pasted_text, wrap_bracketed_paste};
 
     /// A real socket pair standing in for the server (testing-rust.md: a real socket in
     /// one process is cheap and is not a double) - the same shape `client.rs`'s own
@@ -783,7 +806,7 @@ mod send_pasted_text_tests {
     #[test]
     fn text_with_crlf_and_bare_lf_arrives_normalised_as_one_send() {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, Some("one\r\ntwo\nthree"));
+        send_pasted_text(&mut writer, Some("one\r\ntwo\nthree"), false);
 
         let Incoming::Data { stream, bytes } = read_one(&mut server_side, &mut server_connection)
         else {
@@ -801,7 +824,7 @@ mod send_pasted_text_tests {
     fn a_paste_between_two_inputs_arrives_in_order_as_exactly_one_send_of_its_own() {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
         writer.send_input(b"before".to_vec());
-        send_pasted_text(&mut writer, Some("pasted"));
+        send_pasted_text(&mut writer, Some("pasted"), false);
         writer.send_input(b"after".to_vec());
 
         let first = read_one(&mut server_side, &mut server_connection);
@@ -825,7 +848,7 @@ mod send_pasted_text_tests {
     #[test]
     fn no_clipboard_text_sends_nothing() {
         let (mut server_side, _server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, None);
+        send_pasted_text(&mut writer, None, false);
         assert!(
             nothing_arrives_within_bound(&mut server_side),
             "a clipboard with no text at all must send nothing, not an empty frame",
@@ -835,10 +858,49 @@ mod send_pasted_text_tests {
     #[test]
     fn an_empty_clipboard_string_sends_nothing() {
         let (mut server_side, _server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, Some(""));
+        send_pasted_text(&mut writer, Some(""), false);
         assert!(
             nothing_arrives_within_bound(&mut server_side),
             "an empty clipboard string must send nothing, not an empty frame",
         );
+    }
+
+    /// R11, off: unchanged from before this task - no clipboard text at all still sends
+    /// nothing even when the program asked for bracketed paste, the same "nothing is the
+    /// honest thing to send" rule as the unwrapped case above, checked before any wrapping.
+    #[test]
+    fn an_empty_clipboard_string_sends_nothing_even_with_bracketed_paste_on() {
+        let (mut server_side, _server_connection, mut writer) = writer_and_server();
+        send_pasted_text(&mut writer, Some(""), true);
+        assert!(
+            nothing_arrives_within_bound(&mut server_side),
+            "an empty clipboard string must send nothing, bracketed paste on or not",
+        );
+    }
+
+    /// R11, on: the pasted text arrives wrapped in the standard bracketed-paste markers
+    /// (`CSI 200 ~` ... `CSI 201 ~`, DEC private mode 2004's own published convention) when
+    /// the program has asked for it.
+    #[test]
+    fn bracketed_paste_on_wraps_the_pasted_text_in_the_standard_markers() {
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server();
+        send_pasted_text(&mut writer, Some("pasted"), true);
+
+        let Incoming::Data { bytes, .. } = read_one(&mut server_side, &mut server_connection)
+        else {
+            panic!("expected a data frame, not something else decoded off the same bytes");
+        };
+        assert_eq!(bytes, b"\x1b[200~pasted\x1b[201~");
+    }
+
+    /// `wrap_bracketed_paste` itself, both states (R11's own proof, Done-when's own
+    /// wording): wrapped when `true`, unchanged when `false`.
+    #[test]
+    fn wrap_bracketed_paste_wraps_only_when_on() {
+        assert_eq!(
+            wrap_bracketed_paste("pasted", true),
+            "\x1b[200~pasted\x1b[201~",
+        );
+        assert_eq!(wrap_bracketed_paste("pasted", false), "pasted");
     }
 }

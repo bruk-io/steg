@@ -158,22 +158,14 @@ fn new(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome,
     Ok(Outcome::Tab(tab_id))
 }
 
-/// `tab.close` (AC #4): refuses while any of the tab's panes has a program
-/// running and `--force` was not given, with `ErrorCode::ProgramRunning`,
-/// touching nothing - the same dispatch-level policy `pane::close` uses,
-/// over every pane the tab holds rather than one. With `--force`, this
-/// always proceeds - see `pane::close`'s own doc for why ending whatever
-/// was still running is not this function's own job either.
+/// `tab.close`: closes the tab, touching nothing else. The refusal this
+/// arm used to run itself (while any of the tab's panes has a program
+/// running and `--force` was not given) moved to
+/// `Runtime::close_and_dispatch` (closing-an-idle-pane/02) - see
+/// `pane::close`'s own doc for why, and for the same reason ending
+/// whatever was still running is not this function's own job either.
 fn close(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_tab(tree, context, request)?;
-    let force = param_bool(request, "force").unwrap_or(false);
-
-    if !force
-        && super::any_pane_running(tree, &super::panes_in_close_scope(tree, context, request)?)
-    {
-        return Err(super::program_running());
-    }
-
     let closed = tree.close_tab(id).map_err(map_kernel_error)?;
     Ok(Outcome::TabClosed(closed))
 }

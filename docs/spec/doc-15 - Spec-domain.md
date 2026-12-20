@@ -124,6 +124,17 @@ stateDiagram-v2
     Running --> [*]: pane closed, or the shell exits (a shell pane)
 ```
 
+- R127 (M1). For a shell pane (`closes_on_exit()`, above), "a program is still
+  running" - the rule `pane close`, `tab close` and `session close` refuse on without
+  `--force` - means the pane's pseudo-terminal has a foreground job: a foreground
+  process group other than the shell's own. The shell idling at its own prompt, or
+  running only a background job (`sleep 100 &`), does not count. The pty's own
+  foreground process group is the one source of truth for this; a future
+  shell-integration mark (OSC 133, doc-11's `StatusKind`), if and when shell
+  integration is built, does not gate a close. A command pane (`closes_on_exit()` is
+  false) is unaffected: R97's own "running" already means its one program is alive,
+  with no foreground/background distinction to make.
+
 ### Status
 
 The requirements for status are in doc-11 (R49 to R52, R82 to R84). This is the shape they describe, so that it can be read in one place.

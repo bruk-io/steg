@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use steg_kernel::{Moment, SizeChanged};
 use steg_sdk::{
-    ApiError, ClientId, Description, ErrorCode, PaneId, Request, Response, RowId, Size, validate,
+    ApiError, ClientId, Description, ErrorCode, MAX_PAGE_ROWS, PaneId, Request, Response, RowId,
+    Size, validate,
 };
 
 use super::attach::map_pane_error;
@@ -218,21 +219,53 @@ impl Runtime {
             };
 
             // `validate`, inside `dispatch_raw` above, already confirmed
-            // `epoch`/`offset`/`rows` are present and each an integer (the
-            // description's own `pane.page` marks all three required), so
-            // these three reads cannot find any of them missing. A value
-            // that does not fit the field it becomes (negative, or too
-            // large for `rows`' own `u16`) is read as the smallest safe
-            // answer, `0` - never an invented large one - rather than
-            // refusing a request `validate` already accepted.
-            let epoch = dispatch::param_i64(request, "epoch").unwrap_or_default();
-            let offset = dispatch::param_i64(request, "offset").unwrap_or_default();
-            let rows = dispatch::param_i64(request, "rows").unwrap_or_default();
-            let first = RowId {
-                epoch: u64::try_from(epoch).unwrap_or(0),
-                offset: u64::try_from(offset).unwrap_or(0),
+            // `epoch`/`offset`/`rows` are present and each a JSON integer
+            // (the description's own `pane.page` marks all three
+            // required, and `matches_kind`'s own `ValueKind::Integer` arm
+            // accepts any integer, negative or not - decode-shape only).
+            // What it cannot catch is a value out of range for the field
+            // it becomes (this task's own review finding): refused here
+            // with `BadRequest`, naming the parameter, rather than
+            // clamped to `0` and silently answered as though the request
+            // had been valid - `wire_position_to_index`'s own `bad_
+            // request` doc gives the identical reason: "for a malformed
+            // value `validate` itself cannot catch".
+            //
+            // `epoch`/`offset` are read with `param_u64`, not `param_
+            // i64`: `RowId`'s own fields are `u64`, and `param_i64`'s
+            // `as_i64` answers `None` for a JSON integer above `i64::
+            // MAX` that is nonetheless a perfectly valid `u64` - reading
+            // such a value with `param_i64` would refuse (before this
+            // fix, silently zero) the top half of that field's own
+            // range, for a value that is not malformed at all.
+            let Some(epoch) = dispatch::param_u64(request, "epoch") else {
+                return Response::Error(dispatch::bad_request(
+                    "epoch must be a non-negative integer that fits a u64",
+                ));
             };
-            let max_rows = u16::try_from(rows).unwrap_or(0);
+            let Some(offset) = dispatch::param_u64(request, "offset") else {
+                return Response::Error(dispatch::bad_request(
+                    "offset must be a non-negative integer that fits a u64",
+                ));
+            };
+            // `rows` stays `i64` (via `param_i64`) rather than `param_
+            // u64`: its own valid range (1..=MAX_PAGE_ROWS) sits entirely
+            // inside `i64`, so there is no top-half-of-`u64` value to
+            // lose here the way there is for `epoch`/`offset` - a JSON
+            // integer `param_i64` cannot read (negative, or above `i64::
+            // MAX`) is refused by the same range check below that refuses
+            // zero, so one message covers every way `rows` can be wrong.
+            let rows = dispatch::param_i64(request, "rows")
+                .filter(|&rows| (1..=i64::from(MAX_PAGE_ROWS)).contains(&rows));
+            let Some(rows) = rows else {
+                return Response::Error(dispatch::bad_request(format!(
+                    "rows must be between 1 and {MAX_PAGE_ROWS}"
+                )));
+            };
+
+            let first = RowId { epoch, offset };
+            let max_rows = u16::try_from(rows)
+                .expect("rows is checked 1..=MAX_PAGE_ROWS above, which always fits a u16");
 
             (handle.page_sender(), first, max_rows)
         };

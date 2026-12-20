@@ -331,15 +331,21 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "page"),
             summary: "A page of scrollback rows, by absolute row identity".into(),
-            details: "Fetches rows by their own absolute identity, not by their position on \
-                      screen, so a view that is scrolled back keeps working as new output \
-                      arrives: `epoch` and `offset` together name the starting row, and `rows` \
-                      is how many to fetch from there. Rows that have already been pruned, or \
-                      that belonged to an identity epoch that has since ended (a primary-screen \
-                      resize that changes the column count starts a new one), are simply \
-                      missing from the result rather than an error - asking for rows that are \
-                      gone answers that they are gone."
-                .into(),
+            details: format!(
+                "Fetches rows by their own absolute identity, not by their position on \
+                 screen, so a view that is scrolled back keeps working as new output \
+                 arrives: `epoch` and `offset` together name the starting row, and `rows` \
+                 is how many to fetch from there. Rows that have already been pruned, or \
+                 that belonged to an identity epoch that has since ended (a primary-screen \
+                 resize that changes the column count starts a new one), are simply \
+                 missing from the result rather than an error - asking for rows that are \
+                 gone answers that they are gone. `epoch` and `offset` must each be a \
+                 non-negative integer that fits a `u64`, and `rows` must be between 1 and \
+                 {max_rows} (a bound on this reply's own size, not on how much scrollback \
+                 exists). Any of the three outside that range is a bad request, not a value \
+                 silently clamped into range.",
+                max_rows = crate::screen::MAX_PAGE_ROWS,
+            ),
             params: vec![
                 target("The pane to page. Defaults to the current pane"),
                 flag(
@@ -354,7 +360,15 @@ pub(super) fn pane_methods() -> Vec<Method> {
                     true,
                     "The starting row's position within that epoch, as a row's own id names it",
                 ),
-                flag("rows", ValueKind::Integer, true, "How many rows to fetch"),
+                flag(
+                    "rows",
+                    ValueKind::Integer,
+                    true,
+                    &format!(
+                        "How many rows to fetch, from 1 to {}",
+                        crate::screen::MAX_PAGE_ROWS
+                    ),
+                ),
             ],
             returns: Returns::Nested {
                 of: "Page".into(),

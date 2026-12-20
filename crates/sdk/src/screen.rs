@@ -366,6 +366,42 @@ pub enum ScreenUpdate {
     },
 }
 
+/// The most rows one `pane.page` reply will ever carry (this task's own
+/// review finding: an earlier cut left `rows` unbounded on the wire).
+/// Every reply, whatever it carries, goes out through `Connection::
+/// reply`'s `encode_frame(...).expect(...)` (`crates/sdk/src/wire/
+/// connection.rs`), trusting [`crate::MAX_FRAME`] (8 MiB) is never
+/// reached; a [`Page`]'s rows are the same `Vec<Run>` shape [`Screen`]
+/// carries - a full [`CellStyle`] per run, not `pane.capture`'s plain
+/// text - so without a bound, `rows` alone decides how close one reply
+/// gets to that cap, with nothing else in the request stopping a caller
+/// asking for far more than fits.
+///
+/// Arithmetic: one run, with every `CellStyle` field populated (`fg`
+/// and `bg` both `Some`, every boolean `true`, `underline_colour`
+/// `Some`, and a multi-codepoint grapheme cluster such as a four-person
+/// family emoji in `text`) serialises, as plain JSON, to 322 bytes -
+/// rounded up to 350 below for headroom. At `MAX_PAGE_ROWS` (128) rows,
+/// that worst case stays under the 8 MiB cap for a terminal up to about
+/// 187 columns wide (`8_388_608 / 128 / 350 ≈ 187`), and for the common
+/// 80-to-120-column range it leaves real margin: at 80 columns, 128 *
+/// 80 * 350 ≈ 3.6 MB (43% of the cap); at 120 columns, ≈ 5.4 MB (64%) -
+/// for a page where literally every cell carries its own distinct,
+/// maximally decorated style and the longest realistic grapheme
+/// cluster. Ordinary content, where neighbouring cells share a style
+/// and merge into far fewer, longer runs, costs a small fraction of
+/// that. 128 is also the smallest round number at or above the largest
+/// `rows` this crate's own functional tests already ask for.
+///
+/// Not a guarantee against every terminal in principle: one wider than
+/// about 187 columns, filled with content that gives every single cell
+/// its own maximally decorated style, could still approach the cap at
+/// this bound - the same adversarial-styling risk already shared by
+/// `pane.capture --scrollback`'s own reply and `pane.attach`'s initial
+/// snapshot, neither bounded by this constant and neither changed by
+/// this task.
+pub const MAX_PAGE_ROWS: u16 = 128;
+
 /// A page of rows fetched by absolute identity (AC #2, #3; decision-2
 /// section 3's "a page request says which rows it wants and the answer
 /// says which rows it got").

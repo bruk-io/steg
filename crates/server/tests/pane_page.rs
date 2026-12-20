@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use steg_sdk::{
-    ClientKind, Connection, ErrorCode, Incoming, Page, PaneAttached, Response, ScreenUpdate,
-    WireRole as Role, description, parse_server_hello,
+    ClientKind, Connection, ErrorCode, Incoming, MAX_PAGE_ROWS, Page, PaneAttached, Response,
+    ScreenUpdate, WireRole as Role, description, parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
@@ -354,6 +354,28 @@ fn page(
     call_and_read_reply(stream, connection, "pane.page", params)
 }
 
+/// `page`'s own params, but each one a raw [`Value`] rather than `u64`/
+/// `u16` - the only way this file can put a negative number, or a value
+/// `rows`' own `u16` can never hold, on the wire at all. Used only by the
+/// refusal tests below: every acceptance test (including the one for an
+/// `offset` above `i64::MAX`) fits through `page` itself unchanged, since
+/// `offset`/`epoch` are already `u64` there.
+fn page_raw(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    pane: &str,
+    epoch: Value,
+    offset: Value,
+    rows: Value,
+) -> Response {
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(pane));
+    params.insert("epoch".to_string(), epoch);
+    params.insert("offset".to_string(), offset);
+    params.insert("rows".to_string(), rows);
+    call_and_read_reply(stream, connection, "pane.page", params)
+}
+
 fn close_pane_forced(stream: &mut UnixStream, connection: &mut Connection, pane: &str) {
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane));
@@ -522,5 +544,206 @@ fn pane_page_of_a_closed_pane_is_no_such_target() {
     };
     assert_eq!(error.code, ErrorCode::NoSuchTarget, "{error:?}");
 
+    stop_server(&stop, handle);
+}
+
+// --- Out-of-range `epoch`/`offset`/`rows`: refused, not clamped (this
+// task's own review finding) ----------------------------------------
+//
+// Every test below calls `pane.page` against a pane that is alive and
+// resolves cleanly, never a missing or closed one (`pane_page_of_a_
+// closed_pane_is_no_such_target`, above, already proves that ordinary
+// target refusal) - so a `BadRequest` here can only be this task's own
+// range check, never the target resolution these tests are not about.
+
+/// A negative `epoch` is refused, not read as `0` (which would have
+/// quietly matched a freshly started pane's own real epoch and answered
+/// as if the request had asked for the oldest row on purpose).
+#[test]
+fn pane_page_rejects_a_negative_epoch_as_bad_request() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let response = page_raw(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        json!(-1),
+        json!(0),
+        json!(10),
+    );
+    let Response::Error(error) = response else {
+        panic!("expected BadRequest for a negative epoch, got: {response:?}")
+    };
+    assert_eq!(error.code, ErrorCode::BadRequest, "{error:?}");
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// A negative `offset` is refused, not read as `0` (which would have
+/// quietly matched the oldest row still kept, the same silent-success
+/// risk `epoch`'s own test above names).
+#[test]
+fn pane_page_rejects_a_negative_offset_as_bad_request() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let response = page_raw(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        json!(0),
+        json!(-1),
+        json!(10),
+    );
+    let Response::Error(error) = response else {
+        panic!("expected BadRequest for a negative offset, got: {response:?}")
+    };
+    assert_eq!(error.code, ErrorCode::BadRequest, "{error:?}");
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// `rows` of `0` is refused, not read as "fetch nothing" - the same
+/// reply an exhausted, fully-pruned page gives, so a `0` answered `Ok`
+/// would be indistinguishable from "every row you asked for is gone".
+#[test]
+fn pane_page_rejects_rows_of_zero_as_bad_request() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let response = page(&mut sender_stream, &mut sender_connection, &pane, 0, 0, 0);
+    let Response::Error(error) = response else {
+        panic!("expected BadRequest for rows == 0, got: {response:?}")
+    };
+    assert_eq!(error.code, ErrorCode::BadRequest, "{error:?}");
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// `rows` one past [`MAX_PAGE_ROWS`] is refused outright - a client
+/// asking for more than the bound learns the limit from the refusal,
+/// rather than silently getting a reply clamped down to it.
+#[test]
+fn pane_page_rejects_rows_above_the_bound_as_bad_request() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        0,
+        0,
+        MAX_PAGE_ROWS + 1,
+    );
+    let Response::Error(error) = response else {
+        panic!(
+            "expected BadRequest for rows == MAX_PAGE_ROWS + 1 ({}), got: {response:?}",
+            MAX_PAGE_ROWS + 1
+        )
+    };
+    assert_eq!(error.code, ErrorCode::BadRequest, "{error:?}");
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// `rows` of exactly `1`, the low edge of the accepted range, is served,
+/// not refused.
+#[test]
+fn pane_page_accepts_rows_of_one() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let response = page(&mut sender_stream, &mut sender_connection, &pane, 0, 0, 1);
+    assert!(
+        matches!(response, Response::Ok(_)),
+        "rows == 1 must be accepted: {response:?}"
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// `rows` of exactly [`MAX_PAGE_ROWS`], the high edge of the accepted
+/// range, is served, not refused - the bound refuses what is *past* it,
+/// never the boundary value itself.
+#[test]
+fn pane_page_accepts_rows_at_the_bound() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        0,
+        0,
+        MAX_PAGE_ROWS,
+    );
+    assert!(
+        matches!(response, Response::Ok(_)),
+        "rows == MAX_PAGE_ROWS ({MAX_PAGE_ROWS}) must be accepted: {response:?}"
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// An `offset` above `i64::MAX` - a value `param_i64`'s own `as_i64`
+/// cannot read at all - is accepted as the valid `u64` it is, not
+/// refused and not zeroed: read in the pane's own current epoch (`0`,
+/// freshly started), it names a row far past the newest one this
+/// terminal has ever held, so `Terminal::page`'s own `start >= total`
+/// arm answers an empty page - exactly the ordinary "asking for rows
+/// that are gone answers that they are gone" case, never an error, and
+/// proof this reads the real `u64` rather than losing it to `0` (which
+/// would instead have matched the oldest row and answered real content).
+#[test]
+fn pane_page_of_an_offset_past_i64_max_and_past_the_newest_row_is_simply_empty() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+
+    let pane = new_pane_running(&mut sender_stream, &mut sender_connection, vec!["cat"]);
+
+    let past_i64_max = u64::try_from(i64::MAX).expect("i64::MAX fits a u64") + 1;
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        0,
+        past_i64_max,
+        10,
+    );
+    let Response::Ok(value) = response else {
+        panic!(
+            "an offset past i64::MAX must still be answered Ok with an empty page, not an \
+             error: {response:?}"
+        )
+    };
+    let decoded: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+    assert!(
+        decoded.rows.is_empty(),
+        "an offset this far past the newest row must answer an empty page: {:?}",
+        decoded.rows
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
     stop_server(&stop, handle);
 }

@@ -130,60 +130,37 @@ impl Model {
     }
 
     /// The pane's program's mouse-reporting mode, or `None` when it has not turned one on
-    /// (R4) - stored here for Step 10's mouse-event decision function; no caller yet.
+    /// (R4) - read by `window.rs`'s own wheel gating (R6: a program with mouse reporting
+    /// on is not this task's wheel case to handle at all, Task 10's own job) and, in
+    /// full, by Step 10's mouse-event decision function once that lands.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until Step 10 wires mouse-event handling to it"
-        )
-    )]
     pub fn mouse(&self) -> Option<MouseMode> {
         self.mouse
     }
 
-    /// Whether the alternate screen is the one currently active (R4) - stored here for Step
-    /// 10's "no scrollback to scroll into" case; no caller yet.
+    /// Whether the alternate screen is the one currently active (R4) - read by
+    /// `window.rs`'s own wheel gating (R6: the alternate screen has no scrollback of its
+    /// own to scroll into, so a wheel event over it is not this task's case to scroll
+    /// steg's own scrollback with).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until Step 10 wires mouse-event handling to it"
-        )
-    )]
     pub fn alternate_screen(&self) -> bool {
         self.alternate_screen
     }
 
     /// The absolute identity of the live screen's own top row - `Screen::top_row`'s own
-    /// doc says precisely what this means and how it moves (R4; this task,
-    /// "a-terminal-to-use-every-day/15-top-row-identity").
+    /// doc says precisely what this means and how it moves (R4; task 15,
+    /// "a-terminal-to-use-every-day/15-top-row-identity"). Read by `window.rs`'s own
+    /// `Scrollback::observe_screen` call site and by `terminal_element::terminal`'s own
+    /// paint closure (08-app-scroll-view's rework).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
-                      fetch to it"
-        )
-    )]
     pub fn top_row(&self) -> RowId {
         self.top_row
     }
 
     /// The absolute identity of the oldest row the pane still retains in the current
-    /// epoch - `Screen::oldest_row`'s own doc (R4; this task).
+    /// epoch - `Screen::oldest_row`'s own doc (R4; task 15). Read the same way `top_row`
+    /// is (above).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
-                      fetch to it"
-        )
-    )]
     pub fn oldest_row(&self) -> RowId {
         self.oldest_row
     }

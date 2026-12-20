@@ -14,9 +14,9 @@ use std::thread::JoinHandle;
 use futures::StreamExt as _;
 use gpui::{
     App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, Styled as _,
-    Subscription, Task, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, ScrollEvent,
+    Styled as _, Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection, Window,
+    WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use steg_ui::foundations::{self, Appearance, Theme};
 
@@ -26,6 +26,7 @@ use crate::ime::{self, ImeState};
 use crate::keys;
 use crate::metrics::CellMetrics;
 use crate::model::{Model, describe_end};
+use crate::scrollback::Scrollback;
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::terminal_element::{self, CursorFadeState, RowCache};
@@ -54,6 +55,23 @@ struct AttachedState {
     /// nothing in this app's own design ever re-attaches this state to a
     /// different pane.
     ended: Option<steg_sdk::EndReason>,
+    /// This task's own addition (08-app-scroll-view, R3), reworked after review against
+    /// task 15's `top_row`/`oldest_row`: the anchor and the fetched rows behind the live
+    /// screen a wheel/trackpad scroll moves. `Rc<RefCell<_>>`, the same shape `model`
+    /// already is - `terminal_element::terminal`'s own paint closure borrows it directly
+    /// at paint time, so a frame's own join (`Scrollback::rows_to_draw`) never clones the
+    /// rows it draws (item 7). `handle_client_event`'s `Update` arm calls `Scrollback::
+    /// observe_screen` on every update; `on_scroll` moves the anchor; a key press or a
+    /// paste resets it (`send_bytes`, `on_key_down`'s own paste branch). C3 (decided):
+    /// this is the only place the anchor lives - nothing is added to the server.
+    scrollback: Rc<RefCell<Scrollback>>,
+    /// The fractional row this task's own wheel/trackpad accumulator (`accumulate_scroll_
+    /// rows`) is still carrying between scroll events - a trackpad's own pixel deltas
+    /// rarely land on a whole row, and momentum sends many more events after the fingers
+    /// lift, so this is what keeps a slow drag from losing or double-counting a row
+    /// between them. Reset to `0.0` at the start of each new gesture (`carry_for_phase`),
+    /// not carried across one gesture into the next.
+    scroll_carry: Cell<f32>,
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6).
@@ -239,6 +257,20 @@ impl AppWindow {
             }
         });
 
+        // Seeded from the attach snapshot's own fields, before anything else ever reads
+        // them - `observe_screen`'s own epoch/oldest_row bookkeeping starts here rather
+        // than the first `ClientEvent::Update`, the same way `Model::from_snapshot` itself
+        // does not wait for one.
+        let mut scrollback = Scrollback::new();
+        {
+            let model_ref = model.borrow();
+            scrollback.observe_screen(
+                model_ref.top_row(),
+                model_ref.oldest_row(),
+                model_ref.alternate_screen(),
+            );
+        }
+
         self.phase = Phase::Attached(Box::new(AttachedState {
             model,
             metrics,
@@ -251,6 +283,8 @@ impl AppWindow {
             _resize_subscription: resize_subscription,
             _receive_task: receive_task,
             ended: None,
+            scrollback: Rc::new(RefCell::new(scrollback)),
+            scroll_carry: Cell::new(0.0),
         }));
         cx.notify();
     }
@@ -265,8 +299,26 @@ impl AppWindow {
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
             ClientEvent::Update(update) => {
-                if let Phase::Attached(state) = &self.phase {
+                if let Phase::Attached(state) = &mut self.phase {
                     state.model.borrow_mut().apply(update);
+                    // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
+                    // `oldest_row`/`alternate_screen` on every update - this is the one
+                    // call site that keeps it in step with the live screen (module doc on
+                    // `Scrollback`'s own fields): an epoch change, `oldest_row` advancing
+                    // past the anchor, and the alternate screen all get noticed here, not
+                    // reactively from `on_scroll` alone.
+                    let model_ref = state.model.borrow();
+                    state.scrollback.borrow_mut().observe_screen(
+                        model_ref.top_row(),
+                        model_ref.oldest_row(),
+                        model_ref.alternate_screen(),
+                    );
+                    drop(model_ref);
+                    // Round 2's own item 2: a screen update is one of the events that can
+                    // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
+                    // advancing past the anchor), so it is re-driven here too, not only
+                    // after a scroll.
+                    drive_fetch(state);
                     cx.notify();
                 }
                 false
@@ -300,14 +352,29 @@ impl AppWindow {
                 cx.notify();
                 true
             }
-            // Nothing in this file calls `Writer::page` yet (task.md's own words: Task 08
-            // is what wires `Scrollback` into a view), so this arm exists only to keep
-            // this match exhaustive (`.claude/rules/rust.md`: "match your own enums
-            // without a `_` arm") - the same `false` placeholder Step 6 already left for
-            // the fields it had not wired in yet (`model.rs`, `window.rs`'s own doc on
-            // that placeholder). Task 08 replaces this with folding the page into a
-            // `Scrollback` and redrawing.
-            ClientEvent::Page(_result) => false,
+            // Folds the reply into `Scrollback` (success or refusal either way clears
+            // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
+            // repaints. A landed, successful reply is one of round 2's own re-drive
+            // events (item 2): if the wanted anchor still needs more, the next request
+            // goes out at once, rather than waiting for a further scroll. A refusal is
+            // not re-driven here - `fail_fetch` leaves nothing about this struct's state
+            // changed, so an immediate re-drive would recompute and reissue the identical
+            // request on every refusal, forever; the next scroll or screen update already
+            // re-drives it once something has actually changed.
+            ClientEvent::Page(result) => {
+                if let Phase::Attached(state) = &mut self.phase {
+                    match result {
+                        Ok(page) => {
+                            let visible_rows = visible_rows_for(state);
+                            state.scrollback.borrow_mut().apply_page(page, visible_rows);
+                            drive_fetch(state);
+                        }
+                        Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
+                    }
+                    cx.notify();
+                }
+                false
+            }
         }
     }
 
@@ -332,6 +399,23 @@ impl AppWindow {
     pub fn last_applied_seq(&self) -> Option<u64> {
         match &self.phase {
             Phase::Attached(state) => Some(state.model.borrow().last_seq()),
+            Phase::Connecting | Phase::Disconnected(_) => None,
+        }
+    }
+
+    /// Whether this window's own `Scrollback` currently has a `pane.page` request
+    /// outstanding - `None` before this window has attached to anything. A second,
+    /// disclosed, narrow, read-only departure from R11, the same shape as [`Self::
+    /// last_applied_seq`] and for the same reason (named on this task's own pull
+    /// request): the capture harness's own scroll step needs to know when the request a
+    /// scroll can trigger has been answered and applied, and nothing about that ever
+    /// reaches the harness's own second connection - a `pane.page` reply travels only
+    /// over this window's own attachment stream, matched by request id, never broadcast,
+    /// unlike ordinary pane output.
+    #[must_use]
+    pub fn scrollback_request_in_flight(&self) -> Option<bool> {
+        match &self.phase {
+            Phase::Attached(state) => Some(state.scrollback.borrow().is_request_in_flight()),
             Phase::Connecting | Phase::Disconnected(_) => None,
         }
     }
@@ -380,6 +464,16 @@ impl AppWindow {
         if let Some(next) = size::declare_if_changed(state.declared_size.get(), computed) {
             state.declared_size.set(next);
             state.writer.declare_size(next.columns, next.rows);
+            // This task's own rework, replacing reviewer decision 2's unconditional
+            // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
+            // pull request): whether a declared size change is actually a column-count
+            // change that ends the kernel's own identity epoch is no longer this app's own
+            // guess to make. Task 15 put `top_row`/`oldest_row` on every update, so
+            // `Scrollback::observe_screen` (called from `handle_client_event`'s own
+            // `Update` arm, right after the server's own reply to this size change lands)
+            // detects a real epoch change directly, by comparing `top_row.epoch` - a
+            // row-count-only resize, which never changes the epoch, correctly keeps every
+            // held row instead of discarding them for nothing.
         }
     }
 
@@ -394,6 +488,11 @@ impl AppWindow {
         if let Phase::Attached(state) = &mut self.phase
             && state.ended.is_none()
         {
+            // R3: "typing a key ... returns the view to the live screen first" - every
+            // byte this app ever sends to the program goes through this one function
+            // (the IME's committed-text path included), so this is the one place that
+            // guarantee needs stating once.
+            state.scrollback.borrow_mut().reset();
             state.writer.send_input(bytes);
         }
     }
@@ -429,6 +528,11 @@ impl AppWindow {
             if let Phase::Attached(state) = &mut self.phase
                 && state.ended.is_none()
             {
+                // R3: "... or pasting returns the view to the live screen first" -
+                // `send_pasted_text` goes straight to `Writer::send_input`, never through
+                // `send_bytes`, so this needs its own call (`send_bytes`'s own doc on the
+                // other one).
+                state.scrollback.borrow_mut().reset();
                 let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
                 send_pasted_text_for_model(
                     &mut state.writer,
@@ -459,6 +563,142 @@ impl AppWindow {
             cx.stop_propagation();
         }
     }
+
+    /// The wheel/trackpad gesture (R3; R6's one case this task owns - `wheel_scrolls_
+    /// steg_scrollback`'s own doc). Thin, as `app.md` asks of anything window-touching:
+    /// every actual decision - whether this gesture is this task's to handle at all, how
+    /// many whole rows it moved, what to fetch next - is a plain function below, given
+    /// the event's own fields and a little carried state; this method only reads them off
+    /// `self`/`state` and calls them.
+    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Attached(state) = &mut self.phase else {
+            return;
+        };
+        let (top_row, oldest_row) = {
+            let model_ref = state.model.borrow();
+            if !wheel_scrolls_steg_scrollback(&model_ref) {
+                return;
+            }
+            (model_ref.top_row(), model_ref.oldest_row())
+        };
+        // This task's own case to handle (review nit): claims the gesture the moment the
+        // gate above passes, the same way `on_key_down` stops propagation once it has
+        // actually mapped a keystroke to something - everything the gate above refuses is
+        // left exactly alone, for Task 10 to decide, so propagation only stops here, never
+        // before the gate.
+        cx.stop_propagation();
+        // Only the vertical component: this app has no horizontal scroll to speak of,
+        // and `ScrollDelta::pixel_delta` gives pixels for both axes in one call either
+        // way, so there is nothing to gain from reading `.x` here too.
+        let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
+        let delta_rows = delta_pixels.y / state.metrics.line_height;
+        let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
+        let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
+        state.scroll_carry.set(remainder);
+        if whole_rows == 0 {
+            return;
+        }
+        let moved = state
+            .scrollback
+            .borrow_mut()
+            .scroll_by(whole_rows, top_row, oldest_row);
+        // Round 2's own item 2: a scroll is one of the events that can change `fetch_
+        // decision`'s own answer - re-driven through the same shared helper every other
+        // such event goes through, not inlined here any more.
+        drive_fetch(state);
+        if moved {
+            cx.notify();
+        }
+    }
+}
+
+/// Re-drives [`Scrollback::fetch_decision`] and issues the request it returns, if any -
+/// the one place every event that can change the answer (a scroll, a landed reply, a
+/// screen update) goes through (round 2's own item 2, answering the second review round's
+/// Important finding: `fetch_decision` used to be driven from `on_scroll` alone, so a
+/// tick the one-at-a-time guard refused was never revisited once the gesture itself
+/// stopped). A no-op once the pane has ended (TASK-1.129) - the same guard `on_scroll`'s
+/// own fetch always had, stated once here instead of at every call site now that this is
+/// called from more than one. The first review round's own verified invariant ("`in_
+/// flight` can't strand a later fetch" - `ClientEvent::Ended` keeps `Scrollback` alive,
+/// but all fetching gates on `ended.is_none()`) still holds with this centralised: a
+/// `Page` reply for a request issued just before `Ended` still lands and is still applied
+/// (`handle_client_event`'s own `Page` arm calls `apply_page` unconditionally), but this
+/// function's own early return means `Writer::request_page` is never even attempted
+/// afterwards - `Writer::disarm`'s own no-op-on-every-later-send behaviour is never
+/// exercised through this path at all, not merely harmless if it were.
+fn drive_fetch(state: &mut AttachedState) {
+    if state.ended.is_some() {
+        return;
+    }
+    let (top_row, oldest_row) = {
+        let model_ref = state.model.borrow();
+        (model_ref.top_row(), model_ref.oldest_row())
+    };
+    let visible_rows = visible_rows_for(state);
+    let decision = state
+        .scrollback
+        .borrow()
+        .fetch_decision(top_row, oldest_row, visible_rows);
+    if let Some((first, max_rows)) = decision {
+        state.scrollback.borrow_mut().begin_fetch(first, max_rows);
+        Scrollback::request_page(&mut state.writer, first, max_rows);
+    }
+}
+
+/// How many rows of the grid the window is actually showing right now, the same bound
+/// `paint_grid` itself crops to (`metrics.visible_rows`) - `None` only before the first
+/// paint (`last_bounds`'s own doc), in which case the model's own full row count stands
+/// in: nothing has been fetched yet either way, so there is nothing for this to gate that
+/// the next real paint will not already correct.
+fn visible_rows_for(state: &AttachedState) -> u16 {
+    let row_count = state.model.borrow().row_count();
+    state.last_bounds.get().map_or(row_count, |bounds| {
+        state.metrics.visible_rows(bounds, row_count)
+    })
+}
+
+/// Whether a plain wheel/trackpad scroll is this task's own case to move steg's
+/// scrollback with (R6): the primary screen, with no mouse-reporting program under it.
+/// Anything else is left exactly alone - no scroll, no report, no arrow keys - for Task
+/// 10 to decide (R5/R6 together, task.md's own words): a program with mouse reporting on
+/// gets the real report this task does not send; the alternate screen has no scrollback
+/// of its own to scroll into, so the wheel there does nothing here at all, not even the
+/// plain Up/Down arrow keys other terminals send for it - that is Task 10's own job, not
+/// simulated here.
+fn wheel_scrolls_steg_scrollback(model: &Model) -> bool {
+    model.mouse().is_none() && !model.alternate_screen()
+}
+
+/// The carry to accumulate this scroll event's own delta into (R3's trackpad case:
+/// "accumulate to whole rows, do not lose or double-count"): a fresh gesture
+/// (`TouchPhase::Started`) starts clean, discarding whatever an already-ended gesture
+/// left over, rather than letting a stray fractional remainder from one gesture bleed
+/// into an unrelated later one. `Moved`, `Ended` and `Cancelled` all continue the same
+/// gesture's own running carry - `Ended`/`Cancelled` still need to fold in their own
+/// final delta before this struct discards it.
+fn carry_for_phase(phase: TouchPhase, previous_carry: f32) -> f32 {
+    match phase {
+        TouchPhase::Started => 0.0,
+        TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Cancelled => previous_carry,
+    }
+}
+
+/// Accumulates one scroll event's own vertical delta, in rows, into `carry` - the pure
+/// half of R3's trackpad case, taking plain `f32`s so it is testable with literal inputs
+/// (`app.md`). Returns the whole rows to move now and the fractional remainder to carry
+/// into the next event, so a slow trackpad drag's own sub-row deltas are never lost (the
+/// remainder keeps accumulating) and never double-counted (each call's own `delta_rows`
+/// is folded in exactly once, never replayed).
+fn accumulate_scroll_rows(carry: f32, delta_rows: f32) -> (i64, f32) {
+    let total = carry + delta_rows;
+    let whole = total.trunc();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "one scroll event's own row delta never approaches i64::MAX"
+    )]
+    let whole_rows = whole as i64;
+    (whole_rows, total - whole)
 }
 
 /// `on_key_down`'s raw key path, joined with where its fourth argument (`application_cursor_
@@ -720,8 +960,10 @@ impl Render for AppWindow {
                         .flex_col()
                         .track_focus(&self.focus_handle)
                         .on_key_down(cx.listener(Self::on_key_down))
+                        .on_scroll(cx.listener(Self::on_scroll))
                         .child(div().flex_1().child(terminal_element::terminal(
                             Rc::clone(&state.model),
+                            Rc::clone(&state.scrollback),
                             state.metrics.clone(),
                             terminal_theme,
                             Rc::clone(&state.row_cache),
@@ -743,8 +985,10 @@ impl Render for AppWindow {
                         .size_full()
                         .track_focus(&self.focus_handle)
                         .on_key_down(cx.listener(Self::on_key_down))
+                        .on_scroll(cx.listener(Self::on_scroll))
                         .child(terminal_element::terminal(
                             Rc::clone(&state.model),
+                            Rc::clone(&state.scrollback),
                             state.metrics.clone(),
                             terminal_theme,
                             Rc::clone(&state.row_cache),
@@ -1244,5 +1488,158 @@ mod send_pasted_text_tests {
         let wrapped = wrap_bracketed_paste(payload, true);
         assert_eq!(wrapped, "\x1b[200~AB\x1b[201~");
         assert_exactly_one_trailing_end_marker(&wrapped);
+    }
+}
+
+#[cfg(test)]
+mod wheel_scroll_tests {
+    use gpui::TouchPhase;
+    use steg_sdk::{
+        Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, RowId, Screen, Size,
+    };
+
+    use super::{Model, accumulate_scroll_rows, carry_for_phase, wheel_scrolls_steg_scrollback};
+
+    /// A model built straight from a snapshot, with mouse mode and the alternate screen
+    /// the two fields R6's gate reads - the same shape `key_bytes_for_model_tests`'s own
+    /// `model_with` uses, duplicated here for the same reason that module's own doc gives.
+    /// `top_row`/`oldest_row` are literal placeholders (task 15 merged in after this
+    /// fixture was first written) - `wheel_scrolls_steg_scrollback` reads neither.
+    fn model_with(mouse: Option<MouseMode>, alternate_screen: bool) -> Model {
+        Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        })
+    }
+
+    fn mouse_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Button,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    /// R6's one case this task owns: the primary screen, no mouse reporting on.
+    #[test]
+    fn wheel_scrolls_steg_scrollback_on_the_primary_screen_with_no_mouse_reporting() {
+        assert!(wheel_scrolls_steg_scrollback(&model_with(None, false)));
+    }
+
+    /// R6: "on the alternate screen ... the wheel instead sends the program plain Up/
+    /// Down arrow key presses ... rather than scrolling steg's own scrollback" - this
+    /// task's own job is only to not scroll back here, not to send the arrow keys
+    /// (task.md's own words; Task 10's job).
+    #[test]
+    fn wheel_does_not_scroll_steg_scrollback_on_the_alternate_screen_with_no_mouse_reporting() {
+        assert!(!wheel_scrolls_steg_scrollback(&model_with(None, true)));
+    }
+
+    /// R6/R5: a program with mouse reporting on gets the real report instead (Task 10's
+    /// own job) - not this task's wheel case either, on the primary screen...
+    #[test]
+    fn wheel_is_not_steg_scrollbacks_to_scroll_with_mouse_reporting_on() {
+        assert!(!wheel_scrolls_steg_scrollback(&model_with(
+            Some(mouse_mode()),
+            false
+        )));
+    }
+
+    /// ... or the alternate screen - mouse reporting wins over the alternate-screen case
+    /// too, since a program that asked for reports gets them wherever it is.
+    #[test]
+    fn wheel_is_not_steg_scrollbacks_with_mouse_reporting_on_the_alternate_screen_either() {
+        assert!(!wheel_scrolls_steg_scrollback(&model_with(
+            Some(mouse_mode()),
+            true
+        )));
+    }
+
+    #[test]
+    fn carry_for_phase_starts_a_fresh_gesture_clean() {
+        assert_eq!(carry_for_phase(TouchPhase::Started, 0.73), 0.0);
+    }
+
+    #[test]
+    fn carry_for_phase_continues_an_ongoing_gesture_with_its_own_carry() {
+        assert_eq!(carry_for_phase(TouchPhase::Moved, 0.42), 0.42);
+        assert_eq!(carry_for_phase(TouchPhase::Ended, 0.42), 0.42);
+        assert_eq!(carry_for_phase(TouchPhase::Cancelled, 0.42), 0.42);
+    }
+
+    #[test]
+    fn accumulate_scroll_rows_of_a_single_whole_row_delta_moves_one_row_with_no_carry() {
+        let (rows, carry) = accumulate_scroll_rows(0.0, 1.0);
+        assert_eq!(rows, 1);
+        assert_eq!(carry, 0.0);
+    }
+
+    /// R3's own trackpad case: several sub-row deltas in a row neither lose a row nor
+    /// double-count one - the fourth of four 0.3-row deltas is what finally crosses a
+    /// whole row, and the next call starts from exactly what was left over, not from
+    /// zero and not from the whole accumulated total again.
+    #[test]
+    fn accumulate_scroll_rows_carries_a_fractional_remainder_across_several_calls() {
+        let (rows_1, carry_1) = accumulate_scroll_rows(0.0, 0.3);
+        assert_eq!(rows_1, 0);
+        assert!((carry_1 - 0.3).abs() < 1e-6, "got {carry_1}");
+
+        let (rows_2, carry_2) = accumulate_scroll_rows(carry_1, 0.3);
+        assert_eq!(rows_2, 0);
+        assert!((carry_2 - 0.6).abs() < 1e-6, "got {carry_2}");
+
+        let (rows_3, carry_3) = accumulate_scroll_rows(carry_2, 0.3);
+        assert_eq!(rows_3, 0, "still under one whole row at 0.9");
+        assert!((carry_3 - 0.9).abs() < 1e-6);
+
+        let (rows_4, carry_4) = accumulate_scroll_rows(carry_3, 0.3);
+        assert_eq!(
+            rows_4, 1,
+            "the fourth 0.3 finally crosses a whole row (total 1.2)"
+        );
+        assert!(
+            (carry_4 - 0.2).abs() < 1e-6,
+            "carries only the 0.2 left over past the whole row, not the whole 1.2 total \
+             again and not 0.0 either - got {carry_4}"
+        );
+    }
+
+    /// The same accumulation, scrolling the other way (toward the live screen): negative
+    /// deltas accumulate and round toward zero (`trunc`, not `floor`) the same way, never
+    /// losing or double-counting a row just because the sign flipped.
+    #[test]
+    fn accumulate_scroll_rows_handles_a_negative_delta_the_same_way() {
+        let (rows_1, carry_1) = accumulate_scroll_rows(0.0, -0.6);
+        assert_eq!(rows_1, 0);
+        assert!((carry_1 - -0.6).abs() < 1e-6);
+
+        let (rows_2, carry_2) = accumulate_scroll_rows(carry_1, -0.6);
+        assert_eq!(
+            rows_2, -1,
+            "two -0.6 deltas (total -1.2) cross one whole row back toward live"
+        );
+        assert!(
+            (carry_2 - -0.2).abs() < 1e-6,
+            "trunc rounds -1.2 toward zero to -1.0, leaving -0.2 carried forward, not 0.0 - \
+             got {carry_2}"
+        );
     }
 }

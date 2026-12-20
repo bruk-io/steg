@@ -37,7 +37,7 @@
 //! `sampler.rs`'s own `wait_for_model_seq` wait on that model for this exact number, rather
 //! than merely "some update, at some point" (this task's own pull request).
 
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,37 @@ pub fn drain_pending(
             Err(error) => panic!("reading from the server while draining pending output: {error}"),
         }
     }
+}
+
+/// Sends `bytes` straight to the pane through this harness's own second connection -
+/// never through the real window's own `Writer` (this task's own addition, confirmed
+/// necessary while building the `scrollback.toml` fixture, not assumed: any input through
+/// the real window's own `AppWindow::send_bytes` resets `Scrollback`'s own anchor, R3's
+/// own "a key... returns the view to the live screen first" - exactly the one thing a
+/// "new output arrives while scrolled back, and the view does not move" step must *not*
+/// trigger, and a pane's own program has no way to produce new output entirely on its own
+/// that this harness could wait on deterministically otherwise). `steg_sdk::Connection::
+/// send_data` only encodes the frame (the sdk does no I/O of its own, R102/R110); this is
+/// the one place in this module that actually writes bytes to the socket, the same shape
+/// every setup call in `main.rs` already is. `crates/server/tests/attach.rs`'s own `two_
+/// connections_attached_to_one_pane_each_get_their_own_updates_...` (this module's own doc)
+/// already establishes that a second attachment can act on the same pane independently of
+/// the first - this is that, used for input instead of only ever reading.
+///
+/// # Panics
+/// If encoding or sending the frame fails.
+pub fn send_pane_input(
+    stream: &mut UnixStream,
+    connection: &Connection,
+    wanted_stream: u32,
+    bytes: &[u8],
+) {
+    let frame = connection
+        .send_data(wanted_stream, bytes)
+        .expect("encode a data frame for the harness's own second connection");
+    stream
+        .write_all(&frame)
+        .expect("send pane input over the harness's own second connection");
 }
 
 /// Blocks until a real, *new* frame for `wanted_stream` is decoded off `stream` - one whose

@@ -157,7 +157,9 @@ impl fmt::Display for Error {
             Error::InvalidLabel(label) => {
                 write!(
                     f,
-                    "{label:?} is not a valid label: a label may not contain '/' or be made only of digits"
+                    "{label:?} is not a valid label: a label may not contain '/', ':' or '.', \
+                     begin with '@', be made only of digits, or be eight or more hexadecimal \
+                     digits"
                 )
             }
             Error::LabelCollidesWithPaneName { label, holder } => {

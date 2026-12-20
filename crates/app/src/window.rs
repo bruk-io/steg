@@ -1476,6 +1476,12 @@ impl Render for AppWindow {
                     Appearance::Dark => foundations::steg_dark(theme.session()),
                     Appearance::Light => foundations::steg_light(theme.session()),
                 };
+                // The unfocused (and program-requested `BlockHollow`) cursor's outline
+                // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
+                // outline otherwise"), read from this same `theme` - built once, above, for
+                // this frame's `self.appearance` - so the session colour `terminal_theme`
+                // carries and this outline colour can never disagree with each other.
+                let unfocused_outline_colour = theme.text_secondary();
                 // TASK-1.129: when `ended` is `None` (the ordinary case, for the whole
                 // of this attachment's life until its pane ends, if ever), this branch
                 // is unchanged from before this task - same chain, same arguments, no
@@ -1514,6 +1520,7 @@ impl Render for AppWindow {
                             Rc::clone(&state.scrollback),
                             state.metrics.clone(),
                             terminal_theme,
+                            unfocused_outline_colour,
                             Rc::clone(&state.row_cache),
                             self.focus_handle.clone(),
                             cx.entity(),
@@ -1542,6 +1549,7 @@ impl Render for AppWindow {
                         Rc::clone(&state.scrollback),
                         state.metrics.clone(),
                         terminal_theme,
+                        unfocused_outline_colour,
                         Rc::clone(&state.row_cache),
                         self.focus_handle.clone(),
                         cx.entity(),

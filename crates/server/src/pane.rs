@@ -236,8 +236,18 @@ impl RunGate {
     /// including no current run and an unreadable foreground group
     /// (`None` either way): the conservative read, so an unreadable
     /// foreground group is treated as "something is running," never as
-    /// idle. [`RunGate::signal_if_alive`]'s own shape: lock, read, done,
-    /// no I/O under the lock.
+    /// idle. [`RunGate::signal_if_alive`]'s own shape: lock, read, done -
+    /// but, unlike that one, calling `foreground_pgid()` here *does* do
+    /// I/O under this lock (a `tcgetpgrp` through `pty::RealLauncher`'s
+    /// own `Mutex`-guarded `master`), cheap and never blocking on
+    /// anything else this lock could ever be held across. Lock order is
+    /// always this `RunGate`'s own `state` first, then `master`'s - the
+    /// only other taker of `master`'s lock is `resize`, which never
+    /// takes any lock of its own in turn, so there is no cycle.
+    /// `close_and_dispatch` (`closing-an-idle-pane/02`) calls this while
+    /// already holding `Runtime`'s own state lock, so the chain is
+    /// `Runtime`'s lock → this one → `master`'s, each acquired and
+    /// dropped in turn, never nested the other way.
     fn has_foreground_job(&self) -> bool {
         let state = self.lock();
         let (Some(pid), Some(foreground_pgid)) = (state.pid, &state.foreground_pgid) else {
@@ -2557,13 +2567,19 @@ mod foreground_job_tests {
         handle.shutdown();
     }
 
-    /// A shell sent `sleep 2\n` (no `&`) through the handle's own input
-    /// path answers `true` once the command has actually started - a
-    /// short sleep, not the `sleep 100` the design's own wording uses
-    /// elsewhere, so a test failure (or this process's own early exit)
-    /// never leaves a hundred-second orphan behind; the duration plays
-    /// no part in the mechanism under test, only whether a job is
-    /// currently running.
+    /// A shell sent `sleep 10\n` (no `&`) through the handle's own input
+    /// path answers `true` once the command has actually started.
+    /// `sleep 10`, not the design's own `sleep 100`: long enough that
+    /// this machine being busy with other work cannot make the sleep
+    /// finish on its own before the bounded poll below ever reads
+    /// `true` (the one real flake risk here), short enough that a job
+    /// this call cannot actually end (below) is not left running for
+    /// long. `PaneHandle::signal_kill` signals the *shell's own*
+    /// process group, which an interactive `zsh`'s own job control
+    /// gives this job a *different* one - confirmed directly, by a
+    /// probe run and discarded, not assumed - so this cannot reliably
+    /// end the sleep itself, only the shell; the short duration is
+    /// this test's only real cleanup.
     #[test]
     fn a_foreground_job_reports_true() {
         let (events_tx, _events_rx) = mpsc::channel();
@@ -2581,10 +2597,10 @@ mod foreground_job_tests {
             "the shell never settled idle before this test's own input",
         );
 
-        handle.send_input(b"sleep 2\n".to_vec()).unwrap();
+        handle.send_input(b"sleep 10\n".to_vec()).unwrap();
         wait_for_screen_text(
             &handle,
-            "sleep 2",
+            "sleep 10",
             "the shell never echoed the submitted line",
         );
 
@@ -2598,16 +2614,15 @@ mod foreground_job_tests {
         handle.shutdown();
     }
 
-    /// The same shell, sent `sleep 2 &\n` instead (backgrounded, not
-    /// foregrounded), answers `false` again once it is back at its own
-    /// prompt - R1's "a job ended, or backgrounded" case, proven the
-    /// practical way: waiting out a real sleep's natural end is what the
-    /// design calls "the foreground job either ends or is backgrounded",
-    /// and backgrounding hands the pty's foreground process group back
-    /// to the shell at once, with no need to wait for the job itself to
-    /// finish.
+    /// The same shape, but the shell's own foreground `sleep` is let run
+    /// to its own natural end rather than signalled - R1's "a job
+    /// ended" case, and a genuine `true`-then-`false` transition on one
+    /// handle, not a `false` read that was never preceded by a `true`
+    /// one. `sleep 2`, short on purpose: this is the one test in this
+    /// module that actually waits out a real process ending, so nothing
+    /// is gained by a longer one.
     #[test]
-    fn a_backgrounded_job_returns_the_shell_to_having_no_foreground_job() {
+    fn a_foreground_job_that_ends_naturally_returns_to_no_foreground_job() {
         let (events_tx, _events_rx) = mpsc::channel();
         let handle = start(
             real_zsh_spec(),
@@ -2617,13 +2632,8 @@ mod foreground_job_tests {
             TEST_TICK,
         )
         .unwrap();
-        wait_for_foreground_job(
-            &handle,
-            false,
-            "the shell never settled idle before this test's own input",
-        );
 
-        handle.send_input(b"sleep 2 &\n".to_vec()).unwrap();
+        handle.send_input(b"sleep 2\n".to_vec()).unwrap();
         wait_for_screen_text(
             &handle,
             "sleep 2",
@@ -2632,12 +2642,16 @@ mod foreground_job_tests {
 
         wait_for_foreground_job(
             &handle,
+            true,
+            "the foreground sleep was never reported as a foreground job",
+        );
+        wait_for_foreground_job(
+            &handle,
             false,
-            "a backgrounded job must hand the pty's foreground process \
-             group back to the shell, not keep it blocking",
+            "the shell never regained the pty's foreground process group \
+             once its own sleep ended",
         );
 
-        handle.signal_kill();
         handle.shutdown();
     }
 }

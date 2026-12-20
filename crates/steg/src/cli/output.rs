@@ -408,7 +408,16 @@ fn table_row(cells: &[String], widths: &[usize]) -> Vec<u8> {
 /// gap `render_table`'s header uses between columns (`width + 3`: `+1`
 /// for the colon, `+2` for the gap), counted in `char`s, same as R3's
 /// own named limit. A scalar value is `table_cell_text`'s own text (R3:
-/// `-`, `yes`/`no`, `WxH`), inline after the colon. A value that is
+/// `-`, `yes`/`no`, `WxH`), inline after the colon - except when that
+/// text is itself empty (today, only a JSON empty string: the kernel
+/// allows `session set --label ""`, and `table_cell_text`'s own
+/// `Value::Null` arm already becomes `"-"`, never empty, so only a
+/// present-but-empty string reaches this), in which case no padding is
+/// printed either - the line is the name and colon alone, the same bare
+/// shape a nested field's own line already has below, rather than
+/// trailing spaces with nothing after them (R3's own words name `null`
+/// and an absent field, not this; widening `-` to cover an empty string
+/// too is a spec question, not decided here). A value that is
 /// genuinely structured - `is_structured` below, which still keeps the
 /// `size` shape inline through `table_cell_text`'s own `WxH` rule rather
 /// than nesting it - prints nothing inline: its own `field:` line ends
@@ -443,9 +452,13 @@ fn render_fields(fields: &[Field], object: &Map<String, Value>) -> Vec<u8> {
             field_lines.push(prefix);
             push_value_lines(&mut field_lines, &value, 2);
         } else {
-            let pad = (width + 3).saturating_sub(prefix.chars().count());
             let cell = table_cell_text(&value);
-            field_lines.push(format!("{prefix}{}{cell}", " ".repeat(pad)));
+            if cell.is_empty() {
+                field_lines.push(prefix);
+            } else {
+                let pad = (width + 3).saturating_sub(prefix.chars().count());
+                field_lines.push(format!("{prefix}{}{cell}", " ".repeat(pad)));
+            }
         }
     }
 
@@ -1080,6 +1093,132 @@ mod tests {
             as_text(bytes),
             "{\"id\":\"p1\",\"label\":\"a\\tb\\nc\\rd\"}\n"
         );
+    }
+
+    // --- A present-but-empty value (review finding, PR 188) ------------------
+
+    /// The Important finding from PR 188's review: a field that is present
+    /// but set to the empty string (`session set --label ""` succeeds - the
+    /// kernel only rejects a `/` and an all-digits label, and explicitly
+    /// skips the all-digits check for an empty string, `crates/kernel/src/
+    /// label.rs::validate`) used to leave `render_fields`'s own padding in
+    /// place with nothing after it, so the line ended in trailing spaces.
+    /// R3's own words ("a value that is JSON `null`, or a missing field...
+    /// prints `-`") name `null` and an absent field, not an empty string,
+    /// so the fix narrows to `render_fields` itself rather than widening
+    /// `table_cell_text`'s `-` rule to cover this case too (a spec
+    /// question, not decided here): the line is the name and colon alone,
+    /// the same bare shape a nested field's own line already has.
+    ///
+    /// Negative control, performed by hand and reverted before committing
+    /// (not left as a second `#[test]`): with `render_fields`'s own `if
+    /// cell.is_empty()` branch removed (back to always padding), this test
+    /// fails - the `LABEL` line reads `"LABEL:  "` with two trailing spaces
+    /// before the newline, not ending bare at the colon.
+    #[test]
+    fn a_present_but_empty_string_field_ends_its_show_line_bare_no_trailing_spaces() {
+        let returns = Returns::Record {
+            fields: id_label_fields(),
+        };
+        let value = json!({"id": "s1", "label": ""});
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(as_text(bytes), "ID:     s1\nLABEL:\n");
+    }
+
+    /// A sweep across this module's own fixtures - every shape already
+    /// covered by a test above, plus the present-but-empty-string field the
+    /// review named - asserting the general property the fix above
+    /// restores for `show`: no line of any `show` or `list` output ends in
+    /// a trailing space. `list`'s own last column already never carries
+    /// trailing padding (`render_table`/`table_row`, untouched by this
+    /// task), so this is mostly a regression guard against `show`'s own
+    /// per-field padding reaching past an empty value again, for any shape,
+    /// not only the one fixture above.
+    ///
+    /// Negative control, performed by hand and reverted before committing
+    /// (not left as a second `#[test]`): with the same `if cell.is_empty()`
+    /// branch removed, this test fails on the present-but-empty-string
+    /// `show` fixture below, for the same reason the test above does.
+    #[test]
+    fn no_show_or_list_line_in_this_modules_own_fixtures_ends_in_a_space() {
+        let assert_no_trailing_space = |bytes: Vec<u8>| {
+            for line in as_text(bytes).lines() {
+                assert!(!line.ends_with(' '), "trailing space in line: {line:?}");
+            }
+        };
+
+        let shows: Vec<(Returns, Value)> = vec![
+            (
+                Returns::Record {
+                    fields: id_label_fields(),
+                },
+                json!({"id": "s1", "label": "work"}),
+            ),
+            (
+                Returns::Record {
+                    fields: id_label_fields(),
+                },
+                json!({"id": "s1", "label": ""}),
+            ),
+            (
+                Returns::Record {
+                    fields: vec![
+                        field("id", ValueKind::Text),
+                        field("exit_code", ValueKind::Integer),
+                        field("running", ValueKind::Text),
+                        field("size", ValueKind::Text),
+                    ],
+                },
+                json!({
+                    "id": "p1",
+                    "exit_code": null,
+                    "running": true,
+                    "size": {"columns": 115, "rows": 30},
+                }),
+            ),
+            (
+                Returns::Record {
+                    fields: vec![
+                        field("id", ValueKind::Text),
+                        field("layout", ValueKind::Text),
+                    ],
+                },
+                json!({
+                    "id": "t1",
+                    "layout": {"split": "horizontal", "panes": ["p1", "p2"]},
+                }),
+            ),
+        ];
+        for (returns, value) in shows {
+            assert_no_trailing_space(render(&returns, &value, false, false).unwrap());
+        }
+
+        let lists: Vec<(Vec<Field>, Value)> = vec![
+            (
+                id_label_fields(),
+                json!([
+                    {"id": "s1", "label": "work"},
+                    {"id": "s2", "label": "play-longer"},
+                ]),
+            ),
+            (
+                vec![
+                    field("id", ValueKind::Text),
+                    field("label", ValueKind::Text),
+                    field("kind", ValueKind::Text),
+                ],
+                json!([{"id": "p1", "label": "", "kind": "terminal"}]),
+            ),
+        ];
+        for (fields, value) in lists {
+            let objects: Vec<&Map<String, Value>> = value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|object| object.as_object().unwrap())
+                .collect();
+            assert_no_trailing_space(render_table(&fields, &objects));
+        }
     }
 
     // --- Text ------------------------------------------------------------------

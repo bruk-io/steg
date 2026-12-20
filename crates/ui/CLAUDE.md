@@ -42,7 +42,9 @@ request shows.
   grant (System Settings → Privacy & Security → Screen Recording), the same kind of
   one-time setup as installing Xcode's command-line tools. Without it, the recipe fails
   outright rather than attaching a blank or wrong image to a pull request. This recipe is
-  never part of `just check`: GPUI 0.2.2 has no way to read a window's pixels except through
-  OS-level screen capture, which GitHub's hosted macOS runner cannot grant (SIP-protected,
-  re-imaged per job) - CI only ever compiles the gallery, never runs it.
+  never part of `just check`: the gallery stays on OS-level `screencapture` by design - it
+  shows every component in every state, not a running session, which is unrelated to what
+  the capture tool needs and gives no reason to move it to headless capture - and GitHub's
+  hosted macOS runner cannot grant the Screen Recording permission that needs anyway
+  (SIP-protected, re-imaged per job), so CI only ever compiles the gallery, never runs it.
 - Full spec: `docs/spec/doc-17`.

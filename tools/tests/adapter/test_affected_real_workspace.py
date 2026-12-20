@@ -34,10 +34,12 @@ def test_the_six_real_crates_and_their_real_dependency_edges() -> None:
     assert by_name["steg"].folder == "crates/steg"
     assert by_name["steg"].depends_on == frozenset({"steg-server", "steg-sdk"})
 
-    # TASK-1.91: steg-ui depends on nothing of steg's (doc-17 R117) - gpui only.
+    # TASK-1.91: steg-ui depends on nothing of steg's (doc-17 R117) - gpui and gpui_platform
+    # only (R9: the GPUI move adds gpui_platform as a second external dependency, from the
+    # same pinned commit of the same repository).
     assert by_name["steg-ui"].folder == "crates/ui"
     assert by_name["steg-ui"].depends_on == frozenset()
-    assert by_name["steg-ui"].dependencies == frozenset({"gpui"})
+    assert by_name["steg-ui"].dependencies == frozenset({"gpui", "gpui_platform"})
 
     assert by_name["steg-app"].folder == "crates/app"
     assert by_name["steg-app"].depends_on == frozenset({"steg-sdk", "steg-ui"})

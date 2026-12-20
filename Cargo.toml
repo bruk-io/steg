@@ -8,7 +8,18 @@ license = "MIT"
 version = "0.1.0"
 
 [workspace.dependencies]
-gpui = { version = "=0.2.2" }
+# A git dependency on Zed's own repository, pinned by commit to the commit tagged v1.29.3 -
+# never the `gpui-pre` crates.io republish (only Bruk may choose that fallback; R9, decision-11).
+# `default-features = false` drops `wayland`/`x11`/`windows-manifest`, all no-ops on macOS.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "d01b134cddf5e4f71964deb2d6f81cdb38fcf1e7", default-features = false } # v1.29.3
+# Same repository, same pinned commit: a real crate in Zed's own monorepo (`gpui`'s own
+# Cargo.toml names it as a dev-dependency), holding `current_platform`/
+# `current_headless_renderer`/`application()`, none of which `gpui` re-exports itself.
+# `font-kit` is explicit here because it is off by default at every level of the chain, and
+# turning it on is the one thing in this move most likely to change how text is shaped and
+# rendered - a real system font matcher in place of whatever today's build falls back to.
+# Nobody building this move can open a window to confirm that visually (see R9's task).
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d01b134cddf5e4f71964deb2d6f81cdb38fcf1e7", default-features = false, features = ["font-kit"] } # v1.29.3
 
 # TASK-1.145: gpui's own dependency chain (schemars's `indexmap2` feature) already turns
 # this feature on unconditionally in any build that includes the app - cargo's workspace

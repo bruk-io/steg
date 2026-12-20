@@ -19,10 +19,10 @@ use std::thread::JoinHandle;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, Application, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle,
-    Focusable, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Styled as _,
-    Subscription, Task, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task,
+    TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions, div,
+    prelude::*, px, size,
 };
 use steg_ui::foundations::{self, Appearance, Theme};
 
@@ -91,7 +91,7 @@ pub struct AppWindow {
 impl AppWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
 
         let weak = cx.weak_entity();
         let appearance_subscription = window.observe_window_appearance({
@@ -620,7 +620,7 @@ fn appearance_from(appearance: WindowAppearance) -> Appearance {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         let bounds = WindowBounds::centered(size(px(900.0), px(600.0)), cx);
         let result = cx.open_window(
             WindowOptions {

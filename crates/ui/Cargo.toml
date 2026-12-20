@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 gpui.workspace = true
+gpui_platform.workspace = true
 
 # TASK-1.91: the gallery (R124) is a program in this package, not an example and not a
 # separate crate - doc-17's own tree puts `gallery/` as a sibling of `src/`, and doc-16's

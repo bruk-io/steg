@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, Connection, ErrorCode, Incoming, MAX_PAGE_ROWS, Page, PaneAttached, Response,
-    ScreenUpdate, WireRole as Role, description, parse_server_hello,
+    RowId, ScreenUpdate, WireRole as Role, description, parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
@@ -384,6 +384,141 @@ fn close_pane_forced(stream: &mut UnixStream, connection: &mut Connection, pane:
     assert!(matches!(response, Response::Ok(_)), "{response:?}");
 }
 
+/// Sends raw bytes on an attachment's own stream - `attach.rs`'s own
+/// `send_input`, duplicated here the same way every other per-file
+/// helper in this test suite already is.
+fn send_input(
+    stream: &mut UnixStream,
+    connection: &Connection,
+    attachment_stream: u32,
+    bytes: &[u8],
+) {
+    let frame = connection
+        .send_data(attachment_stream, bytes)
+        .expect("a stream this connection has open");
+    stream.write_all(&frame).unwrap();
+}
+
+/// The tab a `new_pane_running`/`attach` pane path names, as its own
+/// target string (`session/tab`, the pane's own last segment dropped) -
+/// `attach.rs`'s own `tab_path_of`, duplicated here for the same reason
+/// as `send_input`, above: `tab.declare-size` names a tab, not a pane.
+fn tab_path_of(pane_path: &str) -> String {
+    let (tab_path, _pane) = pane_path
+        .rsplit_once('/')
+        .expect("a pane path is always session/tab/pane");
+    tab_path.to_string()
+}
+
+/// `tab.declare-size` - the same bounded call-and-read-reply shape
+/// every other method in this file uses, `attach.rs`'s own helper of
+/// the same name.
+fn declare_size(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    tab: &str,
+    columns: u16,
+    rows: u16,
+) -> Response {
+    let (id, bytes) = connection
+        .declare_size(Some(tab), columns, rows)
+        .expect("a valid call");
+    stream.write_all(&bytes).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(Incoming::Reply {
+            id: reply_id,
+            response,
+        }) = connection.poll()
+        {
+            assert_eq!(reply_id, id, "the reply must carry the id this call minted");
+            return response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tab.declare-size's reply"
+        );
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buf = [0_u8; 65536];
+        match stream.read(&mut buf) {
+            Ok(0) => panic!("server closed before replying"),
+            Ok(n) => connection.receive(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+}
+
+/// Waits (bounded, on real `Full` updates - never a sleep) until this
+/// attachment's stream reports the exact `columns`x`rows` size - proof
+/// that a declared resize actually reached this terminal before any
+/// test built on it goes on, the same pattern `attach.rs`'s own
+/// `drain_until_size` already uses.
+fn drain_until_size(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    wanted_stream: u32,
+    columns: u16,
+    rows: u16,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let update = next_update(stream, connection, wanted_stream, remaining);
+        if let ScreenUpdate::Full { screen, .. } = &update
+            && screen.size.columns() == columns
+            && screen.size.rows() == rows
+        {
+            return;
+        }
+    }
+}
+
+/// Probes `epoch`'s own oldest row by trying each offset from `0` up to
+/// (and including) `probe_limit`, bounded and on real replies (no
+/// sleep), stopping at the first one `pane.page` answers with a
+/// non-empty page. Exists because this file has no sanctioned,
+/// wire-level way to learn a fresh epoch's own starting offset other
+/// than this: `Terminal::oldest_row` (the kernel's own bootstrap for
+/// exactly this) is not reachable from a client at all, only from
+/// inside the kernel's own tests - a gap `RowId`'s own doc names, not
+/// one this task closes. A column-changing resize is the only thing in
+/// this file that ever starts a fresh epoch, and - because nothing is
+/// written to the pane before that resize in this test - the new
+/// epoch's own oldest offset is a small, knowable number (the resize's
+/// own declared row count, so long as nothing has been written and
+/// nothing has wrapped), but this probes for it rather than asserting
+/// that reasoning as fact: a wrong guess fails loudly here, at the
+/// probe, rather than silently miscounting rows somewhere later.
+fn find_oldest_offset(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    pane: &str,
+    epoch: u64,
+    probe_limit: u64,
+) -> u64 {
+    for candidate in 0..=probe_limit {
+        let response = page(stream, connection, pane, epoch, candidate, 1);
+        let Response::Ok(value) = response else {
+            panic!("probing epoch {epoch} offset {candidate} failed: {response:?}");
+        };
+        let decoded: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+        if !decoded.rows.is_empty() {
+            return candidate;
+        }
+    }
+    panic!(
+        "never found a non-empty row for epoch {epoch} within offset 0..={probe_limit} - either \
+         the resize this test relies on never took effect, or its own oldest offset is further \
+         out than this probe looked"
+    );
+}
+
 /// `pane.page` returns rows matching exactly what a real program wrote,
 /// fetched from the terminal's own oldest row (epoch `0`, offset `0`: a
 /// freshly started pane's scrollback is empty, so this is also its
@@ -742,6 +877,182 @@ fn pane_page_of_an_offset_past_i64_max_and_past_the_newest_row_is_simply_empty()
         decoded.rows.is_empty(),
         "an offset this far past the newest row must answer an empty page: {:?}",
         decoded.rows
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+// --- A wide, heavily-styled page is trimmed to fit the wire, never
+// dropped (this pull request's own re-review finding) -----------------
+//
+// `MAX_PAGE_ROWS` bounds how many rows a *request* may ask for, but the
+// wire's frame cap is a byte limit, and nothing bounds a pane's own
+// width - `tab.declare-size` accepts any `1..=u16::MAX` - so a request
+// fully within `MAX_PAGE_ROWS` can still try to build a reply over the
+// cap. `Connection::reply` used to turn that into a panic, dropping the
+// requesting client's own connection, not an error. The fix
+// (`PAGE_REPLY_BUDGET`'s trim, `crates/server/src/runtime/input.rs`) is
+// proved below, over a real socket, against a tab declared wider than
+// the ~203-column crossover `MAX_PAGE_ROWS`'s own doc comment measures,
+// filled with real output a real program wrote: alternating 24-bit SGR
+// foreground colours, one escape per character, so no two adjacent
+// cells merge into a single run - the same shape of content a
+// syntax-highlighted file or a colourful CLI tool actually produces,
+// not a synthetic worst case.
+
+#[test]
+fn pane_page_of_a_wide_heavily_styled_pane_is_trimmed_to_fit_the_wire_not_dropped() {
+    const COLUMNS: u16 = 220;
+    const ROWS: u16 = 24;
+    const LINES: u32 = 150;
+
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+
+    // Blocks on `read` until `send_input` unblocks it, below - so every
+    // coloured row this writes is written only once the resize beneath
+    // it has already taken effect, never racing it. Each row alternates
+    // between two distinct 24-bit colours, one escape per cell, so
+    // `CellStyle`-merging never shrinks the row below what a real,
+    // heavily-styled terminal program can actually produce.
+    let script = format!(
+        r#"
+read _gate
+i=0
+while [ $i -lt {LINES} ]; do
+  c=0
+  while [ $c -lt {COLUMNS} ]; do
+    if [ $((c % 2)) -eq 0 ]; then
+      printf '\033[38;2;255;0;0mX'
+    else
+      printf '\033[38;2;0;255;0mX'
+    fi
+    c=$((c + 1))
+  done
+  printf '\n'
+  i=$((i + 1))
+done
+printf 'wide-page-done-marker\n'
+cat
+"#
+    );
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec!["sh", "-c", &script],
+    );
+    let tab = tab_path_of(&pane);
+
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot.clone();
+
+    let response = declare_size(
+        &mut observer_stream,
+        &mut observer_connection,
+        &tab,
+        COLUMNS,
+        ROWS,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    drain_until_size(
+        &mut observer_stream,
+        &mut observer_connection,
+        attached.stream,
+        COLUMNS,
+        ROWS,
+    );
+
+    // Exactly one column-changing resize happens in this test, and a
+    // fresh terminal always starts at epoch `0`, so the resize above
+    // started epoch `1` - a plain counter, needing no probe the way the
+    // offset below does.
+    let epoch: u64 = 1;
+    let start_offset = find_oldest_offset(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        epoch,
+        200,
+    );
+
+    send_input(
+        &mut observer_stream,
+        &observer_connection,
+        attached.stream,
+        b"go\n",
+    );
+    wait_for_marker(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "wide-page-done-marker",
+        Duration::from_secs(30),
+    );
+
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        epoch,
+        start_offset,
+        MAX_PAGE_ROWS,
+    );
+    let Response::Ok(value) = response else {
+        panic!(
+            "a wide, heavily-styled page must still get a reply, not a dropped connection: \
+             {response:?}"
+        )
+    };
+    let first_page: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+
+    assert!(
+        !first_page.rows.is_empty(),
+        "some rows must fit under the budget - this is not the \"gone\" case"
+    );
+    assert!(
+        first_page.rows.len() < usize::from(MAX_PAGE_ROWS),
+        "a page this wide and heavily styled must be trimmed to fewer rows than MAX_PAGE_ROWS \
+         ({MAX_PAGE_ROWS}) asked for, not the full count: got {}",
+        first_page.rows.len()
+    );
+    let (first_row_id, _) = &first_page.rows[0];
+    assert_eq!(
+        *first_row_id,
+        RowId {
+            epoch,
+            offset: start_offset
+        },
+        "a trimmed page must still begin at the row the caller asked to start at, never a hole \
+         and never the wrong end"
+    );
+
+    // The continuation protocol `Page`'s own doc names: ask again right
+    // after the last row actually returned. 150 lines were written,
+    // well past what the first, trimmed page could hold, so this must
+    // find more real content, not an empty page - proving both the
+    // connection stayed usable and the continuation protocol works.
+    let (last_row_id, _) = first_page
+        .rows
+        .last()
+        .expect("just asserted this page is non-empty");
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        last_row_id.epoch,
+        last_row_id.offset + 1,
+        MAX_PAGE_ROWS,
+    );
+    let Response::Ok(value) = response else {
+        panic!("a follow-up request must still get a reply over the same connection: {response:?}")
+    };
+    let second_page: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+    assert!(
+        !second_page.rows.is_empty(),
+        "more rows existed past the first, trimmed page - the follow-up must find them"
     );
 
     close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);

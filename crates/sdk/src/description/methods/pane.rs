@@ -341,9 +341,13 @@ pub(super) fn pane_methods() -> Vec<Method> {
                  missing from the result rather than an error - asking for rows that are \
                  gone answers that they are gone. `epoch` and `offset` must each be a \
                  non-negative integer that fits a `u64`, and `rows` must be between 1 and \
-                 {max_rows} (a bound on this reply's own size, not on how much scrollback \
-                 exists). Any of the three outside that range is a bad request, not a value \
-                 silently clamped into range.",
+                 {max_rows} (a limit on how many rows one request may ask for, not on how \
+                 much scrollback exists). Any of the three outside that range is a bad \
+                 request, not a value silently clamped into range. The reply can still hold \
+                 fewer rows than asked for, even within that limit, when the full count \
+                 would be too large to send in one reply: only an empty reply means there \
+                 is nothing there - a short, non-empty one means to ask again, starting from \
+                 the last row actually received, at its own offset plus one.",
                 max_rows = crate::screen::MAX_PAGE_ROWS,
             ),
             params: vec![

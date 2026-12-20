@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use steg_kernel::{Moment, SizeChanged};
 use steg_sdk::{
-    ApiError, ClientId, Description, ErrorCode, MAX_PAGE_ROWS, PaneId, Request, Response, RowId,
-    Size, validate,
+    ApiError, ClientId, Description, ErrorCode, MAX_PAGE_ROWS, MAX_PAYLOAD, Page, PaneId, Request,
+    Response, RowId, Size, validate,
 };
 
 use super::attach::map_pane_error;
@@ -174,7 +174,12 @@ impl Runtime {
     /// lock before reading the terminal on the pane's own worker thread -
     /// the exact hand-off shape [`Runtime::capture_and_dispatch`] already
     /// uses, bounded the same way (`PAGE_TIMEOUT`, which is `CAPTURE_
-    /// TIMEOUT`'s own value - see its doc for why).
+    /// TIMEOUT`'s own value - see its doc for why). The `Page` the worker
+    /// hands back is then passed through [`trim_page_to_budget`] before
+    /// it becomes this reply (a re-review's own finding): `MAX_PAGE_ROWS`
+    /// already bounded the request, but says nothing about the reply's
+    /// own byte size, which a wide enough pane can still send over the
+    /// wire's frame cap.
     pub(super) fn page_and_dispatch(
         &self,
         description: &Description,
@@ -271,10 +276,93 @@ impl Runtime {
         };
 
         match page_sender.page(first, max_rows, PAGE_TIMEOUT) {
-            Ok(page) => Response::Ok(serde_json::to_value(page).expect("a Page always serialises")),
+            Ok(page) => match trim_page_to_budget(page) {
+                Ok(page) => {
+                    Response::Ok(serde_json::to_value(page).expect("a Page always serialises"))
+                }
+                Err(error) => Response::Error(error),
+            },
             Err(error) => Response::Error(map_pane_error(error)),
         }
     }
+}
+
+/// Half of [`MAX_PAYLOAD`] (itself `MAX_FRAME` less the frame's own
+/// 5-byte header) - the most bytes [`trim_page_to_budget`] will let a
+/// `Page`'s own `rows` grow to before trimming (the re-review's own
+/// finding: [`MAX_PAGE_ROWS`] bounds how many rows a *request* may ask
+/// for, but says nothing about how many bytes those rows become - a
+/// pane's width is unbounded, `tab.declare-size` accepts any `1..=
+/// u16::MAX`, so a request within every bound `pane.page` declares can
+/// still build a reply over the wire's own frame cap, which `Connection::
+/// reply` currently turns into a panic rather than an error, dropping
+/// the requesting client's own connection).
+///
+/// Margin: the other half of `MAX_PAYLOAD`, a bit over 4 MiB, is left
+/// for the reply's own envelope - `Control::Reply`'s `{"type":"reply",
+/// "id":...,"response":{"ok":{"rows":...}}}` wrapper, well under 100
+/// bytes in practice - and for the array's own commas between rows,
+/// which [`trim_page_to_budget`]'s own per-row sum does not count
+/// individually. Comfortably enough margin for either, many times over.
+const PAGE_REPLY_BUDGET: usize = MAX_PAYLOAD / 2;
+
+/// Trims `page` to [`PAGE_REPLY_BUDGET`] bytes, dropping rows from the
+/// end furthest from the row the caller asked to start at - never from
+/// the start, and never a row out of the middle - so what is kept is
+/// always a contiguous run beginning at the requested row
+/// ([`Page::rows`]'s own doc names the continuation protocol this
+/// leaves a client with: ask again from the last row actually returned,
+/// at its own offset plus one).
+///
+/// Measures each row's own serialised size and sums as it goes, rather
+/// than re-serialising the whole (shrinking) page at every step: one
+/// pass over the rows this ends up keeping, plus at most one more for
+/// the row that tips it over budget - never quadratic in the row count.
+/// `page.rows` is already ordered nearest-the-requested-start-first
+/// (`Terminal::page`'s own `start..end`, ascending), which is what makes
+/// "drop from the end" and "keep a contiguous run from the front" the
+/// same operation.
+///
+/// # Errors
+///
+/// `pane.page`'s own declared [`ErrorCode::BadRequest`] - the best fit
+/// among the three it declares, not a clean one - only when the very
+/// first row (the one nearest the requested start, the one a caller can
+/// least afford to lose) is, on its own, already over budget: there is
+/// then no contiguous run beginning at the requested row this call
+/// could honestly answer with, and an empty [`Page`] would be a lie (an
+/// empty page means "no rows there", not "too much to send"). Disclosed
+/// gap, per this review's own instruction to pick from `pane.page`'s
+/// declared errors or stop rather than add a fourth on this pass's own
+/// authority: none of `BadRequest`/`NoSuchTarget`/`AmbiguousTarget`
+/// actually names "the request was fine, but this pane's own content is
+/// too large to send" - the request's `epoch`/`offset`/`rows` are not
+/// malformed, and the target is not missing or ambiguous. `BadRequest`
+/// is used because it is the only one of the three that is even
+/// generically about the request/reply not going through cleanly, and
+/// the message says the real reason; flagged on the pull request for
+/// the requester to revisit with a dedicated code if this edge is worth
+/// one of its own.
+fn trim_page_to_budget(page: Page) -> Result<Page, ApiError> {
+    let mut kept = Vec::with_capacity(page.rows.len());
+    let mut used: usize = 0;
+    for (index, row) in page.rows.into_iter().enumerate() {
+        let row_bytes = serde_json::to_vec(&row)
+            .expect("a (RowId, Row) always serialises")
+            .len();
+        if used + row_bytes > PAGE_REPLY_BUDGET {
+            if index == 0 {
+                return Err(dispatch::bad_request(
+                    "this pane's rows are too large to send: even the first row alone is \
+                     over the reply's own byte budget",
+                ));
+            }
+            break;
+        }
+        used += row_bytes;
+        kept.push(row);
+    }
+    Ok(Page { rows: kept })
 }
 
 impl Runtime {
@@ -381,13 +469,196 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use steg_sdk::Size;
+    use steg_sdk::{CellStyle, ErrorCode, Page, Rgb, RowId, Run, Size, Underline, Wide};
 
-    use super::Runtime;
+    use super::{PAGE_REPLY_BUDGET, Runtime, trim_page_to_budget};
     use crate::pty::RealLauncher;
     use crate::runtime::testing::{
         TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, login, test_base_env,
     };
+
+    // --- `trim_page_to_budget` (the re-review's own finding) -------------
+
+    /// The same worst-case style `MAX_PAGE_ROWS`'s own doc measures: every
+    /// field populated, so each run's serialised size is as large as one
+    /// run of this `text` gets, with nothing left to vary by chance.
+    fn heavy_style() -> CellStyle {
+        CellStyle {
+            fg: Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            }),
+            bg: Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            }),
+            bold: true,
+            italic: true,
+            faint: true,
+            blink: true,
+            inverse: true,
+            invisible: true,
+            strikethrough: true,
+            overline: true,
+            underline: Underline::Curly,
+            underline_colour: Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            }),
+            wide: Wide::Narrow,
+            link: true,
+        }
+    }
+
+    /// One row, `columns` runs of `heavy_style()`, each one character -
+    /// cheap to build, and its own serialised size is `columns` times one
+    /// run's own size, with no merging to account for (every run is
+    /// identical, but each is still its own array element on the wire).
+    fn heavy_row(epoch: u64, offset: u64, columns: usize) -> (RowId, Vec<Run>) {
+        let runs = (0..columns)
+            .map(|_| Run {
+                text: "x".to_string(),
+                style: heavy_style(),
+            })
+            .collect();
+        (RowId { epoch, offset }, runs)
+    }
+
+    #[test]
+    fn trim_page_to_budget_passes_through_an_empty_page_unchanged() {
+        let page = Page { rows: Vec::new() };
+
+        let trimmed = trim_page_to_budget(page).expect("an empty page is never an error");
+
+        assert!(
+            trimmed.rows.is_empty(),
+            "empty means \"nothing there\", not \"too much to send\" - trimming an already- \
+             empty page must not turn it into anything else"
+        );
+    }
+
+    #[test]
+    fn trim_page_to_budget_keeps_a_page_well_under_budget_unchanged() {
+        let rows = vec![
+            heavy_row(0, 0, 10),
+            heavy_row(0, 1, 10),
+            heavy_row(0, 2, 10),
+        ];
+        let page = Page { rows: rows.clone() };
+
+        let trimmed = trim_page_to_budget(page).expect("well under budget is never an error");
+
+        assert_eq!(
+            trimmed.rows, rows,
+            "a page that already fits must come back unchanged, not trimmed"
+        );
+    }
+
+    /// Enough heavily-styled, wide rows that the full page - well within
+    /// `MAX_PAGE_ROWS` worth of rows, so this is not about the row-count
+    /// bound at all - still exceeds `PAGE_REPLY_BUDGET` in bytes: the
+    /// scenario `MAX_PAGE_ROWS` alone cannot prevent, and the one this
+    /// function exists to catch.
+    #[test]
+    fn trim_page_to_budget_drops_rows_from_the_end_once_over_budget() {
+        let one_row_bytes = serde_json::to_vec(&heavy_row(0, 0, 300))
+            .expect("a (RowId, Row) always serialises")
+            .len();
+        // Enough rows that the full set is well over budget, however
+        // large one row's own bytes turn out to be.
+        let row_count = PAGE_REPLY_BUDGET / one_row_bytes + 10;
+        let rows: Vec<_> = (0..row_count as u64)
+            .map(|offset| heavy_row(0, offset, 300))
+            .collect();
+        let total_untrimmed: usize = rows
+            .iter()
+            .map(|row| {
+                serde_json::to_vec(row)
+                    .expect("a (RowId, Row) always serialises")
+                    .len()
+            })
+            .sum();
+        assert!(
+            total_untrimmed > PAGE_REPLY_BUDGET,
+            "test setup bug: the untrimmed page must actually be over budget"
+        );
+        let page = Page { rows: rows.clone() };
+
+        let trimmed = trim_page_to_budget(page).expect("some rows still fit, so this is not Err");
+
+        assert!(
+            trimmed.rows.len() < rows.len(),
+            "a page over budget must come back with fewer rows, not the same count"
+        );
+        assert!(
+            !trimmed.rows.is_empty(),
+            "some rows fit under budget, so the result must not be empty - empty means \
+             \"nothing there\""
+        );
+        assert_eq!(
+            trimmed.rows,
+            rows[..trimmed.rows.len()],
+            "what is kept must be the original rows' own front, in order - a contiguous run \
+             beginning at the row the caller asked to start at, never a hole and never the \
+             wrong end"
+        );
+        // The real reply path: `Response::Ok(serde_json::to_value(page))`
+        // (`page_and_dispatch`, above), not `to_vec(&row)` row by row - so
+        // this also absorbs the array's own commas between rows, which
+        // the per-row sum above does not count individually.
+        let as_replied = serde_json::to_vec(&serde_json::to_value(&trimmed).unwrap())
+            .expect("a Page always serialises");
+        assert!(
+            as_replied.len() <= PAGE_REPLY_BUDGET,
+            "the trimmed page, serialised the same way the reply path serialises it, must fit \
+             the budget: got {} bytes",
+            as_replied.len()
+        );
+    }
+
+    #[test]
+    fn trim_page_to_budget_errors_when_even_the_first_row_alone_is_over_budget() {
+        // One row wide enough, on its own, to be over
+        // `PAGE_REPLY_BUDGET` - the scenario a client reaches by
+        // declaring a very wide tab (`tab.declare-size` allows up to
+        // `u16::MAX` columns) and then writing heavily styled content
+        // into it. Sized from one run's own marginal cost (not a whole
+        // row's, which also carries the small, fixed `RowId`/array
+        // overhead that would otherwise make this undercount how many
+        // columns are actually needed), plus a generous buffer so the
+        // row is well over budget, not merely at its edge.
+        let one_run_bytes = serde_json::to_vec(&Run {
+            text: "x".to_string(),
+            style: heavy_style(),
+        })
+        .expect("a Run always serialises")
+        .len();
+        let columns_needed = PAGE_REPLY_BUDGET / one_run_bytes + 1000;
+        let one_row = heavy_row(0, 0, columns_needed);
+        let one_row_bytes = serde_json::to_vec(&one_row)
+            .expect("a (RowId, Row) always serialises")
+            .len();
+        assert!(
+            one_row_bytes > PAGE_REPLY_BUDGET,
+            "test setup bug: the one row must actually be over budget on its own, got {one_row_bytes} bytes"
+        );
+        let page = Page {
+            rows: vec![one_row],
+        };
+
+        let error = trim_page_to_budget(page)
+            .expect_err("a single row alone over budget must be an error, never an empty page");
+
+        assert_eq!(
+            error.code,
+            ErrorCode::BadRequest,
+            "the best fit among pane.page's own declared errors (disclosed on the pull \
+             request as an imperfect one): {error:?}"
+        );
+    }
 
     #[test]
     fn apply_size_changed_resizes_only_the_panes_the_change_names() {

@@ -31,7 +31,15 @@ rather than left for a worker to guess:
   note (it cannot literally invoke a shell from the kernel, which does no I/O - see Step 4), and
   records fish as checked from its documentation only. Not a blocker.
 - **C9 (`STEG_PANE_NAME`):** not in this intent. No step touches `crates/server/src/env.rs`.
-- **C10 (slices):** followed in the stated order, as Steps 1-8 below.
+- **C10 (slices):** followed in the stated order, as Steps 1-10 below. **The grammar slice
+  (Design's own single step) is split into three consecutive steps, 5-7 - the orchestrator's
+  own ordering, not the spec's, made so the step is reviewable:** Step 5 adds the new parser
+  beside the old one (both accepted); Step 6 migrates every in-repository use of `/` to the new
+  form, mechanically, behaviour unchanged; Step 7 deletes the old parser and refuses `/`
+  outright. The spec's own "never two grammars on `main`" is relaxed to "two grammars only for
+  the span between Step 5 and Step 7, which land back to back with nothing else landing between
+  them, and the app never emits a form the server on `main` cannot parse" - each step's own text
+  below restates what a person running a build from in that span sees.
 
 ## Files that change
 
@@ -86,9 +94,9 @@ rather than left for a worker to guess:
 
 `crates/kernel/src/label.rs::validate` - widen the refusal from "contains `/`, or is made only
 of digits" to also refuse: contains `:` or `.` (R1's own separators, not yet accepted anywhere
-else in this step, but reserved now so no label set under the old grammar needs migrating when
-Step 4 lands); begins with `@` (R3's sigil); or is eight or more characters of nothing but
-hexadecimal digits (the same guard R2 will give an unmarked part in Step 4, C6). These four
+else in this step, but reserved now so no label set under the old grammar needs migrating once
+Step 5 makes them real); begins with `@` (R3's sigil); or is eight or more characters of nothing
+but hexadecimal digits (the same guard R2 will give an unmarked part in Step 5, C6). These four
 checks join the two that exist today in one `if`; update `validate`'s own doc comment and its
 `#[cfg(test)]` module with one new test per added ban, plus one proving an all-digit label
 under eight characters is still refused by the existing rule (so the new eight-or-more-hex-digit
@@ -110,8 +118,8 @@ equals it, return `Error::LabelCollidesWithPaneName` naming that pane - before c
 `label` is `None` (clearing), skip the check entirely and clear as today. Needs a private
 iterator helper, `fn all_panes(&self) -> impl Iterator<Item = &Pane>` (`self.sessions().iter()
 .flat_map(Session::tabs).flat_map(Tab::panes)`), the same shape `session_owning_tab_mut`/
-`tab_owning_pane_mut` already give "search the whole tree" in this file - used again by Steps 2
-and 4.
+`tab_owning_pane_mut` already give "search the whole tree" in this file - used again by Step 2
+(the mint's own uniqueness scan) and Step 5 (the sigil's and R6's own tree-wide lookups).
 
 `crates/server/src/dispatch/pane.rs` - `set`'s and `unset`'s own label arms change from
 `pane_mut(tree, id)?.set_label(Some(label.to_string()))`/`pane_mut(tree, id)?.set_label(None)`
@@ -135,10 +143,10 @@ still works). Functional test in `crates/server/tests/dispatch/pane.rs` (new or 
 `pane.set --label`, proving the refusal reaches the wire as `BadRequest`.
 
 No app change, no app rebuild needed to observe this: it is a server/CLI-only behaviour change.
-**Needs a server restart** to take effect - this (and every step below through Step 5) is a
-server-side behaviour change, and an already-running server process keeps running its old
-binary's code until it is stopped and a new one started (on demand, from the next CLI call, or
-explicitly). The app is unaffected by this step.
+**Needs a server restart** to take effect: an already-running server process keeps running its
+old binary's code until it is stopped and a new one started (on demand, from the next CLI call,
+or explicitly) - true of every kernel/server step in this plan, each restated in its own text.
+The app is unaffected by this step.
 
 ### Step 2: kernel - generated names (R4, R5)
 - delivers: R4, R5
@@ -288,30 +296,59 @@ with no person-given label gets a generated, two-word name, unique across the se
 what makes addressing a pane by name alone (with no session or tab) sound; and `steg://local/
 <target>` is accepted wherever a target is read, `local` chosen over an empty authority so the
 same grammar serves a future real host's label with no second shape to carry. Cites this
-spec's R1, R2, R3, R4, R6 and R8 by number, and this plan's own Step 1-8 numbering is deliberately
+spec's R1, R2, R3, R4, R6 and R8 by number, and this plan's own Step 1-10 numbering is deliberately
 *not* cited (a decision record outlives any one plan's own step numbers).
 
 Lands after Steps 1-3 (so the record can state, truthfully, that label rules and generated
-names are already real, not merely proposed) and strictly before Step 5, the grammar change
-(CLAUDE.md's own ordering: a decision record is never bundled with the behaviour it records).
+names are already real, not merely proposed) and strictly before Step 5, the first of the three
+steps that build the grammar change (CLAUDE.md's own ordering: a decision record is never
+bundled with the behaviour it records).
 
 No files outside this one new document; `asdlc branch check` on this step's own branch is what
 proves that.
 
-### Step 5: kernel, server, CLI tests and the app - the tmux-style grammar (R1, R2, R3, R6, R11)
-- delivers: R1, R2, R3, R6, R11
+### Step 5: kernel and server - the new parser, added beside the `/` form (R2, R3, R6, R11)
+- delivers: R2, R3, R6, R11
 
-The single largest step in this plan, built as one change because `main` must never be able to
-parse `/` in one package and not another, and the app must never be left emitting a form the
-kernel has already stopped accepting (Design's own "order the pieces land in"; C10). Depends on
-Steps 1-2 (label bans and `Pane::name()` already exist - R2's own length guard and R6-adjacent
-reasoning read `name()`, and R7's bans already forbid `:`/`.`/`@`/8-hex-digit labels, so no real
-label can ever be misread as a separator or a sigil once this step's parser is live).
+**This step, Step 6 and Step 7 are the orchestrator's own split of what the spec itself treats
+as one step** (Design's "order the pieces land in": one change, so `main` is never left able to
+parse `/` in one package and not another). Splitting it for review size is a real relaxation of
+that rule, bounded deliberately: the spec's own "never two grammars on `main`" becomes "two
+grammars only for the span between this step and Step 7, which land back to back with nothing
+else landing between them, and the app never emits a form the server on `main` cannot parse until
+Step 6 makes it do so." R1 ("the `/` form no longer exists") is *not* delivered here - the old
+form still works, on purpose, until Step 7 deletes it.
 
-**`crates/kernel/src/target.rs` - the parser.** Replace `split_path`/`resolve_tab_path`/
-`resolve_pane_path` wholesale:
-- A session target never splits at all: `:`or `.` anywhere in it is `Error::InvalidTargetPath`
-  (the table's own "a lone `.2` on a session command is bad usage").
+Depends on Steps 1-2 (label bans and `Pane::name()` already exist - R2's own length guard and
+R6's own lookups read `name()`, and R7's bans already forbid `:`/`.`/`@`/8-hex-digit labels, so
+no real label can ever be misread as a separator or a sigil once this step's parser is live).
+
+**How a target is told apart as old-grammar or new-grammar, stated precisely so no string is
+ambiguous:** a target containing `/` is parsed the old way (today's `split_path`/`resolve`,
+copied aside unchanged, below); a target containing no `/` is parsed the new way (this step's
+own parser). This is unambiguous because, after Step 1, no real label can contain `/`, `:` or
+`.` at all - the widened bans mean the presence of `/` is never a real label's own text
+accidentally taking the old path, and the presence of `:`/`.` with no `/` is never a real
+label's own text accidentally taking the new one. A target containing *both* (`work/2:1` -
+nobody types this; nothing in the repository ever will, per Step 6) is read as old-grammar: the
+`/`-check runs first, so it is parsed as one `/`-separated path whose "tab" segment happens to
+contain a `:`, which today's own `resolve` already simply fails to match as anything (the
+existing "not found" behaviour) - no new case to handle, it falls out of the unchanged old path.
+
+**The old path, copied aside, not touched by this step.** `crates/kernel/src/target.rs`'s own
+`split_path`, `resolve` (all four kinds, suffix included) and `resolve_tab_path`/
+`resolve_pane_path` keep their exact current bodies, renamed with an `_old` suffix (or moved
+into a `mod old` beneath a `#[cfg(test)]`-free gate - whichever reads more cleanly once written;
+either way, this code is *deleted* in Step 7, not edited there, so keep it textually intact here
+rather than refactoring it along the way). `Tree::resolve_session`/`resolve_client`/
+`resolve_tab_path`/`resolve_pane_path` each become `if part_or_path.contains('/') { <call the
+`_old` function, unchanged> } else { <call the new function, below> }`.
+
+**The new path.** Parsing, replacing nothing (the `_old` functions keep today's job for `/`
+strings):
+- A session target: `:`or `.` anywhere in it is `Error::InvalidTargetPath` (the table's own "a
+  lone `.2` on a session command is bad usage") - otherwise the whole string is the session
+  part.
 - A tab target splits on the *first* `:` if present: `(Some(before), after)` or `(None, whole)`.
   `before == ""` (a bare leading `:`) normalises to "no session part given," identical to no
   `:` at all (the table's "`:2` is the same as `2`"). The tab part itself must contain neither
@@ -322,137 +359,200 @@ label can ever be misread as a separator or a sigil once this step's parser is l
 - Any part that would be empty where one is actually required (a trailing separator with
   nothing after it: `"work:"`, `"2."`, `"."`) is `InvalidTargetPath`, never a match attempt.
 
-`resolve`'s own per-part matching (unchanged structurally - still `items`/`id_of`/`label_of`,
-still "stop at the first kind that matches"):
-- Kind 1 (full id) and kind 2 (name, case-insensitive) are unchanged in logic, but kind 2 now
-  reads `Pane::name()` rather than `Pane::label()` wherever the candidates are panes (sessions
-  and tabs have no generated name, Q6 - their own `resolve_session`/`Session::resolve_tab`
-  callers keep reading `label()`).
-- Kind 3 (position) gains R2's own guard: tried only when the whole part is ASCII digits *and*
-  fewer than eight characters long. A part of eight or more characters, whatever its content,
-  never reaches kind 3 - if kind 1 and kind 2 both miss, it is `NotFound`, full stop.
-- Kind 4 (identifier suffix) is deleted outright, along with its own three tests named in the
-  spec's "Tools, `just` recipes, scenario files, tests" section (retired, not edited to pass -
-  the behaviour they proved no longer exists).
+A new per-part matcher (`items`/`id_of`/`label_of`, the same shape `resolve` already has, "stop
+at the first kind that matches," but not a copy of the `_old` one - built fresh, with R2 already
+in it rather than bolted on):
+- Kind 1 (full id) and kind 2 (name, case-insensitive): kind 2 reads `Pane::name()` rather than
+  `Pane::label()` wherever the candidates are panes (sessions and tabs have no generated name,
+  Q6 - their own `resolve_session`/`Session::resolve_tab` callers keep reading `label()`).
+- Kind 3 (position): tried only when the whole part is ASCII digits *and* fewer than eight
+  characters long - R2's own guard, built in from the start, not added after the fact.
+- No kind 4. The suffix kind simply does not exist in the new matcher - nothing to delete later,
+  since it was never written here. (Its three existing tests, in the `_old` code, are untouched
+  until Step 7 retires them along with the code they test.)
 
-**A part beginning with `@` (R3) never reaches `resolve` at all.** Checked before `resolve` is
-called, at each of the four top-level entry points that currently exist or are added here -
-`Tree::resolve_session`, `Tree::resolve_client`, and the per-part checks inside the rewritten
-`Tree::resolve_tab_path`/`Tree::resolve_pane_path` for whichever of their own parts carries the
-sigil (the session part, the tab part, or the final pane part, independently - a target may mix
-a plain session label with a sigil-marked pane, or the reverse). Each of the four gets its own
-new, scope-free, whole-tree lookup, named by kind (`Tree::resolve_session_by_id`, `Tree::
-resolve_client_by_id`, a new `fn tab_by_id`/`fn pane_by_id` used by the tab/pane paths) - parse
-the hex after `@` with `s.parse::<u64>()`... no: with the *hex* parser already in `steg_sdk::ids`
-(each id type's own `FromStr` already parses hex of any width, "any number of digits is accepted
-on the way in" per `crates/sdk/src/ids.rs`'s own doc) - so `@1a2b".strip_prefix('@')` then
-`"1a2b".parse::<SessionId>()` (or `TabId`/`PaneId`/`ClientId`), mapped to `NotFound` on a parse
+**A part beginning with `@` (R3) never reaches the new matcher at all.** Checked before it, at
+each of the four top-level entry points named above - `Tree::resolve_session`, `Tree::
+resolve_client`, and the per-part checks inside the new `resolve_tab_path`/`resolve_pane_path`
+for whichever of their own parts carries the sigil (the session part, the tab part, or the final
+pane part, independently - a target may mix a plain session label with a sigil-marked pane, or
+the reverse). Each gets its own new, scope-free, whole-tree lookup, named by kind (`Tree::
+resolve_session_by_id`, `Tree::resolve_client_by_id`, a new `fn tab_by_id`/`fn pane_by_id` used
+by the tab/pane paths) - parse the hex after `@` with each id type's own `FromStr` (`steg_sdk::
+ids`'s `SessionId`/`TabId`/`PaneId`/`ClientId` each already parse hex of any width, "any number
+of digits is accepted on the way in" per that module's own doc), mapped to `NotFound` on a parse
 error (never `InvalidTargetPath` - a bad hex string after `@` is "no such id," not malformed
-syntax) and then checked against `self.sessions().iter().any(|s| s.id() == parsed)` (or the
-tree-wide `all_panes()`/a parallel `all_tabs()` helper added here beside it, filtering by the
-parsed id) rather than `self.sessions()` narrowed to anything. A match is `Found`; no match is
-`NotFound` with an empty candidate list (R3: "never `Ambiguous`" - two things cannot share a raw
-id, so there is nothing to list even on failure).
+syntax) and then checked against the whole tree (`self.sessions()`/`self.clients()`/a new
+tree-wide `all_tabs()` helper beside Step 1's `all_panes()`/`all_panes()` itself) rather than
+anything narrowed. A match is `Found`; no match is `NotFound` with an empty candidate list (R3:
+"never `Ambiguous`" - two things cannot share a raw id).
 
-**A bare pane part with nothing before it (R6).** `Tree::resolve_pane_path` already knows,
-from its own splitting above, whether the original string had *no* `:` and *no* `.` at all (the
-one-part case, `parts.as_slice() == [pane]` in today's code). When it does not, and the ordinary
-scoped resolve (kind 1/2/3 against the current tab's own panes) answers `NotFound` *and* the
-part is not all-digit (so it was at least attempted as a name, kind 2, not merely a failed
-position guess), retry once against a new `Tree::resolve_pane_by_name_anywhere(part) -> Result
-<PaneId, Error>` (case-insensitive, over `all_panes()`, R4's own uniqueness guarantee is what
-makes this safe) before giving up. **Plan's own reading, not stated by the spec's partial-
-target table, which only pairs `.2`/`2` for a *position*, never a name:** a part written with an
-empty leading `.` (`".quirky-hopper"`) is treated the same as no leading separator at all (the
-same normalisation the tab/session parsing already gives an empty leading `:`), so it *also*
-gets this fallback - an explicit, non-empty tab part (`"2.quirky-hopper"`) does not. A test
-proves this reading explicitly, flagged here as overturnable since the table itself is silent on
-it.
+**A bare pane part with nothing before it (R6).** The new `resolve_pane_path` already knows,
+from its own splitting above, whether the original string had *no* `:` and *no* `.` at all. When
+it does not, and the ordinary scoped resolve (kind 1/2/3 against the current tab's own panes)
+answers `NotFound` *and* the part is not all-digit (so it was at least attempted as a name, kind
+2, not merely a failed position guess), retry once against a new `Tree::
+resolve_pane_by_name_anywhere(part) -> Result<PaneId, Error>` (case-insensitive, over
+`all_panes()`, R4's own uniqueness guarantee is what makes this safe) before giving up. **Plan's
+own reading, not stated by the spec's partial-target table, which only pairs `.2`/`2` for a
+*position*, never a name:** a part written with an empty leading `.` (`".quirky-hopper"`) is
+treated the same as no leading separator at all (the same normalisation the tab/session parsing
+already gives an empty leading `:`), so it *also* gets this fallback - an explicit, non-empty
+tab part (`"2.quirky-hopper"`) does not. A test proves this reading explicitly, flagged here as
+overturnable since the table itself is silent on it.
 
-**`crates/kernel/src/error.rs`** needs no new variant for any of the above: `NotFound`/
-`Ambiguous`/`InvalidTargetPath` already say everything R1-R3/R11 need.
+`crates/kernel/src/error.rs` needs no new variant for any of this: `NotFound`/`Ambiguous`/
+`InvalidTargetPath` already say everything R2/R3/R6/R11 need.
 
-**`crates/server/src/dispatch/lookup.rs`** - `resolve_tab_str`/`resolve_pane_str`/
-`segments_exactly` rewritten for the new separators (counting `:`/`.` occurrences instead of
-`/`-split length) - the same structural job, new characters. **Ordering with the sibling
-intent `closing-an-idle-pane`:** that intent is smaller and is expected to land first (its own
-spec is still being drafted as of this plan); it touches `missing_context`'s own message text in
-this same file for an *incomplete* target ("no target given" when one was in fact given, just
-partial). This step changes only the separator-parsing logic above `missing_context` - whatever
-wording that intent leaves behind is read as-is and not reworded here; if that intent's own pull
-request has not yet merged when this step starts, this step rebases onto it rather than redoing
-its message-text work.
+`crates/server/src/dispatch/lookup.rs` - `resolve_tab_str`/`resolve_pane_str`/
+`segments_exactly` gain the same old-vs-new split as the kernel's own entry points (checking for
+`/` first), each branch calling straight through to the matching kernel function - the server
+itself does no grammar parsing of its own, so this is a thin mirror of the kernel's own split,
+not a second implementation of it. **Ordering with the sibling intent `closing-an-idle-pane`:**
+that intent is smaller and is expected to land first (its own spec is still being drafted as of
+this plan); it touches `missing_context`'s own message text in this same file for an
+*incomplete* target. This step changes only the separator-detection/parsing code around
+`missing_context`, never its wording; if that intent's own pull request has not yet merged when
+this step starts, this step rebases onto it rather than redoing its message-text work.
 
-**`crates/server/src/dispatch/client.rs`** - no change: `tree.resolve_client(part)` already
-calls straight into the kernel, which now speaks the new grammar on its own.
+`crates/server/src/dispatch/client.rs` - no change: `tree.resolve_client(part)` already calls
+straight into the kernel, which now accepts both forms on its own.
 
-**`crates/app/src/startup.rs`** - every hand-built target string moves from `/` to `:`/`.`:
-`format!("{session_id}/{tab_id}")` → `format!("{session_id}:{tab_id}")` (two call sites, lines
-299 and 427 in today's file); `format!("{tab_target}/{pane_id}")` → `format!("{tab_target}.
-{pane_id}")` (line 301); `json!(format!("{session_id}/{new_tab_id}"))` → `json!(format!("
-{session_id}:{new_tab_id}"))` (line 464, inside `resolve_pane`'s stale-pane branch). This is the
-one and only app change in this whole intent - the daily-terminal intent (`a-terminal-to-use-
-every-day`) is still landing unrelated app work (`window.rs`, `mouse.rs`, `selection.rs`) in
-parallel, and nothing here touches any of those files.
-
-**Every other hand-built `/`-joined target string in the repository**, found by search, moves
-the same way in this same step (none of them are "the behaviour," all of them are test fixtures
-exercising it through the old grammar): `crates/server/src/dispatch/lookup.rs`'s own test module
-(six `format!("{session}/{tab}[/{pane}]")` call sites), `crates/server/tests/attach.rs`,
-`pane_environment.rs`, `events.rs`, `pane_page.rs`, `pane_send.rs`, `pane_wait.rs`,
-`pane_capture.rs`, `routing.rs`, `crates/steg/tests/cli_output_formats.rs::full_pane_path`,
-`crates/steg/tests/cli_api_call.rs` (two sites), and `crates/steg/tests/cli_terminal_context.rs`
-line 226 - **this last one despite the spec's own "Product spec documents" section naming this
-file as unaffected by Q13: that claim is true of the `STEG_*` environment-variable behaviour the
-file is about, but the file also builds one ordinary `/`-joined positional target at line 226,
-which is exactly the mechanical fix every other file in this list gets, not a reopening of Q13.**
-
-**`docs/spec/doc-2 - Spec-CLI.md` section 4** reworded wholesale: the grammar block, the bullet
-list (folding in Step 1's already-widened label-ban bullet), the partial-target table (copied
-from this spec's own Design section, Q11), the `@` sigil and `steg://local/` forms, and R9's new
-per-parameter help sentence (named here since it shares this section, built in Step 7).
-
-**`docs/spec/doc-15 - Spec-domain.md` R10** loses its suffix clause, gains the marked-id and
-position-guard wording (the length bound, kind 1/kind 2-only path for eight-or-more characters).
+**Build-mismatch note for this step specifically:** nothing in the repository emits a `:`/`.`
+target yet (that is Step 6's own job) - the app still builds every target string with `/`, and
+both an old server (pre-this-step) and a new one (post-this-step) parse that identically. So
+there is no observable behaviour change yet from this step alone, and no restart is strictly
+*required* for anything to keep working - a restart only matters starting at Step 6, once
+something actually emits the new form.
 
 Tests, by kind:
-- Unit (`target.rs`'s own module): every row of the spec's partial-target table (`work`, `logs`/
-  `2`, `:2`, `work:logs`, `quirky-hopper`, `2`/`.2`, `2.1`, `1:2.1`, `work:logs.quirky-hopper`) -
-  each a direct `resolve_tab_path`/`resolve_pane_path` call against a built `Tree`, asserting
-  the exact id it should answer; the eight-character position guard (a position-shaped part of
-  exactly 8 and of 7 characters, proving the boundary); the sigil's scope-free lookup finding a
-  session/tab/pane/client by raw value anywhere in the tree, including one minted in a
-  *different* session than the one named by context; R6's tree-wide name fallback, and its own
-  explicit-prefix narrowing (C3: `work:2.quirky-hopper` fails when `quirky-hopper` is really in
-  a different tab, even though the bare name would find it); the `.quirky-hopper`-equals-bare
-  reading above.
-- Functional (`crates/server/tests/dispatch/pane.rs`/`tab.rs`/`session.rs`, extended): a CLI-
-  shaped request with a `/` target is refused, and the refusal's own message says what to type
-  instead (not merely a generic parse failure) - a new, explicit assertion, since nothing today
-  tests for *that* wording. `crates/server/tests/dispatch/client.rs` and `tab.rs`'s own
-  ambiguous-target tests updated to reach ambiguity through a name collision (two panes/clients
-  sharing a label) rather than the retired suffix kind - updated, not retired, since the
-  *behaviour* (ambiguity is refused, never guessed) still exists.
-- `crates/steg/tests/cli_output_formats.rs`, `cli_api_call.rs`, `cli_terminal_context.rs`: every
-  updated `/`→`:`/`.` literal re-passes unchanged in what it asserts (proving the migration
-  didn't change behaviour, only syntax).
+- Unit (`target.rs`'s own module): every row of the spec's partial-target table, written as
+  new-grammar strings with no `/` (`work`, `logs`/`2`, `:2`, `work:logs`, `quirky-hopper`, `2`/
+  `.2`, `2.1`, `1:2.1`, `work:logs.quirky-hopper`) - each a direct call against a built `Tree`,
+  asserting the exact id it should answer; the eight-character position guard (exactly 8, and
+  exactly 7, characters); the sigil's scope-free lookup finding a session/tab/pane/client by raw
+  value anywhere in the tree, including one minted in a *different* session than the one named
+  by context; R6's tree-wide name fallback and its own explicit-prefix narrowing (C3:
+  `work:2.quirky-hopper` fails when `quirky-hopper` is really in a different tab, even though
+  the bare name would find it); the `.quirky-hopper`-equals-bare reading above; **a regression
+  test that every existing `/`-shaped target (the old suite, unchanged) still resolves exactly
+  as it does today**, proving the old path is genuinely untouched, not merely believed to be;
+  one test for the "both characters present" case (`work/2:1` resolves as old-grammar, not as a
+  parse error).
+- Functional/CLI-level (`crates/server/tests/dispatch/*.rs`, extended, and a CLI-level test
+  under `crates/steg/tests/`): every row of the partial-target table again, through a real CLI
+  call against a real server - this needs no change to `crates/steg/src/cli/*.rs` at all (`cli/
+  values.rs`/`cli/params.rs` already treat a target as an opaque string, so the new form reaches
+  the server and back with zero CLI code touched); and the same old-form regression check, at
+  the CLI level this time, proving a daily-driver script typed before this intent still works
+  unchanged during the whole transition window.
 
-**Server restart and the app/server build boundary (asked for explicitly):** needs a server
-restart - yes, unconditionally, since this step changes what the kernel accepts on the wire.
-**Can the app and server halves ever be seen apart?** In Bruk's actual daily workflow, no: he
-runs a bundle built from `main` as one unit, so the app and the server binary inside it are
-always built together. The only way they are *not* in lockstep is if an on-demand server process
-started from a *previous* bundle is still alive (never stopped) when a newly-built app connects.
-If that happens: the new app's `:`/`.`-separated strings reach the old server's still-`/`-only
-kernel, which finds no `/` in them at all and treats the whole string as one unsplit part - that
-part then fails every kind (id/label/position/suffix) against whatever it was being resolved
-against, and the call fails cleanly as `NoSuchTarget`/`InvalidTargetPath` (the old kernel's own
-existing error paths), never a crash, a hang, or a wrong pane being acted on. The fix is still
-"stop the old server" - there is no protocol version bump accompanying this change (same as
-R10's own wire field, Step 6), so nothing *negotiates* a mismatch; a person simply notices the
-error and restarts.
+No app change in this step. Needs a server restart to observe the new acceptance at all (though,
+per the build-mismatch note above, nothing yet depends on it).
 
-### Step 6: sdk - the wire field (R10)
+### Step 6: migrate every in-repository `/`-joined target to the new form
+
+Groundwork, no `- delivers:` line: mechanical, no behaviour change of its own (R1 is not true
+until Step 7 actually removes the old path; this step only stops using it anywhere in the
+repository's own code). Depends on Step 5 (the new form must already be accepted before
+anything emits it).
+
+Every hand-built `/`-joined target string in the repository moves to `:`/`.`, with no change in
+what it means - purely a literal-text edit, proven unchanged by re-running each site's own
+existing assertions:
+
+- `crates/app/src/startup.rs`: `format!("{session_id}/{tab_id}")` → `format!("{session_id}:
+  {tab_id}")` (lines 299 and 427 in today's file); `format!("{tab_target}/{pane_id}")` →
+  `format!("{tab_target}.{pane_id}")` (line 301); `json!(format!("{session_id}/{new_tab_id}"))`
+  → `json!(format!("{session_id}:{new_tab_id}"))` (line 464, inside `resolve_pane`'s stale-pane
+  branch). This is the one and only app change in this whole intent - the daily-terminal intent
+  (`a-terminal-to-use-every-day`) is still landing unrelated app work (`window.rs`, `mouse.rs`,
+  `selection.rs`) in parallel, and nothing here touches any of those files.
+- `crates/server/src/dispatch/lookup.rs`'s own test module (six `format!("{session}/{tab}[/
+  {pane}]")` sites), and `crates/server/tests/attach.rs`, `pane_environment.rs`, `events.rs`,
+  `pane_page.rs`, `pane_send.rs`, `pane_wait.rs`, `pane_capture.rs`, `routing.rs`.
+- `crates/steg/tests/cli_output_formats.rs::full_pane_path`, `cli_api_call.rs` (two sites), and
+  `crates/steg/tests/cli_terminal_context.rs` line 226 - **this last one despite the spec's own
+  "Product spec documents" section naming this file as unaffected by Q13: that claim is true of
+  the `STEG_*` environment-variable behaviour the file is about, but the file also builds one
+  ordinary `/`-joined positional target at line 226, which gets the same mechanical fix every
+  other file in this list does, not a reopening of Q13.**
+
+`docs/spec/doc-2 - Spec-CLI.md` section 4 reworded wholesale here (not in Step 5, which built
+the behaviour, or Step 7, which removes the old form): the grammar block, the bullet list
+(folding in Step 1's already-widened label-ban bullet), the partial-target table (copied from
+this spec's own Design section, Q11), the `@` sigil and `steg://local/` forms, and R9's new
+per-parameter help sentence (named here since it shares this section, built in Step 9). The
+reword describes the *target* state (new grammar, `/` gone) even though, until Step 7 lands,
+the server underneath still quietly accepts `/` too - the same way the repository's own code is
+migrated ahead of the old path's removal.
+
+No skill, rule or scenario file names the target grammar at all (checked directly, same finding
+the spec itself already made) - none of those need touching.
+
+**Build-mismatch note for this step:** after this step, the app (and every CLI/test fixture)
+emits only the new form. A server built *before* Step 5 cannot parse it at all (no `/` in the
+string, and its own old-only parser has no new-grammar path) - it fails cleanly, the same
+`NoSuchTarget`/`InvalidTargetPath` shape described in Step 5's own build-mismatch note, never a
+crash or a wrong pane acted on. **So: the owner restarts the server when he takes a build at or
+after this step, unless the server already running is itself at or after Step 5** (which
+already understands both forms, so a Step-6-or-later app talking to it is fine with no restart
+at all). The restart is never conditional on matching this step exactly - only on being at least
+as new as Step 5.
+
+Proof: `just check` passes on every touched file's own existing suite with no behaviour
+assertion changed, only the literal target strings; a repository-wide `grep` for a hand-built
+`/`-joined target (`format!("{.*}/{.*}")`-shaped, and the literal `"/"` inside a `json!(...)`
+target) finds nothing outside `crates/kernel/src/target.rs`'s own `_old` code and that code's
+own tests - recorded on this step's own pull request as the mechanical proof the migration is
+complete.
+
+### Step 7: remove the `/` form outright (R1)
+- delivers: R1
+
+Depends on Step 6 (nothing in the repository may still depend on `/` working when this step
+deletes the path that makes it work).
+
+`crates/kernel/src/target.rs` - delete the `_old` module/functions wholesale (`split_path`,
+`resolve`'s kind 4 and the rest of it, `resolve_tab_path`/`resolve_pane_path`'s old bodies) along
+with their own tests (the three suffix-kind tests the spec's own "Tools, `just` recipes, scenario
+files, tests" section already names as retired, not edited to pass - the behaviour they proved
+no longer exists). `Tree::resolve_session`/`resolve_client`/`resolve_tab_path`/
+`resolve_pane_path` drop their `if part.contains('/') { ... }` branch entirely, replaced with: a
+part containing `/` is refused outright, `Error::InvalidTargetPath`, with a message naming what
+to type instead (not a bare "invalid path" - R9's own discoverability sentence is a separate,
+CLI-side thing, Step 9; this is the kernel's own error text, e.g. `"{part:?} is not a valid
+target: use ':' between a session and what follows it, '.' between a tab and a pane, never
+'/'"`).
+
+`crates/server/src/dispatch/lookup.rs` - the same `if ... contains('/') { <old> }` branches
+removed, calling the kernel's now-single parser directly.
+
+`docs/spec/doc-15 - Spec-domain.md` R10 loses its suffix clause here, gains the marked-id and
+position-guard wording (the length bound, kind 1/kind 2-only path for eight-or-more characters)
+- this is the point at which doc-15's own text finally matches what the server actually does,
+since Step 5 built the new behaviour but R10's old text (suffix kind, no length guard) remained
+true of the `/`-form's own old path until this step deletes it.
+
+Tests: the regression tests Step 5 wrote (every `/`-shaped target still resolves) are now
+rewritten into refusal tests - each of those same strings now expected to fail with
+`InvalidTargetPath` and the new message, not to resolve. **Negative control (testing.md: "a test
+offered as proof that a mechanism works has been seen to fail with the mechanism removed"):** run
+the new refusal test against the code from *before* this step's own removal (i.e., with Step 6's
+migration done but Step 5's `_old` path still present) and confirm it fails - proving the test
+actually exercises the removal, not merely asserting a string - recorded on this step's own pull
+request, per the same testing convention every other "never changes"/removal test in this plan
+follows.
+
+**Build-mismatch note for this step:** none, beyond what Step 6 already states. The app already
+emits only the new form (since Step 6); this step only takes away a safety net (the old server's
+silent `/`-acceptance) that nothing in the repository has relied on since Step 6 landed. A
+server at or after Step 5 already behaves identically to one at or after this step for every
+string the app or CLI actually sends - the only observable change is that a person who, by hand,
+still types a `/`-shaped target at the CLI now gets a clear refusal instead of a quiet old-form
+match.
+
+### Step 8: sdk - the wire field (R10)
 - delivers: R10
 
 `crates/sdk/src/description/methods/pane.rs::pane_fields` gains one field, `name`, appended
@@ -467,9 +567,9 @@ No kernel/server dispatch change: `crates/server/src/dispatch/outcome.rs` (or wh
 `PaneRecord` is actually built from a `Pane`) already has to read `Pane::name()` to populate this
 field - check, while building this step, whether that record-building code reads fields by name
 already generically or lists them by hand; if by hand, add `name: pane.name().to_string()` there
-too. Depends only on Step 2 (`Pane::name()` existing) - independent of Steps 4-5, may land any
-time after Step 2, chosen here to land right after the step it depends on so the field is real
-as soon as possible.
+too. Depends only on Step 2 (`Pane::name()` existing) - independent of Steps 4-7 (the decision
+record and the three grammar steps), may land any time after Step 2, chosen here to land right
+after the step it depends on so the field is real as soon as possible.
 
 Tests: `crates/sdk/src/description/methods/pane.rs`'s own existing field-count/shape test
 (wherever `pane_fields`'s length or last-field identity is asserted today) extended for the new
@@ -479,7 +579,7 @@ own JSON reply carries `name`, matching a label when set and a generated name ot
 Needs a server restart (new field on an existing method's reply). No app change (R10's own
 Design text: a tab/status bar reading this field is M1b's job, not built here).
 
-### Step 7: CLI - discoverability (R9)
+### Step 9: CLI - discoverability (R9)
 - delivers: R9
 
 `crates/steg/src/cli/tree.rs::add_param` gains one branch: when `param.value == ValueKind::
@@ -509,24 +609,29 @@ binary (one binary, doc-16 R98) for `--help` text and the candidate-printing fix
 behaviour change on the wire itself, so no *running* server needs restarting for this one -
 only the CLI binary a person actually runs needs to be the new build.
 
-### Step 8: kernel - `steg://local/` (R8)
+### Step 10: kernel - `steg://local/` (R8)
 - delivers: R8
 
 `crates/kernel/src/target.rs` - a small private helper, `fn strip_local_scheme(s: &str) -> &str`
 (`s.strip_prefix("steg://local/").unwrap_or(s)`), called at the very start of each of the four
 top-level entry points Step 5 already names (`Tree::resolve_session`, `Tree::resolve_client`,
-`Tree::resolve_tab_path`, `Tree::resolve_pane_path`) - before anything else in each, including
-the `@`-sigil check, so `steg://local/@1a2b` and `@1a2b` are the same input past this point. **No
+`Tree::resolve_tab_path`, `Tree::resolve_pane_path`), in their new-grammar branch only (a
+`steg://`-wrapped target is never old-grammar, per R8's own words - it wraps "the same tmux-
+style string R1 through R3 define") - before anything else in that branch, including the
+`@`-sigil check, so `steg://local/@1a2b` and `@1a2b` are the same input past this point. **No
 bullet in the spec's own "Where the code changes" section names a home for this logic at all**
-(checked: every bullet there is accounted for by Steps 1, 2, 5 and 6, and none mentions `steg://
-`) - this plan places it in the kernel, the one place the module's own doc already says "the
-four match kinds and their order are behaviour... so they stay here," reached through these four
-functions specifically because they are the complete set of places a whole target string (as
-opposed to one already-split part) first arrives. Flagged under Risks as this plan's own choice.
+(checked: every bullet there is accounted for by Steps 1, 2, 5, 6 and 8, and none mentions
+`steg://`) - this plan places it in the kernel, the one place the module's own doc already says
+"the four match kinds and their order are behaviour... so they stay here," reached through these
+four functions specifically because they are the complete set of places a whole target string
+(as opposed to one already-split part) first arrives. Flagged under Risks as this plan's own
+choice.
 
-Independent of Steps 5-7 (Design: "`steg://` ... can land before or after the grammar change" -
-built here, after, since it is one line simpler once the four entry points' own shapes from
-Step 5 are settled, rather than touching them twice).
+Depends on Step 5 (the four entry points' own new-grammar branch must already exist to extend);
+independent of Steps 6-9 otherwise. Design's own "can land before or after the grammar change"
+is read here as "any time at or after Step 5 specifically" - `steg://` only ever wraps the new
+grammar, so it has nothing to attach to before Step 5, but does not need Steps 6's migration or
+7's removal of the old form to be finished first.
 
 Tests: one unit test per of the nine example forms the spec's own Design section lists (`steg://
 local/1a2b`, `steg://local/work:2.1`, `steg://local/.2`, and so on) round-tripping to the same
@@ -542,18 +647,22 @@ not built here).
 
 ## Risks
 
-- **Step 5's size and the app/server build boundary** are covered in that step's own text at
-  length, per the request to answer this for every step - repeated here only to flag it as the
-  plan's single riskiest step: the most files, the most pre-existing tests to migrate, and the
-  one step where "half-landed" would leave `main` broken (which is exactly why C10/Design insist
-  it is one step, not several).
+- **The grammar is built as three consecutive steps (5, 6, 7), not the spec's own one - the
+  orchestrator's own split, not the spec's, made for review size.** The property the spec's own
+  single-step ordering protects (`main` never able to parse `/` in one package and not another)
+  is relaxed, deliberately and by a bounded amount: two grammars coexist on `main` for the span
+  between Step 5 landing and Step 7 landing, during which the app (until Step 6) still emits
+  only `/`, and (from Step 6 on) only the new form - never a span where something in the
+  repository emits a form the server on `main` cannot parse. Each of the three steps restates,
+  in its own text, exactly what a build taken from within that span does if the running server
+  and the app/CLI binary are not from the same point in it.
 - **The `closing-an-idle-pane` intent and this plan's Step 5 touch the same file**
   (`crates/server/src/dispatch/lookup.rs`), in the same function's neighbourhood
   (`missing_context`). That intent is smaller and is expected to land first; Step 5 starts from
   whatever its own pull request leaves `missing_context`'s wording as and changes only the
-  separator-parsing code around it, never redoing that intent's own message-text work. If Step 5
-  is built before that intent's own pull request merges, it rebases onto it rather than the
-  reverse.
+  separator-detection/parsing code around it, never redoing that intent's own message-text work.
+  If Step 5 is built before that intent's own pull request merges, it rebases onto it rather than
+  the reverse.
 - **Three places this plan's own reading goes beyond the spec's literal text, each named again
   here for visibility:**
   1. Step 2 mints a name at `Tree::new_tab`'s own first pane, a third call site the spec's
@@ -564,7 +673,7 @@ not built here).
   2. Step 5's reading of a bare pane part written with an empty leading `.` (`.quirky-hopper`) as
      equivalent to no leading separator at all, so it also gets R6's whole-server name fallback -
      the partial-target table never states this combination either way.
-  3. Step 8 places `steg://local/` stripping inside the kernel, at the top of the same four
+  3. Step 10 places `steg://local/` stripping inside the kernel, at the top of the same four
      entry points Step 5's `@`-sigil check reaches - the spec's own "where the code changes"
      list names no home for this at all.
 
@@ -581,8 +690,9 @@ not built here).
   codebase.
 - **The daily-terminal intent (`a-terminal-to-use-every-day`) is landing app work in parallel**
   (`crates/app/src/window.rs`, `mouse.rs`, `selection.rs` per its own plan) - this plan's only
-  app file is `crates/app/src/startup.rs` (Step 5), and no step here touches any of those three
-  files, so the two intents' own app changes cannot collide.
+  app file is `crates/app/src/startup.rs` (Step 6, where every in-repository `/`-user migrates),
+  and no step here touches any of those three files, so the two intents' own app changes cannot
+  collide.
 - Two inaccuracies in the spec's own citations, found while reading the code it names, affect
   nothing this plan builds but are worth a person's eye before they propagate further: R11 cites
   "decision-5: 'a client is named like anything else'" - that sentence is doc-2 section 4's own
@@ -594,11 +704,12 @@ not built here).
 
 ## Proof
 
-- R1: Step 5's partial-target-table unit tests, plus the explicit "a `/` target is refused with
-  a message saying what to type" functional test.
-- R2: Step 5's eight-character position-guard unit tests (exactly 8, exactly 7); the retired
-  suffix-kind tests' absence (`cargo clippy`/`cargo test` both pass with no reference to them
-  left anywhere).
+- R1: Step 7's refusal tests (every formerly-working `/`-shaped target now fails with
+  `InvalidTargetPath` and the new message) and their own negative control (the same tests,
+  confirmed to fail against the code from before Step 7's removal).
+- R2: Step 5's eight-character position-guard unit tests (exactly 8, exactly 7); Step 7's
+  retirement of the suffix-kind tests (`cargo clippy`/`cargo test` both pass with no reference to
+  them left anywhere once Step 7 lands).
 - R3: Step 5's sigil unit tests (one per kind: session, tab, pane, client, each found across a
   tree-wide search rather than a narrowed one).
 - R4: Step 2's mint tests (no collision with `existing`; the 20-retry-then-suffix fallback) and
@@ -608,11 +719,12 @@ not built here).
 - R6: Step 5's tree-wide name-fallback unit test and its explicit-prefix-narrowing test (C3).
 - R7: Step 1's `label.rs` ban tests and `tree.rs`'s `set_pane_label` collision-refusal test;
   `kernel_error.rs`'s new mapping test.
-- R8: Step 8's nine round-trip tests, the no-prefix-is-a-no-op test, and the malformed-scheme
+- R8: Step 10's nine round-trip tests, the no-prefix-is-a-no-op test, and the malformed-scheme
   test.
 - R9: `tree.rs`'s (the CLI one, `crates/steg/src/cli/tree.rs`) help-text test and `connect.rs`'s
-  candidate-printing test.
-- R10: `pane.rs`'s (sdk) field-shape test and the functional `pane.show`/`pane.list` reply test.
+  candidate-printing test, Step 9.
+- R10: `pane.rs`'s (sdk) field-shape test and the functional `pane.show`/`pane.list` reply test,
+  Step 8.
 - R11: Step 5's client-target tests (sigil, name, position; never a suffix; never a generated
   name).
 - All requirements together: `just check` passes on each step's own branch; `asdlc document

@@ -17,8 +17,23 @@
 //! These bans are also what keeps `target.rs`'s match order coherent: a
 //! numeric part can never be a label, so it is always free to match as a
 //! position (R10's third kind) once no identifier or label has claimed it.
+//!
+//! A label is matched without regard to case everywhere one is compared
+//! (doc-2 section 4; R10): `target.rs::resolve`'s own label kind, and
+//! `Tree::set_pane_label`'s uniqueness check (R7). [`eq_ignoring_case`] is
+//! the one place that fold is written, so the two cannot drift apart.
 
 use crate::error::Error;
+
+/// Whether `a` and `b` are the same label, without regard to case (R10;
+/// doc-2 section 4) - `to_lowercase`, not `eq_ignore_ascii_case`, so a
+/// non-ASCII label still folds correctly. Called by both
+/// `target.rs::resolve`'s label kind and `Tree::set_pane_label`'s
+/// uniqueness check (R7): the one comparison, so they cannot drift apart.
+#[must_use]
+pub(crate) fn eq_ignoring_case(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
 
 /// Validates a label before it is stored, passing `None` through unchanged.
 ///
@@ -52,8 +67,19 @@ pub(crate) fn validate(label: Option<String>) -> Result<Option<String>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{eq_ignoring_case, validate};
     use crate::error::Error;
+
+    #[test]
+    fn eq_ignoring_case_matches_labels_differing_only_by_case() {
+        assert!(eq_ignoring_case("logs", "LOGS"));
+        assert!(eq_ignoring_case("Logs", "logs"));
+    }
+
+    #[test]
+    fn eq_ignoring_case_rejects_genuinely_different_labels() {
+        assert!(!eq_ignoring_case("logs", "errors"));
+    }
 
     #[test]
     fn rejects_a_label_containing_a_slash() {

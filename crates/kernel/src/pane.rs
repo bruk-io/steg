@@ -449,8 +449,9 @@ impl Pane {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidLabel`] if `label` contains `/`, or is made
-    /// only of digits (doc-2 section 4).
+    /// Returns [`Error::InvalidLabel`] if `label` contains `/`, `:` or
+    /// `.`; begins with `@`; is made only of digits; or is eight or more
+    /// hexadecimal digits (doc-2 section 4; R7).
     pub(crate) fn set_label(&mut self, label: Option<String>) -> Result<(), Error> {
         self.label = label::validate(label)?;
         Ok(())

@@ -159,6 +159,13 @@ const SESSION_FIELD_NAMES: &[&str] = &["id", "label", "position", "colour", "cur
 /// derived from the real reply, not a value hand-typed in this test
 /// (which would make the colour kernel assigns, for instance, this
 /// test's own assumption rather than a fact it checked).
+///
+/// Pre-dates `output.rs`'s own table renderer (task
+/// `03-table-renderer`): the one surviving caller, `record_renders_
+/// plain_through_a_real_server` (`session show`, `Returns::Record`),
+/// still goes through `record_row`'s own tab-separated form - `show`'s
+/// own labelled-line rendering is task `04-show-as-labelled-lines`'s
+/// concern, not this one's.
 fn expected_plain_row(object: &serde_json::Value, field_names: &[&str]) -> String {
     field_names
         .iter()
@@ -169,6 +176,72 @@ fn expected_plain_row(object: &serde_json::Value, field_names: &[&str]) -> Strin
         })
         .collect::<Vec<_>>()
         .join("\t")
+}
+
+/// One table cell's own expected text (R3), built independently of
+/// `output.rs::table_cell_text` - never by calling the renderer under
+/// test.
+fn expected_cell_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "-".to_owned(),
+        serde_json::Value::Bool(flag) => (if *flag { "yes" } else { "no" }).to_owned(),
+        serde_json::Value::Object(map)
+            if map.len() == 2 && map.contains_key("columns") && map.contains_key("rows") =>
+        {
+            format!("{}x{}", map["columns"], map["rows"])
+        }
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Number(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => value.to_string(),
+    }
+}
+
+/// The table `render_table` (R1) is expected to produce for `records`,
+/// built independently of `output.rs` - never by calling the renderer
+/// under test: an upper-case header line naming each of `field_names`,
+/// then one row per record, every column but the last two-space-padded
+/// to its own widest value (header included, counted in `char`s).
+fn expected_table(records: &[serde_json::Value], field_names: &[&str]) -> String {
+    let header: Vec<String> = field_names.iter().map(|name| name.to_uppercase()).collect();
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|record| {
+            field_names
+                .iter()
+                .map(|name| {
+                    expected_cell_text(record.get(*name).unwrap_or(&serde_json::Value::Null))
+                })
+                .collect()
+        })
+        .collect();
+    let widths: Vec<usize> = header
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            rows.iter()
+                .map(|row| row[index].chars().count())
+                .chain(std::iter::once(name.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+
+    let mut text = String::new();
+    for row in std::iter::once(&header).chain(rows.iter()) {
+        for (index, cell) in row.iter().enumerate() {
+            if index > 0 {
+                text.push_str("  ");
+            }
+            text.push_str(cell);
+            if index + 1 < row.len() {
+                let pad = widths[index].saturating_sub(cell.chars().count());
+                text.push_str(&" ".repeat(pad));
+            }
+        }
+        text.push('\n');
+    }
+    text
 }
 
 // --- Identifier --------------------------------------------------------------
@@ -242,8 +315,12 @@ fn identifier_renders_the_bare_id_plain_and_is_unchanged_by_quiet() {
 
 // --- Records -----------------------------------------------------------------
 
+/// Task `03-table-renderer` (R1): `session list`'s plain form is now a
+/// readable, aligned table - a header line, then one row per session,
+/// built independently of `output.rs` (`expected_table`, above), never
+/// by calling the renderer under test.
 #[test]
-fn records_render_plain_through_a_real_server() {
+fn records_render_plain_as_a_table_through_a_real_server() {
     let dir = ScopedTempDir::new();
     let socket = dir.path("sock");
     let _guard = ServerAtSocket(socket.clone());
@@ -262,16 +339,11 @@ fn records_render_plain_through_a_real_server() {
         .expect("session.list prints a JSON array");
     assert_eq!(records.len(), 2, "exactly the two sessions created above");
 
-    let expected_plain = records
-        .iter()
-        .map(|object| expected_plain_row(object, SESSION_FIELD_NAMES))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
+    let expected = expected_table(records, SESSION_FIELD_NAMES);
 
     let plain = run_steg(&["session", "list"], &socket);
     assert_success(&plain);
-    assert_eq!(stdout_of(&plain), expected_plain);
+    assert_eq!(stdout_of(&plain), expected);
 }
 
 #[test]

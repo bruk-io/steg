@@ -45,9 +45,12 @@ fn run_generated(argv: Vec<String>) -> i32 {
 
     match matches.subcommand() {
         None => {
-            for noun in api.nouns() {
-                println!("{noun}");
-            }
+            let rows: Vec<(&str, &str)> = api
+                .nouns()
+                .into_iter()
+                .map(|noun| (noun, steg_sdk::noun_summary(noun).unwrap_or_default()))
+                .collect();
+            print!("{}", steg::cli::align_two_columns(&rows));
             0
         }
         Some(("version", _)) => {
@@ -68,9 +71,12 @@ fn run_generated(argv: Vec<String>) -> i32 {
         }
         Some((noun, noun_matches)) => match noun_matches.subcommand() {
             None => {
-                for method in api.verbs_of(noun) {
-                    println!("{}", method.name.verb);
-                }
+                let rows: Vec<(&str, &str)> = api
+                    .verbs_of(noun)
+                    .iter()
+                    .map(|method| (method.name.verb.as_str(), method.summary.as_str()))
+                    .collect();
+                print!("{}", steg::cli::align_two_columns(&rows));
                 0
             }
             Some((verb, verb_matches)) => {

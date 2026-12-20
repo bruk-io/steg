@@ -204,14 +204,17 @@ struct Held {
     reported: Option<MouseMode>,
 }
 
-/// This window's own pointer-capture and stuck-button state, kept beside [`decide`] (no
-/// `gpui::Window`, no socket) so every path is testable without one - R5/R6's event half,
-/// the Important finding on task 10's first pull request: "a drag that leaves the window
-/// while its button is held never delivers the release report." `window.rs`'s own glue
-/// captures the real pointer (`Window::capture_pointer`) the moment [`PointerCapture::
-/// press`] is called, and releases it the moment [`PointerCapture::release`]/[`PointerCapture::
-/// force_release`] answers `Some` - this struct only ever decides *whether* a release is
-/// owed and in what format, never touches the capture itself.
+/// This window's own stuck-button state, kept beside [`decide`] (no `gpui::Window`, no
+/// socket) so every path is testable without one - R5/R6's event half, the Important
+/// finding on task 10's first pull request: "a drag that leaves the window while its
+/// button is held never delivers the release report." Round 2's own fix captured the
+/// wrong `gpui::HitboxId` (a second Important finding) and was dropped outright, not
+/// repaired: `window.rs`'s own `on_mouse_move`/`on_mouse_up` are window-level listeners
+/// now (`terminal_element::terminal`'s own doc), reached for every such event the window
+/// receives regardless of any hitbox - gpui keeps delivering them to the window that
+/// received the matching press even once the pointer has left it (confirmed macOS
+/// behaviour), so nothing here needs to touch a capture at all any more. This struct only
+/// ever decides *whether* a release is owed and in what format.
 ///
 /// One button tracked at a time, xterm's own convention this app already follows
 /// elsewhere (`mouse.rs`'s own module doc on the published convention, never adapted from
@@ -265,19 +268,36 @@ impl PointerCapture {
         Some((held.button, cell, held.reported))
     }
 
-    /// Whatever was held is gone - the window lost active status, the pane's mouse mode
-    /// turned off, or the pane ended - while possibly reported. `Some((button, cell,
+    /// The window lost active status while possibly reported - `Some((button, cell,
     /// mode))`, the mode the press was reported under, if a *reported* press is still
-    /// held (`window.rs`'s own glue sends this task's own release report at the last
-    /// known cell, so the program is never left believing the button is still down);
-    /// `None` either if nothing is held, or what is held was never reported in the first
-    /// place (`Held`'s own doc: a press `decide` answered "select" for never had anything
-    /// to report, so losing it later must never manufacture a release the program never
-    /// asked for). Clears the held state either way - whatever forced this call also
-    /// ends this struct's own interest in it, reported or not.
+    /// held (`window.rs`'s own `Render::render` sends this task's own release report at
+    /// the last known cell, so the program is never left believing the button is still
+    /// down); `None` either if nothing is held, or what is held was never reported in the
+    /// first place (`Held`'s own doc: a press `decide` answered "select" for never had
+    /// anything to report, so losing it later must never manufacture a release the
+    /// program never asked for). Clears the held state either way, so calling this again
+    /// with nothing new pressed in between answers `None` - `window.rs`'s own
+    /// at-most-once property, since `render` calls this on every render while the window
+    /// stays inactive. The *only* trigger this answers a release for: the pane's own
+    /// mouse mode turning off or the pane ending use [`clear`](Self::clear) instead,
+    /// which never sends anything (orchestrator's own decision, task 10's review round
+    /// 3: xterm does not synthesise a release on a mode change, and there is nothing to
+    /// send to once the pane has ended).
     pub(crate) fn force_release(&mut self) -> Option<(Button, (u16, u16), MouseMode)> {
         let held = self.held.take()?;
         held.reported.map(|mode| (held.button, held.cell, mode))
+    }
+
+    /// Clears whatever is held, sending nothing regardless of whether it was reported -
+    /// used when the pane's own mouse mode turns off or the pane ends while a button is
+    /// held (orchestrator's own decision, task 10's review round 3): unlike
+    /// [`force_release`](Self::force_release), which still answers a release for the
+    /// window merely losing active status (the program is still there, still potentially
+    /// mid-drag), these two triggers never get one - xterm's own convention does not
+    /// synthesise a release on a mode change, and there is nothing left to send to once
+    /// the pane has ended either.
+    pub(crate) fn clear(&mut self) {
+        self.held = None;
     }
 
     /// Whether a button is currently held at all - `window.rs`'s own gate for whether a
@@ -1121,11 +1141,14 @@ mod tests {
         }
     }
 
-    // --- PointerCapture (task 10's second pull request, the Important finding's own
-    // fix): press-drag-release inside; release outside (`metrics::cell_at_point_clamped`'s
-    // own tests cover the clamp itself - what this struct is handed either way is just a
-    // cell); focus lost while down; mode off while down; second button pressed while one
-    // is down; release with nothing down - every row the review named. ------------------
+    // --- PointerCapture (the Important finding's own fix): press-drag-release inside;
+    // release outside (`metrics::cell_at_point_clamped`'s own tests cover the clamp
+    // itself - what this struct is handed either way is just a cell); the window losing
+    // active status while down, sent at most once; the mode turning off or the pane
+    // ending while down, both via `clear`, sending nothing either way (review round 3's
+    // own decision, replacing round 2's "force_release for every trigger" design);
+    // second button pressed while one is down; release with nothing down - every row the
+    // review named, across both rounds. -------------------------------------------------
 
     fn sgr_mode() -> MouseMode {
         MouseMode {
@@ -1168,9 +1191,10 @@ mod tests {
     /// The window loses active status while a *reported* button is still held - R5/R6's
     /// own Important finding: `force_release` answers with the button, its last known
     /// cell, and the exact mode the press itself was reported under, so `window.rs`'s own
-    /// glue can send the program the release it is owed.
+    /// `Render::render` can send the program the release it is owed.
     #[test]
-    fn force_release_sends_the_release_for_a_reported_button_still_held_when_focus_is_lost() {
+    fn force_release_sends_the_release_for_a_reported_button_still_held_when_the_window_loses_active_status()
+     {
         let mut capture = PointerCapture::default();
         capture.press(Button::Left, (10, 5), Some(sgr_mode()));
         capture.moved((20, 8));
@@ -1179,16 +1203,50 @@ mod tests {
         assert!(!capture.is_held());
     }
 
-    /// The pane's own mouse mode turns off while a reported button is still held - the
-    /// same mechanism as the row above (`force_release` does not know or care *why* it
-    /// was called), named as its own row because the review named it as its own case:
-    /// both are "whatever was held is gone" to this struct.
+    /// `window.rs`'s own `Render::render` calls `force_release` on every render while the
+    /// window stays inactive (review round 3's own "sent at most once" requirement) -
+    /// proved directly here, at the pure level: a second call with nothing re-pressed in
+    /// between finds nothing held.
     #[test]
-    fn force_release_sends_the_release_for_a_reported_button_still_held_when_the_mode_turns_off() {
+    fn force_release_sends_the_release_at_most_once() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), Some(sgr_mode()));
+        assert_eq!(
+            capture.force_release(),
+            Some((Button::Left, (10, 5), sgr_mode()))
+        );
+        assert_eq!(
+            capture.force_release(),
+            None,
+            "nothing is held any more - the first call already cleared it"
+        );
+    }
+
+    /// The pane's own mouse mode turns off while a button is still held - orchestrator's
+    /// own decision, review round 3: xterm does not synthesise a release on a mode
+    /// change, so `window.rs` calls `clear`, not `force_release`, here - nothing is sent,
+    /// even though the press itself was reported.
+    #[test]
+    fn clear_sends_nothing_for_a_reported_press_when_the_mode_turns_off() {
         let mut capture = PointerCapture::default();
         capture.press(Button::Right, (3, 3), Some(sgr_mode()));
-        let forced = capture.force_release();
-        assert_eq!(forced, Some((Button::Right, (3, 3), sgr_mode())));
+        capture.clear();
+        assert!(!capture.is_held());
+        assert_eq!(
+            capture.force_release(),
+            None,
+            "cleared - nothing left to force-release either"
+        );
+    }
+
+    /// The same `clear` call `window.rs` makes when the pane ends - there is nothing left
+    /// to send to either way, reported or not.
+    #[test]
+    fn clear_sends_nothing_for_an_unreported_press_when_the_pane_ends() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (10, 5), None);
+        capture.clear();
+        assert!(!capture.is_held());
     }
 
     /// A press `decide` answered "select" for (`reported: None`) is never force-released

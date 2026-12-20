@@ -441,4 +441,47 @@ mod tests {
             (0, 1)
         );
     }
+
+    // --- CellMetrics::visible_rows feeding cell_at_point_clamped (task 10's review round
+    // 3, nit 2): a captured event's own row clamp must read the viewport's own visible
+    // rows, never a model's row count directly - `CellMetrics`'s own fields are public
+    // (this module's own doc), so this needs no `Window` at all, only `grid()`'s own
+    // fixture bounds. The model can carry far more rows than the window currently shows
+    // (history, or a resize the model has not caught up to yet); clamping to its own,
+    // higher count instead of what is actually painted could clamp a release below the
+    // bottom of the real viewport - the bug the review named. ---------------------------
+
+    #[test]
+    fn visible_rows_caps_a_captured_events_own_row_clamp_to_what_the_viewport_actually_shows()
+     {
+        let metrics = CellMetrics {
+            cell_width: px(8.0),
+            line_height: px(10.0),
+            family: "test".into(),
+        };
+        // `grid()` is 60px tall at a 10px line height - 6 rows actually fit on screen,
+        // whatever the model itself claims to hold.
+        let model_row_count = 500;
+        let max_rows = metrics.visible_rows(grid(), model_row_count);
+        assert_eq!(
+            max_rows, 6,
+            "the viewport's own fit must win, not the model's own row count"
+        );
+
+        // A release reported far below the grid clamps to the viewport's own last row (5,
+        // 0-based) when `max_rows` comes from `visible_rows` - clamping to
+        // `model_row_count` directly instead (what `cell_for_captured_event` did before
+        // this fix) would have answered row 499 instead, well past the real viewport.
+        assert_eq!(
+            cell_at_point_clamped(
+                gpui::point(px(18.0), px(5000.0)),
+                grid(),
+                px(8.0),
+                px(10.0),
+                10,
+                max_rows
+            ),
+            (1, 5)
+        );
+    }
 }

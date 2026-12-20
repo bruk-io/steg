@@ -1,0 +1,58 @@
+# Task 10's own fixture, review round 3 (orchestrator's own decision, the second
+# Important finding's own fix): proves a release delivered at a position outside this
+# element's own painted grid still reaches the program, clamped to the nearest edge
+# cell, through the real headless window - `window.rs`'s own `on_mouse_up` is a
+# window-level listener now (`terminal_element::terminal`'s own doc), reached for every
+# such event the window receives regardless of any hitbox, replacing round 2's own
+# `Window::capture_pointer` fix (which captured the wrong hitbox entirely and would have
+# gone stale after one repaint regardless - the Important finding round 2 missed).
+#
+# The headless `TestPlatform` cannot show the position being genuinely outside the real
+# *window* - there is no OS-level pointer to cross that boundary in a headless run, so
+# this scenario proves the one thing it can: a release well outside this element's own
+# bounds, which is the one thing round 2's hitbox-based fix could ever have been wrong
+# about in the first place. Bruk's own pull request body carries the live-run
+# instruction for the real OS boundary this cannot reach.
+#
+# `program`: prints 200 numbered lines first, the same technique `mouse-report.toml`
+# already uses and for the same reason - plenty of scrollback so the model's own row
+# count sits well past what the viewport actually shows, the one condition nit 2 (review
+# round 3: the row clamp must read the viewport's own visible rows, never the model's row
+# count directly) needs to be distinguishable at all; a model with no more rows than fit
+# on screen could never tell the two apart. Then turns on SGR mouse reports the same way
+# `mouse-report.toml` does, then `exec`s into a small Perl decoder instead of `hexdump` -
+# a raw byte dump is illegible for telling a 4-field decode error apart from a correctly
+# clamped cell at a glance (this task's own finding, round 3: the first version of this
+# scenario used `hexdump`, and its own still could not be read back reliably by eye). The
+# decoder reads one byte at a time, matches a complete SGR mouse sequence (`\e[<Cb;Cx;Cym`
+# or lower-case `m`), and prints one human-readable `PRESS col=.. row=..` / `RELEASE
+# col=.. row=..` line per sequence instead of its raw bytes - Perl, not `awk`, because
+# matching a variable-length escape sequence against a byte-at-a-time stream wants a real
+# regex engine, and Perl ships on this machine the same way `bash`/`stty` already do for
+# every other scenario here.
+program = ["bash", "-c", "for i in $(seq 1 200); do echo \"line $i\"; done; stty raw -echo; printf '\\033[?1006h\\033[?1002h'; exec perl -e '$|=1; binmode STDIN; my $buf = \"\"; while (sysread(STDIN, my $chunk, 1)) { $buf .= $chunk; if ($buf =~ /\\x1b\\[<(\\d+);(\\d+);(\\d+)([Mm])$/) { my $label = $4 eq \"M\" ? \"PRESS\" : \"RELEASE\"; print \"$label col=$2 row=$3\\n\"; $buf = \"\"; } $buf = substr($buf, -32) if length($buf) > 64; }'"]
+
+# Settles the mode-enabling printf (the same blind settle wait every other scenario here
+# starts with).
+[[step]]
+wait_ms = 500
+
+# A left button press at a cell well inside the grid - the fresh press this proof needs
+# `PointerCapture` to be holding before the out-of-grid release below. Decodes to
+# "PRESS col=21 row=9" (1-based SGR coordinates for this 0-based (20, 8)).
+[[step]]
+mouse = "down"
+column = 20
+row = 8
+
+# The release, far outside the grid's own bounds (`AppWindow::pixel_for_cell` still
+# computes a real, if off-grid, pixel position for a column/row this large - a plain
+# multiplication, never clamped itself). The window-level listener still delivers it
+# (nothing here depends on, or restores, any hitbox), and `cell_for_captured_event`
+# clamps it to the nearest edge cell before encoding - this still's own decoded line
+# names that clamped cell directly, read against this scenario's own window size rather
+# than column/row 5000.
+[[step]]
+mouse = "up"
+column = 5000
+row = 5000

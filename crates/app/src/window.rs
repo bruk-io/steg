@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable, HitboxId,
+    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
     IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task,
     TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
@@ -74,12 +74,6 @@ struct AttachedState {
     /// between them. Reset to `0.0` at the start of each new gesture (`carry_for_phase`),
     /// not carried across one gesture into the next.
     scroll_carry: Cell<f32>,
-    /// The terminal element's own hitbox, refreshed every paint (`terminal_element::
-    /// terminal`'s own doc) - task 10's second pull request's own addition, the Important
-    /// finding's own fix: what `on_mouse_down` calls `Window::capture_pointer` with, so a
-    /// drag that leaves the window while a button is held still delivers its own move and
-    /// release. `None` only before the first paint.
-    grid_hitbox: Rc<Cell<Option<HitboxId>>>,
     /// Which button this window's own pointer currently holds down, and whether its press
     /// was reported - `mouse::PointerCapture`'s own doc (task 10's second pull request).
     pointer_capture: PointerCapture,
@@ -257,14 +251,9 @@ impl AppWindow {
         let weak = cx.weak_entity();
         let receive_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
             while let Some(event) = receiver.next().await {
-                // `update_in`, not `update`: task 10's second pull request's own addition
-                // needs a real `&mut Window` to call `Window::release_pointer` with, from
-                // inside `handle_client_event`'s own mode-off/pane-ended force-release
-                // fix - the same `AsyncWindowContext` call `apply_startup_result` already
-                // makes for the identical reason.
                 let stop = weak
-                    .update_in(cx, |this: &mut Self, window, cx| {
-                        this.handle_client_event(event, window, cx)
+                    .update(cx, |this: &mut Self, cx| {
+                        this.handle_client_event(event, cx)
                     })
                     .unwrap_or(true);
                 if stop {
@@ -301,7 +290,6 @@ impl AppWindow {
             ended: None,
             scrollback: Rc::new(RefCell::new(scrollback)),
             scroll_carry: Cell::new(0.0),
-            grid_hitbox: Rc::new(Cell::new(None)),
             pointer_capture: PointerCapture::default(),
         }));
         cx.notify();
@@ -314,12 +302,7 @@ impl AppWindow {
     /// `apply_startup_result`, once `self.phase` already is `Attached`, and nothing moves
     /// it back) - handled as a no-op rather than assumed away, so a later change that did
     /// break that invariant would silently drop a frame instead of panicking.
-    fn handle_client_event(
-        &mut self,
-        event: ClientEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
             ClientEvent::Update(update) => {
                 if let Phase::Attached(state) = &mut self.phase {
@@ -343,18 +326,17 @@ impl AppWindow {
                     // advancing past the anchor), so it is re-driven here too, not only
                     // after a scroll.
                     drive_fetch(state);
-                    // Task 10's second pull request's own fix (Important finding): the
-                    // pane's own mouse mode turning off while a *reported* button is
-                    // still held must not leave the program believing it is still down.
-                    // Scoped narrowly to the mode going `None` outright, not every
-                    // tracking-level change - task.md's own literal wording ("the pane's
-                    // mouse mode turns off"), named as a disclosed scope choice on this
-                    // task's own pull request.
-                    if mouse_mode.is_none()
-                        && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
-                    {
-                        state.writer.send_input(bytes);
-                        window.release_pointer();
+                    // Task 10's own fix, review round 3 (orchestrator's own decision):
+                    // the pane's own mouse mode turning off while a button is held clears
+                    // the held state and sends nothing, even if the press was reported -
+                    // xterm's own convention does not synthesise a release on a mode
+                    // change, it simply stops generating reports from that point on, and
+                    // a real release that happens after the mode turned off is never
+                    // reported either. Scoped narrowly to the mode going `None` outright,
+                    // not every tracking-level change - task.md's own literal wording
+                    // ("the pane's mouse mode turns off"), a disclosed scope choice.
+                    if mouse_mode.is_none() {
+                        state.pointer_capture.clear();
                     }
                     cx.notify();
                 }
@@ -363,19 +345,10 @@ impl AppWindow {
             ClientEvent::Ended(reason) => {
                 if let Phase::Attached(state) = &mut self.phase {
                     state.ended = Some(reason);
-                    // Task 10's second pull request's own fix (Important finding): the
-                    // pane ending while a *reported* button is still held - this call's
-                    // own place in this arm is load-bearing, not incidental: it must run
-                    // before `disarm`, below, or `send_input` becomes a silent no-op and
-                    // the program never gets the release it is owed. A future reorganise
-                    // of this arm has to preserve that order, not only keep both calls in
-                    // it (`on_mouse_down`/`on_mouse_up`/`on_mouse_move` all return early on
-                    // `state.ended.is_some()`, which is exactly why this is the one and
-                    // only remaining chance to send it).
-                    if let Some(bytes) = force_release_bytes(&mut state.pointer_capture) {
-                        state.writer.send_input(bytes);
-                        window.release_pointer();
-                    }
+                    // Task 10's own fix, review round 3 (orchestrator's own
+                    // decision): the pane ending while a button is held clears the held
+                    // state and sends nothing - there is nothing left to send to.
+                    state.pointer_capture.clear();
                     // The backstop against sending anything further
                     // (TASK-1.129) - `Writer::disarm`, never `Writer::
                     // stop` (that method's own doc has the full
@@ -714,11 +687,16 @@ impl AppWindow {
     /// `track_focus`-ed element, runs *after* this one in the bubble phase's own
     /// reverse-registration order, confirmed directly against the pinned source - an
     /// unconditional `stop_propagation` would otherwise skip it, harmless only as long as
-    /// nothing else in this window is ever focusable). Captures the pointer
-    /// (`Window::capture_pointer`, the Important finding's own fix on this task's first
-    /// pull request): a drag or a release that later leaves the window must still be
-    /// delivered to `on_mouse_move`/`on_mouse_up`, not only while gpui's own hit-testing
-    /// still finds the pointer over this element's own hitbox.
+    /// nothing else in this window is ever focusable). Still the one place a press is
+    /// recognised at all - the drag and the release that may follow it are handled by
+    /// window-level listeners instead (`terminal_element::terminal`'s own doc, this
+    /// task's own review round 3, the second Important finding's own fix: `Window::
+    /// capture_pointer` captured the wrong hitbox entirely, since the listeners it was
+    /// meant to keep alive live on a different element than the one whose id was
+    /// captured, and would have gone stale after one repaint regardless. Dropped outright,
+    /// not fixed - gpui gives no way to capture a *different* element's hitbox than the
+    /// one inserted in the same prepaint, so there was no correct id for this call to
+    /// capture with).
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -759,9 +737,6 @@ impl AppWindow {
         if let Some(button) = mouse_button_for_gpui(event.button) {
             state.pointer_capture.press(button, cell, reported);
         }
-        if let Some(hitbox_id) = state.grid_hitbox.get() {
-            window.capture_pointer(hitbox_id);
-        }
         cx.stop_propagation();
         match decision {
             Decision::Report => {
@@ -786,15 +761,22 @@ impl AppWindow {
         }
     }
 
-    /// A mouse button coming up - releases the pointer capture `on_mouse_down` took
-    /// (`Window::release_pointer`) and reports using whichever mode the matching press
-    /// itself went out under (`PointerCapture::release`'s own doc), never a fresh
-    /// `mouse::decide` call: a press/release pair must stay symmetric, or the program is
-    /// left believing a button it never released is still down - the Important finding
-    /// this task's second pull request fixes. Nothing to do (and nothing claimed) if
-    /// `button` does not match whatever `on_mouse_down` captured - `PointerCapture::
-    /// release`'s own doc on that and "nothing held at all" answering the same way.
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// A mouse button coming up - a window-level listener (`terminal_element::terminal`'s
+    /// own doc, task 10's own review round 3), not an element one: gpui keeps delivering
+    /// move/up events to the window that received the matching press even once the
+    /// pointer has left it (confirmed macOS behaviour, named on this pull request), so no
+    /// hitbox or capture is needed - only this struct's own `PointerCapture::is_held` gate
+    /// (reached via `release` answering `Some`, below). Reports using whichever mode the
+    /// matching press itself went out under (`PointerCapture::release`'s own doc), never a
+    /// fresh `mouse::decide` call: a press/release pair must stay symmetric, or the
+    /// program is left believing a button it never released is still down - the Important
+    /// finding this task's second pull request fixed (for the wrong hitbox; this pull
+    /// request fixes the fix). Nothing to do if `button` does not match whatever
+    /// `on_mouse_down` captured - `PointerCapture::release`'s own doc on that and "nothing
+    /// held at all" answering the same way. Never stops propagation (orchestrator's own
+    /// decision: a window-level listener has no sibling element-level one left to race
+    /// against for this event type any more, so there is nothing to claim exclusively).
+    pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
         let Phase::Attached(state) = &mut self.phase else {
             return;
         };
@@ -805,15 +787,13 @@ impl AppWindow {
             return;
         };
         // The clamped cell (`cell_for_captured_event`'s own doc): a release reached
-        // through the captured pointer can land anywhere on screen, even outside this
-        // window entirely - clamped to the nearest edge cell, xterm's own convention,
-        // never refused the way a press is.
+        // through the window-level listener can land anywhere on screen, even outside
+        // this window entirely - clamped to the nearest edge cell, xterm's own
+        // convention, never refused the way a press is.
         let cell = cell_for_captured_event(state, event.position);
         let Some((_, cell, reported)) = state.pointer_capture.release(button, cell) else {
             return;
         };
-        window.release_pointer();
-        cx.stop_propagation();
         if let Some(mode) = reported {
             if let Some(bytes) = mouse_report_bytes_for_cell(
                 mouse::Action::Release,
@@ -830,23 +810,20 @@ impl AppWindow {
     }
 
     /// The pointer moving while a button is held - a drag (R5's event half; R6's "select"
-    /// case, recognised here and handed off). Only ever runs for a gesture `on_mouse_down`
-    /// already recognised as this task's own (`PointerCapture::is_held`'s own gate) - a
-    /// plain hover move with no button held is not a gesture R5/R6 says anything about at
-    /// all (`mouse.rs`'s own module doc: no convention exists for reporting a button-less
-    /// drag either). A disclosed behaviour change from this task's own first pull request,
-    /// found while fixing the Important finding: a press whose own cell fell outside the
-    /// terminal grid now returns before ever calling `PointerCapture::press` (this task's
-    /// second pull request, `on_mouse_down`'s own doc), so a drag that started there no
-    /// longer reports anything even once the pointer moves onto the grid - previously, a
-    /// move was gated only on `event.pressed_button` being `Some`, with no memory of where
-    /// the press itself landed.
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// case, recognised here and handed off). A window-level listener, the same shape and
+    /// for the same reason as `on_mouse_up`'s own doc. Only ever acts for a gesture
+    /// `on_mouse_down` already recognised as this task's own (`PointerCapture::is_held`'s
+    /// own gate) - a plain hover move with no button held is not a gesture R5/R6 says
+    /// anything about at all (`mouse.rs`'s own module doc: no convention exists for
+    /// reporting a button-less drag either). A disclosed behaviour change from this
+    /// task's own first pull request, found while fixing the Important finding: a press
+    /// whose own cell fell outside the terminal grid now returns before ever calling
+    /// `PointerCapture::press` (`on_mouse_down`'s own doc), so a drag that started there
+    /// no longer reports anything even once the pointer moves onto the grid - previously,
+    /// a move was gated only on `event.pressed_button` being `Some`, with no memory of
+    /// where the press itself landed. Never stops propagation, the same reason
+    /// `on_mouse_up` does not.
+    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
         let Phase::Attached(state) = &mut self.phase else {
             return;
         };
@@ -856,7 +833,6 @@ impl AppWindow {
         let Some(button) = event.pressed_button else {
             return;
         };
-        cx.stop_propagation();
         let cell = cell_for_captured_event(state, event.position);
         state.pointer_capture.moved(cell);
         let mode = state.model.borrow().mouse();
@@ -1143,22 +1119,27 @@ fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
     }
 }
 
-/// The cell a captured move/release event's own `position` falls in, clamped to the
-/// nearest cell still on the grid (`metrics::cell_at_point_clamped`'s own doc) instead of
-/// refused the way a press is (`metrics::cell_at_point`) - task 10's second pull request,
-/// the Important finding's own decision: once the pointer is captured, a move or a
-/// release can report a real position anywhere on screen, even outside this window
-/// entirely, and xterm's own convention is to clamp such a gesture to the nearest edge
-/// cell, never to drop it. `(0, 0)` if no frame has painted this attachment's grid yet -
-/// unreachable in practice (nothing is ever held for this to be called about before the
-/// press that started it, which always requires `last_bounds` to already be `Some`), kept
-/// as an honest fallback rather than a panic.
+/// The cell a move/release event's own `position` falls in while a button is held,
+/// clamped to the nearest cell still on the grid (`metrics::cell_at_point_clamped`'s own
+/// doc) instead of refused the way a press is (`metrics::cell_at_point`) - this task's own
+/// decision: once a button is held, a move or a release can report a real position
+/// anywhere on screen, even outside this window entirely, and xterm's own convention is
+/// to clamp such a gesture to the nearest edge cell, never to drop it. Clamps to
+/// `visible_rows_for(state)` - the viewport's own visible rows, the same bound the
+/// painted grid itself crops to and the ordinary press path's own `bounds.contains`
+/// implicitly caps to - never `Model::row_count()` directly (review nit, task 10's third
+/// pull request: the model can carry more rows than the window currently shows, so
+/// clamping to its own row count instead of what is actually painted could clamp a
+/// release below the bottom of the real viewport). `(0, 0)` if no frame has painted this
+/// attachment's grid yet - unreachable in practice (nothing is ever held for this to be
+/// called about before the press that started it, which always requires `last_bounds` to
+/// already be `Some`), kept as an honest fallback rather than a panic.
 fn cell_for_captured_event(state: &AttachedState, position: Point<Pixels>) -> (u16, u16) {
     let Some(bounds) = state.last_bounds.get() else {
         return (0, 0);
     };
     let max_columns = state.metrics.visible_columns(bounds);
-    let max_rows = state.model.borrow().row_count();
+    let max_rows = visible_rows_for(state);
     metrics::cell_at_point_clamped(
         position,
         bounds,
@@ -1464,22 +1445,25 @@ impl Focusable for AppWindow {
 
 impl Render for AppWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Task 10's second pull request's own fix (Important finding): the window losing
-        // active status while a *reported* button is still held must not leave the
-        // program believing it is still down. Checked here, not through a dedicated
-        // observer, because none exists at the pinned gpui commit (confirmed directly
-        // against the source: `Window::activation_observers` is `pub(crate)`, with no
-        // public registration method) - `render` is instead guaranteed to run again after
-        // any activation change (the platform's own `on_active_status_change` callback
-        // always calls `Window::refresh`, which marks the window dirty), so this is the
-        // one place that change is ever actually observable. A no-op the moment nothing
-        // is held, so this costs nothing on every ordinary render.
+        // Task 10's own fix (the first Important finding): the window losing active
+        // status while a *reported* button is still held must not leave the program
+        // believing it is still down. Checked here, not through a dedicated observer,
+        // because none exists at the pinned gpui commit (confirmed directly against the
+        // source, re-confirmed again in review round 3: `Window::
+        // activation_observers` is `pub(crate)`, with no public registration method at
+        // all) - `render` is instead guaranteed to run again after any activation change
+        // (the platform's own `on_active_status_change` callback always calls `Window::
+        // refresh`, which marks the window dirty), so this is the one place that change
+        // is ever actually observable. Sent at most once: `force_release` clears the
+        // held state the moment it answers `Some` (`mouse::tests::force_release_sends_
+        // the_release_at_most_once` proves the pure half of this directly), so a second
+        // render while the window stays inactive finds nothing held and this is a no-op -
+        // cheap on every ordinary render either way.
         if let Phase::Attached(state) = &mut self.phase
             && !window.is_window_active()
             && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
         {
             state.writer.send_input(bytes);
-            window.release_pointer();
         }
         let theme = Theme::with_default_session(self.appearance);
         match &self.phase {
@@ -1501,28 +1485,29 @@ impl Render for AppWindow {
                 // which neither this task's own tests nor a live run it is not allowed
                 // to perform would catch.
                 if let Some(reason) = state.ended {
-                    // Task 10's own addition: `.on_mouse_down`/`.on_mouse_up` take one
-                    // `gpui::MouseButton` per fluent registration, with no "any button"
-                    // form of their own (confirmed directly against the pinned `gpui`
-                    // source, `elements/div.rs`'s own `InteractiveElement` trait) - `on_
-                    // any_mouse_down`/`on_any_mouse_up` exist only on `Interactivity`
-                    // itself (R5 names "a click", not "a left click"), reached here via
-                    // `.interactivity()` on an otherwise-fluent chain, the same `mut`
-                    // binding `InteractiveElement::interactivity`'s own doc expects.
+                    // Task 10's own addition: `.on_mouse_down` takes one `gpui::
+                    // MouseButton` per fluent registration, with no "any button" form of
+                    // its own (confirmed directly against the pinned `gpui` source,
+                    // `elements/div.rs`'s own `InteractiveElement` trait) - `on_any_mouse_
+                    // down` exists only on `Interactivity` itself (R5 names "a click", not
+                    // "a left click"), reached here via `.interactivity()` on an
+                    // otherwise-fluent chain, the same `mut` binding `InteractiveElement::
+                    // interactivity`'s own doc expects. The press is the one gesture still
+                    // registered on this element at all - the drag and the release that
+                    // may follow it are window-level listeners instead, registered fresh
+                    // every paint from inside `terminal_element::terminal`'s own canvas
+                    // (that function's own doc, this task's own review round 3, the
+                    // second Important finding's own fix).
                     let mut container = div()
                         .size_full()
                         .flex()
                         .flex_col()
                         .track_focus(&self.focus_handle)
                         .on_key_down(cx.listener(Self::on_key_down))
-                        .on_scroll(cx.listener(Self::on_scroll))
-                        .on_mouse_move(cx.listener(Self::on_mouse_move));
+                        .on_scroll(cx.listener(Self::on_scroll));
                     container
                         .interactivity()
                         .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                    container
-                        .interactivity()
-                        .on_any_mouse_up(cx.listener(Self::on_mouse_up));
                     container
                         .child(div().flex_1().child(terminal_element::terminal(
                             Rc::clone(&state.model),
@@ -1535,7 +1520,6 @@ impl Render for AppWindow {
                             Rc::clone(&state.last_bounds),
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
-                            Rc::clone(&state.grid_hitbox),
                         )))
                         .child(
                             div()
@@ -1549,14 +1533,10 @@ impl Render for AppWindow {
                         .size_full()
                         .track_focus(&self.focus_handle)
                         .on_key_down(cx.listener(Self::on_key_down))
-                        .on_scroll(cx.listener(Self::on_scroll))
-                        .on_mouse_move(cx.listener(Self::on_mouse_move));
+                        .on_scroll(cx.listener(Self::on_scroll));
                     container
                         .interactivity()
                         .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                    container
-                        .interactivity()
-                        .on_any_mouse_up(cx.listener(Self::on_mouse_up));
                     container.child(terminal_element::terminal(
                         Rc::clone(&state.model),
                         Rc::clone(&state.scrollback),
@@ -1568,7 +1548,6 @@ impl Render for AppWindow {
                         Rc::clone(&state.last_bounds),
                         Rc::clone(&state.cursor_fade),
                         state.ended.is_some(),
-                        Rc::clone(&state.grid_hitbox),
                     ))
                 }
             }

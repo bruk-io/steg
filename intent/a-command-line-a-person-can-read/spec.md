@@ -156,19 +156,28 @@ pane's own program, `dispatch/mod.rs::Context::from_hello`, `:84-107`), refuse t
 new attempt, run only when the connection's own context is absent, before that refusal: (1) if
 `tree.sessions().len() == 1`, that session; else (2) if exactly one connected client is
 `ClientKind::App` and `tree.sessions_viewed(that client)` (`crates/kernel/src/tree.rs::
-sessions_viewed`, `:1490-1499`) answers exactly one session, that session. Once a session is
-found either way, its tab and pane are never ambiguous: `Session::current_tab()` and
-`Tab::current()` (`crates/kernel/src/tab.rs:142`) are infallible, tree-held focus that always
-names one tab and one pane (decision-5 point 1: "each session has a current tab, and each tab
-has a current pane") - so, unlike the session level, there is no separate "exactly one tab/pane"
-case to try first; the session's own current tab and that tab's own current pane *are* the
-default, every time a default session was found at all. Inside a pane, nothing changes - a
-pane's own `STEG_SESSION`/`STEG_TAB`/`STEG_PANE` context (`Context::from_hello`) is read first
-and this new attempt never runs.
+sessions_viewed`, `:1490-1499`) answers exactly one session, that session - sound in M1
+specifically because doc-15 R87's own last sentence already states it: "In M1 there is one
+server, and the app views exactly the session each window shows" (decision-5 point 3 restates
+the same fact in prose). Once a session is found either way, its tab and pane are never
+ambiguous: `Session::current_tab()` and `Tab::current()` (`crates/kernel/src/tab.rs:142`) are
+infallible, tree-held focus that always names one tab and one pane (doc-15 R85: "each session
+has a current tab, and each tab has a current pane"; decision-5 point 1 restates it) - so,
+unlike the session level, there is no separate "exactly one tab/pane" case to try first; the
+session's own current tab and that tab's own current pane *are* the default, every time a
+default session was found at all. Inside a pane, nothing changes - a pane's own
+`STEG_SESSION`/`STEG_TAB`/`STEG_PANE` context (`Context::from_hello`) is read first and this new
+attempt never runs.
 
 This reaches only the single-connected-app-client case of the intent's own Q4. See Q4 below and
 area of concern C1 for why the several-app-client case ("the one most recently focused") is not
-built by this requirement.
+built by this requirement. This requirement relies on doc-15 R85, R86 and R87 exactly as they
+stand and ends none of them: nothing here changes what focus is, what a client may view, or
+what a window shows - it only reads those existing facts, through `Tree`'s own existing public
+accessors, to pick a default when none was otherwise given. It does not replace
+`names-for-panes-nobody-named.R1`-`R3` either (how a target is written); it only waits on them
+landing first (Design, "Order against the naming intent") so its own refusal's candidate text
+(R9) is written in the grammar they define.
 
 ### R9: An unresolved target's message ends with one concrete, typeable next step
 
@@ -358,6 +367,67 @@ or shipping an example in a grammar the kernel is about to stop accepting. R9's 
 says why it should be the same task as `09-cli-discoverability`, not a second one (area of
 concern C4).
 
+### Requirements in force this spec relies on, narrows, or replaces
+
+Checked against `asdlc requirement list --all` and against the product spec's own numbered
+requirements, by number, as asked:
+
+- **Ends none.** No requirement of this spec carries a `- replaces:` line, because none of them
+  makes an existing, in-force requirement false. Every relationship below is reliance or
+  extension, not replacement.
+- **`names-for-panes-nobody-named.R1`-`R3` (how a target is written), `R6` (bare-name lookup),
+  `R10` (`--quiet`/`--json` unchanged; `pane_fields` gains `name` at the end), `R11` (a client
+  resolves the same way)** - relied on, not replaced. R5's `display_order` is written to read
+  `name` correctly the moment `R10`'s own task appends it, with no change of its own needed
+  (Design, "Column and field order"). R8 and R9 (Slice 2) wait for R1-R3's grammar to land
+  before writing an example in it, but neither rewords nor narrows what R1-R3, R6 or R11
+  themselves state. R6 (this spec's own `--json`/`-q` requirement) and `names-for-panes-nobody-
+  named.R10` both guard the same user-visible invariant - `--json`/`-q` bytes unchanged - but
+  over two different, unrelated changes (table rendering here; the grammar and the new `name`
+  field there); neither replaces the other, and both continue to hold side by side.
+- **`names-for-panes-nobody-named.R9`** (help text names a target's forms; an unresolved
+  target's error lists its candidates) - not replaced. That requirement's own candidate-listing
+  half is about `NoSuchTarget`/`AmbiguousTarget` specifically; this spec's R9 covers a different
+  pair of cases (`missing_context`/`incomplete_target`, and its own new no-default refusal, R8)
+  and only *references* the same `connect.rs::run` fix for completeness (Design item 2, above) -
+  recommending the two be built as one task (C4) is not the same as one replacing the other; the
+  task would deliver both requirements, each unchanged in what it claims.
+- **`closing-an-idle-pane.R7`** (an incomplete target's message names what is missing) - not
+  replaced, extended. R7's own claim - the message names the part given and the part missing -
+  stays true word for word; R9 only appends a concrete next step after it. A worker building R9
+  does not edit R7's own already-`built` naming logic, only `incomplete_target`'s message text
+  that sits downstream of it.
+- **`docs/spec/doc-2 - Spec-CLI.md` R34** ("Output is readable by a person by default and
+  available as JSON. The exit status tells a script apart...") - not replaced, met differently.
+  Corrected citation: the intent's own Problem section attributes this to "doc-1's requirement
+  R34"; doc-1 has no R34 at all (checked directly - `grep -n "R34" "docs/spec/doc-1"*.md` finds
+  nothing), and R34 is doc-2's own (quoted above, section headed "## Requirements"). R1-R4
+  change what "readable" renders as; R34's own claim (readable by default, `--json` available,
+  exit status distinguishes outcomes) remains true throughout, so nothing here ends it.
+- **`docs/spec/doc-2` section 4's own unnumbered sentence**, "Outside a steg terminal there is
+  no context, so a command that needs a target and is given none fails with status 2 and says
+  so" - narrowed by R8 (Slice 2), which adds the one attempt described above before that failure.
+  This sentence carries no requirement number of its own (unlike R32-R35, which doc-2's
+  Requirements block states explicitly) - the same way `closing-an-idle-pane`'s own spec found
+  doc-2 section 8/9's command table and decision text to be unnumbered prose, not a requirement
+  in force, when it checked the same question for its own change.
+- **`docs/spec/doc-15 - Spec-domain.md` R85, R86, R87, R90** - relied on, not replaced or
+  narrowed. R8's own design (above) and Q4/C1/C2's own answers cite them by number precisely
+  because R8 is built entirely from what they already state (tree-held focus, R85; what a
+  client may view, R86; what a window shows, and that there is one server and one session per
+  window in M1, R87; that a server does not track visibility, R90) - this spec adds no new fact
+  to any of them, it only reads them through `Tree`'s existing public accessors.
+- **`docs/spec/doc-15` R91** (a terminal's size follows its session's "latest" client) - read,
+  not relied on and not replaced: `Tree::latest_client` is the one adjacent mechanism this spec
+  considered and set aside for R8/Q4 (C1's own text says why - R91 answers a different question,
+  "who is latest in *this* session," never "which session a client's window shows").
+- **`works-from-the-command-line`** has no spec yet (only `intent/works-from-the-command-line/
+  intent.md` exists on `main`), so `asdlc requirement list` carries nothing for it to check
+  against; its own stated constraint that its *own*, not-yet-written spec "cites [the accepted
+  spec documents] and rewrites none" binds that intent's own future spec, not this one, which
+  this intent's own accepted text already directs to reword doc-2 (Constraints, intent.md,
+  quoted in the table below).
+
 ## How each constraint in the intent is met
 
 | Constraint | Met by |
@@ -399,8 +469,8 @@ intent's tasks 05-07 and 02, recommended as one task with its own task 09).
 With exactly one connected `ClientKind::App` client whose `tree.sessions_viewed` answers exactly
 one session: that session, its current tab, that tab's current pane (R8) - this is as far as
 "what the app's window is showing" can be answered today, because it is built entirely from
-state the tree already holds (decision-5 point 1's own tree-held focus, and `Client::viewing`'s
-own attachment-derived `sessions_viewed`), not from anything new. With no app client connected,
+state the tree already holds (doc-15 R85's tree-held focus, and `Client::viewing`'s own
+attachment-derived `sessions_viewed`, R86), not from anything new. With no app client connected,
 or with the one connected app client viewing zero or more-than-one sessions: no default from
 this path (R8's own attempt (2) simply does not match, falling through to R8's attempt (1) or to
 the refusal). With **several** app clients connected, this spec does **not** build "the one most
@@ -408,11 +478,11 @@ recently focused": nothing on the server records this today - `ClientRecord.last
 `None` unconditionally for M1 (`crates/server/src/dispatch/client.rs::record_for`, `:33`, "always
 `None` for M1... settled in that task's plan"), `session.focus` is itself unbuilt
 (`crates/server/src/dispatch/session.rs:39-43`, waiting on the old board's TASK-1.109), and
-decision-5 point 3 states directly that which session a window shows "cannot live on a server"
-at all. This departs from the intent's own proposed wording ("the one most recently focused if
-the server knows it") by stating, plainly, that the server does not know it and nothing this
-spec builds makes it start knowing it - carried to area of concern C1, owner Bruk, rather than
-guessed at with data that does not exist.
+doc-15 R90 states directly that "a server does not track what is visible" - which session a
+window shows is "the app's judgement from R85 and R87" alone. This departs from the intent's own
+proposed wording ("the one most recently focused if the server knows it") by stating, plainly,
+that the server does not know it and nothing this spec builds makes it start knowing it -
+carried to area of concern C1, owner Bruk, rather than guessed at with data that does not exist.
 
 ## Areas of concern
 
@@ -422,25 +492,33 @@ guessed at with data that does not exist.
 Q4's own answer already states the gap: no mechanism anywhere in the server records which app
 client was last asked to show a session, or even that any client's window is currently showing
 anything in particular - `last_active` is wired to `None` unconditionally, `session.focus` is
-not implemented, and decision-5 point 3 forbids a window's own shown session from living on the
-server at all, by design, not by omission. With two or more app clients connected, R8 has no
+not implemented, and doc-15 R90 forbids a window's own shown session from living on the server
+at all, by design, not by omission ("a server does not track what is visible... that is the
+app's judgement"). The kernel does track one adjacent, but different, fact: `Tree::
+latest_client(session) -> Result<Option<ClientId>, Error>` (`crates/kernel/src/tree.rs:1542`)
+answers who last sent input to, or declared a size for, a given session - doc-15 R91's own
+"latest" client, built for terminal sizing, not for focus. It is deliberately not reused here:
+it answers "who was last active in *this* session," never "which session, across all of them,
+a client's window is showing" or "which app client was focused most recently overall" - using
+it for either would quietly fold R91's sizing concept into R87/R90's separate view concept,
+which the product spec keeps apart on purpose. With two or more app clients connected, R8 has no
 second-level default and falls straight to the refusal, naming every connected app client's own
 `sessions_viewed` result among the candidates (R9) so the refusal is still concrete, just not a
 guess. Building the richer answer the intent's own prose reached for would need either a new,
-explicit "which client did this last" record (which decision-5 point 3 would need revisiting to
-allow) or a real `session.focus` (TASK-1.109) that at least gives a moment to record against -
-neither is in scope here. Overturnable the day either exists.
+explicit "which client did this last" record (which R90 would need revisiting to allow) or a
+real `session.focus` (TASK-1.109) that at least gives a moment to record against - neither is in
+scope here. Overturnable the day either exists.
 
 ### C2: The single-app-client default (R8) is sound only because a window shows one session at a time, today
 - owner: Bruk
 
 `tree.sessions_viewed(client)` can, in principle, answer more than one session for a single
 client - nothing in the kernel stops a client from being attached to panes in two different
-sessions at once; decision-5 point 2 says a client "views zero or more" sessions "with no limit"
-on the protocol's own side. R8 reads "exactly one" as the signal that this client's window is
-showing that one session, which holds today only because decision-5 point 3 (a window shows one
-session at a time) and point 5 (two windows on one session share current tab/pane) are both true
-of the one app that exists. If a client is ever attached outside that pattern - a future plugin,
+sessions at once; doc-15 R86 says a client "views zero or more sessions... the protocol sets no
+limit." R8 reads "exactly one" as the signal that this client's window is showing that one
+session, which holds today only because doc-15 R87 (a window shows one session at a time) and
+R89 (two windows on one session share current tab/pane) are both true of the one app that
+exists. If a client is ever attached outside that pattern - a future plugin,
 or a window that previews a second session without fully showing it - `sessions_viewed` answering
 more than one silently falls through to "no default" rather than guessing which of the two is
 meant, the same conservative direction `closing-an-idle-pane`'s own C2 already takes for an

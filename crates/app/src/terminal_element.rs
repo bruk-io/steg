@@ -1106,9 +1106,11 @@ fn paint_cursor(
         // The early return on `!cursor.visible` above already handles `Hidden`, and the
         // `should_run` branch above already handles `Dissolve` - neither reaches here.
         CursorPaint::Hidden | CursorPaint::Dissolve => {
-            unreachable!("Hidden is handled by the !cursor.visible return above, and Dissolve \
+            unreachable!(
+                "Hidden is handled by the !cursor.visible return above, and Dissolve \
                           by the should_run branch above - cursor_paint_plan never returns \
-                          either of them past that point")
+                          either of them past that point"
+            )
         }
         CursorPaint::Steady => {
             // The same opaque fill a focused, non-dissolving block has always drawn -

@@ -632,6 +632,118 @@ fn pane_page_from_the_oldest_row_covers_scrollback_oldest_first() {
     stop_server(&stop, handle);
 }
 
+/// This intent's own task 15 ("a-terminal-to-use-every-day/
+/// 15-top-row-identity"): `Screen::top_row`/`Screen::oldest_row`, read from a
+/// real `pane.attach` snapshot over the real socket - the same "page
+/// immediately before top_row" proof the kernel's own unit test gives
+/// (`the_rows_immediately_before_top_row_are_exactly_what_scrolled_off_and_
+/// are_contiguous_with_the_live_screen`, `crates/kernel/src/terminal.rs`),
+/// here through the real `pane.attach`/`pane.page` dispatch instead of
+/// calling the kernel directly. A second, fresh attach reads a `Screen`
+/// whose `top_row`/`oldest_row` are both current as of that exact moment -
+/// simpler than reconstructing them from a sequence of `Delta`s, which this
+/// file's own `apply_update` does not track either field for (it is not
+/// this test's own job to prove the delta path; `screen_reports_top_row_and_
+/// oldest_row_live_not_a_placeholder` and the mode-fact Delta tests beside
+/// it already prove `changes_since` carries both fields, in the kernel's own
+/// unit tests).
+#[test]
+fn pane_page_immediately_before_top_row_is_contiguous_with_the_live_screen() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+
+    // 40 numbered lines, well past the pane's own default 24-row screen
+    // (the same shape `pane_page_from_the_oldest_row_covers_scrollback_
+    // oldest_first`, above, uses) - enough to push real content into
+    // scrollback, so `top_row` and `oldest_row` genuinely differ.
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec![
+            "sh",
+            "-c",
+            "i=0; while [ $i -lt 40 ]; do echo \"line $i\"; i=$((i+1)); done; cat",
+        ],
+    );
+
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot.clone();
+    wait_for_marker(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "line 39",
+        Duration::from_secs(15),
+    );
+
+    // A fresh, second attach gets its own `Screen`, with `top_row`/
+    // `oldest_row` read fresh at that exact moment (module doc).
+    let (mut observer2_stream, mut observer2_connection) = connect_and_handshake(&socket_path);
+    let reattached = attach(&mut observer2_stream, &mut observer2_connection, &pane);
+    let screen = reattached.snapshot;
+
+    assert_eq!(
+        screen.top_row.epoch, screen.oldest_row.epoch,
+        "no resize happened in this test, so both stay in one epoch"
+    );
+    assert!(
+        screen.top_row.offset > screen.oldest_row.offset,
+        "40 lines into a 24-row screen must leave real scrollback behind the live screen: \
+         top_row {:?}, oldest_row {:?}",
+        screen.top_row,
+        screen.oldest_row
+    );
+    let scrolled_off = screen.top_row.offset - screen.oldest_row.offset;
+    let scrolled_off_rows =
+        u16::try_from(scrolled_off).expect("this test's own fixture is far below u16::MAX");
+    assert!(
+        scrolled_off_rows <= MAX_PAGE_ROWS,
+        "this test's own fixture must stay within one page: {scrolled_off_rows}"
+    );
+
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        screen.oldest_row.epoch,
+        screen.oldest_row.offset,
+        scrolled_off_rows,
+    );
+    let Response::Ok(value) = response else {
+        panic!("pane.page failed: {response:?}")
+    };
+    let before: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+    assert_eq!(
+        before.rows.len(),
+        usize::from(scrolled_off_rows),
+        "no gap and no repeat: exactly the rows between oldest_row and top_row"
+    );
+
+    // Contiguous with the live screen: the row right after the last one
+    // `before` returned - i.e. `top_row` itself - is exactly `screen.rows[0]`.
+    let response = page(
+        &mut sender_stream,
+        &mut sender_connection,
+        &pane,
+        screen.top_row.epoch,
+        screen.top_row.offset,
+        1,
+    );
+    let Response::Ok(value) = response else {
+        panic!("pane.page failed: {response:?}")
+    };
+    let at_top: Page = serde_json::from_value(value).expect("pane.page's reply is a Page");
+    assert_eq!(
+        at_top.rows[0].1, screen.rows[0],
+        "top_row must name exactly the live screen's own top row"
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
 /// doc-9 R15/decision-2 section 3: "asking for rows that are gone answers
 /// that they are gone" - never an error. An epoch far ahead of the
 /// terminal's own current one (still freshly started, so still at epoch

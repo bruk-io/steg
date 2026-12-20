@@ -895,6 +895,17 @@ mod tests {
                 bracketed_paste: false,
                 application_cursor_keys: false,
                 alternate_screen: false,
+                // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
+                // this module's own attach/interrupt-race tests, same reason `size` above
+                // is arbitrary - an arbitrary but valid value keeps this fixture compiling.
+                top_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+                oldest_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
             },
         }
     }

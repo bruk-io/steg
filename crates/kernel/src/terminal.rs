@@ -4,6 +4,21 @@
 //! What crosses the API - the screen's rows and cursor - is defined in the
 //! sdk (`steg_sdk::screen`); this module is the behaviour that produces it,
 //! which stays in the kernel.
+//!
+//! [`Terminal::top_row`]/[`Terminal::oldest_row`] (R4; "a-terminal-to-use-
+//! every-day/15-top-row-identity") can both move with no cell content
+//! changing under them - inside [`Terminal::write`] (a prune) or
+//! [`Terminal::resize`] - the same way the cursor and R4's four input-mode
+//! facts already could, which is exactly what [`Terminal::changes_since`]'s
+//! own `ReportedFacts`/`last_reported` mechanism exists for. This task's
+//! own investigation, settled by a real test run rather than assumed
+//! (`a_row_only_resize_with_no_write_before_the_next_changes_since_call_
+//! is_not_silently_swallowed_as_unchanged`, in this module's own tests):
+//! every resize already reaches a `Delta`/`Full` on its next report, the
+//! same way entering or leaving the alternate screen already does, so the
+//! existing mechanism already carries both fields along with it. Neither
+//! field was folded into `ReportedFacts` - the test that would have found
+//! a real gap did not.
 
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
@@ -258,6 +273,8 @@ impl Terminal {
         let bracketed_paste = self.bracketed_paste()?;
         let application_cursor_keys = self.application_cursor_keys()?;
         let alternate_screen = self.alternate_screen()?;
+        let top_row = self.top_row()?;
+        let oldest_row = self.oldest_row();
         Ok(Screen {
             rows,
             cursor,
@@ -266,6 +283,8 @@ impl Terminal {
             bracketed_paste,
             application_cursor_keys,
             alternate_screen,
+            top_row,
+            oldest_row,
         })
     }
 
@@ -341,6 +360,8 @@ impl Terminal {
         let bracketed_paste = bracketed_paste_of(&self.engine)?;
         let application_cursor_keys = application_cursor_keys_of(&self.engine)?;
         let alternate_screen = alternate_screen_of(&self.engine)?;
+        let top_row = top_row_of(&self.engine, self.epoch, self.rows_scrolled_off)?;
+        let oldest_row = oldest_row_of(self.epoch, self.rows_scrolled_off);
         let facts = ReportedFacts {
             cursor,
             mouse,
@@ -394,6 +415,8 @@ impl Terminal {
                     bracketed_paste,
                     application_cursor_keys,
                     alternate_screen,
+                    top_row,
+                    oldest_row,
                     seq: self.seq,
                 }
             }
@@ -408,6 +431,8 @@ impl Terminal {
                         bracketed_paste,
                         application_cursor_keys,
                         alternate_screen,
+                        top_row,
+                        oldest_row,
                     },
                     seq: self.seq,
                 }
@@ -438,10 +463,33 @@ impl Terminal {
     /// id `page` itself had already handed back).
     #[must_use]
     pub fn oldest_row(&self) -> RowId {
-        RowId {
-            epoch: self.epoch,
-            offset: self.rows_scrolled_off,
-        }
+        oldest_row_of(self.epoch, self.rows_scrolled_off)
+    }
+
+    /// The absolute identity of the row drawn as the live screen's own
+    /// `rows[0]` (R4; "a-terminal-to-use-every-day/15-top-row-identity") -
+    /// the wire-facing fact `steg_sdk::Screen::top_row`/`ScreenUpdate::
+    /// Delta::top_row` carry. Together with [`Terminal::oldest_row`], the
+    /// pair a client needs to page backward into scrollback without ever
+    /// mistaking "truly exhausted" for "asked past the real floor" (see
+    /// `steg_sdk::screen`'s own module doc, "Paging backward").
+    ///
+    /// Follows directly from how [`Terminal::page`] already addresses
+    /// rows: position `p` in `0..total` (`self.engine.total_rows()`) maps
+    /// to absolute offset `self.rows_scrolled_off + p`, and the live
+    /// screen's own rows are exactly the last `visible` positions of that
+    /// range (confirmed by the existing test `a_page_spanning_the_seam_
+    /// between_scrollback_and_the_active_screen_reads_consecutive_rows_in_
+    /// order`, which already asserts `page.rows[2 + i] == screen.rows[i]`
+    /// for the active area's own rows) - so the top of the live screen
+    /// sits at position `total - visible`, same epoch, same floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report its row
+    /// total or its own row count.
+    pub fn top_row(&self) -> Result<RowId, Error> {
+        top_row_of(&self.engine, self.epoch, self.rows_scrolled_off)
     }
 
     /// A page of up to `max_rows` rows starting at `first`, addressed by
@@ -843,6 +891,34 @@ fn application_cursor_keys_of(engine: &Engine) -> Result<bool, Error> {
 /// for why this is a free function.
 fn alternate_screen_of(engine: &Engine) -> Result<bool, Error> {
     Ok(engine.active_screen().map_err(Error::Engine)? == EngineScreen::Alternate)
+}
+
+/// [`Terminal::oldest_row`]'s own logic, shared with [`Terminal::
+/// changes_since`] (which reads `self.epoch`/`self.rows_scrolled_off`
+/// directly, the same disjoint-field reason [`mouse_tracking_of`] and its
+/// siblings take `&Engine` directly - `epoch`/`rows_scrolled_off` are
+/// plain fields, not reached through a `&self` accessor that would
+/// borrow the whole `Terminal` and conflict with `self.render`'s own live
+/// loan there).
+fn oldest_row_of(epoch: u64, rows_scrolled_off: u64) -> RowId {
+    RowId {
+        epoch,
+        offset: rows_scrolled_off,
+    }
+}
+
+/// [`Terminal::top_row`]'s own logic; see [`oldest_row_of`] for why this
+/// takes `&Engine` plus the two plain fields directly, rather than going
+/// through `&self` accessors, the same reason [`mouse_tracking_of`] and
+/// its siblings do.
+fn top_row_of(engine: &Engine, epoch: u64, rows_scrolled_off: u64) -> Result<RowId, Error> {
+    let total = engine.total_rows().map_err(Error::Engine)?;
+    let visible = usize::from(engine.rows().map_err(Error::Engine)?);
+    let above_the_fold = total.saturating_sub(visible) as u64;
+    Ok(RowId {
+        epoch,
+        offset: rows_scrolled_off + above_the_fold,
+    })
 }
 
 /// Walks every row the given snapshot holds (the viewport, plus whatever
@@ -1458,6 +1534,86 @@ mod tests {
         assert!(!term.alternate_screen().unwrap());
     }
 
+    /// This task's own "what do the fields mean on the alternate screen, and does
+    /// leaving it restore sensible values" proof. Found by running this, not assumed:
+    /// the alternate screen keeps no scrollback of its own, so `Terminal::total_rows`
+    /// while it is active equals exactly its own viewport height - which makes
+    /// `top_row`/`oldest_row` land equal on the alt screen (both fields' own doc
+    /// already says so, confirmed here), *and* feeds the pre-existing drop-in-
+    /// `total_rows` heuristic [`Terminal::write`] uses to track real pruning
+    /// (`rows_scrolled_off`'s own doc): switching to the alt screen's own, much
+    /// smaller `total_rows` looks exactly like a prune to that mechanism, so entering
+    /// the alt screen permanently retires every primary row that existed before - not
+    /// a bug this task introduces or is asked to fix (the mechanism predates this task;
+    /// this task only wires `oldest_row`/`top_row` onto the wire), but a real
+    /// consequence worth naming precisely, since it means "restores sensible values"
+    /// is **not** "restores the exact values from before entering" - the values after
+    /// leaving are self-consistent and resolve real content, but the pre-alt
+    /// scrollback this test wrote is now gone, never to return.
+    #[test]
+    fn leaving_the_alternate_screen_restores_sensible_but_not_identical_row_ids() {
+        let mut term = Terminal::new(10, 3, 1000).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+        let top_before = term.top_row().unwrap();
+        let oldest_before = term.oldest_row();
+        assert!(
+            top_before.offset > oldest_before.offset,
+            "this test needs real scrollback behind the live screen before entering alt"
+        );
+
+        term.write(b"\x1b[?1049h"); // enter the alternate screen
+
+        let top_alt = term.top_row().unwrap();
+        let oldest_alt = term.oldest_row();
+        assert_eq!(
+            top_alt, oldest_alt,
+            "the alternate screen keeps no scrollback of its own, so the two fields must \
+             be the same row there"
+        );
+        let screen_alt = term.screen().unwrap();
+        assert!(screen_alt.alternate_screen);
+        let at_top_alt = term.page(top_alt, 1).unwrap();
+        assert_eq!(
+            at_top_alt.rows[0].1, screen_alt.rows[0],
+            "top_row must still name the live (alternate) screen's own top row"
+        );
+
+        term.write(b"\x1b[?1049l"); // leave the alternate screen
+
+        let top_after = term.top_row().unwrap();
+        let oldest_after = term.oldest_row();
+        let screen_after = term.screen().unwrap();
+        assert!(!screen_after.alternate_screen);
+
+        // Sensible: both fields still resolve real, current content, and top_row
+        // still names the restored primary screen's own top row.
+        let at_top_after = term.page(top_after, 1).unwrap();
+        assert_eq!(
+            at_top_after.rows[0].1, screen_after.rows[0],
+            "after leaving, top_row must name the restored primary screen's own top row"
+        );
+        assert!(
+            !term.page(oldest_after, 1).unwrap().rows.is_empty(),
+            "after leaving, oldest_row must still resolve to real content"
+        );
+
+        // Not identical: entering the alt screen already retired every row that
+        // existed before it, including the real floor this test held before - the
+        // consequence named above, found by this very test.
+        assert_eq!(
+            oldest_after, oldest_alt,
+            "oldest_row must not move again merely from leaving the alt screen - it \
+             was already retired to this value on the way in"
+        );
+        assert!(
+            term.page(oldest_before, 1).unwrap().rows.is_empty(),
+            "the original, pre-alt floor must not have come back: entering the alt \
+             screen already retired it, permanently, within this same epoch"
+        );
+    }
+
     #[test]
     fn a_wide_character_is_marked_wide_and_its_spacer_is_skipped() {
         let mut term = Terminal::new(10, 1, 100).unwrap();
@@ -1769,6 +1925,54 @@ mod tests {
         assert_ne!(new_text, oldest_text);
     }
 
+    /// The wire-facing field, not only the pre-existing `Terminal::oldest_row` method
+    /// checked in isolation: with real pruning having actually happened (not merely "more
+    /// than zero rows scrolled off"), `Screen::oldest_row` equals the real floor, that row
+    /// still answers for itself, and one offset earlier than it is reported gone, not a
+    /// partial answer.
+    #[test]
+    fn screens_oldest_row_field_is_the_real_floor_once_pruning_has_actually_happened() {
+        // The same line count, length and configured limit
+        // `the_configured_limit_keeps_the_real_count_near_itself_once_warmed_up` already
+        // uses to force real pruning: a tiny line count or a small enough configured
+        // limit can still fit entirely within one of the engine's own pruning pages
+        // (that test's own comment), leaving `oldest_row` at offset `0` with nothing
+        // actually retired - confirmed the hard way, by a first version of this test that
+        // used `Terminal::new(10, 2, 50)` with 3000 short lines and found exactly that.
+        let mut term = Terminal::new(10, 2, 500).unwrap();
+        let line = "x".repeat(60);
+        for _ in 0..4000 {
+            term.write(format!("{line}\r\n").as_bytes());
+        }
+
+        let floor = term.oldest_row();
+        assert!(
+            floor.offset > 0,
+            "this test needs real pruning to have already happened, not just an untouched \
+             epoch starting at offset 0"
+        );
+
+        let screen = term.screen().unwrap();
+        assert_eq!(
+            screen.oldest_row, floor,
+            "Screen's own wire-facing field must be the real floor, not a placeholder"
+        );
+
+        assert!(
+            !term.page(floor, 1).unwrap().rows.is_empty(),
+            "the real floor must still answer for itself"
+        );
+
+        let one_before = RowId {
+            epoch: floor.epoch,
+            offset: floor.offset - 1,
+        };
+        assert!(
+            term.page(one_before, 1).unwrap().rows.is_empty(),
+            "one offset earlier than the real floor must be reported gone, never a partial answer"
+        );
+    }
+
     #[test]
     fn a_page_spanning_the_seam_between_scrollback_and_the_active_screen_reads_consecutive_rows_in_order()
      {
@@ -1819,6 +2023,64 @@ mod tests {
                 "row {i} of the active area should match between page() and screen()"
             );
         }
+    }
+
+    /// This task's own proof for `top_row`: a page asked for exactly the rows immediately
+    /// before `term.top_row()` returns exactly the rows that scrolled off (no gap, no
+    /// repeat - its own row count matches, pruning-free in this test so nothing is lost
+    /// along the way), and the row right after the last one it returns is exactly
+    /// `screen().rows[0]` - i.e. `top_row` names precisely the live screen's own top row,
+    /// contiguous with its own scrollback.
+    #[test]
+    fn the_rows_immediately_before_top_row_are_exactly_what_scrolled_off_and_are_contiguous_with_the_live_screen()
+     {
+        let mut term = Terminal::new(10, 3, 1000).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+
+        let top = term.top_row().unwrap();
+        let floor = term.oldest_row();
+        assert_eq!(
+            top.epoch, floor.epoch,
+            "no resize happened, so both stay in one epoch"
+        );
+
+        let scrolled_off = usize::try_from(top.offset - floor.offset)
+            .expect("a small test fixture's own row count fits a usize");
+        assert!(
+            scrolled_off > 0,
+            "this test needs real scrollback behind the live screen for the proof to mean \
+             anything"
+        );
+
+        let before = term
+            .page(
+                RowId {
+                    epoch: floor.epoch,
+                    offset: top.offset - scrolled_off as u64,
+                },
+                u16::try_from(scrolled_off).expect("this test's own fixture is tiny"),
+            )
+            .unwrap();
+        assert_eq!(
+            before.rows.len(),
+            scrolled_off,
+            "no gap and no repeat: exactly the rows that scrolled off, nothing fewer"
+        );
+
+        let screen = term.screen().unwrap();
+        let right_after = term.page(top, 1).unwrap();
+        assert_eq!(
+            right_after.rows[0].1, screen.rows[0],
+            "top_row must name exactly the live screen's own top row"
+        );
+        assert_ne!(
+            before.rows.last().unwrap().1,
+            screen.rows[0],
+            "sanity: the last scrolled-off row and the live screen's own top row must be \
+             different content, not the same row read twice"
+        );
     }
 
     #[test]
@@ -1930,6 +2192,119 @@ mod tests {
             "a no-op resize must not retire this id"
         );
         assert_eq!(before.rows[0].1, after.rows[0].1);
+    }
+
+    /// `top_row`/`oldest_row`'s own equivalent of `a_column_changing_resize_retires_every_
+    /// id_from_before_it`: a column-count change ends the epoch, so both fields land on
+    /// the new epoch together. Whether they also land *equal* to each other depends on
+    /// whether any scrollback existed before the resize to reflow forward - this task's
+    /// own finding, found wrong by this very test: with no real scrollback beforehand
+    /// (`a_column_changing_resize_with_no_prior_scrollback_lands_top_row_and_oldest_row_
+    /// equal`, beside this one), the reflowed terminal holds nothing beyond the viewport,
+    /// so `total_rows() == visible` and the two fields agree - but ghostty's own reflow
+    /// carries *all* prior scrollback forward into the new epoch, not only the viewport,
+    /// so when real scrollback already existed, the new epoch starts with that much
+    /// history already behind its own `top_row`, and the two fields disagree.
+    #[test]
+    fn a_column_changing_resize_bumps_both_top_row_and_oldest_rows_epoch_together() {
+        let mut term = Terminal::new(40, 3, 1000).unwrap();
+        for i in 0..3000 {
+            term.write(format!("line{i:05}\r\n").as_bytes());
+        }
+        let top_before = term.top_row().unwrap();
+        let oldest_before = term.oldest_row();
+
+        term.resize(10, 3).unwrap(); // column count changes: ends the epoch
+
+        let top_after = term.top_row().unwrap();
+        let oldest_after = term.oldest_row();
+        assert_eq!(
+            top_after.epoch,
+            top_before.epoch + 1,
+            "a column-count change must bump top_row's own epoch"
+        );
+        assert_eq!(
+            oldest_after.epoch,
+            oldest_before.epoch + 1,
+            "a column-count change must bump oldest_row's own epoch too, the same one"
+        );
+        assert!(
+            top_after.offset >= oldest_after.offset,
+            "the live screen's own top row can never sit behind the real floor: top {top_after:?}, oldest {oldest_after:?}"
+        );
+        assert_ne!(
+            top_after, oldest_after,
+            "this test's own fixture reflows substantial prior scrollback (3000 lines at \
+             40 columns) into the narrower 10-column epoch, so real history must already \
+             sit behind top_row the instant the new epoch starts - unlike the no-prior-\
+             scrollback case beside this test"
+        );
+    }
+
+    /// The other half of the finding above: with no real scrollback behind the live
+    /// screen before a column-changing resize, the reflowed terminal holds nothing beyond
+    /// its own viewport the instant the new epoch starts, so `top_row` and `oldest_row`
+    /// land equal - the case the task's own original wording described, true only for a
+    /// pane with little to no history yet.
+    #[test]
+    fn a_column_changing_resize_with_no_prior_scrollback_lands_top_row_and_oldest_row_equal() {
+        let mut term = Terminal::new(40, 3, 1000).unwrap();
+        term.write(b"hi"); // far less than one viewport's worth of content
+
+        term.resize(10, 3).unwrap(); // column count changes: ends the epoch
+
+        let top_after = term.top_row().unwrap();
+        let oldest_after = term.oldest_row();
+        assert_eq!(
+            top_after, oldest_after,
+            "with nothing behind the live screen before the resize, the new epoch must \
+             start with no history behind top_row either"
+        );
+    }
+
+    /// `top_row`/`oldest_row`'s own equivalent of `a_row_only_resize_never_retires_an_id`:
+    /// a row-count-only resize never ends the epoch (neither field's own `epoch` moves),
+    /// `oldest_row`'s own offset stays exactly as it was, but `top_row`'s own offset does
+    /// move - the active area's own height changed, so the live screen's own top position
+    /// changed with it.
+    #[test]
+    fn a_row_only_resize_moves_top_row_but_leaves_oldest_rows_offset_exactly_as_it_was() {
+        let mut term = Terminal::new(10, 10, 100).unwrap();
+        for i in 0..30 {
+            term.write(format!("line{i:03}\r\n").as_bytes());
+        }
+        let oldest_before = term.oldest_row();
+        let top_before = term.top_row().unwrap();
+
+        term.resize(10, 3).unwrap(); // rows only, cols unchanged
+
+        let oldest_after = term.oldest_row();
+        let top_after = term.top_row().unwrap();
+        assert_eq!(
+            oldest_after, oldest_before,
+            "a row-only resize must not move the floor"
+        );
+        assert_eq!(
+            top_after.epoch, top_before.epoch,
+            "a row-only resize must never end the epoch"
+        );
+        assert_ne!(
+            top_after.offset, top_before.offset,
+            "the active area's own height changed, so the live screen's own top row must move"
+        );
+
+        term.resize(10, 20).unwrap(); // rows only, the other direction
+
+        let oldest_after_second = term.oldest_row();
+        let top_after_second = term.top_row().unwrap();
+        assert_eq!(
+            oldest_after_second, oldest_before,
+            "a row-only resize must not move the floor, in either direction"
+        );
+        assert_ne!(
+            top_after_second.offset, top_after.offset,
+            "growing the rows again must move top_row's own offset again"
+        );
     }
 
     // --- AC #4: the rows changed since a given point ---
@@ -2467,6 +2842,25 @@ mod tests {
         );
     }
 
+    // --- this task's own two wire-facing row identities: top_row, oldest_row ---
+
+    #[test]
+    fn screen_reports_top_row_and_oldest_row_live_not_a_placeholder() {
+        let mut term = Terminal::new(10, 3, 1000).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+
+        let screen = term.screen().unwrap();
+        assert_eq!(screen.top_row, term.top_row().unwrap());
+        assert_eq!(screen.oldest_row, term.oldest_row());
+        assert_ne!(
+            screen.top_row, screen.oldest_row,
+            "this test's own fixture must have real scrollback behind the live screen, \
+             so the two fields genuinely differ rather than agreeing by coincidence"
+        );
+    }
+
     // --- this task's own extension of TASK-1.153: a mode-only change still reaches a client ---
 
     #[test]
@@ -2581,6 +2975,73 @@ mod tests {
         assert_eq!(
             term.changes_since(Some(new_seq)).unwrap(),
             ScreenUpdate::Unchanged
+        );
+    }
+
+    // --- this task's own investigation: can top_row or oldest_row change with no cell
+    // change? Both move only inside `write` (a prune, which only ever accompanies new
+    // content - cells already changed in the same call) or `resize`. The alternate-screen
+    // fact already proved every flip it tried dirtied cells too
+    // (`changes_since_carries_the_alternate_screen_fact_when_it_flips`'s own comment); this
+    // is the equivalent proof for a resize, which this task's own task.md names explicitly
+    // as not yet confirmed either way. ---
+
+    /// If this ever reported `Unchanged`, both fields would need folding into
+    /// `ReportedFacts` the same way the cursor and the four mode facts already are. It does
+    /// not: a row-count-only resize with nothing written before the next `changes_since`
+    /// call still reaches a `Delta`/`Full` that carries the moved fields along with it, the
+    /// same way entering or leaving the alternate screen already does - so the existing
+    /// mechanism already covers this, and no new tracked field is added. The fixture is
+    /// `a_row_only_resize_moves_top_row_but_leaves_oldest_rows_offset_exactly_as_it_was`'s
+    /// own (30 lines into a 10-row pane, resized down to 3 rows): chosen, and checked by
+    /// its own assertion below, specifically *because* it moves `top_row` - a fixture that
+    /// did not move either field would make this test pass without ever exercising the
+    /// case it is for.
+    #[test]
+    fn a_row_only_resize_with_no_write_before_the_next_changes_since_call_is_not_silently_swallowed_as_unchanged()
+     {
+        let mut term = Terminal::new(10, 10, 100).unwrap();
+        for i in 0..30 {
+            term.write(format!("line{i:03}\r\n").as_bytes());
+        }
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+        let top_before = term.top_row().unwrap();
+
+        term.resize(10, 3).unwrap(); // rows only; no write before the next changes_since call
+
+        let top_after = term.top_row().unwrap();
+        assert_ne!(
+            top_after, top_before,
+            "this test's own fixture must actually move top_row across the resize, or the \
+             assertion below would pass without proving anything"
+        );
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Unchanged => panic!(
+                "top_row moved (from {top_before:?} to {top_after:?}) with no cell change \
+                 under it - this must never report Unchanged, or ReportedFacts would need \
+                 to track both fields"
+            ),
+            ScreenUpdate::Delta { .. } | ScreenUpdate::Full { .. } => {}
+            ScreenUpdate::Ended { .. } => panic!("unexpected Ended from changes_since"),
+        }
+    }
+
+    /// The idle-tick regression this task's own "What it must make true" names: nothing
+    /// about carrying `top_row`/`oldest_row` on every report should make an otherwise
+    /// unchanged terminal ever report anything, on an ordinary tick with neither a write
+    /// nor a resize at all.
+    #[test]
+    fn an_idle_tick_with_neither_a_write_nor_a_resize_still_reports_unchanged() {
+        let mut term = Terminal::new(10, 5, 1000).unwrap();
+        term.write(b"hi");
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+
+        assert_eq!(
+            term.changes_since(Some(seq)).unwrap(),
+            ScreenUpdate::Unchanged,
+            "nothing happened since the last report - top_row and oldest_row read fresh \
+             every call must not, on their own, turn an idle tick into a spurious update"
         );
     }
 }

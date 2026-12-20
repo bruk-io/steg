@@ -18,6 +18,7 @@
 
 mod client;
 mod colour;
+mod cursor_blink_request;
 mod error;
 mod ids;
 mod label;

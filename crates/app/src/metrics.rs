@@ -17,6 +17,8 @@
 //! `terminal_element.rs` paints are resolved from the exact same name - resolving it twice,
 //! independently, is the same bug class reintroduced at the next font change.
 
+use std::sync::Arc;
+
 use gpui::{Bounds, Pixels, SharedString, Window, px};
 use steg_ui::foundations;
 
@@ -105,11 +107,27 @@ fn terminal_font(family: &str) -> gpui::Font {
         .collect();
     gpui::Font {
         family: family.to_owned().into(),
-        features: gpui::FontFeatures::default(),
+        features: terminal_font_features(),
         fallbacks: Some(gpui::FontFallbacks::from_fonts(fallbacks)),
         weight: gpui::FontWeight::NORMAL,
         style: gpui::FontStyle::Normal,
     }
+}
+
+/// `=>`-style operator ligatures off by default (R4): an empty feature list leaves
+/// whichever the resolved font's own default substitution is, which is what draws `=>` as
+/// one joined arrow glyph. This capture cannot say from here whether the terminal font
+/// keys that substitution on `calt` (contextual alternates) or `liga` (standard
+/// ligatures), so both are disabled - `gpui::FontFeatures::disable_ligatures()` sets only
+/// `calt`, which is not enough on its own. The one function both of this crate's
+/// `terminal_font`s call, so the font `CellMetrics::measure` measures with and the font
+/// every run paints with can never disagree on features (this module's own doc, applied to
+/// features the same way it already applies to the resolved family).
+pub(crate) fn terminal_font_features() -> gpui::FontFeatures {
+    gpui::FontFeatures(Arc::new(vec![
+        ("calt".to_owned(), 0),
+        ("liga".to_owned(), 0),
+    ]))
 }
 
 /// How many whole cells of `cell_size` fit in `available` - the pure arithmetic half of
@@ -174,5 +192,15 @@ mod tests {
     #[test]
     fn a_zero_sized_cell_fits_nothing_rather_than_dividing_by_zero() {
         assert_eq!(columns_that_fit(px(100.0), px(0.0)), 0);
+    }
+
+    // --- terminal_font_features (R4): operator ligatures off by default ----------------
+
+    #[test]
+    fn terminal_font_features_disables_calt_and_liga() {
+        let features = terminal_font_features();
+        let tags = features.tag_value_list();
+        assert!(tags.contains(&("calt".to_string(), 0)));
+        assert!(tags.contains(&("liga".to_string(), 0)));
     }
 }

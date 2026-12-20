@@ -58,7 +58,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::AppWindow;
 use crate::accessibility::reduce_motion_enabled;
 use crate::clock::{Clock, SystemClock};
-use crate::metrics::CellMetrics;
+use crate::metrics::{CellMetrics, terminal_font_features};
 use crate::model::{Model, run_columns};
 use crate::scrollback::Scrollback;
 
@@ -867,7 +867,7 @@ fn terminal_font(style: &CellStyle, family: &str) -> gpui::Font {
         .collect();
     gpui::Font {
         family: family.to_owned().into(),
-        features: gpui::FontFeatures::default(),
+        features: terminal_font_features(),
         fallbacks: Some(gpui::FontFallbacks::from_fonts(fallbacks)),
         weight: if style.bold {
             FontWeight::BOLD

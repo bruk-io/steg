@@ -12,11 +12,11 @@ use ghostty_vt::screen::{CellWide, Screen as EngineScreen};
 use ghostty_vt::style::{
     RgbColor as EngineRgb, Style as EngineStyle, StyleColor, Underline as EngineUnderline,
 };
-use ghostty_vt::terminal::{Options, Point, PointCoordinate};
+use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
-    CellStyle, Cursor, CursorShape, Page, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Size,
-    Underline, Wide,
+    CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb, Row, RowId,
+    Run, Screen, ScreenUpdate, Size, Underline, Wide,
 };
 
 use crate::error::Error;
@@ -63,26 +63,30 @@ pub struct Terminal {
     /// at least `1`), so a caller claiming `0` is always treated the same
     /// as a caller with no point at all.
     seq: u64,
-    /// The cursor [`Terminal::changes_since`] last actually reported - read
-    /// and written only there (TASK-1.153), the same scope `seq` already
-    /// has: `changes_since` is the one caller the server's own `run_tick`
-    /// ever makes per pane per tick (`crates/server/src/pane.rs`, one
-    /// pane-wide `tracked_seq`, not one per attachment, confirmed by
-    /// reading it), so there is exactly one place "did the cursor change"
-    /// needs an answer. `None` until the first call that reports anything;
-    /// invariant, kept by every arm that sets it: `seq != 0` implies this
-    /// is `Some`. [`Terminal::screen`] never touches it - it has no "last
-    /// reported" state of its own to get wrong, since it always returns
-    /// the cursor fresh and unconditionally, every time it is called (the
-    /// stale/just-armed attachment's own catch-up path in `pane.rs`), so
-    /// there is nothing here for it to consult or update.
+    /// What [`Terminal::changes_since`] last actually reported beyond the
+    /// cells themselves - the cursor (TASK-1.153) and R4's four input-mode
+    /// facts (doc-16 R105), folded into this one tracked struct rather
+    /// than a second, parallel "did anything but cells change" mechanism
+    /// beside it. Read and written only there, the same scope `seq`
+    /// already has: `changes_since` is the one caller the server's own
+    /// `run_tick` ever makes per pane per tick (`crates/server/src/
+    /// pane.rs`, one pane-wide `tracked_seq`, not one per attachment,
+    /// confirmed by reading it), so there is exactly one place "did
+    /// anything but a cell change" needs an answer. `None` until the
+    /// first call that reports anything; invariant, kept by every arm
+    /// that sets it: `seq != 0` implies this is `Some`. [`Terminal::
+    /// screen`] never touches it - it has no "last reported" state of its
+    /// own to get wrong, since it always returns every fact fresh and
+    /// unconditionally, every time it is called (the stale/just-armed
+    /// attachment's own catch-up path in `pane.rs`), so there is nothing
+    /// here for it to consult or update.
     ///
     /// This placement is an assumption about `run_tick`'s own current shape, not a fact
     /// this type enforces: if `pane.rs` ever changed so that more than one caller could
     /// call `changes_since` for the same pane in the same tick with different `seen`
     /// values, this field's own invariant would need re-checking against that new shape
     /// (the plan's own Risks section).
-    last_reported_cursor: Option<Cursor>,
+    last_reported: Option<ReportedFacts>,
     /// Every [`CommandMark`] queued since the last [`Terminal::
     /// take_command_marks`] (doc-9 R14, OSC 133; TASK-1.79). Drained by
     /// `crates/server/src/pane.rs`'s own worker thread after every
@@ -95,6 +99,20 @@ pub struct Terminal {
     /// written bytes - so nothing outside `write` needs to drain this
     /// list.
     command_marks: Vec<CommandMark>,
+}
+
+/// What [`Terminal::changes_since`] compares against on its next call to
+/// decide whether anything happened that the engine's own cell-dirty flag
+/// cannot see (TASK-1.153 for the cursor; R4, doc-16 R105 for the other
+/// four) - plain data, compared by value, with no field here doing its
+/// own I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReportedFacts {
+    cursor: Cursor,
+    mouse: Option<MouseMode>,
+    bracketed_paste: bool,
+    application_cursor_keys: bool,
+    alternate_screen: bool,
 }
 
 /// What a shell reported about a prompt-marked command, from OSC 133
@@ -156,7 +174,7 @@ impl Terminal {
             rows_scrolled_off: 0,
             epoch: 0,
             seq: 0,
-            last_reported_cursor: None,
+            last_reported: None,
             command_marks: Vec::new(),
         })
     }
@@ -231,18 +249,23 @@ impl Terminal {
         let rows = all_rows(&snapshot, &palette)?;
         let cursor = read_cursor(&snapshot)?;
         let size = self.current_size()?;
-        // R4's own four input-mode facts are not this task's own job to read (task 03,
-        // "kernel - reading the engine's own input-mode state", does that): every pane
-        // reports all four off, regardless of what its program has actually turned on,
-        // until that task replaces these placeholders with real reads.
+        // `snapshot`'s own last use was `read_cursor` above, so its borrow
+        // of `self.render` has already ended here (NLL) - these four
+        // reads only ever touch `self.engine`, but are written as the
+        // ordinary `&self` accessors since nothing below still needs
+        // `self.render` borrowed.
+        let mouse = self.mouse_mode()?;
+        let bracketed_paste = self.bracketed_paste()?;
+        let application_cursor_keys = self.application_cursor_keys()?;
+        let alternate_screen = self.alternate_screen()?;
         Ok(Screen {
             rows,
             cursor,
             size,
-            mouse: None,
-            bracketed_paste: false,
-            application_cursor_keys: false,
-            alternate_screen: false,
+            mouse,
+            bracketed_paste,
+            application_cursor_keys,
+            alternate_screen,
         })
     }
 
@@ -256,11 +279,15 @@ impl Terminal {
         Ok(Size::new(self.cols()?, self.rows()?))
     }
 
-    /// The rows that changed since `seen`, the cursor if only it changed
-    /// (position, visibility or shape - TASK-1.153: the engine's own
-    /// dirty flag tracks cell content only, so a cursor-only change is
-    /// its own, separate case, a [`ScreenUpdate::Delta`] with no rows),
-    /// or a whole screen when `seen` cannot be resumed from (AC #4, #5).
+    /// The rows that changed since `seen`, the cursor and R4's four
+    /// input-mode facts if only one or more of those changed (position,
+    /// visibility or shape for the cursor - TASK-1.153; mouse mode,
+    /// bracketed paste, application cursor keys or the alternate screen
+    /// for the other four - R4, doc-16 R105: the engine's own dirty flag
+    /// tracks cell content only, so any of these changing with no cell
+    /// change is its own, separate case, a [`ScreenUpdate::Delta`] with
+    /// no rows), or a whole screen when `seen` cannot be resumed from (AC
+    /// #4, #5).
     ///
     /// `seen` is the `seq` a previous [`ScreenUpdate::Delta`] or
     /// [`ScreenUpdate::Full`] carried; `None` for a caller that has never
@@ -278,9 +305,10 @@ impl Terminal {
     /// Calling this twice with nothing written in between returns
     /// [`ScreenUpdate::Unchanged`] the second time: the first call already
     /// consumed whatever the engine had marked dirty, and already told
-    /// this terminal's own [`Terminal::last_reported_cursor`] what it just
-    /// reported, so a cursor that has not moved since does not look like
-    /// a fresh change either. Several callers sharing one terminal must
+    /// this terminal's own `last_reported` what it just reported, so a
+    /// cursor that has not moved, and none of R4's four mode facts that
+    /// have not flipped, since does not look like a fresh change either.
+    /// Several callers sharing one terminal must
     /// not each call this expecting their own independent view -
     /// TASK-1.47 is where several attachments to one pane are built, and
     /// its job is to call this once per tick and fan the one result out,
@@ -302,16 +330,36 @@ impl Terminal {
         let dirty = snapshot.dirty().map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
         let cursor = read_cursor(&snapshot)?;
+        // `snapshot` is used again below (`dirty_rows`/`all_rows`, in
+        // whichever arm of the match on `dirty` runs), so its borrow of
+        // `self.render` is still live here - these four reads go through
+        // the free `..._of` functions on `&self.engine` directly, a
+        // disjoint field, rather than through the ordinary `&self`
+        // accessors beside `alternate_screen`, which would borrow the
+        // whole `Terminal` and conflict with that still-live loan.
+        let mouse = mouse_mode_of(&self.engine)?;
+        let bracketed_paste = bracketed_paste_of(&self.engine)?;
+        let application_cursor_keys = application_cursor_keys_of(&self.engine)?;
+        let alternate_screen = alternate_screen_of(&self.engine)?;
+        let facts = ReportedFacts {
+            cursor,
+            mouse,
+            bracketed_paste,
+            application_cursor_keys,
+            alternate_screen,
+        };
 
         let outcome = if is_current {
             match dirty {
-                // TASK-1.153: the engine's own dirty flag tracks cell
-                // content only, never the cursor (confirmed by test: a
-                // pure cursor move, DECTCEM, and DECSCUSR all leave this
-                // `Clean`) - so a cursor that has moved since the last
-                // report is its own, separate reason to answer with
-                // something, even when no cell did.
-                Dirty::Clean if Some(cursor) != self.last_reported_cursor => {
+                // TASK-1.153, extended by this task to R4's four mode
+                // facts: the engine's own dirty flag tracks cell content
+                // only, never the cursor or any of these (confirmed by
+                // test: a pure cursor move, DECTCEM, DECSCUSR, DECCKM,
+                // bracketed paste and an SGR-mouse/tracking-level change
+                // all leave this `Clean`) - so any of them changing since
+                // the last report is its own, separate reason to answer
+                // with something, even when no cell did.
+                Dirty::Clean if Some(facts) != self.last_reported => {
                     Some(Outcome::Delta(Vec::new()))
                 }
                 Dirty::Clean => None,
@@ -324,13 +372,13 @@ impl Terminal {
 
         // Every path that is about to report anything (both `Delta` arms
         // and both `Full` arms - the ordinary current-and-dirty one and
-        // the stale/foreign-caller one) reports this call's own `cursor`,
-        // so this is where "the cursor we last told someone about" is
-        // updated too - keeping the `seq != 0` implies `last_reported_
-        // cursor.is_some()` invariant (the field's own doc) regardless of
-        // which of the four reporting arms actually ran.
+        // the stale/foreign-caller one) reports this call's own `facts`,
+        // so this is where "what we last told someone about" is updated
+        // too - keeping the `seq != 0` implies `last_reported.is_some()`
+        // invariant (the field's own doc) regardless of which of the
+        // four reporting arms actually ran.
         if outcome.is_some() {
-            self.last_reported_cursor = Some(cursor);
+            self.last_reported = Some(facts);
         }
 
         snapshot.clean().map_err(Error::Engine)?;
@@ -342,12 +390,10 @@ impl Terminal {
                 ScreenUpdate::Delta {
                     rows,
                     cursor,
-                    // R4's four facts: placeholders here too, for the same reason `screen`
-                    // (above) reports them off - task 03's own job.
-                    mouse: None,
-                    bracketed_paste: false,
-                    application_cursor_keys: false,
-                    alternate_screen: false,
+                    mouse,
+                    bracketed_paste,
+                    application_cursor_keys,
+                    alternate_screen,
                     seq: self.seq,
                 }
             }
@@ -358,10 +404,10 @@ impl Terminal {
                         rows,
                         cursor,
                         size: self.current_size()?,
-                        mouse: None,
-                        bracketed_paste: false,
-                        application_cursor_keys: false,
-                        alternate_screen: false,
+                        mouse,
+                        bracketed_paste,
+                        application_cursor_keys,
+                        alternate_screen,
                     },
                     seq: self.seq,
                 }
@@ -591,13 +637,78 @@ impl Terminal {
         &self.title
     }
 
+    /// The pane's program's mouse-tracking level - which events it asked
+    /// to be told about (R4, R5; DEC private modes 1000/1002/1003) - or
+    /// `None` if it has not turned any of them on.
+    ///
+    /// Checked highest capability first - `ANY_MOUSE` (1003), then
+    /// `BUTTON_MOUSE` (1002), then `NORMAL_MOUSE` (1000) - answering the
+    /// first one that is on. More than one of these three DEC modes can
+    /// be set at once; which one wins when that happens is this task's
+    /// own judgement call about precedence, not a fact confirmed against
+    /// `ghostty-vt`'s own docs - covered by its own test
+    /// (`mouse_tracking_prefers_any_over_button_and_normal_when_more_than_one_is_set`),
+    /// never presented as settled elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report it.
+    pub fn mouse_tracking(&self) -> Result<Option<MouseTracking>, Error> {
+        mouse_tracking_of(&self.engine)
+    }
+
+    /// How a mouse report the pane's program asked for is encoded on the
+    /// wire back to it (R4, R5; DEC private modes 1005/1006/1015):
+    /// `Sgr` (1006) first, then `Urxvt` (1015), then `Utf8` (1005), else
+    /// `Normal`. The same kind of judgement call about precedence as
+    /// [`Terminal::mouse_tracking`], and the same risk - covered by its
+    /// own test (`mouse_format_prefers_sgr_over_urxvt_and_utf8_when_more_than_one_is_set`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report it.
+    pub fn mouse_format(&self) -> Result<MouseFormat, Error> {
+        mouse_format_of(&self.engine)
+    }
+
+    /// The pane's program's whole mouse-reporting mode (R4, R5): `None`
+    /// when [`Terminal::mouse_tracking`] is `None`, else both it and
+    /// [`Terminal::mouse_format`] together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report it.
+    pub fn mouse_mode(&self) -> Result<Option<MouseMode>, Error> {
+        mouse_mode_of(&self.engine)
+    }
+
+    /// Whether the pane's program has bracketed paste on (R4, R11; DEC
+    /// private mode 2004).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report it.
+    pub fn bracketed_paste(&self) -> Result<bool, Error> {
+        bracketed_paste_of(&self.engine)
+    }
+
+    /// Whether the pane's program has application cursor keys on (R4,
+    /// R10; DECCKM).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report it.
+    pub fn application_cursor_keys(&self) -> Result<bool, Error> {
+        application_cursor_keys_of(&self.engine)
+    }
+
     /// Whether the alternate screen is active (AC #2, doc-9 R16).
     ///
     /// # Errors
     ///
     /// Returns [`Error::Engine`] if the engine could not report it.
     pub fn alternate_screen(&self) -> Result<bool, Error> {
-        Ok(self.engine.active_screen().map_err(Error::Engine)? == EngineScreen::Alternate)
+        alternate_screen_of(&self.engine)
     }
 
     /// Every [`CommandMark`] queued since the last call (doc-9 R14, OSC
@@ -620,6 +731,80 @@ impl Terminal {
 enum Outcome {
     Delta(Vec<(u16, Row)>),
     Full(Vec<Row>),
+}
+
+/// [`Terminal::mouse_tracking`]'s own logic, as a free function so
+/// [`Terminal::changes_since`] can call it on `&self.engine` directly
+/// while its own render-state snapshot (`self.render`) is still
+/// borrowed, rather than through the ordinary `&self` accessor, which
+/// would borrow the whole `Terminal` and conflict with that live loan.
+/// See that accessor's own doc for what this answers and why the
+/// precedence is this task's own judgement call.
+fn mouse_tracking_of(engine: &Engine) -> Result<Option<MouseTracking>, Error> {
+    if engine.mode(EngineMode::ANY_MOUSE).map_err(Error::Engine)? {
+        Ok(Some(MouseTracking::Any))
+    } else if engine
+        .mode(EngineMode::BUTTON_MOUSE)
+        .map_err(Error::Engine)?
+    {
+        Ok(Some(MouseTracking::Button))
+    } else if engine
+        .mode(EngineMode::NORMAL_MOUSE)
+        .map_err(Error::Engine)?
+    {
+        Ok(Some(MouseTracking::Normal))
+    } else {
+        Ok(None)
+    }
+}
+
+/// [`Terminal::mouse_format`]'s own logic; see [`mouse_tracking_of`] for
+/// why this is a free function.
+fn mouse_format_of(engine: &Engine) -> Result<MouseFormat, Error> {
+    if engine.mode(EngineMode::SGR_MOUSE).map_err(Error::Engine)? {
+        Ok(MouseFormat::Sgr)
+    } else if engine
+        .mode(EngineMode::URXVT_MOUSE)
+        .map_err(Error::Engine)?
+    {
+        Ok(MouseFormat::Urxvt)
+    } else if engine.mode(EngineMode::UTF8_MOUSE).map_err(Error::Engine)? {
+        Ok(MouseFormat::Utf8)
+    } else {
+        Ok(MouseFormat::Normal)
+    }
+}
+
+/// [`Terminal::mouse_mode`]'s own logic; see [`mouse_tracking_of`] for
+/// why this is a free function.
+fn mouse_mode_of(engine: &Engine) -> Result<Option<MouseMode>, Error> {
+    let Some(tracking) = mouse_tracking_of(engine)? else {
+        return Ok(None);
+    };
+    Ok(Some(MouseMode {
+        tracking,
+        format: mouse_format_of(engine)?,
+    }))
+}
+
+/// [`Terminal::bracketed_paste`]'s own logic; see [`mouse_tracking_of`]
+/// for why this is a free function.
+fn bracketed_paste_of(engine: &Engine) -> Result<bool, Error> {
+    engine
+        .mode(EngineMode::BRACKETED_PASTE)
+        .map_err(Error::Engine)
+}
+
+/// [`Terminal::application_cursor_keys`]'s own logic; see
+/// [`mouse_tracking_of`] for why this is a free function.
+fn application_cursor_keys_of(engine: &Engine) -> Result<bool, Error> {
+    engine.mode(EngineMode::DECCKM).map_err(Error::Engine)
+}
+
+/// [`Terminal::alternate_screen`]'s own logic; see [`mouse_tracking_of`]
+/// for why this is a free function.
+fn alternate_screen_of(engine: &Engine) -> Result<bool, Error> {
+    Ok(engine.active_screen().map_err(Error::Engine)? == EngineScreen::Alternate)
 }
 
 /// Walks every row the given snapshot holds (the viewport, plus whatever
@@ -925,7 +1110,9 @@ fn uri_from_bytes(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::{Rgb, RowId, ScreenUpdate, Underline, Wide};
+    use steg_sdk::{
+        MouseFormat, MouseMode, MouseTracking, Rgb, RowId, ScreenUpdate, Underline, Wide,
+    };
 
     use super::{CommandMark, CursorShape, Terminal};
 
@@ -1956,5 +2143,242 @@ mod tests {
         // attachment) is the only correct way to serve several readers,
         // not an independent call per attachment.
         let _ = expect_full(term.changes_since(Some(seq_a)).unwrap());
+    }
+
+    // --- R4: the four input-mode facts, read from the engine (doc-16 R105) ---
+
+    #[test]
+    fn application_cursor_keys_is_reported_on_and_off() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        assert!(!term.application_cursor_keys().unwrap());
+
+        term.write(b"\x1b[?1h"); // DECCKM on
+        assert!(term.application_cursor_keys().unwrap());
+
+        term.write(b"\x1b[?1l"); // DECCKM off
+        assert!(!term.application_cursor_keys().unwrap());
+    }
+
+    #[test]
+    fn bracketed_paste_is_reported_on_and_off() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        assert!(!term.bracketed_paste().unwrap());
+
+        term.write(b"\x1b[?2004h");
+        assert!(term.bracketed_paste().unwrap());
+
+        term.write(b"\x1b[?2004l");
+        assert!(!term.bracketed_paste().unwrap());
+    }
+
+    #[test]
+    fn sgr_mouse_format_alone_leaves_tracking_off() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Normal);
+        assert_eq!(term.mouse_tracking().unwrap(), None);
+        assert_eq!(term.mouse_mode().unwrap(), None);
+
+        term.write(b"\x1b[?1006h"); // SGR mouse format, alone: no tracking-level mode set
+
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Sgr);
+        assert_eq!(
+            term.mouse_tracking().unwrap(),
+            None,
+            "the format bit alone must not turn tracking on"
+        );
+        assert_eq!(
+            term.mouse_mode().unwrap(),
+            None,
+            "mouse_mode must stay None until a tracking level is also on"
+        );
+
+        term.write(b"\x1b[?1006l");
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Normal);
+    }
+
+    #[test]
+    fn sgr_mouse_format_together_with_button_tracking_reports_both_in_mouse_mode() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+
+        term.write(b"\x1b[?1006h\x1b[?1002h"); // SGR format, button-tracking level
+
+        assert_eq!(
+            term.mouse_mode().unwrap(),
+            Some(MouseMode {
+                tracking: MouseTracking::Button,
+                format: MouseFormat::Sgr,
+            })
+        );
+
+        term.write(b"\x1b[?1006l\x1b[?1002l");
+        assert_eq!(term.mouse_mode().unwrap(), None);
+    }
+
+    #[test]
+    fn mouse_tracking_prefers_any_over_button_and_normal_when_more_than_one_is_set() {
+        // Not a fact confirmed against `ghostty-vt`'s own docs - this
+        // task's own judgement call about which tracking level should
+        // win when a program (or a careless sequence of them) leaves
+        // more than one DEC mode set at once.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+
+        // Normal (1000) and button (1002) both on: button, the higher of
+        // the two, must win.
+        term.write(b"\x1b[?1000h\x1b[?1002h");
+        assert_eq!(term.mouse_tracking().unwrap(), Some(MouseTracking::Button));
+
+        // Any-motion (1003) joins them, with the other two still set
+        // underneath it: any, the highest of the three, must win.
+        term.write(b"\x1b[?1003h");
+        assert_eq!(term.mouse_tracking().unwrap(), Some(MouseTracking::Any));
+    }
+
+    #[test]
+    fn mouse_format_prefers_sgr_over_urxvt_and_utf8_when_more_than_one_is_set() {
+        // The same kind of judgement call as the tracking-level
+        // precedence above, and the same risk.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+
+        term.write(b"\x1b[?1005h\x1b[?1015h"); // utf8 and urxvt both on
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Urxvt);
+
+        term.write(b"\x1b[?1006h"); // sgr joins them: sgr must win
+        assert_eq!(term.mouse_format().unwrap(), MouseFormat::Sgr);
+    }
+
+    #[test]
+    fn screen_reports_the_four_mode_facts_live_not_a_placeholder() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"\x1b[?1h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?1049h");
+
+        let screen = term.screen().unwrap();
+
+        assert!(screen.application_cursor_keys);
+        assert!(screen.bracketed_paste);
+        assert!(screen.alternate_screen);
+        assert_eq!(
+            screen.mouse,
+            Some(MouseMode {
+                tracking: MouseTracking::Button,
+                format: MouseFormat::Sgr,
+            })
+        );
+    }
+
+    // --- this task's own extension of TASK-1.153: a mode-only change still reaches a client ---
+
+    #[test]
+    fn a_mode_only_change_produces_a_delta_with_empty_rows_not_unchanged() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"hi");
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+
+        term.write(b"\x1b[?1h"); // DECCKM on, no cell write
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Delta {
+                rows,
+                application_cursor_keys,
+                ..
+            } => {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert!(
+                    application_cursor_keys,
+                    "the mode-only Delta should carry the new, already-on fact"
+                );
+            }
+            other @ (ScreenUpdate::Unchanged
+            | ScreenUpdate::Full { .. }
+            | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a mode-only Delta, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_mouse_mode_only_change_produces_a_delta_with_empty_rows_not_unchanged() {
+        // Separate from the DECCKM case above: mouse mode is its own
+        // fact, built from two separately-read engine modes
+        // (`mouse_mode_of`, not a single `Terminal::mode` call like the
+        // other three), so this is its own branch through the same
+        // `Dirty::Clean if Some(facts) != self.last_reported` guard, not
+        // merely a restatement of the DECCKM case.
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"hi");
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+
+        term.write(b"\x1b[?1006h\x1b[?1002h"); // SGR format, button tracking - no cell write
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Delta { rows, mouse, .. } => {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert_eq!(
+                    mouse,
+                    Some(MouseMode {
+                        tracking: MouseTracking::Button,
+                        format: MouseFormat::Sgr,
+                    })
+                );
+            }
+            other @ (ScreenUpdate::Unchanged
+            | ScreenUpdate::Full { .. }
+            | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a mouse-mode-only Delta, got {other:?}")
+            }
+        }
+    }
+
+    // The alternate screen is deliberately left out of the "mode changed, no
+    // cell changed" group above: entering or leaving it (mode 1049) redraws the
+    // whole viewport, so every DEC sequence this task tried to flip it with
+    // dirtied cells too - never reaching the `Dirty::Clean` guard on its own.
+    // Whether some other sequence could flip it with no cell changing is not
+    // checked here; this only proves the fact still reaches a client through
+    // `changes_since` by whichever path a real flip does take.
+    #[test]
+    fn changes_since_carries_the_alternate_screen_fact_when_it_flips() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"hi");
+        let (screen, seq) = expect_full(term.changes_since(None).unwrap());
+        assert!(!screen.alternate_screen);
+
+        term.write(b"\x1b[?1049h"); // enters the alternate screen
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Delta {
+                alternate_screen, ..
+            } => assert!(alternate_screen),
+            ScreenUpdate::Full { screen, .. } => assert!(screen.alternate_screen),
+            other @ (ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. }) => {
+                panic!("expected alternate_screen to be reported as on, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_only_delta_is_reported_once_then_idle_stays_silent() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"hi");
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+
+        term.write(b"\x1b[?2004h"); // bracketed paste on, no cell write
+        let ScreenUpdate::Delta { seq: new_seq, .. } = term.changes_since(Some(seq)).unwrap()
+        else {
+            panic!("expected the mode-only Delta this is built on top of");
+        };
+
+        // Nothing written since - an idle tick right after the mode-only
+        // report must still see Unchanged, not report the same, unmoved
+        // facts again.
+        assert_eq!(
+            term.changes_since(Some(new_seq)).unwrap(),
+            ScreenUpdate::Unchanged
+        );
     }
 }

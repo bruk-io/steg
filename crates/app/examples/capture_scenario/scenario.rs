@@ -80,6 +80,14 @@ pub enum Step {
     /// *after* this step would erase the line's own last character - a cell change, not a
     /// cursor-only move, and not what this step exists to show.
     Type(String),
+    /// A focus change (task 09's own addition, the "focus change" R4 already names):
+    /// `true` regains focus (activates the real window again), `false` loses it (activates
+    /// the harness's own never-shown decoy window in its place, the only way
+    /// `TestPlatform`'s one active-window slot ever moves off the real window again - there
+    /// is no public "deactivate" call on `Window` or `HeadlessAppContext` at all). Carries no
+    /// pane output to wait for and never touches the wait connection
+    /// (`sampler::run`'s own doc on this step's arm).
+    Focus(bool),
 }
 
 #[derive(Deserialize)]
@@ -92,12 +100,22 @@ struct RawFile {
 }
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
-/// `wait_ms = ...`, or `text = "..."` - exactly one of the three, never more than one and
-/// never none - `untagged` picks the matching shape by which field is present, so a scenario
-/// author's mistake (two, or neither) is a parse error naming the step, not a silently wrong
-/// one.
+/// `wait_ms = ...`, `text = "..."`, or `focus = true`/`focus = false` - exactly one of the
+/// four, never more than one and never none - `untagged` picks the matching shape by which
+/// field is present, so a scenario author's mistake (two, or neither) is a parse error naming
+/// the step, not a silently wrong one.
+///
+/// `deny_unknown_fields` on the enum itself (task 09's own addition, confirmed directly
+/// against this crate's own `toml`/`serde` versions before relying on it, not assumed from
+/// `untagged`'s own name): without it, a step naming two of the four fields at once (e.g.
+/// `key = "left"` alongside `wait_ms = 100`) silently parses as whichever variant `untagged`
+/// tries first that happens to need none of the extra ones - `Key`, here - with the other
+/// field ignored, never refused; `deny_unknown_fields` at the container level applies to
+/// every variant alike, so a step naming exactly one variant's own field(s) (e.g. `key`
+/// together with its own optional `confirm`) still parses, while one naming a field that
+/// does not belong to the variant `untagged` is trying no longer does.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RawStep {
     Key {
         key: String,
@@ -109,6 +127,9 @@ enum RawStep {
     },
     Type {
         text: String,
+    },
+    Focus {
+        focus: bool,
     },
 }
 
@@ -125,6 +146,26 @@ enum RawConfirm {
 
 /// R5's own stated default.
 const DEFAULT_INTERVAL_MS: u64 = 100;
+
+/// Converts one parsed `[[step]]` into its [`Step`] value - a pure, infallible mapping with
+/// no file or path involved, pulled out of [`Scenario::load`] so it has its own unit tests
+/// independent of reading a scenario file at all (`load`'s own path-carrying checks, such as
+/// an empty `text` step, stay in `load` itself, over the converted [`Step`]s, so their panic
+/// messages can still name the scenario's own path).
+fn step_from_raw(raw: RawStep) -> Step {
+    match raw {
+        RawStep::Key { key, confirm } => Step::Key {
+            key,
+            confirm: match confirm {
+                RawConfirm::SeqAdvances => Confirm::SeqAdvances,
+                RawConfirm::NoOutput => Confirm::NoOutput,
+            },
+        },
+        RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
+        RawStep::Type { text } => Step::Type(text),
+        RawStep::Focus { focus } => Step::Focus(focus),
+    }
+}
 
 impl Scenario {
     /// Reads and parses `name`'s own `.toml` file under `crates/app/scenarios/`, relative to
@@ -158,27 +199,15 @@ impl Scenario {
             !raw.step.is_empty(),
             "scenario {path:?} names no steps at all"
         );
-        let steps: Vec<Step> = raw
-            .step
-            .into_iter()
-            .map(|step| match step {
-                RawStep::Key { key, confirm } => Step::Key {
-                    key,
-                    confirm: match confirm {
-                        RawConfirm::SeqAdvances => Confirm::SeqAdvances,
-                        RawConfirm::NoOutput => Confirm::NoOutput,
-                    },
-                },
-                RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
-                RawStep::Type { text } => {
-                    assert!(
-                        !text.is_empty(),
-                        "scenario {path:?} names an empty `text` step"
-                    );
-                    Step::Type(text)
-                }
-            })
-            .collect();
+        let steps: Vec<Step> = raw.step.into_iter().map(step_from_raw).collect();
+        for (index, step) in steps.iter().enumerate() {
+            if let Step::Type(text) = step {
+                assert!(
+                    !text.is_empty(),
+                    "scenario {path:?}: step {index} names an empty `text` step"
+                );
+            }
+        }
         // `Confirm::NoOutput`'s own claim ("this key produces no pane output at all") is
         // checked at run time over the `Step::Wait` immediately following it (`Confirm`'s
         // own doc) - enforced here, at load time, so the sampler never has to guess whether
@@ -204,5 +233,65 @@ impl Scenario {
             interval: Duration::from_millis(interval_ms),
             steps,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RawStep, Step, step_from_raw};
+
+    /// `focus = true` parses, through [`RawStep`] and [`step_from_raw`], to the right
+    /// [`Step::Focus`] value - no file involved (task 09's own "Done when").
+    #[test]
+    fn focus_true_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("focus = true").expect("a bare `focus = true` step");
+        assert!(matches!(step_from_raw(raw), Step::Focus(true)));
+    }
+
+    /// The other direction of the same pair (R6's own "a branch... has its own test",
+    /// carried over by `.claude/rules/testing.md`): `focus = false` parses to the opposite
+    /// value, not merely to *some* [`Step::Focus`].
+    #[test]
+    fn focus_false_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("focus = false").expect("a bare `focus = false` step");
+        assert!(matches!(step_from_raw(raw), Step::Focus(false)));
+    }
+
+    /// A step naming one variant's own field *and* its own optional field (`key` together
+    /// with `confirm`, both of `RawStep::Key`'s own fields) still parses - the boundary case
+    /// `deny_unknown_fields`'s own doc comment names: this must keep working, not merely the
+    /// malformed cases below being refused, or a fix for those could silently break every
+    /// existing scenario's own `confirm = "no-output"` steps instead.
+    #[test]
+    fn a_variants_own_two_fields_together_still_parse() {
+        let raw: RawStep = toml::from_str("key = \"left\"\nconfirm = \"no-output\"\n")
+            .expect("key with its own optional confirm field should still parse");
+        assert!(matches!(raw, RawStep::Key { .. }));
+    }
+
+    /// A `[[step]]` naming two of the four variants' own fields at once (`key`, which
+    /// belongs to `RawStep::Key`, and `wait_ms`, which belongs to `RawStep::Wait`) is
+    /// refused - confirmed here, directly, rather than assumed from `untagged`'s own name:
+    /// without `deny_unknown_fields`, this silently parsed as `RawStep::Key` with `wait_ms`
+    /// simply ignored (task 09's own pull request names this finding).
+    #[test]
+    fn step_naming_two_of_the_four_fields_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("key = \"left\"\nwait_ms = 100\n");
+        assert!(
+            result.is_err(),
+            "a step naming two of the four fields should be refused, not silently parsed as \
+             one of them with the other field ignored"
+        );
+    }
+
+    /// A `[[step]]` naming none of the four fields is refused - the case `untagged` already
+    /// handled correctly before this task (confirmed directly, not merely carried forward).
+    #[test]
+    fn step_naming_none_of_the_four_fields_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("confirm = \"no-output\"\n");
+        assert!(
+            result.is_err(),
+            "a step naming none of the four fields should be refused"
+        );
     }
 }

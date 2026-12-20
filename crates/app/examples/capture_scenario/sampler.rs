@@ -73,13 +73,15 @@ impl steg_app::clock::Clock for ScenarioClock {
 
 /// The headless app, the window (both as the type-erased handle `capture_screenshot`/
 /// `dispatch_keystroke` need, and as the typed handle that reads `AppWindow`'s own state
-/// back - [`model_seq`]'s own doc), and the scenario's own clock - everything one sampled
-/// tick or one dispatched key touches. Kept separate from the wait connection (see the
-/// module doc).
+/// back - [`model_seq`]'s own doc), the never-shown decoy window a [`Step::Focus(false)`]
+/// activates in the real window's place (task 09's own addition - `main.rs`'s own module doc
+/// on why one exists at all), and the scenario's own clock - everything one sampled tick or
+/// one dispatched key touches. Kept separate from the wait connection (see the module doc).
 pub struct Drawing<'a> {
     pub cx: &'a mut HeadlessAppContext,
     pub window: AnyWindowHandle,
     pub typed_window: WindowHandle<AppWindow>,
+    pub decoy: AnyWindowHandle,
     pub clock: &'a ScenarioClock,
 }
 
@@ -426,6 +428,43 @@ pub fn run(
                     boundary = Some(tick(drawing, scenario.interval, &mut frames));
                 }
                 boundary.expect("scenario.rs refuses an empty `text` step")
+            }
+            Step::Focus(active) => {
+                // Task 09's own addition: a focus change carries no pane output at all, so
+                // unlike every other step above, this never touches the wait connection and
+                // never calls `wait::wait_for_pane_output`/`wait_for_model_seq` - there is
+                // nothing in flight on the pane to confirm, only the window's own active
+                // status, confirmed directly below instead (the same "confirm the real
+                // effect landed, never assume" discipline, carried to a window-level event
+                // that has no pane output to wait for).
+                let active = *active;
+                let target = if active {
+                    drawing.window
+                } else {
+                    drawing.decoy
+                };
+                drawing
+                    .cx
+                    .update_window(target, |_, window, _cx| window.activate_window())
+                    .expect("activate the real window or the decoy for this focus step");
+                drawing.cx.run_until_parked();
+                let now_active = drawing
+                    .cx
+                    .update_window(drawing.window, |_, window, _cx| window.is_window_active())
+                    .expect("the headless window is still open");
+                assert_eq!(
+                    now_active,
+                    active,
+                    "step {index}: activating {} never flipped the real window's own \
+                     is_window_active() to {active} - refusing to capture a still that might \
+                     not reflect this step's own effect",
+                    if active {
+                        "the real window"
+                    } else {
+                        "the decoy"
+                    }
+                );
+                tick(drawing, scenario.interval, &mut frames)
             }
         };
         write_png(out_dir, index, &boundary);

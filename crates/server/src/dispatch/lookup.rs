@@ -26,6 +26,29 @@ pub(crate) fn param_i64(request: &Request, name: &str) -> Option<i64> {
     request.params.get(name).and_then(Value::as_i64)
 }
 
+/// `request.params[name]` as a non-negative integer that fits a `u64`, if
+/// present and such a value - `None` for a negative number, a float, or
+/// one too large even for `u64` (TASK 04's own review finding).
+///
+/// Disclosed departure from the task's own wording ("an Integer-param
+/// equivalent" beside `param_bool`): the brief that set this task called
+/// these "the sdk's parameter readers", but they live here, in the
+/// server's own `dispatch/lookup.rs`, beside `param_i64` - the sdk
+/// exposes `Request`/`validate` and nothing that reads one of its
+/// parameters out by name. [`param_i64`] exists for a field that is
+/// itself signed; it cannot stand in for a `u64` field such as
+/// [`steg_sdk::RowId`]'s `epoch`/`offset`, because `serde_json::Value::
+/// as_i64` answers `None` for a JSON integer above `i64::MAX` even
+/// though it is a perfectly valid `u64` - silently losing the top half
+/// of that field's own range, rather than reading it. This reader is
+/// `Value::as_u64` for exactly that reason: it answers `None` for a
+/// negative number too, so a caller refusing `None` refuses a negative
+/// value and an out-of-`u64`-range one alike, never clamping either to
+/// `0`.
+pub(crate) fn param_u64(request: &Request, name: &str) -> Option<u64> {
+    request.params.get(name).and_then(Value::as_u64)
+}
+
 /// Whether `request.params[name]` is present at all (used for `program`,
 /// an `Argv` array, and `cwd`, a `Path` string — this task only needs to
 /// know whether either was given, not to read its value, since both
@@ -319,7 +342,7 @@ pub(crate) fn wire_position_to_index(position: i64) -> Result<usize, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{any_pane_running, wire_position_to_index};
+    use super::{any_pane_running, param_u64, wire_position_to_index};
     use steg_sdk::{ErrorCode, PaneId};
 
     #[test]
@@ -536,5 +559,65 @@ mod tests {
         let error =
             resolve_tab_str(&tree, &context, &format!("{session}/{wrong_tab}")).unwrap_err();
         assert_eq!(error.code, ErrorCode::NoSuchTarget);
+    }
+
+    // --- `param_u64` (TASK 04's own review finding) ---------------------
+
+    /// Reads a value `param_i64`'s own `as_i64` would answer `None` for -
+    /// a `u64` above `i64::MAX` - correctly, rather than losing it: the
+    /// whole reason this reader exists beside `param_i64`.
+    #[test]
+    fn param_u64_reads_a_value_above_i64_max_that_param_i64_cannot() {
+        let mut params = Map::new();
+        params.insert("offset".to_string(), json!(u64::MAX));
+        let request = Request {
+            method: "irrelevant.for.this.test".to_string(),
+            params,
+        };
+
+        assert_eq!(param_u64(&request, "offset"), Some(u64::MAX));
+        assert_eq!(
+            super::param_i64(&request, "offset"),
+            None,
+            "param_i64 must fail to read this value - otherwise this test \
+             would not be exercising param_u64's own reason to exist"
+        );
+    }
+
+    #[test]
+    fn param_u64_answers_none_for_a_negative_number() {
+        let mut params = Map::new();
+        params.insert("offset".to_string(), json!(-1));
+        let request = Request {
+            method: "irrelevant.for.this.test".to_string(),
+            params,
+        };
+
+        assert_eq!(param_u64(&request, "offset"), None);
+    }
+
+    #[test]
+    fn param_u64_answers_none_for_a_missing_or_non_integer_value() {
+        let mut params = Map::new();
+        params.insert("offset".to_string(), json!("not a number"));
+        let request = Request {
+            method: "irrelevant.for.this.test".to_string(),
+            params,
+        };
+
+        assert_eq!(param_u64(&request, "offset"), None, "wrong type");
+        assert_eq!(param_u64(&request, "missing"), None, "absent entirely");
+    }
+
+    #[test]
+    fn param_u64_reads_an_ordinary_small_value() {
+        let mut params = Map::new();
+        params.insert("offset".to_string(), json!(42_u64));
+        let request = Request {
+            method: "irrelevant.for.this.test".to_string(),
+            params,
+        };
+
+        assert_eq!(param_u64(&request, "offset"), Some(42));
     }
 }

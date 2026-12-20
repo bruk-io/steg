@@ -18,6 +18,8 @@ mod ime;
 mod keys;
 mod metrics;
 mod model;
+mod mouse;
+mod scrollback;
 mod size;
 mod startup;
 mod terminal_element;

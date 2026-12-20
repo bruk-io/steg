@@ -107,6 +107,15 @@ pub struct Attached {
     /// `{session}/{tab}` - `tab.declare-size`'s own target (TASK-1.114 §2: declaring a
     /// size targets a tab, not the pane this startup attached to).
     pub tab_target: String,
+    /// `{session}/{tab}/{pane}` - the pane this startup actually attached to, and `pane.
+    /// page`'s own target (TASK-1.115's own app-side half): unlike `tab.declare-size`,
+    /// `pane.page` has no per-connection default to fall back on here (`Context::from_
+    /// hello` only ever fills one in for a client whose own hello carried `STEG_SESSION`/
+    /// `TAB`/`PANE`, which this app's own hello never does, `Connection::send_hello`'s own
+    /// call above) - so the target has to be named explicitly, the same `attach_target`
+    /// this function already resolved for `pane.attach` itself, carried forward rather
+    /// than thrown away once attached.
+    pub pane_target: String,
 }
 
 /// Resolves the binary `ConnectOptions::binary` autostarts (TASK-1.117's plan
@@ -363,6 +372,7 @@ fn attach_over(
         stream_id: attached.stream,
         write_handle,
         tab_target,
+        pane_target: attach_target,
     })
 }
 
@@ -885,6 +895,17 @@ mod tests {
                 bracketed_paste: false,
                 application_cursor_keys: false,
                 alternate_screen: false,
+                // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
+                // this module's own attach/interrupt-race tests, same reason `size` above
+                // is arbitrary - an arbitrary but valid value keeps this fixture compiling.
+                top_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+                oldest_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
             },
         }
     }

@@ -540,6 +540,101 @@ fn pane_capture_still_answers_after_the_program_has_exited() {
     stop_server(&stop, handle);
 }
 
+/// Waits until an update on `attachment_stream` reports `alternate_screen` as
+/// `want`, whichever variant (`Full`/`Delta`) carries it.
+fn wait_for_alternate_screen(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    attachment_stream: u32,
+    want: bool,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "alternate_screen was never reported as {want}"
+        );
+        match next_update(stream, connection, attachment_stream, remaining) {
+            ScreenUpdate::Full { screen, .. } if screen.alternate_screen == want => return,
+            ScreenUpdate::Delta {
+                alternate_screen, ..
+            } if alternate_screen == want => return,
+            ScreenUpdate::Unchanged
+            | ScreenUpdate::Full { .. }
+            | ScreenUpdate::Delta { .. }
+            | ScreenUpdate::Ended { .. } => {}
+        }
+    }
+}
+
+/// Behaviour change from `main`, found by the review on pull request 133's second
+/// round: `pane.capture --scrollback` now returns nothing while a full-screen
+/// program has the alternate screen active - `render_capture`'s own `scrollback`
+/// branch (`crates/server/src/pane.rs`) calls `Terminal::page`, which refuses every
+/// request while the alternate screen is active (the kernel fix this pull request
+/// posts). On `main`, the same call silently returned the alternate screen's own
+/// content instead, mislabelled as the primary screen's scrollback - the same root
+/// confusion the kernel fix is about, reached from this call site too. Plain
+/// `pane.capture` (no flag) is unaffected: it still returns the current screen.
+#[test]
+fn pane_capture_scrollback_returns_nothing_while_the_alternate_screen_is_active() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+
+    // Push real scrollback behind the live screen first (the same shape
+    // `pane_capture_scrollback_includes_earlier_lines_only_when_asked` uses), then
+    // enter the alternate screen (mode 1049) and sit there - a real pre-excursion
+    // floor exists to be mislabelled were the old behaviour still in force.
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec![
+            "sh",
+            "-c",
+            "i=0; while [ $i -lt 40 ]; do echo \"line $i\"; i=$((i+1)); done; \
+             printf '\\033[?1049h'; cat",
+        ],
+    );
+
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    assert!(
+        !attached.snapshot.alternate_screen,
+        "the pane must start on the primary screen"
+    );
+    wait_for_alternate_screen(
+        &mut observer_stream,
+        &mut observer_connection,
+        attached.stream,
+        true,
+        Duration::from_secs(15),
+    );
+
+    let with_scrollback = capture(&mut sender_stream, &mut sender_connection, &pane, true);
+    let Response::Ok(with_scrollback) = with_scrollback else {
+        panic!("pane.capture (scrollback) failed: {with_scrollback:?}")
+    };
+    assert_eq!(
+        with_scrollback.as_str().unwrap(),
+        "",
+        "pane.capture --scrollback must return nothing while the alternate screen is \
+         active, never the alternate screen's own content mislabelled as the primary \
+         screen's scrollback"
+    );
+
+    let without_scrollback = capture(&mut sender_stream, &mut sender_connection, &pane, false);
+    assert!(
+        matches!(without_scrollback, Response::Ok(_)),
+        "plain pane.capture (no flag) must still answer normally while the alternate \
+         screen is active: {without_scrollback:?}"
+    );
+
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
 /// A pane that is fully closed (not merely ended) answers `NoSuchTarget` -
 /// the ordinary `target_pane` refusal, no mechanism of this task's own.
 #[test]

@@ -16,7 +16,7 @@
 //! Plain data: no `gpui::Window`/`Context` parameter anywhere in this file, which is what
 //! lets it be tested without a window (TASK-1.117's plan, §4).
 
-use steg_sdk::{Cursor, EndReason, Row, Screen, ScreenUpdate, Size, Wide};
+use steg_sdk::{Cursor, EndReason, MouseMode, Row, RowId, Screen, ScreenUpdate, Size, Wide};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many columns one run's own text spans: one cell per grapheme cluster it covers,
@@ -46,11 +46,20 @@ pub(crate) fn run_columns(run: &steg_sdk::Run) -> u16 {
 }
 
 /// The terminal's drawable state: a grid, its own size as the server last reported it, its
-/// rows and cursor, and the pane-wide sequence number of the last update actually applied.
+/// rows and cursor, R4's own four input-mode facts (doc-16; `Screen`'s own doc on each
+/// field), and the pane-wide sequence number of the last update actually applied. `mouse`
+/// has no reader yet - Step 10 wires it into the mouse-event decision function
+/// (`crates/app/src/mouse.rs`'s own module doc names the same task).
 pub struct Model {
     size: Size,
     grid: Vec<Row>,
     cursor: Cursor,
+    mouse: Option<MouseMode>,
+    bracketed_paste: bool,
+    application_cursor_keys: bool,
+    alternate_screen: bool,
+    top_row: RowId,
+    oldest_row: RowId,
     /// The `seq` of the last [`ScreenUpdate::Delta`] or [`ScreenUpdate::Full`] this model has
     /// applied - `0` until the first one (`crates/kernel/src/terminal.rs`'s own `tracked_seq`
     /// doc: "`0`, a value never handed out to a caller"). `ScreenUpdate::Unchanged` and
@@ -66,16 +75,23 @@ pub struct Model {
 impl Model {
     /// Builds the model from `pane.attach`'s own snapshot: its size comes straight from
     /// `screen.size` (module doc - never derived from a row's own content, which may
-    /// legitimately be blank). `pane.attach`'s own reply carries no `seq` (only a
-    /// [`ScreenUpdate`] does), so `last_seq` starts at `0`, same as a model that has not
-    /// applied anything yet - correct either way, since the first real update this model
-    /// ever applies always carries a `seq` greater than `0`.
+    /// legitimately be blank). The four R4 facts come straight from the same snapshot, the
+    /// same way. `pane.attach`'s own reply carries no `seq` (only a [`ScreenUpdate`] does),
+    /// so `last_seq` starts at `0`, same as a model that has not applied anything yet -
+    /// correct either way, since the first real update this model ever applies always
+    /// carries a `seq` greater than `0`.
     #[must_use]
     pub fn from_snapshot(screen: Screen) -> Self {
         Self {
             size: screen.size,
             grid: screen.rows,
             cursor: screen.cursor,
+            mouse: screen.mouse,
+            bracketed_paste: screen.bracketed_paste,
+            application_cursor_keys: screen.application_cursor_keys,
+            alternate_screen: screen.alternate_screen,
+            top_row: screen.top_row,
+            oldest_row: screen.oldest_row,
             last_seq: 0,
         }
     }
@@ -97,6 +113,81 @@ impl Model {
         self.cursor
     }
 
+    /// Whether the pane's program has application cursor keys (DECCKM) on, as `Screen`'s own
+    /// field last reported it (R10, R4) - what `on_key_down`'s raw key path reads in place
+    /// of Step 6's placeholder.
+    #[must_use]
+    pub fn application_cursor_keys(&self) -> bool {
+        self.application_cursor_keys
+    }
+
+    /// Whether the pane's program has bracketed paste on, as `Screen`'s own field last
+    /// reported it (R11, R4) - what `send_pasted_text`'s call site reads in place of Step
+    /// 6's placeholder.
+    #[must_use]
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// The pane's program's mouse-reporting mode, or `None` when it has not turned one on
+    /// (R4) - stored here for Step 10's mouse-event decision function; no caller yet.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until Step 10 wires mouse-event handling to it"
+        )
+    )]
+    pub fn mouse(&self) -> Option<MouseMode> {
+        self.mouse
+    }
+
+    /// Whether the alternate screen is the one currently active (R4) - stored here for Step
+    /// 10's "no scrollback to scroll into" case; no caller yet.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until Step 10 wires mouse-event handling to it"
+        )
+    )]
+    pub fn alternate_screen(&self) -> bool {
+        self.alternate_screen
+    }
+
+    /// The absolute identity of the live screen's own top row - `Screen::top_row`'s own
+    /// doc says precisely what this means and how it moves (R4; this task,
+    /// "a-terminal-to-use-every-day/15-top-row-identity").
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
+                      fetch to it"
+        )
+    )]
+    pub fn top_row(&self) -> RowId {
+        self.top_row
+    }
+
+    /// The absolute identity of the oldest row the pane still retains in the current
+    /// epoch - `Screen::oldest_row`'s own doc (R4; this task).
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until task 08's own follow-up wires scrollback's bootstrap \
+                      fetch to it"
+        )
+    )]
+    pub fn oldest_row(&self) -> RowId {
+        self.oldest_row
+    }
+
     /// The `seq` of the last update this model has applied - `0` if none yet (struct doc).
     #[must_use]
     pub fn last_seq(&self) -> u64 {
@@ -112,7 +203,15 @@ impl Model {
         match update {
             ScreenUpdate::Unchanged => {}
             ScreenUpdate::Delta {
-                rows, cursor, seq, ..
+                rows,
+                cursor,
+                mouse,
+                bracketed_paste,
+                application_cursor_keys,
+                alternate_screen,
+                top_row,
+                oldest_row,
+                seq,
             } => {
                 for (index, row) in rows {
                     if let Some(slot) = self.grid.get_mut(usize::from(index)) {
@@ -120,12 +219,24 @@ impl Model {
                     }
                 }
                 self.cursor = cursor;
+                self.mouse = mouse;
+                self.bracketed_paste = bracketed_paste;
+                self.application_cursor_keys = application_cursor_keys;
+                self.alternate_screen = alternate_screen;
+                self.top_row = top_row;
+                self.oldest_row = oldest_row;
                 self.last_seq = seq;
             }
             ScreenUpdate::Full { screen, seq } => {
                 self.size = screen.size;
                 self.grid = screen.rows;
                 self.cursor = screen.cursor;
+                self.mouse = screen.mouse;
+                self.bracketed_paste = screen.bracketed_paste;
+                self.application_cursor_keys = screen.application_cursor_keys;
+                self.alternate_screen = screen.alternate_screen;
+                self.top_row = screen.top_row;
+                self.oldest_row = screen.oldest_row;
                 self.last_seq = seq;
             }
             // A no-op, by design, not a placeholder (TASK-1.129): "ended"
@@ -157,7 +268,7 @@ pub(crate) fn describe_end(reason: EndReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::{CellStyle, CursorShape, Run, Size, Underline};
+    use steg_sdk::{CellStyle, CursorShape, MouseFormat, MouseTracking, Run, Size, Underline};
 
     use super::*;
 
@@ -252,7 +363,177 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            // This task's own two row identities ("a-terminal-to-use-every-day/
+            // 15-top-row-identity"): a placeholder, the same way the four mode facts
+            // above are off by default - `snapshot_with_row_ids`, below, is for the
+            // tests that are about these two fields themselves.
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
         }
+    }
+
+    /// A mouse mode distinct from `None`, for the R4 mode-fact tests below - the exact
+    /// value doesn't matter to this module, only that it round-trips.
+    fn mouse_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Button,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    /// Two row ids distinct from each other and from `snapshot_with_size`'s own
+    /// placeholder - what the top_row/oldest_row tests below build from, the same reason
+    /// `mouse_mode`, above, exists for the mode facts.
+    fn top_and_oldest_row() -> (RowId, RowId) {
+        (
+            RowId {
+                epoch: 2,
+                offset: 9,
+            },
+            RowId {
+                epoch: 2,
+                offset: 3,
+            },
+        )
+    }
+
+    /// `snapshot_with_size` with all four R4 mode facts on, instead of the off default every
+    /// other test in this module wants, and both row ids set to `top_and_oldest_row`'s own
+    /// distinct values instead of the placeholder - what the mode-fact and row-id tests
+    /// below build from.
+    fn snapshot_with_modes_on(rows: Vec<Row>, size: Size) -> Screen {
+        let (top_row, oldest_row) = top_and_oldest_row();
+        Screen {
+            mouse: Some(mouse_mode()),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            top_row,
+            oldest_row,
+            ..snapshot_with_size(rows, size)
+        }
+    }
+
+    #[test]
+    fn from_snapshot_reads_the_four_mode_facts_from_the_snapshot() {
+        let model = Model::from_snapshot(snapshot_with_modes_on(
+            vec![row(vec![narrow_run("aaaaa")])],
+            Size::new(5, 1),
+        ));
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+        let (top_row, oldest_row) = top_and_oldest_row();
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
+    }
+
+    #[test]
+    fn from_snapshot_reads_the_four_mode_facts_off_when_the_snapshot_says_so() {
+        let model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        assert_eq!(model.mouse(), None);
+        assert!(!model.bracketed_paste());
+        assert!(!model.application_cursor_keys());
+        assert!(!model.alternate_screen());
+        assert_eq!(
+            model.top_row(),
+            RowId {
+                epoch: 0,
+                offset: 0
+            }
+        );
+        assert_eq!(
+            model.oldest_row(),
+            RowId {
+                epoch: 0,
+                offset: 0
+            }
+        );
+    }
+
+    /// A `Delta` with no rows at all - a mode flipping with no cell content changed under
+    /// it (`ScreenUpdate::Delta`'s own doc: "a mode can flip with no cell changing under
+    /// it") - still updates every mode fact, the same unconditional way it already updates
+    /// the cursor (`a_delta_with_no_rows_still_moves_the_cursor`, above).
+    #[test]
+    fn a_delta_with_no_rows_still_changes_the_mode_facts() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        let (top_row, oldest_row) = top_and_oldest_row();
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: cursor(),
+            mouse: Some(mouse_mode()),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            top_row,
+            oldest_row,
+            seq: 1,
+        });
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
+    }
+
+    /// A `Delta` that reports the same mode facts the model already holds leaves them
+    /// exactly as they were - guards against a future change that resets a field instead
+    /// of assigning the value a `Delta` actually carries.
+    #[test]
+    fn a_delta_that_repeats_the_same_mode_facts_leaves_them_unchanged() {
+        let mut model = Model::from_snapshot(snapshot_with_modes_on(
+            vec![row(vec![narrow_run("aaaaa")])],
+            Size::new(5, 1),
+        ));
+        let (top_row, oldest_row) = top_and_oldest_row();
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: cursor(),
+            mouse: Some(mouse_mode()),
+            bracketed_paste: true,
+            application_cursor_keys: true,
+            alternate_screen: true,
+            top_row,
+            oldest_row,
+            seq: 1,
+        });
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
+    }
+
+    /// A `Full` resync replaces every mode fact with its own screen's values, the same way
+    /// it replaces the grid and the size (`a_full_update_replaces_the_whole_grid_and_its_
+    /// own_reported_size`, below) - proved from a model that starts with every mode off, so
+    /// a resync that leaves them untouched would still pass the simpler per-field
+    /// assertions above; starting "off" and resyncing to "on" is what actually proves the
+    /// `Full` arm writes them, not merely that it leaves an already-matching default alone.
+    #[test]
+    fn a_full_update_replaces_the_mode_facts_too() {
+        let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
+        model.apply(ScreenUpdate::Full {
+            screen: snapshot_with_modes_on(vec![row(vec![narrow_run("aaaaa")])], Size::new(5, 1)),
+            seq: 7,
+        });
+        assert_eq!(model.mouse(), Some(mouse_mode()));
+        assert!(model.bracketed_paste());
+        assert!(model.application_cursor_keys());
+        assert!(model.alternate_screen());
+        let (top_row, oldest_row) = top_and_oldest_row();
+        assert_eq!(model.top_row(), top_row);
+        assert_eq!(model.oldest_row(), oldest_row);
     }
 
     #[test]
@@ -318,6 +599,14 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
             seq: 1,
         });
         assert_eq!(model.rows()[0], row(vec![narrow_run("aaaaa")]));
@@ -349,6 +638,14 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
             seq: 1,
         });
         assert_eq!(model.cursor(), moved);
@@ -408,6 +705,14 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
             seq: 5,
         });
         assert_eq!(model.last_seq(), 5);
@@ -433,6 +738,14 @@ mod tests {
             bracketed_paste: false,
             application_cursor_keys: false,
             alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
             seq: 3,
         });
         model.apply(ScreenUpdate::Unchanged);

@@ -26,7 +26,7 @@ pub(crate) use event::{Filter, resolve_filter, tree_snapshot};
 pub(crate) use kernel_error::map_kernel_error;
 pub(crate) use lookup::{
     any_pane_running, find_tab, pane_mut, panes_in_close_scope, param_bool, param_i64,
-    param_present, param_str, resolve_pane_str, resolve_tab_str, tab_mut, tab_position,
+    param_present, param_str, param_u64, resolve_pane_str, resolve_tab_str, tab_mut, tab_position,
     target_pane, target_session, target_tab, wire_position_to_index,
 };
 pub use outcome::Outcome;

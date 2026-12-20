@@ -1845,7 +1845,11 @@ mod tests {
              colour"
         );
 
-        for plan in [CursorPaint::Steady, CursorPaint::Underline, CursorPaint::Bar] {
+        for plan in [
+            CursorPaint::Steady,
+            CursorPaint::Underline,
+            CursorPaint::Bar,
+        ] {
             assert_eq!(
                 cursor_paint_colour(plan, session, hollow),
                 session,

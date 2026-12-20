@@ -452,8 +452,7 @@ mod tests {
     // bottom of the real viewport - the bug the review named. ---------------------------
 
     #[test]
-    fn visible_rows_caps_a_captured_events_own_row_clamp_to_what_the_viewport_actually_shows()
-     {
+    fn visible_rows_caps_a_captured_events_own_row_clamp_to_what_the_viewport_actually_shows() {
         let metrics = CellMetrics {
             cell_width: px(8.0),
             line_height: px(10.0),

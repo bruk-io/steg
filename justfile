@@ -380,6 +380,15 @@ capture-scenario name: zig-deps-seeded
         echo "error   capture-scenario: this run's own throwaway server never started within 10s" >&2
         exit 1
     fi
+    # A settle margin, not part of the scripted timeline's own bounded wait (R6 - that
+    # mechanism is `wait.rs`'s own, inside the example): found while building this task,
+    # against the real server, that a server which has only just started answering its very
+    # first probe can still be settling for a short real interval afterwards (a resize still
+    # catching up), which the scripted timeline's own first key then races against. This is
+    # the recipe giving a freshly-started process of its own a moment to settle before
+    # anything depends on it, the same kind of margin `capture-gallery`'s own window-polling
+    # loop already takes between attempts.
+    sleep 0.5
     {{quiet}} "capture-scenario ({{name}})" -- cargo run --example capture_scenario -p steg-app -- "{{name}}"
 
 # which crates this change affects: all, none, or the -p flags `just test` passes to cargo

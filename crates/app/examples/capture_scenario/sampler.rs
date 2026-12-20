@@ -78,13 +78,35 @@ pub struct Drawing<'a> {
     pub clock: &'a ScenarioClock,
 }
 
+/// How many extra, short real passes [`tick`] gives `AppWindow`'s own reader thread after
+/// its first `run_until_parked` - see that function's own doc for why.
+const SETTLE_PASSES: u32 = 5;
+const SETTLE_PAUSE: Duration = Duration::from_millis(20);
+
 /// One tick: advances both clocks in lockstep, lets gpui's own executor run (draining the
 /// now-due fade-wake timer, and any already-arrived pane update `AppWindow`'s own reader
 /// thread has delivered), and captures a frame.
+///
+/// `wait::wait_for_pane_output` only ever proves that *this harness's own* connection has
+/// received the pane's real output (R6) - `AppWindow`'s own connection is a separate real OS
+/// thread, reading a different socket, and nothing here can observe whether it has applied
+/// that same update to its own model yet (R11 forbids adding an accessor that would). A
+/// single `run_until_parked` call drains whatever that thread has *already* delivered by the
+/// moment this runs, nothing more - found directly, as a step whose still silently failed to
+/// reflect its own key despite this harness's own wait already having seen the real event.
+/// The bounded, fixed number of short real passes below is what actually closes that gap: a
+/// real OS thread genuinely needs some wall-clock time to run on a loaded machine, and this
+/// gives it some, deterministically the same amount on every call - it does not change *how
+/// many* ticks this scenario takes (R2's own frame-count determinism), only how long each one
+/// is allowed to take in real time, which this scenario's own clock values never read.
 fn tick(drawing: &mut Drawing<'_>, interval: Duration, frames: &mut Vec<RgbaImage>) -> RgbaImage {
     drawing.clock.advance(interval);
     drawing.cx.advance_clock(interval);
     drawing.cx.run_until_parked();
+    for _ in 0..SETTLE_PASSES {
+        std::thread::sleep(SETTLE_PAUSE);
+        drawing.cx.run_until_parked();
+    }
     let frame = drawing
         .cx
         .capture_screenshot(drawing.window)

@@ -50,10 +50,19 @@ fn cursor_of(update: &ScreenUpdate) -> Option<Cursor> {
     }
 }
 
-/// Discards every frame for `wanted_stream` already decoded or already readable without
-/// blocking, updating `last_cursor` from whichever of them carries one - called right
-/// before dispatching a key, so the *next* call to [`wait_for_pane_output`] compares
-/// against the cursor this pane was already at, not a stale value from several steps ago.
+/// How long this must see *nothing* arrive before it trusts that the backlog is really
+/// drained - longer than one read's own short timeout, deliberately: a single quiet read is
+/// not enough to tell "nothing more is coming" apart from "the next already-in-flight frame
+/// just has not reached this socket yet" (found exactly this way: a single-millisecond quiet
+/// read let this function return early, mid-backlog, leaving `last_cursor` stale for the
+/// wait right after it to wrongly resolve on).
+const QUIET_WINDOW: Duration = Duration::from_millis(50);
+
+/// Discards every frame for `wanted_stream` arriving over a quiet window of real time
+/// ([`QUIET_WINDOW`]), updating `last_cursor` from whichever of them carries one - called
+/// right before dispatching a key, so the *next* call to [`wait_for_pane_output`] compares
+/// against the cursor this pane was already at, not a stale value from several steps ago, or
+/// from a backlog this call quit draining too early.
 ///
 /// Bounded for the same reason every wait in this module is (R3): a pane producing output
 /// faster than this drains it would otherwise loop here without end; one second is generous
@@ -64,7 +73,8 @@ pub fn drain_pending(
     wanted_stream: u32,
     last_cursor: &mut Option<Cursor>,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let overall_deadline = Instant::now() + Duration::from_secs(1);
+    let mut quiet_since = Instant::now();
     loop {
         match connection.poll() {
             Some(Incoming::StreamControl {
@@ -76,30 +86,37 @@ pub fn drain_pending(
                 if let Some(cursor) = cursor_of(&update) {
                     *last_cursor = Some(cursor);
                 }
+                quiet_since = Instant::now();
                 continue;
             }
-            Some(_) => continue,
+            Some(_) => {
+                quiet_since = Instant::now();
+                continue;
+            }
             None => {}
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if quiet_since.elapsed() >= QUIET_WINDOW {
+            return;
+        }
+        let overall_remaining = overall_deadline.saturating_duration_since(Instant::now());
+        if overall_remaining.is_zero() {
             return;
         }
         stream
-            .set_read_timeout(Some(remaining.min(Duration::from_millis(1))))
+            .set_read_timeout(Some(overall_remaining.min(Duration::from_millis(5))))
             .expect("set a read timeout");
         let mut buf = [0_u8; 65536];
         match stream.read(&mut buf) {
             Ok(0) => return,
-            Ok(n) => connection.receive(&buf[..n]),
+            Ok(n) => {
+                connection.receive(&buf[..n]);
+                quiet_since = Instant::now();
+            }
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return;
-            }
+                ) => {}
             Err(error) => panic!("reading from the server while draining pending output: {error}"),
         }
     }

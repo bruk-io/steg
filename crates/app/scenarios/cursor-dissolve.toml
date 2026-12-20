@@ -1,0 +1,88 @@
+# Task 07's own scenario (R2, R7): a scripted timeline through a full cursor-dissolve
+# cycle - idle cycles with nothing sent (whole, partly dissolved, most dissolved, and
+# re-formed), a key press (what the cursor does on input), a loss and regain of focus, and
+# the cursor resting over a character. This is R7's second half - task 06's own
+# `echoed-keys.toml` proved pull request 99; this one proves pull request 101.
+#
+# `program`: the exact technique task 09's own `focus-change-dissolve.toml` fixture
+# confirmed opens `blink_requested` (`cursor.blinking` on the model,
+# `crates/app/src/model.rs`): DECSCUSR, "set cursor style", parameter `1` ("blinking
+# block") - without it, `should_show_cursor_fade`'s own gate never opens and the cursor is
+# drawn as the plain, steady block this scenario is not about. No program this repository
+# already runs as a scenario's pane sends this on its own. `echoctl` is turned off for the
+# same reason every other scenario here turns it off: a lone ESC byte would otherwise echo
+# back as the two visible characters "^[" instead of the real byte, corrupting the control
+# sequence before the terminal engine ever parses it.
+program = ["sh", "-c", "stty -echoctl; printf '\\e[1 q'; exec cat"]
+
+# A fixed one-character line - the same mechanism `echoed-keys.toml` and
+# `focus-change-dissolve.toml` already use: real pane output the harness waits on, bounded,
+# which also gives `sh -c` real time to actually run `stty` and `printf` and exec into
+# `cat` before the first idle wait below ever starts sampling. This same `x` is also this
+# scenario's own "character under the cursor" later: a `left` key press moves the cursor
+# back onto it.
+#
+# Every wait below is chosen against the dissolve's own numbers (`MOTION_CURSOR_FADE_
+# SHADED_DISSOLVE`, `crates/ui/src/foundations/generated.rs`: `cycle` 1400ms, `phase_whole`
+# 0.43, an all-six-pieces-empty window from roughly 0.61 to 0.82 of the cycle) and
+# confirmed directly against the stills this scenario actually produces (a calibration
+# sweep of plain 100ms waits, read back with a pixel count over the cursor's own cell), not
+# computed and trusted blind: the cycle is seen to restart at whole shortly after the
+# harness's own attach (the window's first paint while focused), rather than at this
+# scenario's own clock zero.
+[[step]]
+text = "x"
+
+# Idle cycle, still 1 - whole: well inside the cycle's own `phase_whole` plateau.
+[[step]]
+wait_ms = 100
+
+# Idle cycle, still 2 - partly dissolved: some of the cursor's six pieces whole, others
+# already shaded or gone.
+[[step]]
+wait_ms = 500
+
+# Idle cycle, still 3 - most dissolved: inside the cycle's own all-six-pieces-empty
+# window - nothing painted for the cursor at all.
+[[step]]
+wait_ms = 300
+
+# Idle cycle, still 4 - re-formed: past the cycle's own 1400ms length, wrapped into the
+# next lap and whole again - closing the cycle this task's own "Done when" asks for.
+[[step]]
+wait_ms = 500
+
+# The key press (R7's own "what the cursor does on input"): `left` moves the cursor back
+# onto the typed `x` - this scenario's own "cursor resting over a character" - and, like
+# every key press, shows the cursor whole at once regardless of where the dissolve was
+# (`CursorFadeState::show_whole`), confirmed by this step's own still.
+[[step]]
+key = "left"
+
+# Deep into the next cycle's own all-empty window again, now over the `x`: nothing is
+# painted for the cursor at all, so the character shows through in its own colour,
+# completely unobstructed - the clearest possible still for judging it.
+[[step]]
+wait_ms = 1000
+
+# The focus loss (R7's own "a loss... of focus"): the gate closes at once regardless of
+# phase - `paint_cursor`'s plain `window.is_window_active()` read - and the cursor over
+# the character is drawn as a plain, steady block instead, with no glyph reveal at all
+# (only the fade's own painting ever uncovers what is underneath).
+[[step]]
+focus = false
+
+[[step]]
+wait_ms = 300
+
+# The focus regain (R7's own "...and regain of focus"): the next paint restarts the cycle
+# from whole, over the same character, never resuming wherever focus loss left it
+# (decided by the orchestrator against the engineer's own "stops, whole, when the window
+# loses focus" - regaining focus never resumes a frozen mid-fade phase).
+[[step]]
+focus = true
+
+# The dissolve resumes and reaches its own all-empty window again, over the character -
+# proving focus loss and regain did not just happen once by coincidence.
+[[step]]
+wait_ms = 1000

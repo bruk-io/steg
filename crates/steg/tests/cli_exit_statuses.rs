@@ -238,9 +238,9 @@ fn a_real_round_trip_through_an_autostarted_server_prints_json_unchanged() {
 
 /// AC #3's own built-in contrast: the identical successful call, without
 /// `--json`, prints nothing - true here only because the list is empty
-/// (zero records, `Returns::Records`, renders as zero lines): once
-/// TASK-1.120's own renderer exists, a *non-empty* `session list` prints
-/// a real tab-separated line, so this is the degenerate case, not a
+/// (zero records, `Returns::Records`, renders as zero lines): a
+/// *non-empty* `session list` prints a real, readable table instead
+/// (task `03-table-renderer`, R1), so this is the degenerate case, not a
 /// demonstration that plain-text rendering does nothing in general -
 /// `cli_output_formats.rs`'s own tests are that proof. Extended below to
 /// say so for real, rather than leaving a reader to assume general
@@ -264,11 +264,13 @@ fn without_json_a_successful_command_prints_nothing_on_stdout() {
     );
     assert!(stderr_of(&output).is_empty());
 
-    // The non-empty case, so this test still earns its own name once
-    // TASK-1.120's renderer exists: a session really does print a real
-    // line, built from the same `--json` reply's own fields, in the
-    // description's own declared order (`session_fields()`,
-    // `crates/sdk/src/description/methods/session.rs`).
+    // The non-empty case, so this test still earns its own name: a
+    // session really does print a real table row, built from the same
+    // `--json` reply's own fields, in the description's own declared
+    // order (`session_fields()`,
+    // `crates/sdk/src/description/methods/session.rs` - unchanged by
+    // `display_order`, R5, since `label` is already `session_fields`'s
+    // own second field).
     let created = run_steg(
         &["session", "new", "--label", "plain-contrast", "--json"],
         &socket,
@@ -304,17 +306,44 @@ fn without_json_a_successful_command_prints_nothing_on_stdout() {
         "stderr: {}",
         stderr_of(&listed_plain)
     );
-    let field_text = |name: &str| match created_value.get(name) {
-        None | Some(serde_json::Value::Null) => String::new(),
+    // Task `03-table-renderer` (R1): `session list`'s plain form is now
+    // a readable, aligned table, not the old tab-separated row this test
+    // used to assert - built independently of `output.rs` (the same way
+    // `cli_output_formats.rs::expected_table` is), never by calling the
+    // renderer under test. One record, so each column's width is simply
+    // the wider of its header and this one row's own cell.
+    let field_names = ["id", "label", "position", "colour", "current_tab"];
+    let cell_text = |name: &str| match created_value.get(name) {
+        None | Some(serde_json::Value::Null) => "-".to_owned(),
+        Some(serde_json::Value::Bool(flag)) => (if *flag { "yes" } else { "no" }).to_owned(),
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(other) => other.to_string(),
     };
-    let expected_row = ["id", "label", "position", "colour", "current_tab"]
+    let header: Vec<String> = field_names.iter().map(|name| name.to_uppercase()).collect();
+    let cells: Vec<String> = field_names.iter().map(|name| cell_text(name)).collect();
+    let widths: Vec<usize> = header
         .iter()
-        .map(|name| field_text(name))
-        .collect::<Vec<_>>()
-        .join("\t");
-    assert_eq!(stdout_of(&listed_plain), format!("{expected_row}\n"));
+        .zip(cells.iter())
+        .map(|(head, cell)| head.chars().count().max(cell.chars().count()))
+        .collect();
+
+    let row = |values: &[String]| -> String {
+        let mut text = String::new();
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                text.push_str("  ");
+            }
+            text.push_str(value);
+            if index + 1 < values.len() {
+                let pad = widths[index].saturating_sub(value.chars().count());
+                text.push_str(&" ".repeat(pad));
+            }
+        }
+        text.push('\n');
+        text
+    };
+    let expected = row(&header) + &row(&cells);
+    assert_eq!(stdout_of(&listed_plain), expected);
 }
 
 /// `--json` is never read as "also formats errors as JSON": an error

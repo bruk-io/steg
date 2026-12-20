@@ -49,8 +49,8 @@ pub use record::{
     TabTree, TreeSnapshot, WaitResult,
 };
 pub use screen::{
-    CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode, MouseTracking, Page,
-    PaneAttached, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
+    CellStyle, Cursor, CursorShape, EndReason, MAX_PAGE_ROWS, MouseFormat, MouseMode,
+    MouseTracking, Page, PaneAttached, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
 };
 pub use setting::{Setting, settings};
 pub use status::Status;

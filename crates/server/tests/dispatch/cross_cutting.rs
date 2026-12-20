@@ -85,23 +85,10 @@ fn every_not_yet_scenario_answers_not_implemented_yet_and_changes_nothing() {
             vec![("direction", json!("right")), ("by", json!(1))],
             "Tab::size",
         ),
-        // TASK-1.115 (this intent's own task 02) describes `pane.page` so `just check` can
-        // pass on its own branch, with no handler of its own yet - this intent's own task 04
-        // ("server - pane.page's worker-thread half") replaces this arm with a real one, the
-        // same way `pane.capture`'s and `server.show`/`server.start`'s own comments above
-        // record having done.
-        (
-            "pane.page",
-            vec![
-                ("epoch", json!(1)),
-                ("offset", json!(1)),
-                ("rows", json!(1)),
-            ],
-            "task 04",
-        ),
-        // `pane.capture` is a real `dispatch` arm now (a sibling task) -
-        // not in this list any more. `pane.wait` stays: it is intercepted
-        // in `connection.rs` (TASK-1.140), never reached through `dispatch`
+        // `pane.capture` and `pane.page` are real `dispatch` arms now
+        // (TASK-1.139, and this intent's own task 04) - neither in this
+        // list any more. `pane.wait` stays: it is intercepted in
+        // `connection.rs` (TASK-1.140), never reached through `dispatch`
         // in the real system, the same reason `pane.attach`/`pane.detach`/
         // `tab.declare-size`/`server.stop` are not real `dispatch` arms
         // either.

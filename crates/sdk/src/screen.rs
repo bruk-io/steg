@@ -366,6 +366,39 @@ pub enum ScreenUpdate {
     },
 }
 
+/// The most rows a `pane.page` *request* may ask for (this task's own
+/// review finding: an earlier cut left `rows` unbounded on the wire).
+/// This is a request-size limit, not what keeps a reply under the wire's
+/// frame cap - a [`Page`]'s rows are the same `Vec<Run>` shape [`Screen`]
+/// carries, a full [`CellStyle`] per run, not `pane.capture`'s plain
+/// text, and nothing bounds a pane's own width (a client can declare a
+/// tab up to `u16::MAX` columns wide, `tab.declare-size`), so even a
+/// request within this bound can still build a reply over the cap. The
+/// byte budget a reply is actually trimmed to before it is sent
+/// (`PAGE_REPLY_BUDGET`, `crates/server/src/runtime/input.rs`) is what
+/// guarantees that; this constant only keeps one request from asking for
+/// an unreasonable row count in the first place, the same way a bound
+/// elsewhere in this API keeps a request sane without being the thing
+/// that proves a reply fits.
+///
+/// Arithmetic, for why 128 specifically: one run, with every `CellStyle`
+/// field populated (`fg` and `bg` both `Some`, every boolean `true`,
+/// `underline_colour` `Some`, and a multi-codepoint grapheme cluster
+/// such as a four-person family emoji in `text`) serialises, as plain
+/// JSON, to 322 bytes (measured, and confirmed independently on this
+/// pull request's own re-review). At `MAX_PAGE_ROWS` (128) rows, that
+/// worst case crosses [`crate::MAX_PAYLOAD`] at about 203 columns
+/// (`8_388_603 / 128 / 322 ≈ 203.7`) - which is exactly the scenario
+/// `PAGE_REPLY_BUDGET`'s own trim exists to catch, not a case this
+/// constant closes on its own. 128 is the smallest round number at or
+/// above the largest `rows` this crate's own functional tests already
+/// ask for (100), which is the actual reason for the number: a client
+/// asking for noticeably more than a screenful of scrollback at once is
+/// better served by asking again than by one request trying to carry an
+/// unbounded amount, however that request's own reply then gets kept
+/// under the cap.
+pub const MAX_PAGE_ROWS: u16 = 128;
+
 /// A page of rows fetched by absolute identity (AC #2, #3; decision-2
 /// section 3's "a page request says which rows it wants and the answer
 /// says which rows it got").
@@ -377,6 +410,20 @@ pub struct Page {
     /// an epoch that has since ended - never a short page padded with
     /// substitutes, and never an error: asking for rows that are gone
     /// answers that they are gone.
+    ///
+    /// A page that is *not* empty can still hold fewer rows than were
+    /// asked for, while more exist right after the last one returned
+    /// (this task's own re-review finding): the server trims a reply
+    /// that would otherwise be too large to send over the wire,
+    /// dropping rows from the end furthest from the row asked to start
+    /// at, so what is kept is always a contiguous run beginning there,
+    /// never a hole in the middle and never the wrong end. Only an
+    /// empty page means nothing is there; a short, non-empty one means
+    /// "ask again". To continue, take the last row actually returned -
+    /// its own [`RowId`] is right there, carried alongside it - and ask
+    /// again from the same `epoch` at `offset + 1`; keep doing that
+    /// until a reply comes back empty, which is the only signal that
+    /// there is truly nothing more.
     pub rows: Vec<(RowId, Row)>,
 }
 

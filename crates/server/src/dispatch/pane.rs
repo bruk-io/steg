@@ -50,11 +50,7 @@ pub(super) fn dispatch(
         "swap" => swap(tree, context, request),
         "send" => send(tree, context, request),
         "capture" => capture(tree, context, request),
-        "page" => Err(not_implemented_yet(
-            "this intent's own task 04, \"server - pane.page's worker-thread half\" - \
-             Terminal::page needs a PaneHandle this function's signature can't reach, the same \
-             reason capture's own doc gives for pane.capture before TASK-1.75",
-        )),
+        "page" => page(tree, context, request),
         _ => unreachable!("HANDLED names every verb this match covers"),
     }
 }
@@ -393,6 +389,17 @@ fn send(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, Ap
 /// through `Runtime` for its real effect" status `pane.attach`/`pane.
 /// detach`/`tab.declare-size` already have.
 fn capture(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
+    target_pane(tree, context, request)?;
+    Ok(Outcome::Nothing)
+}
+
+/// `pane.page`'s pure, I/O-free half (this intent's own task 04): resolves
+/// the target, nothing else - the real read needs a `PaneHandle` this
+/// function's signature can't reach, the same structural reason
+/// [`capture`]'s own doc gives above. Its own `Outcome::Nothing` is
+/// discarded by `Runtime::page_and_dispatch`
+/// (`crates/server/src/runtime/input.rs`), exactly as `capture`'s is.
+fn page(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     target_pane(tree, context, request)?;
     Ok(Outcome::Nothing)
 }

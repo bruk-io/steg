@@ -375,11 +375,14 @@ impl ProgramLauncher for RealLauncher {
             });
 
         let foreground_pgid: Box<dyn Fn() -> Option<i32> + Send> = Box::new(move || {
+            // `libc::pid_t` is `i32` on this build, so this is already
+            // `Option<i32>` with no conversion to make - `clippy::
+            // unnecessary_cast` (`-D warnings`) catches it directly if
+            // written as `.map(|pid| pid as i32)` instead.
             master
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .process_group_leader()
-                .map(|pid| pid as i32)
         });
 
         Ok(SpawnedProgram {

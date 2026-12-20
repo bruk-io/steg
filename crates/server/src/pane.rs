@@ -227,27 +227,29 @@ impl RunGate {
         state.generation
     }
 
-    /// Whether the current run still has a foreground job (`closing-an-
-    /// idle-pane/01`, area of concern C2): `false` only when a run is
-    /// recorded, its own foreground-process-group reader is recorded
-    /// too, and the reader's current answer is still that run's own pid
-    /// - a shell pane back at its own prompt, which owns the pty's
-    /// foreground process group itself. `true` for everything else,
-    /// including no current run and an unreadable foreground group
-    /// (`None` either way): the conservative read, so an unreadable
-    /// foreground group is treated as "something is running," never as
-    /// idle. [`RunGate::signal_if_alive`]'s own shape: lock, read, done -
-    /// but, unlike that one, calling `foreground_pgid()` here *does* do
-    /// I/O under this lock (a `tcgetpgrp` through `pty::RealLauncher`'s
-    /// own `Mutex`-guarded `master`), cheap and never blocking on
-    /// anything else this lock could ever be held across. Lock order is
-    /// always this `RunGate`'s own `state` first, then `master`'s - the
-    /// only other taker of `master`'s lock is `resize`, which never
-    /// takes any lock of its own in turn, so there is no cycle.
-    /// `close_and_dispatch` (`closing-an-idle-pane/02`) calls this while
-    /// already holding `Runtime`'s own state lock, so the chain is
-    /// `Runtime`'s lock → this one → `master`'s, each acquired and
-    /// dropped in turn, never nested the other way.
+    /// Whether the current run still has a foreground job
+    /// (`closing-an-idle-pane/01`, area of concern C2): `false` only
+    /// when a run is recorded, its own foreground-process-group reader
+    /// is recorded too, and the reader's current answer is still that
+    /// run's own pid (a shell pane back at its own prompt, which owns
+    /// the pty's foreground process group itself). `true` for
+    /// everything else, including no current run and an unreadable
+    /// foreground group (`None` either way): the conservative read, so
+    /// an unreadable foreground group is treated as "something is
+    /// running," never as idle.
+    ///
+    /// [`RunGate::signal_if_alive`]'s own shape: lock, read, done. But,
+    /// unlike that one, calling `foreground_pgid()` here does do I/O
+    /// under this lock (a `tcgetpgrp` through `pty::RealLauncher`'s own
+    /// `Mutex`-guarded `master`), cheap and never blocking on anything
+    /// else this lock could ever be held across. Lock order is always
+    /// this `RunGate`'s own `state` first, then `master`'s; the only
+    /// other taker of `master`'s lock is `resize`, which never takes
+    /// any lock of its own in turn, so there is no cycle.
+    /// `close_and_dispatch` (`closing-an-idle-pane/02`) calls this
+    /// while already holding `Runtime`'s own state lock, so the chain
+    /// is always `Runtime`'s lock, then this one, then `master`'s,
+    /// each acquired and dropped in turn, never nested the other way.
     fn has_foreground_job(&self) -> bool {
         let state = self.lock();
         let (Some(pid), Some(foreground_pgid)) = (state.pid, &state.foreground_pgid) else {

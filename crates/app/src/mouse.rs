@@ -39,27 +39,15 @@
 //! deliberately left-open case, not an oversight - see the task's own pull request for the
 //! note.
 
-// `cargo clippy --workspace --all-targets --all-features -- -D warnings` (the `lint` recipe
-// `just check` runs) does flag this module's dead code on the plain, non-test build: every
-// item here is reached only from `mouse_report_bytes`, and nothing outside this module's own
-// `#[cfg(test)]` block calls that yet (Task 10's job). One module-level `#[expect]`, not one
-// per item, since reachability is all-or-nothing here - once Task 10 adds a real caller,
-// every item below becomes reachable in the same build and this attribute itself starts
-// failing (an `#[expect]` that never fires is an error), forcing its own removal rather than
-// going stale. `cfg_attr(not(test), ...)`, not a bare `#[expect]`, because the test build's
-// own `#[cfg(test)] mod tests` already calls every item here, so the expectation would go
-// unfulfilled (itself a hard error under `-D warnings`) in that build - the same two-build
-// split `just check-packages` already exercises for other lints.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by Task 10's mouse event handling, not yet wired"
-    )
-)]
+// This task (10-app-mouse-events) is the real caller `mouse_report_bytes`'s own module
+// doc, above, named as still missing: `decide`, below, calls it from `window.rs`'s mouse
+// event handlers now, so the `#[expect(dead_code)]` that used to live here (Task 06's own
+// placeholder, removed by this task per its own doc: "once Task 10 adds a real caller...
+// this attribute itself starts failing") is gone - every item in this module is reachable
+// in the plain, non-test build too.
 
 use gpui::Modifiers;
-use steg_sdk::{MouseFormat, MouseMode};
+use steg_sdk::{MouseFormat, MouseMode, MouseTracking};
 
 /// What happened to a button (or, for [`Action::Drag`], what happened while one was held).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +93,98 @@ pub(crate) fn mouse_report_bytes(
         MouseFormat::Sgr => sgr_bytes(action, button, modifiers, column, row),
         MouseFormat::Normal => legacy_bytes(action, button, modifiers, column, row),
         MouseFormat::Utf8 | MouseFormat::Urxvt => None,
+    }
+}
+
+/// Which of `window.rs`'s own mouse-event handlers is asking [`decide`] what to do (R5/R6's
+/// own event half, task 10) - the third axis beside the model's own mouse mode and whether
+/// the alternate screen is active, since a wheel tick and a drag answer differently under
+/// the same mode and the same held Shift ([`reports`]'s own doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    /// A button went down or came up (`on_mouse_down`/`on_mouse_up`) - reportable under
+    /// any [`MouseTracking`] level (xterm ctlseqs, "Mouse Tracking": mode 1000 alone
+    /// already "reports button press and release events").
+    Button,
+    /// The pointer moved while a button was held (`on_mouse_move`'s own
+    /// `MouseMoveEvent::dragging`) - reportable only under [`MouseTracking::Button`] or
+    /// [`MouseTracking::Any`] ([`reports`]'s own doc).
+    Motion,
+    /// A wheel or trackpad tick (`on_scroll`) - reportable under any tracking level, the
+    /// same as a button (xterm ctlseqs treats the wheel as buttons 4/5, with no separate
+    /// tracking requirement of its own).
+    Wheel,
+}
+
+/// What one mouse gesture should do, decided once by [`decide`] for every one of
+/// `window.rs`'s own mouse-event handlers (R5/R6, task 10's own job, task.md's own four
+/// names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// The pane's program asked for mouse reports and gets one (R5): encode with
+    /// [`mouse_report_bytes`] and send it, in place of any local behaviour.
+    Report,
+    /// Moves steg's own scrollback view instead (R3/R6): the primary screen, with no
+    /// mouse reporting on for this gesture, or Shift held regardless of mode.
+    Scroll,
+    /// Sends the pane's own program a plain arrow key in the wheel's own direction
+    /// instead (R6): the alternate screen's own case, which has no scrollback of its own
+    /// to move into.
+    ArrowKeys,
+    /// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on for this
+    /// gesture, or Shift held regardless of mode. This task only recognises it and hands
+    /// off - `window.rs`'s own named seam, which does nothing yet.
+    Select,
+}
+
+/// Decides what one mouse `gesture` should do, given the pane's own mouse mode (`None` if
+/// its program never turned one on), whether the alternate screen is active, and whether
+/// Shift is held (R5/R6; task.md's own four names) - pure, no `gpui::Window` or socket
+/// (`app.md`), so every one of `window.rs`'s own mouse-event handlers is a thin call into
+/// this.
+///
+/// Shift always wins, over every mode and every tracking level (R6: "Holding Shift while
+/// dragging always selects locally, even over a pane whose program has mouse reporting
+/// on") - the one case task.md's own acceptance criteria name directly ("Shift overriding
+/// an active mouse mode"): with Shift held, [`reports`] is never even consulted, so a
+/// program that asked for mouse reports never gets one for this gesture, and the gesture
+/// falls straight to the same local answer it would have gotten with no mouse mode at all.
+#[must_use]
+pub(crate) fn decide(
+    gesture: Gesture,
+    mode: Option<MouseMode>,
+    alternate_screen: bool,
+    shift: bool,
+) -> Decision {
+    if !shift && reports(gesture, mode) {
+        return Decision::Report;
+    }
+    match gesture {
+        Gesture::Wheel => {
+            if alternate_screen {
+                Decision::ArrowKeys
+            } else {
+                Decision::Scroll
+            }
+        }
+        Gesture::Button | Gesture::Motion => Decision::Select,
+    }
+}
+
+/// Whether `mode` reports `gesture` at all - `false` for every gesture when `mode` is
+/// `None` (the pane's program never turned one on), and for [`Gesture::Motion`] alone,
+/// `false` again under [`MouseTracking::Normal`] (that variant's own doc, `steg_sdk::
+/// screen`: "mode 1000: a button press or release only" - no drag). Read by [`decide`]
+/// only: `mouse_report_bytes` itself never consults `mode.tracking` at all (this module's
+/// own `tracking_field_is_never_consulted` test, above) - deciding *whether* a gesture
+/// reports is this function's job, never *how* one already decided to report is encoded.
+fn reports(gesture: Gesture, mode: Option<MouseMode>) -> bool {
+    let Some(mode) = mode else {
+        return false;
+    };
+    match gesture {
+        Gesture::Button | Gesture::Wheel => true,
+        Gesture::Motion => matches!(mode.tracking, MouseTracking::Button | MouseTracking::Any),
     }
 }
 
@@ -233,8 +313,6 @@ fn legacy_bytes(
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::MouseTracking;
-
     use super::*;
 
     fn modifiers(shift: bool, alt: bool, control: bool) -> Modifiers {
@@ -760,6 +838,187 @@ mod tests {
                 },
             );
             assert_eq!(actual, expected, "tracking={tracking:?}");
+        }
+    }
+
+    // --- decide (task 10, R5/R6): the full table named on task.md - gesture (button/
+    // motion/wheel) x mode (none, or tracking x format) x alternate screen x Shift -------
+
+    fn mode_with(tracking: MouseTracking, format: MouseFormat) -> MouseMode {
+        MouseMode { tracking, format }
+    }
+
+    struct DecisionRow {
+        name: &'static str,
+        gesture: Gesture,
+        mode: Option<MouseMode>,
+        alternate_screen: bool,
+        shift: bool,
+        expected: Decision,
+    }
+
+    fn decision_table() -> Vec<DecisionRow> {
+        vec![
+            // --- report: mouse mode on, no Shift (R5) - format and alternate_screen
+            // both irrelevant once a gesture reports at all ---
+            DecisionRow {
+                name: "a button press reports when mode is on (sgr, primary screen)",
+                gesture: Gesture::Button,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a button press reports when mode is on, legacy format, alternate screen too",
+                gesture: Gesture::Button,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Normal)),
+                alternate_screen: true,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a wheel tick reports when mode is on, even under Normal tracking \
+                       (xterm treats the wheel as ordinary buttons, no drag involved)",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a wheel tick reports on the alternate screen too, once mode is on",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Button, MouseFormat::Sgr)),
+                alternate_screen: true,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a drag reports under Button tracking",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Button, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                name: "a drag reports under Any tracking too, legacy format",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Any, MouseFormat::Normal)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Report,
+            },
+            DecisionRow {
+                // mouse.rs's own module doc on `reports`: "mode 1000: a button press or
+                // release only" - Normal tracking never reports a drag, so this falls to
+                // the same local answer a drag with no mouse mode at all would get.
+                name: "a drag under Normal tracking does not report - falls to select",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Select,
+            },
+            // --- no mouse mode at all (R6) ---
+            DecisionRow {
+                name: "a button press with no mouse mode selects",
+                gesture: Gesture::Button,
+                mode: None,
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "a drag with no mouse mode selects",
+                gesture: Gesture::Motion,
+                mode: None,
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "a wheel tick with no mouse mode scrolls, on the primary screen",
+                gesture: Gesture::Wheel,
+                mode: None,
+                alternate_screen: false,
+                shift: false,
+                expected: Decision::Scroll,
+            },
+            DecisionRow {
+                name: "a wheel tick with no mouse mode sends arrow keys, on the alternate \
+                       screen (no scrollback of its own to scroll into)",
+                gesture: Gesture::Wheel,
+                mode: None,
+                alternate_screen: true,
+                shift: false,
+                expected: Decision::ArrowKeys,
+            },
+            // --- Shift overrides an active mouse mode (task.md's own acceptance
+            // criterion, R6: "holding Shift while dragging always selects locally, even
+            // over a pane whose program has mouse reporting on") ---
+            DecisionRow {
+                name: "shift with mode on, button press: never reports, selects instead",
+                gesture: Gesture::Button,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "shift overrides even Any tracking's own drag report",
+                gesture: Gesture::Motion,
+                mode: Some(mode_with(MouseTracking::Any, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "shift with mode on, wheel tick, primary screen: scrolls, never reports",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Scroll,
+            },
+            DecisionRow {
+                name: "shift with mode on, wheel tick, alternate screen: arrow keys, never reports",
+                gesture: Gesture::Wheel,
+                mode: Some(mode_with(MouseTracking::Normal, MouseFormat::Sgr)),
+                alternate_screen: true,
+                shift: true,
+                expected: Decision::ArrowKeys,
+            },
+            DecisionRow {
+                name: "shift with no mouse mode at all still selects a button press",
+                gesture: Gesture::Button,
+                mode: None,
+                alternate_screen: false,
+                shift: true,
+                expected: Decision::Select,
+            },
+            DecisionRow {
+                name: "shift with no mouse mode at all still sends arrow keys on the \
+                       alternate screen",
+                gesture: Gesture::Wheel,
+                mode: None,
+                alternate_screen: true,
+                shift: true,
+                expected: Decision::ArrowKeys,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_row_in_the_decision_table_answers_as_task_10_says() {
+        for row in decision_table() {
+            let actual = decide(row.gesture, row.mode, row.alternate_screen, row.shift);
+            assert_eq!(
+                actual, row.expected,
+                "row {:?}: gesture={:?} mode={:?} alternate_screen={} shift={}",
+                row.name, row.gesture, row.mode, row.alternate_screen, row.shift,
+            );
         }
     }
 }

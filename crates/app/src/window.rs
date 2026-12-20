@@ -14,9 +14,10 @@ use std::thread::JoinHandle;
 use futures::StreamExt as _;
 use gpui::{
     App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Modifiers, ParentElement as _, Pixels, Render, ScrollEvent,
-    Styled as _, Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection, Window,
-    WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task,
+    TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use steg_ui::foundations::{self, Appearance, Theme};
 
@@ -24,8 +25,9 @@ use crate::client::{self, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
 use crate::keys;
-use crate::metrics::CellMetrics;
+use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
+use crate::mouse::{self, Decision, Gesture};
 use crate::scrollback::Scrollback;
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
@@ -420,6 +422,29 @@ impl AppWindow {
         }
     }
 
+    /// The pixel point at the top-left of grid cell `(column, row)`, in this window's own
+    /// coordinate space - `None` before the first paint (`last_bounds`'s own doc) or
+    /// before this window has attached to anything. A third, disclosed, narrow, read-only
+    /// departure from R11, the same shape as [`Self::last_applied_seq`]/[`Self::
+    /// scrollback_request_in_flight`] and for the same reason (named on task 10's own
+    /// pull request): the capture harness's own mouse steps need a real pixel position for
+    /// a named cell to dispatch a gesture gpui's own window would actually receive there,
+    /// and nothing about this window's own metrics or painted bounds reaches the harness's
+    /// second connection, or anywhere else public, otherwise. Plain arithmetic, the same
+    /// formula `terminal_element::cell_origin` uses to place anything else on the grid -
+    /// no setter, no way for a caller to change anything through it.
+    #[must_use]
+    pub fn pixel_for_cell(&self, column: u16, row: u16) -> Option<Point<Pixels>> {
+        let Phase::Attached(state) = &self.phase else {
+            return None;
+        };
+        let bounds = state.last_bounds.get()?;
+        Some(gpui::point(
+            bounds.origin.x + state.metrics.cell_width * f32::from(column),
+            bounds.origin.y + state.metrics.line_height * f32::from(row),
+        ))
+    }
+
     /// Stops the client (if attached) and, if the startup thread hasn't resolved yet,
     /// marks it cancelled and lets go of it - called from `on_window_should_close`, so
     /// closing the window never blocks the main thread on a thread that might still be
@@ -564,50 +589,211 @@ impl AppWindow {
         }
     }
 
-    /// The wheel/trackpad gesture (R3; R6's one case this task owns - `wheel_scrolls_
-    /// steg_scrollback`'s own doc). Thin, as `app.md` asks of anything window-touching:
-    /// every actual decision - whether this gesture is this task's to handle at all, how
-    /// many whole rows it moved, what to fetch next - is a plain function below, given
-    /// the event's own fields and a little carried state; this method only reads them off
-    /// `self`/`state` and calls them.
+    /// The wheel/trackpad gesture (R3/R5/R6) - every one of its four possible answers
+    /// (task.md's own words) through the one decision function, `mouse::decide`, never a
+    /// gate that only sometimes consults it (task.md: "splitting 'report' from 'scroll'
+    /// from 'select' would mean deciding the same inputs twice in two places, which this
+    /// task's own design explicitly avoids"). Thin, as `app.md` asks: every actual
+    /// decision is a plain function, given the event's own fields and a little carried
+    /// state; this method only reads them off `self`/`state` and calls them.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Phase::Attached(state) = &mut self.phase else {
             return;
         };
-        let (top_row, oldest_row) = {
+        let (mode, alternate_screen, top_row, oldest_row) = {
             let model_ref = state.model.borrow();
-            if !wheel_scrolls_steg_scrollback(&model_ref) {
-                return;
-            }
-            (model_ref.top_row(), model_ref.oldest_row())
+            (
+                model_ref.mouse(),
+                model_ref.alternate_screen(),
+                model_ref.top_row(),
+                model_ref.oldest_row(),
+            )
         };
-        // This task's own case to handle (review nit): claims the gesture the moment the
-        // gate above passes, the same way `on_key_down` stops propagation once it has
-        // actually mapped a keystroke to something - everything the gate above refuses is
-        // left exactly alone, for Task 10 to decide, so propagation only stops here, never
-        // before the gate.
-        cx.stop_propagation();
-        // Only the vertical component: this app has no horizontal scroll to speak of,
-        // and `ScrollDelta::pixel_delta` gives pixels for both axes in one call either
-        // way, so there is nothing to gain from reading `.x` here too.
-        let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
-        let delta_rows = delta_pixels.y / state.metrics.line_height;
-        let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
-        let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
-        state.scroll_carry.set(remainder);
-        if whole_rows == 0 {
+        match mouse::decide(
+            Gesture::Wheel,
+            mode,
+            alternate_screen,
+            event.modifiers.shift,
+        ) {
+            Decision::Scroll => {
+                // Task 08's own case to handle (review nit, unchanged): claims the
+                // gesture the moment it is this one, the same way `on_key_down` stops
+                // propagation once it has actually mapped a keystroke to something.
+                cx.stop_propagation();
+                if scroll_the_view(state, event, top_row, oldest_row) {
+                    cx.notify();
+                }
+            }
+            Decision::ArrowKeys => {
+                cx.stop_propagation();
+                send_wheel_arrow_keys(state, event);
+            }
+            Decision::Report => {
+                // Claims the gesture the moment this is the decision, the same as the
+                // two arms above - never only once `wheel_report_bytes` happens to
+                // produce something, or a sub-row trackpad tick on a mouse-reporting
+                // pane (nothing moved yet) would be left unclaimed while the identical
+                // tick on the alternate screen (`Decision::ArrowKeys`, above) is not
+                // (review finding: the first version of this match only stopped
+                // propagation inside the `if let`, the one asymmetry between this arm
+                // and its two siblings).
+                cx.stop_propagation();
+                // `mouse::decide` only answers `Report` when `mode` is `Some` (its own
+                // doc on `reports`) - matched rather than `.expect`ed so a future change
+                // to `decide` that broke that invariant would fail soft (no bytes sent)
+                // here instead of panicking.
+                if let Some(mode) = mode
+                    && let Some(bytes) = wheel_report_bytes(state, event, mode)
+                {
+                    state.writer.send_input(bytes);
+                }
+            }
+            Decision::Select => {
+                // `mouse::decide` never returns this for `Gesture::Wheel` (mouse.rs's own
+                // doc) - kept only because `wildcard_enum_match_arm` forbids a `_` arm on
+                // this shared enum.
+            }
+        }
+    }
+
+    /// A mouse button going down (R5's event half; R6's "select" case, recognised here and
+    /// handed off - task 11's own job to act on). Thin, as `app.md` asks: the decision is
+    /// `mouse::decide`, the encoding is `button_report_bytes`, both pure, below.
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Phase::Attached(state) = &mut self.phase else {
+            return;
+        };
+        if state.ended.is_some() {
             return;
         }
-        let moved = state
-            .scrollback
-            .borrow_mut()
-            .scroll_by(whole_rows, top_row, oldest_row);
-        // Round 2's own item 2: a scroll is one of the events that can change `fetch_
-        // decision`'s own answer - re-driven through the same shared helper every other
-        // such event goes through, not inlined here any more.
-        drive_fetch(state);
-        if moved {
-            cx.notify();
+        let mode = state.model.borrow().mouse();
+        let alternate_screen = state.model.borrow().alternate_screen();
+        match mouse::decide(
+            Gesture::Button,
+            mode,
+            alternate_screen,
+            event.modifiers.shift,
+        ) {
+            Decision::Report => {
+                // Claims the gesture the moment this is the decision (`on_scroll`'s own
+                // doc on the same fix) - never only once `button_report_bytes` happens
+                // to produce something.
+                cx.stop_propagation();
+                if let Some(mode) = mode
+                    && let Some(bytes) = button_report_bytes(
+                        state,
+                        mouse::Action::Press,
+                        event.button,
+                        event.modifiers,
+                        event.position,
+                        mode,
+                    )
+                {
+                    state.writer.send_input(bytes);
+                }
+            }
+            Decision::Select => handle_select_gesture(),
+            Decision::Scroll | Decision::ArrowKeys => {
+                // `mouse::decide` never returns these for `Gesture::Button` (mouse.rs's
+                // own doc) - kept only because `wildcard_enum_match_arm` forbids a `_`
+                // arm on this shared enum.
+            }
+        }
+    }
+
+    /// A mouse button coming up - `on_mouse_down`'s own sibling, `Action::Release` in
+    /// place of `Action::Press` (R5's event half; R6's "select" case).
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Attached(state) = &mut self.phase else {
+            return;
+        };
+        if state.ended.is_some() {
+            return;
+        }
+        let mode = state.model.borrow().mouse();
+        let alternate_screen = state.model.borrow().alternate_screen();
+        match mouse::decide(
+            Gesture::Button,
+            mode,
+            alternate_screen,
+            event.modifiers.shift,
+        ) {
+            Decision::Report => {
+                cx.stop_propagation();
+                if let Some(mode) = mode
+                    && let Some(bytes) = button_report_bytes(
+                        state,
+                        mouse::Action::Release,
+                        event.button,
+                        event.modifiers,
+                        event.position,
+                        mode,
+                    )
+                {
+                    state.writer.send_input(bytes);
+                }
+            }
+            Decision::Select => handle_select_gesture(),
+            Decision::Scroll | Decision::ArrowKeys => {
+                // `mouse::decide` never returns these for `Gesture::Button` either.
+            }
+        }
+    }
+
+    /// The pointer moving while a button is held - a drag (R5's event half; R6's "select"
+    /// case, recognised here and handed off). A plain move with no button held is not a
+    /// gesture R5/R6 says anything about at all - `mouse.rs`'s own module doc: no
+    /// convention exists for reporting one, and nothing here selects without a button
+    /// held either - so this returns before `mouse::decide` is even consulted, the one
+    /// gate this handler alone needs (`on_mouse_down`/`on_mouse_up`/`on_scroll` each
+    /// already know their own gesture is real the moment they are called at all).
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(button) = event.pressed_button else {
+            return;
+        };
+        let Phase::Attached(state) = &mut self.phase else {
+            return;
+        };
+        if state.ended.is_some() {
+            return;
+        }
+        let mode = state.model.borrow().mouse();
+        let alternate_screen = state.model.borrow().alternate_screen();
+        match mouse::decide(
+            Gesture::Motion,
+            mode,
+            alternate_screen,
+            event.modifiers.shift,
+        ) {
+            Decision::Report => {
+                cx.stop_propagation();
+                if let Some(mode) = mode
+                    && let Some(bytes) = button_report_bytes(
+                        state,
+                        mouse::Action::Drag,
+                        button,
+                        event.modifiers,
+                        event.position,
+                        mode,
+                    )
+                {
+                    state.writer.send_input(bytes);
+                }
+            }
+            Decision::Select => handle_select_gesture(),
+            Decision::Scroll | Decision::ArrowKeys => {
+                // `mouse::decide` never returns these for `Gesture::Motion` either.
+            }
         }
     }
 }
@@ -658,18 +844,6 @@ fn visible_rows_for(state: &AttachedState) -> u16 {
     })
 }
 
-/// Whether a plain wheel/trackpad scroll is this task's own case to move steg's
-/// scrollback with (R6): the primary screen, with no mouse-reporting program under it.
-/// Anything else is left exactly alone - no scroll, no report, no arrow keys - for Task
-/// 10 to decide (R5/R6 together, task.md's own words): a program with mouse reporting on
-/// gets the real report this task does not send; the alternate screen has no scrollback
-/// of its own to scroll into, so the wheel there does nothing here at all, not even the
-/// plain Up/Down arrow keys other terminals send for it - that is Task 10's own job, not
-/// simulated here.
-fn wheel_scrolls_steg_scrollback(model: &Model) -> bool {
-    model.mouse().is_none() && !model.alternate_screen()
-}
-
 /// The carry to accumulate this scroll event's own delta into (R3's trackpad case:
 /// "accumulate to whole rows, do not lose or double-count"): a fresh gesture
 /// (`TouchPhase::Started`) starts clean, discarding whatever an already-ended gesture
@@ -700,6 +874,168 @@ fn accumulate_scroll_rows(carry: f32, delta_rows: f32) -> (i64, f32) {
     let whole_rows = whole as i64;
     (whole_rows, total - whole)
 }
+
+/// Moves steg's own scrollback view by one wheel/trackpad event's own delta - task 08's
+/// own mechanism (R3), pulled into its own function so `on_scroll` can reach it from
+/// either of its own two triggers: task 08's own plain gate, or task 10's own
+/// Shift-overrides-an-active-mode case. `true` if the anchor actually moved, the same
+/// `bool` `Scrollback::scroll_by` itself returns - `on_scroll`'s own callers decide
+/// whether that means `cx.notify()`.
+fn scroll_the_view(
+    state: &mut AttachedState,
+    event: &ScrollEvent,
+    top_row: steg_sdk::RowId,
+    oldest_row: steg_sdk::RowId,
+) -> bool {
+    // Only the vertical component: this app has no horizontal scroll to speak of, and
+    // `ScrollDelta::pixel_delta` gives pixels for both axes in one call either way, so
+    // there is nothing to gain from reading `.x` here too.
+    let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
+    let delta_rows = delta_pixels.y / state.metrics.line_height;
+    let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
+    let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
+    state.scroll_carry.set(remainder);
+    if whole_rows == 0 {
+        return false;
+    }
+    let moved = state
+        .scrollback
+        .borrow_mut()
+        .scroll_by(whole_rows, top_row, oldest_row);
+    // Round 2's own item 2: a scroll is one of the events that can change `fetch_
+    // decision`'s own answer - re-driven through the same shared helper every other such
+    // event goes through, not inlined here any more.
+    drive_fetch(state);
+    moved
+}
+
+/// R6's own "no scrollback to scroll into" case: the alternate screen, with no mouse
+/// reporting on - sends the pane's program one plain Up or Down key press (`keys::
+/// key_to_bytes`'s own bare-arrow case, honouring `application_cursor_keys`) per whole row
+/// this wheel event moved, in the same direction `scroll_the_view`'s own anchor would have
+/// moved (`Scrollback::scroll_by`'s own doc: positive is further back into history, the
+/// same direction other terminals already send Up for) - the direction every other
+/// terminal already sends for this exact gesture. Shares `scroll_the_view`'s own
+/// carry/accumulator state, so a trackpad's own fractional deltas are never lost or
+/// double-counted here either, even though nothing is actually scrolled.
+fn send_wheel_arrow_keys(state: &mut AttachedState, event: &ScrollEvent) {
+    let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
+    let delta_rows = delta_pixels.y / state.metrics.line_height;
+    let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
+    let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
+    state.scroll_carry.set(remainder);
+    if whole_rows == 0 {
+        return;
+    }
+    let key = if whole_rows > 0 { "up" } else { "down" };
+    let application_cursor_keys = state.model.borrow().application_cursor_keys();
+    let Some(one_press) = keys::key_to_bytes(key, None, Modifiers::none(), application_cursor_keys)
+    else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    for _ in 0..whole_rows.unsigned_abs() {
+        bytes.extend_from_slice(&one_press);
+    }
+    state.writer.send_input(bytes);
+}
+
+/// R5's own "wheel" case: the bytes to send for a wheel tick task 10's decision says to
+/// report, one encoded report per whole row the wheel moved (the same accumulator
+/// `scroll_the_view` and `send_wheel_arrow_keys` both use), concatenated in order -
+/// `WheelUp` for a tick further back into history, `WheelDown` otherwise
+/// (`Scrollback::scroll_by`'s own doc on the sign). `None` if nothing moved this event, if
+/// no frame has painted this attachment's grid yet, or if the point falls outside it
+/// (`metrics::cell_at_point`'s own doc) - a wheel tick with nowhere on the grid to place
+/// its own position is not this task's to report.
+fn wheel_report_bytes(
+    state: &mut AttachedState,
+    event: &ScrollEvent,
+    mode: steg_sdk::MouseMode,
+) -> Option<Vec<u8>> {
+    let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
+    let delta_rows = delta_pixels.y / state.metrics.line_height;
+    let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
+    let (whole_rows, remainder) = accumulate_scroll_rows(carry, delta_rows);
+    state.scroll_carry.set(remainder);
+    if whole_rows == 0 {
+        return None;
+    }
+    let bounds = state.last_bounds.get()?;
+    let (column, row) = metrics::cell_at_point(
+        event.position,
+        bounds,
+        state.metrics.cell_width,
+        state.metrics.line_height,
+    )?;
+    let button = if whole_rows > 0 {
+        mouse::Button::WheelUp
+    } else {
+        mouse::Button::WheelDown
+    };
+    let mut bytes = Vec::new();
+    for _ in 0..whole_rows.unsigned_abs() {
+        let one = mouse::mouse_report_bytes(
+            mouse::Action::Press,
+            Some(button),
+            event.modifiers,
+            column.saturating_add(1),
+            row.saturating_add(1),
+            mode,
+        )?;
+        bytes.extend_from_slice(&one);
+    }
+    Some(bytes)
+}
+
+/// `on_mouse_down`'s own `gpui::MouseButton` -> `mouse::Button` mapping, R5's event half:
+/// `None` for `gpui::MouseButton::Navigate`, which no publication this task found defines
+/// an xterm byte sequence for (`mouse.rs`'s own module doc on the convention this task
+/// encodes from).
+fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
+    match button {
+        gpui::MouseButton::Left => Some(mouse::Button::Left),
+        gpui::MouseButton::Right => Some(mouse::Button::Right),
+        gpui::MouseButton::Middle => Some(mouse::Button::Middle),
+        gpui::MouseButton::Navigate(_) => None,
+    }
+}
+
+/// The bytes to send for a button-based gesture (a press, a release, or a drag) task 10's
+/// own decision says to report (R5) - `None` if no frame has painted this attachment's
+/// grid yet, the point falls outside it (`metrics::cell_at_point`'s own doc), or the
+/// pressed button has no xterm convention at all (`mouse_button_for_gpui`'s own doc).
+fn button_report_bytes(
+    state: &AttachedState,
+    action: mouse::Action,
+    button: gpui::MouseButton,
+    modifiers: Modifiers,
+    position: Point<Pixels>,
+    mode: steg_sdk::MouseMode,
+) -> Option<Vec<u8>> {
+    let bounds = state.last_bounds.get()?;
+    let (column, row) = metrics::cell_at_point(
+        position,
+        bounds,
+        state.metrics.cell_width,
+        state.metrics.line_height,
+    )?;
+    let button = mouse_button_for_gpui(button)?;
+    mouse::mouse_report_bytes(
+        action,
+        Some(button),
+        modifiers,
+        column.saturating_add(1),
+        row.saturating_add(1),
+        mode,
+    )
+}
+
+/// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on, or Shift held
+/// regardless of mode. A named seam with nothing behind it yet (task.md: "this step only
+/// has to recognise it and hand off") - task 11 replaces this call, and this function,
+/// with real selection state once it is built.
+fn handle_select_gesture() {}
 
 /// `on_key_down`'s raw key path, joined with where its fourth argument (`application_cursor_
 /// keys`, R10) comes from: `Model`'s own accessor, read at the moment the key is handled,
@@ -954,13 +1290,29 @@ impl Render for AppWindow {
                 // which neither this task's own tests nor a live run it is not allowed
                 // to perform would catch.
                 if let Some(reason) = state.ended {
-                    div()
+                    // Task 10's own addition: `.on_mouse_down`/`.on_mouse_up` take one
+                    // `gpui::MouseButton` per fluent registration, with no "any button"
+                    // form of their own (confirmed directly against the pinned `gpui`
+                    // source, `elements/div.rs`'s own `InteractiveElement` trait) - `on_
+                    // any_mouse_down`/`on_any_mouse_up` exist only on `Interactivity`
+                    // itself (R5 names "a click", not "a left click"), reached here via
+                    // `.interactivity()` on an otherwise-fluent chain, the same `mut`
+                    // binding `InteractiveElement::interactivity`'s own doc expects.
+                    let mut container = div()
                         .size_full()
                         .flex()
                         .flex_col()
                         .track_focus(&self.focus_handle)
                         .on_key_down(cx.listener(Self::on_key_down))
                         .on_scroll(cx.listener(Self::on_scroll))
+                        .on_mouse_move(cx.listener(Self::on_mouse_move));
+                    container
+                        .interactivity()
+                        .on_any_mouse_down(cx.listener(Self::on_mouse_down));
+                    container
+                        .interactivity()
+                        .on_any_mouse_up(cx.listener(Self::on_mouse_up));
+                    container
                         .child(div().flex_1().child(terminal_element::terminal(
                             Rc::clone(&state.model),
                             Rc::clone(&state.scrollback),
@@ -981,23 +1333,30 @@ impl Render for AppWindow {
                                 .child(describe_end(reason)),
                         )
                 } else {
-                    div()
+                    let mut container = div()
                         .size_full()
                         .track_focus(&self.focus_handle)
                         .on_key_down(cx.listener(Self::on_key_down))
                         .on_scroll(cx.listener(Self::on_scroll))
-                        .child(terminal_element::terminal(
-                            Rc::clone(&state.model),
-                            Rc::clone(&state.scrollback),
-                            state.metrics.clone(),
-                            terminal_theme,
-                            Rc::clone(&state.row_cache),
-                            self.focus_handle.clone(),
-                            cx.entity(),
-                            Rc::clone(&state.last_bounds),
-                            Rc::clone(&state.cursor_fade),
-                            state.ended.is_some(),
-                        ))
+                        .on_mouse_move(cx.listener(Self::on_mouse_move));
+                    container
+                        .interactivity()
+                        .on_any_mouse_down(cx.listener(Self::on_mouse_down));
+                    container
+                        .interactivity()
+                        .on_any_mouse_up(cx.listener(Self::on_mouse_up));
+                    container.child(terminal_element::terminal(
+                        Rc::clone(&state.model),
+                        Rc::clone(&state.scrollback),
+                        state.metrics.clone(),
+                        terminal_theme,
+                        Rc::clone(&state.row_cache),
+                        self.focus_handle.clone(),
+                        cx.entity(),
+                        Rc::clone(&state.last_bounds),
+                        Rc::clone(&state.cursor_fade),
+                        state.ended.is_some(),
+                    ))
                 }
             }
         }
@@ -1494,84 +1853,19 @@ mod send_pasted_text_tests {
 #[cfg(test)]
 mod wheel_scroll_tests {
     use gpui::TouchPhase;
-    use steg_sdk::{
-        Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, RowId, Screen, Size,
-    };
 
-    use super::{Model, accumulate_scroll_rows, carry_for_phase, wheel_scrolls_steg_scrollback};
+    use super::{accumulate_scroll_rows, carry_for_phase};
 
-    /// A model built straight from a snapshot, with mouse mode and the alternate screen
-    /// the two fields R6's gate reads - the same shape `key_bytes_for_model_tests`'s own
-    /// `model_with` uses, duplicated here for the same reason that module's own doc gives.
-    /// `top_row`/`oldest_row` are literal placeholders (task 15 merged in after this
-    /// fixture was first written) - `wheel_scrolls_steg_scrollback` reads neither.
-    fn model_with(mouse: Option<MouseMode>, alternate_screen: bool) -> Model {
-        Model::from_snapshot(Screen {
-            rows: Vec::new(),
-            cursor: Cursor {
-                x: 0,
-                y: 0,
-                visible: true,
-                blinking: false,
-                shape: CursorShape::Block,
-            },
-            size: Size::new(80, 24),
-            mouse,
-            bracketed_paste: false,
-            application_cursor_keys: false,
-            alternate_screen,
-            top_row: RowId {
-                epoch: 0,
-                offset: 0,
-            },
-            oldest_row: RowId {
-                epoch: 0,
-                offset: 0,
-            },
-        })
-    }
-
-    fn mouse_mode() -> MouseMode {
-        MouseMode {
-            tracking: MouseTracking::Button,
-            format: MouseFormat::Sgr,
-        }
-    }
-
-    /// R6's one case this task owns: the primary screen, no mouse reporting on.
-    #[test]
-    fn wheel_scrolls_steg_scrollback_on_the_primary_screen_with_no_mouse_reporting() {
-        assert!(wheel_scrolls_steg_scrollback(&model_with(None, false)));
-    }
-
-    /// R6: "on the alternate screen ... the wheel instead sends the program plain Up/
-    /// Down arrow key presses ... rather than scrolling steg's own scrollback" - this
-    /// task's own job is only to not scroll back here, not to send the arrow keys
-    /// (task.md's own words; Task 10's job).
-    #[test]
-    fn wheel_does_not_scroll_steg_scrollback_on_the_alternate_screen_with_no_mouse_reporting() {
-        assert!(!wheel_scrolls_steg_scrollback(&model_with(None, true)));
-    }
-
-    /// R6/R5: a program with mouse reporting on gets the real report instead (Task 10's
-    /// own job) - not this task's wheel case either, on the primary screen...
-    #[test]
-    fn wheel_is_not_steg_scrollbacks_to_scroll_with_mouse_reporting_on() {
-        assert!(!wheel_scrolls_steg_scrollback(&model_with(
-            Some(mouse_mode()),
-            false
-        )));
-    }
-
-    /// ... or the alternate screen - mouse reporting wins over the alternate-screen case
-    /// too, since a program that asked for reports gets them wherever it is.
-    #[test]
-    fn wheel_is_not_steg_scrollbacks_with_mouse_reporting_on_the_alternate_screen_either() {
-        assert!(!wheel_scrolls_steg_scrollback(&model_with(
-            Some(mouse_mode()),
-            true
-        )));
-    }
+    // The four cases `wheel_scrolls_steg_scrollback` (task 08) used to prove here -
+    // primary/no-mode scrolls, alternate/no-mode does not, mode-on scrolls neither
+    // screen - moved to `mouse::tests::decision_table` (task 10), once that gate's own
+    // call site in `on_scroll` was replaced by `mouse::decide` for every case, not only
+    // the ones this gate refused (task.md: "every window-touching call... goes through
+    // this one decision function"). Relocated coverage, named here so a reader looking
+    // for these four assertions finds where they went: "a wheel tick with no mouse mode
+    // scrolls, on the primary screen", "a wheel tick with no mouse mode sends arrow keys,
+    // on the alternate screen", "a wheel tick reports when mode is on...", and "a wheel
+    // tick reports on the alternate screen too, once mode is on".
 
     #[test]
     fn carry_for_phase_starts_a_fresh_gesture_clean() {

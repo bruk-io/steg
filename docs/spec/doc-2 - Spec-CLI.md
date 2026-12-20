@@ -217,7 +217,7 @@ Outside a steg terminal there is no context, so a command that needs a target an
 
 - **stdout is the result and nothing else.** Diagnostics, warnings and progress go to stderr.
 - **An action prints nothing on success.** A command that creates something prints its full identifier alone on one line, so `steg pane split` can be captured into a variable.
-- **A list is one record per line, tab-separated, in a fixed column order, with full identifiers.** No header line and no alignment, ever: its bytes are the same piped or not. This is the one place steg deliberately does not follow Rex, which prints a table meant for reading with short identifiers.
+- **A list prints as a readable, aligned table, with full identifiers.** One upper-case header line naming each field, then one row per record, every column padded with spaces to its own widest value (header included, counted in characters), two spaces between columns. Reversed on 2026-12-20 from the earlier "no header line and no alignment, ever" rule (decision-4's A2 and B10): the table's own bytes are still the same piped or not, so this document's own first principle ("no behaviour that depends on whether a person is watching," section 1) still holds - only colour depends on that now. Nothing is dropped or truncated for a narrow terminal: a row too wide wraps instead, since steg never reaches for a pager (below) or drops a column. steg now follows Rex in printing a table meant for reading, while keeping full identifiers rather than Rex's own short ones.
 - **Colour is the only thing that depends on where output goes.** It is off when stdout is not a terminal, when `NO_COLOR` is set, or with `--no-color`.
 - **`--json` is a contract.** Full identifiers, the field names of the API, fields only ever added. `list` prints one JSON array, `show` one object, and `watch` one object per line.
 - **Content comes in on standard input.** `steg pane send` with no `--text` and no `--key` reads stdin to its end and sends it.
@@ -295,7 +295,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `setting show` | setting | One setting: its name, current value and default |
 | `setting set` | setting | `--value <text>`. The setting is named by the positional and its new value is the flag, since here the property is the thing addressed |
 | `setting unset` | setting | Clears the override, so the setting returns to its default |
-| `api list` | none | Every method, one per line |
+| `api list` | none | Every method, one per line. A known, named limit (not fixed by this document): `api list`'s own real reply carries no `method` key, so its plain-text table's METHOD column prints `-` in every row, the same rule a genuinely missing field gets |
 | `api show` | method, or none | One method in full. With no target, the whole description |
 | `api call` | method | Parameters as JSON on standard input |
 | `version` | none | Not an API method; no server |
@@ -319,6 +319,7 @@ Decided by Bruk on 2026-11-15. The rule: steg keeps its own grammar and words, a
 
 - **Closing something already closed** is status 3 (section 6).
 - **Lists** are tab-separated, with full identifiers, no header and no alignment, the same piped or not (section 6). Not as Rex.
+- **Reversed on 2026-12-20 (decision-4's A2 and B10):** lists print as a readable, aligned table instead, with a header, full identifiers, the same piped or not (section 6). The orchestrator said "I lean towards the same output everywhere plus `--json` for scripts", and Bruk replied "agreed and we can reverse that earlier decision." Now as Rex, for the table; still not as Rex for keeping full identifiers rather than short ones.
 - **Short flags** are `-h`, `-q` and `-v` only (section 5).
 - **`-q` prints identifiers only** (section 5). As Rex.
 - **`version` and `completion` are subcommands** (section 2). As Rex.
@@ -354,7 +355,7 @@ Checked on 2026-11-14 against Rex's own documentation (the pages are listed in d
 | Finding the binary | Its own directory first on `PATH` | The same | |
 | Exit statuses | 0, 1, 2, 3, 4, 130 | The same | |
 | Waiting | `rex wait` and `rex run --wait` exit with the program's own status; `--for DURATION` is the time limit | `pane wait` exits 0 and prints the program's code; `--for <event>` names the condition and `--timeout` is the limit | A script can tell "the wait failed" from "the program failed". The different meaning of `--for` is a trap for anyone porting a Rex script |
-| Lists | A table meant for reading, short identifiers by default | Tab-separated, full identifiers, no header | The same bytes piped or not |
+| Lists | A table meant for reading, short identifiers by default | A readable, aligned table with a header, full identifiers (reversed 2026-12-20, decision-4's A2 and B10 - tab-separated with no header, until then) | The same bytes piped or not |
 | `--json` | `rex ls --json` prints an object keyed `sessions` | `list` prints one array | |
 | `-q` | Identifiers only | The same | |
 | The API over the CLI | `rex api list`, `rex api describe`, `rex api call` | `api list`, `api show`, `api call` | `show` is steg's verb for one thing in full |

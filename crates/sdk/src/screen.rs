@@ -263,17 +263,19 @@ pub struct MouseMode {
 /// - **An empty reply while `alternate_screen` is `true` is neither of the
 ///   above - do not treat it as exhaustion, and do not re-ask against a
 ///   newer `oldest_row` either.** `Terminal::page` refuses every request
-///   while the alternate screen is active, whatever `first` is, even an
-///   id equal to the most recently reported `top_row`/`oldest_row`
-///   themselves: the engine cannot serve the primary screen's own content
-///   then (confirmed by reading it - `crates/kernel/src/terminal.rs`'s
-///   own `Terminal::primary_total_rows` doc has the citations), so there
-///   is nothing it could return that would not risk naming a different
-///   row than the id does before and after. A client already knows this
-///   is coming, from the same report `top_row`/`oldest_row` arrived on -
-///   wait for `alternate_screen` to go back to `false` and ask again; the
-///   fields themselves do not move while it is `true`, so nothing about
-///   the client's own held state needs to change meanwhile.
+///   while the alternate screen is active, whatever `first` is, even
+///   `oldest_row` itself: the engine cannot serve the primary screen's
+///   own content then (confirmed by reading it - `crates/kernel/src/
+///   terminal.rs`'s own `Terminal::primary_total_rows` doc has the
+///   citations), so there is nothing it could return that would not risk
+///   naming a different row than the id does before and after.
+///   `oldest_row` - the one field this contract actually computes
+///   with - does not move while `alternate_screen` is `true`, so a
+///   client holding it needs no special handling beyond waiting: ask
+///   again once `alternate_screen` goes back to `false`. `top_row` is
+///   not part of this contract and is not safe to read for any other
+///   purpose during that window either - see [`Screen::top_row`]'s own
+///   doc for precisely what it reports instead, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     /// The screen's rows, top to bottom.
@@ -298,29 +300,40 @@ pub struct Screen {
     /// Screen::oldest_row) on the primary screen once anything has
     /// scrolled into history.
     ///
-    /// **While the alternate screen is active, both fields keep naming the
-    /// primary screen's own rows, frozen at exactly what they were the
-    /// instant the excursion began** - never the alternate screen's own,
-    /// momentary content, and never retired either (fixed by pull request
-    /// 133's own review, against this task's first cut, which found the
-    /// opposite: entering the alternate screen looked like a prune to the
-    /// kernel's own pre-existing heuristic, permanently retiring every
-    /// primary row that existed before, even though nothing was actually
-    /// lost - the kernel's own accounting bug, not a fact about the
-    /// engine). The two fields land *equal* to each other for the whole
-    /// excursion regardless, because the alternate screen keeps no
-    /// scrollback of its own (confirmed by reading the engine:
-    /// `third_party/ghostty/src/terminal/Terminal.zig`'s own `switchScreen`
-    /// always creates it with no scrollback allowance at all) - so its own
-    /// `total_rows` always equals its own viewport height, collapsing the
-    /// formula onto the frozen floor both fields already hold. Nothing can
-    /// actually be read under either id while the alternate screen is
-    /// active: `Terminal::page` (`crates/kernel/src/terminal.rs`) refuses
-    /// every request then, never the alternate screen's own content under
-    /// a primary-screen id - see its own doc for why, and `Terminal::
+    /// **While the alternate screen is active, this is *not* the primary
+    /// screen's own top row, frozen or otherwise, and a client must not
+    /// read it for that meaning then.** Only [`oldest_row`](Screen::
+    /// oldest_row) stays frozen at the primary screen's own real value for
+    /// the whole excursion - this field does not: it collapses onto
+    /// [`oldest_row`](Screen::oldest_row)'s own value the instant the
+    /// excursion begins (not because the live screen's own top row happens
+    /// to sit there, but because the formula that computes it reads the
+    /// alternate screen's own `total_rows`/row count instead of the
+    /// primary's, and the alternate screen keeps no scrollback of its
+    /// own, confirmed by reading the engine (`third_party/ghostty/src/
+    /// terminal/Terminal.zig`'s own `switchScreen` always creates it with
+    /// no scrollback allowance at all, so its `total_rows` always equals
+    /// its own row count), then springs back to exactly its own,
+    /// unchanged pre-excursion value the instant the excursion ends -
+    /// never the alternate screen's own, momentary content either way,
+    /// and never retired (fixed by pull request 133's own review, against
+    /// this task's first cut, which found the opposite - entering the
+    /// alternate screen looked like a prune to the kernel's own
+    /// pre-existing heuristic, permanently retiring every primary row
+    /// that existed before, even though nothing was actually lost - the
+    /// kernel's own accounting bug, not a fact about the engine - and the
+    /// review's own second round, which found this doc itself then
+    /// claiming the opposite of what this field actually does). Nothing
+    /// can actually be read under any id while the alternate screen is
+    /// active, including whatever `top_row` currently equals: `Terminal::
+    /// page` (`crates/kernel/src/terminal.rs`) refuses every request
+    /// then, never the alternate screen's own content under a
+    /// primary-screen id - see its own doc for why, and `Terminal::
     /// leaving_the_alternate_screen_restores_the_exact_same_row_ids_and_
-    /// content` for the proof that both fields, and every row they and
-    /// the rest of scrollback still name, come back exactly as they were.
+    /// content` plus `Terminal::top_row_collapses_onto_oldest_row_during_
+    /// an_excursion_and_springs_back_on_exit` for the proof that both
+    /// fields, and every row they and the rest of scrollback still name,
+    /// come back exactly as they were on leaving.
     ///
     /// Across a column-count-changing resize, both fields move to the new
     /// epoch together, but are only *equal* at that instant when nothing
@@ -343,14 +356,16 @@ pub struct Screen {
     pub top_row: RowId,
     /// The absolute identity of the oldest row the pane still retains in
     /// the current epoch - the wire-facing twin of `Terminal::oldest_row`.
-    /// On the alternate screen, equal to [`top_row`](Screen::top_row) for
-    /// the same reason as above - and, like `top_row`, still names the
-    /// primary screen's own real floor throughout, frozen rather than
-    /// retired. Across a row-count-only resize, this one does **not**
-    /// move. Across a column-count-changing resize, it lands on the new
-    /// epoch's floor, the same instant `top_row` does. See the module doc
-    /// above ("Paging backward") for the contract a client follows with
-    /// both fields in hand.
+    /// Frozen at its own real value for the whole duration of an
+    /// alternate-screen excursion - unlike [`top_row`](Screen::top_row),
+    /// which does not stay at its own value then; see that field's own
+    /// doc for precisely what it reports instead, and why the two still
+    /// read equal to each other throughout regardless. Across a
+    /// row-count-only resize, this one does **not** move. Across a
+    /// column-count-changing resize, it lands on the new epoch's floor,
+    /// the same instant `top_row` does. See the module doc above ("Paging
+    /// backward") for the contract a client follows with both fields in
+    /// hand.
     pub oldest_row: RowId,
 }
 
@@ -461,10 +476,13 @@ pub enum ScreenUpdate {
         /// Whether the alternate screen is the one currently active, read
         /// on every call the same way `cursor` is (R4).
         alternate_screen: bool,
-        /// The live screen's own top row, read fresh on every call the
-        /// same way `cursor` is (this task, "a-terminal-to-use-every-day/
-        /// 15-top-row-identity"; `Screen::top_row`'s own doc says what it
-        /// means and how it moves).
+        /// The live screen's own top row **outside an alternate-screen
+        /// excursion** - read fresh on every call the same way `cursor`
+        /// is (this task, "a-terminal-to-use-every-day/15-top-row-
+        /// identity"; `Screen::top_row`'s own doc says precisely what it
+        /// reports instead while `alternate_screen` is `true`, and why -
+        /// not the frozen value a quick read of this field's name might
+        /// suggest).
         top_row: RowId,
         /// The oldest row the pane still retains in the current epoch,
         /// read fresh on every call the same way `cursor` is (`Screen::

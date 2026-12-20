@@ -29,7 +29,12 @@
 //! for why a prune can only ever be inferred from the primary screen's own
 //! `total_rows`, and [`Terminal::page`]'s own doc for why it cannot serve
 //! anything else in between without risking exactly the reuse that review
-//! found.
+//! found. That review's own second round found this file then claiming
+//! both [`Terminal::top_row`] and [`Terminal::oldest_row`] frozen during
+//! the excursion - true only for the latter: [`Terminal::top_row`]
+//! collapses onto [`Terminal::oldest_row`]'s own value for the excursion's
+//! duration and springs back on exit, which is not the same thing, and
+//! each method's own doc says so precisely.
 
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
@@ -541,6 +546,8 @@ impl Terminal {
     /// that freeze is correct) - never the alternate screen's own
     /// content, which [`Terminal::page`] refuses to serve under any id
     /// while the alternate screen is active, for exactly this reason.
+    /// [`Terminal::top_row`] is **not** frozen the same way during that
+    /// window - see its own doc.
     #[must_use]
     pub fn oldest_row(&self) -> RowId {
         oldest_row_of(self.epoch, self.rows_scrolled_off)
@@ -564,13 +571,27 @@ impl Terminal {
     /// for the active area's own rows) - so the top of the live screen
     /// sits at position `total - visible`, same epoch, same floor.
     ///
-    /// While the alternate screen is active, `total` and `visible` above
-    /// are read from *it*, not the primary - but the alternate screen
-    /// never retains scrollback of its own (`Terminal::primary_total_
-    /// rows`'s own doc), so `total == visible` there always, landing this
-    /// exactly on [`Terminal::oldest_row`] - the primary's own frozen
-    /// floor, not a fact about the alternate screen's own, momentary
-    /// content.
+    /// **While the alternate screen is active, this does not describe
+    /// `rows[0]` of anything, and does not stay at its own pre-excursion
+    /// value either** (pull request 133's own second review, against this
+    /// fix's first cut, which found exactly this stated wrongly in this
+    /// method's own doc and the sdk's). `total` and `visible` above are
+    /// read from the alternate screen, not the primary, and it never
+    /// retains scrollback of its own (`Terminal::primary_total_rows`'s
+    /// own doc), so `total == visible` there always - landing this
+    /// exactly on [`Terminal::oldest_row`]'s own, frozen value for the
+    /// whole excursion, not on this method's own value from before it
+    /// began. A caller must not read anything from this method during
+    /// that window beyond "it reports whatever `oldest_row` does right
+    /// now" (which `Screen::alternate_screen`/`ScreenUpdate::Delta::
+    /// alternate_screen`, on the same report, already say is all it can
+    /// mean then), and must not expect it to have held the value it had
+    /// before: it springs back to exactly that value, recomputed fresh
+    /// with nothing cached, the moment the alternate screen stops being
+    /// active, since nothing about the primary screen can have changed
+    /// while away. Pinned by test, before/during/after: `crates/kernel/
+    /// src/terminal.rs`'s own `top_row_collapses_onto_oldest_row_during_
+    /// an_excursion_and_springs_back_on_exit`.
     ///
     /// # Errors
     ///
@@ -596,10 +617,12 @@ impl Terminal {
     ///   the only one anything addresses, through one shared pointer, so
     ///   serving the alternate screen's own content under an id that
     ///   names a primary row before and after would be exactly the
-    ///   [`RowId`] reuse this type's own invariant forbids - even an id
-    ///   equal to [`Terminal::top_row`]/[`Terminal::oldest_row`] right
-    ///   now, which still names the primary's own frozen floor, not
-    ///   whatever the alternate screen is currently drawing. A caller
+    ///   [`RowId`] reuse this type's own invariant forbids - even
+    ///   [`Terminal::oldest_row`] itself right now, which still names the
+    ///   primary's own frozen floor, not whatever the alternate screen is
+    ///   currently drawing ([`Terminal::top_row`] is not frozen the same
+    ///   way during this window - see its own doc - but reports exactly
+    ///   this same value then, for the same reason). A caller
     ///   sees this coming: `Screen::alternate_screen`/`ScreenUpdate::
     ///   Delta::alternate_screen` already say so on the same report `top_
     ///   row`/`oldest_row` arrived on, so an empty reply while that was
@@ -1730,6 +1753,71 @@ mod tests {
         );
     }
 
+    /// The review's own second-round finding on pull request 133: `oldest_row` stays
+    /// frozen at its own pre-excursion value for the whole excursion, but `top_row`
+    /// does **not** - it collapses onto `oldest_row`'s own value the moment the
+    /// alternate screen becomes active (not because the live screen's own top row
+    /// happens to sit there - it is a side effect of `top_row_of`'s own formula
+    /// reading the alternate screen's `total_rows`/`rows` instead of the primary's,
+    /// and finding them equal, since the alternate screen keeps no scrollback of its
+    /// own), then springs back to exactly its own, unchanged pre-excursion value the
+    /// moment the alternate screen stops being active. Measured by the review as
+    /// `offset: 18`, then `0`, then `18` again in this exact fixture. Pinned directly,
+    /// before/during/after, so the docs this finding corrected
+    /// (`Screen::top_row`/`ScreenUpdate::Delta::top_row`'s own doc, the "Paging
+    /// backward" contract, and this method's own doc) cannot drift back to claiming
+    /// `top_row` is frozen too.
+    ///
+    /// `top_row_of`'s own formula is unchanged by this fix, but this test still has
+    /// a real negative control: reverting `Terminal::write`'s pruning inference to
+    /// the pre-fix heuristic (the same scratch edit the main fix's own control uses)
+    /// makes `rows_scrolled_off` itself jump on entry, which this method reads
+    /// directly - so it fails too, just not for the collapse/spring-back reason this
+    /// test is named for (confirmed by running it: it fails because `oldest_before`
+    /// no longer matches what `top_row`/`oldest_row` report at all once entered, not
+    /// because the collapse itself stopped happening). See the evidence comment.
+    #[test]
+    fn top_row_collapses_onto_oldest_row_during_an_excursion_and_springs_back_on_exit() {
+        let mut term = Terminal::new(10, 3, 1000).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+        let top_before = term.top_row().unwrap();
+        let oldest_before = term.oldest_row();
+        assert!(
+            top_before.offset > oldest_before.offset,
+            "this test needs real scrollback behind the live screen before entering alt"
+        );
+
+        term.write(b"\x1b[?1049h"); // enter the alternate screen
+
+        assert_eq!(
+            term.top_row().unwrap(),
+            oldest_before,
+            "top_row must collapse onto oldest_row's own value while the alternate \
+             screen is active, not stay at its own pre-excursion value"
+        );
+        assert_eq!(
+            term.oldest_row(),
+            oldest_before,
+            "oldest_row must not move while the alternate screen is active"
+        );
+
+        term.write(b"\x1b[?1049l"); // leave the alternate screen
+
+        assert_eq!(
+            term.top_row().unwrap(),
+            top_before,
+            "top_row must spring back to exactly its own pre-excursion value once the \
+             alternate screen is no longer active"
+        );
+        assert_eq!(
+            term.oldest_row(),
+            oldest_before,
+            "oldest_row still must not have moved, on either side of the excursion"
+        );
+    }
+
     /// The review's own reproducer on pull request 133, against this task's first
     /// cut, reproduced directly here: 20 lines into a 10x3 pane, `RowId { epoch: 0,
     /// offset: 18 }` named `"L18"` before entering the alternate screen and `"L00"`
@@ -1797,19 +1885,30 @@ mod tests {
 
     /// The same proof as above, with scrollback genuinely at its configured cap and
     /// real pruning having already happened before the excursion even starts - not
-    /// merely "more than zero rows scrolled off".
+    /// merely "more than zero rows scrolled off" (this test's own first cut fell into
+    /// exactly the trap `screens_oldest_row_field_is_the_real_floor_once_pruning_has_
+    /// actually_happened`'s own comment names: `scrollback_rows_kept() > 0` is true the
+    /// moment more lines than the viewport holds have been written, regardless of
+    /// whether the engine's own page-granularity pruning has evicted anything yet - a
+    /// small line count or short lines can sit entirely inside one page with nothing
+    /// actually retired, found the hard way by the review on this fix, by running the
+    /// test's own fixture standalone and finding `oldest_row` stuck at offset `0`
+    /// throughout. Reuses that sibling test's own fixture, which does reach a real
+    /// eviction, and its own `offset > 0` guard, rather than inventing a new one).
     #[test]
     fn an_excursion_at_the_scrollback_cap_does_not_reuse_any_kept_rows_identity() {
-        let mut term = Terminal::new(10, 3, 5).unwrap();
-        for i in 0..50 {
-            term.write(format!("L{i:02}\r\n").as_bytes());
+        let mut term = Terminal::new(10, 2, 500).unwrap();
+        let line = "x".repeat(60);
+        for _ in 0..4000 {
+            term.write(format!("{line}\r\n").as_bytes());
         }
-        assert!(
-            term.scrollback_rows_kept().unwrap() > 0,
-            "this test needs real pruning to have already happened"
-        );
 
         let oldest = term.oldest_row();
+        assert!(
+            oldest.offset > 0,
+            "this test needs real pruning to have already happened, not just an \
+             untouched epoch starting at offset 0"
+        );
         let before = term.page(oldest, u16::MAX).unwrap();
         assert!(!before.rows.is_empty());
 

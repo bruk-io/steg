@@ -406,14 +406,61 @@ fn is_paste_keystroke(keystroke: &gpui::Keystroke) -> bool {
         && !keystroke.modifiers.function
 }
 
+/// The standard bracketed-paste end marker (`CSI 201 ~`, DEC private mode 2004) -
+/// [`wrap_bracketed_paste`]'s own guard against the bracketed-paste injection class of bug
+/// (review finding 1): if a clipboard payload already contains this exact byte sequence, an
+/// unguarded wrap would close the bracket early, and the receiving program would read
+/// everything after it as ordinary typed keystrokes rather than pasted text. This is a
+/// documented class of terminal bug, not this task's own guess - WezTerm's own issue
+/// tracker, <https://github.com/wez/wezterm/issues/4765>, states it plainly: "If the text
+/// you're pasting happens to contain the same sequence of characters that the terminal uses
+/// to signify the end of a paste operation, it might prematurely signal the end of the
+/// paste," fixed there by escaping the end sequence within the pasted payload - steg takes
+/// the same "neutralise it before wrapping" approach but removes the marker outright rather
+/// than escaping it, since nothing downstream of this function ever needs to tell an escaped
+/// marker apart from ordinary text; the oss-sec mailing list states the underlying principle
+/// generally, <https://seclists.org/oss-sec/2018/q2/37>: "In bracketed paste mode, the only
+/// sequence that needs to be neutralized is the one that leaves the mode."
+const BRACKETED_PASTE_END_MARKER: &str = "\x1b[201~";
+
+/// Removes every occurrence of [`BRACKETED_PASTE_END_MARKER`] from `text`, repeating the
+/// pass until none remains. One pass is not enough: removing one real occurrence can leave
+/// the bytes on either side of it adjacent, and those bytes can themselves spell the marker
+/// again - for example `"A" + "\x1b[201" + "\x1b[201~" + "~" + "B"` has exactly one real
+/// occurrence (the middle one); removing it leaves `"A" + "\x1b[201" + "~" + "B"`, which is
+/// itself a new occurrence a single `str::replace` call never rescans for. Only the end
+/// marker is stripped - a pasted start marker (`\x1b[200~`) with no matching end cannot make
+/// the receiving program mistake anything for typed input, so [`wrap_bracketed_paste`]
+/// leaves it alone.
+fn strip_bracketed_paste_end_marker(text: &str) -> String {
+    let mut text = text.to_owned();
+    loop {
+        let stripped = text.replace(BRACKETED_PASTE_END_MARKER, "");
+        // A pass that removed nothing is always shorter by at least one marker's worth of
+        // bytes otherwise, so comparing lengths is enough to detect "nothing left to do"
+        // without a second, separate equality check on the whole string.
+        if stripped.len() == text.len() {
+            return stripped;
+        }
+        text = stripped;
+    }
+}
+
 /// Wraps `text` between the standard bracketed-paste markers (`CSI 200 ~` before, `CSI 201
 /// ~` after - DEC private mode 2004, xterm's own published convention) when
 /// `bracketed_paste` is `true`; returns it unchanged when `false` (R11's pure half). Beside
 /// `send_pasted_text`, which calls this on the clipboard text before normalising its line
 /// endings, so a program that turned the mode on sees the markers it asked for and a
 /// program that never did sees exactly what it sees today.
+///
+/// Every occurrence of the end marker already in `text` is removed first (review finding 1,
+/// [`strip_bracketed_paste_end_marker`]), so the result always has exactly one end marker,
+/// and it is always the very last bytes - never passed through unchanged when
+/// `bracketed_paste` is `false`, since there is nothing to guard against until this function
+/// is the one adding the markers in the first place.
 fn wrap_bracketed_paste(text: &str, bracketed_paste: bool) -> String {
     if bracketed_paste {
+        let text = strip_bracketed_paste_end_marker(text);
         format!("\x1b[200~{text}\x1b[201~")
     } else {
         text.to_owned()
@@ -902,5 +949,69 @@ mod send_pasted_text_tests {
             "\x1b[200~pasted\x1b[201~",
         );
         assert_eq!(wrap_bracketed_paste("pasted", false), "pasted");
+    }
+
+    /// Review finding 1 (bracketed-paste injection): whatever embedded end markers
+    /// `wrap_bracketed_paste` is given, the result has exactly one end marker and it is
+    /// always the very last bytes - the one invariant that matters, checked the same way
+    /// in every case below rather than hand-written per payload.
+    fn assert_exactly_one_trailing_end_marker(wrapped: &str) {
+        assert_eq!(
+            wrapped.matches("\x1b[201~").count(),
+            1,
+            "expected exactly one end marker, got {wrapped:?}",
+        );
+        assert!(
+            wrapped.ends_with("\x1b[201~"),
+            "the one end marker must be the last bytes, got {wrapped:?}",
+        );
+    }
+
+    #[test]
+    fn an_end_marker_embedded_in_the_middle_of_the_payload_is_removed() {
+        let wrapped = wrap_bracketed_paste("abc\x1b[201~def", true);
+        assert_eq!(wrapped, "\x1b[200~abcdef\x1b[201~");
+        assert_exactly_one_trailing_end_marker(&wrapped);
+    }
+
+    #[test]
+    fn an_end_marker_at_the_very_start_of_the_payload_is_removed() {
+        let wrapped = wrap_bracketed_paste("\x1b[201~abc", true);
+        assert_eq!(wrapped, "\x1b[200~abc\x1b[201~");
+        assert_exactly_one_trailing_end_marker(&wrapped);
+    }
+
+    #[test]
+    fn an_end_marker_at_the_very_end_of_the_payload_is_removed() {
+        let wrapped = wrap_bracketed_paste("abc\x1b[201~", true);
+        assert_eq!(wrapped, "\x1b[200~abc\x1b[201~");
+        assert_exactly_one_trailing_end_marker(&wrapped);
+    }
+
+    #[test]
+    fn two_end_markers_in_a_row_are_both_removed() {
+        let wrapped = wrap_bracketed_paste("abc\x1b[201~\x1b[201~def", true);
+        assert_eq!(wrapped, "\x1b[200~abcdef\x1b[201~");
+        assert_exactly_one_trailing_end_marker(&wrapped);
+    }
+
+    /// The nested/joining case `strip_bracketed_paste_end_marker`'s own doc describes: one
+    /// real end marker sits between two fragments, `"\x1b[201"` and `"~"`, that themselves
+    /// spell a *new* end marker once the real one between them is removed. A single
+    /// `str::replace` pass is provably not enough - the test's own fixture check below
+    /// proves that - so this only passes if the fix loops.
+    #[test]
+    fn removing_one_end_marker_that_joins_its_neighbours_into_a_new_one_is_also_removed() {
+        let payload = "A\x1b[201\x1b[201~~B";
+        assert_eq!(
+            payload.replace("\x1b[201~", ""),
+            "A\x1b[201~B",
+            "fixture check: a single replace pass must still leave one marker behind, or \
+             this test does not exercise the loop at all",
+        );
+
+        let wrapped = wrap_bracketed_paste(payload, true);
+        assert_eq!(wrapped, "\x1b[200~AB\x1b[201~");
+        assert_exactly_one_trailing_end_marker(&wrapped);
     }
 }

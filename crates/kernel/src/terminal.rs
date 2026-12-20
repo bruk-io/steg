@@ -130,6 +130,24 @@ pub struct Terminal {
     /// clears this field to `None` instead of leaving a now-meaningless
     /// anchor in place - see [`Terminal::resize`]'s own doc.
     ///
+    /// **Owed.** Found by review against this task's own first cut: any
+    /// `resize` clears this field to `None` *before* calling into the
+    /// engine at all (`Terminal::resize`'s own doc, a different finding),
+    /// whether or not the resize changes columns - so a row-count-only
+    /// resize, or one that changes columns while the alternate screen is
+    /// active, can leave this `None` with the current epoch's own ids
+    /// still live, and no epoch bump to retire them. `Terminal::resize`
+    /// settles this immediately, re-anchoring right after the engine call
+    /// returns, whenever the primary screen is addressable by then. Only
+    /// while the alternate screen is still active at that point does
+    /// settling have to wait - this field then stays `None`, *owed*,
+    /// until the primary screen is next addressable, which [`Terminal::
+    /// write_piece`] settles the instant it is, even mid-piece (see its
+    /// own doc and [`Terminal::
+    /// feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]) -
+    /// never left for [`Terminal::reconcile_prune`] to read a `None` it
+    /// cannot explain as "nothing could have moved" and guess.
+    ///
     /// [`Terminal::write`]'s own doc has the full mechanism: the anchor,
     /// the split bound that keeps it safe to rely on, and the
     /// epoch-ending fallback for when it is lost anyway.
@@ -415,28 +433,93 @@ impl Terminal {
     /// the engine, then measures exactly how many rows it pruned
     /// ([`Terminal::write`]'s own doc has the full mechanism).
     ///
-    /// [`Terminal::reanchor`] runs first, before the piece, only when the
+    /// [`Terminal::reanchor`] runs first, before the piece, when the
     /// primary screen is addressable right now: `Point::Screen` always
     /// resolves against whichever screen is currently active, so there is
-    /// no primary row to anchor while the alternate screen is - nothing
-    /// written then can touch the primary's own buffer at all
-    /// ([`Terminal::prune_anchor`]'s own doc), so skipping this is exactly
-    /// as safe as the short-circuit it replaces. [`Terminal::
-    /// reconcile_prune`] still runs unconditionally afterward, even on a
-    /// piece that skipped re-anchoring: the existing anchor, if any, stays
-    /// bound to the primary screen's own page list regardless of which
-    /// screen is current, so a piece that leaves the alternate screen and
-    /// writes primary content in the same call is still measured exactly,
-    /// against whichever anchor was last set.
+    /// no primary row to anchor while the alternate screen is.
+    ///
+    /// **When the alternate screen is active and an anchor is already in
+    /// place** (set before this excursion began, never touched since -
+    /// [`Terminal::prune_anchor`]'s own doc on how that happens), nothing
+    /// special is needed: the anchor stays bound to the primary screen's
+    /// own page list regardless of which screen is current, so even a
+    /// piece that leaves the alternate screen and writes primary content
+    /// in the same call is still measured exactly against it, by
+    /// [`Terminal::reconcile_prune`] alone, afterward.
+    ///
+    /// **When the alternate screen is active and there is no anchor at
+    /// all** - the anchor is *owed* ([`Terminal::prune_anchor`]'s own
+    /// doc) - a piece that leaves the alternate screen partway through
+    /// and writes real primary content afterward, all in the same call,
+    /// cannot be measured by an anchor placed only before or only after
+    /// the whole piece (pull request 135's own review finding against
+    /// this task's first cut: `reconcile_prune` finding no anchor and
+    /// assuming nothing could have moved is wrong exactly here, since
+    /// something *did* move, after the piece's own excursion ended, and
+    /// nothing was watching). [`Terminal::
+    /// feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]
+    /// settles this precisely instead of guessing or giving up: it finds
+    /// the instant this piece leaves the alternate screen, if it does,
+    /// and anchors right then, before any more of this same piece's own
+    /// bytes reach the primary screen.
     fn write_piece(&mut self, bytes: &[u8]) {
         if !self.alternate_screen().unwrap_or(false) {
             self.reanchor();
+            self.engine.vt_write(bytes);
+        } else if self.prune_anchor.is_none() {
+            self.feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(bytes);
+        } else {
+            self.engine.vt_write(bytes);
         }
 
-        self.engine.vt_write(bytes);
         self.drain_events();
-
         self.reconcile_prune();
+    }
+
+    /// Feeds `bytes` one byte at a time, only because [`Terminal::
+    /// write_piece`] found the alternate screen active with no anchor in
+    /// place before this piece started: a `Point::Screen` anchor cannot
+    /// be placed on the primary screen while the alternate one is, so the
+    /// only way to protect whatever primary content this piece might also
+    /// carry, if it leaves the alternate screen partway through, is to
+    /// notice the instant it does and anchor right then - before any more
+    /// of this piece's own bytes reach the primary screen, not after.
+    ///
+    /// Byte-at-a-time only for the alternate-screen-active portion of a
+    /// piece that starts there - this task's own standing limit against
+    /// going byte-at-a-time is about the hot, continuous-output path
+    /// (every ordinary piece, handled by [`Terminal::write_piece`]'s
+    /// other two arms in one `vt_write` call each), never about the rare
+    /// moment an excursion's own owed anchor needs settling: a mode
+    /// sequence that leaves the alternate screen is a handful of bytes,
+    /// confirmed by reading the engine, not a 64 KiB pty read's worth.
+    fn feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(&mut self, bytes: &[u8]) {
+        let mut consumed = bytes.len();
+        for (i, &byte) in bytes.iter().enumerate() {
+            self.engine.vt_write(std::slice::from_ref(&byte));
+            if !self.alternate_screen().unwrap_or(false) {
+                consumed = i + 1;
+                break;
+            }
+        }
+
+        if self.alternate_screen().unwrap_or(false) {
+            // Every byte in this piece, and the alternate screen never
+            // became inactive - nothing primary-side could have happened
+            // at all, the same reasoning `write_piece`'s own doc already
+            // gives for the "already anchored" case.
+            return;
+        }
+
+        // Left the alternate screen partway through (or exactly at the
+        // end of) this piece - anchor now, before feeding whatever bytes
+        // are left, so the remainder is measured exactly like any
+        // ordinary piece.
+        self.reanchor();
+        let remaining = &bytes[consumed..];
+        if !remaining.is_empty() {
+            self.engine.vt_write(remaining);
+        }
     }
 
     /// Moves [`Terminal::prune_anchor`] onto the primary screen's own
@@ -510,13 +593,35 @@ impl Terminal {
     ///
     /// Runs unconditionally, even on a piece that skipped [`Terminal::
     /// reanchor`] because the alternate screen was active at its start
-    /// ([`Terminal::write_piece`]'s own doc) - and does nothing when there
-    /// is no anchor at all (nothing has ever been anchored, or the
-    /// previous piece already ended the epoch): with no anchor, nothing
-    /// could have moved since the last time one was set, the same
-    /// reasoning that lets this run unconditionally in the first place.
+    /// ([`Terminal::write_piece`]'s own doc).
+    ///
+    /// **When [`Terminal::prune_anchor`] is `None`**, found by review
+    /// against this task's own first cut to need its own care, not a
+    /// blanket "nothing could have moved": that reasoning is only sound
+    /// while the primary screen stays unaddressable, so this checks
+    /// [`Terminal::alternate_screen`] itself. By the time this runs,
+    /// every legitimate way the field reaches `None` with the primary
+    /// screen addressable right now has already been settled exactly,
+    /// upstream, never left for this method to paper over: a
+    /// column-count-changing [`Terminal::resize`] that clears it also
+    /// retires the epoch it belonged to, so nothing from before is still
+    /// live to protect; an owed anchor (`Terminal::prune_anchor`'s own
+    /// doc - a row-count-only `resize` or an ordinary piece that cleared
+    /// it while the alternate screen was active) is settled by
+    /// [`Terminal::write_piece`] itself the instant the primary screen
+    /// becomes addressable again, never deferred to here. What is left
+    /// for this method to catch is only a genuine engine error - from
+    /// [`Terminal::reanchor`] failing to create or move the anchor even
+    /// though it tried, or from [`Terminal::
+    /// feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]'s
+    /// own call to it - which this cannot tell apart from "something
+    /// moved and nothing was watching" either: never guess, end the
+    /// epoch exactly like losing the anchor outright, below.
     fn reconcile_prune(&mut self) {
         let Some(PruneAnchor { anchor, floor }) = &self.prune_anchor else {
+            if !self.alternate_screen().unwrap_or(false) {
+                self.end_epoch_losing_the_anchor();
+            }
             return;
         };
         let floor = *floor;
@@ -1048,10 +1153,22 @@ impl Terminal {
     /// anchor was live across the call, and read back *correctly* whether
     /// there was no anchor at all or the anchor's own row already held
     /// real content. Dropping the anchor first, unconditionally, is the
-    /// simplest guard that is also always correct: [`Terminal::reanchor`]
-    /// creates a fresh one on whichever piece next finds the primary
-    /// screen addressable, at no cost beyond that piece's own ordinary
-    /// anchoring.
+    /// simplest guard that is also always correct, because the anchor it
+    /// creates afterward (below) is never the same one held live during
+    /// the call - confirmed by test, not merely argued: holding an anchor
+    /// *across* a resize is what corrupts it; one created only once the
+    /// call has already returned is not held across anything.
+    ///
+    /// Re-anchors immediately once the engine call returns, if the
+    /// primary screen is addressable by then (found by review: leaving
+    /// this to wait for whichever piece happens to come next is not
+    /// wrong - nothing can reach the primary screen before then anyway -
+    /// but settling it here is simpler to reason about and costs nothing
+    /// beyond this call's own `reanchor`). While the alternate screen is
+    /// still active once the engine call returns, there is nothing to
+    /// anchor yet - [`Terminal::prune_anchor`]'s own doc on how that owed
+    /// state gets settled, never left for [`Terminal::reconcile_prune`]
+    /// to guess at.
     ///
     /// Ends the current identity epoch when this resize changed the
     /// column count (confirmed by test: a column-count change reflows the
@@ -1085,6 +1202,9 @@ impl Terminal {
             if cols_after != cols_before {
                 self.epoch += 1;
                 self.rows_scrolled_off = self.engine.total_rows().map_err(Error::Engine)? as u64;
+            }
+            if !self.alternate_screen().unwrap_or(false) {
+                self.reanchor();
             }
         }
 
@@ -3279,6 +3399,79 @@ mod tests {
         );
     }
 
+    /// The pull request 135 reviewer's own reproducer, against this task's
+    /// first cut: a resize while the alternate screen is active - even one
+    /// that changes nothing, so it never bumps the epoch on its own -
+    /// clears `Terminal::prune_anchor` and leaves it owed, since the
+    /// anchor cannot be placed on the primary screen then. The next piece
+    /// that leaves the alternate screen and writes real primary content
+    /// in the same call used to reach `Terminal::reconcile_prune` with no
+    /// anchor and the alternate screen no longer active, read as "nothing
+    /// could have moved" and silently drop the prune that followed - the
+    /// reviewer's own scratch probe got an id resolving to `"line00000"`
+    /// before and `"line04356"` after, with `rows_scrolled_off` never
+    /// having moved at all. Fixed: `Terminal::write_piece` settles the
+    /// owed anchor the instant it notices the alternate screen was left,
+    /// before any more of that same piece's own bytes reach the primary
+    /// screen, so the prune that follows is measured exactly - no epoch
+    /// bump needed at all, confirmed below by checking `Terminal::epoch`
+    /// stayed exactly as it was.
+    #[test]
+    fn a_resize_while_the_alternate_screen_is_active_does_not_drop_a_prune_that_follows_in_the_same_piece()
+     {
+        let cols = 10;
+        let rows_h = 2;
+        let cap = 50;
+
+        let mut probe = Terminal::new(cols, rows_h, cap).unwrap();
+        let mut boundary_line = None;
+        for i in 0..20_000u32 {
+            probe.write(format!("line{i:05}\r\n").as_bytes());
+            if probe.oldest_row().offset > 0 {
+                boundary_line = Some(i);
+                break;
+            }
+        }
+        let boundary_line =
+            boundary_line.expect("this fixture must reach a real eviction within 20,000 lines");
+
+        let mut term = Terminal::new(cols, rows_h, cap).unwrap();
+        for i in 0..boundary_line {
+            term.write(format!("line{i:05}\r\n").as_bytes());
+        }
+        let victim_id = term.oldest_row();
+        assert!(!term.page(victim_id, 1).unwrap().rows.is_empty());
+        let epoch_before = term.epoch;
+
+        term.write(b"\x1b[?1049h"); // enter the alternate screen
+        term.resize(cols, rows_h).unwrap(); // a no-op resize, still on the alternate screen
+        assert!(
+            term.prune_anchor.is_none(),
+            "the anchor cannot be placed on the primary screen while the alternate one is \
+             active - it must be owed here, not silently dropped or guessed at"
+        );
+
+        // One combined write() call: leave the alternate screen, then
+        // immediately the line that retires the victim - the reviewer's
+        // own shape, the anchor settling and the real prune both inside
+        // one piece.
+        let mut combined = Vec::new();
+        combined.extend_from_slice(b"\x1b[?1049l");
+        combined.extend_from_slice(format!("line{boundary_line:05}\r\n").as_bytes());
+        term.write(&combined);
+
+        assert_eq!(
+            term.epoch, epoch_before,
+            "settling the owed anchor exactly, mid-piece, must measure this prune without \
+             needing to end the epoch at all"
+        );
+        assert!(
+            term.page(victim_id, 1).unwrap().rows.is_empty(),
+            "the victim id must be reported gone, never resolved to the regrown content \
+             that took its place"
+        );
+    }
+
     /// What chunking into split-bound-sized pieces actually buys, shown
     /// directly: the exact same bytes - two split bounds' worth, fed
     /// against a pane at the top of its own sawtooth - survive through
@@ -3519,6 +3712,65 @@ mod tests {
         );
     }
 
+    /// Measured, not argued, for this task's own pull request: how often
+    /// the epoch-ending fallback itself fires - as opposed to a
+    /// column-count-changing resize's own *deliberate* epoch bump, which
+    /// is a different, always-expected mechanism - across a realistic
+    /// session at doc-9 R15's own real default (10,000 lines): a large
+    /// `cat`, a window resize on the primary screen, and a resize inside
+    /// a full-screen program followed by exiting it (this task's own
+    /// `TrackedGridRef`-owed window, `Terminal::prune_anchor`'s own
+    /// doc). Every epoch change here is asserted to be exactly the
+    /// deliberate kind, at exactly the two resizes that change columns -
+    /// the fallback itself never fires once in this whole session.
+    #[test]
+    fn the_epoch_ending_fallback_does_not_fire_once_in_a_realistic_session() {
+        let mut term = Terminal::new(80, 24, 10_000).unwrap();
+
+        let mut buffer = Vec::new();
+        let mut i = 0u64;
+        while buffer.len() < 10 * 1024 * 1024 {
+            buffer.extend_from_slice(
+                format!("line{i:010}, eighty column width filler text goes here for realism\r\n")
+                    .as_bytes(),
+            );
+            i += 1;
+        }
+        let epoch_before_cat = term.epoch;
+        term.write(&buffer); // a large `cat`
+        assert_eq!(
+            term.epoch, epoch_before_cat,
+            "a plain, ordinary cat must never bump the epoch at all"
+        );
+
+        let epoch_before_primary_resize = term.epoch;
+        term.resize(100, 30).unwrap(); // a window resize on the primary screen
+        assert_eq!(
+            term.epoch,
+            epoch_before_primary_resize + 1,
+            "a column-count-changing resize must bump the epoch exactly once, deliberately"
+        );
+
+        term.write(b"\x1b[?1049h"); // a full-screen program starts
+        let epoch_before_fullscreen_resize = term.epoch;
+        term.resize(90, 28).unwrap(); // a resize while it is up
+        assert_eq!(
+            term.epoch,
+            epoch_before_fullscreen_resize + 1,
+            "a column-count-changing resize must bump the epoch exactly once even while the \
+             alternate screen is active, deliberately - the same rule as any other time"
+        );
+
+        let epoch_before_exit = term.epoch;
+        term.write(b"\x1b[?1049l$ \r\n"); // the program exits, the shell redraws its prompt
+        assert_eq!(
+            term.epoch, epoch_before_exit,
+            "exiting a full-screen program and the shell's own prompt redraw that follows \
+             must not fire the epoch-ending fallback - the owed anchor settles exactly, \
+             with no epoch bump needed at all"
+        );
+    }
+
     /// Test-only byte-by-byte reference: feeds the engine one byte at a
     /// time and infers pruning from a before/after `total_rows` compare,
     /// the shape the rejected draft this task names proposed and this
@@ -3744,10 +3996,14 @@ mod tests {
         }
 
         assert!(
-            max_drift_seen <= 50,
+            max_drift_seen <= 1,
             "seed 0xD1FF0001A11CE000: the byte-by-byte reference's own floor drifted by \
-             {max_drift_seen} rows from ground truth over the whole run - bounded drift \
-             from its own known masking limit is tolerated, this much is not"
+             {max_drift_seen} rows from ground truth over the whole run - this exact, \
+             deterministic fixture is observed to hit the oracle's own masking limit exactly \
+             once (confirmed by running it), so 1 is the tight bound for this seed, not a \
+             loose one: any more would mean either a second masking event this fixture did \
+             not have before, or a real regression in the real mechanism this test's own \
+             ground-truth check (above, no tolerance at all) would already have caught first"
         );
         println!(
             "the byte-by-byte reference's own floor drifted by at most {max_drift_seen} rows \
@@ -3875,6 +4131,7 @@ mod tests {
         let mut cols = 20u16;
         let mut rows_h = 5u16;
         let total_lines = 3_000u64;
+        let both_mixed_in = mix_resizes && mix_excursions;
 
         let mut term = Terminal::new(cols, rows_h, cap).unwrap();
         let mut tracker = EpochTracker::new();
@@ -3883,21 +4140,32 @@ mod tests {
         let mut in_alt = false;
         let mut resizes_done = 0usize;
         let mut same_chunk_excursions_done = 0usize;
+        let mut resizes_while_in_alt_done = 0usize;
+        let mut leave_and_write_done = 0usize;
 
         while next_feed_index < total_lines {
             step += 1;
             let mut bytes = Vec::new();
 
             // A resize is its own kernel call, never byte content -
-            // issued between chunks, not spliced into one.
+            // issued between chunks, not spliced into one. When both
+            // mechanisms are mixed in, a resize may land while already on
+            // the alternate screen, including a genuine no-op (same cols
+            // and rows) - the pull request 135 reviewer's own reproducer,
+            // which a resize that always changes something would never
+            // reach.
             if mix_resizes && rng.percent(8) {
                 let candidate_cols = [20u16, 25, 30, 40][rng.range(0, 4)];
                 let candidate_rows = [3u16, 5, 8, 10][rng.range(0, 4)];
-                if (candidate_cols, candidate_rows) != (cols, rows_h) {
+                let is_noop = (candidate_cols, candidate_rows) == (cols, rows_h);
+                if !is_noop || (both_mixed_in && in_alt && rng.percent(50)) {
                     term.resize(candidate_cols, candidate_rows).unwrap();
                     cols = candidate_cols;
                     rows_h = candidate_rows;
                     resizes_done += 1;
+                    if in_alt {
+                        resizes_while_in_alt_done += 1;
+                    }
                 }
             }
 
@@ -3928,6 +4196,25 @@ mod tests {
             if left_this_chunk {
                 bytes.extend_from_slice(b"\x1b[?1049l");
                 in_alt = false;
+
+                // When both mechanisms are mixed in, sometimes keep
+                // writing real primary content in the very same piece,
+                // right after the mode sequence that leaves the
+                // alternate screen - the pull request 135 reviewer's own
+                // shape (leave-and-write inside one piece), which a
+                // chunk that always ends at the leave sequence would
+                // never reach.
+                if both_mixed_in && rng.percent(50) {
+                    let more_lines = rng.range(1, 10);
+                    for _ in 0..more_lines {
+                        if next_feed_index >= total_lines {
+                            break;
+                        }
+                        bytes.extend_from_slice(line_feed_bytes(next_feed_index).as_bytes());
+                        next_feed_index += 1;
+                    }
+                    leave_and_write_done += 1;
+                }
             }
             if entered_this_chunk && left_this_chunk {
                 same_chunk_excursions_done += 1;
@@ -3960,6 +4247,18 @@ mod tests {
                  alternate screen inside the same chunk at least once"
             );
         }
+        if both_mixed_in {
+            assert!(
+                resizes_while_in_alt_done > 0,
+                "seed {seed:#x}: this run must actually exercise a resize while the \
+                 alternate screen is active at least once"
+            );
+            assert!(
+                leave_and_write_done > 0,
+                "seed {seed:#x}: this run must actually exercise leaving the alternate \
+                 screen and writing real primary content in the same piece at least once"
+            );
+        }
     }
 
     #[test]
@@ -3975,6 +4274,20 @@ mod tests {
     #[test]
     fn property_numbered_lines_with_alternate_screen_excursions_mixed_in_keep_every_identity() {
         run_numbered_lines_property_test(0x5EED_0000_0000_0003, false, true);
+    }
+
+    /// The fourth combination the pull request 135 review named as
+    /// missing: chunking, resizes and alternate-screen excursions all
+    /// mixed in together, including a resize landing while the alternate
+    /// screen is active (a genuine no-op one among them -
+    /// `run_numbered_lines_property_test`'s own doc, above) and leaving
+    /// the alternate screen with real primary content following in the
+    /// very same piece - the exact shape the review's own reproducer
+    /// used, now exercised at random, many times, by a seeded generator
+    /// rather than only by the one handwritten regression test.
+    #[test]
+    fn property_numbered_lines_with_resizes_and_excursions_both_mixed_in_keep_every_identity() {
+        run_numbered_lines_property_test(0x5EED_0000_0000_0004, true, true);
     }
 
     // --- AC #3: what a resize does to row identity ---

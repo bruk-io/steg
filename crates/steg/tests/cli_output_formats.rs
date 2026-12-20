@@ -243,7 +243,7 @@ fn identifier_renders_the_bare_id_plain_and_is_unchanged_by_quiet() {
 // --- Records -----------------------------------------------------------------
 
 #[test]
-fn records_render_plain_json_and_quiet_through_a_real_server() {
+fn records_render_plain_through_a_real_server() {
     let dir = ScopedTempDir::new();
     let socket = dir.path("sock");
     let _guard = ServerAtSocket(socket.clone());
@@ -268,6 +268,32 @@ fn records_render_plain_json_and_quiet_through_a_real_server() {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
+
+    let plain = run_steg(&["session", "list"], &socket);
+    assert_success(&plain);
+    assert_eq!(stdout_of(&plain), expected_plain);
+}
+
+#[test]
+fn records_render_quiet_and_json_through_a_real_server() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("sock");
+    let _guard = ServerAtSocket(socket.clone());
+
+    let first = run_steg(&["session", "new", "--label", "first", "--json"], &socket);
+    assert_success(&first);
+    wait_for_socket(&socket, Duration::from_secs(5));
+    let second = run_steg(&["session", "new", "--label", "second", "--json"], &socket);
+    assert_success(&second);
+
+    let listed_json = run_steg(&["session", "list", "--json"], &socket);
+    assert_success(&listed_json);
+    let records = json_of(&listed_json);
+    let records = records
+        .as_array()
+        .expect("session.list prints a JSON array");
+    assert_eq!(records.len(), 2, "exactly the two sessions created above");
+
     let expected_ids: Vec<&str> = records
         .iter()
         .map(|object| {
@@ -277,10 +303,6 @@ fn records_render_plain_json_and_quiet_through_a_real_server() {
                 .expect("an id")
         })
         .collect();
-
-    let plain = run_steg(&["session", "list"], &socket);
-    assert_success(&plain);
-    assert_eq!(stdout_of(&plain), expected_plain);
 
     let quiet = run_steg(&["session", "list", "-q"], &socket);
     assert_success(&quiet);
@@ -300,7 +322,7 @@ fn records_render_plain_json_and_quiet_through_a_real_server() {
 // --- Record --------------------------------------------------------------------
 
 #[test]
-fn record_renders_plain_json_and_quiet_through_a_real_server() {
+fn record_renders_plain_through_a_real_server() {
     let dir = ScopedTempDir::new();
     let socket = dir.path("sock");
     let _guard = ServerAtSocket(socket.clone());
@@ -322,6 +344,22 @@ fn record_renders_plain_json_and_quiet_through_a_real_server() {
     let plain = run_steg(&["session", "show", &session_id], &socket);
     assert_success(&plain);
     assert_eq!(stdout_of(&plain), format!("{expected_plain}\n"));
+}
+
+#[test]
+fn record_renders_quiet_through_a_real_server() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("sock");
+    let _guard = ServerAtSocket(socket.clone());
+
+    let created = run_steg(&["session", "new", "--label", "show-me", "--json"], &socket);
+    assert_success(&created);
+    let session_id = json_of(&created)
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .expect("an id")
+        .to_owned();
+    wait_for_socket(&socket, Duration::from_secs(5));
 
     // `-q` on a record reduces to `fields[0]` (decision 4) - `"id"`,
     // since `session_fields()` declares it first.

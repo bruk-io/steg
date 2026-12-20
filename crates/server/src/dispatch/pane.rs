@@ -228,29 +228,24 @@ fn split(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
     Ok(Outcome::Pane(new_pane))
 }
 
-/// `pane.close` (AC #4): refuses while the pane's own program is running
-/// and `--force` was not given, with `ErrorCode::ProgramRunning`, touching
-/// nothing. This is a dispatch-level policy over the kernel's own
-/// `Pane::program_status()`, because the kernel's `close_pane` has no concept of
-/// "refuse" (TASK-1.40's own plan rejected threading a force flag through
-/// its signature, the same reasoning this plan's own §5 repeats). With
-/// `--force`, this always proceeds (whether anything is running or not):
-/// the kernel's own tree has no notion of a still-running OS process
-/// either way, only of a pane that exists or does not. Actually ending a
-/// running program is `Runtime::close_and_dispatch`'s own job (TASK-1.78
-/// §5), and it happens *after* this call returns, not before - once the
-/// kernel has reported what the close removed, under the same lock, the
-/// caller pops that pane's handle and asks it to end, outside the lock.
+/// `pane.close`: closes the pane, touching nothing else. The refusal this
+/// arm used to run itself (while the pane's own program is running and
+/// `--force` was not given, `ErrorCode::ProgramRunning`) moved to
+/// `Runtime::close_and_dispatch` (closing-an-idle-pane/02) - the only
+/// place `pane.close`/`tab.close`/`session.close` are ever reached from,
+/// and the only one with a live `PaneHandle` to ask a shell pane whether
+/// it has a foreground job (R1/R2): this function's own signature, like
+/// `send`'s below, has no way to reach one at all. By the time this runs,
+/// either `--force` was given or `close_and_dispatch`'s own check has
+/// already let the close through - the kernel's own tree has no notion of
+/// a still-running OS process either way, only of a pane that exists or
+/// does not. Actually ending a running program is still
+/// `Runtime::close_and_dispatch`'s own job (TASK-1.78 §5), and it happens
+/// *after* this call returns, not before - once the kernel has reported
+/// what the close removed, under the same lock, the caller pops that
+/// pane's handle and asks it to end, outside the lock.
 fn close(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_pane(tree, context, request)?;
-    let force = param_bool(request, "force").unwrap_or(false);
-
-    if !force
-        && super::any_pane_running(tree, &super::panes_in_close_scope(tree, context, request)?)
-    {
-        return Err(super::program_running());
-    }
-
     let closed = tree.close_pane(id).map_err(map_kernel_error)?;
     Ok(Outcome::PaneClosed(closed))
 }

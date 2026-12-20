@@ -2,6 +2,7 @@
 //! and force_end with its numbered passes" - the task's own pairing, not
 //! a seam invented here).
 
+use std::collections::HashMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,26 @@ impl Runtime {
             Ok(scope) => scope,
             Err(error) => return Response::Error(error),
         };
+
+        // The refusal itself (closing-an-idle-pane/02): this is now the
+        // one and only place `pane.close`/`tab.close`/`session.close`
+        // are ever refused from - each dispatch arm dropped its own copy
+        // of this check, since `Runtime::handle` never reaches any of
+        // them any other way (the `match` in `handle`, above). It has to
+        // live here and not in a pure `dispatch` arm because a shell
+        // pane's own refusal (R1/R2) needs a live `PaneHandle` to ask
+        // whether it has a foreground job, and no `dispatch` arm's own
+        // signature has a way to reach one - `state.panes` is already in
+        // scope beside `state.tree`, under the one lock this whole
+        // method already holds.
+        if !dispatch::param_bool(request, "force").unwrap_or(false)
+            && scope
+                .iter()
+                .any(|&pane| pane_blocks_close(&state.tree, &state.panes, pane))
+        {
+            return Response::Error(dispatch::program_running());
+        }
+
         // Same reason, for this task's own closure events (§5): the one
         // thing every case needs that the kernel's own return value
         // cannot give (which session this cascade is scoped to, for
@@ -133,6 +154,45 @@ impl Runtime {
         force_end(to_force, self.force_grace);
 
         response
+    }
+}
+
+/// Whether `pane` blocks a plain close (no `--force`) - the check
+/// `close_and_dispatch` runs over its own `scope`, now the one and only
+/// place any of `pane.close`/`tab.close`/`session.close` is ever refused
+/// from (closing-an-idle-pane/02). A command pane
+/// (`Pane::closes_on_exit() == false`, R3) blocks on
+/// `program_status() == Running`, bit for bit
+/// `dispatch::any_pane_running`'s own per-pane test - that helper itself
+/// is untouched, in body and in meaning, and keeps its one remaining
+/// caller (`pane.send`'s own refusal, R5). A shell pane
+/// (`closes_on_exit() == true`, R1/R2) blocks only when it has a
+/// foreground job right now (`PaneHandle::has_foreground_job`,
+/// closing-an-idle-pane/01); a pane with no live handle in `panes`
+/// counts as blocking too, the same conservative read `has_foreground_job`
+/// itself already uses for an unreadable pty (the spec's area of concern
+/// C2) - the cost of guessing wrong this way is an unnecessary
+/// `--force`, never a close that goes through when it should not have. A
+/// pane id that cannot be found in `tree` at all (never expected - these
+/// are only ever ids `panes_in_close_scope` just read straight out of the
+/// same tree) does not block either, the same "nothing to refuse"
+/// reading `any_pane_running`'s own doc already gives for that edge case.
+fn pane_blocks_close(tree: &Tree, panes: &HashMap<PaneId, PaneHandle>, pane: PaneId) -> bool {
+    let Some(kernel_pane) = tree
+        .tab_of_pane(pane)
+        .and_then(|tab_id| dispatch::find_tab(tree, tab_id))
+        .and_then(|tab| tab.pane(pane))
+    else {
+        return false;
+    };
+
+    if kernel_pane.closes_on_exit() {
+        panes.get(&pane).is_none_or(PaneHandle::has_foreground_job)
+    } else {
+        matches!(
+            kernel_pane.program_status(),
+            Some(steg_sdk::ProgramStatus::Running)
+        )
     }
 }
 

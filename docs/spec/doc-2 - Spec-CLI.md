@@ -311,6 +311,7 @@ Decided by Bruk on 2026-11-13:
 
 - **A program to run is given after `--`.** `steg pane split -- htop -d 5`, and the same on `session new` and `tab new`. It is the one exception to a single positional, and follows `env`, `ssh` and `sudo`.
 - **`close` refuses while programs are still running, and `server stop` refuses while any session exists,** with status 1 and a message naming `--force`. With `--force` they go ahead. `server stop` asks about sessions, not programs, because a pane whose program has ended still holds output a person may want (section 6).
+- **Refined on 2026-12-20 by the orchestrator standing in for Bruk (`intent/closing-an-idle-pane`):** for a shell pane, "a program is still running" means a foreground job, not the shell itself - see doc-15's new requirement, R127.
 - **`pane send` refuses a pane with no running program,** with status 1: the API's `ProgramNotRunning`, the mirror of the refusal above. `--key` takes one of a fixed list of names (enter, tab, backspace, escape, the arrows, home, end, pageup, pagedown, insert, delete, f1 to f12) and an unknown name is bad usage, status 2; so is `--text` together with `--key`. In M1 a call sends one key: `--key` given more than once waits on list-valued flags in the API description.
 - **A target's parts are separated by `/`,** as in `work/2/logs`.
 

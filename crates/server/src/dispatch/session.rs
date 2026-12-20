@@ -5,8 +5,8 @@ use steg_sdk::{ApiError, Request, SessionId, SessionRecord};
 
 use super::outcome::Outcome;
 use super::{
-    Context, bad_request, map_kernel_error, not_implemented_yet, param_bool, param_i64,
-    param_present, param_str, target_session, wire_position_to_index,
+    Context, bad_request, map_kernel_error, not_implemented_yet, param_i64, param_present,
+    param_str, target_session, wire_position_to_index,
 };
 
 /// Every `session.*` method this module matches on, checked against
@@ -88,23 +88,14 @@ fn new(tree: &mut Tree, request: &Request) -> Result<Outcome, ApiError> {
     Ok(Outcome::Session(id))
 }
 
-/// `session.close` (AC #4): refuses while any pane of any of the
-/// session's tabs has a program running and `--force` was not given,
-/// with `ErrorCode::ProgramRunning`, touching nothing - the same
-/// dispatch-level policy `pane::close`/`tab::close` use, over every pane
-/// the session holds. With `--force`, this always proceeds - see
-/// `pane::close`'s own doc for why ending whatever was still running is
-/// not this function's own job either.
+/// `session.close`: closes the session, touching nothing else. The
+/// refusal this arm used to run itself (while any pane of any of the
+/// session's tabs has a program running and `--force` was not given)
+/// moved to `Runtime::close_and_dispatch` (closing-an-idle-pane/02) - see
+/// `pane::close`'s own doc for why, and for the same reason ending
+/// whatever was still running is not this function's own job either.
 fn close(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_session(tree, context, request)?;
-    let force = param_bool(request, "force").unwrap_or(false);
-
-    if !force
-        && super::any_pane_running(tree, &super::panes_in_close_scope(tree, context, request)?)
-    {
-        return Err(super::program_running());
-    }
-
     tree.close_session(id).map_err(map_kernel_error)?;
     Ok(Outcome::Nothing)
 }

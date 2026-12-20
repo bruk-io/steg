@@ -593,8 +593,12 @@ mod tests {
         // Simulates the window `attach_pane`'s own released lock opened:
         // the pane closes after a client is told it attached (the
         // reply above already went out) but before `arm_attachment`
-        // ever runs - `--force`, since a shell left running counts as
-        // still running from the kernel's own point of view.
+        // ever runs. `--force` here is not about what counts as
+        // "running" (closing-an-idle-pane/02): this pane runs its own
+        // program (`sleep 100`), which already blocks a plain close on
+        // its own (R3) - `--force` is what lets this test exercise the
+        // attach-then-close race at all, without that unrelated refusal
+        // getting in the way first.
         let close_request = Request {
             method: "pane.close".to_string(),
             params: serde_json::json!({"target": target, "force": true})

@@ -295,9 +295,20 @@ impl GateState {
     /// [`spawn_relay`]'s own reap loop needs to call this from *inside*
     /// a critical section it is already holding for `child.try_wait()`,
     /// not acquire a second one.
+    ///
+    /// Also clears `foreground_pgid` (`closing-an-idle-pane/01`, review
+    /// finding): this run's own `Arc` clone of `master` lives inside
+    /// that closure, and on `main` today `master` was owned solely by
+    /// the `resize` closure inside `Running`, dropped the moment
+    /// `current.take()` runs on `PaneCommand::Exited` - i.e. at program
+    /// exit, not at pane close. Leaving `foreground_pgid` set here would
+    /// keep that `Arc` (and the pty master, and its `Mutex`) alive past
+    /// that point, outliving a run it used to die with, until the next
+    /// `begin_run` overwrites it or the whole `PaneHandle` drops.
     fn clear_if_current(&mut self, generation: u64) {
         if self.generation == generation {
             self.pid = None;
+            self.foreground_pgid = None;
         }
     }
 }
@@ -2054,6 +2065,39 @@ mod tests {
         );
     }
 
+    /// `clear_if_current` clears `foreground_pgid` alongside `pid`
+    /// (`closing-an-idle-pane/01` review finding): this run's own `Arc`
+    /// clone of `master` lives inside that closure, and must not
+    /// outlive the run it belongs to any more than `pid` does - on
+    /// `main` before this fix, `master` was owned solely by the
+    /// `resize` closure inside `Running`, dropped at the same moment
+    /// `pid` is cleared here (program exit); leaving `foreground_pgid`
+    /// set would keep that `Arc` (and the pty master) alive past that
+    /// point instead.
+    #[test]
+    fn clear_if_current_also_drops_the_runs_own_foreground_pgid_reader() {
+        let gate = super::RunGate::new();
+        let generation = gate.begin_run(Some(100), Box::new(|| Some(100)));
+        assert!(
+            gate.lock().foreground_pgid.is_some(),
+            "begin_run must record the closure before this test clears it"
+        );
+
+        gate.lock().clear_if_current(generation);
+
+        assert!(
+            gate.lock().pid.is_none(),
+            "pid must be cleared, the existing behaviour this test does \
+             not change"
+        );
+        assert!(
+            gate.lock().foreground_pgid.is_none(),
+            "the run's own foreground_pgid reader - and the Arc clone of \
+             master it holds - must be dropped at the same moment pid is, \
+             not kept alive until the next begin_run or the pane's own drop"
+        );
+    }
+
     /// TASK-1.78's review (a nit of the engineer's own): the reap poll's
     /// own backoff, proven as the pure doubling-and-cap it actually is,
     /// not only by trusting `spawn_relay`'s own real-process tests above
@@ -2655,6 +2699,44 @@ mod foreground_job_tests {
             false,
             "the shell never regained the pty's foreground process group \
              once its own sleep ended",
+        );
+
+        handle.shutdown();
+    }
+
+    /// Once the pane's own program has actually exited - the shell
+    /// itself, not merely a job inside it ending - `has_foreground_job`
+    /// answers `true`, the conservative read (area of concern C2):
+    /// `GateState::clear_if_current` clears both `pid` and
+    /// `foreground_pgid` on exit (the review finding this task's own
+    /// pull request fixed), so neither is `Some`, and `None` either way
+    /// counts as "something is running." Doc-15 R97 already closes a
+    /// shell pane the instant its own shell exits, before any `pane
+    /// close` could ever reach this method on a dead run - this test
+    /// is about `has_foreground_job`'s own correctness in isolation,
+    /// not a path anything in this crate's own dispatch takes today.
+    #[test]
+    fn a_shell_that_has_exited_answers_true_the_conservative_read() {
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(
+            real_zsh_spec(),
+            steg_sdk::PaneId::from_raw(103),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            TEST_TICK,
+        )
+        .unwrap();
+
+        handle.send_input(b"exit\n".to_vec()).unwrap();
+        events_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("the shell's own exit, within the bound");
+
+        assert!(
+            handle.has_foreground_job(),
+            "an ended run must answer true, the conservative read - never \
+             false, which would wrongly suggest nothing is running when \
+             in fact the whole pane's program has gone"
         );
 
         handle.shutdown();

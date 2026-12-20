@@ -45,8 +45,8 @@ wait_ms = 650
 [[step]]
 focus = false
 
-# Shows the solid, non-fading block while unfocused, long enough that this step's own
-# boundary still is unambiguously a plain filled cursor, not a piece mid-fade.
+# Shows a hollow outline while unfocused, the character showing through, long enough that
+# this step's own boundary still is unambiguously the hollow shape, not a piece mid-fade.
 [[step]]
 wait_ms = 300
 

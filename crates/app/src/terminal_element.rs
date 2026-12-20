@@ -413,6 +413,74 @@ fn piece_states_at(
     states
 }
 
+/// What [`paint_cursor`] paints for the cursor's own cell, decided once as plain data (R1,
+/// R2, R3; this intent's own plan, step 1) - no `gpui` type, no `Window`, so a test drives
+/// every row without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorPaint {
+    /// `cursor.visible` is false - nothing paints.
+    Hidden,
+    /// The six-piece fade runs this frame ([`paint_cursor_fade`]).
+    Dissolve,
+    /// A focused block cursor not dissolving: paints solid, but still reveals the
+    /// character under it (R1) - the defect this task fixes, since nothing today ever
+    /// draws it this way.
+    Steady,
+    /// An unfocused block cursor, or an explicit `BlockHollow` request (R2): an outline,
+    /// the character already drawn beneath it left showing through.
+    Hollow,
+    /// `CursorShape::Underline`, unaffected (R3).
+    Underline,
+    /// `CursorShape::Bar`, unaffected (R3).
+    Bar,
+}
+
+/// The plan [`paint_cursor`] paints from, and the one decision `apply_fade_schedule_decision`
+/// reads (`matches!(plan, CursorPaint::Dissolve)`) to arm or cancel the next wake - the same
+/// "one decision, read twice" PR 101 already established for the fade gate alone, now
+/// extended to the paint choice this task adds.
+///
+/// `window_active` and `pane_focused` stay two separate booleans here, never pre-ANDed by
+/// the caller (the orchestrator's own instruction, given after this task was cut, over the
+/// plan's single `focused: bool`): collapsing them before this call would lose the proof
+/// that keyboard focus needs *both* true, not only their conjunction read once. `focused` -
+/// `window_active && pane_focused`, `paint_cursor`'s own `now_in_focus` - is computed once,
+/// here, inside the one pure function, so a table test can still assert the two ways of
+/// being unfocused separately, exactly as `should_show_cursor_fade`'s own two now-deleted
+/// tests did.
+#[must_use]
+fn cursor_paint_plan(
+    shape: CursorShape,
+    visible: bool,
+    window_active: bool,
+    pane_focused: bool,
+    blink_requested: bool,
+    reduce_motion: bool,
+    ended: bool,
+) -> CursorPaint {
+    let focused = window_active && pane_focused;
+    if !visible {
+        return CursorPaint::Hidden;
+    }
+    match shape {
+        CursorShape::Underline => return CursorPaint::Underline,
+        CursorShape::Bar => return CursorPaint::Bar,
+        CursorShape::BlockHollow => return CursorPaint::Hollow,
+        CursorShape::Block => {}
+    }
+    if focused && blink_requested && !reduce_motion && !ended {
+        return CursorPaint::Dissolve;
+    }
+    if !focused {
+        // C2: deliberate - an unfocused pane and an explicit hollow-block request (above)
+        // draw identically; recorded as an area of concern (C2) rather than a defect,
+        // since a later mode that wants to tell them apart would need a signal this
+        // variant does not carry.
+        return CursorPaint::Hollow;
+    }
+    CursorPaint::Steady
+}
+
 /// The six rectangles the cursor's own cell is divided into for the fade (TASK-1.127's
 /// plan, "Painting"): two columns, three rows, row-major `0` top-left to `5` bottom-right.
 /// Every column/row edge is computed once and rounded once (`floor`, matching
@@ -446,23 +514,6 @@ fn cursor_piece_bounds(
         rect(x0, y_two_thirds, x_mid, y1),      // 4: bottom-left
         rect(x_mid, y_two_thirds, x1, y1),      // 5: bottom-right
     ]
-}
-
-/// Whether the cursor's six-piece fade should be shown at all (TASK-1.127's plan, "The
-/// animation gate") - every one of AC#3's own cases, isolated: the active pane (`window_
-/// active && pane_focused`) of the focused window, a visible cursor, a program that has
-/// asked for blinking, Reduce Motion off, and the pane not ended. No duration, no `Instant`
-/// - this only answers "should the fade run right now", never "when".
-#[must_use]
-fn should_show_cursor_fade(
-    window_active: bool,
-    pane_focused: bool,
-    cursor_visible: bool,
-    blink_requested: bool,
-    reduce_motion: bool,
-    ended: bool,
-) -> bool {
-    window_active && pane_focused && cursor_visible && blink_requested && !reduce_motion && !ended
 }
 
 /// How far through the dissolve's own cycle `now` falls, given when the current cycle
@@ -941,10 +992,12 @@ fn update_focus_tracking(fade: &Rc<RefCell<CursorFadeState>>, now_in_focus: bool
 
 /// The scheduling decision [`paint_cursor`] itself acts on (review finding: AC#3's own
 /// "a test proves each case schedules no further frame" had nothing behind it beyond
-/// [`should_show_cursor_fade`]'s own boolean gate - this is the seam that lets a test
-/// reach the actual mutation the gate drives, not just the gate's own value).
+/// the old gate's own boolean - this is the seam that lets a test reach the actual
+/// mutation the gate drives, not just the gate's own value).
 /// `should_run` is `true` only when the fade is actually going to paint this frame
-/// (`cursor.shape == CursorShape::Block && should_show_cursor_fade(...)`); when it is
+/// (`matches!(cursor_paint_plan(...), CursorPaint::Dissolve)`, this task's own
+/// replacement for the old `cursor.shape == CursorShape::Block &&
+/// should_show_cursor_fade(...)`); when it is
 /// `false`, whatever wake was pending is cleared - dropping the `Task` (`CursorFadeState`'s
 /// own doc: "if you drop a task it will be cancelled immediately") cancels it outright, so
 /// nothing further wakes the app for this window's cursor. No gpui `Window`/`Task`
@@ -1025,10 +1078,11 @@ fn paint_cursor(
     let size = gpui::size(metrics.cell_width, metrics.line_height);
     let colour = theme.cursor;
 
-    let gate = should_show_cursor_fade(
+    let plan = cursor_paint_plan(
+        cursor.shape,
+        cursor.visible,
         window_active,
         pane_focused,
-        cursor.visible,
         cursor.blinking,
         reduce_motion_enabled(),
         ended,
@@ -1036,8 +1090,10 @@ fn paint_cursor(
     // The one call that decides whether to arm a new wake - `paint_cursor_fade` (the
     // only function that ever calls `schedule_fade_wake`) is reached only through this
     // exact return value, below, never a second, separately-computed condition that
-    // could disagree with it (`apply_fade_schedule_decision`'s own doc).
-    let should_run = apply_fade_schedule_decision(fade, cursor.shape == CursorShape::Block && gate);
+    // could disagree with it (`apply_fade_schedule_decision`'s own doc). `plan` is also
+    // what the match below paints from - the wake-cancel decision and the paint decision
+    // both come from this one plan, preserving PR 101's own "one decision, read twice".
+    let should_run = apply_fade_schedule_decision(fade, matches!(plan, CursorPaint::Dissolve));
 
     if should_run {
         paint_cursor_fade(
@@ -1046,16 +1102,43 @@ fn paint_cursor(
         return;
     }
 
-    match cursor.shape {
-        CursorShape::Block => window.paint_quad(fill(Bounds::new(origin, size), colour)),
-        CursorShape::BlockHollow => {
+    match plan {
+        // The early return on `!cursor.visible` above already handles `Hidden`, and the
+        // `should_run` branch above already handles `Dissolve` - neither reaches here.
+        CursorPaint::Hidden | CursorPaint::Dissolve => {
+            unreachable!(
+                "Hidden is handled by the !cursor.visible return above, and Dissolve \
+                          by the should_run branch above - cursor_paint_plan never returns \
+                          either of them past that point"
+            )
+        }
+        CursorPaint::Steady => {
+            // The same opaque fill a focused, non-dissolving block has always drawn -
+            // but, unlike before this task, followed by the same glyph reveal the fade
+            // uses (R1), so the character under the cursor is never fully hidden.
+            window.paint_quad(fill(Bounds::new(origin, size), colour));
+            let piece_bounds = cursor_piece_bounds(origin, metrics.cell_width, metrics.line_height);
+            paint_cursor_glyph_reveal(
+                model,
+                metrics,
+                theme,
+                origin,
+                cursor,
+                &[PieceState::Whole; 6],
+                &piece_bounds,
+                window,
+                cx,
+                row_cache,
+            );
+        }
+        CursorPaint::Hollow => {
             window.paint_quad(gpui::outline(
                 Bounds::new(origin, size),
                 colour,
                 gpui::BorderStyle::default(),
             ));
         }
-        CursorShape::Underline => {
+        CursorPaint::Underline => {
             let bar_height = px(2.0);
             let bar_origin = point(origin.x, origin.y + size.height - bar_height);
             window.paint_quad(fill(
@@ -1063,7 +1146,7 @@ fn paint_cursor(
                 colour,
             ));
         }
-        CursorShape::Bar => {
+        CursorPaint::Bar => {
             let bar_width = px(2.0);
             window.paint_quad(fill(
                 Bounds::new(origin, gpui::size(bar_width, size.height)),
@@ -1581,65 +1664,159 @@ mod tests {
         );
     }
 
-    // --- should_show_cursor_fade (AC#3): the gate, one isolated case per test ----------
+    // --- cursor_paint_plan (R1, R2, R3): the pure plan, against the engineer's own table,
+    // --- in the same style as piece_states_at_matches_the_engineers_own_table above ----
+
+    const EVERY_COMBO_OF_THREE: [(bool, bool, bool); 8] = [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ];
 
     #[test]
-    fn the_fade_shows_when_every_gate_is_open() {
-        assert!(should_show_cursor_fade(
-            true, true, true, true, false, false
-        ));
-    }
+    fn cursor_paint_plan_matches_the_engineers_own_table() {
+        // shape = Block, focused (window_active && pane_focused both true): R1 - every
+        // row reveals the character, either by Dissolve (blink requested, Reduce Motion
+        // off, not ended) or Steady (every other combination - the row that used to fall
+        // through to the opaque, non-revealing fill).
+        for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            let expected = if blink_requested && !reduce_motion && !ended {
+                CursorPaint::Dissolve
+            } else {
+                CursorPaint::Steady
+            };
+            assert_eq!(
+                cursor_paint_plan(
+                    CursorShape::Block,
+                    true,
+                    true,
+                    true,
+                    blink_requested,
+                    reduce_motion,
+                    ended,
+                ),
+                expected,
+                "focused (true, true), blink_requested={blink_requested}, \
+                 reduce_motion={reduce_motion}, ended={ended}"
+            );
+        }
 
-    #[test]
-    fn the_fade_does_not_show_when_the_window_is_not_active() {
-        assert!(!should_show_cursor_fade(
-            false, true, true, true, false, false
-        ));
-    }
+        // shape = Block, unfocused one of the two separate ways a window/pane can be
+        // unfocused (R2; the orchestrator's own instruction that the table still prove the
+        // gate needs BOTH booleans, the proof `should_show_cursor_fade`'s own two deleted
+        // tests - "the window is not active" and "the pane is not focused" - each held
+        // separately): the window inactive with the pane still focused, and the window
+        // active with the pane not focused, plus both false together, each across every
+        // other dimension, including reduce_motion = true (R2, Q4 - unfocused is hollow
+        // either way).
+        for &(window_active, pane_focused) in &[(false, true), (true, false), (false, false)] {
+            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::Block,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Hollow,
+                    "window_active={window_active}, pane_focused={pane_focused}, \
+                     blink_requested={blink_requested}, reduce_motion={reduce_motion}, \
+                     ended={ended}"
+                );
+            }
+        }
 
-    #[test]
-    fn the_fade_does_not_show_when_the_pane_is_not_focused() {
-        assert!(!should_show_cursor_fade(
-            true, false, true, true, false, false
-        ));
-    }
+        // shape = BlockHollow: Hollow for every other input (unchanged) - every focus
+        // combination crossed with every (blink_requested, reduce_motion, ended) row.
+        for &(window_active, pane_focused) in
+            &[(true, true), (false, true), (true, false), (false, false)]
+        {
+            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::BlockHollow,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Hollow,
+                    "BlockHollow, window_active={window_active}, pane_focused={pane_focused}, \
+                     blink_requested={blink_requested}, reduce_motion={reduce_motion}, \
+                     ended={ended}"
+                );
+            }
+        }
 
-    #[test]
-    fn the_fade_does_not_show_when_the_cursor_is_hidden() {
-        assert!(!should_show_cursor_fade(
-            true, true, false, true, false, false
-        ));
-    }
+        // shape = Underline / Bar (R3): their own shape for every other input - never
+        // covered the whole cell, so nothing here changes them.
+        for &(window_active, pane_focused) in
+            &[(true, true), (false, true), (true, false), (false, false)]
+        {
+            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::Underline,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Underline,
+                );
+                assert_eq!(
+                    cursor_paint_plan(
+                        CursorShape::Bar,
+                        true,
+                        window_active,
+                        pane_focused,
+                        blink_requested,
+                        reduce_motion,
+                        ended,
+                    ),
+                    CursorPaint::Bar,
+                );
+            }
+        }
 
-    #[test]
-    fn the_fade_does_not_show_when_the_program_has_not_asked_for_blinking() {
-        assert!(!should_show_cursor_fade(
-            true, true, true, false, false, false
-        ));
-    }
-
-    #[test]
-    fn the_fade_does_not_show_when_reduce_motion_is_on() {
-        assert!(!should_show_cursor_fade(
-            true, true, true, true, true, false
-        ));
-    }
-
-    #[test]
-    fn the_fade_does_not_show_once_the_pane_has_ended() {
-        assert!(!should_show_cursor_fade(
-            true, true, true, true, false, true
-        ));
+        // visible = false: Hidden for every shape, regardless of anything else.
+        for shape in [
+            CursorShape::Block,
+            CursorShape::BlockHollow,
+            CursorShape::Underline,
+            CursorShape::Bar,
+        ] {
+            assert_eq!(
+                cursor_paint_plan(shape, false, true, true, true, false, false),
+                CursorPaint::Hidden,
+                "visible = false, shape = {shape:?}"
+            );
+        }
     }
 
     // --- apply_fade_schedule_decision (AC#3): the mechanism behind "schedules no
     // --- further frame", one closed case per test, not just the boolean gate ----------
     //
     // Review finding (Important): AC#3's own "a test proves each case schedules no
-    // further frame" had nothing behind it - only `should_show_cursor_fade`'s own
-    // boolean-gate tests above existed. These chain the real gate function into the real
-    // scheduling-decision function `paint_cursor` itself calls, and check the thing that
-    // actually stops a further wake: `scheduled_wake` ending up `None`.
+    // further frame" had nothing behind it - only the old `should_show_cursor_fade`'s
+    // own boolean-gate tests existed (now deleted - see this task's own pull request for
+    // the mapping from each of its seven cases onto a row of
+    // `cursor_paint_plan_matches_the_engineers_own_table` above). These chain the real
+    // plan function into the real scheduling-decision function `paint_cursor` itself
+    // calls, and check the thing that actually stops a further wake: `scheduled_wake`
+    // ending up `None`.
 
     /// Seeds a fresh [`CursorFadeState`] with a wake already pending - `Task::ready(())`
     /// needs no window or executor (gpui's own public constructor, confirmed by reading
@@ -1654,10 +1831,13 @@ mod tests {
 
     #[test]
     fn a_closed_gate_clears_any_pending_wake_for_every_named_case() {
-        // Each row is one of AC#3's own named cases (window not active, pane not
-        // focused, cursor hidden, no blink requested, Reduce Motion on, ended) - the
-        // same six argument tuples `should_show_cursor_fade`'s own tests above use,
-        // reused here rather than restated, so this is provably the same cases.
+        // Each row is one of the old `should_show_cursor_fade`'s own six named cases
+        // (window not active, pane not focused, cursor hidden, no blink requested,
+        // Reduce Motion on, ended) - the same six argument tuples its own now-deleted
+        // tests used, reused here rather than restated, so this is provably the same
+        // cases, now read through `cursor_paint_plan` (`paint_cursor`'s own real
+        // replacement for that gate): `gate` is `matches!(plan, CursorPaint::Dissolve)`,
+        // exactly what `paint_cursor` itself passes to `apply_fade_schedule_decision`.
         let closed_gate_cases: &[(bool, bool, bool, bool, bool, bool)] = &[
             (false, true, true, true, false, false),
             (true, false, true, true, false, false),
@@ -1669,18 +1849,17 @@ mod tests {
         for &(window_active, pane_focused, cursor_visible, blink_requested, reduce_motion, ended) in
             closed_gate_cases
         {
-            let gate = should_show_cursor_fade(
+            let plan = cursor_paint_plan(
+                CursorShape::Block,
+                cursor_visible,
                 window_active,
                 pane_focused,
-                cursor_visible,
                 blink_requested,
                 reduce_motion,
                 ended,
             );
+            let gate = matches!(plan, CursorPaint::Dissolve);
             assert!(!gate, "this case should be closed: {closed_gate_cases:?}");
-            // `cursor.shape == CursorShape::Block` is assumed `true` here - the gate
-            // alone is already closed, so `should_run` is `false` regardless of shape
-            // (`paint_cursor`'s own `cursor.shape == CursorShape::Block && gate`).
             let fade = fade_state_with_a_pending_wake();
             let should_run = apply_fade_schedule_decision(&fade, gate);
             // The return value, not only the side effect: `paint_cursor` branches to

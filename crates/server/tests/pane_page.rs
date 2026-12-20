@@ -893,17 +893,21 @@ fn pane_page_of_an_offset_past_i64_max_and_past_the_newest_row_is_simply_empty()
 // cap. `Connection::reply` used to turn that into a panic, dropping the
 // requesting client's own connection, not an error. The fix
 // (`PAGE_REPLY_BUDGET`'s trim, `crates/server/src/runtime/input.rs`) is
-// proved below, over a real socket, against a tab declared wider than
-// the ~203-column crossover `MAX_PAGE_ROWS`'s own doc comment measures,
-// filled with real output a real program wrote: alternating 24-bit SGR
-// foreground colours, one escape per character, so no two adjacent
-// cells merge into a single run - the same shape of content a
+// proved below, over a real socket, against a tab declared wide enough
+// that a full `MAX_PAGE_ROWS` reply of this content, *untrimmed*, would
+// exceed not just `PAGE_REPLY_BUDGET` but `steg_sdk::MAX_PAYLOAD` itself
+// (confirmed by this file's own negative control, posted on the pull
+// request: with the trim scratch-edited out, this is the test that
+// reproduces the original dropped connection, not merely a changed row
+// count) - filled with real output a real program wrote: alternating
+// 24-bit SGR foreground colours, one escape per character, so no two
+// adjacent cells merge into a single run - the same shape of content a
 // syntax-highlighted file or a colourful CLI tool actually produces,
 // not a synthetic worst case.
 
 #[test]
 fn pane_page_of_a_wide_heavily_styled_pane_is_trimmed_to_fit_the_wire_not_dropped() {
-    const COLUMNS: u16 = 220;
+    const COLUMNS: u16 = 300;
     const ROWS: u16 = 24;
     const LINES: u32 = 150;
 

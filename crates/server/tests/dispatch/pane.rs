@@ -497,6 +497,45 @@ fn pane_move_moves_it_to_another_tab() {
 }
 
 #[test]
+fn pane_set_label_colliding_with_another_panes_label_is_bad_request() {
+    let (mut tree, context, api) = fresh();
+    let first = context.default_pane.unwrap();
+    let second = tree
+        .split_pane(
+            first,
+            steg_sdk::Direction::Right,
+            steg_sdk::PaneKind::Terminal,
+        )
+        .unwrap();
+    tree.set_pane_label(first, Some("logs".to_string()))
+        .unwrap();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.set",
+            vec![
+                ("target", json!(second.to_string())),
+                ("label", json!("logs")),
+            ],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    // A refused call changes nothing: the second pane is still unlabelled.
+    let tab = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap();
+    assert_eq!(tab.pane(second).unwrap().label(), None);
+}
+
+#[test]
 fn pane_set_zoomed_fills_and_unset_zoomed_unfills() {
     let (mut tree, context, api) = fresh();
 

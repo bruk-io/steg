@@ -47,6 +47,12 @@ pub fn map_kernel_error(error: Error) -> ApiError {
         Error::InvalidLabel(_) | Error::InvalidTargetPath(_) => {
             ApiError::new(ErrorCode::BadRequest, error.to_string())
         }
+        // Same bucket, same reasoning: a label that collides with another
+        // pane's current name doesn't fit the described shape given what's
+        // known. No new wire error code, no protocol version bump (R7).
+        Error::LabelCollidesWithPaneName { .. } => {
+            ApiError::new(ErrorCode::BadRequest, error.to_string())
+        }
         // No dedicated code exists for a client acting on a pane or tab
         // it is not attached to, unlike `SplitTooSmall`/`NoSplitInDirection`/
         // `PanesNotInSameTab`/`AlreadyInTab` below, each of which already
@@ -219,6 +225,18 @@ mod tests {
         );
         assert_eq!(
             map_kernel_error(Error::InvalidTargetPath(String::new())).code,
+            ErrorCode::BadRequest
+        );
+    }
+
+    #[test]
+    fn label_collides_with_pane_name_maps_to_bad_request() {
+        assert_eq!(
+            map_kernel_error(Error::LabelCollidesWithPaneName {
+                label: "logs".to_string(),
+                holder: PaneId::from_raw(1),
+            })
+            .code,
             ErrorCode::BadRequest
         );
     }

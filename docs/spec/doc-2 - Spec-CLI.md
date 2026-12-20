@@ -139,7 +139,7 @@ session                     for a session
 - A part left out comes from the context: `logs` is the pane labelled logs in the current tab, `2/logs` the same in tab 2 of the current session, `work/2/logs` in the session labelled work.
 - With no target at all, the command acts on where it was run: the current pane, tab or session.
 - A target that matches nothing, or more than one thing, fails with status 3 and lists the candidates on stderr. Nothing is done.
-- A label may not contain `/`, and may not be all digits, so a path always reads one way.
+- A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; and may not be eight or more characters of nothing but hexadecimal digits - so a path always reads one way, and a label can never be misread as a full identifier.
 
 For `new`, the target is the parent the new thing is created in. `steg tab new work` creates a tab in the session labelled work.
 

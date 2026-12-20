@@ -278,8 +278,7 @@ fn move_(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
 fn set(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_pane(tree, context, request)?;
     if let Some(label) = param_str(request, "label") {
-        pane_mut(tree, id)?
-            .set_label(Some(label.to_string()))
+        tree.set_pane_label(id, Some(label.to_string()))
             .map_err(map_kernel_error)?;
     }
     if let Some(zoomed) = param_bool(request, "zoomed") {
@@ -295,9 +294,7 @@ fn set(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome,
 fn unset(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_pane(tree, context, request)?;
     if param_present(request, "label") {
-        pane_mut(tree, id)?
-            .set_label(None)
-            .map_err(map_kernel_error)?;
+        tree.set_pane_label(id, None).map_err(map_kernel_error)?;
     }
     if param_present(request, "zoomed") {
         // `unset` always clears, regardless of the switch's own boolean

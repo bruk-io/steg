@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::ids::Ids;
 use crate::label;
 use crate::moment::Moment;
-use crate::pane::{CommandEnded, CommandOutputStarted};
+use crate::pane::{CommandEnded, CommandOutputStarted, Pane};
 use crate::session::{Session, TabClosed};
 use crate::tab::{DirectionalFocus, Tab};
 
@@ -313,6 +313,56 @@ impl Tree {
             .iter_mut()
             .flat_map(Session::tabs_mut)
             .find(|tab| tab.pane(id).is_some())
+    }
+
+    /// Every pane anywhere in the tree, across every session and tab, in
+    /// no particular order - the same "search the whole tree" shape
+    /// [`Tree::session_owning_tab_mut`]/[`Tree::tab_owning_pane_mut`]
+    /// already give this file. Used by [`Tree::set_pane_label`]'s own
+    /// uniqueness check (R7).
+    fn all_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.sessions()
+            .iter()
+            .flat_map(Session::tabs)
+            .flat_map(Tab::panes)
+    }
+
+    /// Sets or clears `pane`'s own label (doc-2 section 4).
+    ///
+    /// When `label` is `Some`, it is first checked against every *other*
+    /// pane's current [`Pane::label`] in the tree (R7) - there is no
+    /// `Pane::name()` yet (names-for-panes-nobody-named/02's own
+    /// addition, which changes this same check to read `name()` instead
+    /// once it exists; until then, a collision against a *generated* name
+    /// is not caught here). If any other pane's label already equals it,
+    /// this returns [`Error::LabelCollidesWithPaneName`] naming that pane,
+    /// before [`label::validate`] ever runs and before `pane` itself is
+    /// looked up for mutation, so a refused call changes nothing. When
+    /// `label` is `None` (clearing), the check is skipped entirely.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LabelCollidesWithPaneName`] if `label` is `Some`
+    /// and equals another pane's current label; [`Error::InvalidLabel`]
+    /// if `label::validate` refuses its shape; [`Error::PaneNotFound`] if
+    /// no tab in the tree holds a pane with that id.
+    pub fn set_pane_label(&mut self, pane: PaneId, label: Option<String>) -> Result<(), Error> {
+        if let Some(text) = label.as_deref()
+            && let Some(holder) = self
+                .all_panes()
+                .find(|other| other.id() != pane && other.label() == Some(text))
+                .map(Pane::id)
+        {
+            return Err(Error::LabelCollidesWithPaneName {
+                label: text.to_string(),
+                holder,
+            });
+        }
+
+        self.tab_owning_pane_mut(pane)
+            .and_then(|tab| tab.pane_mut(pane))
+            .ok_or(Error::PaneNotFound(pane))?
+            .set_label(label)
     }
 
     fn tab_by_id_mut(&mut self, id: TabId) -> Option<&mut Tab> {
@@ -2095,6 +2145,102 @@ mod tests {
         // validating the label, this would mint raw 5, not 3.
         let tab_id = tree.new_tab(session_id, None).unwrap();
         assert_eq!(tab_id.into_raw(), 3);
+    }
+
+    #[test]
+    fn set_pane_label_sets_a_fresh_non_colliding_label() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane_id = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].label(),
+            Some("logs")
+        );
+    }
+
+    #[test]
+    fn set_pane_label_allows_setting_a_pane_to_the_label_it_already_has() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane_id = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        // A pane relabelling itself to the name it already holds is not a
+        // collision with "another" pane (`all_panes` excludes the target
+        // pane itself).
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].label(),
+            Some("logs")
+        );
+    }
+
+    #[test]
+    fn set_pane_label_refuses_a_label_that_collides_with_another_panes_label() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.set_pane_label(second_pane, Some("logs".to_string())),
+            Err(crate::error::Error::LabelCollidesWithPaneName {
+                label: "logs".to_string(),
+                holder: first_pane,
+            })
+        );
+        // A refused call changes nothing: the second pane is still
+        // unlabelled, not left half-set.
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0]
+                .pane(second_pane)
+                .unwrap()
+                .label(),
+            None
+        );
+    }
+
+    #[test]
+    fn set_pane_label_clearing_skips_the_collision_check() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        // Clearing a label never collides with anything, including a
+        // label this same pane never had.
+        tree.set_pane_label(second_pane, None).unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0]
+                .pane(second_pane)
+                .unwrap()
+                .label(),
+            None
+        );
     }
 
     #[test]

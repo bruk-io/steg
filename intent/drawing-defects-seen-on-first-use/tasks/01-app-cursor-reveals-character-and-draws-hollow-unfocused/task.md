@@ -183,9 +183,11 @@ plan step 1 (`intent/drawing-defects-seen-on-first-use/plan.md`). All in
   independently-reconstructed condition decides the wake-cancel and paint-dissolve questions
   separately.
 - `should_show_cursor_fade` and its own seven `AC#3` isolated-case tests are deleted, and the
-  pull request states, for each deleted test, which table row now proves what it proved,
-  including that distinguishing "window inactive" from "pane unfocused" no longer has a
-  test of its own and now lives only at `paint_cursor`'s `now_in_focus` call site.
+  pull request states, for each deleted test, which table row now proves what it proved.
+  `cursor_paint_plan` was built taking `window_active` and `pane_focused` as two separate
+  inputs rather than this task's own single, pre-ANDed `focused` parameter, so the table
+  still proves the window-inactive and pane-unfocused cases separately, as two distinct
+  rows - this distinction is kept, not dropped (see "Amended 2026-12-20").
 - Both scenario files' comments that described the bug as correct are corrected.
 - `just capture-scenario echoed-keys` re-captured: stills 3, 4 and 8 show the character under
   the cursor; every other still in that scenario is byte-identical to `main`'s own capture.
@@ -199,3 +201,25 @@ plan step 1 (`intent/drawing-defects-seen-on-first-use/plan.md`). All in
   the capture tool's `wait` step is not treated as a failure - only the stills are compared.
 - `just check` passes. `asdlc document check` and `asdlc branch check` pass on this task's own
   branch.
+
+## Amended 2026-12-20
+
+`cursor_paint_plan` was built taking `window_active` and `pane_focused` as two separate
+inputs, rather than point 1's own signature above, which specified one single,
+pre-ANDed `focused: bool`. `drawing-defects-seen-on-first-use.R1` itself names the
+two-part condition (`window.is_window_active() && focus_handle.is_focused(window)`), so
+keeping both as separate inputs to the table test proves R1 and R2 at least as
+faithfully as a single pre-ANDed bool would: the table asserts `Hollow` for
+`(window_active = false, pane_focused = true)` and for `(true, false)` as two distinct
+rows, across every other dimension. This is a departure from what this task specified to
+build, not from what R1 or R2 ask for; no spec change.
+
+The "Done when" bullet above, which said the window-inactive/pane-unfocused distinction
+"no longer has a test of its own," is reworded to match: the distinction is kept, as two
+rows, not dropped. The same claim, made at length in "What to build" point 5 (the
+mapping from each deleted `AC#3` test to its new table row, and the paragraph beginning
+"The one thing this consolidation does not carry over"), is superseded the same way;
+that text is left in place as the record of what was planned, not struck.
+
+The orchestrator decided this, standing in for the owner, during the build. Built in
+pull request 156 (bruk-io/steg).

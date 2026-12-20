@@ -779,6 +779,13 @@ mod tests {
                 // by this module's own attach/interrupt-race tests - an
                 // arbitrary valid size keeps this fixture compiling.
                 size: steg_sdk::Size::new(80, 24),
+                // R4's four input-mode facts: unused by this module's own
+                // attach/interrupt-race tests, same reason `size` above
+                // is arbitrary - off keeps this fixture compiling.
+                mouse: None,
+                bracketed_paste: false,
+                application_cursor_keys: false,
+                alternate_screen: false,
             },
         }
     }

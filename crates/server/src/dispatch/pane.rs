@@ -24,6 +24,7 @@ pub(super) const HANDLED: &[(&str, &str)] = &[
     ("pane", "swap"),
     ("pane", "send"),
     ("pane", "capture"),
+    ("pane", "page"),
 ];
 
 pub(super) fn dispatch(
@@ -49,6 +50,11 @@ pub(super) fn dispatch(
         "swap" => swap(tree, context, request),
         "send" => send(tree, context, request),
         "capture" => capture(tree, context, request),
+        "page" => Err(not_implemented_yet(
+            "this intent's own task 04, \"server - pane.page's worker-thread half\" - \
+             Terminal::page needs a PaneHandle this function's signature can't reach, the same \
+             reason capture's own doc gives for pane.capture before TASK-1.75",
+        )),
         _ => unreachable!("HANDLED names every verb this match covers"),
     }
 }

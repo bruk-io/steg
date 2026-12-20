@@ -329,6 +329,46 @@ pub(super) fn pane_methods() -> Vec<Method> {
             since: VERSION,
         },
         Method {
+            name: method("pane", "page"),
+            summary: "A page of scrollback rows, by absolute row identity".into(),
+            details: "Fetches rows by their own absolute identity, not by their position on \
+                      screen, so a view that is scrolled back keeps working as new output \
+                      arrives: `epoch` and `offset` together name the starting row, and `rows` \
+                      is how many to fetch from there. Rows that have already been pruned, or \
+                      that belonged to an identity epoch that has since ended (a primary-screen \
+                      resize that changes the column count starts a new one), are simply \
+                      missing from the result rather than an error - asking for rows that are \
+                      gone answers that they are gone."
+                .into(),
+            params: vec![
+                target("The pane to page. Defaults to the current pane"),
+                flag(
+                    "epoch",
+                    ValueKind::Integer,
+                    true,
+                    "The starting row's identity epoch, as a row's own id names it",
+                ),
+                flag(
+                    "offset",
+                    ValueKind::Integer,
+                    true,
+                    "The starting row's position within that epoch, as a row's own id names it",
+                ),
+                flag("rows", ValueKind::Integer, true, "How many rows to fetch"),
+            ],
+            returns: Returns::Nested {
+                of: "Page".into(),
+                summary: "the rows actually found, each with its own absolute row identity".into(),
+            },
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
+            ],
+            follows: Follows::Nothing,
+            since: VERSION,
+        },
+        Method {
             name: method("pane", "wait"),
             summary: "Block until a named condition, then exit".into(),
             details: "Exits 0 once the condition is met; a wait that times out is status 1, \

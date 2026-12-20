@@ -2508,10 +2508,13 @@ mod foreground_job_tests {
         }
     }
 
-    /// Polls `screen_text` until it contains `needle` - the shell's own
-    /// line discipline echo, confirmed landed before the next poll reads
-    /// `has_foreground_job`, rather than racing `send_input`'s own
-    /// asynchronous hand-off to the pane's worker thread.
+    /// Polls `screen_text` until it contains `needle`. This only bounds
+    /// "the bytes `send_input` wrote have reached the pty" - confirmed
+    /// directly, by a probe run and discarded: the line it matches is
+    /// the tty's own line discipline echo of the *input*, which lands
+    /// before the shell has actually run anything at all. Waiting out
+    /// the real transition is `wait_for_foreground_job`'s own bounded
+    /// poll, below, not this one.
     fn wait_for_screen_text(handle: &super::PaneHandle, needle: &str, what: &str) {
         let deadline = Instant::now() + EVENT_TIMEOUT;
         loop {

@@ -18,7 +18,7 @@ use gpui::{
 };
 use steg_ui::foundations::{self, Appearance, Theme};
 
-use crate::client::{Client, ClientEvent, Writer};
+use crate::client::{self, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
 use crate::keys;
@@ -173,13 +173,18 @@ impl AppWindow {
 
         // One shared event channel for both threads (review finding 1): the reader's own
         // `Disconnected` and the writer thread's own now travel the exact same path to the
-        // window, so either side losing the connection is handled identically.
+        // window, so either side losing the connection is handled identically. `pending_
+        // pages` is shared the same way (TASK-1.115's own app-side half): the one place
+        // `drain` (`client.rs`) tells a `pane.page` reply apart from a `tab.declare-size`
+        // reply sharing this same connection.
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
+        let pending_pages = client::pending_pages();
         let client = Client::start(
             attached.stream,
             attached.connection,
             attached.shutdown_handle,
             events.clone(),
+            pending_pages.clone(),
         );
 
         // The writer: a second, encode-only `Connection`, seeded the same way the reader's
@@ -187,7 +192,9 @@ impl AppWindow {
         // plan §1's own slot for this; now (review finding 1) its own dedicated thread, fed
         // by a bounded queue, never a socket write on this thread. Its own `tab.declare-
         // size` reply lands on the reader's connection instead (`client.rs`'s own `drain`,
-        // which tolerates it).
+        // which tolerates it); a `pane.page` reply (Task 08's own caller of `Writer::page`,
+        // task.md's own words - nothing in this file calls it yet) lands there too, told
+        // apart by `pending_pages`.
         let mut writer_connection =
             steg_sdk::Connection::new(steg_sdk::WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(attached.stream_id);
@@ -196,7 +203,9 @@ impl AppWindow {
             writer_connection,
             attached.stream_id,
             attached.tab_target,
+            attached.pane_target,
             events,
+            pending_pages,
         );
 
         // Declared once on open (TASK-1.121 plan §4), from whatever the window's own
@@ -289,6 +298,14 @@ impl AppWindow {
                 cx.notify();
                 true
             }
+            // Nothing in this file calls `Writer::page` yet (task.md's own words: Task 08
+            // is what wires `Scrollback` into a view), so this arm exists only to keep
+            // this match exhaustive (`.claude/rules/rust.md`: "match your own enums
+            // without a `_` arm") - the same `false` placeholder Step 6 already left for
+            // the fields it had not wired in yet (`model.rs`, `window.rs`'s own doc on
+            // that placeholder). Task 08 replaces this with folding the page into a
+            // `Scrollback` and redrawing.
+            ClientEvent::Page(_result) => false,
         }
     }
 
@@ -939,7 +956,9 @@ mod send_pasted_text_tests {
             writer_connection,
             7,
             "sess/tab-1".to_owned(),
+            "sess/tab-1/pane-1".to_owned(),
             events,
+            crate::client::pending_pages(),
         );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(7);

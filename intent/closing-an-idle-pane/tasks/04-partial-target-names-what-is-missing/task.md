@@ -96,3 +96,21 @@ assertions (names the target, names "session", is not the old message).
   the intent itself asked to keep.
 - No image is owed on this pull request: nothing here changes a drawing.
 - `just check` passes on this task's own branch.
+
+## Amended 2026-12-20
+
+Proof was widened beyond this task's own scope (`lookup.rs`'s unit tests alone): a
+test now reaches `resolve_pane_str`'s own session fallback directly (the pane-target-
+without-a-session call site the two tests this task named did not reach on their
+own), each of the three `incomplete_target` call sites got its own negative control
+instead of one revert covering all three, and a CLI-level test - `steg pane list
+<bare tab id>`, run through the real binary from outside a pane - was added in
+`crates/steg/tests/cli_terminal_context.rs`, beyond the unit-test-only proof this
+task specified.
+
+This changes only how `closing-an-idle-pane.R7` ("A target that was given, but is
+incomplete, gets a message that says so") is proved, not what it asks for: no "Done
+when" line above is made false by the widening, so none is reworded.
+
+The orchestrator decided this, standing in for the owner, on 2026-12-20. Built in
+pull request 152 (bruk-io/steg).

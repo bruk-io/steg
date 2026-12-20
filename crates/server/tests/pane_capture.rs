@@ -586,8 +586,13 @@ fn pane_capture_scrollback_returns_nothing_while_the_alternate_screen_is_active(
 
     // Push real scrollback behind the live screen first (the same shape
     // `pane_capture_scrollback_includes_earlier_lines_only_when_asked` uses), then
-    // enter the alternate screen (mode 1049) and sit there - a real pre-excursion
-    // floor exists to be mislabelled were the old behaviour still in force.
+    // wait on a line of input before entering the alternate screen (mode 1049) and
+    // sitting there - a real pre-excursion floor exists to be mislabelled were the old
+    // behaviour still in force. The `read -r` barrier (task 17) is what makes this
+    // deterministic: nothing about when `attach` happens can let the shell reach the
+    // alternate screen ahead of this test's own primary-screen assertions below, since
+    // the shell cannot pass `read` until this test explicitly says to (TASK-1.114's
+    // `send_input`/`pane.send` idiom, `pane_send.rs`'s `echo_lines_program`).
     let pane = new_pane_running(
         &mut sender_stream,
         &mut sender_connection,
@@ -595,7 +600,7 @@ fn pane_capture_scrollback_returns_nothing_while_the_alternate_screen_is_active(
             "sh",
             "-c",
             "i=0; while [ $i -lt 40 ]; do echo \"line $i\"; i=$((i+1)); done; \
-             printf '\\033[?1049h'; cat",
+             read -r _; printf '\\033[?1049h'; cat",
         ],
     );
 
@@ -604,6 +609,20 @@ fn pane_capture_scrollback_returns_nothing_while_the_alternate_screen_is_active(
         !attached.snapshot.alternate_screen,
         "the pane must start on the primary screen"
     );
+
+    // Only now may the pane's own `read` unblock and the alternate screen begin -
+    // ordered on this signal, never on how long `attach` or anything above it took.
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(pane));
+    params.insert("text".to_string(), json!("go\n"));
+    let response = call_and_read_reply(
+        &mut sender_stream,
+        &mut sender_connection,
+        "pane.send",
+        params,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
     wait_for_alternate_screen(
         &mut observer_stream,
         &mut observer_connection,

@@ -181,7 +181,12 @@ fn add_switch(command: Command, param: &Param) -> Command {
                 .long(param.negated_flag())
                 .action(ArgAction::SetTrue)
                 .overrides_with(on_id)
-                .help(param.summary.clone()),
+                .help(
+                    param
+                        .off_summary
+                        .clone()
+                        .unwrap_or_else(|| param.summary.clone()),
+                ),
         )
 }
 

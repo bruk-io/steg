@@ -110,7 +110,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 switch(
                     "focus",
                     "Move keyboard focus to the new pane. It does by default",
-                ),
+                )
+                .with_off_summary("Leave keyboard focus where it is"),
                 program(),
             ],
             returns: Returns::Identifier { of: "pane".into() },
@@ -130,7 +131,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The pane to close. Defaults to the current pane"),
-                switch("force", "Close it even though a program is still running"),
+                switch("force", "Close it even though a program is still running")
+                    .with_off_summary("Refuse while a program is still running (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -168,7 +170,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
             params: vec![
                 target("The pane to change. Defaults to the current pane"),
                 flag("label", ValueKind::Text, false, "The pane's label"),
-                switch("zoomed", "Whether the pane fills its tab"),
+                switch("zoomed", "The pane fills its tab")
+                    .with_off_summary("The pane goes back to its place in the layout"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -185,8 +188,10 @@ pub(super) fn pane_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The pane to change. Defaults to the current pane"),
-                switch("label", "The pane's label"),
-                switch("zoomed", "Whether the pane fills its tab"),
+                switch("label", "Clear the pane's label")
+                    .with_off_summary("Clears it too - unset's own switches take no value"),
+                switch("zoomed", "The pane goes back to its place in the layout")
+                    .with_off_summary("Clears it too - unset's own switches take no value"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -210,7 +215,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 switch(
                     "wrap",
                     "With `direction`, continue from the other side at the edge",
-                ),
+                )
+                .with_off_summary("Stop at the edge (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -318,7 +324,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 .into(),
             params: vec![
                 target("The pane to capture. Defaults to the current pane"),
-                switch("scrollback", "Include scrollback, not just the screen"),
+                switch("scrollback", "Include scrollback, not just the screen")
+                    .with_off_summary("Only the screen (the default)"),
             ],
             returns: Returns::Text,
             errors: vec![

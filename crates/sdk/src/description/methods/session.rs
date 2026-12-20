@@ -85,7 +85,8 @@ pub(super) fn session_methods() -> Vec<Method> {
                 switch(
                     "focus",
                     "Move keyboard focus to the new session. It does by default",
-                ),
+                )
+                .with_off_summary("Leave keyboard focus where it is"),
                 program(),
             ],
             returns: Returns::Identifier {
@@ -101,7 +102,8 @@ pub(super) fn session_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The session to close. Defaults to the current session"),
-                switch("force", "Close it even though programs are still running"),
+                switch("force", "Close it even though programs are still running")
+                    .with_off_summary("Refuse while a program is still running (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -159,7 +161,8 @@ pub(super) fn session_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 target("The session to change. Defaults to the current session"),
-                switch("label", "The session's label"),
+                switch("label", "Clear the session's label")
+                    .with_off_summary("Clears it too - unset's own switches take no value"),
             ],
             returns: Returns::Nothing,
             errors: vec![

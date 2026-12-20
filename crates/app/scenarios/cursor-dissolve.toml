@@ -7,12 +7,13 @@
 # `program`: the exact technique task 09's own `focus-change-dissolve.toml` fixture
 # confirmed opens `blink_requested` (`cursor.blinking` on the model,
 # `crates/app/src/model.rs`): DECSCUSR, "set cursor style", parameter `1` ("blinking
-# block") - without it, `should_show_cursor_fade`'s own gate never opens and the cursor is
-# drawn as the plain, steady block this scenario is not about. No program this repository
-# already runs as a scenario's pane sends this on its own. `echoctl` is turned off for the
-# same reason every other scenario here turns it off: a lone ESC byte would otherwise echo
-# back as the two visible characters "^[" instead of the real byte, corrupting the control
-# sequence before the terminal engine ever parses it.
+# block") - without it, `cursor_paint_plan`'s own `Dissolve` row never fires and the
+# cursor draws `Steady` instead, the dissolve this scenario is not about (still legible -
+# R1 - just not animated). No program this repository already runs as a scenario's pane
+# sends this on its own. `echoctl` is turned off for the same reason every other scenario
+# here turns it off: a lone ESC byte would otherwise echo back as the two visible
+# characters "^[" instead of the real byte, corrupting the control sequence before the
+# terminal engine ever parses it.
 program = ["sh", "-c", "stty -echoctl; printf '\\e[1 q'; exec cat"]
 
 # A fixed one-character line - the same mechanism `echoed-keys.toml` and
@@ -67,8 +68,8 @@ wait_ms = 1000
 
 # The focus loss (R7's own "a loss... of focus"): the gate closes at once regardless of
 # phase - `paint_cursor`'s plain `window.is_window_active()` read - and the cursor over
-# the character is drawn as a plain, steady block instead, with no glyph reveal at all
-# (only the fade's own painting ever uncovers what is underneath).
+# the character draws hollow instead (R2), an outline with the character showing through,
+# never the solid fill it drew before this task.
 [[step]]
 focus = false
 

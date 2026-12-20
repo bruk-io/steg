@@ -43,12 +43,15 @@ pub(super) fn server_methods() -> Vec<Method> {
                       no sessions and no clients (doc-8 R99). `steg server start \
                       --on-demand` is what the sdk's local-socket provider runs (TASK-1.70)."
                 .into(),
-            params: vec![switch(
-                "on_demand",
-                "Start as an on-demand server, which stops itself after 30 seconds with no \
-                 sessions and no clients (doc-8 R99), rather than staying up until told to \
-                 stop",
-            )],
+            params: vec![
+                switch(
+                    "on_demand",
+                    "Start as an on-demand server, which stops itself after 30 seconds with \
+                     no sessions and no clients (doc-8 R99), rather than staying up until \
+                     told to stop",
+                )
+                .with_off_summary("Stay up until told to stop (the default)"),
+            ],
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
@@ -58,7 +61,10 @@ pub(super) fn server_methods() -> Vec<Method> {
             name: method("server", "stop"),
             summary: "Stop the server".into(),
             details: String::new(),
-            params: vec![switch("force", "Stop it even though sessions exist")],
+            params: vec![
+                switch("force", "Stop it even though sessions exist")
+                    .with_off_summary("Refuse while sessions exist (the default)"),
+            ],
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest, ErrorCode::ProgramRunning],
             follows: Follows::Nothing,

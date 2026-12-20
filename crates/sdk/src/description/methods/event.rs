@@ -23,7 +23,8 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
                 false,
                 "Which events to keep, filtered on the server. Defaults to every event",
             ),
-            switch("all", "Every session on the host, not just the target's"),
+            switch("all", "Every session on the host, not just the target's")
+                .with_off_summary("Only the target's own session (the default)"),
         ],
         returns: Returns::Nested {
             of: "TreeSnapshot".into(),

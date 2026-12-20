@@ -94,3 +94,102 @@ fn throughput_at_cap() {
     // the 10 MB buffer adds prunes real scrollback.
     measure_five_times("at cap", 80, 24, 10_000, 20_000);
 }
+
+/// ~10 MB of ordinary alternate-screen redraw: cursor hidden once per
+/// whole-screen redraw, 24 lines each addressed to their own row and
+/// written, cursor shown again once at the end - the shape a full-screen
+/// program such as htop, vim or less actually produces (hiding the
+/// cursor once per redraw batch, not once per line, which no real
+/// program does since it would cost it a round trip's worth of terminal
+/// state for nothing), repeated, never leaving the alternate screen.
+/// Pull request 135's own round-2 review scenario: this is exactly the
+/// content a resize made while such a program is up, then "carrying on"
+/// (the ordinary outcome, not an edge case), feeds through `Terminal::
+/// write` for as long as the program keeps running.
+fn ten_megabytes_of_alternate_screen_redraw() -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(11 * 1024 * 1024);
+    while buffer.len() < 10 * 1024 * 1024 {
+        buffer.extend_from_slice(b"\x1b[?25l");
+        for row in 1..=24u16 {
+            buffer.extend_from_slice(format!("\x1b[{row};1H").as_bytes());
+            buffer.extend_from_slice(
+                b"eighty column width filler text goes here for realism, a bit more",
+            );
+        }
+        buffer.extend_from_slice(b"\x1b[?25h");
+    }
+    buffer
+}
+
+/// Builds a pane, writes one real line so a genuine anchor exists before
+/// any excursion, enters the alternate screen, optionally issues a
+/// no-op resize while on it (leaving the anchor *owed* - `Terminal::
+/// prune_anchor`'s own doc), then times feeding the whole redraw buffer
+/// through exactly one `Terminal::write` call.
+fn measure_one_redraw(resize_first: bool) -> u128 {
+    let mut term = Terminal::new(80, 24, 10_000).unwrap();
+    term.write(b"before the excursion\r\n");
+    term.write(b"\x1b[?1049h"); // enter the alternate screen
+    if resize_first {
+        term.resize(80, 24).unwrap(); // a no-op resize while on it: owed
+    }
+
+    let redraw = ten_megabytes_of_alternate_screen_redraw();
+    let start = Instant::now();
+    term.write(&redraw);
+    start.elapsed().as_micros()
+}
+
+fn measure_five_redraws(label: &str, resize_first: bool) {
+    let mut micros: Vec<u128> = (0..5).map(|_| measure_one_redraw(resize_first)).collect();
+    micros.sort_unstable();
+    println!(
+        "{label}: {micros:?} microseconds (min {}, max {})",
+        micros[0],
+        micros[micros.len() - 1]
+    );
+}
+
+#[test]
+fn throughput_alternate_screen_redraw_with_an_owed_anchor() {
+    // A no-op resize while a full-screen program is up, then the program
+    // keeps running (redrawing, never leaving) - pull request 135's own
+    // round-2 review scenario.
+    measure_five_redraws("alternate-screen redraw, owed anchor (resized first)", true);
+}
+
+#[test]
+fn throughput_alternate_screen_redraw_with_no_resize() {
+    // The same redraw, nothing owed - the control this scenario is
+    // measured against.
+    measure_five_redraws("alternate-screen redraw, no resize", false);
+}
+
+/// The same two scenarios as the pair above, but in one test so the two
+/// arms alternate (owed, control, owed, control, ...) rather than each
+/// arm running as five back-to-back repetitions of its own - removing
+/// any one-sided advantage from running first (a cold cache, the CPU
+/// still ramping up) that `cargo test`'s own test-to-test ordering could
+/// otherwise give consistently to whichever of the two happens to run
+/// first.
+#[test]
+fn throughput_alternate_screen_redraw_owed_vs_control_interleaved() {
+    let mut owed = Vec::with_capacity(5);
+    let mut control = Vec::with_capacity(5);
+    for _ in 0..5 {
+        owed.push(measure_one_redraw(true));
+        control.push(measure_one_redraw(false));
+    }
+    owed.sort_unstable();
+    control.sort_unstable();
+    println!(
+        "alternate-screen redraw, owed anchor, interleaved: {owed:?} microseconds (min {}, max {})",
+        owed[0],
+        owed[owed.len() - 1]
+    );
+    println!(
+        "alternate-screen redraw, no resize, interleaved: {control:?} microseconds (min {}, max {})",
+        control[0],
+        control[control.len() - 1]
+    );
+}

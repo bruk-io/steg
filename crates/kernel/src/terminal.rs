@@ -141,12 +141,18 @@ pub struct Terminal {
     /// returns, whenever the primary screen is addressable by then. Only
     /// while the alternate screen is still active at that point does
     /// settling have to wait - this field then stays `None`, *owed*,
-    /// until the primary screen is next addressable, which [`Terminal::
-    /// write_piece`] settles the instant it is, even mid-piece (see its
-    /// own doc and [`Terminal::
-    /// feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]) -
-    /// never left for [`Terminal::reconcile_prune`] to read a `None` it
-    /// cannot explain as "nothing could have moved" and guess.
+    /// for as long as the alternate screen does, which can be an entire
+    /// full-screen program's own lifetime, not just the next piece
+    /// (round 2 of the same review: settling precisely on *every* owed
+    /// piece, unconditionally, costs a byte-at-a-time feed for all of it,
+    /// which this task's own standing limit forbids on the hot path, so
+    /// `Terminal::write_piece` only settles precisely on a piece
+    /// [`Terminal::might_leave_the_alternate_screen`] judges worth it,
+    /// and otherwise leaves this `None` a while longer, never guessed at:
+    /// [`Terminal::reconcile_prune`]'s own `None`-branch ends the epoch
+    /// instead whenever the primary screen turns out to be addressable
+    /// and this field is still `None`, the correct, if less precise,
+    /// outcome for whatever the scan did not catch).
     ///
     /// [`Terminal::write`]'s own doc has the full mechanism: the anchor,
     /// the split bound that keeps it safe to rely on, and the
@@ -452,21 +458,36 @@ impl Terminal {
     /// doc) - a piece that leaves the alternate screen partway through
     /// and writes real primary content afterward, all in the same call,
     /// cannot be measured by an anchor placed only before or only after
-    /// the whole piece (pull request 135's own review finding against
-    /// this task's first cut: `reconcile_prune` finding no anchor and
-    /// assuming nothing could have moved is wrong exactly here, since
-    /// something *did* move, after the piece's own excursion ended, and
-    /// nothing was watching). [`Terminal::
-    /// feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]
-    /// settles this precisely instead of guessing or giving up: it finds
-    /// the instant this piece leaves the alternate screen, if it does,
-    /// and anchors right then, before any more of this same piece's own
-    /// bytes reach the primary screen.
+    /// the whole piece (pull request 135's own round-1 review finding
+    /// against this task's first cut: `reconcile_prune` finding no
+    /// anchor and assuming nothing could have moved is wrong exactly
+    /// here, since something *did* move, after the piece's own excursion
+    /// ended, and nothing was watching).
+    ///
+    /// **Settling this precisely costs a byte-at-a-time feed, which this
+    /// task's own standing limit forbids on the hot path - found by
+    /// round-2 review against this fix's own first cut, which called
+    /// precise settling on every owed piece, unbounded for as long as the
+    /// alternate screen stayed active**: measured at 18.7x-25.3x slower
+    /// feeding ~10 MB of ordinary alternate-screen redraw (htop, vim,
+    /// less - cursor addressing and text, never leaving) once an anchor
+    /// is owed, against the same output with nothing owed - the task's
+    /// own rejected byte-by-byte draft, reinstated exactly, for as long as
+    /// a full-screen program keeps running after a resize, which is the
+    /// *ordinary* outcome of the very excursion-plus-resize scenario this
+    /// fix exists for, not an edge case. So precise settling is never
+    /// called unconditionally while owed: [`Terminal::
+    /// might_leave_the_alternate_screen`] decides, on this piece alone,
+    /// whether it is worth the cost; when it is not, this piece is fed in
+    /// one `vt_write` call, exactly like the "already anchored" arm below,
+    /// and [`Terminal::reconcile_prune`]'s own existing `None`-branch
+    /// check (unchanged since round 1) is what catches it if the scan was
+    /// wrong to say so.
     fn write_piece(&mut self, bytes: &[u8]) {
         if !self.alternate_screen().unwrap_or(false) {
             self.reanchor();
             self.engine.vt_write(bytes);
-        } else if self.prune_anchor.is_none() {
+        } else if self.prune_anchor.is_none() && Self::might_leave_the_alternate_screen(bytes) {
             self.feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(bytes);
         } else {
             self.engine.vt_write(bytes);
@@ -476,23 +497,147 @@ impl Terminal {
         self.reconcile_prune();
     }
 
+    /// A precision optimisation, never a correctness mechanism on its
+    /// own: a plain substring search (no parser, no VT state of its own)
+    /// over this one piece for a DEC private mode that leaves the
+    /// alternate screen - `1049` (save cursor and switch, `CSI ? 1049
+    /// l`), `1047` (switch without saving, `CSI ? 1047 l`), or the bare
+    /// `47` (`CSI ? 47 l`). Deliberately **not** `l` alone - it appears
+    /// in nearly every redraw on its own (`CSI ?25l` hides the cursor)
+    /// and would match almost every piece, defeating the whole point of
+    /// scanning first.
+    ///
+    /// Anchored on `?`, found by measuring, not assumed: every one of
+    /// these three is a DEC *private* mode, which the protocol always
+    /// writes as `CSI ? <digits> <h|l>` - `?` is always there - so
+    /// searching for `?` first, then checking only what follows each one
+    /// found, correctly finds the same substrings a plain, unanchored
+    /// search would, while touching far less of the piece.
+    ///
+    /// **Found by measuring, through three attempts, not assumed to be
+    /// cheap just because the needles are short**: a plain `[T]::windows`
+    /// comparison, scanning for the three needles independently (three
+    /// full passes with no anchor), costs about as much as the `vt_write`
+    /// this optimisation is meant to be cheap next to, on a realistic 10
+    /// MB of alternate-screen redraw. Anchoring on `?` with the same
+    /// per-byte loop (`[u8]::iter().position`) cuts that by less than
+    /// half - not enough - because ordinary cursor-addressed redraw
+    /// already puts a `?` in most pieces (`CSI ?25l`/`?25h`, cursor
+    /// visibility, on every redraw), so almost every piece still pays
+    /// the full scan. Anchoring on the digits' own first byte (`1`)
+    /// measured *worse* than no anchor at all, for the same shape of
+    /// reason: ordinary cursor addressing (`CSI <row>;<col>H`) already
+    /// puts a literal `1` in most pieces (column 1 alone guarantees
+    /// one). What actually closes the gap is not a better byte to
+    /// anchor on, but a faster way to find it: [`Terminal::find_byte`]
+    /// finds `?` eight bytes at a time (a SWAR - "SIMD within a
+    /// register" - byte search, classic, safe, and dependency-free: no
+    /// `unsafe` block, which this crate forbids outright, and no new
+    /// crate, which this task's own standing limit already forbids for
+    /// the property tests' randomness and is held to here too) rather
+    /// than one byte at a time - measured directly, over six times
+    /// faster than the single-byte loop on the same input, and the
+    /// difference that actually brings this under budget.
+    ///
+    /// A `false` here only ever means "not worth the byte-at-a-time cost
+    /// for this piece" - [`Terminal::reconcile_prune`]'s own existing
+    /// `None`-branch check still runs afterward regardless, so a form
+    /// this scan does not know is not missed silently, only less
+    /// precisely measured: a full reset (`ESC c`), which also returns to
+    /// the primary screen but carries none of these digits or a `?` at
+    /// all; a leave sequence split across this piece and the next, so
+    /// this piece's own bytes alone never contain the whole substring;
+    /// the mode named as a later parameter of a combined private-mode
+    /// sequence (`CSI ?25;1049l`, cursor-visibility and the alternate
+    /// screen in one sequence) - the digits do not immediately follow
+    /// the `?` there, only a later `;`, so this scan does not match it
+    /// even though it is whole within one piece; any other private mode
+    /// this task did not name. Every one of those is caught by the
+    /// fallback instead, ending the epoch rather than guessing - the
+    /// acceptable trade this task's own plan already names for exactly
+    /// this shape of gap, confirmed by test below. A
+    /// `true` here can also be wrong the other way (a program's own
+    /// primary-screen output happening to contain a `?` followed by
+    /// these literal digits, or entering the alternate screen again
+    /// while already on it) - that only costs one piece's own
+    /// byte-at-a-time feed, never more, and never a wrong answer either
+    /// way.
+    fn might_leave_the_alternate_screen(bytes: &[u8]) -> bool {
+        let mut start = 0;
+        while let Some(relative) = Self::find_byte(&bytes[start..], b'?') {
+            let pos = start + relative;
+            let after = &bytes[pos + 1..];
+            if after.starts_with(b"1049") || after.starts_with(b"1047") || after.starts_with(b"47")
+            {
+                return true;
+            }
+            start = pos + 1;
+        }
+        false
+    }
+
+    /// Finds the first `needle` byte in `haystack`, eight bytes at a
+    /// time rather than one - a SWAR ("SIMD within a register") byte
+    /// search: load eight bytes as one `u64`, XOR against eight copies
+    /// of `needle`, and the classic bit trick (Henry S. Warren's
+    /// "Hacker's Delight") finds whether any of those eight bytes came
+    /// out zero - the signal that `needle` was one of them - without
+    /// looking at them individually unless it did. Safe (no `unsafe`,
+    /// which this crate forbids outright) and dependency-free (no new
+    /// crate, which this task's own standing limit already forbids for
+    /// the property tests' own randomness and is held to here too),
+    /// unlike the SIMD intrinsics or the `memchr` crate that would
+    /// otherwise be the obvious choice for this. [`Terminal::
+    /// might_leave_the_alternate_screen`]'s own doc has the measurement
+    /// this exists to satisfy.
+    fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        let pattern = u64::from_ne_bytes([needle; 8]);
+
+        let mut i = 0;
+        while i + 8 <= haystack.len() {
+            let word = u64::from_ne_bytes(
+                haystack[i..i + 8]
+                    .try_into()
+                    .expect("exactly 8 bytes, checked by the loop condition above"),
+            );
+            let xor = word ^ pattern;
+            // Henry S. Warren's "Hacker's Delight" haszero(v) trick,
+            // specialised to "does byte-wise XOR against `needle` have a
+            // zero byte": `wrapping_sub(ONES)` borrows out of any byte
+            // that was already zero, flipping its own high bit; `& !xor`
+            // keeps that only for bytes that truly were zero (a byte
+            // with its own high bit set beforehand could borrow the same
+            // way without being zero); `& HIGH_BITS` isolates exactly the
+            // high bit of each byte lane.
+            let has_zero_byte = xor.wrapping_sub(ONES) & !xor & HIGH_BITS;
+            if has_zero_byte != 0 {
+                for (offset, &byte) in haystack[i..i + 8].iter().enumerate() {
+                    if byte == needle {
+                        return Some(i + offset);
+                    }
+                }
+            }
+            i += 8;
+        }
+        haystack[i..]
+            .iter()
+            .position(|&byte| byte == needle)
+            .map(|p| i + p)
+    }
+
     /// Feeds `bytes` one byte at a time, only because [`Terminal::
     /// write_piece`] found the alternate screen active with no anchor in
-    /// place before this piece started: a `Point::Screen` anchor cannot
-    /// be placed on the primary screen while the alternate one is, so the
-    /// only way to protect whatever primary content this piece might also
-    /// carry, if it leaves the alternate screen partway through, is to
-    /// notice the instant it does and anchor right then - before any more
-    /// of this piece's own bytes reach the primary screen, not after.
-    ///
-    /// Byte-at-a-time only for the alternate-screen-active portion of a
-    /// piece that starts there - this task's own standing limit against
-    /// going byte-at-a-time is about the hot, continuous-output path
-    /// (every ordinary piece, handled by [`Terminal::write_piece`]'s
-    /// other two arms in one `vt_write` call each), never about the rare
-    /// moment an excursion's own owed anchor needs settling: a mode
-    /// sequence that leaves the alternate screen is a handful of bytes,
-    /// confirmed by reading the engine, not a 64 KiB pty read's worth.
+    /// place before this piece started, *and* judged this one piece
+    /// worth the cost ([`Terminal::might_leave_the_alternate_screen`]'s
+    /// own doc has the full reasoning for both): a `Point::Screen` anchor
+    /// cannot be placed on the primary screen while the alternate one is,
+    /// so the only way to protect whatever primary content this piece
+    /// might also carry, if it leaves the alternate screen partway
+    /// through, is to notice the instant it does and anchor right then -
+    /// before any more of this piece's own bytes reach the primary
+    /// screen, not after.
     fn feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(&mut self, bytes: &[u8]) {
         let mut consumed = bytes.len();
         for (i, &byte) in bytes.iter().enumerate() {
@@ -1793,6 +1938,42 @@ mod tests {
     use ghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
 
     use super::{CommandMark, CursorShape, Terminal};
+
+    /// `Terminal::find_byte`'s own correctness, directly, not only
+    /// through `Terminal::might_leave_the_alternate_screen`'s use of it:
+    /// the boundaries the eight-at-a-time loop and its one-byte tail
+    /// have to agree on (empty, the needle at index 0, the needle only
+    /// in the final, less-than-eight-byte tail, the needle absent
+    /// entirely, a needle exactly at an eight-byte boundary), and the
+    /// one case that actually stresses the bit trick itself: UTF-8
+    /// continuation bytes (`0x80..=0xBF`), which set the high bit of
+    /// their own byte before the XOR ever runs and are exactly the
+    /// shape of input real terminal output is full of - a wrong
+    /// implementation of Warren's "Hacker's Delight" `haszero` trick is
+    /// most likely to go wrong exactly there, finding a false hit (or
+    /// missing a true one) next to a byte that already had its high bit
+    /// set beforehand, not on plain ASCII.
+    #[test]
+    fn find_byte_agrees_with_a_plain_scan_at_every_boundary_that_matters() {
+        assert_eq!(Terminal::find_byte(b"", b'?'), None);
+        assert_eq!(Terminal::find_byte(b"?", b'?'), Some(0));
+        assert_eq!(Terminal::find_byte(b"abcdefg?", b'?'), Some(7));
+        assert_eq!(Terminal::find_byte(b"abcdefgh?", b'?'), Some(8));
+        assert_eq!(Terminal::find_byte(b"abcdefghabcdefg?", b'?'), Some(15));
+        assert_eq!(Terminal::find_byte(b"abcdefgh", b'?'), None);
+        assert_eq!(Terminal::find_byte(b"????????", b'?'), Some(0));
+
+        // High-bit bytes (UTF-8 continuation bytes, 0x80..=0xBF) already
+        // have their own high bit set before the XOR runs - the case
+        // that actually exercises the `& !xor` term in the bit trick,
+        // not plain ASCII.
+        let mut haystack = vec![0x80u8; 20];
+        haystack[13] = b'?';
+        assert_eq!(Terminal::find_byte(&haystack, b'?'), Some(13));
+        let all_high_bit = vec![0x9F_u8; 17];
+        assert_eq!(Terminal::find_byte(&all_high_bit, b'?'), None);
+        assert_eq!(Terminal::find_byte(&all_high_bit, 0x9F), Some(0));
+    }
 
     /// A small, self-contained, deterministic generator for the
     /// differential and property tests below (task 16's own standing
@@ -3469,6 +3650,145 @@ mod tests {
             term.page(victim_id, 1).unwrap().rows.is_empty(),
             "the victim id must be reported gone, never resolved to the regrown content \
              that took its place"
+        );
+    }
+
+    /// One of the forms `Terminal::might_leave_the_alternate_screen`'s
+    /// own scan does not know, named in its own doc: a leave sequence
+    /// split across two of `Terminal::write`'s own internal pieces, so
+    /// neither piece's own bytes contain the whole substring the scan
+    /// looks for (the `?` lands in the first piece, the digits and `l`
+    /// in the second - neither piece has both). Built precisely, not
+    /// guessed at: a filler piece sized to land exactly `Terminal::
+    /// split_bound`'s own bound bytes in, ending partway through
+    /// `"\x1b[?1049l"`. Owed settling cannot catch this (the scan misses
+    /// both halves), so the epoch-ending fallback must - the acceptable
+    /// trade this task's own plan names for exactly this shape of gap -
+    /// and the victim id already live before the split must come out
+    /// gone, never resolved to whatever regrew in its place.
+    #[test]
+    fn a_leave_sequence_split_across_two_pieces_ends_the_epoch_and_never_reuses_an_id() {
+        let cols = 10;
+        let rows_h = 2;
+        let cap = 50;
+
+        let mut probe = Terminal::new(cols, rows_h, cap).unwrap();
+        let mut boundary_line = None;
+        for i in 0..20_000u32 {
+            probe.write(format!("line{i:05}\r\n").as_bytes());
+            if probe.oldest_row().offset > 0 {
+                boundary_line = Some(i);
+                break;
+            }
+        }
+        let boundary_line =
+            boundary_line.expect("this fixture must reach a real eviction within 20,000 lines");
+
+        let mut term = Terminal::new(cols, rows_h, cap).unwrap();
+        for i in 0..boundary_line {
+            term.write(format!("line{i:05}\r\n").as_bytes());
+        }
+        let victim_id = term.oldest_row();
+        assert!(!term.page(victim_id, 1).unwrap().rows.is_empty());
+        let epoch_before = term.epoch;
+
+        term.write(b"\x1b[?1049h"); // enter the alternate screen
+        term.resize(cols, rows_h).unwrap(); // a no-op resize, still on the alternate screen
+        assert!(term.prune_anchor.is_none(), "the anchor must be owed here");
+
+        // Split exactly after the `?`, so neither piece's own bytes
+        // contain `?` immediately followed by the digits: the first
+        // piece ends in `"\x1b[?"`, the second begins with `"1049l"`.
+        let bound = term.split_bound();
+        let leave_prefix = b"\x1b[?"; // 3 bytes, in the first piece
+        let leave_suffix = b"1049l"; // 5 bytes, starting the second piece
+        let filler_len = bound - leave_prefix.len();
+        let mut combined = vec![b'\n'; filler_len]; // harmless, still on the alternate screen
+        combined.extend_from_slice(leave_prefix);
+        combined.extend_from_slice(leave_suffix);
+        combined.extend_from_slice(format!("line{boundary_line:05}\r\n").as_bytes());
+
+        // Pin the split itself, not just its intended effect: the first
+        // piece must actually end with `leave_prefix` (confirming `bound`
+        // still matches what `Terminal::write` itself will chunk by), and
+        // the scan must miss both halves - otherwise this test would be
+        // proving something other than what its own name says.
+        assert!(
+            combined[..bound].ends_with(leave_prefix),
+            "the split must land exactly after the `?`, inside the leave sequence"
+        );
+        assert!(
+            !Terminal::might_leave_the_alternate_screen(&combined[..bound]),
+            "the first piece alone must not trip the scan"
+        );
+        assert!(
+            !Terminal::might_leave_the_alternate_screen(&combined[bound..]),
+            "the second piece alone must not trip the scan either - it has no `?` of its own"
+        );
+
+        term.write(&combined);
+
+        assert!(
+            term.epoch > epoch_before,
+            "a leave sequence split across two pieces defeats the scan on both halves - the \
+             epoch-ending fallback must catch it instead"
+        );
+        assert!(
+            term.page(victim_id, 1).unwrap().rows.is_empty(),
+            "the victim id must be reported gone, never resolved to whatever regrew in its \
+             place"
+        );
+    }
+
+    /// `ESC c` (RIS, a full reset) while an anchor is owed: it returns to
+    /// the primary screen (`Terminal.zig`'s own full-reset behaviour,
+    /// already confirmed by `a_full_reset_issued_while_on_the_alternate_
+    /// screen_returns_to_a_clean_primary_screen`) but carries none of the
+    /// digits or the `?` [`Terminal::might_leave_the_alternate_screen`]
+    /// looks for, so the scan never matches it - one of the forms its own
+    /// doc names as missed, not caught by the optimisation, caught by the
+    /// epoch-ending fallback instead. Safe either way: nothing from
+    /// before the reset is left to be reused, since a full reset clears
+    /// the primary screen's own scrollback outright regardless of this
+    /// mechanism.
+    #[test]
+    fn a_full_reset_while_owed_is_safe() {
+        let cols = 10;
+        let rows_h = 3;
+        let cap = 1000;
+
+        let mut term = Terminal::new(cols, rows_h, cap).unwrap();
+        for i in 0..20 {
+            term.write(format!("L{i:02}\r\n").as_bytes());
+        }
+        let victim_id = term.oldest_row();
+        assert!(!term.page(victim_id, 1).unwrap().rows.is_empty());
+        let epoch_before = term.epoch;
+
+        term.write(b"\x1b[?1049h"); // enter the alternate screen
+        term.resize(cols, rows_h).unwrap(); // a no-op resize, still on the alternate screen
+        assert!(term.prune_anchor.is_none(), "the anchor must be owed here");
+
+        term.write(b"\x1bc"); // RIS, issued while owed
+
+        assert!(
+            !term.alternate_screen().unwrap(),
+            "a full reset must return to the primary screen"
+        );
+        assert!(
+            term.epoch > epoch_before,
+            "the scan does not know RIS - it carries neither `?` nor these digits - so the \
+             epoch-ending fallback must catch this instead"
+        );
+        assert!(
+            term.page(victim_id, 1).unwrap().rows.is_empty(),
+            "the victim id must be reported gone, never resolved to the freshly reset \
+             screen's own content"
+        );
+        let new_floor = term.oldest_row();
+        assert!(
+            !term.page(new_floor, 1).unwrap().rows.is_empty(),
+            "the new epoch's own floor must resolve to real content"
         );
     }
 

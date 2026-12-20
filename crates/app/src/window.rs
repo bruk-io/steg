@@ -2,7 +2,9 @@
 //! resizing and the IME, TASK-1.121; the latency budget, TASK-1.122), moved out of
 //! `main.rs` unchanged in logic (this intent's own task: `lib.rs` re-exports exactly these
 //! two names, plus `clock`, for `main.rs` and an example target to reach - not a wider
-//! surface opened for the tool's own sake, R11).
+//! surface opened for the tool's own sake, R11). One exception, disclosed where it lives:
+//! [`AppWindow::last_applied_seq`], a later task's own narrow, read-only departure - its own
+//! doc says why.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -297,8 +299,8 @@ impl AppWindow {
     /// attached to anything, `Some(0)` from the moment it attaches until its first real
     /// update lands (`Model::last_seq`'s own doc: `0` is never a real `seq`).
     ///
-    /// Read-only, no setter, added for exactly one reason: TASK-1.161's own pull request
-    /// (`crates/app/examples/capture_scenario`) found that a capture tool's own, independent
+    /// Read-only, no setter, added for exactly one reason: the task that added
+    /// `crates/app/examples/capture_scenario` found that a capture tool's own, independent
     /// second connection to the same pane can prove the *server* sent a given update, but
     /// has no way at all to tell whether *this* window's own connection - fed by its own
     /// real OS thread (`crates/app/src/client.rs::read_loop`), decoded and applied on gpui's

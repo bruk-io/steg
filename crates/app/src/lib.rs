@@ -7,7 +7,9 @@
 //! (R11, this intent's own spec). `main.rs` is a thin wrapper, `fn main() { steg_app::run();
 //! }`. `window.rs` holds the behaviour; this file only names the modules and re-exports
 //! exactly what `main.rs` and an example need (`.claude/rules/rust.md`: "`lib.rs` and
-//! `mod.rs` hold `mod` and `pub use` lines only").
+//! `mod.rs` hold `mod` and `pub use` lines only"). `AppWindow` itself carries one later,
+//! disclosed exception to "not a wider one" - `window.rs`'s own doc on
+//! `AppWindow::last_applied_seq` says why.
 
 mod accessibility;
 mod client;

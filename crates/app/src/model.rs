@@ -59,8 +59,7 @@ pub struct Model {
     /// second, independent connection to the same pane can prove the *server* sent a given
     /// update, never that *this* model has applied it; this field, and the accessor that
     /// reads it, are what let a caller tell those two things apart instead of guessing from
-    /// elapsed time (TASK-1.161, a disclosed R11 departure named on that task's own pull
-    /// request).
+    /// elapsed time (a disclosed R11 departure, named on this task's own pull request).
     last_seq: u64,
 }
 

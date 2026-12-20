@@ -24,7 +24,7 @@ pub struct Scenario {
 }
 
 /// How a scenario's own author says a [`Step::Key`]'s effect is to be confirmed before the
-/// sampler captures it (TASK-1.161) - named explicitly, by the scenario itself, never
+/// sampler captures it (this task's own pull request) - named explicitly, by the scenario itself, never
 /// guessed by the tool from the key's own name.
 pub enum Confirm {
     /// The common case (an echoed arrow, a key that moves the cursor): the sampler waits,

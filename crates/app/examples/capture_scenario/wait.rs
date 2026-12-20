@@ -3,15 +3,20 @@
 //! blocking socket read with its own fixed bound, never a fixed sleep and never a loop that
 //! polls.
 //!
-//! Task 05's own resolved question (this intent's spec, Design, "One scenario or two") is
-//! why this needs no new accessor on `AppWindow` at all (R11):
+//! Task 05's own resolved question (this intent's spec, Design, "One scenario or two") is why
+//! this module's own connection needs no accessor on `AppWindow` at all:
 //! `crates/server/tests/attach.rs`'s own
 //! `two_connections_attached_to_one_pane_each_get_their_own_updates_and_a_detach_does_not_
 //! touch_the_other` already proves the server permits a second, independent attachment to
 //! one pane, each getting its own updates. This module's connection is exactly that second
 //! attachment - opened and owned by `main.rs`, reading the pane's real output directly, with
 //! no dependence on what `AppWindow`'s own, separate connection sees or when its own reader
-//! thread gets to it.
+//! thread gets to it. What *does* need one - a later finding, not this module's own design -
+//! is confirming the other side of that: whether `AppWindow`'s own connection has applied an
+//! update this module already saw the server send. `AppWindow::last_applied_seq` is that
+//! disclosed, read-only departure from R11 (`sampler.rs`'s own `wait_for_model_seq`, this
+//! task's own pull request) - this module's own job stays exactly what task 05 settled: prove
+//! only that the *server* sent something, never read or apply it.
 //!
 //! **Why "the next frame" is not enough on its own, found while building this task:** the
 //! pane's own worker tick keeps producing real, decodable `StreamControl` frames on a
@@ -30,7 +35,7 @@
 //! own `run_tick`), so a value this module sees on its own, independent connection is the
 //! same value `AppWindow`'s own, separate connection will eventually see too - what lets
 //! `sampler.rs`'s own `wait_for_model_seq` wait on that model for this exact number, rather
-//! than merely "some update, at some point" (TASK-1.161).
+//! than merely "some update, at some point" (this task's own pull request).
 
 use std::io::Read;
 use std::os::unix::net::UnixStream;

@@ -135,7 +135,14 @@ fn main() {
     stream.write_all(&hello_bytes).expect("send hello");
     let hello_reply = block_until(&mut stream, &mut connection, |incoming| match incoming {
         Incoming::Hello(payload) => Some(payload),
-        _ => None,
+        Incoming::Request { .. }
+        | Incoming::Reply { .. }
+        | Incoming::Event { .. }
+        | Incoming::UnknownEvent { .. }
+        | Incoming::StreamControl { .. }
+        | Incoming::Data { .. }
+        | Incoming::UnknownStream { .. }
+        | Incoming::Malformed(_) => None,
     });
     parse_server_hello(&hello_reply)
         .expect("the server's hello should match this sdk's own protocol version");
@@ -229,7 +236,6 @@ fn main() {
         clock: &scenario_clock,
     };
 
-    let mut setup_frames = Vec::new();
     // Nothing has been seen on the wait connection yet - the attach wait's own first frame
     // seeds this (`wait.rs`'s own doc on `last_cursor`), and the scripted timeline below
     // keeps comparing against it rather than starting over at `None`.
@@ -246,7 +252,6 @@ fn main() {
         attached.stream,
         &mut last_cursor,
         scenario.interval,
-        &mut setup_frames,
     );
 
     // (d), re-checked immediately before the scripted timeline starts, not only at setup:
@@ -372,7 +377,15 @@ fn block_until_reply(stream: &mut UnixStream, connection: &mut Connection, id: u
             id: reply_id,
             response,
         } if reply_id == id => Some(response),
-        _ => None,
+        Incoming::Reply { .. }
+        | Incoming::Hello(_)
+        | Incoming::Request { .. }
+        | Incoming::Event { .. }
+        | Incoming::UnknownEvent { .. }
+        | Incoming::StreamControl { .. }
+        | Incoming::Data { .. }
+        | Incoming::UnknownStream { .. }
+        | Incoming::Malformed(_) => None,
     })
 }
 

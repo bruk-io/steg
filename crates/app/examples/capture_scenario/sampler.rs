@@ -203,8 +203,11 @@ pub fn run(
 /// compares against the cursor this call last saw, never against `None` again. `on_tick` is
 /// a no-op (R2's own reasoning on the `Step::Key` branch above applies here too: how long
 /// this takes is real wall-clock-dependent, so sampling on every retry would make this run's
-/// own first frames non-reproducible) - one deterministic tick, once the real event has
-/// landed, is enough to confirm the window is ready.
+/// own first frames non-reproducible) - one deterministic clock advance, once the real event
+/// has landed, lets gpui's own executor apply it before the scripted timeline ever reads the
+/// window. This step is harness setup, not a scripted step, so - unlike [`tick`] - it
+/// captures no frame of its own: there is nothing to put it in (no still, no recording slot)
+/// and nothing here ever reads one back.
 pub fn wait_for_attach(
     drawing: &mut Drawing<'_>,
     wait_stream: &mut UnixStream,
@@ -212,7 +215,6 @@ pub fn wait_for_attach(
     wait_attachment: u32,
     last_cursor: &mut Option<Cursor>,
     interval: Duration,
-    frames: &mut Vec<RgbaImage>,
 ) {
     wait::wait_for_pane_output(
         wait_stream,
@@ -222,7 +224,9 @@ pub fn wait_for_attach(
         last_cursor,
         || {},
     );
-    tick(drawing, interval, frames);
+    drawing.clock.advance(interval);
+    drawing.cx.advance_clock(interval);
+    drawing.cx.run_until_parked();
 }
 
 /// How many fixed-interval ticks a wait of `duration` samples - at least one, even for a

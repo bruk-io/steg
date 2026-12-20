@@ -146,18 +146,17 @@ pub fn wait_for_pane_output(
             }) if frame_stream == wanted_stream => {
                 let update: ScreenUpdate = serde_json::from_slice(&payload)
                     .expect("a screen update always deserialises (decision-2 section 3)");
-                if let Some(cursor) = cursor_of(&update) {
-                    if Some(cursor) != *last_cursor {
-                        *last_cursor = Some(cursor);
-                        return;
-                    }
-                    // Carries a cursor, but the same one already seen - the pane's own
-                    // worker tick producing real, decodable traffic for a reason unrelated
-                    // to the key this wait is about (the module doc's own finding). Keep
-                    // waiting for one that actually differs.
+                if let Some(cursor) = cursor_of(&update)
+                    && Some(cursor) != *last_cursor
+                {
+                    *last_cursor = Some(cursor);
+                    return;
                 }
-                // `Unchanged`/`Ended` carry no cursor at all - equally uninformative, keep
-                // waiting.
+                // Either carries no cursor at all (`Unchanged`/`Ended`), or the same one
+                // already seen - the pane's own worker tick producing real, decodable
+                // traffic for a reason unrelated to the key this wait is about (the module
+                // doc's own finding). Either way, equally uninformative: keep waiting for a
+                // frame whose own cursor actually differs.
             }
             Some(_) => {} // some other frame - fine, keep waiting for `wanted_stream`
             None => {

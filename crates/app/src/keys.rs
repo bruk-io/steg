@@ -1264,9 +1264,21 @@ mod tests {
     #[test]
     fn modified_arrow_home_end_ignores_application_cursor_keys_either_way() {
         let cases: &[(&str, Modifiers, &[u8])] = &[
-            ("left", modifiers(true, false, false, false, false), b"\x1b[1;5D"),
-            ("home", modifiers(true, false, false, false, false), b"\x1b[1;5H"),
-            ("end", modifiers(true, false, false, false, false), b"\x1b[1;5F"),
+            (
+                "left",
+                modifiers(true, false, false, false, false),
+                b"\x1b[1;5D",
+            ),
+            (
+                "home",
+                modifiers(true, false, false, false, false),
+                b"\x1b[1;5H",
+            ),
+            (
+                "end",
+                modifiers(true, false, false, false, false),
+                b"\x1b[1;5F",
+            ),
         ];
         for (key, held, expected) in cases {
             for application_cursor_keys in [true, false] {

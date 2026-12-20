@@ -26,6 +26,7 @@ mod api;
 mod client;
 mod errors;
 mod event;
+mod nouns;
 mod pane;
 mod server;
 mod session;
@@ -43,6 +44,8 @@ use session::session_methods;
 use setting::setting_methods;
 use shared::VERSION;
 use tab::tab_methods;
+
+pub use nouns::noun_summary;
 
 /// The whole API, as data.
 #[must_use]

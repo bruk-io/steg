@@ -9,6 +9,7 @@
 
 pub mod api_call;
 pub mod connect;
+mod describe;
 pub mod exit;
 mod output;
 mod params;
@@ -16,5 +17,6 @@ mod tree;
 mod values;
 
 pub use connect::run;
+pub use describe::align_two_columns;
 pub use params::extract_params;
 pub use tree::{NON_METHOD_COMMANDS, build};

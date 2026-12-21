@@ -13,7 +13,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use steg_kernel::RandomIndex;
+
 use crate::pty::{ProgramLauncher, RealLauncher};
+use crate::random::RealRandom;
 use crate::runtime::LoginShell;
 
 /// How long a server started on demand, with no `--on-demand` distinction
@@ -139,6 +142,12 @@ pub struct ServerConfig {
     /// already are) - see [`crate::runtime::FORCE_GRACE_DEFAULT`] for the
     /// production default.
     pub force_grace: Duration,
+    /// Where a generated pane name's entropy comes from (doc-15 R4/R128),
+    /// threaded into [`crate::Runtime::new`]'s own `random` parameter the
+    /// same way `launcher` already threads the program launcher - defaults
+    /// to the server's real source ([`crate::random::RealRandom`]), the
+    /// one place in this whole intent that touches real entropy.
+    pub random: Arc<dyn RandomIndex>,
 }
 
 impl Default for ServerConfig {
@@ -155,6 +164,7 @@ impl Default for ServerConfig {
             attach_tick: DEFAULT_ATTACH_TICK,
             idle_timeout: None,
             force_grace: crate::runtime::FORCE_GRACE_DEFAULT,
+            random: Arc::new(RealRandom::default()),
         }
     }
 }
@@ -174,6 +184,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("accept_error_backoff", &self.accept_error_backoff)
             .field("idle_timeout", &self.idle_timeout)
             .field("force_grace", &self.force_grace)
+            .field("random", &"<dyn RandomIndex>")
             .finish()
     }
 }

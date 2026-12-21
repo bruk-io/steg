@@ -189,7 +189,7 @@ impl Runtime {
 mod tests {
     use super::Runtime;
     use crate::pty::RealLauncher;
-    use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login};
+    use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login, test_random};
 
     /// `Runtime::session_count` (TASK-1.88): tracks real sessions minted
     /// and closed through `Runtime::handle` itself, not a re-derivation -
@@ -203,6 +203,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = crate::dispatch::Context::none();
@@ -257,6 +258,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         assert!(runtime.stopper().is_none());
 
@@ -283,6 +285,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();
@@ -356,13 +359,35 @@ mod tests {
 #[cfg(test)]
 mod stop_tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use steg_kernel::RandomIndex;
     use steg_sdk::{PaneId, Program};
 
     use super::Runtime;
     use crate::pane::PaneHandle;
     use crate::pty::{LaunchSpec, RealLauncher};
+
+    /// A deterministic [`RandomIndex`] double, duplicated here rather
+    /// than shared with `runtime::testing::test_random` - this crate's
+    /// own existing style for this module, which already carries its own
+    /// separate `login`/`TEST_GRACE`/`TEST_TICK` rather than importing
+    /// `super`'s.
+    #[derive(Debug, Default)]
+    struct TestRandom {
+        counter: AtomicUsize,
+    }
+
+    impl RandomIndex for TestRandom {
+        fn below(&self, n: usize) -> usize {
+            self.counter.fetch_add(1, Ordering::Relaxed) % n
+        }
+    }
+
+    fn test_random() -> Arc<dyn RandomIndex> {
+        Arc::new(TestRandom::default())
+    }
 
     /// How long these tests poll for a real program's own printed pid
     /// before giving up - bounded, the same reasoning every other
@@ -512,6 +537,7 @@ mod stop_tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (pane, handle, pid, _events_rx) = start_pane_reporting_its_pid(&runtime, "yes");
         runtime.state.lock().unwrap().panes.insert(pane, handle);
@@ -533,6 +559,7 @@ mod stop_tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (pane, handle, pid, _events_rx) = start_pane_reporting_its_pid(&runtime, "sleep 1000");
         runtime.state.lock().unwrap().panes.insert(pane, handle);
@@ -554,6 +581,7 @@ mod stop_tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         // `true` exits at once, no `exec sleep` keeping it alive - by the
         // time this pid is known at all (printed, then read back), the
@@ -597,6 +625,7 @@ mod stop_tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         runtime.stop();
         assert!(runtime.state.lock().unwrap().panes.is_empty());
@@ -616,6 +645,7 @@ mod stop_tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
 
         // Waits for a real marker the nested shell writes *after*

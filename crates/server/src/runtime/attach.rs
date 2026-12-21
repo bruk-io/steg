@@ -341,7 +341,7 @@ mod tests {
     use super::Runtime;
     use crate::outbound::Outbound;
     use crate::pty::RealLauncher;
-    use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login};
+    use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login, test_random};
 
     /// TASK-1.47 review's own Important finding: `attach_pane` used to
     /// call `PaneHandle::attach` - an unbounded wait for the worker's own
@@ -368,6 +368,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         ));
         let description = steg_sdk::description();
         let context = crate::dispatch::Context::none();
@@ -541,6 +542,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = crate::dispatch::Context::none();

@@ -207,9 +207,7 @@ fn main() {
         .and_then(|panes| panes.first())
         .and_then(|pane| pane.get("id"))
         .and_then(Value::as_str)
-        .expect(
-            "a freshly created session's one tab has one pane, before any setup call has run",
-        )
+        .expect("a freshly created session's one tab has one pane, before any setup call has run")
         .to_string();
     for (index, setup_call) in scenario.setup.iter().enumerate() {
         let mut params = setup_call.params.clone();
@@ -259,7 +257,8 @@ fn main() {
         .len();
     let expected_pane_count = 1 + scenario.setup.len();
     assert_eq!(
-        pane_count_after_setup, expected_pane_count,
+        pane_count_after_setup,
+        expected_pane_count,
         "scenario {name:?}: expected {expected_pane_count} pane(s) after {} setup call(s) \
          (the tab's one original pane plus one per setup call, each a `pane.split` in this \
          tool's own fixtures) but the server reports {pane_count_after_setup} - the setup \

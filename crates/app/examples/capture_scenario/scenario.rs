@@ -424,9 +424,9 @@ fn find_value_this_format_cannot_send(value: &toml::Value, path: &str) -> Option
         toml::Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
             find_value_this_format_cannot_send(item, &format!("{path}[{index}]"))
         }),
-        toml::Value::Table(table) => table
-            .iter()
-            .find_map(|(key, item)| find_value_this_format_cannot_send(item, &format!("{path}.{key}"))),
+        toml::Value::Table(table) => table.iter().find_map(|(key, item)| {
+            find_value_this_format_cannot_send(item, &format!("{path}.{key}"))
+        }),
         toml::Value::String(_)
         | toml::Value::Integer(_)
         | toml::Value::Float(_)

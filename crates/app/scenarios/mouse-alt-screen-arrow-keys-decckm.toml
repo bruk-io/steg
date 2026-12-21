@@ -15,7 +15,11 @@
 # private mode `keys.rs`'s own module doc cites - confirmed against this machine's own
 # `infocmp xterm-256color`), then the same one-byte-per-line `hexdump` dump the other two
 # mouse scenarios use.
-program = ["bash", "-c", "printf '\\033[?1049h\\033[?1h'; stty raw -echo; exec hexdump -v -e '1/1 \"%u\\n\"'"]
+# `the-cursor-animates-by-default` task 04's own addition: an explicit steady request
+# (`\033[2 q`, DECSCUSR 2) as the printf's own first bytes, same reason
+# `mouse-alt-screen-arrow-keys.toml` gains one. Confirmed directly, byte-identical stills
+# before/after (shasum, posted on the pull request).
+program = ["bash", "-c", "printf '\\033[2 q\\033[?1049h\\033[?1h'; stty raw -echo; exec hexdump -v -e '1/1 \"%u\\n\"'"]
 
 # Settles entering the alternate screen and turning DECCKM on.
 [[step]]

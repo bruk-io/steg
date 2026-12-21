@@ -51,7 +51,7 @@ use gpui::{
     ParentElement as _, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Styled as _,
     Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
 };
-use steg_sdk::{CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
+use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
 use steg_ui::foundations::TerminalTheme;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -528,7 +528,7 @@ fn cursor_paint_plan(
     visible: bool,
     window_active: bool,
     pane_focused: bool,
-    blink_requested: bool,
+    steady_requested: bool,
     reduce_motion: bool,
     ended: bool,
 ) -> CursorPaint {
@@ -542,7 +542,7 @@ fn cursor_paint_plan(
         CursorShape::BlockHollow => return CursorPaint::Hollow,
         CursorShape::Block => {}
     }
-    if focused && blink_requested && !reduce_motion && !ended {
+    if focused && !steady_requested && !reduce_motion && !ended {
         return CursorPaint::Dissolve;
     }
     if !focused {
@@ -1180,7 +1180,7 @@ fn paint_cursor(
         cursor.visible,
         window_active,
         pane_focused,
-        cursor.blinking,
+        matches!(cursor.blink_request, BlinkRequest::Steady),
         reduce_motion_enabled(),
         ended,
     );
@@ -1777,12 +1777,12 @@ mod tests {
 
     #[test]
     fn cursor_paint_plan_matches_the_engineers_own_table() {
-        // shape = Block, focused (window_active && pane_focused both true): R1 - every
-        // row reveals the character, either by Dissolve (blink requested, Reduce Motion
-        // off, not ended) or Steady (every other combination - the row that used to fall
-        // through to the opaque, non-revealing fill).
-        for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
-            let expected = if blink_requested && !reduce_motion && !ended {
+        // shape = Block, focused (window_active && pane_focused both true): R1/R5 - every
+        // row reveals the character, either by Dissolve (the new default: no explicit
+        // steady request, Reduce Motion off, not ended) or Steady (an explicit steady
+        // request, or Reduce Motion, or ended).
+        for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            let expected = if !steady_requested && !reduce_motion && !ended {
                 CursorPaint::Dissolve
             } else {
                 CursorPaint::Steady
@@ -1793,12 +1793,12 @@ mod tests {
                     true,
                     true,
                     true,
-                    blink_requested,
+                    steady_requested,
                     reduce_motion,
                     ended,
                 ),
                 expected,
-                "focused (true, true), blink_requested={blink_requested}, \
+                "focused (true, true), steady_requested={steady_requested}, \
                  reduce_motion={reduce_motion}, ended={ended}"
             );
         }
@@ -1812,44 +1812,44 @@ mod tests {
         // other dimension, including reduce_motion = true (R2, Q4 - unfocused is hollow
         // either way).
         for &(window_active, pane_focused) in &[(false, true), (true, false), (false, false)] {
-            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
                 assert_eq!(
                     cursor_paint_plan(
                         CursorShape::Block,
                         true,
                         window_active,
                         pane_focused,
-                        blink_requested,
+                        steady_requested,
                         reduce_motion,
                         ended,
                     ),
                     CursorPaint::Hollow,
                     "window_active={window_active}, pane_focused={pane_focused}, \
-                     blink_requested={blink_requested}, reduce_motion={reduce_motion}, \
+                     steady_requested={steady_requested}, reduce_motion={reduce_motion}, \
                      ended={ended}"
                 );
             }
         }
 
         // shape = BlockHollow: Hollow for every other input (unchanged) - every focus
-        // combination crossed with every (blink_requested, reduce_motion, ended) row.
+        // combination crossed with every (steady_requested, reduce_motion, ended) row.
         for &(window_active, pane_focused) in
             &[(true, true), (false, true), (true, false), (false, false)]
         {
-            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
                 assert_eq!(
                     cursor_paint_plan(
                         CursorShape::BlockHollow,
                         true,
                         window_active,
                         pane_focused,
-                        blink_requested,
+                        steady_requested,
                         reduce_motion,
                         ended,
                     ),
                     CursorPaint::Hollow,
                     "BlockHollow, window_active={window_active}, pane_focused={pane_focused}, \
-                     blink_requested={blink_requested}, reduce_motion={reduce_motion}, \
+                     steady_requested={steady_requested}, reduce_motion={reduce_motion}, \
                      ended={ended}"
                 );
             }
@@ -1860,14 +1860,14 @@ mod tests {
         for &(window_active, pane_focused) in
             &[(true, true), (false, true), (true, false), (false, false)]
         {
-            for &(blink_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
                 assert_eq!(
                     cursor_paint_plan(
                         CursorShape::Underline,
                         true,
                         window_active,
                         pane_focused,
-                        blink_requested,
+                        steady_requested,
                         reduce_motion,
                         ended,
                     ),
@@ -1879,7 +1879,7 @@ mod tests {
                         true,
                         window_active,
                         pane_focused,
-                        blink_requested,
+                        steady_requested,
                         reduce_motion,
                         ended,
                     ),
@@ -1955,30 +1955,49 @@ mod tests {
 
     #[test]
     fn a_closed_gate_clears_any_pending_wake_for_every_named_case() {
-        // Each row is one of the old `should_show_cursor_fade`'s own six named cases
-        // (window not active, pane not focused, cursor hidden, no blink requested,
-        // Reduce Motion on, ended) - the same six argument tuples its own now-deleted
-        // tests used, reused here rather than restated, so this is provably the same
-        // cases, now read through `cursor_paint_plan` (`paint_cursor`'s own real
-        // replacement for that gate): `gate` is `matches!(plan, CursorPaint::Dissolve)`,
-        // exactly what `paint_cursor` itself passes to `apply_fade_schedule_decision`.
+        // Each row isolates exactly one way the gate can be closed (window not active,
+        // pane not focused, cursor hidden, an explicit steady request, Reduce Motion on,
+        // ended) - every other input in the row is left at the value that would
+        // otherwise leave the gate open, so a row proves its own named term, not some
+        // other one that happens to also be unfavourable.
+        //
+        // Departure from the plan/task text (neither names this test): this task
+        // flips `cursor_paint_plan`'s fifth input from `blink_requested` to
+        // `steady_requested` - the *opposite* polarity (the old default needed an
+        // explicit blink request to dissolve; the new default dissolves unless an
+        // explicit steady request closes it). The fourth row here used to be "no blink
+        // requested" (`blink_requested = false`) closing the gate under the old
+        // default; under the new default that same `false` value would leave the gate
+        // *open*, so this row is rewritten as "an explicit steady request"
+        // (`steady_requested = true`), and the reduce-motion/ended rows are rewritten
+        // with `steady_requested = false` so each still isolates only its own term -
+        // confirmed by running this test with the old tuples substituted back in: row 4
+        // fails (asserts a now-open gate is closed), and rows 5/6 pass for the wrong
+        // reason (closed by the stale `steady_requested = true` they'd carry, not by
+        // reduce_motion/ended alone).
         let closed_gate_cases: &[(bool, bool, bool, bool, bool, bool)] = &[
-            (false, true, true, true, false, false),
-            (true, false, true, true, false, false),
-            (true, true, false, true, false, false),
-            (true, true, true, false, false, false),
-            (true, true, true, true, true, false),
-            (true, true, true, true, false, true),
+            (false, true, true, false, false, false),
+            (true, false, true, false, false, false),
+            (true, true, false, false, false, false),
+            (true, true, true, true, false, false),
+            (true, true, true, false, true, false),
+            (true, true, true, false, false, true),
         ];
-        for &(window_active, pane_focused, cursor_visible, blink_requested, reduce_motion, ended) in
-            closed_gate_cases
+        for &(
+            window_active,
+            pane_focused,
+            cursor_visible,
+            steady_requested,
+            reduce_motion,
+            ended,
+        ) in closed_gate_cases
         {
             let plan = cursor_paint_plan(
                 CursorShape::Block,
                 cursor_visible,
                 window_active,
                 pane_focused,
-                blink_requested,
+                steady_requested,
                 reduce_motion,
                 ended,
             );
@@ -1994,13 +2013,13 @@ mod tests {
             assert!(
                 !should_run,
                 "a closed gate must never decide to run, case {gate:?} \
-                 ({window_active}, {pane_focused}, {cursor_visible}, {blink_requested}, \
+                 ({window_active}, {pane_focused}, {cursor_visible}, {steady_requested}, \
                  {reduce_motion}, {ended})"
             );
             assert!(
                 fade.borrow().scheduled_wake.is_none(),
                 "a closed gate must clear any pending wake, case {gate:?} \
-                 ({window_active}, {pane_focused}, {cursor_visible}, {blink_requested}, \
+                 ({window_active}, {pane_focused}, {cursor_visible}, {steady_requested}, \
                  {reduce_motion}, {ended})"
             );
         }

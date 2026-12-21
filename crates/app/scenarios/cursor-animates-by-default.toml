@@ -1,0 +1,76 @@
+# `the-cursor-animates-by-default` task 04's own fixture (R1, R5): proves two things, and
+# only these.
+#
+# (a) A fresh pane that sends no cursor request at all - no DECSCUSR, no mode 12 - animates
+# once idle and focused, the new default this task builds (R1). `program` sends nothing of
+# its own kind (no `printf` of any DECSCUSR/mode-12 bytes, unlike `cursor-dissolve.toml`,
+# which deliberately does send one): `sh -c "stty -echoctl; exec cat"`, the same
+# `echoctl`-off technique `echoed-keys.toml` already uses and explains (a lone ESC byte
+# would otherwise echo back as the two visible characters "^[" instead of the real byte,
+# with `echoctl` on).
+#
+# (b) `cnorm`'s own bytes (`\E[?12l\E[?25h` for this pane's own `xterm-256color` `TERM`,
+# spec's own R5/Design, "mode 12's own entry, says why its reset must not be read as a
+# steady request") resolve to `BlinkRequest::NoRequest`, not `Steady` - the cursor animates
+# again afterward, the defect this intent exists to fix (R5's own correction). Sent through
+# `Step::PaneInput` (`scenario.rs`'s own doc: "never through the real window's own input
+# path"), never a real curses program - confirmed before writing this file that the TOML
+# basic-string escape `\u001B` decodes to the single byte 0x1B and that `Step::PaneInput`'s
+# own handling (`sampler.rs`: `wait::send_pane_input(..., text.as_bytes())`) sends exactly
+# that byte on the wire, unmangled - the sanctioned fallback (the pane's own `program`
+# sending the bytes itself through `printf`, `cursor-dissolve.toml`'s own technique) is not
+# needed here.
+program = ["sh", "-c", "stty -echoctl; exec cat"]
+
+# A fixed one-character line - the same settle technique `cursor-dissolve.toml`'s own first
+# step already is: real pane output the harness waits on, bounded, which also gives
+# `sh -c` real time to actually run `stty` and exec into `cat` before the first idle wait
+# below ever starts sampling.
+[[step]]
+text = "x"
+
+# Idle, still inside the cycle's own `phase_whole` plateau (`cursor-dissolve.toml`'s own
+# calibration: `cycle` 1400ms, `phase_whole` 0.43) - a baseline still, cursor whole, before
+# any proof of motion. No cursor request has been sent at all up to this point.
+[[step]]
+wait_ms = 100
+
+# Further into the same cycle, now partly dissolved - some of the cursor's six pieces
+# whole, others already shaded or gone. This still is (a)'s own proof: a fresh pane with no
+# cursor request at all is already mid-fade, which could not happen if the new default
+# still required an explicit blink request.
+[[step]]
+wait_ms = 500
+
+# Scaffolding for (b): `Step::PaneInput`'s own wait (`wait::wait_for_pane_output`) blocks
+# for a real, new frame whose `seq` has moved - found necessary while building this
+# scenario, not assumed: sending `cnorm`'s bytes directly from the baseline above makes no
+# change at all (the watcher's own fact is already `NoRequest`, and stays `NoRequest`), so
+# nothing would ever advance and the wait would simply time out. An explicit DECSCUSR 2
+# ("steady block") first gives the fact somewhere real to move *from* - a genuine change
+# (`NoRequest` to `Steady`), freezing the cursor, so the step after this one has an actual
+# transition to prove.
+[[step]]
+pane_input = "\u001B[2 q"
+
+# The explicit steady request holds - the cursor stays frozen (`CursorPaint::Steady`,
+# solid, non-dissolving) for as long as nothing overrides it, confirmed by a still here
+# before the correction below.
+[[step]]
+wait_ms = 300
+
+# `cnorm`'s own bytes, injected through the harness's own second connection - never the
+# real window's own input path, and never a curses program actually run in this pane. This
+# is (b)'s own proof: a mode-12 reset (`?12l`) must not be read as a fresh steady request -
+# `cursor_blink_request.rs`'s own `?12l`/`?12h` departure (spec's own Design) resolves it to
+# `NoRequest` instead, so the fact actually changes here (`Steady` back to `NoRequest`),
+# unfreezing the cursor rather than leaving it the way an explicit DECSCUSR 2 would.
+[[step]]
+pane_input = "\u001B[?12l\u001B[?25h"
+
+# Deep into the next cycle, well past the all-six-pieces-empty window
+# (`cursor-dissolve.toml`'s own calibration: roughly 0.61 to 0.82 of the 1400ms cycle) -
+# (b)'s own final proof: the cursor is animating again after `cnorm`'s bytes, not frozen
+# `Steady` the way the explicit DECSCUSR 2 step above left it.
+[[step]]
+wait_ms = 900

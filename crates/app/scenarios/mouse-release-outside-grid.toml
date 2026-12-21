@@ -30,7 +30,11 @@
 # matching a variable-length escape sequence against a byte-at-a-time stream wants a real
 # regex engine, and Perl ships on this machine the same way `bash`/`stty` already do for
 # every other scenario here.
-program = ["bash", "-c", "for i in $(seq 1 200); do echo \"line $i\"; done; stty raw -echo; printf '\\033[?1006h\\033[?1002h'; exec perl -e '$|=1; binmode STDIN; my $buf = \"\"; while (sysread(STDIN, my $chunk, 1)) { $buf .= $chunk; if ($buf =~ /\\x1b\\[<(\\d+);(\\d+);(\\d+)([Mm])$/) { my $label = $4 eq \"M\" ? \"PRESS\" : \"RELEASE\"; print \"$label col=$2 row=$3\\n\"; $buf = \"\"; } $buf = substr($buf, -32) if length($buf) > 64; }'"]
+# `the-cursor-animates-by-default` task 04's own addition: the mode-enabling printf gains
+# an explicit steady request (`\033[2 q`, DECSCUSR 2) as its own first bytes, same reason
+# `mouse-report.toml` gains one (`stty raw -echo` already precedes it). Confirmed directly,
+# byte-identical stills before/after (shasum, posted on the pull request).
+program = ["bash", "-c", "for i in $(seq 1 200); do echo \"line $i\"; done; stty raw -echo; printf '\\033[2 q\\033[?1006h\\033[?1002h'; exec perl -e '$|=1; binmode STDIN; my $buf = \"\"; while (sysread(STDIN, my $chunk, 1)) { $buf .= $chunk; if ($buf =~ /\\x1b\\[<(\\d+);(\\d+);(\\d+)([Mm])$/) { my $label = $4 eq \"M\" ? \"PRESS\" : \"RELEASE\"; print \"$label col=$2 row=$3\\n\"; $buf = \"\"; } $buf = substr($buf, -32) if length($buf) > 64; }'"]
 
 # Settles the mode-enabling printf (the same blind settle wait every other scenario here
 # starts with).

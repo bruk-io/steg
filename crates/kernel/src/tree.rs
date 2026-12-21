@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::ids::Ids;
 use crate::label;
 use crate::moment::Moment;
-use crate::pane::{CommandEnded, CommandOutputStarted};
+use crate::pane::{CommandEnded, CommandOutputStarted, Pane};
 use crate::session::{Session, TabClosed};
 use crate::tab::{DirectionalFocus, Tab};
 
@@ -313,6 +313,68 @@ impl Tree {
             .iter_mut()
             .flat_map(Session::tabs_mut)
             .find(|tab| tab.pane(id).is_some())
+    }
+
+    /// Every pane anywhere in the tree, across every session and tab, in
+    /// no particular order - the same "search the whole tree" shape
+    /// [`Tree::session_owning_tab_mut`]/[`Tree::tab_owning_pane_mut`]
+    /// already give this file. Used by [`Tree::set_pane_label`]'s own
+    /// uniqueness check (R7).
+    fn all_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.sessions()
+            .iter()
+            .flat_map(Session::tabs)
+            .flat_map(Tab::panes)
+    }
+
+    /// Sets or clears `pane`'s own label (doc-2 section 4).
+    ///
+    /// When `label` is `Some`, it is first checked against every *other*
+    /// pane's current [`Pane::label`] in the tree (R7), without regard to
+    /// case ([`label::eq_ignoring_case`] - the same fold `target.rs::
+    /// resolve`'s own label kind uses, doc-2 section 4, so a collision
+    /// here and an ambiguous match there agree on what "the same label"
+    /// means) - there is no `Pane::name()` yet (names-for-panes-nobody-
+    /// named/02's own addition, which changes this same check to read
+    /// `name()` instead once it exists; until then, a collision against a
+    /// *generated* name is not caught here). If any other pane's label
+    /// already equals it, this returns [`Error::LabelCollidesWithPaneName`]
+    /// naming that pane, before [`label::validate`] ever runs and before
+    /// `pane` itself is looked up for mutation, so a refused call changes
+    /// nothing. Relabelling `pane` to a different casing of its own
+    /// current label still succeeds: `pane` is excluded from the search by
+    /// id, not by its label text. When `label` is `None` (clearing), the
+    /// check is skipped entirely.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LabelCollidesWithPaneName`] if `label` is `Some`
+    /// and equals another pane's current label, without regard to case;
+    /// [`Error::InvalidLabel`] if `label::validate` refuses its shape;
+    /// [`Error::PaneNotFound`] if no tab in the tree holds a pane with
+    /// that id.
+    pub fn set_pane_label(&mut self, pane: PaneId, label: Option<String>) -> Result<(), Error> {
+        if let Some(text) = label.as_deref()
+            && let Some(holder) = self
+                .all_panes()
+                .find(|other| {
+                    other.id() != pane
+                        && other
+                            .label()
+                            .is_some_and(|other_label| label::eq_ignoring_case(other_label, text))
+                })
+                .map(Pane::id)
+        {
+            return Err(Error::LabelCollidesWithPaneName {
+                label: text.to_string(),
+                holder,
+            });
+        }
+
+        self.tab_owning_pane_mut(pane)
+            .and_then(|tab| tab.pane_mut(pane))
+            .ok_or(Error::PaneNotFound(pane))?
+            .set_label(label)
     }
 
     fn tab_by_id_mut(&mut self, id: TabId) -> Option<&mut Tab> {
@@ -2095,6 +2157,185 @@ mod tests {
         // validating the label, this would mint raw 5, not 3.
         let tab_id = tree.new_tab(session_id, None).unwrap();
         assert_eq!(tab_id.into_raw(), 3);
+    }
+
+    #[test]
+    fn set_pane_label_sets_a_fresh_non_colliding_label() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane_id = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].label(),
+            Some("logs")
+        );
+    }
+
+    #[test]
+    fn set_pane_label_allows_setting_a_pane_to_the_label_it_already_has() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane_id = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        // A pane relabelling itself to the name it already holds is not a
+        // collision with "another" pane (`all_panes` excludes the target
+        // pane itself).
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].label(),
+            Some("logs")
+        );
+    }
+
+    #[test]
+    fn set_pane_label_refuses_a_label_that_collides_with_another_panes_label() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.set_pane_label(second_pane, Some("logs".to_string())),
+            Err(crate::error::Error::LabelCollidesWithPaneName {
+                label: "logs".to_string(),
+                holder: first_pane,
+            })
+        );
+        // A refused call changes nothing: the second pane is still
+        // unlabelled, not left half-set.
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0]
+                .pane(second_pane)
+                .unwrap()
+                .label(),
+            None
+        );
+    }
+
+    #[test]
+    fn set_pane_label_refuses_a_label_differing_only_by_case_from_another_panes_label() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        // "LOGS" is a collision with "logs" too: a label is matched
+        // without regard to case everywhere, doc-2 section 4, so the
+        // uniqueness check has to agree with that or two panes could
+        // reach the ambiguous-at-lookup state R7 exists to retire.
+        assert_eq!(
+            tree.set_pane_label(second_pane, Some("LOGS".to_string())),
+            Err(crate::error::Error::LabelCollidesWithPaneName {
+                label: "LOGS".to_string(),
+                holder: first_pane,
+            })
+        );
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0]
+                .pane(second_pane)
+                .unwrap()
+                .label(),
+            None
+        );
+    }
+
+    #[test]
+    fn set_pane_label_relabelling_a_pane_to_a_different_casing_of_its_own_label_still_succeeds() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane_id = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        tree.set_pane_label(pane_id, Some("logs".to_string()))
+            .unwrap();
+
+        // A pane recasing its own label is excluded by id, not by
+        // comparing label text, so this is not "another pane's" label.
+        tree.set_pane_label(pane_id, Some("LOGS".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].label(),
+            Some("LOGS")
+        );
+    }
+
+    #[test]
+    fn refusing_a_case_differing_collision_leaves_the_label_resolving_to_one_pane() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let tab_id = tree.session(session_id).unwrap().tabs()[0].id();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        assert!(
+            tree.set_pane_label(second_pane, Some("LOGS".to_string()))
+                .is_err()
+        );
+
+        // Had the collision not been refused, "logs" would now match both
+        // panes and come back `TargetAmbiguous` instead.
+        assert_eq!(
+            tree.resolve_pane_path("logs", session_id, tab_id),
+            Ok(first_pane)
+        );
+    }
+
+    #[test]
+    fn set_pane_label_clearing_skips_the_collision_check() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        // Clearing a label never collides with anything, including a
+        // label this same pane never had.
+        tree.set_pane_label(second_pane, None).unwrap();
+
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0]
+                .pane(second_pane)
+                .unwrap()
+                .label(),
+            None
+        );
     }
 
     #[test]

@@ -382,6 +382,67 @@ fn pane_split_with_an_invalid_label_leaves_the_tree_exactly_as_it_was() {
 }
 
 #[test]
+fn pane_split_with_a_label_colliding_with_another_panes_name_leaves_the_tree_exactly_as_it_was() {
+    let (mut tree, context, api) = fresh();
+    tree.set_pane_label(context.default_pane.unwrap(), Some("logs".to_string()))
+        .unwrap();
+    let before = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap()
+        .clone();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.split",
+            vec![("direction", json!("right")), ("label", json!("logs"))],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    let after = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap();
+    assert_eq!(
+        after, &before,
+        "a label collision must not leave the split half-done - the same rollback \
+         already proven for today's shape-only refusal above: the new pane is gone \
+         and the tab's current pane is restored"
+    );
+}
+
+#[test]
+fn pane_split_with_a_label_differing_only_by_case_from_another_panes_name_is_bad_request() {
+    let (mut tree, context, api) = fresh();
+    tree.set_pane_label(context.default_pane.unwrap(), Some("logs".to_string()))
+        .unwrap();
+
+    // A label is matched without regard to case everywhere (doc-2
+    // section 4), so "LOGS" collides with "logs" exactly as "logs" would.
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.split",
+            vec![("direction", json!("right")), ("label", json!("LOGS"))],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+}
+
+#[test]
 fn pane_split_with_a_program_mints_a_pane_but_does_not_start_it() {
     // TASK-1.76: `dispatch` stays I/O-free and does not call
     // `Tree::start_program` itself - that is `Runtime`'s own job, right
@@ -494,6 +555,85 @@ fn pane_move_moves_it_to_another_tab() {
         .tab(second_tab)
         .unwrap();
     assert!(target_tab.pane(second).is_some());
+}
+
+#[test]
+fn pane_set_label_colliding_with_another_panes_label_is_bad_request() {
+    let (mut tree, context, api) = fresh();
+    let first = context.default_pane.unwrap();
+    let second = tree
+        .split_pane(
+            first,
+            steg_sdk::Direction::Right,
+            steg_sdk::PaneKind::Terminal,
+        )
+        .unwrap();
+    tree.set_pane_label(first, Some("logs".to_string()))
+        .unwrap();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.set",
+            vec![
+                ("target", json!(second.to_string())),
+                ("label", json!("logs")),
+            ],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    // A refused call changes nothing: the second pane is still unlabelled.
+    let tab = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap();
+    assert_eq!(tab.pane(second).unwrap().label(), None);
+}
+
+#[test]
+fn pane_set_label_differing_only_by_case_from_another_panes_label_is_bad_request() {
+    let (mut tree, context, api) = fresh();
+    let first = context.default_pane.unwrap();
+    let second = tree
+        .split_pane(
+            first,
+            steg_sdk::Direction::Right,
+            steg_sdk::PaneKind::Terminal,
+        )
+        .unwrap();
+    tree.set_pane_label(first, Some("logs".to_string()))
+        .unwrap();
+
+    // "LOGS" collides with "logs" exactly as "logs" would: a label is
+    // matched without regard to case everywhere (doc-2 section 4).
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.set",
+            vec![
+                ("target", json!(second.to_string())),
+                ("label", json!("LOGS")),
+            ],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    let tab = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap();
+    assert_eq!(tab.pane(second).unwrap().label(), None);
 }
 
 #[test]

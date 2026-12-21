@@ -331,17 +331,6 @@ pub(crate) fn tab_mut(tree: &mut Tree, tab: TabId) -> Result<&mut Tab, ApiError>
         .ok_or_else(|| map_kernel_error(steg_kernel::Error::TabNotFound(tab)))
 }
 
-/// A mutable reference to the pane with this id, by way of its owning
-/// tab (`Tree::tab_of_pane`) and that tab's owning session.
-pub(crate) fn pane_mut(tree: &mut Tree, pane: PaneId) -> Result<&mut Pane, ApiError> {
-    let tab = tree
-        .tab_of_pane(pane)
-        .ok_or_else(|| map_kernel_error(steg_kernel::Error::PaneNotFound(pane)))?;
-    tab_mut(tree, tab)?
-        .pane_mut(pane)
-        .ok_or_else(|| map_kernel_error(steg_kernel::Error::PaneNotFound(pane)))
-}
-
 /// Converts doc-15 R10/R112's 1-based wire position to `Tree::move_session`/
 /// `move_tab`'s 0-based index. `0` or negative is a `BadRequest`, not a
 /// kernel call: the boundary this task's own plan flags as a one-line bug

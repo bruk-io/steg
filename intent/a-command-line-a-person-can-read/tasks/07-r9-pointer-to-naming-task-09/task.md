@@ -24,21 +24,68 @@ message ends with one concrete, typeable next step") is not built by any task of
 plan: `asdlc`'s own `--depends` is intent-local and this plan's `- intent: <child>`
 hand-over is for a child intent, not a sibling, so there is no frontmatter mechanism to
 record that a sibling intent's existing task delivers this requirement. Instead, R9 is
-delivered by `names-for-panes-nobody-named`'s existing task
-`09-cli-discoverability` (`intent/names-for-panes-nobody-named/tasks/
-09-cli-discoverability/task.md`), **amended by its own small pull request containing
-nothing else** - a precondition of this task, not performed by this task or by this
-plan. That amendment is out of scope for this job (a different intent's tasks branch);
-it is written out below, in full, for whoever does it.
+delivered by two tasks of `names-for-panes-nobody-named`, not one - **Amended
+2026-12-21** below says why and names them - a precondition of this task, not performed
+by this task or by this plan. Both amendments are out of scope for this job (a different
+intent's tasks branch); the one originally asked for is still written out below, in full,
+for the record, with the "Amended 2026-12-21" note saying where each piece actually
+landed.
+
+### Amended 2026-12-21 - the work this task points to is now two tasks, not one
+
+`names-for-panes-nobody-named/09-cli-discoverability`'s own amendment (pull request 225,
+merged to `main`) found that taking on every place `a-command-line-a-person-can-read.R9`
+names would no longer fit that task's own size 2, and split it, on the owner's own "two
+changes are two tasks" rule - the same pull request cut a second task, `names-for-panes-
+nobody-named/12-target-errors-that-say-what-to-type` (step 9, depending on
+`05-new-parser-beside-the-old`, size 3), and both are on `main` today:
+
+- **`09-cli-discoverability`** keeps `connect.rs::run`'s `err.candidates` printing - the
+  second of the three places this requirement's own spec text names ("`crates/steg/src/
+  cli/connect.rs::run`'s error-printing arm ... prints only `err.message` today, never
+  `err.candidates`. This requirement is exactly the gap that intent's own task
+  `09-cli-discoverability` already closes"). Its `delivers` already carries
+  `a-command-line-a-person-can-read.R9` alongside its own `R9`, confirmed:
+  `asdlc requirement show a-command-line-a-person-can-read.R9` lists it.
+- **`12-target-errors-that-say-what-to-type`** carries the first of the three places -
+  `missing_context`'s and `incomplete_target`'s own live-tree "try" endings, the
+  substantive "ends with one concrete, typeable next step" text this requirement is named
+  for - plus five more kernel/CLI message fixes the previous parser task's reviews left,
+  which this requirement's own spec text does not itself ask for but share this task's
+  file list. Its `delivers` is `[a-command-line-a-person-can-read.R9]` alone.
+- The third place (`R8`'s own by-hand candidate population on its new refusal) is neither
+  task's to build - it is `a-command-line-a-person-can-read/06-default-target-when-none-
+  given`'s own work, as it always was.
+
+**This task's own precondition, restated**: it waits on `06-default-target-when-none-
+given` (R8) being on `main`, not directly - that wait now belongs to
+`12-target-errors-that-say-what-to-type`, which reads R8's own candidates for
+`missing_context`'s live-tree ending. `09-cli-discoverability`'s own piece (candidate
+printing) never depended on R8 at all - it reads whatever `ApiError.candidates` the wire
+already carries, from any cause.
+
+**This task's own merge now waits on both** `09-cli-discoverability`'s amendment and
+`12-target-errors-that-say-what-to-type`'s own document being on `main` - both already
+are, via pull request 225 - not on either's code being built yet, the same reading the
+original "Done when" below already gave for one task, now for two.
+
+The section below, "The exact amendment ... needs," records what was originally asked
+for, before the split: its frontmatter instruction (widening `delivers`) is exactly what
+`09-cli-discoverability` still carries. Its paragraph and "Done when" text (the
+`missing_context`/`incomplete_target` live-tree endings) did **not** land on
+`09-cli-discoverability` - they are built, in equivalent but not identical wording, as
+`12-target-errors-that-say-what-to-type`'s own "What to build" and "Done when" instead.
+Kept below for the record, not as today's instruction.
 
 This task exists only so `asdlc document check` sees R9 delivered somewhere, the same
 shape `a-terminal-to-use-every-day`'s task `13-cursor-fix-pr99` already uses for a
 requirement built entirely outside that plan's own tasks.
 
-Do not write a second copy of what `09-cli-discoverability`'s amendment builds. Do not
-make that amendment as part of this task.
+Do not write a second copy of what `09-cli-discoverability`'s amendment, or
+`12-target-errors-that-say-what-to-type`, already builds. Do not make either as part of
+this task.
 
-### The exact amendment `names-for-panes-nobody-named/tasks/09-cli-discoverability/task.md` needs
+### The exact amendment `names-for-panes-nobody-named/tasks/09-cli-discoverability/task.md` needed, before the split above
 
 Widen its frontmatter's `delivers:` line from:
 
@@ -90,7 +137,10 @@ This amendment itself depends on `a-command-line-a-person-can-read`'s own task
 `06-default-target-when-none-given` being on `main` (it populates the candidates
 `missing_context`'s new ending text reads) in addition to the grammar and
 generated-name tasks already named above - state this as a precondition in the
-amendment's own pull request.
+amendment's own pull request. **This precondition did not end up on this amendment**
+(see "Amended 2026-12-21" above): the paragraph it names moved to a new task,
+`12-target-errors-that-say-what-to-type`, and the precondition sits there now, stated in
+that task's own text.
 
 ## Standing limits
 
@@ -104,17 +154,20 @@ amendment's own pull request.
 
 ## Done when
 
-- This task's own pull request is not merged until `names-for-panes-nobody-named`'s
-  task `09-cli-discoverability` has itself been amended (as written out above) and
-  merged to `main`: `asdlc requirement show a-command-line-a-person-can-read.R9` marks
-  R9 `built` the moment this task's own document merges, with no check of whether the
-  code it points to exists yet - merging this task only once the amendment is already on
-  `main` is what keeps that state honest, the same way `a-terminal-to-use-every-day`'s
-  task `13-cursor-fix-pr99` names pull request 99, not this task's own merge, as what
-  actually builds its requirement.
+- This task's own pull request is not merged until **both** `names-for-panes-nobody-
+  named`'s task `09-cli-discoverability` has itself been amended (as written out above,
+  before the split) **and** its sibling task `12-target-errors-that-say-what-to-type`
+  (Amended 2026-12-21, above) exist on `main` - true today, via pull request 225:
+  `asdlc requirement show a-command-line-a-person-can-read.R9` marks R9 `built` the
+  moment this task's own document merges, with no check of whether the code either task
+  points to exists yet - merging this task only once both are already on `main` is what
+  keeps that state honest, the same way `a-terminal-to-use-every-day`'s task
+  `13-cursor-fix-pr99` names pull request 99, not this task's own merge, as what actually
+  builds its requirement.
 - `a-command-line-a-person-can-read.R9` is recorded as delivered by
-  `names-for-panes-nobody-named`'s task `09-cli-discoverability`, once that task's own
-  amendment (written out above) lands - not rebuilt by this task.
+  `names-for-panes-nobody-named`'s tasks `09-cli-discoverability` **and**
+  `12-target-errors-that-say-what-to-type` together, once both are on `main` - not
+  rebuilt by this task.
 - This task's own body states, plainly, that no code of this requirement is built here.
 - No image is owed by this task: nothing drawn in the app changes.
 - `just check` (document-only; no code in this task) and `asdlc document check` pass on

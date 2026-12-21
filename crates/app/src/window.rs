@@ -1886,7 +1886,7 @@ mod paste_keystroke_tests {
 #[cfg(test)]
 mod key_bytes_for_model_tests {
     use gpui::Modifiers;
-    use steg_sdk::{Cursor, CursorShape, RowId, Screen, Size};
+    use steg_sdk::{BlinkRequest, Cursor, CursorShape, RowId, Screen, Size};
 
     use super::{Model, key_bytes_for_model};
 
@@ -1901,6 +1901,7 @@ mod key_bytes_for_model_tests {
                 y: 0,
                 visible: true,
                 blinking: false,
+                blink_request: BlinkRequest::NoRequest,
                 shape: CursorShape::Block,
             },
             size: Size::new(80, 24),
@@ -1951,7 +1952,9 @@ mod send_pasted_text_tests {
     use std::io::Read as _;
     use std::os::unix::net::UnixStream;
 
-    use steg_sdk::{Connection, Cursor, CursorShape, Incoming, RowId, Screen, Size, WireRole};
+    use steg_sdk::{
+        BlinkRequest, Connection, Cursor, CursorShape, Incoming, RowId, Screen, Size, WireRole,
+    };
 
     use super::{
         Model, Writer, send_pasted_text, send_pasted_text_for_model, wrap_bracketed_paste,
@@ -1968,6 +1971,7 @@ mod send_pasted_text_tests {
                 y: 0,
                 visible: true,
                 blinking: false,
+                blink_request: BlinkRequest::NoRequest,
                 shape: CursorShape::Block,
             },
             size: Size::new(80, 24),

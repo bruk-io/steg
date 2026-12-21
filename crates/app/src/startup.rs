@@ -904,6 +904,7 @@ mod tests {
                     y: 0,
                     visible: true,
                     blinking: false,
+                    blink_request: steg_sdk::BlinkRequest::NoRequest,
                     shape: steg_sdk::CursorShape::Block,
                 },
                 // TASK-1.114: `Screen` now carries its own `size`, unused

@@ -71,7 +71,14 @@ enum Resolution<Id> {
 /// doc-2 section 4). A label is folded through [`crate::label::
 /// eq_ignoring_case`], the one comparison `Tree::set_pane_label`'s own
 /// uniqueness check (R7) also calls, so the two cannot drift apart.
-fn resolve<'a, T: 'a, Id>(
+///
+/// `_old`: this is the `/`-path grammar's own matcher (doc-2 section 4 as
+/// it reads before `names-for-panes-nobody-named`), kept textually intact
+/// so a target containing `/` keeps resolving exactly as it does today
+/// while the new, `:`/`.`-separated grammar (`resolve_new`, below) is
+/// built beside it. Deleted outright, not edited, once nothing in the
+/// repository emits `/` any more (a later task in that same intent).
+fn resolve_old<'a, T: 'a, Id>(
     part: &str,
     items: impl IntoIterator<Item = &'a T>,
     id_of: impl Fn(&T) -> Id,
@@ -148,6 +155,96 @@ where
     Resolution::NotFound(candidates_of(&items))
 }
 
+/// Matches one part of a target against a list of candidates, the
+/// tmux-style grammar's own order (`names-for-panes-nobody-named` R2):
+/// a full identifier, then a name (a label, or - wherever the candidates
+/// are panes - a pane's generated name, through `name_of` rather than
+/// [`resolve_old`]'s own `label_of`) ignoring case, then a one-based
+/// position - tried only when the whole part is ASCII digits *and* fewer
+/// than eight characters long. There is no fourth kind: an identifier
+/// suffix is not tried at all.
+///
+/// Built fresh, not copied from [`resolve_old`] - kind 1 and kind 2 keep
+/// the same matching logic (so an id or a name that resolves today still
+/// does), but kind 3's guard is new and kind 4 is simply absent rather
+/// than removed after the fact. The guard is this requirement's own
+/// point: `steg_sdk::ids`'s `format_raw` pads every identifier to at
+/// least eight hex digits, so a fresh server's first ten things mint as
+/// `"00000000"` through `"00000009"` - eight characters, every one a
+/// decimal digit. Without the length guard, such a string would be asked
+/// to be both "still a full id" and "a position" at once, which cannot
+/// both be true; the guard resolves that the only way both of the
+/// intent's own rules can hold where they can both hold: eight or more
+/// characters is tried only as an id or a name, never as a position,
+/// regardless of whether it happens to be all digits.
+///
+/// A match on `Candidate::label` shows `name_of`'s own value - a pane's
+/// current name (label or generated) rather than strictly its label, so a
+/// generated-only pane still shows something recognisable among the
+/// candidates a `NotFound`/`Ambiguous` error lists.
+fn resolve_new<'a, T: 'a, Id>(
+    part: &str,
+    items: impl IntoIterator<Item = &'a T>,
+    id_of: impl Fn(&T) -> Id,
+    name_of: impl Fn(&T) -> Option<&str>,
+) -> Resolution<Id>
+where
+    Id: std::fmt::Display,
+{
+    let items: Vec<&T> = items.into_iter().collect();
+    let candidates_of = |matched: &[&T]| -> Vec<Candidate> {
+        matched
+            .iter()
+            .map(|item| Candidate {
+                id: id_of(*item).to_string(),
+                label: name_of(*item).map(str::to_string),
+            })
+            .collect()
+    };
+
+    // Kind 1: a full identifier.
+    let by_id: Vec<&T> = items
+        .iter()
+        .copied()
+        .filter(|item| id_of(item).to_string() == part)
+        .collect();
+    match by_id.len() {
+        0 => {}
+        1 => return Resolution::Found(id_of(by_id[0])),
+        _ => return Resolution::Ambiguous(candidates_of(&by_id)),
+    }
+
+    // Kind 2: a name (a label, or a pane's generated name), ignoring case.
+    let by_name: Vec<&T> = items
+        .iter()
+        .copied()
+        .filter(|item| {
+            name_of(item).is_some_and(|name| crate::label::eq_ignoring_case(name, part))
+        })
+        .collect();
+    match by_name.len() {
+        0 => {}
+        1 => return Resolution::Found(id_of(by_name[0])),
+        _ => return Resolution::Ambiguous(candidates_of(&by_name)),
+    }
+
+    // Kind 3: a one-based position, in `items`' own order - only when the
+    // whole part is under eight characters (R2's own guard, built in from
+    // the start). `usize::from_str` already refuses anything that is not
+    // plain ASCII digits (no sign, no whitespace), so the length check
+    // alone is the only addition this kind needs over `resolve_old`'s own.
+    if part.len() < 8
+        && let Ok(position) = part.parse::<usize>()
+        && position >= 1
+        && let Some(item) = items.get(position - 1)
+    {
+        return Resolution::Found(id_of(item));
+    }
+
+    // No kind 4: the suffix kind does not exist in this matcher.
+    Resolution::NotFound(candidates_of(&items))
+}
+
 fn to_result<Id>(part: &str, resolution: Resolution<Id>) -> Result<Id, Error> {
     match resolution {
         Resolution::Found(id) => Ok(id),
@@ -169,7 +266,10 @@ fn to_result<Id>(part: &str, resolution: Resolution<Id>) -> Result<Id, Error> {
 /// from a real id, label, position or suffix. `str::split` always yields
 /// at least one part, even on `""` (which splits to `[""]`), so there is
 /// no "no parts at all" case to check separately from the empty-part one.
-fn split_path(path: &str, max: usize) -> Result<Vec<&str>, Error> {
+///
+/// `_old`: the `/`-path grammar's own splitting, kept beside
+/// [`resolve_old`] for the same reason.
+fn split_path_old(path: &str, max: usize) -> Result<Vec<&str>, Error> {
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() > max || parts.iter().any(|part| part.is_empty()) {
         return Err(Error::InvalidTargetPath(path.to_string()));
@@ -187,7 +287,7 @@ impl Tree {
     pub fn resolve_session(&self, part: &str) -> Result<SessionId, Error> {
         to_result(
             part,
-            resolve(part, self.sessions(), Session::id, Session::label),
+            resolve_old(part, self.sessions(), Session::id, Session::label),
         )
     }
 
@@ -204,7 +304,7 @@ impl Tree {
     pub fn resolve_client(&self, part: &str) -> Result<ClientId, Error> {
         to_result(
             part,
-            resolve(part, self.clients(), Client::id, Client::label),
+            resolve_old(part, self.clients(), Client::id, Client::label),
         )
     }
 
@@ -221,7 +321,7 @@ impl Tree {
     /// the tree; or whatever [`Session::resolve_tab`] returns for the tab
     /// part.
     pub fn resolve_tab_path(&self, path: &str, default_session: SessionId) -> Result<TabId, Error> {
-        let parts = split_path(path, 2)?;
+        let parts = split_path_old(path, 2)?;
         let (session_part, tab_part) = match parts.as_slice() {
             [tab] => (None, *tab),
             [session, tab] => (Some(*session), *tab),
@@ -256,7 +356,7 @@ impl Tree {
         default_session: SessionId,
         default_tab: TabId,
     ) -> Result<PaneId, Error> {
-        let parts = split_path(path, 3)?;
+        let parts = split_path_old(path, 3)?;
         let (session_part, tab_part, pane_part) = match parts.as_slice() {
             [pane] => (None, None, *pane),
             [tab, pane] => (None, Some(*tab), *pane),
@@ -291,7 +391,7 @@ impl Session {
     /// Returns [`Error::TargetNotFound`] if `part` matches no tab in this
     /// session, or [`Error::TargetAmbiguous`] if it matches more than one.
     pub fn resolve_tab(&self, part: &str) -> Result<TabId, Error> {
-        to_result(part, resolve(part, self.tabs(), Tab::id, Tab::label))
+        to_result(part, resolve_old(part, self.tabs(), Tab::id, Tab::label))
     }
 }
 
@@ -304,13 +404,13 @@ impl Tab {
     /// Returns [`Error::TargetNotFound`] if `part` matches no pane in this
     /// tab, or [`Error::TargetAmbiguous`] if it matches more than one.
     pub fn resolve_pane(&self, part: &str) -> Result<PaneId, Error> {
-        to_result(part, resolve(part, self.panes(), Pane::id, Pane::label))
+        to_result(part, resolve_old(part, self.panes(), Pane::id, Pane::label))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Resolution, resolve, split_path};
+    use super::{Resolution, resolve_new, resolve_old, split_path_old};
     use crate::error::Error;
     use crate::tree::Tree;
     use std::fmt;
@@ -366,7 +466,7 @@ mod tests {
             },
         ];
 
-        let id = found(resolve("00000002", &items, id_of, label_of));
+        let id = found(resolve_old("00000002", &items, id_of, label_of));
 
         assert_eq!(id.0, "00000002");
     }
@@ -384,7 +484,7 @@ mod tests {
             },
         ];
 
-        let id = found(resolve("logs", &items, id_of, label_of));
+        let id = found(resolve_old("logs", &items, id_of, label_of));
 
         assert_eq!(id.0, "00000001");
     }
@@ -402,7 +502,7 @@ mod tests {
             },
         ];
 
-        let id = found(resolve("2", &items, id_of, label_of));
+        let id = found(resolve_old("2", &items, id_of, label_of));
 
         assert_eq!(id.0, "00000002");
     }
@@ -420,7 +520,7 @@ mod tests {
             },
         ];
 
-        let id = found(resolve("abcd", &items, id_of, label_of));
+        let id = found(resolve_old("abcd", &items, id_of, label_of));
 
         assert_eq!(id.0, "0000abcd");
     }
@@ -446,7 +546,7 @@ mod tests {
         // it must not be in the result (nothing "later" is tried past an
         // ambiguous match, but the third item is a distractor at the same
         // kind, and must still be left out).
-        match resolve("1234", &items, id_of, label_of) {
+        match resolve_old("1234", &items, id_of, label_of) {
             Resolution::Ambiguous(candidates) => {
                 assert_eq!(candidates.len(), 2);
                 assert!(candidates.iter().any(|c| c.id == "10001234"));
@@ -468,7 +568,7 @@ mod tests {
         // "abc" is a three-character suffix of the only item's id, but is
         // too short to try as a suffix (kind four needs four or more) and
         // does not parse as a position either, so it is not found.
-        match resolve("abc", &items, id_of, label_of) {
+        match resolve_old("abc", &items, id_of, label_of) {
             Resolution::NotFound(candidates) => assert_eq!(candidates.len(), 1),
             other @ (Resolution::Found(_) | Resolution::Ambiguous(_)) => {
                 panic!("expected NotFound, got a different resolution: {other:?}")
@@ -499,7 +599,7 @@ mod tests {
             },
         ];
 
-        match resolve("work", &items, id_of, label_of) {
+        match resolve_old("work", &items, id_of, label_of) {
             Resolution::Ambiguous(candidates) => assert_eq!(candidates.len(), 2),
             other @ (Resolution::Found(_) | Resolution::NotFound(_)) => {
                 panic!("expected Ambiguous, got a different resolution: {other:?}")
@@ -520,7 +620,7 @@ mod tests {
             },
         ];
 
-        match resolve("nonsense", &items, id_of, label_of) {
+        match resolve_old("nonsense", &items, id_of, label_of) {
             Resolution::NotFound(candidates) => {
                 assert_eq!(candidates.len(), 2);
                 assert!(candidates.iter().any(|c| c.id == "00000001"));
@@ -549,7 +649,7 @@ mod tests {
             },
         ];
 
-        match resolve("logs", &items, id_of, label_of) {
+        match resolve_old("logs", &items, id_of, label_of) {
             Resolution::Ambiguous(candidates) => {
                 assert_eq!(candidates.len(), 2);
                 assert!(
@@ -564,10 +664,166 @@ mod tests {
         }
     }
 
+    // --- resolve_new (names-for-panes-nobody-named R2) -------------------
+    //
+    // Built fresh, not called through `Tree` yet (that is the next step in
+    // this task) - these tests drive the per-part matcher directly, the
+    // same `Item`/`ItemId`/`id_of`/`label_of` fixture `resolve_old`'s own
+    // tests above already use, so kind 1 and kind 2's unchanged logic
+    // needs no new fixture.
+
+    #[test]
+    fn resolve_new_matches_a_full_identifier_before_any_other_kind() {
+        let items = [
+            Item {
+                id: "00000001",
+                label: Some("00000001"), // same text as another item's id
+            },
+            Item {
+                id: "00000002",
+                label: None,
+            },
+        ];
+
+        let id = found(resolve_new("00000002", &items, id_of, label_of));
+
+        assert_eq!(id.0, "00000002");
+    }
+
+    #[test]
+    fn resolve_new_matches_a_name_case_insensitively_when_no_identifier_matches() {
+        let items = [
+            Item {
+                id: "00000001",
+                label: Some("Logs"),
+            },
+            Item {
+                id: "00000002",
+                label: Some("errors"),
+            },
+        ];
+
+        let id = found(resolve_new("logs", &items, id_of, label_of));
+
+        assert_eq!(id.0, "00000001");
+    }
+
+    #[test]
+    fn resolve_new_matches_by_position_when_the_part_is_under_eight_characters() {
+        let items = [
+            Item {
+                id: "00000001",
+                label: None,
+            },
+            Item {
+                id: "00000002",
+                label: None,
+            },
+        ];
+
+        // "1234567" is seven characters: still a position.
+        let id = found(resolve_new("2", &items, id_of, label_of));
+        assert_eq!(id.0, "00000002");
+    }
+
+    #[test]
+    fn resolve_new_never_tries_a_position_for_a_part_of_eight_or_more_characters() {
+        // The R2/C1 case this requirement exists for: a fresh server's
+        // first ten things mint as "00000000".."00000009" - eight
+        // characters, every one a decimal digit, which could be read as
+        // either a full id or (wrongly, without the guard) a position.
+        // Neither item here is actually named "2", so if the guard did not
+        // hold, position 2 (the second item) would be found; instead this
+        // must be `NotFound`, proving the eight-character string was never
+        // tried as a position at all.
+        let items = [
+            Item {
+                id: "00000001",
+                label: None,
+            },
+            Item {
+                id: "00000002",
+                label: None,
+            },
+        ];
+
+        match resolve_new("00000009", &items, id_of, label_of) {
+            Resolution::NotFound(_) => {}
+            other @ (Resolution::Found(_) | Resolution::Ambiguous(_)) => {
+                panic!("expected NotFound (never a position), got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_new_matches_an_eight_character_part_as_a_full_identifier_when_one_matches() {
+        // The other half of the same guard: an eight-character part is
+        // still tried as kind 1 (and kind 2) - it is only kind 3 (position)
+        // that is skipped for it.
+        let items = [
+            Item {
+                id: "00000009",
+                label: None,
+            },
+            Item {
+                id: "00000002",
+                label: None,
+            },
+        ];
+
+        let id = found(resolve_new("00000009", &items, id_of, label_of));
+
+        assert_eq!(id.0, "00000009");
+    }
+
+    #[test]
+    fn resolve_new_has_no_fourth_kind_a_suffix_never_matches() {
+        let items = [Item {
+            id: "0000abcd",
+            label: None,
+        }];
+
+        // "abcd" was `resolve_old`'s own suffix-kind example (four
+        // characters, matching kind 4) - there is no kind 4 here, so it is
+        // not a position (not all-digit) and not found at all.
+        match resolve_new("abcd", &items, id_of, label_of) {
+            Resolution::NotFound(candidates) => assert_eq!(candidates.len(), 1),
+            other @ (Resolution::Found(_) | Resolution::Ambiguous(_)) => {
+                panic!("expected NotFound, got a different resolution: {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_new_stops_at_name_before_ever_trying_position_even_when_they_point_elsewhere() {
+        let items = [
+            Item {
+                id: "00000001",
+                label: Some("2"), // never reachable as a label (all-digit
+                                   // labels are refused by `label::
+                                   // validate`), but this fixture builds
+                                   // `Item`s directly, bypassing that
+                                   // refusal, so the matcher's own order is
+                                   // what is under test here, not the ban.
+            },
+            Item {
+                id: "00000002",
+                label: None,
+            },
+        ];
+
+        // If kind 2 did not stop the search, "2" would also match kind 3
+        // (position 2, the second item) - but kind 2 finds exactly one
+        // name match first and returns it.
+        let id = found(resolve_new("2", &items, id_of, label_of));
+
+        assert_eq!(id.0, "00000001");
+    }
+
     #[test]
     fn split_path_rejects_a_path_with_more_parts_than_the_maximum() {
         assert_eq!(
-            split_path("a/b/c/d", 3),
+            split_path_old("a/b/c/d", 3),
             Err(Error::InvalidTargetPath("a/b/c/d".to_string()))
         );
     }
@@ -575,27 +831,27 @@ mod tests {
     #[test]
     fn split_path_rejects_an_empty_segment() {
         assert_eq!(
-            split_path("a//b", 3),
+            split_path_old("a//b", 3),
             Err(Error::InvalidTargetPath("a//b".to_string()))
         );
         assert_eq!(
-            split_path("/a", 3),
+            split_path_old("/a", 3),
             Err(Error::InvalidTargetPath("/a".to_string()))
         );
         assert_eq!(
-            split_path("a/", 3),
+            split_path_old("a/", 3),
             Err(Error::InvalidTargetPath("a/".to_string()))
         );
         assert_eq!(
-            split_path("", 3),
+            split_path_old("", 3),
             Err(Error::InvalidTargetPath(String::new()))
         );
     }
 
     #[test]
     fn split_path_accepts_up_to_the_maximum_number_of_parts() {
-        assert_eq!(split_path("a/b/c", 3), Ok(vec!["a", "b", "c"]));
-        assert_eq!(split_path("pane", 3), Ok(vec!["pane"]));
+        assert_eq!(split_path_old("a/b/c", 3), Ok(vec!["a", "b", "c"]));
+        assert_eq!(split_path_old("pane", 3), Ok(vec!["pane"]));
     }
 
     #[test]

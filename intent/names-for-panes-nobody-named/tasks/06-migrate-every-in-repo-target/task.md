@@ -177,6 +177,50 @@ proof, parallel to the repository-wide search, that swapping the capture tool's 
 strings changed nothing it draws. Post both runs' pass/fail and the still-comparison method
 (for example `cmp` or a checksum per file) on the pull request.
 
+**(6) The migration is complete except for six named exceptions, each with its own reason and
+owner - checked directly against pull request 226's own evidence comment, not assumed.** A
+third search, over and above the two in point (1), finds where a target string is taken apart
+again rather than built - the two searches above only find construction:
+
+```
+rg -n "rsplit\('/'\)|split\('/'\)|splitn\(.*'/'|rsplitn\(.*'/'|split_once\('/'\)|rsplit_once\('/'\)|strip_prefix\('/'\)|strip_suffix\('/'\)" -g '*.rs' crates/
+```
+
+Re-run at this task's own final commit, this finds exactly six lines. One is named non-target
+noise, parallel to point (1)'s own list: `crates/kernel/src/terminal.rs`'s `steg://`-style URI's
+own host/path split (`after_scheme.split_once('/')`), nothing to do with a session/tab/pane
+target. The other five are every one of today's real exceptions:
+
+- The three dedicated old-form regression tests named in point (2) above, which this same
+  search also matches (each resolves its target through the public wrapper, which itself still
+  reads the old form by splitting on `/`) - already excepted there, not repeated here.
+- `crates/kernel/src/target.rs`'s `_old` code (`split_path`, matched at point (1)'s own line) and
+  `crates/server/src/dispatch/lookup.rs`'s matching `if ... contains('/')` branch - the old
+  grammar's own structural code, untouched by design until the task after this one deletes it.
+  Owner: task `07-remove-the-slash-form`.
+- `crates/app/src/window.rs::pane_id_from_target`, reading a target's pane id as the last
+  `/`-separated segment: fed by `crates/app/src/startup.rs`'s `attach_target` and
+  `crates/app/examples/capture_scenario/main.rs`'s `pane_target`, both therefore also left
+  `/`-shaped (found running `just capture-scenario echoed-keys`/`scrollback`, which panicked at
+  `window.rs`'s own `.expect(...)` once migrated - not by either search). Owner:
+  `a-window-to-work-in`'s task `03-attach-and-draw-every-pane`, whose own "Amended 2026-12-21"
+  removes `pane_id_from_target` and its test module outright and carries a typed
+  `steg_sdk::PaneId` from the layout instead, so nothing in `crates/app` parses one back out of
+  a string at all.
+- `crates/server/tests/attach.rs`'s `new_pane_path` (and the `tab_path_of` that consumes it),
+  left `/`-shaped because migrating them breaks this file's own
+  `detaching_a_pane_that_already_closed_still_releases_the_stream`: that pane path also reaches
+  `pane.detach` after the pane has already closed, which falls back to
+  `crates/server/src/connection.rs::parse_target_pane_id` once the tree can no longer resolve it
+  normally - a defect in that function (it reads a target's pane id the same way
+  `pane_id_from_target` does, and fails the same way on a `:`/`.`-joined, a marked, or a
+  bare-name target) that predates this task and is reachable today, not opened by this
+  migration. Owner: task `13-nothing-takes-a-target-string-apart`, which fixes
+  `parse_target_pane_id` first, with its own failing test, then migrates this one fixture.
+
+Posted on the pull request: this search's own output, so a reviewer can check nothing else,
+outside these six lines, takes a target string apart.
+
 ## Standing limits
 
 - Do not launch the app, inject keyboard or mouse input, capture the screen or touch the
@@ -196,6 +240,11 @@ strings changed nothing it draws. Post both runs' pass/fail and the still-compar
   CLI-level old-form regression tests also named in point (2) - every one of which stays
   `/`-shaped on purpose. Posted on the pull request as the mechanical proof the migration is
   complete, with the exact command output, not just a claim that it passed.
+- The migration is complete except for exactly the six named exceptions in "Amended
+  2026-12-21" point (6) above, each with its reason and its owner. Point (6)'s own
+  consumption-side search is re-run at the final commit and its output posted on the pull
+  request, so a reviewer can check nothing else, outside those six lines, takes a target string
+  apart.
 - `docs/spec/doc-2 - Spec-CLI.md` section 4 is reworded wholesale as described above.
 - `crates/steg/tests/cli_terminal_context.rs`'s *two* ordinary target sites (`RealPane::path()`
   and `new_pane_running`'s own inline target) are both migrated alongside everything else,

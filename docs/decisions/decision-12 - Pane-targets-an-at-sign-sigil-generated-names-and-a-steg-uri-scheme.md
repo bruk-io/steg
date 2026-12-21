@@ -81,11 +81,19 @@ Decided by the orchestrator, standing in for Bruk, on 2026-12-20, not asked for 
 
 ## Consequences
 
-- What is already real on `main`, from the three tasks this intent has landed so far: task 01
-  widened the label bans and added the pane-name collision refusal (R7); tasks 02 and 03 together
-  mint a generated, two-word name for every pane with no label, wired through a server-supplied
-  randomness source (`a-panes-generated-name-stays-its-own`'s R1 and R2, and R5); and task 08 put
-  a pane's name on the wire and in the CLI's own output (R10).
+- What is already real on `main`, from the four tasks this intent has landed so far: task 01
+  widened the label bans and added the pane-name collision refusal (R7); task 02 mints a
+  generated, two-word name for every pane with no label (`a-panes-generated-name-stays-its-own`'s
+  R1 and R2, and R5); task 03 delivers no requirement of its own (its own frontmatter says so) -
+  it only wires a real randomness source into the running server, so task 02's names actually
+  vary once the server is live; and task 08 put a pane's name on the wire and in the CLI's own
+  output (R10).
+- Decided by the orchestrator, standing in for the owner, on 2026-12-21: a field added to an
+  already-shipped wire record is optional or defaulted, never required. Task 08's own `name`
+  field (R10) merged as a required field; a review found that a newer client decoding an older
+  server's record, which carries no `name` at all, would fail to decode it. `name` is being
+  corrected to optional or defaulted by its own task, not by reopening task 08's already-merged
+  pull request.
 - What this decision describes is not all built yet: the `@` sigil (R3), the retired `/` form and
   suffix kind (R1, R2), bare-name addressing (R6), `steg://` (R8) and the CLI's own discoverability
   (R9) are still future tasks on this intent. A pane already has a generated name today; it is not

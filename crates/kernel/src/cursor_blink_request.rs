@@ -1489,29 +1489,29 @@ mod tests {
     /// "ESC as the last byte" cases also get their own dedicated tests,
     /// below, with no filler after them at all).
     const EQUIVALENCE_SNIPPETS: &[&[u8]] = &[
-        b"\x1b[2 q",          // DECSCUSR steady
-        b"\x1b[1 q",          // DECSCUSR blinking
-        b"\x1b[0 q",          // DECSCUSR default (explicit 0)
-        b"\x1b[ q",           // DECSCUSR default (no params)
-        b"\x1b[7 q",          // DECSCUSR invalid single param
-        b"\x1b[2;3 q",        // DECSCUSR invalid, more than one param
-        b"\x1b[?12h",         // mode 12 set, alone
-        b"\x1b[?12l",         // mode 12 reset, alone
-        b"\x1b[?25;12h",      // mode 12 set, combined
-        b"\x1b[?12:25h",      // mode 12 set, colon-refused
-        b"\x1bc",             // RIS
-        b"\x1b[!p",           // DECSTR
-        b"\x1b[5;10H",        // unrecognised but complete CSI (cursor move)
-        b"\x1b[2K",           // unrecognised but complete CSI (erase line)
+        b"\x1b[2 q",           // DECSCUSR steady
+        b"\x1b[1 q",           // DECSCUSR blinking
+        b"\x1b[0 q",           // DECSCUSR default (explicit 0)
+        b"\x1b[ q",            // DECSCUSR default (no params)
+        b"\x1b[7 q",           // DECSCUSR invalid single param
+        b"\x1b[2;3 q",         // DECSCUSR invalid, more than one param
+        b"\x1b[?12h",          // mode 12 set, alone
+        b"\x1b[?12l",          // mode 12 reset, alone
+        b"\x1b[?25;12h",       // mode 12 set, combined
+        b"\x1b[?12:25h",       // mode 12 set, colon-refused
+        b"\x1bc",              // RIS
+        b"\x1b[!p",            // DECSTR
+        b"\x1b[5;10H",         // unrecognised but complete CSI (cursor move)
+        b"\x1b[2K",            // unrecognised but complete CSI (erase line)
         b"\x1b]0;title\x1b\\", // OSC, ST-terminated
-        b"\x1b]0;bell\x07",   // OSC, bare-BEL-terminated
-        b"\x1bP+q544e\x1b\\", // DCS, ST-terminated
-        b"\x1bX hi \x1b\\",   // SOS, ST-terminated
-        b"\x1b^ pm \x1b\\",   // PM, ST-terminated
-        b"\x1b_ apc \x1b\\",  // APC, ST-terminated
-        b"\x1b[2\x9b?12h",    // raw high byte mid-CSI, group 2 (restarts a CSI)
-        b"\x1b[2\x85 q",      // raw high byte mid-CSI, group 1 (aborts to ground)
-        b"\x1b[2\xa0 q",      // raw high byte mid-CSI, group 3 (undisturbed)
+        b"\x1b]0;bell\x07",    // OSC, bare-BEL-terminated
+        b"\x1bP+q544e\x1b\\",  // DCS, ST-terminated
+        b"\x1bX hi \x1b\\",    // SOS, ST-terminated
+        b"\x1b^ pm \x1b\\",    // PM, ST-terminated
+        b"\x1b_ apc \x1b\\",   // APC, ST-terminated
+        b"\x1b[2\x9b?12h",     // raw high byte mid-CSI, group 2 (restarts a CSI)
+        b"\x1b[2\x85 q",       // raw high byte mid-CSI, group 1 (aborts to ground)
+        b"\x1b[2\xa0 q",       // raw high byte mid-CSI, group 3 (undisturbed)
     ];
 
     /// Feeds the same `bytes`, split at `split`, to a fast-path watcher

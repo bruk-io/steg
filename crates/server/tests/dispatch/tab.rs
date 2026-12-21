@@ -625,3 +625,78 @@ fn tab_show_and_tab_list_shown_status_follow_the_kernels_ranking_not_tab_order()
     ));
     assert_eq!(listed[0]["shown_status"], json!(second.to_string()));
 }
+
+// --- the tmux-style grammar, through a real dispatch call ---------------
+// (`names-for-panes-nobody-named` R2, R3)
+
+/// A fully explicit new-grammar tab target (`session:tab`, by label)
+/// resolves through a real `tab.show` dispatch call.
+#[test]
+fn tab_show_resolves_a_fully_explicit_new_grammar_target() {
+    let (mut tree, context, api) = fresh();
+    let work = context.default_session.unwrap();
+    tree.session_mut(work)
+        .unwrap()
+        .set_label(Some("work".to_string()))
+        .unwrap();
+    let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("tab.show", vec![("target", json!("work:logs"))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(logs.to_string()));
+}
+
+/// R3: a sigil-marked tab behind an explicit, correct session succeeds,
+/// through a real dispatch call - the decision 1 (2026-12-21) reading,
+/// not only the kernel's own direct test of it.
+#[test]
+fn tab_show_resolves_a_sigil_marked_tab_behind_a_correct_explicit_session() {
+    let (mut tree, context, api) = fresh();
+    let work = context.default_session.unwrap();
+    tree.session_mut(work)
+        .unwrap()
+        .set_label(Some("work".to_string()))
+        .unwrap();
+    let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+
+    let target = format!("work:@{:x}", logs.into_raw());
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("tab.show", vec![("target", json!(target))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(logs.to_string()));
+}
+
+/// The old-form regression, at the dispatch level (the kernel's own
+/// version is in `crates/kernel/src/target.rs`).
+#[test]
+fn tab_show_still_resolves_the_old_slash_shaped_target() {
+    let (mut tree, context, api) = fresh();
+    let session = context.default_session.unwrap();
+    let tab = context.default_tab.unwrap();
+    let target = format!("{session}/{tab}");
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("tab.show", vec![("target", json!(target))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(tab.to_string()));
+}

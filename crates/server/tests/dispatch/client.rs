@@ -105,17 +105,12 @@ fn assert_same_set(expected: &[String], actual: &[String]) {
 }
 
 #[test]
-fn client_show_resolves_by_id_label_position_and_suffix() {
+fn client_show_resolves_by_id_label_and_position() {
     let (mut tree, context, api) = fresh();
     let labelled = tree.connect_client(ClientKind::App, Some("work".to_string()));
     let _other = tree.connect_client(ClientKind::Cli, None);
 
-    for target in [
-        labelled.to_string(),
-        "work".to_string(),
-        "1".to_string(),
-        labelled.to_string()[4..].to_string(),
-    ] {
+    for target in [labelled.to_string(), "work".to_string(), "1".to_string()] {
         let value = ok(dispatch(
             &mut tree,
             &mut Settings::new(),
@@ -126,6 +121,33 @@ fn client_show_resolves_by_id_label_position_and_suffix() {
         ));
         assert_eq!(value["id"], json!(labelled.to_string()), "target {target}");
     }
+}
+
+/// R11 (`names-for-panes-nobody-named`): a client target no longer has a
+/// suffix kind - a client target is never path-shaped (an id, a label or
+/// a position never contains `/`), so `client.show` goes through the new
+/// matcher unconditionally the moment this task's own code exists, not
+/// only once a later task deletes the old parser outright. The exact
+/// suffix the retired `client_show_resolves_by_id_label_position_and_
+/// suffix` test (this file, before this task) once asserted succeeded is
+/// asserted here to fail instead - the regression evidence for R11.
+#[test]
+fn client_show_no_longer_resolves_by_identifier_suffix() {
+    let (mut tree, context, api) = fresh();
+    let labelled = tree.connect_client(ClientKind::App, Some("work".to_string()));
+    let _other = tree.connect_client(ClientKind::Cli, None);
+    let suffix = labelled.to_string()[4..].to_string();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("client.show", vec![("target", json!(suffix))]),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::NoSuchTarget);
 }
 
 #[test]

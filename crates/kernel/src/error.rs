@@ -12,10 +12,10 @@ use crate::target::Candidate;
 ///
 /// Not `Copy` (the former derive, kept while every variant was a plain id
 /// or two `usize`s): `InvalidLabel`, `LabelCollidesWithPaneName`,
-/// `InvalidTargetPath`, `TargetNotFound` and `TargetAmbiguous` each own a
-/// `String` or a `Vec`, and nothing in this crate relies on `Error` being
-/// `Copy` — every use is `?`, `.ok_or(...)`, `.expect(...)` or
-/// `assert_eq!`.
+/// `InvalidTargetPath`, `TargetNotFound`, `TargetAmbiguous` and
+/// `IncompleteTarget` each own a `String` or a `Vec`, and nothing in this
+/// crate relies on `Error` being `Copy` — every use is `?`,
+/// `.ok_or(...)`, `.expect(...)` or `assert_eq!`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No session in the tree has this id.
@@ -67,6 +67,21 @@ pub enum Error {
         part: String,
         /// The candidates that matched.
         candidates: Vec<Candidate>,
+    },
+    /// A new-grammar target (`names-for-panes-nobody-named`) left out a
+    /// session or a tab part, no scope-free match (the `@` sigil, or R6's
+    /// whole-server name fallback) applied or succeeded, and the caller
+    /// gave no default for the part still missing - decided here, by the
+    /// kernel, only after every such alternative has already been tried
+    /// (review of task 05's own pull request: a caller must not refuse
+    /// this before the kernel is even asked, since a scope-free target
+    /// often needs no default at all).
+    IncompleteTarget {
+        /// The whole target string, as given.
+        part: String,
+        /// Which context the resolution still needed: `"session"` or
+        /// `"tab"`.
+        needs: &'static str,
     },
     /// A split (or a move to another tab, which splits the target tab's
     /// current pane the same way) would leave a pane under doc-15 R100's
@@ -182,6 +197,9 @@ impl fmt::Display for Error {
                     candidates.len()
                 )
             }
+            Error::IncompleteTarget { part, needs } => {
+                write!(f, "{part:?} needs a {needs}, and none was given")
+            }
             Error::SplitTooSmall { pane } => {
                 write!(
                     f,
@@ -247,6 +265,7 @@ impl std::error::Error for Error {
             | Error::InvalidTargetPath(_)
             | Error::TargetNotFound { .. }
             | Error::TargetAmbiguous { .. }
+            | Error::IncompleteTarget { .. }
             | Error::SplitTooSmall { .. }
             | Error::NoSplitInDirection { .. }
             | Error::PanesNotInSameTab { .. }

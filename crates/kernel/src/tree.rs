@@ -358,12 +358,24 @@ impl Tree {
     /// Every pane anywhere in the tree, across every session and tab, in
     /// no particular order - the same "search the whole tree" shape
     /// [`Tree::session_owning_tab_mut`]/[`Tree::tab_owning_pane_mut`]
-    /// already give this file. Used by [`Tree::reserved_names`].
-    fn all_panes(&self) -> impl Iterator<Item = &Pane> {
+    /// already give this file. Used by [`Tree::reserved_names`], and (as
+    /// of `names-for-panes-nobody-named`) by `target.rs`'s own
+    /// scope-free sigil lookup (R3) and whole-server name fallback (R6) -
+    /// `pub(crate)`, not private, so a sibling module can reach it
+    /// without a second "every pane in the tree" implementation.
+    pub(crate) fn all_panes(&self) -> impl Iterator<Item = &Pane> {
         self.sessions()
             .iter()
             .flat_map(Session::tabs)
             .flat_map(Tab::panes)
+    }
+
+    /// Every tab anywhere in the tree, across every session, in no
+    /// particular order - the tab-level equivalent of [`Tree::
+    /// all_panes`], added beside it for `target.rs`'s own scope-free
+    /// sigil lookup (`names-for-panes-nobody-named` R3).
+    pub(crate) fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.sessions().iter().flat_map(Session::tabs)
     }
 
     /// Every name one pane itself reserves right now: its label, if it

@@ -342,3 +342,38 @@ unbroken through the third group (`0xA0`-`0xFF`).
   orchestrator, standing in for the owner: remove the 64-byte CSI buffer cap entirely rather
   than amend it in - the task's own text never asked for a cap, so this is a fix within the
   task, not a scope change needing its own amendment").
+
+### 4. A correction for the record, 2026-12-20, and where the third review's finding went
+
+This section's own part 1, above, gave the colon-discrimination pair as `CSI 2:3 SP q` against
+the same bytes with a semicolon in place of the colon. Pull request 182's third review
+(https://github.com/bruk-io/steg/pull/182#issuecomment-7898396132) found that pair does not
+actually discriminate the colon mechanism it was meant to test, for DECSCUSR specifically:
+`stream.zig`'s own `'q'` arm (`:2402-2428`, confirmed read directly) refuses *any* input with two
+or more parameters outright, regardless of which separator produced them -
+`switch (input.params.len) { 0 => .default, 1 => switch (input.params[0]) {...}, else => { log
+.warn(...); return; } }` - so `CSI 2;3 SP q` is refused by this pre-existing, unrelated
+parameter-count check before the colon-refusal mechanism (`csiDispatchFinal`,
+`stream.zig:1528-1536`) ever gets a chance to matter, and `CSI 2:3 SP q` is refused by both checks
+at once, indistinguishably from the outside. The builder built the pair exactly as this section
+asked (both true, both documented as such, per
+https://github.com/bruk-io/steg/pull/182#issuecomment-7898087730) and, finding the asked-for pair
+non-discriminating, added the pair that does: a single parameter with a trailing colon and
+nothing after it (`CSI 2: SP q`, refused) against the same shape with a trailing semicolon
+(`CSI 2; SP q`, dispatched) - `stream.zig`'s own `csiDispatchFinal` sets `params_sep` on a colon
+regardless of whether anything follows it, so a trailing colon alone is enough to trigger the
+refusal this section's own mechanism exists to prove, with no second parameter needed to also
+trigger the unrelated count check. This section's own example above is kept as written, for the
+pull request's own record of what was asked; a future reader building a similar test for DECSCUSR
+or DECSTR should use the trailing-separator pair instead, not the two-or-more-parameters one.
+
+The third review's own Important finding - a raw C1 byte such as `0x9B` arriving inside an SOS,
+PM or APC string, or inside a DCS still in its own header, restarts a sequence in the engine and
+not in the watcher - is not fixed here: it lies outside this task's text as amended above, which
+scopes the high-byte partition to a CSI's own entry, parameter and intermediate bytes, not to any
+of the five string-skip states. The orchestrator's decision on that review
+(https://github.com/bruk-io/steg/pull/182#issuecomment-7898408946) routes it to task 02
+("the-watcher-wired-into-the-write-path") instead, amended in its own pull request before it is
+built, to require it as a named differential test against the real engine (the instrument the
+decision names as the right one for this class of defect) alongside a randomised differential run
+and the rule for any further disagreement that run finds.

@@ -50,7 +50,7 @@ pub use record::{
     TabTree, TreeSnapshot, WaitResult,
 };
 pub use screen::{
-    CellStyle, Cursor, CursorShape, EndReason, MAX_PAGE_ROWS, MouseFormat, MouseMode,
+    BlinkRequest, CellStyle, Cursor, CursorShape, EndReason, MAX_PAGE_ROWS, MouseFormat, MouseMode,
     MouseTracking, Page, PaneAttached, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
 };
 pub use setting::{Setting, settings};

@@ -128,6 +128,19 @@ pub enum CursorShape {
     BlockHollow,
 }
 
+/// The program's own choice, decided (the-cursor-animates-by-default,
+/// spec.md's Design section "The program's own choice, decided").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlinkRequest {
+    /// The program has made no request the watcher has seen; nothing
+    /// overrides the engine's own default.
+    NoRequest,
+    /// The program's most recent request was for a blinking cursor.
+    Blinking,
+    /// The program's most recent request was for a steady cursor.
+    Steady,
+}
+
 /// Where the cursor is, and how it should be drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
@@ -592,8 +605,8 @@ pub struct Page {
 #[cfg(test)]
 mod tests {
     use super::{
-        CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode, MouseTracking, Page,
-        PaneAttached, Rgb, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
+        BlinkRequest, CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode,
+        MouseTracking, Page, PaneAttached, Rgb, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
     };
     use crate::layout::Size;
 
@@ -737,6 +750,20 @@ mod tests {
     #[test]
     fn screen_update_unchanged_round_trips() {
         round_trips(&ScreenUpdate::Unchanged);
+    }
+
+    /// Nothing carries `BlinkRequest` on the wire yet (task 03's own job),
+    /// so this round-trips the enum's own value directly rather than
+    /// embedded in `Cursor`.
+    #[test]
+    fn every_blink_request_round_trips() {
+        for request in [
+            BlinkRequest::NoRequest,
+            BlinkRequest::Blinking,
+            BlinkRequest::Steady,
+        ] {
+            round_trips(&request);
+        }
     }
 
     #[test]

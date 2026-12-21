@@ -130,6 +130,14 @@ pub enum TreeEvent {
         /// The new status, or none.
         status: Option<Status>,
     },
+    /// `setting.changed`.
+    #[serde(rename = "setting.changed")]
+    SettingChanged {
+        /// The setting's name.
+        name: String,
+        /// Its new value.
+        value: String,
+    },
 }
 
 impl TreeEvent {
@@ -360,10 +368,17 @@ mod tests {
                     status: None,
                 },
             ),
+            (
+                "setting.changed",
+                TreeEvent::SettingChanged {
+                    name: "appearance".to_string(),
+                    value: "dark".to_string(),
+                },
+            ),
         ];
         assert_eq!(
             examples.len(),
-            14,
+            15,
             "every one of the description's own events"
         );
 

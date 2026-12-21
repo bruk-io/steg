@@ -166,6 +166,12 @@ event and broadcast mechanism already exist and are already proven against `appe
 - `resolved_cursor_animation_enabled` exists, is tested without a window (the `Some`/`Some`/
   `None` cases above), and `AppWindow::cursor_animation_enabled` updates from it on every
   matching `ClientEvent::Setting`, feeding `paint_cursor`'s gate.
+- A test of `resolved_cursor_animation_enabled` (amended 2026-12-21, see below), window-free
+  like the `Some`/`Some`/`None` cases above, confirms applying it twice for the same
+  `("cursor-animation", value)` - or once more for the value `cursor_animation_enabled`
+  already holds - resolves to the same `bool` as applying it once: the value this task's own
+  §5 feeds into `cursor_animation_enabled` on every matching `ClientEvent::Setting` is
+  unchanged by a repeat.
 - R2, R3 and R4's proof, listed above, all exist and pass, with every negative control run,
   shown to fail, reverted, and posted.
 - The pull request names whichever state of `terminal_element.rs`/`window.rs`
@@ -176,3 +182,28 @@ event and broadcast mechanism already exist and are already proven against `appe
   on top of tasks 04 and 05.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch, and both are
   posted on the pull request, along with the pull request's own verified push.
+
+## Amended 2026-12-21
+
+Decided by the orchestrator, standing in for the owner, in the same pull request that amends
+task 05 (verdict: https://github.com/bruk-io/steg/pull/235#issuecomment-7928034643).
+
+**The app's own handling of `setting.changed` must tolerate a repeat or an unchanged value.**
+Task 05's own amendment, dated 2026-12-21, records that `emit_setting_changed_event` broadcasts
+unconditionally, reading the setting's resulting value after dispatch with no comparison
+against the value before the request - a `setting.set` to the value already stored still
+broadcasts. §4-§5 above's `ClientEvent::Setting` arm and `resolved_cursor_animation_enabled`
+must give the same result whether the same event arrives once or twice, or carries the value
+`cursor_animation_enabled` already holds, not only whether it changes anything: nothing here
+may assume a change happened just because the event arrived. The test for this, added to
+"Done when" above, is of `resolved_cursor_animation_enabled` itself, window-free - §5's own
+reasoning for why `handle_client_event` cannot be the thing a window-free test calls still
+holds and is not reopened here.
+
+**Checked, not assumed: this task's own proof does not prescribe task 05's §7 control.** §2's
+negative control drops `animation_enabled` from `cursor_paint_plan`'s own gate; §6 R2's
+negative control removes the `cursor-animation` registry entry; §6 R4's negative control makes
+`resolved_cursor_animation_enabled` always return `None`, or always `Some(true)`. None of the
+three swaps `broadcast_to_every_subscriber` for the session-scoped `broadcast` - the control
+task 05's own amendment corrected, read directly against this task's own §2 and §6 text, not
+against a summary of it. This task's own proof needed no correction to match.

@@ -13,7 +13,14 @@
 # finding everything already in the live screen's own rows, then execs into `cat` - nothing
 # further is ever printed on its own; the "new output" step below sends its own line through
 # the harness's own second connection instead (`Step::PaneInput`'s own doc).
-program = ["sh", "-c", "for i in $(seq 1 400); do echo \"line $i\"; done; exec cat"]
+# `the-cursor-animates-by-default` task 04's own addition: an explicit steady request
+# (`printf '\e[2 q'`, DECSCUSR 2) before `exec cat`, the same reason `echoed-keys.toml`
+# gains one - this scenario is about scrollback paging, not animation, and the new default
+# (a focused, visible block cursor dissolves unless the program asked for steady) would
+# otherwise start dissolving during this scenario's own waits for a reason unrelated to
+# what it proves. Confirmed directly, byte-identical stills before/after (shasum, posted
+# on the pull request).
+program = ["sh", "-c", "for i in $(seq 1 400); do echo \"line $i\"; done; printf '\\e[2 q'; exec cat"]
 
 # Settles the 400-line burst (near-instant - no real sleep anywhere in the program at all)
 # before anything scrolls. A blind wait, the same as every other scenario's own settle wait

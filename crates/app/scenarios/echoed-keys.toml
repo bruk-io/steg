@@ -72,7 +72,15 @@
 # accident rather than by design (checked directly: this is exactly what an earlier version
 # of this scenario did, and the sampler's own bounded wait for `up`'s pane output then timed
 # out, since none ever arrives). `down` first gives `up` somewhere real to move back from.
-program = ["sh", "-c", "stty -echoctl; exec cat"]
+# `the-cursor-animates-by-default` task 04's own addition: an explicit steady request
+# (`printf '\e[2 q'`, DECSCUSR 2), the same place `cursor-dissolve.toml`'s own request
+# sits, before `exec cat`. This scenario is about cursor *position*, not animation - with
+# the new default (a focused, visible block cursor dissolves unless the program asked for
+# steady), an idle wait anywhere in this scenario would otherwise start dissolving for a
+# reason unrelated to what this scenario proves. The explicit steady request keeps every
+# one of this scenario's stills byte-identical to before this task, confirmed directly
+# (shasum, before/after, posted on the pull request).
+program = ["sh", "-c", "stty -echoctl; printf '\\e[2 q'; exec cat"]
 
 # `confirm = "no-output"`: this backspace's own point is that it produces no pane output at
 # all (the comment above explains why) - there is genuinely nothing for the sampler to wait

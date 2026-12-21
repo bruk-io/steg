@@ -39,6 +39,17 @@
 //! (`the-cursor-animates-by-default/03-the-fact-on-the-wire`) - the
 //! method's own `#[cfg_attr(not(test), expect(dead_code, ...))]` from
 //! task 02 is gone, since nothing is dead in either compilation now.
+//!
+//! **A byte in `0xA0..=0xFF` right after a lone `ESC` used to end the
+//! wait early** (`the-cursor-animates-by-default/10-a-differential-run-
+//! that-can-fail`, found by that task's own rebuilt randomised run, not
+//! read): `transition_escape` did not apply the same `anywhere_high_
+//! byte` partition `transition_csi` and `transition_string` already
+//! share, so it fell back to `Ground` for a byte with no row anywhere
+//! in the real table, instead of leaving the scan waiting in `Escape`
+//! undisturbed - losing a RIS, or any other recognised escape, arriving
+//! right after one. Fixed; `transition_escape`'s own doc has the
+//! reasoning.
 
 use crate::byte_scan::find_byte;
 use steg_sdk::BlinkRequest;
@@ -577,7 +588,26 @@ impl CursorBlinkRequest {
         }
     }
 
+    /// `the-cursor-animates-by-default/10-a-differential-run-that-can-
+    /// fail`: the same three-way `0x80..=0xFF` partition `transition_
+    /// csi` and `transition_string` already share (`anywhere_high_
+    /// byte`'s own doc) applies here too - the real engine's own
+    /// "anywhere" rows (`parse_table.zig:56-86`) are generated once per
+    /// state, `escape` among them, so a byte with no row anywhere
+    /// (group 3, `0xA0..=0xFF`) must leave the scan exactly as it was -
+    /// still waiting in `Escape` for its real final byte - not fall
+    /// back to `Ground` the way every other byte this function does not
+    /// otherwise recognise does. Found by the randomised run itself, not
+    /// read: a group-3 byte right after a lone `ESC` used to end the
+    /// wait early, so a RIS (or any other recognised escape) arriving
+    /// right after one was never seen at all.
     fn transition_escape(&mut self, byte: u8) -> ScanState {
+        match anywhere_high_byte(byte) {
+            Some(AnywhereHighByte::AbortToGround) => return ScanState::Ground,
+            Some(AnywhereHighByte::Redirect(target)) => return target,
+            Some(AnywhereHighByte::Undisturbed) => return ScanState::Escape,
+            None => {}
+        }
         match byte {
             b'[' => ScanState::Csi(CsiState::default()),
             b'c' => {
@@ -1095,6 +1125,46 @@ mod tests {
         let mut watcher = CursorBlinkRequest::new();
         watcher.observe(b"\x1b[?12l\x1b[?25h");
         assert_eq!(watcher.current(), BlinkRequest::NoRequest);
+    }
+
+    /// `the-cursor-animates-by-default/10-a-differential-run-that-can-
+    /// fail`: found by the rebuilt randomised run itself (stream 48368
+    /// of the large, 100,000-stream run, minimised by hand from 131
+    /// bytes to the three below), not read or anticipated. `transition_
+    /// escape` never applied the same `anywhere_high_byte` partition
+    /// `transition_csi` and `transition_string` already share: a byte in
+    /// `0xA0..=0xFF` right after a lone `ESC` fell through to its own
+    /// catch-all (`_ => ScanState::Ground`) instead of leaving the scan
+    /// in `Escape` undisturbed, the way the real engine's own "anywhere"
+    /// rows do for every state alike (`parse_table.zig`'s own generated
+    /// default for a byte with no row anywhere: "stay in the same
+    /// state, no action"). The real engine therefore still sees `ESC`
+    /// immediately followed by `c` - RIS - once the undisturbed byte is
+    /// skipped; this watcher, having already fallen back to `Ground`,
+    /// never recognises the RIS at all and keeps the stale `Blinking`
+    /// fact the engine has since reset to its own default
+    /// (`blinking == false`) - a `(Blinking, blinking == false)` pair,
+    /// the intolerable direction (item 5's own table: "one it has since
+    /// undone with nothing the watcher saw"). Fixed in this task (item 7
+    /// of its own text): small, inside the watcher's own state machine,
+    /// reusing the same shared classification the other two states
+    /// already use.
+    #[test]
+    fn a_byte_in_the_group_3_high_range_right_after_a_lone_escape_leaves_a_pending_ris_recognised()
+    {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1 q"); // establish Blinking first
+        assert_eq!(watcher.current(), BlinkRequest::Blinking);
+        // ESC, an undisturbed group-3 byte (no row anywhere - the scan
+        // must stay in Escape, not fall back to Ground), then RIS's own
+        // final byte: the real engine sees this as plain `ESC c`.
+        watcher.observe(b"\x1b\xA0c");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "a group-3 high byte right after a lone ESC must not end the pending escape - the \
+             RIS that follows it must still be recognised"
+        );
     }
 
     /// A sequence split at every byte boundary - the `for (0..case.

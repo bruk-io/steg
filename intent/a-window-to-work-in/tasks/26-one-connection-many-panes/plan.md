@@ -40,19 +40,25 @@ reviewable pieces. **No step before the last leaves `crates/app` compiling as a 
 this is said once, here, rather than claimed falsely at every step below that `just test`
 passes.** `client.rs` alone compiles and its own tests run from Step 2 onward (nothing in it
 depends on `window.rs` or `scrollback.rs`); `window.rs` and `scrollback.rs` do not compile
-again until Step 8 is done, because both call into `client.rs`'s new, incompatible shapes from
-Step 1 onward, and Step 8 is itself gated on Step 5 (below), which this plan cannot build yet.
-The pull request's own description says this plainly too, so a reviewer reading the commits in
-order is not left guessing why an intermediate one does not build.
+again until every step through Step 7 has landed, because both call into `client.rs`'s new,
+incompatible shapes from Step 1 onward. The pull request's own description says this plainly
+too, so a reviewer reading the commits in order is not left guessing why an intermediate one
+does not build.
 
-**Step 5 waits on a task.md amendment, decided by the orchestrator, 2026-12-21, after this
-plan's own first draft: one pane's own `Ended` must not stop this window's receive task for
-every other pane sharing the connection - this task's own job, not task 03's, since a
-connection "safe to share" is exactly what this task is for.** That amendment is on its own
-pull request, not yet merged as of this writing; Step 5 is written below in full, against what
-the amendment will ask, but is not built until the orchestrator confirms the amendment has
-merged. Every other step - 1 through 4, 6 and 7 - is built now; Step 8 (the final, whole-crate
-build, test and scenario comparison) waits for Step 5 like everything else it depends on.
+**Updated 2026-12-21, after pull request 224 merged task.md's own amendment: Step 5 is no
+longer blocked, and now covers more than this plan's first draft knew to ask for.** The
+amendment (task.md's own "Amended 2026-12-21" section) found, while drafting pull request
+222, that stopping the one shared receive task is not the only single-pane assumption left
+in `handle_client_event`: removing that stop uncovers a second one - a later, genuine
+`Disconnected` would overwrite a single pane's own "ended" banner with "disconnected,"
+which today's unconditional stop accidentally prevents - and states precisely what a late
+frame for an already-ended stream actually hits (`client.rs`'s own `Connection::
+close_stream`/`Incoming::UnknownStream`, a layer below this task's own files, confirmed
+unreachable today by the server's own ordering guarantee, and not fixed here). Step 5,
+below, is rewritten to the amended design in full, including the `Disconnected` guard and
+the plain-function split the amendment requires (`crates/app/CLAUDE.md`: no window in a test
+run). Steps 1-4, 6 and 7 are unaffected by the amendment and are built in parallel with
+reading it.
 
 ## Files that change
 
@@ -289,14 +295,12 @@ Builds on Steps 1 and 3.
   &mut attachment.writer)` (Step 6 below changes `drive_fetch`'s own signature); the `Page` arm
   resolves the same way.
 
-  **The `Ended` arm's own resolved-case behaviour is built in Step 5, not here, and waits on
-  task.md's own amendment** (orchestrator's decision, 2026-12-21: this is this task's own job,
-  not task 03's - a connection safe to share must not let one pane's program ending stop every
-  other pane's events). Until that amendment merges, this step builds `handle_client_event`'s
-  `Ended` arm no differently from how it reads today - `resolve_stream` finds the pane, marks
-  `state.ended = Some(reason)`, disarms that pane's own stream (Step 1's `writer.disarm(stream)`)
-  and returns `true` unconditionally, stopping the receive task - so that `cargo check` succeeds
-  and this step's own proof holds on its own, with Step 5 the one later edit to this same arm.
+  **The `Ended` and `Disconnected` arms' own resolved-case behaviour is built in Step 5, not
+  here** (task.md's own "Amended 2026-12-21" section, pull request 224, merged): `Ended` never
+  itself stops the receive task, and `Disconnected` is guarded so a single already-ended pane's
+  own banner is never overwritten. This step touches only the `Update` and `Page` arms' own
+  routing through `resolve_stream` - the "no entry" policy's own `eprintln!`-and-discard, for
+  both.
 - **Proof, window-less:** a unit test beside `the_one_entry_tests` (or its own module)
   constructs two small `HashMap`s - `streams` mapping stream `7` to pane `A` and stream `8` to
   pane `B`, `panes` mapping `A`/`B` to a toy value (a `String`, or a `Cell<u32>`) - and asserts:
@@ -309,78 +313,96 @@ Builds on Steps 1 and 3.
   unchanged by this task, still cannot be constructed in a test - confirmed: nothing in this
   file ever has).
 
-### Step 5: `window.rs` - one pane's own `Ended` must not stop another pane's events
-- no delivers (groundwork) - **waits on task.md's own amendment (pull request, not yet
-  merged as of this writing); do not build until the orchestrator confirms it has merged**
+### Step 5: `window.rs` - `Ended` ends routing for its own stream only; `Disconnected` is guarded
+- no delivers (groundwork)
 
-Decided by the orchestrator, 2026-12-21: this belongs to this task, not task 03, since this
-task's own purpose is a connection safe to share - one pane's program ending must not stop
-routing for every other pane on the same connection. Builds on Step 4 (the `streams` map and
-`resolve_stream`'s own "no entry" policy, which is what an `Ended` stream's later traffic, if
-any, now falls through to).
+**Rewritten 2026-12-21 to task.md's own "Amended 2026-12-21" section, after pull request 224
+merged it - wider than this step's own first draft, which covered only the `Ended`-stops-the-
+task half.** Decided by the orchestrator: this belongs to this task, not task 03, since this
+task's own purpose is a connection safe to share. Builds on Step 4 (the `streams` map and
+`resolve_stream`'s own "no entry" policy).
 
-- `handle_client_event`'s `Ended` arm changes in exactly two ways from Step 4's own
-  placeholder: it removes the stream's entry from `attachment.streams` (`attachment.streams.
-  remove(&stream)`) after resolving it, so that stream is "no entry" to every arm from this
-  point on (Step 4's own eprintln-and-discard policy, now exercised for real by a stream whose
-  pane is still attached but no longer routed); and it no longer returns `true` - the receive
-  task's only two stop conditions become `ClientEvent::Disconnected` (unchanged, `:482-486`,
-  already returns `true`) and the window closing (`teardown`, unchanged - the task is dropped
-  along with everything else `AppWindow` owns). `state.ended = Some(reason)` and `state.writer.
-  disarm(stream)`/`pointer_capture.clear()` (Step 1's and today's own existing lines) are
-  unchanged.
-- **Today's exact one-pane observable behaviour, checked directly so this step's own change
-  can be shown to preserve it, not merely asserted to:**
-  - *What still arrives.* Nothing, in the real wired app, today or after this change - task 25's
-    own task.md (`crates/app/src/window.rs`'s "A pane ending" case, its own review): "does not
-    drop the entry at all... nothing to end here, by design" - `Client`/`Writer` (and so the
-    reader thread, blocked in its own `read()`) are never stopped by `Ended` itself, only by
-    `teardown`. The one pane's own stream is already closed on the wire side the moment `Ended`
-    decoded (`client.rs`'s `drain`, `connection.close_stream(stream)`) - any further frame on it
-    is a protocol-level surprise at the `client.rs` level, confirmed by that file's own test
-    (`ended_closes_this_connections_own_side_so_a_later_frame_on_the_same_stream_is_unknown`)
-    and its own doc: "In the real, wired-up app this is never actually reached." This step does
-    not touch `client.rs` and does not change this - a one-pane connection produces nothing
-    further on the channel after `Ended`, whether `handle_client_event`'s own receive task keeps
-    polling for it or not.
-  - *What the window shows.* `Render::render`'s `ended` branch (`:1617-1661`, unaffected by
-    this task at all) keeps painting the last screen plus `describe_end(reason)` - unaffected by
-    whether the receive task is still alive, since nothing in that branch reads anything the
-    receive task would change once `ended` is `Some`.
-  - *Whether the reader thread keeps running until teardown.* Yes, already true today,
-    unaffected by this step: `client.rs`'s reader thread is stopped only by `Client::stop`
-    (`teardown`'s own call, via `end_attachment`, Step 7), never by `Writer::disarm` or by
-    `Ended` itself - the same fact task 25's review recorded above ("nothing to end here, by
-    design").
-  - **Conclusion, stated rather than left implicit:** with one pane, the receive task no longer
-    returning `true` on `Ended` is unobservable - nothing is ever produced into the channel
-    afterward for it to still be listening for (the bullet above), so "still polling but fed
-    nothing" and "stopped" look identical to anything this window draws or sends. The behaviour
-    this step actually changes - the loop continuing to process a *different* stream's events
-    after one has ended - has no case to exercise with one pane at all; it is proven only by the
-    test below, not by anything a capture scenario with one pane could show either way.
-- **Proof, window-less:** extends Step 4's `resolve_stream` with the one additional piece of
-  state this fix needs - whether resolving a given event also removes the stream's own entry -
-  tested the same generic, toy-value way:
-  ```rust
-  fn resolve_stream_ended<'a, V>(
-      streams: &mut HashMap<u32, steg_sdk::PaneId>,
-      panes: &'a mut HashMap<steg_sdk::PaneId, V>,
-      stream: u32,
-  ) -> Option<&'a mut V> {
-      let pane_id = streams.remove(&stream)?;
-      panes.get_mut(&pane_id)
-  }
-  ```
-  A test drives three streams (7→A, 8→B, 9→C) through a sequence that matches `handle_client_
-  event`'s own call pattern: an ordinary event on 7 (`resolve_stream`, routed to `A`), an
-  ordinary event on 8 (routed to `B`), `resolve_stream_ended` on 7 (routed to `A`, and `streams`
-  now has no entry for 7), then ordinary events on 8 and 9 again (`resolve_stream`) - asserting
-  each of the *later* events for `B` and `C` still routes correctly, proving the sequence is
-  never cut short by `A`'s own end. **Negative control**, in the same test file: a variant
-  that, on `resolve_stream_ended` returning `Some`, stops processing the rest of the sequence
-  outright (the old, unconditional-stop shape) - shown to never route the later events for `B`
-  and `C` at all, the exact defect this step fixes.
+**Two plain functions, not a `Context<Self>` method - the amendment's own requirement, for the
+same reason `end_every_attachment` was one (task 25): `AttachedState` owns a `Task<()>` and a
+`Subscription`, neither constructible in a test, so the decision has to be testable on data
+alone.**
+
+```rust
+/// `Ended`'s own routing: removes `stream`'s entry from `streams` (so every later event for
+/// it falls through to the "no entry" policy, Step 4) and resolves the pane it was for - but
+/// never says to stop; only `disconnected_outcome` (below) ever does, per the amendment.
+fn resolve_ended_stream<'a, V>(
+    streams: &mut HashMap<u32, steg_sdk::PaneId>,
+    panes: &'a mut HashMap<steg_sdk::PaneId, V>,
+    stream: u32,
+) -> Option<&'a mut V> {
+    let pane_id = streams.remove(&stream)?;
+    panes.get_mut(&pane_id)
+}
+
+/// `Disconnected`'s own guard: whether the window's own phase should actually be replaced -
+/// `false` only once every attached pane already shows its own "ended" state (nothing left
+/// to protect, by `is_ended`'s own answer for each), so a single already-ended pane's banner
+/// is never overwritten by a later, genuine disconnect. An empty `panes` answers `true`
+/// (nothing attached to protect - today's own unconditional-replace behaviour, unaffected).
+fn should_replace_phase_on_disconnect<V>(
+    panes: &HashMap<steg_sdk::PaneId, V>,
+    is_ended: impl Fn(&V) -> bool,
+) -> bool {
+    panes.is_empty() || !panes.values().all(is_ended)
+}
+```
+
+`handle_client_event`'s `Ended` arm (`:454-481`) becomes: match `Phase::Attached(attachment)`,
+call `resolve_ended_stream(&mut attachment.streams, &mut attachment.panes, stream)`; on `Some
+(state)`, `state.ended = Some(reason)`, `state.pointer_capture.clear()`, `attachment.writer.
+disarm(stream)` (unchanged lines, now reached through this resolver) - and the arm returns
+`false`, not `true`, whether or not the stream resolved. The `Disconnected` arm (`:482-486`)
+becomes: `let should_replace = match &self.phase { Phase::Attached(attachment) =>
+should_replace_phase_on_disconnect(&attachment.panes, |state| state.ended.is_some()), Phase::
+Connecting | Phase::Disconnected(_) => true, };` then `if should_replace { self.phase = Phase::
+Disconnected("the server closed the connection".into()); }`, `cx.notify()`, and returns `true`
+unconditionally either way - the receive task's only two stop conditions are now this arm and
+the window closing (`teardown`), never `Ended` alone, exactly as the amendment states.
+
+**The late-frame finding, read and not acted on - this task's own text says so, this step does
+not change it.** Confirmed directly against `client.rs`/`wire/connection.rs`, per the
+amendment: a further frame for a stream `drain` already `close_stream`d (on `Ended`, before
+`window.rs` ever sees the event) never reaches `handle_client_event`'s "no entry" policy at
+all - `Connection::poll` (`wire/connection.rs:168-173`) answers `Incoming::UnknownStream` for
+it, which `client.rs`'s own `drain` groups with every frame "this app's own design does not
+produce or expect" (`return false`), ending the whole connection via `read_loop`'s own
+unconditional `Disconnected`. Unreachable today - the server's own ordering guarantee means
+nothing is ever sent on a stream it has already closed its own half of - and not fixed here:
+the fix would be in `client.rs`/`wire/connection.rs`'s own per-stream handling, outside this
+step's and this task's own file list. This pull request states this plainly, per the
+amendment's own "Done when" line, rather than leaving a reviewer to assume the "no entry"
+policy above already covers it.
+
+**Proof, window-less, both required by the amendment:**
+
+- **The three-stream routing-continues test.** Drives three streams (7→A, 8→B, 9→C) through a
+  sequence matching `handle_client_event`'s own call pattern: an ordinary event on 7 (`resolve_
+  stream`, routed to `A`), one on 8 (routed to `B`), `resolve_ended_stream` on 7 (routed to `A`,
+  and `streams` now has no entry for 7), then ordinary events on 8 and 9 again (`resolve_
+  stream`) - asserting each of the *later* events for `B` and `C` still routes correctly,
+  proving the sequence is never cut short by `A`'s own end. **Negative control**, in the same
+  test file: a variant that, on `resolve_ended_stream` returning `Some`, stops processing the
+  rest of the sequence outright (the old, unconditional-stop shape) - shown to never route the
+  later events for `B` and `C` at all, the exact defect this step fixes.
+- **The one-pane `Disconnected`-after-`Ended` test.** One pane, `ended` initially `None`:
+  `should_replace_phase_on_disconnect` (with `is_ended` reading that field) answers `true` -
+  today's ordinary case, a live pane, a disconnect should show "disconnected." Mark that same
+  pane `ended = Some(reason)` (what `resolve_ended_stream` already does in production) and call
+  it again: answers `false` - the one case this step exists for, a single already-ended pane's
+  banner must not be overwritten. Both halves in one test, over the same toy value and its own
+  mutable `ended` field, so the only variable between the two assertions is that one change.
+
+Together, these also prove the amendment's own "what a person and a test can observe for one
+pane is unchanged" claim: with one pane, `resolve_ended_stream` behaves exactly as `resolve_
+stream` would (nothing else is ever routed to it again, since nothing else is attached), and
+`should_replace_phase_on_disconnect` answers `false` for it once ended - reproducing today's
+"the banner stays forever" outcome by construction, not by coincidence.
 
 ### Step 6: `window.rs`/`scrollback.rs` - every other writer-touching call site
 - no delivers (groundwork)
@@ -467,8 +489,7 @@ more than one pair to end, and a test proving `end_attachment` was called select
 one of several pairs would now be proving something about a shape this app cannot produce.
 
 ### Step 8: Build, run, and compare
-- no delivers (groundwork - this step's own output is this task's evidence) - **waits on
-  Step 5, and so on the same task.md amendment Step 5 waits on**
+- no delivers (groundwork - this step's own output is this task's evidence)
 
 The first point since Step 1 that `crates/app` compiles as a whole and `just test` can run at
 all. In order:
@@ -477,14 +498,19 @@ all. In order:
    test-all` if selection is in doubt) - every existing test in `client.rs`, `window.rs` and
    `scrollback.rs` passes with its own assertions unchanged (Steps 2's rewritten call sites and
    Step 6's signature-only changes), alongside the new tests Steps 2, 4 and 5 added.
-2. All eight scenarios under `crates/app/scenarios/` (`cursor-dissolve.toml`, `echoed-
+2. Per the amendment's own "Done when" line: confirm, by reading each of the eight scenarios'
+   own `program` line directly, that none ends a pane during capture (each `exec`s into a
+   reader that outlives the capture - `cat`, `hexdump`, or a `bash`/`perl` loop) - named on the
+   pull request so Step 5's two window-less tests, not the scenario re-capture, are read as the
+   proof that a single pane's behaviour after its program ends is unchanged.
+3. All eight scenarios under `crates/app/scenarios/` (`cursor-dissolve.toml`, `echoed-
    keys.toml`, `focus-change-dissolve.toml`, `mouse-alt-screen-arrow-keys.toml`, `mouse-alt-
    screen-arrow-keys-decckm.toml`, `mouse-release-outside-grid.toml`, `mouse-report.toml`,
    `scrollback.toml`) are captured at this task's own final commit, then compared byte-
    identical, for every deterministic file, against the same eight captured from `origin/main`
    in a second, detached checkout (the same proof shape task 02's and task 25's own reviews
    used) - the detached checkout is removed once the comparison is recorded.
-3. `asdlc document check`/`asdlc branch check` (standing brief's own step), then the evidence
+4. `asdlc document check`/`asdlc branch check` (standing brief's own step), then the evidence
    is posted on this task's pull request per `.claude/skills/testing/SKILL.md`.
 
 ## Risks
@@ -497,12 +523,16 @@ all. In order:
   optimisation, not a correctness requirement, so doing it in the wrong place is a behaviour
   change, not merely a style one) is invisible to the compiler until every later step is also
   done, and visible only in the new tests Step 2 adds or the scenario comparison in Step 8.
-- **Step 5, and so Step 8, waits on a task.md amendment not yet merged as of this writing.**
-  Steps 1-4, 6 and 7 are built and ready for review in the meantime, but this task's own final
-  evidence (the whole-crate build, `just test`, and the scenario comparison) cannot be posted
-  until the amendment merges and Step 5 is built on top of it - the pull request stays in draft
-  until then, not marked ready, per the standing brief's own rule that a change beyond the
-  task's own text waits for the task document to be amended first, by its own pull request.
+- **Step 5 was rewritten after pull request 224 merged task.md's own amendment, widening what
+  this step covers (the `Disconnected` guard, the late-frame finding, the plain-function
+  split) beyond this plan's first draft.** Named here so a reader of this plan's own history
+  (or its earlier, now-superseded draft) is not left thinking the amendment changed only the
+  `Ended`-stops-the-task half.
+- **The `Disconnected` guard's own edge case - every attached pane already ended, `panes`
+  otherwise empty - is not reachable with one pane and is not exercised by any capture
+  scenario** (Step 8's own point 2: none of the eight ends a pane during capture at all). Its
+  only proof is Step 5's own window-less test; a reviewer relying on the scenario comparison
+  alone would not see this path exercised.
 - **Pull request 218 (open, in review as of this writing) touches three one-line test fixtures
   in files this task also edits:** `crates/app/src/window.rs:1878` and `:1943` (inside `key_
   bytes_for_model_tests`/`send_pasted_text_tests`, each adding `blink_request: BlinkRequest::
@@ -542,12 +572,21 @@ Each of task.md's own "Done when" bullets, by the step and test that shows it:
   pane, never a panic, never ending the connection for every other pane.** Step 4's own
   `resolve_stream` unit test (the generic, window-less proof, mirroring `the_one_entry`'s own
   technique).
-- **One pane's own `Ended` ends routing for its own stream only, and never stops the receive
-  task for every other pane sharing the connection** (per the task.md amendment Step 5 waits
-  on). Step 5's own `resolve_stream_ended` unit test and its negative control (the old,
-  unconditional-stop shape, shown to starve the other two streams); Step 5's own written-out
-  argument that today's one-pane observable behaviour is unaffected either way, since nothing
-  is ever produced into the channel after one pane's `Ended` with nothing else attached.
+- **`ClientEvent::Ended`'s arm removes only its own stream's entry from `streams` and returns
+  `false`, not `true`.** Step 5's own `resolve_ended_stream` function and its three-stream
+  unit test, with its negative control (the old, unconditional-stop shape, shown to starve
+  the other two streams).
+- **`ClientEvent::Disconnected`'s arm replaces `self.phase` only when at least one attached
+  pane has not yet ended, still returning `true` unconditionally either way.** Step 5's own
+  `should_replace_phase_on_disconnect` function and its one-pane `Disconnected`-after-`Ended`
+  unit test (both halves: a live pane answers `true`, the same pane once ended answers
+  `false`).
+- **The `Ended`/`Disconnected` routing and stop decision is a plain function over
+  `Attachment`'s own data, not a `Context<Self>` method.** Step 5's own two functions, neither
+  taking `self`/`cx`, each tested window-less with a toy value type.
+- **The pull request states what a late frame for an already-ended stream actually hits, and
+  that it is unreachable today, not fixed by this task.** Step 5's own written paragraph,
+  checked directly against `client.rs`/`wire/connection.rs`.
 - **`AttachedState` no longer owns a `Client`/`Writer`/`_receive_task`; exactly one of each
   exists per connection, on `Attachment`.** Step 3's struct shapes; proven by `cargo check`
   succeeding at Step 8 with every call site updated (Steps 4-7) and by every existing test that
@@ -568,6 +607,10 @@ Each of task.md's own "Done when" bullets, by the step and test that shows it:
 - **The interleaving and request-id proofs (window-less, real sockets, positive and negative)
   are posted on the pull request.** Step 2's two tests and their negative controls, run and
   posted at Step 8.
+- **The pull request names which of the eight scenarios, if any, end a pane during capture
+  (none), and relies on Step 5's two window-less tests, not the scenario re-capture, as the
+  proof that a single pane's behaviour after its program ends is unchanged.** Step 8's own
+  point 2.
 - **All eight capture scenarios are byte-identical to `origin/main`; no existing test's own
   assertions changed; `just test` passes, selecting at least `steg-app`/`steg-sdk`.** Step 8,
   in full.

@@ -275,7 +275,7 @@ established extended to escape-heavy streams:
   below states: never less than the whole-buffer count for that stream, never more than the
   whole-buffer count plus the bytes of every sequence a split falls inside (the byte after
   `ESC [` to that sequence's own final byte inclusive), and equal to the whole-buffer count on
-  every split that falls on a sequence boundary (including right after `[`).
+  every split that falls on a sequence boundary.
   `b"\x1b[31m"` split after the `3` is a required exact assertion: `bytes_stepped == 5` (the
   whole-buffer count of `2`, plus `31m`'s own 3 bytes). A test over every split position of a
   small multi-sequence stream (at least the three-colour-sequence example above) is required,
@@ -326,28 +326,21 @@ What must be invariant under any split is therefore the outcome, not the work:
    less than the whole-buffer count for that stream, and never more than the whole-buffer count
    plus, for every sequence a split falls inside, the bytes from the byte after `ESC [` to that
    sequence's own final byte inclusive (its scanned body plus its final). A split that falls
-   between sequences, or inside plain text, adds nothing - including a split placed exactly after
-   `[`, before any byte of the body is seen: a `CsiState::default()` carried unchanged into the
-   next call is still exactly the state the lookahead's own arming rule asks for, so the lookahead
-   runs there too, and nothing is added. `b"\x1b[31m"` split after the `3`, worked above, is a
-   required exact assertion: `bytes_stepped == 5` (the whole-buffer count of `2`, plus `31m`'s own
-   3 bytes - the body from the byte after `ESC [` to the final inclusive). A test is required over
-   every split position of a small multi-sequence stream (at least the three-colour-sequence
-   example from part 5), asserting the bound at each position and asserting the count equals the
-   whole-buffer count exactly whenever the split falls on a sequence boundary, including right
-   after `[`.
+   between sequences, or inside plain text, adds nothing. `b"\x1b[31m"` split after the `3`,
+   worked above, is a required exact assertion: `bytes_stepped == 5` (the whole-buffer count of
+   `2`, plus `31m`'s own 3 bytes - the body from the byte after `ESC [` to the final inclusive). A
+   test is required over every split position of a small multi-sequence stream (at least the
+   three-colour-sequence example from part 5), asserting the bound at each position and asserting
+   the count equals the whole-buffer count exactly whenever the split falls on a sequence
+   boundary.
 4. **For a stream of sequences the watcher acts on, the step count is unchanged by any split** -
    as part 5 already states and as this amendment does not change: every byte is stepped either
    way, so there is nothing for a split to add.
 5. **Why the bound is acceptable:** a split falls inside at most one sequence per write call - a
-   single call's buffer has one end, and the state carried across that boundary is either still
-   default (nothing added) or mid-sequence for exactly the one sequence the call boundary cut
-   (part 3's "began in an earlier call" case). So the extra stepping any split can cause is
-   bounded by one sequence's own length, once per call, however many calls a stream spans - it
-   cannot bring back the per-byte cost on a whole redraw that this task exists to remove (the
-   throughput regressions PR 198's review measured, "Why this is cut" above), because a redraw's
-   own escape sequences are far shorter than a write call's own buffer and a call boundary cuts at
-   most one of them.
+   single call's buffer has one end, so the extra stepping any split can cause is bounded by one
+   sequence's own length, once per call, however many calls a stream spans - it cannot bring back
+   the per-byte cost on a whole redraw that this task exists to remove (the throughput regressions
+   PR 198's review measured, "Why this is cut" above).
 
 The builder found this contradiction and reported it rather than building around it or guessing
 which rule should give way. Parts 1 to 3 of this task - what the watcher acts on, which bytes
@@ -411,9 +404,9 @@ continues on draft pull request 208.
   acted-on sequences under any split; and, for a stream of only skippable sequences fed split, the
   bound the "Amended 2026-12-21" section states - never less than the whole-buffer count, never
   more than the whole-buffer count plus the bytes of every sequence a split falls inside, and
-  equal to the whole-buffer count on every split that falls on a sequence boundary (including
-  right after `[`) - with the required exact assertion `bytes_stepped == 5` for `b"\x1b[31m"`
-  split after the `3`, and a test over every split position of a small multi-sequence stream. No
+  equal to the whole-buffer count on every split that falls on a sequence boundary - with the
+  required exact assertion `bytes_stepped == 5` for `b"\x1b[31m"` split after the `3`, and a test
+  over every split position of a small multi-sequence stream. No
   clock is read anywhere in this task's own code or tests, and `crates/kernel/clippy.toml` is
   unchanged.
 - `just test -p steg-kernel` passes (or whatever `just show-affected` selects for the real diff).

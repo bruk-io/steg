@@ -22,4 +22,4 @@ New `crates/app/src/actions.rs`: the app's first action/key-binding registration
 ## Done when
 
 - A capture-scenario (new, `focus-direction-key.toml`, three or more panes) sends one `key` step per direction, each asserting the neighbour in that direction now carries the focus mark (task 05), including the edge and wrap cases - posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

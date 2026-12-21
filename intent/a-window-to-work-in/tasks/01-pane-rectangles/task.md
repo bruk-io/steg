@@ -40,4 +40,19 @@ Not applicable to this task directly - the two values this function composes (`p
 - A unit test: two children of a horizontal split at `ratio` 0.5 divide the width evenly, each inset from the other by `PANE_GAP.resting` and from the content rectangle's own edge the same way. Negative control: change the split-boundary subtraction to apply once per *layout* instead of once per *boundary* and confirm this test fails.
 - A unit test: a three-pane layout (one horizontal split whose first child is itself split vertically) nests correctly, and its own leaf order matches `Layout::leaves()`'s. Negative control: swap which child is walked first and confirm this test fails.
 - A unit test: a content rectangle smaller than `PANE_GAP.resting` on a side never produces a negative size.
-- `just test -p steg-app` passes, and its output (or the path of its full log under `.quiet/` if it fails) is posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), and its output (or the path of its full log under `.quiet/` if it fails) is posted on the pull request.
+
+## Amended 2026-12-20
+
+This task is already built and merged (pull request 193). Its "Done when" line named a command
+that does not exist, `just test -p steg-app`: `just test` takes no arguments - it selects the
+affected crates itself from the diff against `origin/main` (confirmed directly in `justfile`'s
+own `test` recipe, which calls `uv run --quiet --project tools steg-affected` with no `-p`
+passed through, and in `tools/src/steg_tools/affected.py`'s own `selection`, which builds the
+`-p <crate>` arguments itself from the changed files). The line above is corrected to `just
+test` passes, with a parenthetical stating which crate this change must select, so it names a
+command that actually runs. This changes no requirement and no code already merged - only how
+the already-delivered work's own test command is described.
+
+Decided by the orchestrator, standing in for the owner, from the review of this task's own
+pull request (`https://github.com/bruk-io/steg/pull/193#issuecomment-7898184481`).

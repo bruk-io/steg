@@ -7,6 +7,8 @@ size: 3
 ---
 # Task: The window reconciles on a tree event, and the local focus belief's full lifecycle
 
+Task 01 merged as pull request 193; the function is `crate::layout::pane_rectangles`.
+
 ## What to build
 
 Plan step 9, the behaviour half (task 10 is the groundwork). R1 and R10 both become true and provable here, together - deliberately not split further, since landing the reconciliation without the per-call `Writer` targets, or either without the other, would leave R10 not actually true.
@@ -34,4 +36,4 @@ Not applicable - this task is mechanism, not appearance. The visible effect (a s
 - A unit test asserts the unanswered-focus-request field is cleared on a reconciliation run for any reason, not only its own reply.
 - The two stills described above are posted on the pull request.
 - A functional/unit test asserts `Writer` sends to the right pane's own target after a reconciliation has added a pane that did not exist at construction time.
-- `just test -p steg-app -p steg-sdk` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app` and `steg-sdk`), posted on the pull request.

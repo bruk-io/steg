@@ -29,4 +29,4 @@ Read directly: `project/Molecules.dc.html`, "Split handle" - drawn 6px wide at r
 
 - A unit test of `ratio_from_drag`, including the floor. Negative control: remove the floor clamp and confirm a drag past it now produces a ratio `Tree::resize_pane` would have refused.
 - The capture-scenario still described above is posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

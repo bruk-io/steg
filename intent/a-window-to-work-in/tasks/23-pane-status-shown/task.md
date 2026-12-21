@@ -29,4 +29,4 @@ Re-read directly, not quoted in the spec: `project/Status.dc.html` - "Finished: 
 
 - The two capture-scenario stills described above are posted on the pull request.
 - A unit test of the pure status-to-indicator mapping.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

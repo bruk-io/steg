@@ -34,4 +34,4 @@ Whether `echoed-keys.toml`'s own still (one pane, never split) moves once this l
 - A unit test of `caption_props` against representative `PaneRecord` values.
 - The `caption-shown.toml` still described above is posted on the pull request.
 - Every existing capture scenario was re-run, and whichever stills changed are posted and explained, per the testing skill - including a stated answer for `echoed-keys.toml`, not a guess.
-- `just test -p steg-app -p steg-ui` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app` and `steg-ui`), posted on the pull request.

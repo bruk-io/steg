@@ -7,6 +7,8 @@ size: 3
 ---
 # Task: A click focuses a pane and swallows the gesture
 
+Task 01 merged as pull request 193; the function is `crate::layout::pane_rectangles`.
+
 ## What to build
 
 Plan step 6, the click half (R7; task 07 is the wheel half, R9, sharing the function this task builds).
@@ -34,4 +36,4 @@ See above - the artifact is silent on this specific point; cite that silence on 
 - `pane_at_point` exists, pure, with a unit test over a small set of rectangles including the gap and the window's own padding (returns `None`).
 - A unit test asserts a click's own `Focus` outcome never also produces mouse-report bytes for the clicked pane, even when that pane has mouse reporting on. Negative control: remove the `Focus`/`MouseEvent` distinction and confirm the clicked pane's own mouse-report bytes now appear for the focusing click.
 - A capture-scenario clicking a second, unfocused, mouse-reporting pane asserts no report bytes reach it for that click, and the still described above is posted.
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

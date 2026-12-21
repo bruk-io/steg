@@ -7,6 +7,8 @@ size: 3
 ---
 # Task: Each pane declares its own grid size from its own rectangle
 
+Task 01 merged as pull request 193; the function is `crate::layout::pane_rectangles`.
+
 ## What to build
 
 Plan step 4. **Open immediately after task 03 merges, with nothing else merged into `crates/app` in between** - task 03's own pull request states the interim cropped state this task closes.
@@ -26,4 +28,4 @@ Read doc-15 R100 precisely, not as one floor: a split below 20 columns by 4 rows
 - Each attached pane's declared grid size matches its own rectangle, not the window's.
 - A capture-scenario with two side-by-side panes, each running a program that reports its own size (`stty size`, echoed into the pane's own screen), shows the two sizes differ and each matches `pane_rectangles`' own prediction for that rectangle. Posted on the pull request.
 - A unit test shrinking one pane's rectangle below the 20-by-4-cell floor asserts no smaller size is declared, and that the render path draws a cropped view of the still-declared, floor-sized grid. Negative control: remove the floor check and confirm this test fails (a smaller size is declared below the floor).
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

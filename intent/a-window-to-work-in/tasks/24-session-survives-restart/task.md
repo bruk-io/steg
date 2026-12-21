@@ -22,4 +22,4 @@ Plan step 21. Fully independent of every other task in this batch - needs nothin
 
 - The test above exists and passes against one real server.
 - Negative control: change `find_or_make_session` to always mint a fresh session and confirm the test fails.
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

@@ -22,4 +22,4 @@ Plan step 13. Independent of every app-side task - touches only `crates/app/exam
 
 - A new scenario fixture presses at a named pixel point outside any pane's grid and asserts the dispatched event reached whatever is drawn there.
 - That fixture is run twice and its captures diffed byte-identical, posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

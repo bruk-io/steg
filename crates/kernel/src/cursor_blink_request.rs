@@ -260,6 +260,29 @@ impl CsiState {
     }
 }
 
+/// Whether `final_byte` is one of the four final bytes
+/// [`CsiState::resolve`]'s own match (`:249-258`) can dispatch on - the
+/// only bytes any input could possibly make it return anything other
+/// than [`CsiOutcome::Unrecognised`] for: `b'q'` (`:250`, DECSCUSR),
+/// `b'h'` (`:253`, mode set), `b'l'` (`:254`, mode reset) and `b'p'`
+/// (`:255-257`, DECSTR). Every other final byte falls to `resolve`'s own
+/// catch-all (`:258`) regardless of marker, intermediate count,
+/// parameter values or anything else about the sequence.
+///
+/// A deliberate over-approximation: it does not also check the marker
+/// or intermediate each of those four arms still guards on, which is
+/// exactly what keeps it free of those guards - `the-cursor-animates-
+/// by-default/09-skipping-sequences-that-cannot-matter`'s own lazy skip
+/// (`CursorBlinkRequest::observe`) only ever needs to ask "could this
+/// final possibly matter", never "does this exact sequence match one of
+/// the four arms". If `resolve` ever gains a fifth dispatching arm on a
+/// different final byte, this must gain it too - the equivalence test
+/// (`the_fast_path_agrees_with_a_byte_at_a_time_reference_over_a_seeded_corpus`)
+/// is the mechanical guard that catches a mismatch between the two.
+fn final_byte_may_dispatch(byte: u8) -> bool {
+    matches!(byte, b'q' | b'h' | b'l' | b'p')
+}
+
 /// What a complete CSI sequence resolved to: confidently one of the
 /// three CSI-based forms this watcher recognises, or not confidently
 /// any of them, in which case the fact is left exactly as it was (the
@@ -403,8 +426,32 @@ impl CursorBlinkRequest {
     /// Ground`, every byte still goes through `observe_byte` one at a
     /// time, exactly as it already did before this fast path existed -
     /// only `Ground` itself has a one-byte search target, the five
-    /// string states and the CSI/escape states do not (the task's own
-    /// part 3: a string-state fast path is not built here, unmeasured).
+    /// string states do not (the task's own part 3: a string-state fast
+    /// path is not built here, unmeasured).
+    ///
+    /// The CSI lazy skip (`the-cursor-animates-by-default/09-skipping-
+    /// sequences-that-cannot-matter`): whenever this loop reaches
+    /// `ScanState::Csi(csi)` with `csi` at its `Default` value - true
+    /// right after a `[` has just been consumed, whichever call or byte
+    /// produced that, part 3's own predicate, not a list of causes - and
+    /// bytes remain, it looks ahead in a tight, compare-only loop over
+    /// the plain parameter and intermediate range (`0x20..=0x3F`,
+    /// `transition_csi`'s own doc) to the first byte outside it. If that
+    /// byte is a final [`is_final_byte`] recognises and
+    /// [`final_byte_may_dispatch`] returns `false` for, the whole
+    /// sequence - every byte scanned, plus that final - is consumed in
+    /// this one step, straight back to `ScanState::Ground`: `self.fact`
+    /// cannot have changed ([`final_byte_may_dispatch`]'s own doc), and
+    /// every other field of the `CsiState` built so far is discarded
+    /// with it, since none of it was ever consulted. In every other case
+    /// - a final [`final_byte_may_dispatch`] returns `true` for, any
+    /// other byte at all, or the buffer ending before any byte left the
+    /// range - this step consumes nothing at all, and falls back to
+    /// stepping just the one byte the lookahead started comparing from
+    /// through `observe_byte`, the unmodified per-byte machine, exactly
+    /// as it already runs today; a `CsiState` carried in from an earlier
+    /// call with any non-default field never reaches this branch, so it
+    /// is excluded by construction, not by a separate check.
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
@@ -426,6 +473,29 @@ impl CursorBlinkRequest {
                         // further to step.
                         break;
                     }
+                }
+            } else if matches!(&self.state, ScanState::Csi(csi) if *csi == CsiState::default()) {
+                // Just recognised `ESC [` (by whichever path led here):
+                // look ahead over the parameter/intermediate range only,
+                // never stepping `observe_byte` for any of it unless the
+                // skip itself turns out not to apply.
+                let mut j = i;
+                while j < bytes.len() && (0x20..=0x3F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && is_final_byte(bytes[j]) && !final_byte_may_dispatch(bytes[j])
+                {
+                    // The whole sequence cannot have changed the fact -
+                    // consume it in one step, nothing else touched.
+                    self.state = ScanState::Ground;
+                    i = j + 1;
+                } else {
+                    // Could matter, or the buffer ended first: consume
+                    // nothing here, fall back to the unmodified per-byte
+                    // machine, starting from the byte the lookahead's
+                    // own loop started comparing from.
+                    self.observe_byte(bytes[i]);
+                    i += 1;
                 }
             } else {
                 self.observe_byte(bytes[i]);

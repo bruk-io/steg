@@ -210,72 +210,86 @@ fn resolve_session_str(tree: &Tree, part: &str) -> Result<SessionId, ApiError> {
 }
 
 /// Whether `part` splits (on `/`) into exactly `n` segments, none of them
-/// empty - doc-2 section 4's own target grammar, structural only (never
-/// which *kind* of match a segment is: a full identifier, a label, a
-/// position, or an identifier suffix, which stays entirely the kernel's
-/// own job in `Tree::resolve_session`/`Session::resolve_tab`/
-/// `Tab::resolve_pane`). Used only to decide, before any kernel call,
-/// whether a default this connection might lack would actually be read -
-/// a review of this task's plan preferred deciding the missing part
-/// before the kernel is called, over passing a placeholder id and
-/// remapping its error, and this is knowable from the path's own shape
-/// and the context alone, with no kernel call needed to know it.
+/// empty - the *old* `/`-path grammar's own target shape (doc-2 section 4
+/// as it reads before `names-for-panes-nobody-named`), structural only
+/// (never which *kind* of match a segment is, which stays entirely the
+/// kernel's own job). Used only on a `part` containing `/`, to decide,
+/// before any kernel call, whether a default this connection might lack
+/// would actually be read - left untouched, not given the new grammar's
+/// own version of this check (decision 5(a), 2026-12-21), so it stays
+/// deletable wholesale, unedited, once the old grammar is removed
+/// outright. See [`tab_target_supplies_session`]/[`pane_target_supplies`]
+/// for the new grammar's own equivalent.
 fn segments_exactly(part: &str, n: usize) -> bool {
     let parts: Vec<&str> = part.split('/').collect();
     parts.len() == n && parts.iter().all(|segment| !segment.is_empty())
 }
 
-/// Resolves a tab from a target path given as a bare string. doc-2
-/// section 4's own grammar, `"[session/]tab"`: the session part is
-/// omitted only at exactly one well-formed segment, which is the only
-/// shape that ever reads `context.default_session` at all - confirmed by
-/// reading `Tree::resolve_tab_path`'s own `match` on the parsed path.
-/// Anything else (two well-formed segments, so the session is given
-/// explicitly; or a malformed path the kernel's own `split_path` refuses
-/// before ever touching the default) passes a value that is never read,
-/// so its absence never matters there - `SessionId::from_raw(0)` is as
-/// good a value as any for a branch proven not to read it.
+/// Resolves a tab from a target path given as a bare string: the old
+/// `/`-path grammar's own shape for a path containing `/`
+/// (`segments_exactly`, unchanged), or the tmux-style grammar's own for
+/// one that does not - [`steg_kernel::tab_target_supplies_session`],
+/// decision 5(b) (2026-12-21): asking the kernel what a string supplies,
+/// built from the exact splitting [`Tree::resolve_tab_path`] itself
+/// uses, rather than re-deriving the same fact here a second time (this
+/// plan's own first draft, before that decision, read `/` and `:` with
+/// one shared check; the two are now only alike in *being asked before
+/// any kernel call*, not in how they are computed). Either way, this
+/// decides only whether a default this connection might lack would
+/// actually be read; a malformed path is refused by the kernel itself
+/// regardless of what placeholder reaches it.
 pub(crate) fn resolve_tab_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<TabId, ApiError> {
-    let default_session = if segments_exactly(part, 1) {
+    let session_given = if part.contains('/') {
+        !segments_exactly(part, 1)
+    } else {
+        steg_kernel::tab_target_supplies_session(part)
+    };
+    let default_session = if session_given {
+        context.default_session.unwrap_or(SessionId::from_raw(0))
+    } else {
         context
             .default_session
             .ok_or_else(|| incomplete_target(part, "session"))?
-    } else {
-        context.default_session.unwrap_or(SessionId::from_raw(0))
     };
     tree.resolve_tab_path(part, default_session)
         .map_err(map_kernel_error)
 }
 
-/// Resolves a pane from a target path given as a bare string. doc-2
-/// section 4's own grammar, `"[session/][tab/]pane"`: the session part is
-/// given only at exactly three well-formed segments (so `default_session`
-/// is read at one or two segments), and the tab part only at two or three
-/// (so `default_tab` is read only at exactly one) - the same reasoning
-/// [`resolve_tab_str`] already gives, confirmed the same way by reading
-/// `Tree::resolve_pane_path`'s own `match`.
+/// Resolves a pane from a target path given as a bare string - the pane
+/// equivalent of [`resolve_tab_str`], asking
+/// [`steg_kernel::pane_target_supplies`] for both facts at once on the
+/// new-grammar branch.
 pub(crate) fn resolve_pane_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<PaneId, ApiError> {
-    let default_session = if segments_exactly(part, 1) || segments_exactly(part, 2) {
+    let (session_given, tab_given) = if part.contains('/') {
+        (
+            !(segments_exactly(part, 1) || segments_exactly(part, 2)),
+            !segments_exactly(part, 1),
+        )
+    } else {
+        steg_kernel::pane_target_supplies(part)
+    };
+
+    let default_session = if session_given {
+        context.default_session.unwrap_or(SessionId::from_raw(0))
+    } else {
         context
             .default_session
             .ok_or_else(|| incomplete_target(part, "session"))?
-    } else {
-        context.default_session.unwrap_or(SessionId::from_raw(0))
     };
-    let default_tab = if segments_exactly(part, 1) {
+    let default_tab = if tab_given {
+        context.default_tab.unwrap_or(TabId::from_raw(0))
+    } else {
         context
             .default_tab
             .ok_or_else(|| incomplete_target(part, "tab"))?
-    } else {
-        context.default_tab.unwrap_or(TabId::from_raw(0))
     };
     tree.resolve_pane_path(part, default_session, default_tab)
         .map_err(map_kernel_error)
@@ -733,5 +747,61 @@ mod tests {
         };
 
         assert_eq!(param_u64(&request, "offset"), Some(42));
+    }
+
+    // --- the new grammar's own old-vs-new split (decision 5(b)) ---------
+
+    /// A new-grammar partial tab target (a bare tab id, no `:` at all)
+    /// from a connection with no session context: refused the same way
+    /// as the old grammar's own equivalent above - `tab_target_supplies_
+    /// session` answers `false` for a bare part, so `incomplete_target`
+    /// fires, never `missing_context`'s "no target at all" text.
+    #[test]
+    fn a_partial_new_grammar_tab_target_omitting_the_session_part_is_bad_request() {
+        let (tree, _session, tab, _pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let tab_str = tab.to_string();
+
+        let error = resolve_tab_str(&tree, &context, &tab_str).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains("session"),
+            "message should name the missing part (session): {}",
+            error.message
+        );
+    }
+
+    /// A fully explicit new-grammar pane target (`session:tab.pane`, with
+    /// `:`/`.` rather than `/`) resolves from a `Context::none()`
+    /// connection just as the old grammar's own fully explicit path does
+    /// above - confirming `resolve_pane_str`'s new-grammar branch reaches
+    /// the kernel's new parser at all, not only the old one.
+    #[test]
+    fn a_fully_explicit_new_grammar_pane_target_resolves_from_context_none() {
+        let (tree, session, tab, pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let target = format!("{session}:{tab}.{pane}");
+
+        assert_eq!(resolve_pane_str(&tree, &context, &target), Ok(pane));
+    }
+
+    /// The pane equivalent of the test above, omitting the session part
+    /// only (`tab.pane`, new grammar): `pane_target_supplies` reports
+    /// `(false, true)` for this shape, so the session default is what is
+    /// required, named in the refusal; the tab part, already given,
+    /// needs no default at all.
+    #[test]
+    fn a_partial_new_grammar_pane_target_omitting_only_the_session_part_is_bad_request() {
+        let (tree, _session, tab, pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let target = format!("{tab}.{pane}");
+
+        let error = resolve_pane_str(&tree, &context, &target).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(
+            error.message.contains("session"),
+            "message should name the missing part (session): {}",
+            error.message
+        );
     }
 }

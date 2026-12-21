@@ -735,6 +735,37 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
     Ok((session, tab, pane))
 }
 
+/// Whether a new-grammar tab target supplies its own session part
+/// (`names-for-panes-nobody-named` R1) - the one fact `crates/server/src/
+/// dispatch/lookup.rs::resolve_tab_str` needs before deciding whether it
+/// must supply a `default_session` before calling the kernel at all,
+/// built from the exact same splitting [`Tree::resolve_tab_path_new`]
+/// itself uses ([`split_tab_new`]), so the two cannot disagree (decision
+/// 5(b), 2026-12-21 - replacing a server-side re-derivation of the same
+/// fact, which the plan's own first draft had accepted as a deliberate
+/// duplication, following `segments_exactly`'s own precedent for the old
+/// grammar). A malformed target (which the kernel refuses outright,
+/// `Error::InvalidTargetPath`, regardless of any default given) answers
+/// `false` - harmless, since nothing reads this answer once the kernel
+/// call itself fails.
+#[must_use]
+pub fn tab_target_supplies_session(part: &str) -> bool {
+    split_tab_new(part).is_ok_and(|(session, _)| session.is_some())
+}
+
+/// Whether a new-grammar pane target supplies its own session part, and
+/// its own tab part - `(session_given, tab_given)`, the same two facts
+/// [`Tree::resolve_pane_path_new`] itself branches on, built from
+/// [`split_pane_new`]. See [`tab_target_supplies_session`] for why this
+/// exists and how a malformed target answers.
+#[must_use]
+pub fn pane_target_supplies(part: &str) -> (bool, bool) {
+    match split_pane_new(part) {
+        Ok((session, tab, _)) => (session.is_some(), tab.is_some()),
+        Err(_) => (false, false),
+    }
+}
+
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no
 /// match: `NotFound`, never `InvalidTargetPath` (a bad hex string after
 /// `@`, or an id nothing on the server has, is "no such id," not
@@ -838,7 +869,10 @@ impl Tab {
 
 #[cfg(test)]
 mod tests {
-    use super::{Resolution, resolve_new, resolve_old, split_path_old};
+    use super::{
+        Resolution, pane_target_supplies, resolve_new, resolve_old, split_path_old,
+        tab_target_supplies_session,
+    };
     use crate::error::Error;
     use crate::tree::Tree;
     use std::fmt;
@@ -1878,5 +1912,67 @@ mod tests {
                 "expected NotFound from the ordinary position attempt alone, got {other:?}"
             ),
         }
+    }
+
+    // --- decision 5(b), 2026-12-21: the server asks the kernel ----------
+    //
+    // `tab_target_supplies_session`/`pane_target_supplies` and the full
+    // resolver cannot disagree *by construction* - both are built from
+    // `split_tab_new`/`split_pane_new`. What is actually worth proving is
+    // that these two public functions' own answers match this task's own
+    // grammar table, row by row - a typo in the split logic would show
+    // up here as a wrong boolean, the same way it would show up as a
+    // wrong id through the resolver itself.
+
+    #[test]
+    fn tab_target_supplies_session_matches_every_row_of_the_grammar_table() {
+        for (part, session_given) in [
+            ("logs", false),
+            ("2", false),
+            (":2", false), // an empty leading `:` is "no session given"
+            ("work:logs", true),
+            ("@1a2b", false),
+            ("work:@1a2b", true),
+        ] {
+            assert_eq!(
+                tab_target_supplies_session(part),
+                session_given,
+                "part {part:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_target_supplies_matches_every_row_of_the_grammar_table() {
+        for (part, session_given, tab_given) in [
+            ("quirky-hopper", false, false),
+            ("2", false, false),
+            (".2", false, false), // an empty leading `.` is "no tab given"
+            ("2.1", false, true),
+            ("1:2.1", true, true),
+            ("work:logs.quirky-hopper", true, true),
+            ("work:quirky-hopper", true, false), // no `.` at all: no tab part
+            ("@1a2b", false, false),
+            ("work:@1a2b", true, false),
+            ("work:2.@1a2b", true, true),
+        ] {
+            assert_eq!(
+                pane_target_supplies(part),
+                (session_given, tab_given),
+                "part {part:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_target_supplies_neither_part_rather_than_panicking() {
+        // The kernel refuses these outright (`InvalidTargetPath`)
+        // regardless of what default either function's answer would have
+        // led a caller to supply - `false` is this plan's own documented,
+        // harmless answer for a target neither function need ever
+        // actually decide anything from.
+        assert!(!tab_target_supplies_session("work:"));
+        assert_eq!(pane_target_supplies("."), (false, false));
+        assert_eq!(pane_target_supplies("work:2:3.1"), (false, false));
     }
 }

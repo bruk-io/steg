@@ -2596,8 +2596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_only_prefix_name_and_identifier_searches_report_honest_not_found_and_ambiguous()
-     {
+    fn a_session_only_prefix_name_and_identifier_searches_report_honest_not_found_and_ambiguous() {
         let (mut tree, work, home_tab, logs_tab, target, _other, _other_tab) =
             tree_with_a_session_only_prefix_target();
 
@@ -2654,8 +2653,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_only_prefix_with_an_empty_leading_tab_separator_reads_the_same_as_no_separator()
-     {
+    fn a_session_only_prefix_with_an_empty_leading_tab_separator_reads_the_same_as_no_separator() {
         let (tree, work, _home_tab, logs_tab, _target, _other, _other_tab) =
             tree_with_a_session_only_prefix_target();
 

@@ -125,6 +125,13 @@ pub struct PaneRecord {
     /// one for its tab (R91; `Tree::tab_layout`/`Tab::size`) - `None`
     /// before any client has.
     pub size: Option<Size>,
+    /// Its name (`names-for-panes-nobody-named` R10): the label above if
+    /// it has one, the generated name otherwise - read from `Pane::name()`
+    /// (`crates/kernel/src/pane.rs`) by this record's own builder
+    /// (`crates/server/src/dispatch/pane.rs::record_for`), never from
+    /// [`PaneRecord::label`] directly. Unlike `label`, never missing:
+    /// every pane has a name from the moment it is minted.
+    pub name: String,
 }
 
 /// `pane.wait`'s own reply (TASK-1.140), with the same one field
@@ -415,6 +422,7 @@ mod tests {
             program_status: Some("running".to_string()),
             status: Some(Status::Running),
             size: None,
+            name: "logs".to_string(),
         }
     }
 

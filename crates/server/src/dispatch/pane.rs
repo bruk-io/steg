@@ -102,6 +102,7 @@ pub(super) fn record_for(
         program_status: pane.program_status().map(status_text),
         status: pane.status(now),
         size: pane_size(tree, tab_id, pane.id()),
+        name: pane.name().to_string(),
     }
 }
 

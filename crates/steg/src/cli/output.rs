@@ -1359,8 +1359,10 @@ mod tests {
     /// A field declared `ValueKind::Path` moves to the very end, after
     /// everything else, including a field promoted to second -
     /// `pane_fields()`'s own real case (`id`, `label`, `title`, `kind`,
-    /// `cwd`, `program`, `exit_code`, `program_status`, `status`,
-    /// `size`).
+    /// `cwd`, `program`, `exit_code`, `program_status`, `status`, `size`,
+    /// `name` - `names-for-panes-nobody-named`'s task `08-sdk-name-field`
+    /// appended `name` last in the declaration, so `name` - not `label` -
+    /// is what gets promoted to second here).
     #[test]
     fn display_order_moves_a_path_field_to_the_very_end() {
         let fields = vec![
@@ -1374,11 +1376,13 @@ mod tests {
             field("program_status", ValueKind::Text),
             field("status", ValueKind::Text),
             field("size", ValueKind::Text),
+            field("name", ValueKind::Text),
         ];
         assert_eq!(
             names(&display_order(&fields)),
             vec![
                 "id",
+                "name",
                 "label",
                 "title",
                 "kind",

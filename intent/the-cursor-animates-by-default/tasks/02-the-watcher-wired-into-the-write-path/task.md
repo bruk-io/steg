@@ -77,16 +77,21 @@ behaviour change, no wire change.
    accounting/task.md`): build a small, self-contained corpus of real escape-sequence
    transcripts (printed text, cursor addressing, DECSCUSR variants, mode 12 toggling, RIS,
    DECSTR, mixed with ordinary output - no new dependency, no capture from a real program
-   needed), and seeded random splits of each (a small deterministic generator, the same way
-   task 16's own property tests avoid a `rand` dependency - none exists in the workspace,
+   needed), **plus the first and second review round's own named cases "Amended 2026-12-20"
+   below adds**, and seeded random splits of each (a small deterministic generator, the same
+   way task 16's own property tests avoid a `rand` dependency - none exists in the workspace,
    confirmed by grep across every `Cargo.toml`). Feed each input, and each of its random
    splits, through a real `Terminal::write` call (so it goes through this task's own new
-   wiring) and compare the watcher's own fact (via this task's test-only accessor) against
-   the engine's own raw `blinking` for the same pane, read directly from the engine (not
-   through `Cursor::blink_request`, which does not exist on the wire until task 03) - assert
-   agreement wherever the two are defined to agree (`Blinking` implies `blinking == true`;
-   `Steady` implies `blinking == false`), for every input and every random split of it,
-   **except `?12l`**, excluded by name, already covered by task 01's own direct `cnorm` test.
+   wiring) and compare the watcher's own fact (via this task's test-only accessor) against the
+   engine's own raw `blinking` for the same pane, read through `Terminal::screen()` (not
+   `changes_since`, and not through `Cursor::blink_request`, which does not exist on the wire
+   until task 03) - "Amended 2026-12-20" below states exactly which reader and why, and the
+   comparison's own agreement rule in full: spec.md's own one-directional implication
+   (`Blinking` implies `blinking == true`; `Steady` implies `blinking == false`), applied with
+   no exemption in either direction - this task's own corpus is expected to agree with the
+   engine outright, with nothing to triage. No by-name exclusion of `?12l` is needed, in the
+   corpus or its random splits - "Amended 2026-12-20" confirms why, rather than carrying the
+   old exclusion forward unexamined.
 
    Negative control: change the fallback to report `Steady` on an unresolved input instead of
    leaving the fact unchanged, confirm the differential test now disagrees with the engine on
@@ -102,7 +107,9 @@ behaviour change, no wire change.
    it), rather than merging the cost in - do not average the two cases or report only the
    better one. No scratch-edit negative control for this one: run once before this task's own
    commit, once after, both posted (the same exemption task 16's own throughput test already
-   took).
+   took). A second measurement, after `the-cursor-animates-by-default/07-differential-run-
+   and-string-state-high-bytes`'s own further change to the watcher, is that task's own job,
+   compared against this task's numbers, not repeated here.
 
 ## Standing limits
 
@@ -137,9 +144,12 @@ behaviour change, no wire change.
   `vt_write` call sites, alongside it, never instead of it. No existing behaviour changes:
   `read_cursor`, `Cursor`, and every pre-existing kernel/server/app test still pass
   unmodified.
-- The differential test exists and passes against the corpus and its random splits
-  (excluding `?12l`); its negative control (fallback changed to guess `Steady`) was run,
-  shown to fail, and reverted - posted on the pull request.
+- The differential test exists and passes against the corpus, the first and second review
+  round's own named cases "Amended 2026-12-20" below adds, and their random splits, under
+  spec.md's own one-directional comparison rule applied with no exemption in either direction
+  - no case is excluded by name, and nothing here is triaged as a residual: this task's own
+  corpus agrees with the engine outright. Its negative control (fallback changed to guess
+  `Steady`) was run, shown to fail, and reverted - posted on the pull request.
 - The throughput test extends `kernel_write_throughput.rs` with a before/after pairing on a
   below-cap and an at-cap pane - four numbers, posted on the pull request against doc-9's
   R19, with the 10% threshold honoured, or a stop-and-report if it was missed.
@@ -149,3 +159,117 @@ behaviour change, no wire change.
   now that `observe` has a real caller.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch, and both are
   posted on the pull request, along with the pull request's own verified push.
+
+## Amended 2026-12-20
+
+This amendment follows pull request 182's third review
+(https://github.com/bruk-io/steg/pull/182#issuecomment-7898396132) and the orchestrator's
+decision on it (https://github.com/bruk-io/steg/pull/182#issuecomment-7898408946), the last of
+three review rounds that merged task 01, each of which found a different input on which the
+watcher and the real engine disagree. The decision there: stop reading the source for corners
+one at a time; make this task's own differential test against the real engine the instrument
+instead, and say so here, before this task is built. The owner's rule - a change to what a task
+must build goes into its own `task.md` by its own pull request first - makes this that pull
+request. The orchestrator stands in for the owner in deciding what it records, below.
+
+### 1. The named cases this task's differential test must carry, one per review round
+
+Each is a disagreement a round's review found by scratch test against the real engine, reverted
+before that round's own commit; each becomes a permanent, named test in this task, not merely a
+random input the run below might happen to generate:
+
+- **The first review's cases** (https://github.com/bruk-io/steg/pull/182#issuecomment-7896487551
+  - closed within task 01 by removing the 64-byte buffer cap, not carried forward as a
+  disagreement, but kept here as named differential tests since nothing before this task ran
+  them against the real engine through `Terminal::write` rather than the watcher alone): a
+  23-parameter mode-12-set sequence (`CSI ?999;999;...;12h`, 23 parameters, one under the
+  engine's own 24-parameter cutoff) dispatches mode 12 in the engine; a single parameter padded
+  with a hundred leading zeros (`CSI ?` + 100 zeros + `12h`) accumulates to 12 under the
+  engine's own saturating accumulator and dispatches mode 12 too.
+- **The second review's case**
+  (https://github.com/bruk-io/steg/pull/182#issuecomment-7897438195 - closed within task 01 by
+  `CsiState::saw_colon_separator`): a colon in a mode-12 sequence after an explicit steady
+  request (`CSI 2 q` then `CSI ?12:25h`) dispatches nothing in the engine, so the prior `Steady`
+  fact survives - fed here through `Terminal::write` across two calls (the steady request, then
+  the colon-separated mode-12 sequence), not only through the watcher directly as task 01's own
+  tests already do, since this task's job is proving the two agree through the real write path.
+- **The third review's case** (https://github.com/bruk-io/steg/pull/182#issuecomment-7898396132)
+  is **not** built here. A raw `0x9B` inside an SOS, PM or APC string, or inside a DCS still in
+  its own header, followed by a mode-12 set, is a disagreement this task's own corpus does not
+  anticipate and this task's own wiring alone cannot fix without reopening the watcher's own
+  module (task 01's). Split out, by the orchestrator's own decision, 2026-12-20 (standing in for
+  the owner, his own rule that a task doing two real things is split in two): `the-cursor-
+  animates-by-default/07-differential-run-and-string-state-high-bytes`, depending on this task,
+  carries the fix, this named case as its own differential test, the randomised run that found
+  the shape of case this task's own hand-written corpus cannot be trusted to anticipate, and the
+  rule for any further disagreement that run finds. This task's own differential test (below) is
+  unchanged by that split except in one respect: it no longer names or excludes that case at all
+  - there is nothing here for it to name.
+
+### 2. The comparison's own agreement rule, defined precisely
+
+The engine's own fact read for comparison is a single boolean, `blinking`, read through
+`Terminal::screen()` (`crates/kernel/src/terminal.rs:850-878`) after each `Terminal::write` call
+- not `changes_since` (`:931-` on), whose `Dirty::Clean` arm reports `None` when nothing visible
+changed, which would silently skip the comparison on exactly the inputs (a mode change with no
+cell change) this test exists to check; and not through `Cursor::blink_request`, which does not
+exist on the wire until task 03. `screen()` and `changes_since` share this `Terminal`'s one
+render state and must not be mixed by two callers acting as if each had an independent view (this
+file's own module doc, above `Terminal`) - this task's differential test uses `screen()` alone,
+never `changes_since`, for exactly this reason.
+
+spec.md's own rule (`spec.md:442-444`) is one-directional, not a round-trip equality: `Blinking`
+implies `blinking == true`; `Steady` implies `blinking == false`; `NoRequest` constrains nothing
+at all - it is consistent with `blinking` being either `true` (the ordinary case: nothing
+requested, the engine's own default is to animate) or `false` (after a reset, or before any
+output at all, depending on the pane's own configured default blink). This task's own
+differential test applies that rule exactly as spec.md states it, in both directions, with **no
+exemption of either**: a `Blinking` fact whose `blinking` reads `false`, or a `Steady` fact whose
+`blinking` reads `true`, each fail this task's own test outright, every time. (An earlier draft
+of this amendment carved the second of those two out as an always-tolerated "miss", matching the
+orchestrator's own words for a *found* disagreement loosely rather than precisely - checked
+against this task's own negative control and found wrong: the control's fallback-guesses-`Steady`
+bug produces exactly a `(Steady, true)` pair whenever nothing else has set the fact away from the
+engine's own ordinary default of animating, which is the common case, not a rare one - a blanket
+exemption for that pair would make the control pass *unchanged*, silently defeating the one
+negative control this task owes. The orchestrator's own direction-aware language is a rule for
+*triaging a disagreement once one is found and named*, in `07-differential-run-and-string-state-
+high-bytes` below, not a standing exemption built into what counts as agreement here.)
+
+`NoRequest` paired with either value of `blinking` is unconstrained and always passes - this is
+"what the comparison cannot see": it can never confirm that a `NoRequest` fact is correct in the
+sense of "the program truly made no request" (an engine default of `blinking == true` with
+nothing ever sent looks identical, under this rule, to an engine mid-way through a request this
+watcher failed to notice entirely, with no `Blinking`/`Steady` excursion at all) - it can only
+ever catch a *confident* wrong assertion, never a silent, complete miss that never moves the
+watcher off `NoRequest` in the first place. This is also why no by-name exclusion of `?12l` is
+needed: `?12l` always resolves the watcher to `NoRequest` (`CsiOutcome::Mode12Reset`'s own
+`into_fact`, `cursor_blink_request.rs`), which this rule leaves unconstrained regardless of what
+`blinking` reads afterward - the deliberate departure spec.md names for `?12l` is invisible to
+this comparison by construction, not by a special case this task must carry. The same reasoning
+covers coverage "after a reset to default after an explicit steady choice" (RIS, DECSTR, or
+DECSCUSR default): the watcher's own fact becomes `NoRequest` (its own `into_fact` mapping),
+unconstrained either way - not a separate case, named here only because the task's own original
+"Checked" text asked for that coverage, confirming what it can and cannot show.
+
+This task's own corpus - the hand-written transcripts, the first and second review round's own
+named cases (part 1, above), and their random splits - is expected to agree with the engine
+outright, producing neither kind of violation: the merged watcher, with task 01's own fixes,
+already resolves every one of them correctly, confirmed directly against the engine, not assumed.
+`07-differential-run-and-string-state-high-bytes` is where a violation this task's own corpus
+does not produce might first appear (its own randomised run goes well beyond this corpus), and
+where the rule for triaging one - fixed, or named as a residual and never in the intolerable
+direction - is built and applied; this task's own assertion carries no such rule, because it does
+not need one.
+
+### 3. This task's own size, re-confirmed after the split
+
+`size: 5` is unchanged - the frontmatter is never hand-edited by this amendment. With the third
+review's own fix, its named case, the randomised run and the fix-or-residual rule all moved to
+`07-differential-run-and-string-state-high-bytes`, this task is left with exactly what "Why this
+is sized 5" above already justified before any of this amendment existed: the write-path wiring
+(small, two call sites), and the differential test's own corpus-and-random-split machinery plus
+the throughput measurement's own before/after pairing - "real work with a real chance of a
+surprising result... not merely plumbing," as that section already says, now carrying two more
+named cases (part 1, above) than it did when first cut, which does not change its own shape of
+risk. `5` still holds, honestly, for the reason already on record, not a new one.

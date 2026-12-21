@@ -35,6 +35,7 @@ mod tree;
 
 pub use client::Client;
 pub use error::Error;
+pub use label::looks_like_a_full_identifier;
 pub use moment::Moment;
 pub use name::RandomIndex;
 pub use pane::{CommandEnded, CommandOutputStarted, Pane};

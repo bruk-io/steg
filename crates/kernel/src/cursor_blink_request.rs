@@ -164,6 +164,22 @@ struct CsiState {
     /// Whether any parameter so far - finalised by a separator, or
     /// still being accumulated - has equalled `12`.
     saw_param_12: bool,
+    /// Whether a colon (`:`) has separated any two parameters of this
+    /// sequence so far - amended 2026-12-20 (PR #182's second review):
+    /// spec.md's own "Parameter splitting, decided once" passage
+    /// (`spec.md:372`) is wrong for mode 12, which this field corrects.
+    /// `stream.zig`'s own `csiDispatchFinal` (`:1528-1536`) and
+    /// `Parser.zig`'s own `csi_dispatch` action (`:392-397`) both
+    /// refuse the *entire* dispatch - calling the final-byte handler
+    /// not at all - whenever any colon was used anywhere in the
+    /// sequence and the final byte is not `m` (confirmed by `Parser.
+    /// zig`'s own test, `"csi: colon for non-m final"`, `:795-806`:
+    /// `ESC [38:2h` produces no action of any kind). None of this
+    /// watcher's three CSI-based finals (`q`, `h`, `l`, `p`) is ever
+    /// `m`, so [`CsiState::resolve`] refuses all three uniformly once
+    /// this is set, regardless of marker, intermediates or parameter
+    /// values.
+    saw_colon_separator: bool,
 }
 
 impl CsiState {
@@ -206,12 +222,16 @@ impl CsiState {
     /// mutate `self` - the watcher's own fact is set from the result,
     /// by [`CursorBlinkRequest::transition_csi`], not from here.
     fn resolve(mut self, final_byte: u8) -> CsiOutcome {
-        if self.phase == CsiPhase::Doomed || self.params_idx >= MAX_PARAMS {
-            // Over the engine's own limit, or doomed by an
-            // out-of-grammar byte already seen: no dispatch at all,
-            // regardless of marker, intermediates or final byte -
-            // `MAX_PARAMS`'s own doc has the reasoning for the first
-            // half of this condition.
+        if self.phase == CsiPhase::Doomed
+            || self.params_idx >= MAX_PARAMS
+            || self.saw_colon_separator
+        {
+            // Over the engine's own limit, doomed by an out-of-grammar
+            // byte already seen, or a colon separated two parameters
+            // anywhere in this sequence: no dispatch at all, regardless
+            // of marker, intermediates or final byte - `MAX_PARAMS`'s
+            // own doc has the reasoning for the second condition;
+            // `saw_colon_separator`'s own doc has it for the third.
             return CsiOutcome::Unrecognised;
         }
 
@@ -408,29 +428,68 @@ impl CursorBlinkRequest {
     /// mirror of the ordinary separator handling); a second marker, or
     /// a parameter/marker byte once intermediates have started, dooms
     /// it the same way (`csi_param`'s and `csi_intermediate`'s own `=>
-    /// csi_ignore` arms). The "anywhere" rules - `ESC`, `CAN`/`SUB`,
-    /// and a raw byte `0x80..=0xFF` - are checked first, before any of
+    /// csi_ignore` arms). The "anywhere" rules - `ESC`, `CAN`/`SUB`, and
+    /// a raw byte `0x80..=0xFF` - are checked first, before any of
     /// that, exactly as `parse_table.zig`'s own "anywhere" transitions
-    /// apply regardless of state.
+    /// apply regardless of state and uniformly across all four CSI
+    /// states (`csi_entry`/`csi_param`/`csi_intermediate`/`csi_ignore` -
+    /// none of those four blocks, `parse_table.zig:268-347`, overrides
+    /// any part of `0x80..=0xFF`, unlike `dcs_ignore`/`dcs_passthrough`/
+    /// `osc_string`, which explicitly do).
+    ///
+    /// Amended 2026-12-20 (PR #182's second review): a raw byte
+    /// `0x80..=0xFF` mid-CSI is not one uniform outcome. The real
+    /// table (`parse_table.zig`'s own "anywhere" block, `:56-86`)
+    /// partitions it three ways:
+    ///
+    /// 1. `0x80..=0x8F`, `0x91..=0x97`, `0x99`, `0x9A`, `0x9C` (26
+    ///    values) end the in-progress CSI with no dispatch, landing in
+    ///    `ground` - no partial sequence survives.
+    /// 2. `0x90`, `0x98`, `0x9B`, `0x9D`, `0x9E`, `0x9F` (6 values) also
+    ///    end the in-progress CSI with no dispatch, but land in a
+    ///    *different live state* instead of `ground`: `0x9B` restarts a
+    ///    fresh CSI (`csi_entry`); `0x90` starts a DCS; `0x9D` starts an
+    ///    OSC string; `0x98`/`0x9E`/`0x9F` start an SOS/PM/APC string
+    ///    (the C1 control code each one actually is - ECMA-48's own
+    ///    assignment, matching the 7-bit forms this watcher already
+    ///    distinguishes even though their behaviour here is identical).
+    /// 3. `0xA0..=0xFF` (96 of 128 values) has no row anywhere in the
+    ///    real table at all, so the engine's own generated default
+    ///    applies - "stay in the same state, no action"
+    ///    (`parse_table.zig`'s own `genTable`, the final `result[i][j]
+    ///    orelse transition(@fromBackingInt(j), .none)` fallback) -
+    ///    scanning continues straight through the byte. This watcher
+    ///    does not special-case it at all: it is simply not matched by
+    ///    any arm below, falling to the ordinary per-phase match's own
+    ///    catch-all, which is already a no-op for an out-of-grammar
+    ///    byte.
     fn transition_csi(&mut self, mut csi: CsiState, byte: u8) -> ScanState {
         match byte {
             0x1B => return ScanState::Escape,
             0x18 | 0x1A => return ScanState::Ground, // CAN/SUB: abort, discard
-            // A raw byte `0x80..=0xFF` mid-CSI aborts with no dispatch,
-            // the same "anywhere => ground" transition the engine's
-            // own table gives it (`parse_table.zig`'s "anywhere"
-            // block: `0x80..=0x8F`/`0x91..=0x97`/`0x99`/`0x9A` go to
-            // ground with an `execute` action; `0x9C` with none) -
-            // never silently dropped while carrying on, which would
-            // let a sequence the engine never dispatched still
-            // resolve here. This watcher does not distinguish those
-            // from the handful of high bytes the real engine instead
-            // redirects into a *new* 8-bit-introduced structure
-            // (`0x90`/`0x98`/`0x9B`/`0x9D`/`0x9E`/`0x9F`): it already
-            // does not honour any 8-bit C1 introducer at all (spec.md's
-            // Design), so "abort to Ground" is the correct,
-            // conservative outcome either way.
-            0x80..=0xFF => return ScanState::Ground,
+            // Group 1: ends the CSI with no dispatch, no partial state
+            // survives - this `transition_csi`'s own doc, group 1.
+            0x80..=0x8F | 0x91..=0x97 | 0x99 | 0x9A | 0x9C => return ScanState::Ground,
+            // Group 2: ends the CSI with no dispatch, but the byte
+            // itself starts a *different* live structure - this
+            // `transition_csi`'s own doc, group 2. `0x9B` restarts a
+            // fresh CSI with `CsiState::default()`, the same
+            // constructor `ESC [` uses - its own `saw_colon_separator`
+            // and every other field start over, exactly as a program
+            // sending a brand new `CSI` after an abandoned one would
+            // expect.
+            0x90 => return ScanState::String(StringKind::Dcs),
+            0x98 => return ScanState::String(StringKind::Sos),
+            0x9B => return ScanState::Csi(CsiState::default()),
+            0x9D => return ScanState::String(StringKind::Osc),
+            0x9E => return ScanState::String(StringKind::Pm),
+            0x9F => return ScanState::String(StringKind::Apc),
+            // Group 3 (`0xA0..=0xFF`) is deliberately not matched here -
+            // this `transition_csi`'s own doc, group 3: it falls through
+            // to the ordinary per-phase match below, where it matches no
+            // marker/parameter/intermediate/final range and is correctly
+            // a no-op, the same as any other out-of-grammar byte already
+            // is.
             _ if is_final_byte(byte) => {
                 if let Some(fact) = csi.resolve(byte).into_fact() {
                     self.fact = fact;
@@ -449,6 +508,12 @@ impl CursorBlinkRequest {
                 }
                 (CsiPhase::Param, 0x3C..=0x3F) => csi.phase = CsiPhase::Doomed,
                 (CsiPhase::Entry | CsiPhase::Param, b';' | b':') => {
+                    if byte == b':' {
+                        // Amended 2026-12-20: remembered regardless of
+                        // which parameter it falls between -
+                        // `CsiState::saw_colon_separator`'s own doc.
+                        csi.saw_colon_separator = true;
+                    }
                     csi.finalize_param();
                     csi.phase = CsiPhase::Param;
                 }
@@ -934,6 +999,349 @@ mod tests {
             BlinkRequest::NoRequest,
             "a saturated parameter value must not match any of DECSCUSR's own 0..=6, bytes: \
              {bytes:?}"
+        );
+    }
+
+    // Amended 2026-12-20 (PR #182's second review): the colon-separator
+    // refusal, and the `0x80..=0xFF` three-way partition mid-CSI.
+
+    #[test]
+    fn mode_12_colon_separated_set_leaves_an_explicit_steady_request_unchanged() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2 q"); // establish Steady first
+        watcher.observe(b"\x1b[?12:25h");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Steady,
+            "a colon anywhere in mode 12's own parameter list refuses the entire dispatch \
+             (stream.zig's own csiDispatchFinal) - the prior Steady fact must survive"
+        );
+    }
+
+    #[test]
+    fn mode_12_colon_separated_reset_leaves_an_explicit_steady_request_unchanged() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2 q"); // establish Steady first
+        watcher.observe(b"\x1b[?12:25l");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Steady,
+            "a colon refuses mode 12's reset form too - the prior Steady fact must survive"
+        );
+    }
+
+    /// The amendment's own literal example. True as stated, but it does
+    /// not, on its own, discriminate the colon mechanism from
+    /// DECSCUSR's pre-existing "more than one parameter is invalid"
+    /// rule, which already refuses this input regardless of separator -
+    /// see the next test and the pair after it.
+    #[test]
+    fn a_colon_between_two_decscusr_params_dispatches_nothing() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1 q"); // establish Blinking first
+        watcher.observe(b"\x1b[2:3 q");
+        assert_eq!(watcher.current(), BlinkRequest::Blinking);
+    }
+
+    /// The amendment names this "a semicolon control... showing it
+    /// still dispatch[es]" over the same bytes with `;` in place of
+    /// `:`. Checked directly against the engine and found not to hold
+    /// for this specific pair: `stream.zig`'s own `'q'` arm refuses any
+    /// input with more than one parameter (`switch (input.params.len)
+    /// {0=>.., 1=>.., else => { log.warn(...); return; }}`) regardless
+    /// of which separator produced the two params, so `2;3 SP q`
+    /// dispatches nothing either - the same observable outcome as the
+    /// colon version, for an unrelated reason. Reported as a factual
+    /// correction, not built around silently: the pair below (a
+    /// trailing separator after a single parameter) is the one that
+    /// actually discriminates the colon mechanism for DECSCUSR.
+    #[test]
+    fn the_amendments_own_semicolon_control_does_not_actually_discriminate_for_decscusr() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1 q"); // establish Blinking first
+        watcher.observe(b"\x1b[2;3 q");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "2;3 SP q must also dispatch nothing - DECSCUSR already refuses more than one \
+             parameter regardless of separator, so this does not prove the colon mechanism \
+             on its own"
+        );
+    }
+
+    /// The pair that does discriminate: a single parameter (`2`) with a
+    /// *trailing* colon and nothing after it still sets `params_sep`'s
+    /// own bit (one separator was used, even though it closes an empty
+    /// second slot that is never finalised at the final byte) - the
+    /// refusal fires regardless, even though exactly one parameter
+    /// would otherwise be perfectly valid as DECSCUSR steady.
+    #[test]
+    fn a_trailing_colon_after_a_single_decscusr_param_dispatches_nothing() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1 q"); // establish Blinking first
+        watcher.observe(b"\x1b[2: q");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "a single parameter with a trailing colon must still be refused, not resolve as \
+             DECSCUSR steady"
+        );
+    }
+
+    /// The semicolon equivalent of the pair above: with no colon
+    /// anywhere, the same shape (one parameter, one trailing
+    /// separator, nothing after it) dispatches normally.
+    #[test]
+    fn the_semicolon_equivalent_of_the_trailing_separator_case_does_dispatch() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1 q"); // establish Blinking first
+        watcher.observe(b"\x1b[2; q");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Steady,
+            "with no colon anywhere, a single parameter with a trailing semicolon must still \
+             dispatch as DECSCUSR steady"
+        );
+    }
+
+    /// `0x7F` mid-CSI is `.ignore` - stay in state, no action
+    /// (`parse_table.zig`'s own `csi_param` row) - observably the same
+    /// "scanning continues undisturbed" outcome `0xA0..=0xFF` (group 3)
+    /// gets, but by a different table row, not a mirror of it: `0x7F`
+    /// has its own explicit row, `0xA0..=0xFF` has none at all and
+    /// falls to the table's generated default. `0x80` is the first byte
+    /// of group 1 - ends the CSI with no dispatch.
+    #[test]
+    fn byte_0x7f_mid_csi_is_ignored_while_0x80_aborts_with_no_dispatch() {
+        let mut ignored = CursorBlinkRequest::new();
+        ignored.observe(b"\x1b[2\x7f q");
+        assert_eq!(
+            ignored.current(),
+            BlinkRequest::Steady,
+            "0x7F must not disturb the scan - DECSCUSR steady must still dispatch"
+        );
+
+        let mut aborted = CursorBlinkRequest::new();
+        aborted.observe(b"\x1b[2\x80 q");
+        assert_eq!(
+            aborted.current(),
+            BlinkRequest::NoRequest,
+            "0x80 must abort the CSI - no dispatch, fact left at its starting baseline"
+        );
+    }
+
+    #[test]
+    fn byte_0x8f_and_0x90_both_abort_the_csi_without_dispatching() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x8f q");
+        assert_eq!(a.current(), BlinkRequest::NoRequest);
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x90 q");
+        assert_eq!(
+            b.current(),
+            BlinkRequest::NoRequest,
+            "0x90 lands in a DCS-skip state; the 'q' afterwards is swallowed as its payload, \
+             never dispatched"
+        );
+    }
+
+    #[test]
+    fn byte_0x90_and_0x91_both_abort_the_csi_without_dispatching() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x90 q");
+        assert_eq!(a.current(), BlinkRequest::NoRequest);
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x91 q");
+        assert_eq!(b.current(), BlinkRequest::NoRequest);
+    }
+
+    #[test]
+    fn byte_0x97_and_0x98_both_abort_the_csi_without_dispatching() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x97 q");
+        assert_eq!(a.current(), BlinkRequest::NoRequest);
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x98 q");
+        assert_eq!(
+            b.current(),
+            BlinkRequest::NoRequest,
+            "0x98 lands in an SOS-skip state; the 'q' afterwards is swallowed as its payload"
+        );
+    }
+
+    #[test]
+    fn byte_0x98_and_0x99_both_abort_the_csi_without_dispatching() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x98 q");
+        assert_eq!(a.current(), BlinkRequest::NoRequest);
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x99 q");
+        assert_eq!(b.current(), BlinkRequest::NoRequest);
+    }
+
+    /// The one pair in this boundary list that is genuinely
+    /// discriminating between the two sides: `0x9A` aborts to plain
+    /// `Ground`, where a bare `?12h` with no `ESC` of its own is inert
+    /// text; `0x9B` restarts a *fresh* CSI, which recognises `?12h`
+    /// immediately, with no `ESC` needed, because `0x9B` itself was the
+    /// introducer.
+    #[test]
+    fn byte_0x9a_aborts_to_ground_while_0x9b_restarts_a_fresh_csi() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x9a?12h");
+        assert_eq!(
+            a.current(),
+            BlinkRequest::NoRequest,
+            "0x9A aborts to ground; a bare ?12h with no ESC is inert text there"
+        );
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x9b?12h");
+        assert_eq!(
+            b.current(),
+            BlinkRequest::Blinking,
+            "0x9B restarts a fresh CSI; ?12h is recognised as mode 12 set with no ESC needed"
+        );
+    }
+
+    /// The mirror of the pair above, the other boundary the amendment
+    /// names.
+    #[test]
+    fn byte_0x9b_restarts_a_fresh_csi_while_0x9c_aborts_to_ground() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x9b?12h");
+        assert_eq!(a.current(), BlinkRequest::Blinking);
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x9c?12h");
+        assert_eq!(
+            b.current(),
+            BlinkRequest::NoRequest,
+            "0x9C aborts to plain ground; a bare ?12h with no ESC is inert text there"
+        );
+    }
+
+    #[test]
+    fn byte_0x9c_and_0x9d_both_abort_the_csi_without_dispatching() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x9c q");
+        assert_eq!(a.current(), BlinkRequest::NoRequest);
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\x9d q");
+        assert_eq!(
+            b.current(),
+            BlinkRequest::NoRequest,
+            "0x9D lands in an OSC-skip state; the 'q' afterwards is swallowed as its payload"
+        );
+    }
+
+    /// The other genuinely discriminating boundary: `0x9F` aborts into
+    /// an APC-skip state, swallowing the rest; `0xA0` has no row at all
+    /// and leaves scanning completely undisturbed, so a complete,
+    /// well-formed sequence straddling it still dispatches exactly as
+    /// if the byte had never been there (confirmed against the real
+    /// engine during review: `\x1b[2\xa0 q` dispatches DECSCUSR steady).
+    #[test]
+    fn byte_0x9f_aborts_while_0xa0_leaves_scanning_undisturbed() {
+        let mut a = CursorBlinkRequest::new();
+        a.observe(b"\x1b[2\x9f q");
+        assert_eq!(
+            a.current(),
+            BlinkRequest::NoRequest,
+            "0x9F aborts into an APC-skip state; the 'q' afterwards is swallowed as its payload"
+        );
+
+        let mut b = CursorBlinkRequest::new();
+        b.observe(b"\x1b[2\xa0 q");
+        assert_eq!(
+            b.current(),
+            BlinkRequest::Steady,
+            "0xA0 has no row in the real table at all; DECSCUSR steady must still dispatch \
+             exactly as if the byte had not been there"
+        );
+    }
+
+    // One input landing in each of the six redirected bytes' own
+    // successor state, named individually (the amendment's own
+    // wording), beyond the boundary pairs above. For five of the six -
+    // every one that lands in a string-skip state rather than
+    // restarting a CSI - this watcher's own public API (`observe`/
+    // `current`) cannot observably distinguish "correctly entered the
+    // matching string-skip state" from "incorrectly fell through to
+    // Ground or any other string variant": every one of Ground,
+    // String(Osc), String(Dcs), String(Sos), String(Pm) and String(Apc)
+    // treats an ordinary byte identically (payload, no effect on the
+    // fact), and all of them treat ESC/CAN/SUB identically too. Only
+    // `0x9B` (restarting a fresh CSI, which recognises bytes with no
+    // ESC needed) is genuinely distinguishable this way - its own test
+    // is the only one of the six that would actually fail if routed to
+    // Ground instead; the other five below were verified against the
+    // routing in `transition_csi` by reading, not by a test that can
+    // tell the difference, and the negative control for this group,
+    // below, confirms that in practice.
+
+    #[test]
+    fn byte_0x90_lands_in_a_dcs_skip_state_dispatch_is_refused() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x90 q");
+        assert_eq!(watcher.current(), BlinkRequest::NoRequest);
+    }
+
+    #[test]
+    fn byte_0x98_lands_in_an_sos_skip_state_dispatch_is_refused() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x98 q");
+        assert_eq!(watcher.current(), BlinkRequest::NoRequest);
+    }
+
+    #[test]
+    fn byte_0x9b_restarts_a_fresh_csi_and_the_old_sequence_never_dispatches() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x9b?12h");
+        assert_eq!(watcher.current(), BlinkRequest::Blinking);
+    }
+
+    #[test]
+    fn byte_0x9d_lands_in_an_osc_skip_state_dispatch_is_refused() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x9d q");
+        assert_eq!(watcher.current(), BlinkRequest::NoRequest);
+    }
+
+    #[test]
+    fn byte_0x9e_lands_in_a_pm_skip_state_dispatch_is_refused() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x9e q");
+        assert_eq!(watcher.current(), BlinkRequest::NoRequest);
+    }
+
+    #[test]
+    fn byte_0x9f_lands_in_an_apc_skip_state_dispatch_is_refused() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2\x9f q");
+        assert_eq!(watcher.current(), BlinkRequest::NoRequest);
+    }
+
+    /// `0x9B` restarts with `CsiState::default()`, the same
+    /// constructor `ESC [` uses - the abandoned sequence's own
+    /// `saw_colon_separator` (and everything else) must not survive
+    /// into the fresh one. `?12:` (an unfinished, colon-tainted mode-12
+    /// sequence) is abandoned by `0x9B`; the fresh `?12h` that follows
+    /// has no colon of its own at all and must dispatch normally.
+    #[test]
+    fn a_fresh_csi_restarted_by_0x9b_does_not_inherit_the_abandoned_ones_colon_flag() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[?12:\x9b?12h");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::Blinking,
+            "the fresh CSI started by 0x9B must not inherit the abandoned sequence's own \
+             colon flag"
         );
     }
 }

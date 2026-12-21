@@ -16,6 +16,7 @@ mod client;
 pub mod clock;
 mod ime;
 mod keys;
+mod layout;
 mod metrics;
 mod model;
 mod mouse;

@@ -443,10 +443,10 @@ impl CursorBlinkRequest {
     /// this one step, straight back to `ScanState::Ground`: `self.fact`
     /// cannot have changed ([`final_byte_may_dispatch`]'s own doc), and
     /// every other field of the `CsiState` built so far is discarded
-    /// with it, since none of it was ever consulted. In every other case
-    /// - a final [`final_byte_may_dispatch`] returns `true` for, any
-    /// other byte at all, or the buffer ending before any byte left the
-    /// range - this step consumes nothing at all, and falls back to
+    /// with it, since none of it was ever consulted. In every other
+    /// case (a final [`final_byte_may_dispatch`] returns `true` for,
+    /// any other byte at all, or the buffer ending before any byte left
+    /// the range) this step consumes nothing at all, and falls back to
     /// stepping just the one byte the lookahead started comparing from
     /// through `observe_byte`, the unmodified per-byte machine, exactly
     /// as it already runs today; a `CsiState` carried in from an earlier
@@ -1873,14 +1873,14 @@ mod tests {
     /// Part 4's own all-finals sweep: each of the 1134 combinations
     /// above, planted at every offset `0..=16` relative to the
     /// eight-byte word `find_byte` scans in, inside a deterministic,
-    /// seeded run of filler, fed whole and split at every byte boundary
-    /// - the fast path and the byte-at-a-time reference must agree on
-    /// every one, on both the recorded fact and the internal scan
-    /// state (`assert_fast_path_agrees_with_the_reference`'s own doc).
-    /// This is the mechanical guard `final_byte_may_dispatch`'s own doc
-    /// names: if `CsiState::resolve` ever gains a fifth dispatching
-    /// arm this sweep does not also know about, some final byte in
-    /// this range disagrees.
+    /// seeded run of filler, fed whole and split at every byte
+    /// boundary. The fast path and the byte-at-a-time reference must
+    /// agree on every one, on both the recorded fact and the internal
+    /// scan state (`assert_fast_path_agrees_with_the_reference`'s own
+    /// doc). This is the mechanical guard `final_byte_may_dispatch`'s
+    /// own doc names: if `CsiState::resolve` ever gains a fifth
+    /// dispatching arm this sweep does not also know about, some final
+    /// byte in this range disagrees.
     #[test]
     fn the_fast_path_agrees_with_the_reference_over_every_csi_final_byte_and_shape() {
         let mut rng = Lcg::new(0xFEED_C0DE_1234_5678);

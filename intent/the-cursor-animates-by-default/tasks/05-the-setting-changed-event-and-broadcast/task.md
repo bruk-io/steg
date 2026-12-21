@@ -177,7 +177,7 @@ genuinely does fail; and a stronger control, removing the one call to
 half, and both §7 and "Done when" above now name it.
 
 **A repeated or unchanged value still broadcasts - recorded for task 06.**
-`emit_setting_changed_event` (`crates/server/src/runtime/events.rs:299-316`) reads the
+`emit_setting_changed_event` (`crates/server/src/runtime/events.rs:299-320`) reads the
 setting's resulting value from `state.settings.value_of` after dispatch and broadcasts it
 unconditionally, with no comparison against the value before the request - confirmed by
 reading the function, not only by the reviewer's own scratch test of a `setting.set` to the

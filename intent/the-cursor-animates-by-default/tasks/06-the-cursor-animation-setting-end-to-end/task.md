@@ -166,11 +166,12 @@ event and broadcast mechanism already exist and are already proven against `appe
 - `resolved_cursor_animation_enabled` exists, is tested without a window (the `Some`/`Some`/
   `None` cases above), and `AppWindow::cursor_animation_enabled` updates from it on every
   matching `ClientEvent::Setting`, feeding `paint_cursor`'s gate.
-- A test (amended 2026-12-21, see below) confirms `handle_client_event`'s `ClientEvent::
-  Setting` arm gives the same result whether the same `("cursor-animation", value)` event
-  arrives once or twice, or carries the value `cursor_animation_enabled` already holds -
-  `cursor_animation_enabled` and the gate it feeds are unchanged from a single delivery
-  either way.
+- A test of `resolved_cursor_animation_enabled` (amended 2026-12-21, see below), window-free
+  like the `Some`/`Some`/`None` cases above, confirms applying it twice for the same
+  `("cursor-animation", value)` - or once more for the value `cursor_animation_enabled`
+  already holds - resolves to the same `bool` as applying it once: the value this task's own
+  §5 feeds into `cursor_animation_enabled` on every matching `ClientEvent::Setting` is
+  unchanged by a repeat.
 - R2, R3 and R4's proof, listed above, all exist and pass, with every negative control run,
   shown to fail, reverted, and posted.
 - The pull request names whichever state of `terminal_element.rs`/`window.rs`
@@ -194,8 +195,10 @@ against the value before the request - a `setting.set` to the value already stor
 broadcasts. §4-§5 above's `ClientEvent::Setting` arm and `resolved_cursor_animation_enabled`
 must give the same result whether the same event arrives once or twice, or carries the value
 `cursor_animation_enabled` already holds, not only whether it changes anything: nothing here
-may assume a change happened just because the event arrived. A test for this is added to
-"Done when" above.
+may assume a change happened just because the event arrived. The test for this, added to
+"Done when" above, is of `resolved_cursor_animation_enabled` itself, window-free - §5's own
+reasoning for why `handle_client_event` cannot be the thing a window-free test calls still
+holds and is not reopened here.
 
 **Checked, not assumed: this task's own proof does not prescribe task 05's §7 control.** §2's
 negative control drops `animation_enabled` from `cursor_paint_plan`'s own gate; §6 R2's

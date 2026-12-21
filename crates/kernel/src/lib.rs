@@ -41,7 +41,7 @@ pub use pane::{CommandEnded, CommandOutputStarted, Pane};
 pub use session::{Session, TabClosed};
 pub use setting::Settings;
 pub use tab::{DirectionalFocus, PaneClosed, Tab};
-pub use target::{Candidate, pane_target_supplies, tab_target_supplies_session};
+pub use target::Candidate;
 pub use terminal::{CommandMark, Terminal};
 pub use tree::{ClosedPane, ExitOutcome, FocusMove, Focused, MovedPane, SizeChanged, Tree};
 

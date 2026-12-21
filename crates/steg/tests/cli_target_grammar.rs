@@ -211,3 +211,71 @@ fn a_sigil_marked_target_survives_bash_and_zsh_as_a_literal_unquoted_argument() 
         "neither bash nor zsh was found on PATH - this test proved nothing"
     );
 }
+
+/// Review of this task's own pull request: a scope-free target (the `@`
+/// sigil, or a bare pane name, R6) must resolve from a shell outside any
+/// pane - no `STEG_SESSION`/`STEG_TAB`/`STEG_PANE` at all, the commonest
+/// way a person or a script actually runs these commands. `run_steg`
+/// (above) already `env_clear()`s every call in this file, so none of
+/// them ever had those three variables set - this test names that
+/// explicitly, through the real binary and a real server, rather than
+/// leaving it implicit.
+#[test]
+fn a_scope_free_target_resolves_through_the_real_cli_with_no_context_variables_set() {
+    let (_socket_dir, socket) = scoped_socket_path("target-grammar-no-ctx.sock");
+    let _server_guard = ServerAtSocket(socket.clone());
+
+    let created = run_steg(&["session", "new", "--json"], &socket);
+    assert_eq!(
+        created.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let session_id = json_field(&created, "id").expect("session.new carries an id");
+
+    let tabs = run_steg(&["tab", "list", &session_id, "--json"], &socket);
+    let tab_id = json_array(&tabs)[0]["id"]
+        .as_str()
+        .expect("the first tab has an id")
+        .to_owned();
+
+    let panes = run_steg(
+        &["pane", "list", &format!("{session_id}:{tab_id}"), "--json"],
+        &socket,
+    );
+    let pane_id = json_array(&panes)[0]["id"]
+        .as_str()
+        .expect("the first pane has an id")
+        .to_owned();
+
+    // A bare marked pane id, with no session or tab part at all - every
+    // call in this test (including the two above) already runs with no
+    // `STEG_*` context variables set (`run_steg`'s own `env_clear()`).
+    let pane_hex = u64::from_str_radix(&pane_id, 16).expect("a pane id is hexadecimal");
+    let sigil_target = format!("@{pane_hex:x}");
+    let shown = run_steg(&["pane", "show", &sigil_target, "--json"], &socket);
+    assert_eq!(
+        shown.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert_eq!(json_field(&shown, "id").as_deref(), Some(pane_id.as_str()));
+
+    // A bare position, with no `.` or `:` at all, still needs a tab -
+    // there is no scope-free fallback for a position (R2) - refused with
+    // the same missing-context message a connection with no context
+    // always gets for a part it has no default for.
+    let position_attempt = run_steg(&["pane", "show", "1", "--json"], &socket);
+    assert_ne!(
+        position_attempt.status.code(),
+        Some(0),
+        "a bare position with no tab context should fail, not succeed"
+    );
+    assert!(
+        String::from_utf8_lossy(&position_attempt.stderr).contains("has no tab"),
+        "stderr should name the missing tab: {}",
+        String::from_utf8_lossy(&position_attempt.stderr)
+    );
+}

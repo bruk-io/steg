@@ -403,7 +403,7 @@ impl Tree {
         if path.contains('/') {
             self.resolve_tab_path_old(path, default_session)
         } else {
-            self.resolve_tab_path_new(path, default_session)
+            self.resolve_tab_path_new(path, Some(default_session))
         }
     }
 
@@ -426,7 +426,7 @@ impl Tree {
         if path.contains('/') {
             self.resolve_pane_path_old(path, default_session, default_tab)
         } else {
-            self.resolve_pane_path_new(path, default_session, default_tab)
+            self.resolve_pane_path_new(path, Some(default_session), Some(default_tab))
         }
     }
 
@@ -509,8 +509,7 @@ impl Tree {
 
     /// The tmux-style grammar's own `resolve_tab_path`
     /// (`names-for-panes-nobody-named` R1, R2): `[session:]tab`, split by
-    /// [`split_tab_new`] - the one place this splitting is written (see
-    /// also [`tab_target_supplies_session`], built from the same split).
+    /// [`split_tab_new`] - the one place this splitting is written.
     ///
     /// A sigil-marked tab part (R3) with no session part given at all is
     /// scope-free, searched by raw id across [`Tree::all_tabs`], ignoring
@@ -520,17 +519,27 @@ impl Tree {
     /// the whole tree (decision 1, 2026-12-21: a sigil behind an explicit
     /// prefix resolves within it, never alongside it).
     ///
+    /// `default_session` is `None` exactly when the caller's own context
+    /// has no session to fall back on (review of this task's own pull
+    /// request: a connection with no context at all must still resolve a
+    /// scope-free target - a bare sigil above, or R6's own name fallback
+    /// in [`Tree::resolve_pane_path_new`] - so the decision of whether a
+    /// default is actually *needed* has to be made here, by the kernel,
+    /// after every scope-free alternative has already been tried, never
+    /// pre-empted by a caller before this is even asked).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidTargetPath`] if the tab part is empty, or
-    /// contains `:` or `.`; [`Error::SessionNotFound`] if an explicit
-    /// session part, or `default_session`, names no session in the tree;
-    /// or whatever the tab part's own match (by id, by sigil, or against
-    /// that session's own tabs) returns.
-    pub(crate) fn resolve_tab_path_new(
+    /// contains `:` or `.`; [`Error::IncompleteTarget`] if a session part
+    /// was left out and `default_session` is `None`; [`Error::
+    /// SessionNotFound`] if an explicit session part, or `default_session`,
+    /// names no session in the tree; or whatever the tab part's own match
+    /// (by id, by sigil, or against that session's own tabs) returns.
+    pub fn resolve_tab_path_new(
         &self,
         path: &str,
-        default_session: SessionId,
+        default_session: Option<SessionId>,
     ) -> Result<TabId, Error> {
         let (session_part, tab_part) = split_tab_new(path)?;
 
@@ -542,7 +551,10 @@ impl Tree {
 
         let session_id = match session_part {
             Some(part) => self.resolve_session(part)?,
-            None => default_session,
+            None => default_session.ok_or_else(|| Error::IncompleteTarget {
+                part: path.to_string(),
+                needs: "session",
+            })?,
         };
         let session = self
             .session(session_id)
@@ -563,30 +575,49 @@ impl Tree {
     /// 2026-12-21, as above).
     ///
     /// For an unmarked pane part, when the ordinary, tab-scoped attempt
-    /// answers `NotFound`, this retries once against [`Tree::
-    /// resolve_pane_by_name_anywhere`] (R6) - but only under the exact
+    /// can be tried and answers `NotFound`, or cannot even be tried at
+    /// all (no tab to scope to), this reaches for [`Tree::
+    /// resolve_pane_by_name_anywhere`] (R6) instead - under the exact
     /// same "no prefix given at all" condition the sigil above uses (a
     /// bare pane part, or one with only an empty leading `.`), and only
     /// when the part is not all-ASCII-digits (a numeric position miss
     /// never searches the whole server - no real name is ever all-digit,
-    /// so this never blocks a legitimate lookup). On the fallback's own
-    /// failure, the *original* tab-scoped `NotFound` is returned, not a
-    /// new one with the fallback's own (always empty) candidates -
-    /// decision 2, 2026-12-21: the candidate list stays scoped.
+    /// so this never blocks a legitimate lookup). When the scoped attempt
+    /// *was* tried and also failed, R6's own fallback failing too returns
+    /// that *original* tab-scoped `NotFound`, not a new one with the
+    /// fallback's own (always empty) candidates - decision 2, 2026-12-21:
+    /// the candidate list stays scoped.
+    ///
+    /// `default_session`/`default_tab` are each `None` exactly when the
+    /// caller's own context has nothing to fall back on for that level -
+    /// see [`Tree::resolve_tab_path_new`]'s own doc for why that decision
+    /// belongs here: a connection with no context at all must still
+    /// resolve a scope-free sigil or a bare name (R6), which need no
+    /// default at all, so refusing before even trying either would be
+    /// wrong. Only once neither a sigil nor R6's fallback applies, or
+    /// both have already been tried and failed, does a genuinely missing
+    /// default turn into [`Error::IncompleteTarget`] - naming `"tab"`
+    /// whenever the pane part's own tab was left out (the ordinary match
+    /// and R6's own fallback both need a tab to search within or scope
+    /// to, in that order; a missing session is only ever the *reason* a
+    /// tab could not be found, never named ahead of it), or `"session"`
+    /// when an explicit tab part was given but the session it lives in
+    /// was not.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidTargetPath`] if the pane part is empty or
     /// contains `:` or `.`, or if an explicit tab part contains `:`;
-    /// [`Error::SessionNotFound`] or [`Error::TabNotFound`] if an explicit
-    /// part, or a default, names nothing in the tree; or whatever the
-    /// pane part's own match (by id, by sigil, against that tab's own
-    /// panes, or R6's own whole-server name fallback) returns.
-    pub(crate) fn resolve_pane_path_new(
+    /// [`Error::IncompleteTarget`] as described above; [`Error::
+    /// SessionNotFound`] or [`Error::TabNotFound`] if an explicit part
+    /// names nothing in the tree; or whatever the pane part's own match
+    /// (by id, by sigil, against that tab's own panes, or R6's own
+    /// whole-server name fallback) returns.
+    pub fn resolve_pane_path_new(
         &self,
         path: &str,
-        default_session: SessionId,
-        default_tab: TabId,
+        default_session: Option<SessionId>,
+        default_tab: Option<TabId>,
     ) -> Result<PaneId, Error> {
         let (session_part, tab_part, pane_part) = split_pane_new(path)?;
         // R3 and R6 share this exact condition: "nothing at all before
@@ -600,37 +631,63 @@ impl Tree {
             return pane_by_id(self.all_panes(), hex);
         }
 
-        let session_id = match session_part {
-            Some(part) => self.resolve_session(part)?,
-            None => default_session,
-        };
-        let session = self
-            .session(session_id)
-            .ok_or(Error::SessionNotFound(session_id))?;
-
-        let tab_id = match tab_part {
-            Some(part) => resolve_tab_within(session, part)?,
-            None => default_tab,
-        };
-        let tab = session.tab(tab_id).ok_or(Error::TabNotFound(tab_id))?;
-
-        if let Some(hex) = pane_part.strip_prefix('@') {
-            return pane_by_id(tab.panes(), hex);
-        }
-
-        let scoped = to_result(
-            pane_part,
-            resolve_new(pane_part, tab.panes(), Pane::id, |pane| {
-                Some(Pane::name(pane))
-            }),
-        );
-
         let eligible_for_r6_fallback =
             no_prefix_at_all && !pane_part.chars().all(|c| c.is_ascii_digit());
-        if eligible_for_r6_fallback && matches!(scoped, Err(Error::TargetNotFound { .. })) {
-            return self.resolve_pane_by_name_anywhere(pane_part).or(scoped);
+
+        // Resolve as much of a scope as an explicit part, or the
+        // connection's own context, actually gives - `None` below means
+        // "nothing to scope with," not "refused"; an explicit part that
+        // fails to resolve still propagates its own real error (`?`)
+        // rather than being folded into "no scope."
+        let session_id = match session_part {
+            Some(part) => Some(self.resolve_session(part)?),
+            None => default_session,
+        };
+        let tab = match session_id {
+            None => None,
+            Some(session_id) => {
+                let session = self
+                    .session(session_id)
+                    .ok_or(Error::SessionNotFound(session_id))?;
+                let tab_id = match tab_part {
+                    Some(part) => Some(resolve_tab_within(session, part)?),
+                    None => default_tab,
+                };
+                match tab_id {
+                    None => None,
+                    Some(tab_id) => Some(session.tab(tab_id).ok_or(Error::TabNotFound(tab_id))?),
+                }
+            }
+        };
+
+        if let Some(hex) = pane_part.strip_prefix('@') {
+            return match tab {
+                Some(tab) => pane_by_id(tab.panes(), hex),
+                None => Err(incomplete_pane_target(path, tab_part)),
+            };
         }
-        scoped
+
+        if let Some(tab) = tab {
+            let scoped = to_result(
+                pane_part,
+                resolve_new(pane_part, tab.panes(), Pane::id, |pane| {
+                    Some(Pane::name(pane))
+                }),
+            );
+            return if eligible_for_r6_fallback
+                && matches!(scoped, Err(Error::TargetNotFound { .. }))
+            {
+                self.resolve_pane_by_name_anywhere(pane_part).or(scoped)
+            } else {
+                scoped
+            };
+        }
+
+        if eligible_for_r6_fallback {
+            return self.resolve_pane_by_name_anywhere(pane_part);
+        }
+
+        Err(incomplete_pane_target(path, tab_part))
     }
 
     /// Finds a pane by its current name (`names-for-panes-nobody-named`
@@ -681,9 +738,8 @@ impl Tree {
 /// tab part (`names-for-panes-nobody-named` R1: `[session:]tab`), with the
 /// empty-leading-separator normalisation (a bare leading `:` is the same
 /// as no `:` at all) applied once, here - the one place this splitting is
-/// written, so [`Tree::resolve_tab_path_new`] and
-/// [`tab_target_supplies_session`] (decision 5(b), 2026-12-21) cannot
-/// disagree about what a given string supplies.
+/// written, so [`Tree::resolve_tab_path_new`] is the one place the
+/// decision of whether a session default is actually needed is made too.
 ///
 /// # Errors
 ///
@@ -713,8 +769,9 @@ fn split_tab_new(part: &str) -> Result<(Option<&str>, &str), Error> {
 /// the first `:` first, then splits what follows that on the first `.`,
 /// exactly as the task's own text states, with the same empty-leading-
 /// separator normalisation [`split_tab_new`] gives. The one place this
-/// splitting is written, so [`Tree::resolve_pane_path_new`] and
-/// [`pane_target_supplies`] (decision 5(b), 2026-12-21) cannot disagree.
+/// splitting is written, so [`Tree::resolve_pane_path_new`] is the one
+/// place the decision of whether a session or a tab default is actually
+/// needed is made too.
 ///
 /// # Errors
 ///
@@ -752,37 +809,6 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
         return Err(Error::InvalidTargetPath(part.to_string()));
     }
     Ok((session, tab, pane))
-}
-
-/// Whether a new-grammar tab target supplies its own session part
-/// (`names-for-panes-nobody-named` R1) - the one fact `crates/server/src/
-/// dispatch/lookup.rs::resolve_tab_str` needs before deciding whether it
-/// must supply a `default_session` before calling the kernel at all,
-/// built from the exact same splitting [`Tree::resolve_tab_path_new`]
-/// itself uses ([`split_tab_new`]), so the two cannot disagree (decision
-/// 5(b), 2026-12-21 - replacing a server-side re-derivation of the same
-/// fact, which the plan's own first draft had accepted as a deliberate
-/// duplication, following `segments_exactly`'s own precedent for the old
-/// grammar). A malformed target (which the kernel refuses outright,
-/// `Error::InvalidTargetPath`, regardless of any default given) answers
-/// `false` - harmless, since nothing reads this answer once the kernel
-/// call itself fails.
-#[must_use]
-pub fn tab_target_supplies_session(part: &str) -> bool {
-    split_tab_new(part).is_ok_and(|(session, _)| session.is_some())
-}
-
-/// Whether a new-grammar pane target supplies its own session part, and
-/// its own tab part - `(session_given, tab_given)`, the same two facts
-/// [`Tree::resolve_pane_path_new`] itself branches on, built from
-/// [`split_pane_new`]. See [`tab_target_supplies_session`] for why this
-/// exists and how a malformed target answers.
-#[must_use]
-pub fn pane_target_supplies(part: &str) -> (bool, bool) {
-    match split_pane_new(part) {
-        Ok((session, tab, _)) => (session.is_some(), tab.is_some()),
-        Err(_) => (false, false),
-    }
 }
 
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no
@@ -860,6 +886,21 @@ fn resolve_tab_within(session: &Session, part: &str) -> Result<TabId, Error> {
     to_result(part, resolve_new(part, session.tabs(), Tab::id, Tab::label))
 }
 
+/// Builds [`Error::IncompleteTarget`] for [`Tree::resolve_pane_path_new`]'s
+/// own two "nothing left to try" exits (review of this task's own pull
+/// request): naming `"tab"` whenever the pane part's own tab was left
+/// out - the ordinary match and R6's own fallback both need a tab to
+/// search within or scope to, so a missing tab is what actually blocks
+/// either of them, and a missing session is only ever the *reason* a tab
+/// could not be resolved, never named ahead of it - or `"session"` when
+/// an explicit tab part was given but the session it lives in was not.
+fn incomplete_pane_target(path: &str, tab_part: Option<&str>) -> Error {
+    Error::IncompleteTarget {
+        part: path.to_string(),
+        needs: if tab_part.is_none() { "tab" } else { "session" },
+    }
+}
+
 impl Session {
     /// Resolves a tab from its own part of a target, among this
     /// session's tabs (doc-15 R10).
@@ -888,10 +929,7 @@ impl Tab {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Resolution, pane_target_supplies, resolve_new, resolve_old, split_path_old,
-        tab_target_supplies_session,
-    };
+    use super::{Resolution, resolve_new, resolve_old, split_path_old};
     use crate::error::Error;
     use crate::tree::Tree;
     use std::fmt;
@@ -1927,65 +1965,199 @@ mod tests {
         }
     }
 
-    // --- decision 5(b), 2026-12-21: the server asks the kernel ----------
-    //
-    // `tab_target_supplies_session`/`pane_target_supplies` and the full
-    // resolver cannot disagree *by construction* - both are built from
-    // `split_tab_new`/`split_pane_new`. What is actually worth proving is
-    // that these two public functions' own answers match this task's own
-    // grammar table, row by row - a typo in the split logic would show
-    // up here as a wrong boolean, the same way it would show up as a
-    // wrong id through the resolver itself.
+    // --- a connection with no context at all (review of this task's own
+    // pull request: R3 and R6 must not be refused before the kernel is
+    // even asked, since a scope-free sigil or a bare name needs no
+    // session or tab from context at all) -------------------------------
 
     #[test]
-    fn tab_target_supplies_session_matches_every_row_of_the_grammar_table() {
-        for (part, session_given) in [
-            ("logs", false),
-            ("2", false),
-            (":2", false), // an empty leading `:` is "no session given"
-            ("work:logs", true),
-            ("@1a2b", false),
-            ("work:@1a2b", true),
-        ] {
-            assert_eq!(
-                tab_target_supplies_session(part),
-                session_given,
-                "part {part:?}"
-            );
+    fn a_sigil_marked_pane_with_no_prefix_resolves_with_no_context_at_all() {
+        let mut tree = Tree::new();
+        let _work = tree.new_session(Some("work".to_string())).unwrap();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+        let play_pane = tree.session(play).unwrap().tab(play_tab).unwrap().panes()[0].id();
+
+        let sigil = format!("@{:x}", play_pane.into_raw());
+
+        assert_eq!(
+            tree.resolve_pane_path_new(&sigil, None, None).unwrap(),
+            play_pane
+        );
+    }
+
+    #[test]
+    fn a_sigil_marked_tab_with_no_prefix_resolves_with_no_context_at_all() {
+        let mut tree = Tree::new();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+
+        let sigil = format!("@{:x}", play_tab.into_raw());
+
+        assert_eq!(tree.resolve_tab_path_new(&sigil, None).unwrap(), play_tab);
+    }
+
+    #[test]
+    fn a_bare_pane_name_resolves_with_no_context_at_all() {
+        let mut tree = Tree::new();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+        let pane = tree.session(play).unwrap().tab(play_tab).unwrap().panes()[0].id();
+        tree.set_pane_label(pane, Some("quirky-hopper".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.resolve_pane_path_new("quirky-hopper", None, None)
+                .unwrap(),
+            pane
+        );
+    }
+
+    #[test]
+    fn a_bare_name_that_matches_nothing_is_not_found_not_incomplete_even_with_no_context() {
+        let tree = Tree::new();
+
+        match tree.resolve_pane_path_new("nonsense", None, None) {
+            Err(Error::TargetNotFound { .. }) => {}
+            other => panic!("expected TargetNotFound (not IncompleteTarget), got {other:?}"),
         }
     }
 
     #[test]
-    fn pane_target_supplies_matches_every_row_of_the_grammar_table() {
-        for (part, session_given, tab_given) in [
-            ("quirky-hopper", false, false),
-            ("2", false, false),
-            (".2", false, false), // an empty leading `.` is "no tab given"
-            ("2.1", false, true),
-            ("1:2.1", true, true),
-            ("work:logs.quirky-hopper", true, true),
-            ("work:quirky-hopper", true, false), // no `.` at all: no tab part
-            ("@1a2b", false, false),
-            ("work:@1a2b", true, false),
-            ("work:2.@1a2b", true, true),
-        ] {
-            assert_eq!(
-                pane_target_supplies(part),
-                (session_given, tab_given),
-                "part {part:?}"
-            );
+    fn a_bare_position_still_needs_a_tab_with_no_context_at_all() {
+        // Unlike a name, a position has no whole-server fallback (R6 is
+        // never tried for an all-digit part) - this one genuinely has
+        // nothing left to try once there is no tab to scope it to.
+        let tree = Tree::new();
+
+        match tree.resolve_pane_path_new("2", None, None) {
+            Err(Error::IncompleteTarget { part, needs }) => {
+                assert_eq!(part, "2");
+                assert_eq!(needs, "tab");
+            }
+            other => panic!("expected IncompleteTarget naming \"tab\", got {other:?}"),
         }
     }
 
     #[test]
-    fn a_malformed_target_supplies_neither_part_rather_than_panicking() {
-        // The kernel refuses these outright (`InvalidTargetPath`)
-        // regardless of what default either function's answer would have
-        // led a caller to supply - `false` is this plan's own documented,
-        // harmless answer for a target neither function need ever
-        // actually decide anything from.
-        assert!(!tab_target_supplies_session("work:"));
-        assert_eq!(pane_target_supplies("."), (false, false));
-        assert_eq!(pane_target_supplies("work:2:3.1"), (false, false));
+    fn an_explicit_tab_part_with_no_session_in_context_needs_a_session() {
+        // The reverse case: a tab *was* given, so there is nothing left
+        // unresolved about which tab to search - only which session it
+        // lives in.
+        let tree = Tree::new();
+
+        match tree.resolve_pane_path_new("2.1", None, None) {
+            Err(Error::IncompleteTarget { part, needs }) => {
+                assert_eq!(part, "2.1");
+                assert_eq!(needs, "session");
+            }
+            other => panic!("expected IncompleteTarget naming \"session\", got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bare_tab_name_still_needs_a_session_with_no_context_at_all() {
+        // Tabs have no R6-equivalent fallback (Q6: generated names are
+        // panes only) - an ordinary tab name always needs a session.
+        let tree = Tree::new();
+
+        match tree.resolve_tab_path_new("logs", None) {
+            Err(Error::IncompleteTarget { part, needs }) => {
+                assert_eq!(part, "logs");
+                assert_eq!(needs, "session");
+            }
+            other => panic!("expected IncompleteTarget naming \"session\", got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_target_reaches_invalid_target_path_regardless_of_context() {
+        // `a::b` - the pane part ends up containing a `:` - must refuse
+        // as `InvalidTargetPath` before any context decision is even
+        // reached, with no context and with a real one alike.
+        let mut tree = Tree::new();
+        let work = tree.new_session(None).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+
+        assert_eq!(
+            tree.resolve_pane_path_new("a::b", None, None),
+            Err(Error::InvalidTargetPath("a::b".to_string()))
+        );
+        assert_eq!(
+            tree.resolve_pane_path_new("a::b", Some(work), Some(work_tab)),
+            Err(Error::InvalidTargetPath("a::b".to_string()))
+        );
+    }
+
+    #[test]
+    fn every_context_optional_case_behaves_as_before_when_context_is_present() {
+        // The regression this whole change must not break: every one of
+        // the no-context cases above still resolves, or still fails the
+        // same way, once a real session and tab are given instead of
+        // `None` - `Tree::resolve_pane_path`/`resolve_tab_path` (the
+        // concrete-`SessionId`/`TabId` convenience wrapper every other
+        // test in this module already uses) wrap theirs in `Some` before
+        // calling straight through to these same functions.
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let pane = tree.session(work).unwrap().tab(work_tab).unwrap().panes()[0].id();
+
+        assert_eq!(tree.resolve_pane_path("1", work, work_tab).unwrap(), pane);
+        match tree.resolve_pane_path("nonsense", work, work_tab) {
+            Err(Error::TargetNotFound { part, candidates }) => {
+                assert_eq!(part, "nonsense");
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].id, pane.to_string());
+            }
+            other => panic!("expected TargetNotFound, got {other:?}"),
+        }
+    }
+
+    // --- resolve_pane_by_name_anywhere's own Ambiguous branch (review of
+    // this task's own pull request) --------------------------------------
+
+    #[test]
+    fn resolve_pane_by_name_anywhere_answers_ambiguous_if_the_uniqueness_guarantee_is_ever_broken()
+    {
+        // R4/R7's own uniqueness guarantee should make two panes sharing
+        // a current name unreachable in practice - forced here directly,
+        // bypassing both the mint and the label-collision check (neither
+        // of which this function itself enforces), to prove the
+        // `Ambiguous` arm answers correctly rather than guessing if that
+        // guarantee is ever actually broken.
+        let mut tree = Tree::new();
+        let work = tree.new_session(None).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let first = tree.session(work).unwrap().tab(work_tab).unwrap().panes()[0].id();
+        let second = tree
+            .split_pane(
+                first,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(work_tab)
+            .unwrap()
+            .pane_mut(first)
+            .unwrap()
+            .set_generated_name("quirky-hopper".to_string());
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(work_tab)
+            .unwrap()
+            .pane_mut(second)
+            .unwrap()
+            .set_generated_name("quirky-hopper".to_string());
+
+        match tree.resolve_pane_by_name_anywhere("quirky-hopper") {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "quirky-hopper");
+                assert_eq!(candidates.len(), 2);
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
     }
 }

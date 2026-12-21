@@ -300,7 +300,11 @@ pub(super) fn emit_setting_changed_event(state: &State, request: &Request) {
     if !matches!(request.method.as_str(), "setting.set" | "setting.unset") {
         return;
     }
-    let Some(name) = request.params.get("target").and_then(serde_json::Value::as_str) else {
+    let Some(name) = request
+        .params
+        .get("target")
+        .and_then(serde_json::Value::as_str)
+    else {
         return;
     };
     let Ok(value) = state.settings.value_of(name) else {

@@ -38,10 +38,11 @@ unrelated grammar change (below); this task takes only the former.
   expected to use for its own, separate mid-scenario step (see "Not R11," below). `Scenario::load`
   gains the block converting `raw.setup` into `Vec<SetupCall>`: each `RawSetupCall`'s `params`
   (a `toml::Table`) converts to a `serde_json::Value` via `serde_json::to_value(toml::Value::
-  Table(...))`, and the result is asserted to be `Value::Object` - panicking, naming the scenario's
-  path and the call's own method, if the conversion fails or the params are not a table (both
-  panics are already drafted on pull request 220's branch and can be taken as written - they
-  already name the right things).
+  Table(...))`, infallibly - a `toml::Table` always serialises as a map, never anything else, so
+  this conversion step carries no `Value::Object` assertion and no panic of its own kind (Amended
+  2026-12-21, point 1: pull request 220's branch drafted two panics here, and both are
+  unreachable; neither is carried over). What this step does check, in the same pass, is each
+  call's own params for a value the wire can't carry faithfully (Amended 2026-12-21, point 2).
 - **`crates/app/examples/capture_scenario/main.rs`:** after `tab_target` is resolved
   (`format!("{session_id}:{tab_id}")`, `main.rs`'s existing code, unchanged by this task) and
   before `verify_pane_running_the_scenario`/the single `pane.attach` call that follows it, insert:
@@ -133,20 +134,39 @@ shape its 17 existing `RawStep` tests already use):**
   flatten
   field by design, since a call's own parameters are open-ended, not a fixed, named set the way
   `RawStep`'s own eight variants are.
-- A `[[setup]]` table whose `params` do not convert to a flat JSON object (for instance `call`
-  given a non-string value, or a parameter itself spelled as a deeply nested shape the API never
-  takes) fails to load with the panic `Scenario::load`'s own conversion step already gives, naming
-  the scenario's path and the call's own method - not a silent default or a wrong-shaped `SetupCall`
-  reaching `main.rs`.
-- Each of the two refusals above gets its own negative control, in the same test module: with the
-  required `call` field in `RawSetupCall` made optional by a scratch edit, the "no `call` key"
-  test then wrongly passes (parses to some default instead of refusing) - posted, then reverted;
-  with the `Value::Object` assertion in `Scenario::load`'s own conversion step removed by a scratch
-  edit, the "params do not convert" test either wrongly passes or panics for an unrelated reason -
-  posted, then reverted. Pull request 220's own review (finding 4) found a different test's
-  control failing by the wrong route, passing for a reason that had nothing to do with the
-  mechanism it claimed to prove - these two controls are watched for exactly that failure mode,
-  not only for "does it fail."
+- **Withdrawn (Amended 2026-12-21, point 1):** the draft's "params do not convert to a flat JSON
+  object" test, and the negative control it would have had, are gone - the branch both tested is
+  unreachable (`RawSetupCall.params: toml::Table` guarantees a table before conversion ever runs,
+  and a table always serialises as a map); no test under that name is written, and none under
+  another name is written to pass by a different route to the same claim.
+- **Added in its place (Amended 2026-12-21, point 2):** a `[[setup]]` table whose params carry a
+  non-finite float (`NaN`, `+inf`, `-inf`) is refused at load time, naming the scenario's own path,
+  the call's own method, the value's own key path, and that it is a non-finite float - not
+  silently converted to JSON `null`. A table whose params carry a TOML datetime is refused the
+  same way, naming the kind as a datetime - not silently converted to an object keyed on the
+  `toml_datetime` crate's own private marker field. A table whose params carry an infinity nested
+  inside an array inside a table is refused the same way, naming that nested key path (for
+  instance `args.1` for the second element of an `args` array). An ordinary value of each kind
+  this format must still carry - a string, an integer, a finite float, a boolean, an array of
+  strings, a nested table - loads without refusal, converting to the exact JSON
+  `serde_json::to_value` already gives it today, the same shape that reaches `main.rs`'s `call()`
+  helper unchanged - this is the positive case the refusals above are checked against, so a walk
+  that refuses too eagerly is caught here too, not only a walk that refuses too little. What a
+  64-bit integer at its own extremes (`i64::MIN`, `i64::MAX`) does is stated, not merely tested:
+  `serde_json::to_value` carries any `i64` through as the same integer with no loss, so neither
+  extreme is refused - recorded here so a later reader does not wonder whether it was missed;
+  this one needs no negative control, having no refusal to prove.
+- Each refusal test above (the no-`call`-key test kept from the draft, and the three new non-
+  finite-float/datetime/nested-infinity refusals) gets its own negative control, in the same test
+  module, watched for the failure mode pull request 220's own review (finding 4) found - a control
+  that passes by a route unrelated to the mechanism it claims to prove, not only "does it fail":
+  with the required `call` field in `RawSetupCall` made optional by a scratch edit, the "no `call`
+  key" test then wrongly passes; with the new walk's own non-finite-float/datetime check removed
+  by a scratch edit, the three new refusal tests wrongly pass - each posted, then reverted. The
+  ordinary-value test gets the opposite control: with the walk widened by a scratch edit to also
+  refuse an ordinary value (for instance, any float at all, finite or not), that test wrongly fails
+  - posted, then reverted - proving it depends on the walk permitting ordinary values, not on
+  something already true regardless of the walk.
 
 **Execution tests owed, against a real server of the tool's own (the same proof shape task 09's
 own fixture uses - `just capture-scenario`, this tool's only real entry point; `crates/app/
@@ -204,6 +224,56 @@ so this task delivers no requirement of its own (`delivers: []`, above), the sam
 26, split from the same step for the same reason. Task 03, built on top of this one, is still what
 delivers R2-R4.
 
+## Amended 2026-12-21 (orchestrator, standing in for the owner)
+
+**(1) The two conversion panics this task asked for are unreachable, and are not carried over.**
+Verified two ways, before this task is built: a throwaway test in `scenario.rs`, run under
+`just test -p steg-app` and reverted before this amendment's own commit, converted a
+`toml::Table`, a `NaN`, a positive and a negative infinity, and a parsed `toml::value::Datetime`
+through `serde_json::to_value`; and reading the pinned crate itself. `crates/app/Cargo.toml`
+pins `toml = "=0.8.23"`; `Cargo.lock` resolves that `toml`'s own `toml_datetime` dependency to
+`0.6.11`. `toml::Table` is `pub type Table = Map<String, Value>` (`toml` 0.8.23's own
+`src/table.rs`), and `Map<String, Value>`'s own `Serialize` (`src/map.rs`) always opens
+`serializer.serialize_map(...)` - a `toml::Table` always serialises as a map, never anything
+else, so `serde_json::to_value(toml::Value::Table(...))` is always `Value::Object`, and the
+draft's "conversion fails" and "params are not a table" panics are both unreachable from any
+scenario file: `RawSetupCall.params: toml::Table` already guarantees a table before conversion
+ever runs. No test is written for either branch, under this name or another, and neither panic
+is carried over.
+
+The conversion is written with no dead branch for this case: a small function matching every
+`toml::Value` variant - the workspace's own `wildcard_enum_match_arm = "deny"` (root
+`Cargo.toml`) refuses a `_` arm here regardless - with the table/map arm's own invariant stated
+once, in one comment: the field's type (`toml::Table`) guarantees it, and a table serialises as
+a map. Its `Result` is handled the way this example's own existing code, and the workspace's own
+`unwrap_used = "deny"`, already treat a case the type system rules out elsewhere in this file: an
+`.expect("...")` naming the invariant, never a new `#[allow]` and never a bare `unwrap`.
+
+**(2) The real gap: a set-up call must send what the file says, or the scenario refuses to
+load.** Observed directly, with the same throwaway test: a non-finite float (`NaN`, `+inf`,
+`-inf`) converts through `serde_json::to_value` to `Null` - silently, with nothing in the JSON
+saying a value was ever dropped. A `toml::value::Datetime` converts to a JSON object carrying
+the crate's own private marker key, observed as
+`{"$__toml_private_datetime": "1979-05-27T07:32:00Z"}` - that key, `pub const FIELD: &str =
+"$__toml_private_datetime"`, is `toml_datetime` 0.6.11's own `src/datetime.rs`, `#[doc(hidden)]`,
+meant for the `toml` crate's own round trip through its own `Serializer`, never for a caller's
+JSON. Neither failure is loud; both would reach `main.rs`'s `call()` helper as a value the
+scenario's own file never named.
+
+`Scenario::load` walks each `SetupCall`'s own params, before conversion, depth-first through
+every nested table and array, and fails - naming the scenario's own path, the setup call's own
+method, the failing value's own key path (dot/index-joined, for instance `program.1` or
+`env.TERM`), and the kind of value found - on a `toml::Value::Float` that is not finite or a
+`toml::Value::Datetime`, at any depth. Every other `toml::Value` variant (string, integer,
+boolean, finite float, array, table) converts exactly as `serde_json::to_value` already gives it,
+unchanged - the walk and the conversion are naturally one pass, not two, over the same recursive
+match the no-dead-branch rule in point 1 already asks for.
+
+**(3) Why.** The same reason the task already gives for a failing set-up call reaching the
+server: a capture that silently sends something other than what its scenario says - a `null`
+where the file named `NaN`, a marker-keyed object where it named a date - produces evidence
+nobody can trust.
+
 ## Standing limits
 
 - Do not launch the app, inject keyboard or mouse input, capture the screen or touch the clipboard.
@@ -238,13 +308,26 @@ already took for the sibling, mid-scenario capability.
 - A setup call's own failing reply fails the scenario with a panic naming that call's own index,
   its method, and the server's own error - never a hang (bounded by the existing `CALL_DEADLINE`)
   and never a silent continue.
-- Every parsing test named above exists and passes: a valid section; a section naming no `call`
-  key, refused at load time; a section whose params do not convert to a flat JSON object, refused
-  the same way - each run under `just test -p steg-app` (the example's own `test = true` already
-  makes this run its `#[cfg(test)]` modules).
-- Each of those two refusal tests has its own negative control, posted the same way, watched for
-  the failure mode pull request 220's review (finding 4) found - a control that passes by a route
-  unrelated to the mechanism it claims to prove, not only "does it fail."
+- `Scenario::load`'s conversion of a `[[setup]]` table's params to JSON has no unreachable branch
+  and panics for no case of its own kind (Amended 2026-12-21, point 1) - confirmed by reading the
+  diff, not assumed.
+- Every parsing test named above exists and passes (Amended 2026-12-21, points 1-2): a valid
+  section; a section naming no `call` key, refused at load time; a section whose params carry a
+  non-finite float, refused at load time, naming the scenario's path, the call's own method, the
+  key's own path and that it is a non-finite float; a section whose params carry a datetime,
+  refused the same way, naming the kind as a datetime; a section whose params carry an infinity
+  nested inside an array inside a table, refused the same way, naming that nested key path; a
+  section of only ordinary values (string, integer, finite float, boolean, array of strings,
+  nested table) loading and reaching `SetupCall.params` as the same JSON `call()` would send -
+  each run under `just test -p steg-app` (the example's own `test = true` already makes this run
+  its `#[cfg(test)]` modules). No test exists under the withdrawn "params do not convert to a
+  flat JSON object" name, and none under another name passes by that route. What a 64-bit integer
+  at its own extremes does is stated in the task's own text and confirmed in the pull request,
+  not merely tested.
+- Each refusal test above has its own negative control, and the ordinary-value test has the
+  opposite control, posted the same way, watched for the failure mode pull request 220's review
+  (finding 4) found - a control that passes by a route unrelated to the mechanism it claims to
+  prove, not only "does it fail."
 - Every execution test named above exists, is run against this task's own real throwaway server
   via `just capture-scenario`, and is posted on the pull request with its own negative control:
   the pane-count assertion proving the calls ran before the window/first frame, and the

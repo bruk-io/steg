@@ -42,6 +42,10 @@ tab      id, label, title, position, current_pane, layout, shown_status
 pane     id, label, title, cwd, program, exit_code, status, name
 ```
 
+A field added to an already-shipped record, such as `name` above, tolerates a missing key when
+a typed consumer decodes it, the same promise doc-2 section 6's "fields only ever added" already
+makes for the wire's own JSON shape, now stated for a Rust consumer's own typed decode too.
+
 - **Focus is two fields:** a session's `current_tab` and a tab's `current_pane` (R85). Nothing
   else on the wire says "focused".
 - A request to focus a pane sets the pane's tab's `current_pane` and, if that tab was not

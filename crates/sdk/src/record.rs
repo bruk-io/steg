@@ -129,8 +129,11 @@ pub struct PaneRecord {
     /// it has one, the generated name otherwise - read from `Pane::name()`
     /// (`crates/kernel/src/pane.rs`) by this record's own builder
     /// (`crates/server/src/dispatch/pane.rs::record_for`), never from
-    /// [`PaneRecord::label`] directly. Unlike `label`, never missing:
-    /// every pane has a name from the moment it is minted.
+    /// [`PaneRecord::label`] directly. Unlike `label`, never missing when
+    /// client and server are the same build; `""` only when decoded from a
+    /// server that predates this field (`names-for-panes-nobody-named`
+    /// task 08) - never produced by this build's own server.
+    #[serde(default)]
     pub name: String,
 }
 
@@ -431,6 +434,19 @@ mod tests {
         let record = pane_example();
         let json = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<PaneRecord>(&json).unwrap(), record);
+    }
+
+    /// `names-for-panes-nobody-named` task 11: an older server's own pane
+    /// record carries no `name` key at all, since it predates the field -
+    /// `#[serde(default)]` lets it decode anyway, as `String::default()`,
+    /// rather than failing to decode.
+    #[test]
+    fn a_pane_record_with_no_name_key_decodes_with_an_empty_name() {
+        let mut value = serde_json::to_value(pane_example()).unwrap();
+        value.as_object_mut().unwrap().remove("name");
+
+        let record: PaneRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(record.name, String::default());
     }
 
     #[test]
@@ -772,6 +788,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<TreeSnapshot>(&json).unwrap(),
             snapshot
+        );
+    }
+
+    /// Same case as `a_pane_record_with_no_name_key_decodes_with_an_empty_name`,
+    /// one level deeper: a `TreeSnapshot` from an older server is missing
+    /// `name` on the pane nested inside it, not on a bare `PaneRecord` -
+    /// proving the default reaches through `SessionTree`/`TabTree` too.
+    #[test]
+    fn a_tree_snapshot_with_no_name_key_on_a_nested_pane_decodes_with_an_empty_name() {
+        let mut value = serde_json::to_value(tree_snapshot_example()).unwrap();
+        value["sessions"][0]["tabs"][0]["panes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+
+        let snapshot: TreeSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            snapshot.sessions[0].tabs[0].panes[0].name,
+            String::default()
         );
     }
 

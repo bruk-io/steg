@@ -23,6 +23,15 @@ dependencies and its tests; this file is the judgement `boundaries.toml` and the
 - `crates/sdk/clippy.toml`'s disallowed lists are a curated, non-exhaustive set of `std` paths,
   not a provable total ban on I/O - don't go hunting for the one function that slipped through
   instead of trusting the mechanism; widen the list if a real gap turns up.
+- A field added to an already-shipped record is optional (`Option<T>`) or defaulted
+  (`#[serde(default)]`), never a new bare required field: an older server a newer client's sdk
+  talks to may predate it, and a required field with no default fails the whole decode rather
+  than just leaving the one field unknown. `names-for-panes-nobody-named` task 08 added
+  `PaneRecord::name` as a bare required field; task 11 is the precedent this rule is drawn from,
+  correcting it to `#[serde(default)]` after the gap was found in review. The hello handshake's
+  own frozen `protocol` integer (decision-2 §7, and §3's addendum) cannot catch this instead: it
+  freezes at one number for the whole life of the format and is never bumped for a field added
+  to a record, so a version skew in a record's own fields is invisible to it.
 - The specs it serves are `docs/spec/doc-16 - Spec-repository-architecture.md` (R101 to
   R106) for the sdk's place in the architecture, and `docs/spec/doc-14 - Spec-wire-protocol.md`
   for the wire protocol.

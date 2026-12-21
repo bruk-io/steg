@@ -1488,30 +1488,44 @@ mod tests {
     /// incomplete at the snippet's own end (the "ends mid-sequence" and
     /// "ESC as the last byte" cases also get their own dedicated tests,
     /// below, with no filler after them at all).
+    ///
+    /// The last four snippets each carry **two** sequences, with plain
+    /// text (or nothing at all) between them: every single-sequence
+    /// snippet above only ever exercises `observe`'s own *first*
+    /// `find_byte` search, which always starts at `i == 0` - where
+    /// `i += relative` and a wrong `i = relative` are indistinguishable.
+    /// Only a second, mid-buffer search (after the scan has returned to
+    /// `ScanState::Ground` partway through the buffer) can tell those
+    /// apart, and these four snippets, run through the same offset/split
+    /// machinery below, are what actually exercises it.
     const EQUIVALENCE_SNIPPETS: &[&[u8]] = &[
-        b"\x1b[2 q",           // DECSCUSR steady
-        b"\x1b[1 q",           // DECSCUSR blinking
-        b"\x1b[0 q",           // DECSCUSR default (explicit 0)
-        b"\x1b[ q",            // DECSCUSR default (no params)
-        b"\x1b[7 q",           // DECSCUSR invalid single param
-        b"\x1b[2;3 q",         // DECSCUSR invalid, more than one param
-        b"\x1b[?12h",          // mode 12 set, alone
-        b"\x1b[?12l",          // mode 12 reset, alone
-        b"\x1b[?25;12h",       // mode 12 set, combined
-        b"\x1b[?12:25h",       // mode 12 set, colon-refused
-        b"\x1bc",              // RIS
-        b"\x1b[!p",            // DECSTR
-        b"\x1b[5;10H",         // unrecognised but complete CSI (cursor move)
-        b"\x1b[2K",            // unrecognised but complete CSI (erase line)
-        b"\x1b]0;title\x1b\\", // OSC, ST-terminated
-        b"\x1b]0;bell\x07",    // OSC, bare-BEL-terminated
-        b"\x1bP+q544e\x1b\\",  // DCS, ST-terminated
-        b"\x1bX hi \x1b\\",    // SOS, ST-terminated
-        b"\x1b^ pm \x1b\\",    // PM, ST-terminated
-        b"\x1b_ apc \x1b\\",   // APC, ST-terminated
-        b"\x1b[2\x9b?12h",     // raw high byte mid-CSI, group 2 (restarts a CSI)
-        b"\x1b[2\x85 q",       // raw high byte mid-CSI, group 1 (aborts to ground)
-        b"\x1b[2\xa0 q",       // raw high byte mid-CSI, group 3 (undisturbed)
+        b"\x1b[2 q",                    // DECSCUSR steady
+        b"\x1b[1 q",                    // DECSCUSR blinking
+        b"\x1b[0 q",                    // DECSCUSR default (explicit 0)
+        b"\x1b[ q",                     // DECSCUSR default (no params)
+        b"\x1b[7 q",                    // DECSCUSR invalid single param
+        b"\x1b[2;3 q",                  // DECSCUSR invalid, more than one param
+        b"\x1b[?12h",                   // mode 12 set, alone
+        b"\x1b[?12l",                   // mode 12 reset, alone
+        b"\x1b[?25;12h",                // mode 12 set, combined
+        b"\x1b[?12:25h",                // mode 12 set, colon-refused
+        b"\x1bc",                       // RIS
+        b"\x1b[!p",                     // DECSTR
+        b"\x1b[5;10H",                  // unrecognised but complete CSI (cursor move)
+        b"\x1b[2K",                     // unrecognised but complete CSI (erase line)
+        b"\x1b]0;title\x1b\\",          // OSC, ST-terminated
+        b"\x1b]0;bell\x07",             // OSC, bare-BEL-terminated
+        b"\x1bP+q544e\x1b\\",           // DCS, ST-terminated
+        b"\x1bX hi \x1b\\",             // SOS, ST-terminated
+        b"\x1b^ pm \x1b\\",             // PM, ST-terminated
+        b"\x1b_ apc \x1b\\",            // APC, ST-terminated
+        b"\x1b[2\x9b?12h",              // raw high byte mid-CSI, group 2 (restarts a CSI)
+        b"\x1b[2\x85 q",                // raw high byte mid-CSI, group 1 (aborts to ground)
+        b"\x1b[2\xa0 q",                // raw high byte mid-CSI, group 3 (undisturbed)
+        b"\x1b[1 qplain text\x1b[?12h", // two sequences, with a ground gap between them
+        b"\x1b[1 q\x1b[?12l",           // two sequences, with no gap at all between them
+        b"\x1b]0;x\x1b\\\x1b[2 q",      // a string, then a CSI, with no gap between them
+        b"\x1b[?12hxyz\x1b[?12l",       // mode 12 set, then reset, with a ground gap
     ];
 
     /// Feeds the same `bytes`, split at `split`, to a fast-path watcher

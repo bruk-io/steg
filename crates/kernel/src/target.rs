@@ -845,6 +845,25 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
     Ok((session, tab, pane))
 }
 
+/// [`split_pane_new`]'s own pane part, alone - the one piece of a new-
+/// grammar target `crates/server/src/connection.rs::parse_target_pane_id`
+/// needs (`names-for-panes-nobody-named` task 13): that fallback, used
+/// only once a pane has already closed and the tree can no longer
+/// resolve it, has no session or tab to look anything up against either
+/// way, so it has no use for the session/tab parts `split_pane_new`
+/// itself also splits out. A thin `pub` wrapper, crossing the
+/// kernel/server boundary the same way [`Tree`]'s own public resolver
+/// methods already do, rather than making the private splitter itself
+/// part of the kernel's public surface.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidTargetPath`] exactly when [`split_pane_new`]
+/// does, for the same reasons.
+pub fn pane_part_new(path: &str) -> Result<&str, Error> {
+    split_pane_new(path).map(|(_session, _tab, pane)| pane)
+}
+
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no
 /// match: `NotFound`, never `InvalidTargetPath` (a bad hex string after
 /// `@`, or an id nothing on the server has, is "no such id," not

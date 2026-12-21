@@ -34,11 +34,14 @@ use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::terminal_element::{self, CursorFadeState, RowCache};
 
-/// Everything this window holds once attached: the model a background thread feeds, the
-/// metrics and row cache painting needs, the client whose own `stop` ends the reader
-/// thread, and TASK-1.121's own addition - the writer, the tab this attachment's size is
-/// declared for, the size last actually declared (the coalescer's own state, `size.rs`),
-/// and the terminal element's own last-painted bounds (read back by `bounds_for_range`).
+/// Everything this window holds once attached, per pane: the model a background thread
+/// feeds, the metrics and row cache painting needs, and TASK-1.121's own addition - the
+/// size last actually declared (the coalescer's own state, `size.rs`), and the terminal
+/// element's own last-painted bounds (read back by `bounds_for_range`).
+/// a-window-to-work-in/26: no longer owns a `Client`, a `Writer` or a `_receive_task` -
+/// exactly one of each exists per *connection*, on [`Attachment`] below, shared by every
+/// pane sharing it. `stream` and `pane_target` are this pane's own share of what `Writer`
+/// needs for every call made on its behalf (`Phase::attached_and_writer_mut`'s own doc).
 struct AttachedState {
     model: Rc<RefCell<Model>>,
     metrics: CellMetrics,
@@ -46,9 +49,15 @@ struct AttachedState {
     /// TASK-1.127's own addition: when the cursor's fade cycle started and whatever wake
     /// is currently scheduled for it (`terminal_element::CursorFadeState`'s own doc).
     cursor_fade: Rc<RefCell<CursorFadeState>>,
-    client: Client,
-    _receive_task: Task<()>,
-    writer: Writer,
+    /// a-window-to-work-in/26: the multiplexing id this pane's own `pane.attach` reply
+    /// carried - the key `attachment.streams` maps back to this pane's own
+    /// `steg_sdk::PaneId`, and what every `Writer` call made on this pane's behalf names
+    /// as its own `stream` argument.
+    stream: u32,
+    /// a-window-to-work-in/26: this pane's own wire target for `Writer::page` (`pane.
+    /// page` has no per-connection default to fall back on - `Writer::new`'s own old doc
+    /// had the full reasoning, now carried here since `Writer` no longer fixes one).
+    pane_target: String,
     declared_size: Cell<GridSize>,
     last_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _resize_subscription: Subscription,
@@ -80,38 +89,80 @@ struct AttachedState {
     pointer_capture: PointerCapture,
 }
 
-/// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` holds a
-/// collection keyed by [`steg_sdk::PaneId`] rather than one boxed value (this task's own
-/// restructuring, `a-window-to-work-in/02-attached-state-map`, groundwork for drawing more
-/// than one pane - plan.md's own Step 2, no delivers): a plain `HashMap` rather than a
-/// hashing dependency this task does not need to decide (task.md's own words), still
-/// holding exactly one entry throughout this task's whole life - nothing here attaches a
-/// second pane, detaches one, or reads the map by any key other than "the one entry it
-/// holds" ([`Phase::attached`]/[`Phase::attached_mut`], below).
+/// The one connection this window keeps (decision-5 point 2), shared by every pane
+/// attached through it (a-window-to-work-in/26) - `AttachedState` no longer owns
+/// `client`/`writer`/`_receive_task`, since none of the three is a property of one pane
+/// once the connection is shared. `streams` maps the connection's own multiplexing id to
+/// the pane it belongs to, filled once per pane as that pane's own attach reply is read
+/// (today, entirely inside `apply_startup_result`, before the one receive task below is
+/// ever spawned) - `handle_client_event` resolves every stream-borne event through it
+/// before reaching that pane's own `AttachedState` in `panes`. `tab_target` is the current
+/// tab's own `declare_size` target, shared by every pane in it.
+struct Attachment {
+    client: Client,
+    writer: Writer,
+    _receive_task: Task<()>,
+    tab_target: String,
+    streams: HashMap<u32, steg_sdk::PaneId>,
+    panes: HashMap<steg_sdk::PaneId, AttachedState>,
+}
+
+/// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` wraps one
+/// [`Attachment`] (a-window-to-work-in/26) rather than a bare map of per-pane state
+/// directly - still holding exactly one pane throughout this task's whole life (task 02's
+/// own invariant, carried forward into `Attachment::panes`) - nothing here attaches a
+/// second pane, detaches one, or reads `panes` by any key other than "the one entry it
+/// holds" ([`Phase::attached`]/[`Phase::attached_and_writer_mut`], below).
 enum Phase {
     Connecting,
-    Attached(HashMap<steg_sdk::PaneId, AttachedState>),
+    /// `Box`ed (clippy's own `large_enum_variant`: `Attachment` owns a `Client`, a
+    /// `Writer` and two `HashMap`s, far bigger than `Disconnected`'s own `String`) - the
+    /// same shape `Phase::Attached` held before task 02's own restructuring, for the same
+    /// reason.
+    Attached(Box<Attachment>),
     Disconnected(String),
 }
 
 impl Phase {
-    /// This window's one attached pane's state, if attached - every call site that used to
-    /// destructure `Phase::Attached(state)` directly (`task.md`'s own list of every one of
-    /// them: keys, mouse, the wheel, the scroll view, the IME anchor, resize, painting,
-    /// startup) now reaches it through this one function instead, so a later task that
-    /// actually holds more than one pane changes this one place's own notion of "which
-    /// one," not every call site all over again.
+    /// This window's one attached pane's state, if attached - every call site that only
+    /// reads it (`last_applied_seq`, `scrollback_request_in_flight`, `pixel_for_cell`)
+    /// reaches it through this one function; every call site that also needs to mutate it
+    /// reaches it through [`Self::attached_and_writer_mut`] instead, since every production
+    /// mutator of `AttachedState` also needs the shared `Writer` (a-window-to-work-in/26)
+    /// - there is no third, write-only accessor to keep in step with the other two.
     fn attached(&self) -> Option<&AttachedState> {
         match self {
-            Self::Attached(map) => the_one_entry(map),
+            Self::Attached(attachment) => the_one_entry(&attachment.panes),
             Self::Connecting | Self::Disconnected(_) => None,
         }
     }
 
-    /// [`Self::attached`]'s mutable half.
-    fn attached_mut(&mut self) -> Option<&mut AttachedState> {
+    /// a-window-to-work-in/26: the one attached pane's state *and* the one shared
+    /// `Writer`, together - every call site that used to reach `state.writer` directly
+    /// now calls this instead, since the writer moved off `AttachedState` onto
+    /// `Attachment`. An ordinary disjoint-field borrow (`attachment.panes` and
+    /// `attachment.writer` are different fields of the same struct), not a second notion
+    /// of "current" - this still answers "the one entry" exactly as the task.md's own
+    /// now-removed `attached_mut` did; what it resolves the pane *by* is task 03's to
+    /// change, not this.
+    fn attached_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
         match self {
-            Self::Attached(map) => the_one_entry_mut(map),
+            Self::Attached(attachment) => Some((
+                the_one_entry_mut(&mut attachment.panes)?,
+                &mut attachment.writer,
+            )),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// a-window-to-work-in/26: the current tab's own `declare_size` target, read
+    /// separately from [`Self::attached_and_writer_mut`] - a caller needing both reads
+    /// this one *first* (an immutable borrow of `self`, so it does not overlap with the
+    /// mutable borrow `attached_and_writer_mut` takes for as long as its own result is
+    /// alive).
+    fn tab_target(&self) -> Option<&str> {
+        match self {
+            Self::Attached(attachment) => Some(&attachment.tab_target),
             Self::Connecting | Self::Disconnected(_) => None,
         }
     }
@@ -133,23 +184,64 @@ fn the_one_entry_mut<K, V>(map: &mut HashMap<K, V>) -> Option<&mut V> {
     map.values_mut().next()
 }
 
-/// Ends every pair handed in - not only one an accessor happens to find
-/// (`a-window-to-work-in/25-end-every-attached-pane`'s own task: `teardown`'s own doc
-/// comment, "no thread and no socket outlive the window," is about every entry the map
-/// holds once it holds more than one, not only the one [`Phase::attached_mut`]'s own
-/// accessor returns). A plain function over the connection objects themselves, not over
-/// [`AttachedState`] (which owns a `Task<()>` and a `Subscription`, neither constructible
-/// outside a real window - `crates/app/CLAUDE.md`'s own rule: what can be decided without
-/// a window is a plain function tested without one), so the window-less tests below
-/// exercise exactly this and nothing else. `Client::stop`/`Writer::stop` each shut their
-/// own socket down and join their own thread (`client.rs`'s own doc on both); calling both
-/// on every pair handed in is everything `teardown` itself used to do for the one entry it
-/// found.
-fn end_every_attachment<'a>(entries: impl Iterator<Item = (&'a mut Client, &'a mut Writer)>) {
-    for (client, writer) in entries {
-        client.stop();
-        writer.stop();
-    }
+/// a-window-to-work-in/26: resolves a stream-borne event's own stream to that pane's
+/// state, through `streams` - the only way `handle_client_event`'s `Update`/`Page` arms
+/// (and `Ended`'s own ordinary half, `resolve_ended_stream` beside this) ever reach a
+/// pane's own state, never "the one entry" directly, once a connection can carry more
+/// than one. Generic over `V`, the same reason `the_one_entry` is: testable with a toy
+/// value type, no window, no real `AttachedState` (`crates/app/CLAUDE.md`).
+fn resolve_stream<'a, V>(
+    streams: &HashMap<u32, steg_sdk::PaneId>,
+    panes: &'a mut HashMap<steg_sdk::PaneId, V>,
+    stream: u32,
+) -> Option<&'a mut V> {
+    panes.get_mut(streams.get(&stream)?)
+}
+
+/// a-window-to-work-in/26: `Ended`'s own routing - removes `stream`'s entry from
+/// `streams` (so every later event naming it falls through to [`resolve_stream`]'s own
+/// "no entry" case) and resolves the pane it was for. Never says to stop the receive task
+/// on its own (task.md's own "Amended 2026-12-21" section, pull request 224): only
+/// [`should_replace_phase_on_disconnect`] (below) does, because only a `Disconnected`
+/// event means the connection itself is gone.
+fn resolve_ended_stream<'a, V>(
+    streams: &mut HashMap<u32, steg_sdk::PaneId>,
+    panes: &'a mut HashMap<steg_sdk::PaneId, V>,
+    stream: u32,
+) -> Option<&'a mut V> {
+    let pane_id = streams.remove(&stream)?;
+    panes.get_mut(&pane_id)
+}
+
+/// a-window-to-work-in/26's own amendment: whether a `Disconnected` event should actually
+/// replace the window's own phase - `false` only once every attached pane already shows
+/// its own "ended" state (`is_ended`'s own answer for each), so a single already-ended
+/// pane's own frozen screen and banner are never overwritten by a later, genuine
+/// disconnect that carries nothing new to show. An empty `panes` answers `true` - nothing
+/// attached to protect, today's own unconditional-replace behaviour, unaffected. Generic
+/// over `V`, the same window-less-testing reason [`resolve_stream`] is.
+fn should_replace_phase_on_disconnect<V>(
+    panes: &HashMap<steg_sdk::PaneId, V>,
+    is_ended: impl Fn(&V) -> bool,
+) -> bool {
+    panes.is_empty() || !panes.values().all(is_ended)
+}
+
+/// Ends the one connection's client and writer (a-window-to-work-in/26: there is never
+/// more than one `(Client, Writer)` pair per connection, regardless of how many panes
+/// share it - task 25's own `end_every_attachment`, built against a map of independent
+/// pairs under the belief each pane would get its own connection, is simplified to this
+/// single-pair shape now that belief is settled otherwise). A plain function over the
+/// connection objects themselves, not over [`Attachment`] (which owns a `Task<()>` and a
+/// `Subscription`, neither constructible outside a real window - `crates/app/CLAUDE.md`'s
+/// own rule: what can be decided without a window is a plain function tested without
+/// one), so the window-less test below exercises exactly this and nothing else. `Client::
+/// stop`/`Writer::stop` each shut their own socket down and join their own thread
+/// (`client.rs`'s own doc on both); calling both is everything `teardown` itself used to
+/// do for the one pair it now always has.
+fn end_attachment(client: &mut Client, writer: &mut Writer) {
+    client.stop();
+    writer.stop();
 }
 
 /// The pane id this attachment is for, parsed back out of `startup::Attached::pane_target`
@@ -320,12 +412,13 @@ impl AppWindow {
         let mut writer_connection =
             steg_sdk::Connection::new(steg_sdk::WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(attached.stream_id);
+        // a-window-to-work-in/26: `Writer::new` no longer takes a fixed stream or target -
+        // every pane's own command names its own, since more than one may share this
+        // writer. `tab_target`/`pane_target` move onto `Attachment`/`AttachedState`
+        // instead of being consumed here.
         let mut writer = Writer::new(
             attached.write_handle,
             writer_connection,
-            attached.stream_id,
-            attached.tab_target,
-            attached.pane_target,
             events,
             pending_pages,
         );
@@ -348,7 +441,12 @@ impl AppWindow {
             f32::from(metrics.cell_width),
             f32::from(metrics.line_height),
         );
-        writer.declare_size(declared_size.columns, declared_size.rows);
+        writer.declare_size(
+            attached.stream_id,
+            attached.tab_target.clone(),
+            declared_size.columns,
+            declared_size.rows,
+        );
 
         let resize_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             this.on_resize(window);
@@ -382,105 +480,144 @@ impl AppWindow {
             );
         }
 
-        self.phase = Phase::Attached(HashMap::from([(
-            pane_id,
-            AttachedState {
-                model,
-                metrics,
-                row_cache,
-                cursor_fade,
-                client,
-                writer,
-                declared_size: Cell::new(declared_size),
-                last_bounds: Rc::new(Cell::new(None)),
-                _resize_subscription: resize_subscription,
-                _receive_task: receive_task,
-                ended: None,
-                scrollback: Rc::new(RefCell::new(scrollback)),
-                scroll_carry: Cell::new(0.0),
-                pointer_capture: PointerCapture::default(),
-            },
-        )]));
+        self.phase = Phase::Attached(Box::new(Attachment {
+            client,
+            writer,
+            _receive_task: receive_task,
+            tab_target: attached.tab_target,
+            streams: HashMap::from([(attached.stream_id, pane_id)]),
+            panes: HashMap::from([(
+                pane_id,
+                AttachedState {
+                    model,
+                    metrics,
+                    row_cache,
+                    cursor_fade,
+                    stream: attached.stream_id,
+                    pane_target: attached.pane_target,
+                    declared_size: Cell::new(declared_size),
+                    last_bounds: Rc::new(Cell::new(None)),
+                    _resize_subscription: resize_subscription,
+                    ended: None,
+                    scrollback: Rc::new(RefCell::new(scrollback)),
+                    scroll_carry: Cell::new(0.0),
+                    pointer_capture: PointerCapture::default(),
+                },
+            )]),
+        }));
         cx.notify();
     }
 
     /// Applies one event from the reader thread to the model, or moves the window into
     /// [`Phase::Disconnected`] - returns whether the receive loop should stop (TASK-1.117's
-    /// plan §3: "the connection dropping on its own"). An `Update` while not `Attached`
-    /// cannot happen today (the receive task is only ever started from
+    /// plan §3: "the connection dropping on its own"; a-window-to-work-in/26's own
+    /// amendment: now only `Disconnected` or the window closing ever stops it - a single
+    /// pane's own `Ended` no longer does, since that would stop every other pane's events
+    /// too once a connection carries more than one). An `Update`/`Page` while not
+    /// `Attached` cannot happen today (the receive task is only ever started from
     /// `apply_startup_result`, once `self.phase` already is `Attached`, and nothing moves
     /// it back) - handled as a no-op rather than assumed away, so a later change that did
-    /// break that invariant would silently drop a frame instead of panicking.
+    /// break that invariant would silently drop a frame instead of panicking. Every
+    /// stream-borne event resolves the pane it is for through `resolve_stream`/`resolve_
+    /// ended_stream` before touching any per-pane field - an event for a stream `streams`
+    /// has no entry for is reported and otherwise discarded (never a panic, never routed
+    /// to another pane, never ending the connection for every other pane too).
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
-            ClientEvent::Update(update) => {
-                if let Some(state) = self.phase.attached_mut() {
-                    state.model.borrow_mut().apply(update);
-                    // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
-                    // `oldest_row`/`alternate_screen` on every update - this is the one
-                    // call site that keeps it in step with the live screen (module doc on
-                    // `Scrollback`'s own fields): an epoch change, `oldest_row` advancing
-                    // past the anchor, and the alternate screen all get noticed here, not
-                    // reactively from `on_scroll` alone.
-                    let model_ref = state.model.borrow();
-                    state.scrollback.borrow_mut().observe_screen(
-                        model_ref.top_row(),
-                        model_ref.oldest_row(),
-                        model_ref.alternate_screen(),
-                    );
-                    let mouse_mode = model_ref.mouse();
-                    drop(model_ref);
-                    // Round 2's own item 2: a screen update is one of the events that can
-                    // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
-                    // advancing past the anchor), so it is re-driven here too, not only
-                    // after a scroll.
-                    drive_fetch(state);
-                    // Task 10's own fix, review round 3 (orchestrator's own decision):
-                    // the pane's own mouse mode turning off while a button is held clears
-                    // the held state and sends nothing, even if the press was reported -
-                    // xterm's own convention does not synthesise a release on a mode
-                    // change, it simply stops generating reports from that point on, and
-                    // a real release that happens after the mode turned off is never
-                    // reported either. Scoped narrowly to the mode going `None` outright,
-                    // not every tracking-level change - task.md's own literal wording
-                    // ("the pane's mouse mode turns off"), a disclosed scope choice.
-                    if mouse_mode.is_none() {
-                        state.pointer_capture.clear();
-                    }
-                    cx.notify();
-                }
-                false
-            }
-            ClientEvent::Ended(reason) => {
-                if let Some(state) = self.phase.attached_mut() {
-                    state.ended = Some(reason);
-                    // Task 10's own fix, review round 3 (orchestrator's own
-                    // decision): the pane ending while a button is held clears the held
-                    // state and sends nothing - there is nothing left to send to.
+            ClientEvent::Update { stream, update } => {
+                let Phase::Attached(attachment) = &mut self.phase else {
+                    return false;
+                };
+                let Some(state) =
+                    resolve_stream(&attachment.streams, &mut attachment.panes, stream)
+                else {
+                    eprintln!("unexpected Update for unregistered stream {stream}");
+                    return false;
+                };
+                state.model.borrow_mut().apply(update);
+                // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
+                // `oldest_row`/`alternate_screen` on every update - this is the one
+                // call site that keeps it in step with the live screen (module doc on
+                // `Scrollback`'s own fields): an epoch change, `oldest_row` advancing
+                // past the anchor, and the alternate screen all get noticed here, not
+                // reactively from `on_scroll` alone.
+                let model_ref = state.model.borrow();
+                state.scrollback.borrow_mut().observe_screen(
+                    model_ref.top_row(),
+                    model_ref.oldest_row(),
+                    model_ref.alternate_screen(),
+                );
+                let mouse_mode = model_ref.mouse();
+                drop(model_ref);
+                // Round 2's own item 2: a screen update is one of the events that can
+                // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
+                // advancing past the anchor), so it is re-driven here too, not only
+                // after a scroll.
+                drive_fetch(state, &mut attachment.writer);
+                // Task 10's own fix, review round 3 (orchestrator's own decision):
+                // the pane's own mouse mode turning off while a button is held clears
+                // the held state and sends nothing, even if the press was reported -
+                // xterm's own convention does not synthesise a release on a mode
+                // change, it simply stops generating reports from that point on, and
+                // a real release that happens after the mode turned off is never
+                // reported either. Scoped narrowly to the mode going `None` outright,
+                // not every tracking-level change - task.md's own literal wording
+                // ("the pane's mouse mode turns off"), a disclosed scope choice.
+                if mouse_mode.is_none() {
                     state.pointer_capture.clear();
-                    // The backstop against sending anything further
-                    // (TASK-1.129) - `Writer::disarm`, never `Writer::
-                    // stop` (that method's own doc has the full
-                    // reasoning: `stop` would also end the reader's own
-                    // read, turning "the pane ended" into "the
-                    // connection ended" right here).
-                    state.writer.disarm();
                 }
                 cx.notify();
-                // Stops this receive loop for good, rather than guarding
-                // the `Disconnected` arm above against a later, stray
-                // frame too (`client.rs`'s own `drain` already closes
-                // this connection's side of the stream, so any further
-                // frame on it decodes as a protocol surprise and would
-                // otherwise reach `Disconnected`, overwriting this exact
-                // phase change): nothing can reach this function again
-                // to undo it. The reader thread itself is left running,
-                // parked in its own blocking read, harmless until the
-                // window closes (`teardown`'s own job, unchanged).
-                true
+                false
             }
+            // a-window-to-work-in/26's own amendment: `resolve_ended_stream` removes this
+            // stream's own entry from `streams` (so any later frame for it falls through
+            // to the "no entry" policy above) and resolves the pane it was for - marked
+            // ended, its pointer capture cleared and its own stream disarmed, exactly as
+            // before this task. Returns `false` unconditionally: one pane ending never
+            // stops this receive task any more - only `Disconnected`, below, or the
+            // window closing (`teardown`) ever does.
+            ClientEvent::Ended { stream, reason } => {
+                if let Phase::Attached(attachment) = &mut self.phase {
+                    if let Some(state) =
+                        resolve_ended_stream(&mut attachment.streams, &mut attachment.panes, stream)
+                    {
+                        state.ended = Some(reason);
+                        // Task 10's own fix, review round 3 (orchestrator's own
+                        // decision): the pane ending while a button is held clears the
+                        // held state and sends nothing - there is nothing left to send
+                        // to.
+                        state.pointer_capture.clear();
+                        // The backstop against sending anything further (TASK-1.129) -
+                        // `Writer::disarm`, never `Writer::stop` (that method's own doc
+                        // has the full reasoning: `stop` would also end the reader's own
+                        // read for every pane on this connection, turning "this pane
+                        // ended" into "the connection ended").
+                        attachment.writer.disarm(stream);
+                    } else {
+                        eprintln!("unexpected Ended for unregistered stream {stream}");
+                    }
+                }
+                cx.notify();
+                false
+            }
+            // a-window-to-work-in/26's own amendment: replaces `self.phase` only when at
+            // least one attached pane has not yet ended (`should_replace_phase_on_
+            // disconnect`) - a single already-ended pane's own frozen screen and banner
+            // must not be overwritten by a later, genuine disconnect that carries nothing
+            // new to show. Still returns `true` unconditionally either way: the
+            // connection has genuinely ended, so this receive task stops regardless of
+            // whether the phase itself changed.
             ClientEvent::Disconnected => {
-                self.phase = Phase::Disconnected("the server closed the connection".into());
+                let should_replace = match &self.phase {
+                    Phase::Attached(attachment) => should_replace_phase_on_disconnect(
+                        &attachment.panes,
+                        |state: &AttachedState| state.ended.is_some(),
+                    ),
+                    Phase::Connecting | Phase::Disconnected(_) => true,
+                };
+                if should_replace {
+                    self.phase = Phase::Disconnected("the server closed the connection".into());
+                }
                 cx.notify();
                 true
             }
@@ -493,18 +630,25 @@ impl AppWindow {
             // changed, so an immediate re-drive would recompute and reissue the identical
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
-            ClientEvent::Page(result) => {
-                if let Some(state) = self.phase.attached_mut() {
-                    match result {
-                        Ok(page) => {
-                            let visible_rows = visible_rows_for(state);
-                            state.scrollback.borrow_mut().apply_page(page, visible_rows);
-                            drive_fetch(state);
-                        }
-                        Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
+            ClientEvent::Page { stream, result } => {
+                let Phase::Attached(attachment) = &mut self.phase else {
+                    return false;
+                };
+                let Some(state) =
+                    resolve_stream(&attachment.streams, &mut attachment.panes, stream)
+                else {
+                    eprintln!("unexpected Page reply for unregistered stream {stream}");
+                    return false;
+                };
+                match result {
+                    Ok(page) => {
+                        let visible_rows = visible_rows_for(state);
+                        state.scrollback.borrow_mut().apply_page(page, visible_rows);
+                        drive_fetch(state, &mut attachment.writer);
                     }
-                    cx.notify();
+                    Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
                 }
+                cx.notify();
                 false
             }
         }
@@ -571,25 +715,22 @@ impl AppWindow {
         ))
     }
 
-    /// Stops every attached pane's own client and writer - every entry the map holds, not
-    /// only the one [`Phase::attached_mut`]'s own accessor would find ([`end_every_attachment`]'s
-    /// own doc) - and, if the startup thread hasn't resolved yet, marks it cancelled and
-    /// lets go of it - called from `on_window_should_close`, so closing the window never
-    /// blocks the main thread on a thread that might still be running (startup.rs's module
-    /// doc: a thread this side cannot be sure of unblocking must not be joined here).
-    /// `interrupt` ends it sooner if it already has a socket to shut down, but either way
-    /// the thread finishes on its own - bounded by its own read timeout once connected, or
-    /// by `connect_timeout` while still inside `connect()`'s own retry loop - never by this
+    /// Stops the one connection's client and writer ([`end_attachment`]'s own doc: there
+    /// is never more than one pair to end, regardless of how many panes share it) - and,
+    /// if the startup thread hasn't resolved yet, marks it cancelled and lets go of it -
+    /// called from `on_window_should_close`, so closing the window never blocks the main
+    /// thread on a thread that might still be running (startup.rs's module doc: a thread
+    /// this side cannot be sure of unblocking must not be joined here). `interrupt` ends
+    /// it sooner if it already has a socket to shut down, but either way the thread
+    /// finishes on its own - bounded by its own read timeout once connected, or by
+    /// `connect_timeout` while still inside `connect()`'s own retry loop - never by this
     /// call waiting for it. If `apply_startup_result` already ran, `startup_thread` is
     /// already `None` and this is a no-op for it.
     fn teardown(&mut self) {
         startup::interrupt(&self.startup_shutdown);
         drop(self.startup_thread.take());
-        if let Phase::Attached(map) = &mut self.phase {
-            end_every_attachment(
-                map.values_mut()
-                    .map(|state| (&mut state.client, &mut state.writer)),
-            );
+        if let Phase::Attached(attachment) = &mut self.phase {
+            end_attachment(&mut attachment.client, &mut attachment.writer);
         }
     }
 
@@ -599,7 +740,13 @@ impl AppWindow {
     /// a `Subscription` only once attached (`apply_startup_result`), so this is reachable
     /// only while `Phase::Attached` anyway; the `let else` is defensive, not expected.
     fn on_resize(&mut self, window: &mut Window) {
-        let Some(state) = self.phase.attached_mut() else {
+        // a-window-to-work-in/26: `tab_target` is read before `attached_and_writer_mut`'s
+        // own mutable borrow of `self.phase` begins - the two cannot overlap (`Phase::tab_
+        // target`'s own doc).
+        let Some(tab_target) = self.phase.tab_target().map(str::to_owned) else {
+            return;
+        };
+        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
             return;
         };
         // No point declaring a size nothing will ever read again
@@ -626,7 +773,7 @@ impl AppWindow {
         );
         if let Some(next) = size::declare_if_changed(state.declared_size.get(), computed) {
             state.declared_size.set(next);
-            state.writer.declare_size(next.columns, next.rows);
+            writer.declare_size(state.stream, tab_target, next.columns, next.rows);
             // This task's own rework, replacing reviewer decision 2's unconditional
             // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
             // pull request): whether a declared size change is actually a column-count
@@ -648,7 +795,7 @@ impl AppWindow {
     /// disarm` is what actually guarantees nothing reaches the wire either way; this is
     /// for clarity, not load-bearing on its own.
     fn send_bytes(&mut self, bytes: Vec<u8>) {
-        if let Some(state) = self.phase.attached_mut()
+        if let Some((state, writer)) = self.phase.attached_and_writer_mut()
             && state.ended.is_none()
         {
             // R3: "typing a key ... returns the view to the live screen first" - every
@@ -656,7 +803,7 @@ impl AppWindow {
             // (the IME's committed-text path included), so this is the one place that
             // guarantee needs stating once.
             state.scrollback.borrow_mut().reset();
-            state.writer.send_input(bytes);
+            writer.send_input(state.stream, bytes);
         }
     }
 
@@ -688,7 +835,7 @@ impl AppWindow {
             // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
             // `Writer::disarm` already makes the send itself a no-op; there is simply
             // nothing left to paste into.
-            if let Some(state) = self.phase.attached_mut()
+            if let Some((state, writer)) = self.phase.attached_and_writer_mut()
                 && state.ended.is_none()
             {
                 // R3: "... or pasting returns the view to the live screen first" -
@@ -698,7 +845,8 @@ impl AppWindow {
                 state.scrollback.borrow_mut().reset();
                 let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
                 send_pasted_text_for_model(
-                    &mut state.writer,
+                    writer,
+                    state.stream,
                     &state.model.borrow(),
                     clipboard_text.as_deref(),
                 );
@@ -735,7 +883,7 @@ impl AppWindow {
     /// decision is a plain function, given the event's own fields and a little carried
     /// state; this method only reads them off `self`/`state` and calls them.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.phase.attached_mut() else {
+        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
             return;
         };
         let (mode, alternate_screen, top_row, oldest_row) = {
@@ -758,13 +906,13 @@ impl AppWindow {
                 // gesture the moment it is this one, the same way `on_key_down` stops
                 // propagation once it has actually mapped a keystroke to something.
                 cx.stop_propagation();
-                if scroll_the_view(state, event, top_row, oldest_row) {
+                if scroll_the_view(state, writer, event, top_row, oldest_row) {
                     cx.notify();
                 }
             }
             Decision::ArrowKeys => {
                 cx.stop_propagation();
-                send_wheel_arrow_keys(state, event);
+                send_wheel_arrow_keys(state, writer, event);
             }
             Decision::Report => {
                 // Claims the gesture the moment this is the decision, the same as the
@@ -783,7 +931,7 @@ impl AppWindow {
                 if let Some(mode) = mode
                     && let Some(bytes) = wheel_report_bytes(state, event, mode)
                 {
-                    state.writer.send_input(bytes);
+                    writer.send_input(state.stream, bytes);
                 }
             }
             Decision::Select => {
@@ -820,7 +968,7 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = self.phase.attached_mut() else {
+        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -866,7 +1014,7 @@ impl AppWindow {
                         mode,
                     )
                 {
-                    state.writer.send_input(bytes);
+                    writer.send_input(state.stream, bytes);
                 }
             }
             Decision::Select => handle_select_gesture(),
@@ -894,7 +1042,7 @@ impl AppWindow {
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
     pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
-        let Some(state) = self.phase.attached_mut() else {
+        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -919,7 +1067,7 @@ impl AppWindow {
                 cell,
                 mode,
             ) {
-                state.writer.send_input(bytes);
+                writer.send_input(state.stream, bytes);
             }
         } else {
             handle_select_gesture();
@@ -941,7 +1089,7 @@ impl AppWindow {
     /// where the press itself landed. Never stops propagation, the same reason
     /// `on_mouse_up` does not.
     pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
-        let Some(state) = self.phase.attached_mut() else {
+        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() || !state.pointer_capture.is_held() {
@@ -970,7 +1118,7 @@ impl AppWindow {
                         mode,
                     )
                 {
-                    state.writer.send_input(bytes);
+                    writer.send_input(state.stream, bytes);
                 }
             }
             Decision::Select => handle_select_gesture(),
@@ -996,7 +1144,7 @@ impl AppWindow {
 /// function's own early return means `Writer::request_page` is never even attempted
 /// afterwards - `Writer::disarm`'s own no-op-on-every-later-send behaviour is never
 /// exercised through this path at all, not merely harmless if it were.
-fn drive_fetch(state: &mut AttachedState) {
+fn drive_fetch(state: &mut AttachedState, writer: &mut Writer) {
     if state.ended.is_some() {
         return;
     }
@@ -1011,7 +1159,7 @@ fn drive_fetch(state: &mut AttachedState) {
         .fetch_decision(top_row, oldest_row, visible_rows);
     if let Some((first, max_rows)) = decision {
         state.scrollback.borrow_mut().begin_fetch(first, max_rows);
-        Scrollback::request_page(&mut state.writer, first, max_rows);
+        Scrollback::request_page(writer, state.stream, &state.pane_target, first, max_rows);
     }
 }
 
@@ -1066,6 +1214,7 @@ fn accumulate_scroll_rows(carry: f32, delta_rows: f32) -> (i64, f32) {
 /// whether that means `cx.notify()`.
 fn scroll_the_view(
     state: &mut AttachedState,
+    writer: &mut Writer,
     event: &ScrollEvent,
     top_row: steg_sdk::RowId,
     oldest_row: steg_sdk::RowId,
@@ -1088,7 +1237,7 @@ fn scroll_the_view(
     // Round 2's own item 2: a scroll is one of the events that can change `fetch_
     // decision`'s own answer - re-driven through the same shared helper every other such
     // event goes through, not inlined here any more.
-    drive_fetch(state);
+    drive_fetch(state, writer);
     moved
 }
 
@@ -1101,7 +1250,7 @@ fn scroll_the_view(
 /// terminal already sends for this exact gesture. Shares `scroll_the_view`'s own
 /// carry/accumulator state, so a trackpad's own fractional deltas are never lost or
 /// double-counted here either, even though nothing is actually scrolled.
-fn send_wheel_arrow_keys(state: &mut AttachedState, event: &ScrollEvent) {
+fn send_wheel_arrow_keys(state: &mut AttachedState, writer: &mut Writer, event: &ScrollEvent) {
     let delta_pixels = event.delta.pixel_delta(state.metrics.line_height);
     let delta_rows = delta_pixels.y / state.metrics.line_height;
     let carry = carry_for_phase(event.touch_phase, state.scroll_carry.get());
@@ -1109,7 +1258,7 @@ fn send_wheel_arrow_keys(state: &mut AttachedState, event: &ScrollEvent) {
     state.scroll_carry.set(remainder);
     let application_cursor_keys = state.model.borrow().application_cursor_keys();
     if let Some(bytes) = arrow_key_bytes_for_whole_rows(whole_rows, application_cursor_keys) {
-        state.writer.send_input(bytes);
+        writer.send_input(state.stream, bytes);
     }
 }
 
@@ -1348,8 +1497,13 @@ fn key_bytes_for_model(
 /// (`bracketed_paste`, R11) comes from: `Model`'s own accessor, read at the moment the paste
 /// is handled, rather than Step 6's literal `false` placeholder. The same extraction
 /// [`key_bytes_for_model`] gets, for the same reason.
-fn send_pasted_text_for_model(writer: &mut Writer, model: &Model, clipboard_text: Option<&str>) {
-    send_pasted_text(writer, clipboard_text, model.bracketed_paste());
+fn send_pasted_text_for_model(
+    writer: &mut Writer,
+    stream: u32,
+    model: &Model,
+    clipboard_text: Option<&str>,
+) {
+    send_pasted_text(writer, stream, clipboard_text, model.bracketed_paste());
 }
 
 /// A plain Cmd-V: the command key and nothing else besides the key itself (not Cmd-Shift-V,
@@ -1437,12 +1591,17 @@ fn wrap_bracketed_paste(text: &str, bracketed_paste: bool) -> String {
 /// real paste of nothing would ever produce, so nothing is the honest thing to send (checked
 /// before any wrapping, so an empty clipboard never produces a pair of markers around
 /// nothing either).
-fn send_pasted_text(writer: &mut Writer, clipboard_text: Option<&str>, bracketed_paste: bool) {
+fn send_pasted_text(
+    writer: &mut Writer,
+    stream: u32,
+    clipboard_text: Option<&str>,
+    bracketed_paste: bool,
+) {
     let Some(text) = clipboard_text.filter(|text| !text.is_empty()) else {
         return;
     };
     let text = wrap_bracketed_paste(text, bracketed_paste);
-    writer.send_input(ime::normalize_line_endings(&text).into_bytes());
+    writer.send_input(stream, ime::normalize_line_endings(&text).into_bytes());
 }
 
 impl EntityInputHandler for AppWindow {
@@ -1574,11 +1733,11 @@ impl Render for AppWindow {
         // the_release_at_most_once` proves the pure half of this directly), so a second
         // render while the window stays inactive finds nothing held and this is a no-op -
         // cheap on every ordinary render either way.
-        if let Some(state) = self.phase.attached_mut()
+        if let Some((state, writer)) = self.phase.attached_and_writer_mut()
             && !window.is_window_active()
             && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
         {
-            state.writer.send_input(bytes);
+            writer.send_input(state.stream, bytes);
         }
         let theme = Theme::with_default_session(self.appearance);
         match &self.phase {
@@ -1586,14 +1745,14 @@ impl Render for AppWindow {
             Phase::Disconnected(message) => {
                 placeholder(&theme, &format!("disconnected: {message}"))
             }
-            // This task's own restructuring: `map` still holds exactly one entry
+            // This task's own restructuring: `panes` still holds exactly one entry
             // throughout this task's whole life (`Phase::Attached`'s own doc) - `the_one_
             // entry` reaches it the same way every other call site now does, and the
             // `None` arm is an honest, never-taken-in-practice fallback rather than a
             // panic, since a task whose whole point is "nothing behaves differently"
             // should not newly make a frame's own render a panic site, even one this
             // task's own invariant never actually reaches.
-            Phase::Attached(map) => match the_one_entry(map) {
+            Phase::Attached(attachment) => match the_one_entry(&attachment.panes) {
                 None => placeholder(&theme, "connecting…"),
                 Some(state) => {
                     let terminal_theme = match theme.appearance() {
@@ -1805,6 +1964,156 @@ mod the_one_entry_tests {
 }
 
 #[cfg(test)]
+mod resolve_stream_tests {
+    use std::collections::HashMap;
+
+    use super::{resolve_ended_stream, resolve_stream, should_replace_phase_on_disconnect};
+
+    fn streams_and_panes() -> (
+        HashMap<u32, steg_sdk::PaneId>,
+        HashMap<steg_sdk::PaneId, String>,
+    ) {
+        let pane_a = steg_sdk::PaneId::from_raw(0xA);
+        let pane_b = steg_sdk::PaneId::from_raw(0xB);
+        let streams = HashMap::from([(7_u32, pane_a), (8_u32, pane_b)]);
+        let panes = HashMap::from([(pane_a, "a".to_owned()), (pane_b, "b".to_owned())]);
+        (streams, panes)
+    }
+
+    /// `resolve_stream` finds the registered stream's own pane, mutation through the
+    /// returned `&mut` touches only that one entry, and an unregistered stream answers
+    /// `None` with every entry left exactly as it was (task.md's own "no entry" policy:
+    /// "never routed to an arbitrary pane... every other pane's own state is untouched").
+    #[test]
+    fn resolve_stream_routes_to_the_right_pane_and_leaves_every_other_entry_untouched() {
+        let (streams, mut panes) = streams_and_panes();
+
+        let state = resolve_stream(&streams, &mut panes, 7).expect("stream 7 is registered");
+        state.push_str("-touched");
+        assert_eq!(
+            panes.get(&steg_sdk::PaneId::from_raw(0xA)).unwrap(),
+            "a-touched"
+        );
+        assert_eq!(panes.get(&steg_sdk::PaneId::from_raw(0xB)).unwrap(), "b");
+
+        let before = panes.clone();
+        assert_eq!(resolve_stream(&streams, &mut panes, 99), None);
+        assert_eq!(panes, before, "an unregistered stream must change nothing");
+    }
+
+    /// a-window-to-work-in/26's own proof: three streams, one ends mid-sequence, the
+    /// other two keep routing correctly to their own pane's state *after* it does -
+    /// `resolve_ended_stream` removes only the ended stream's own entry from `streams`,
+    /// never stopping the sequence for the others.
+    #[test]
+    fn resolve_ended_stream_removes_only_its_own_entry_and_the_others_keep_routing() {
+        let pane_a = steg_sdk::PaneId::from_raw(0xA);
+        let pane_b = steg_sdk::PaneId::from_raw(0xB);
+        let pane_c = steg_sdk::PaneId::from_raw(0xC);
+        let mut streams = HashMap::from([(7_u32, pane_a), (8_u32, pane_b), (9_u32, pane_c)]);
+        let mut panes: HashMap<steg_sdk::PaneId, Vec<&str>> = HashMap::from([
+            (pane_a, Vec::new()),
+            (pane_b, Vec::new()),
+            (pane_c, Vec::new()),
+        ]);
+
+        resolve_stream(&streams, &mut panes, 7)
+            .expect("stream 7 is registered")
+            .push("update-1-on-7");
+        resolve_stream(&streams, &mut panes, 8)
+            .expect("stream 8 is registered")
+            .push("update-1-on-8");
+        resolve_ended_stream(&mut streams, &mut panes, 7)
+            .expect("stream 7 is registered")
+            .push("ended-on-7");
+        assert!(
+            !streams.contains_key(&7),
+            "the ended stream's own entry must be removed"
+        );
+        // The two events that matter: routed to B and C *after* A's own stream ended -
+        // proving the sequence is never cut short by it.
+        resolve_stream(&streams, &mut panes, 8)
+            .expect("stream 8 must still route after stream 7 ended")
+            .push("update-2-on-8");
+        resolve_stream(&streams, &mut panes, 9)
+            .expect("stream 9 must still route after stream 7 ended")
+            .push("update-1-on-9");
+
+        assert_eq!(panes[&pane_a], vec!["update-1-on-7", "ended-on-7"]);
+        assert_eq!(panes[&pane_b], vec!["update-1-on-8", "update-2-on-8"]);
+        assert_eq!(panes[&pane_c], vec!["update-1-on-9"]);
+    }
+
+    /// Negative control for the test above (task.md's amendment: "restoring the
+    /// unconditional stop shows the other two receive nothing further") - the old shape,
+    /// stopping the whole sequence the moment the ended stream resolves, starves B and C
+    /// of the events they are owed afterwards.
+    #[test]
+    fn the_old_unconditional_stop_would_have_starved_the_other_two_streams() {
+        let pane_a = steg_sdk::PaneId::from_raw(0xA);
+        let pane_b = steg_sdk::PaneId::from_raw(0xB);
+        let pane_c = steg_sdk::PaneId::from_raw(0xC);
+        let mut streams = HashMap::from([(7_u32, pane_a), (8_u32, pane_b), (9_u32, pane_c)]);
+        let mut panes: HashMap<steg_sdk::PaneId, Vec<&str>> = HashMap::from([
+            (pane_a, Vec::new()),
+            (pane_b, Vec::new()),
+            (pane_c, Vec::new()),
+        ]);
+
+        resolve_stream(&streams, &mut panes, 7)
+            .expect("stream 7 is registered")
+            .push("update-1-on-7");
+        resolve_stream(&streams, &mut panes, 8)
+            .expect("stream 8 is registered")
+            .push("update-1-on-8");
+        // The old, unconditional-stop shape: the sequence simply ends here once the
+        // ended stream has been resolved, instead of continuing to the events for 8 and
+        // 9 the test above shows still arrive.
+        resolve_ended_stream(&mut streams, &mut panes, 7)
+            .expect("stream 7 is registered")
+            .push("ended-on-7");
+
+        assert_eq!(panes[&pane_a], vec!["update-1-on-7", "ended-on-7"]);
+        assert_eq!(
+            panes[&pane_b],
+            vec!["update-1-on-8"],
+            "stopping unconditionally on Ended never lets B's later event arrive"
+        );
+        assert_eq!(
+            panes[&pane_c],
+            Vec::<&str>::new(),
+            "stopping unconditionally on Ended never lets C's event arrive at all"
+        );
+    }
+
+    /// a-window-to-work-in/26's own amendment: one live (not yet ended) pane - a
+    /// `Disconnected` event should replace the phase, today's ordinary case.
+    #[test]
+    fn should_replace_phase_on_disconnect_is_true_for_a_live_pane() {
+        let panes = HashMap::from([(steg_sdk::PaneId::from_raw(0xA), false)]);
+        assert!(should_replace_phase_on_disconnect(&panes, |ended| *ended));
+    }
+
+    /// The one case this function exists for: the same single pane, now ended - a
+    /// `Disconnected` event must *not* replace the phase, so its own frozen screen and
+    /// banner are never overwritten by a disconnect that carries nothing new to show.
+    /// The only variable between this test and the one above is that one change.
+    #[test]
+    fn should_replace_phase_on_disconnect_is_false_once_the_only_pane_has_ended() {
+        let panes = HashMap::from([(steg_sdk::PaneId::from_raw(0xA), true)]);
+        assert!(!should_replace_phase_on_disconnect(&panes, |ended| *ended));
+    }
+
+    /// Nothing attached to protect - today's own unconditional-replace behaviour,
+    /// unaffected by this amendment (`should_replace_phase_on_disconnect`'s own doc).
+    #[test]
+    fn should_replace_phase_on_disconnect_is_true_for_no_panes_attached_at_all() {
+        let panes: HashMap<steg_sdk::PaneId, bool> = HashMap::new();
+        assert!(should_replace_phase_on_disconnect(&panes, |ended| *ended));
+    }
+}
+
+#[cfg(test)]
 mod pane_id_from_target_tests {
     use super::pane_id_from_target;
 
@@ -2011,9 +2320,6 @@ mod send_pasted_text_tests {
         let writer = Writer::new(
             app_side,
             writer_connection,
-            7,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
             events,
             crate::client::pending_pages(),
         );
@@ -2054,7 +2360,7 @@ mod send_pasted_text_tests {
     #[test]
     fn text_with_crlf_and_bare_lf_arrives_normalised_as_one_send() {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, Some("one\r\ntwo\nthree"), false);
+        send_pasted_text(&mut writer, 7, Some("one\r\ntwo\nthree"), false);
 
         let Incoming::Data { stream, bytes } = read_one(&mut server_side, &mut server_connection)
         else {
@@ -2071,9 +2377,9 @@ mod send_pasted_text_tests {
     #[test]
     fn a_paste_between_two_inputs_arrives_in_order_as_exactly_one_send_of_its_own() {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
-        writer.send_input(b"before".to_vec());
-        send_pasted_text(&mut writer, Some("pasted"), false);
-        writer.send_input(b"after".to_vec());
+        writer.send_input(7, b"before".to_vec());
+        send_pasted_text(&mut writer, 7, Some("pasted"), false);
+        writer.send_input(7, b"after".to_vec());
 
         let first = read_one(&mut server_side, &mut server_connection);
         let second = read_one(&mut server_side, &mut server_connection);
@@ -2096,7 +2402,7 @@ mod send_pasted_text_tests {
     #[test]
     fn no_clipboard_text_sends_nothing() {
         let (mut server_side, _server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, None, false);
+        send_pasted_text(&mut writer, 7, None, false);
         assert!(
             nothing_arrives_within_bound(&mut server_side),
             "a clipboard with no text at all must send nothing, not an empty frame",
@@ -2106,7 +2412,7 @@ mod send_pasted_text_tests {
     #[test]
     fn an_empty_clipboard_string_sends_nothing() {
         let (mut server_side, _server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, Some(""), false);
+        send_pasted_text(&mut writer, 7, Some(""), false);
         assert!(
             nothing_arrives_within_bound(&mut server_side),
             "an empty clipboard string must send nothing, not an empty frame",
@@ -2119,7 +2425,7 @@ mod send_pasted_text_tests {
     #[test]
     fn an_empty_clipboard_string_sends_nothing_even_with_bracketed_paste_on() {
         let (mut server_side, _server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, Some(""), true);
+        send_pasted_text(&mut writer, 7, Some(""), true);
         assert!(
             nothing_arrives_within_bound(&mut server_side),
             "an empty clipboard string must send nothing, bracketed paste on or not",
@@ -2132,7 +2438,7 @@ mod send_pasted_text_tests {
     #[test]
     fn bracketed_paste_on_wraps_the_pasted_text_in_the_standard_markers() {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
-        send_pasted_text(&mut writer, Some("pasted"), true);
+        send_pasted_text(&mut writer, 7, Some("pasted"), true);
 
         let Incoming::Data { bytes, .. } = read_one(&mut server_side, &mut server_connection)
         else {
@@ -2154,6 +2460,7 @@ mod send_pasted_text_tests {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
         send_pasted_text_for_model(
             &mut writer,
+            7,
             &model_with_bracketed_paste(true),
             Some("pasted"),
         );
@@ -2169,6 +2476,7 @@ mod send_pasted_text_tests {
         let (mut server_side, mut server_connection, mut writer) = writer_and_server();
         send_pasted_text_for_model(
             &mut writer,
+            7,
             &model_with_bracketed_paste(false),
             Some("pasted"),
         );
@@ -2492,35 +2800,35 @@ mod wheel_scroll_tests {
 }
 
 #[cfg(test)]
-mod end_every_attachment_tests {
+mod end_attachment_tests {
     use std::io::{self, Read};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
     use steg_sdk::{Connection, WireRole};
 
-    use super::end_every_attachment;
+    use super::end_attachment;
     use crate::client::{self, Client, Writer};
 
-    /// A real socket pair standing in for one attachment's own connection to the server -
-    /// `Client`'s reader and `Writer`'s writer sharing clones of the one socket, the same
+    /// A real socket pair standing in for the one connection's own pair - `Client`'s
+    /// reader and `Writer`'s writer sharing clones of the one socket, the same
     /// construction `client.rs`'s own `start_writer_and_client` test helper already uses
-    /// for a single pair (testing-rust.md: "a real socket in one is cheap and is not a
-    /// double"). Returns the peer end too, with `read_timeout` already set on it, before
-    /// this pair's own reader thread ever starts blocking on the other side of the same
-    /// socket: setting it only later, after a real shutdown has already unblocked a real
-    /// blocked read on this socket (found empirically, not in any doc), fails with `EINVAL`
-    /// on this platform - the existing `start_writer`/`start_writer_and_client` helpers in
-    /// `client.rs` happen never to set a timeout after calling `stop`, so this is not a
-    /// defect they would have caught. `Client::stop`/`Writer::stop` each shut their own
-    /// socket down (`client.rs`'s own doc on both - the reader and the writer share one
-    /// socket by design, the same one `shutdown_handle` is a clone of in each), which the
-    /// peer observes as EOF on its very next read - a real, end-to-end effect of a pair
-    /// being stopped, but not, on its own, a signal of *which* struct's own stop produced
-    /// it (review on pull request 212: either one alone already shuts the shared socket
-    /// down). `Client::is_stopped`/`Writer::is_stopped`, both test-only, are what the
-    /// tests below use to tell the two apart; this peer end is kept for the real-effect
-    /// check alongside them.
+    /// (testing-rust.md: "a real socket in one is cheap and is not a double"). Returns the
+    /// peer end too, with `read_timeout` already set on it, before this pair's own reader
+    /// thread ever starts blocking on the other side of the same socket: setting it only
+    /// later, after a real shutdown has already unblocked a real blocked read on this
+    /// socket (found empirically, not in any doc), fails with `EINVAL` on this platform -
+    /// the existing `start_writer`/`start_writer_and_client` helpers in `client.rs` happen
+    /// never to set a timeout after calling `stop`, so this is not a defect they would
+    /// have caught. `Client::stop`/`Writer::stop` each shut their own socket down
+    /// (`client.rs`'s own doc on both - the reader and the writer share one socket by
+    /// design, the same one `shutdown_handle` is a clone of in each), which the peer
+    /// observes as EOF on its very next read - a real, end-to-end effect of the pair being
+    /// stopped, but not, on its own, a signal of *which* struct's own stop produced it
+    /// (review on pull request 212: either one alone already shuts the shared socket
+    /// down). `Client::is_stopped`/`Writer::is_stopped`, both test-only, are what the test
+    /// below uses to tell the two apart; this peer end is kept for the real-effect check
+    /// alongside them.
     fn start_pair(stream: u32, read_timeout: Duration) -> (UnixStream, Client, Writer) {
         let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
         server_side
@@ -2543,30 +2851,14 @@ mod end_every_attachment_tests {
             events.clone(),
             pages.clone(),
         );
-        let writer = Writer::new(
-            app_side,
-            writer_connection,
-            stream,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
-            events,
-            pages,
-        );
+        let writer = Writer::new(app_side, writer_connection, events, pages);
         (server_side, app_client, writer)
     }
 
     /// `JoinHandle::join` has no timeout - the same reason `client.rs`'s own `bounded`
     /// helper exists (its module doc) - so the call under test runs on its own thread and
     /// this waits on a plain, timeout-capable channel from the test's own thread instead: a
-    /// broken mechanism fails the assertion below, not the test process. `thread::scope`
-    /// rather than `thread::spawn` (unlike `client.rs`'s own `bounded`, which has nothing
-    /// to borrow): `f` only needs to borrow this test's own pairs for as long as the call
-    /// under test runs, and a pair this test deliberately leaves untouched must stay owned
-    /// by the test itself until its own assertion runs - moving it into a spawned closure
-    /// instead, even one that never touches it, would drop (and so stop) it the moment
-    /// that closure returns, which would make every pair look stopped regardless of which
-    /// ones `end_every_attachment` was actually called against (found by this task's own
-    /// negative control, which this shape exists to keep working).
+    /// broken mechanism fails the assertion below, not the test process.
     fn bounded<T: Send>(f: impl FnOnce() -> T + Send) -> T {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -2601,108 +2893,31 @@ mod end_every_attachment_tests {
         }
     }
 
+    /// a-window-to-work-in/26's own single-pair successor to task 25's own
+    /// `ends_every_pair_handed_in_not_only_the_first`: this app never has more than one
+    /// `(Client, Writer)` pair to end, regardless of how many panes share the connection,
+    /// so the three-independent-pairs scenario that test modelled is no longer a shape
+    /// this app can produce - proves `end_attachment` ends the one pair's reader thread,
+    /// writer thread and socket.
     #[test]
-    fn ends_every_pair_handed_in_not_only_the_first() {
-        let bound = Duration::from_millis(500);
-        let (mut peer_1, mut client_1, mut writer_1) = start_pair(7, bound);
-        let (mut peer_2, mut client_2, mut writer_2) = start_pair(8, bound);
-        let (mut peer_3, mut client_3, mut writer_3) = start_pair(9, bound);
+    fn ends_the_one_pairs_reader_writer_and_socket() {
+        let (mut peer, mut client, mut writer) = start_pair(7, Duration::from_millis(500));
 
         bounded(|| {
-            end_every_attachment(
-                [
-                    (&mut client_1, &mut writer_1),
-                    (&mut client_2, &mut writer_2),
-                    (&mut client_3, &mut writer_3),
-                ]
-                .into_iter(),
-            );
+            end_attachment(&mut client, &mut writer);
         });
 
-        // The check that matters (review on pull request 212): `peer_sees_shutdown_
-        // within` below is a real effect, but not one this struct's own stop can claim
-        // alone - `Client::stop`/`Writer::stop` shut down a clone of the very same
-        // socket, so either one alone already produces that peer-side EOF. `is_stopped`
-        // reads each struct's own state directly, so a loop that stopped the client but
-        // not the writer (or the reverse) is caught here, not only a loop that skipped a
-        // pair outright.
+        // The check that matters (review on pull request 212, carried forward): `peer_
+        // sees_shutdown_within` below is a real effect, but not one this struct's own
+        // stop can claim alone - `Client::stop`/`Writer::stop` shut down a clone of the
+        // very same socket, so either one alone already produces that peer-side EOF.
+        // `is_stopped` reads each struct's own state directly, so a call that stopped
+        // the client but not the writer (or the reverse) is caught here too.
+        assert!(client.is_stopped(), "the client must be stopped");
+        assert!(writer.is_stopped(), "the writer must be stopped");
         assert!(
-            client_1.is_stopped(),
-            "the first pair's own client must be stopped"
+            peer_sees_shutdown_within(&mut peer),
+            "the socket must show the real effect of that stop too"
         );
-        assert!(
-            writer_1.is_stopped(),
-            "the first pair's own writer must be stopped"
-        );
-        assert!(
-            client_2.is_stopped(),
-            "the second pair's own client must be stopped too"
-        );
-        assert!(
-            writer_2.is_stopped(),
-            "the second pair's own writer must be stopped too"
-        );
-        assert!(
-            client_3.is_stopped(),
-            "the third pair's own client must be stopped too"
-        );
-        assert!(
-            writer_3.is_stopped(),
-            "the third pair's own writer must be stopped too"
-        );
-
-        assert!(
-            peer_sees_shutdown_within(&mut peer_1),
-            "the first pair's own socket must show the real effect of that stop too"
-        );
-        assert!(
-            peer_sees_shutdown_within(&mut peer_2),
-            "the second pair's own socket must show the real effect of that stop too"
-        );
-        assert!(
-            peer_sees_shutdown_within(&mut peer_3),
-            "the third pair's own socket must show the real effect of that stop too"
-        );
-    }
-
-    /// Negative control (task.md: "call the extracted function against only one of the
-    /// three pairs... and show the other two threads are not joined within the same
-    /// bound"): today's defect, before this task, is exactly this shape - `teardown`
-    /// calling `stop` through an accessor that finds only one entry. Deterministic
-    /// because it is about which pairs the function was actually called against, not
-    /// about timing: the second and third pairs' own sockets are never touched by
-    /// `end_every_attachment` here, so nothing races to make them look shut down within
-    /// the bound regardless of how long the bound is.
-    #[test]
-    fn calling_it_against_only_one_pair_leaves_the_others_running() {
-        let (mut peer_1, mut client_1, mut writer_1) = start_pair(7, Duration::from_millis(500));
-        let (mut peer_2, client_2, writer_2) = start_pair(8, Duration::from_millis(200));
-        let (mut peer_3, client_3, writer_3) = start_pair(9, Duration::from_millis(200));
-
-        bounded(|| {
-            end_every_attachment([(&mut client_1, &mut writer_1)].into_iter());
-        });
-
-        assert!(
-            peer_sees_shutdown_within(&mut peer_1),
-            "the one pair actually passed in must still be stopped and joined"
-        );
-        assert!(
-            !peer_sees_shutdown_within(&mut peer_2),
-            "a pair never passed to end_every_attachment must not be stopped or joined"
-        );
-        assert!(
-            !peer_sees_shutdown_within(&mut peer_3),
-            "a pair never passed to end_every_attachment must not be stopped or joined"
-        );
-
-        // This test's own cleanup, not part of what it proves: `Client`/`Writer` each
-        // stop themselves on `Drop` (`client.rs`'s own doc on both), so the two pairs
-        // this test deliberately left running still end here, rather than leaking their
-        // threads into whatever test the process runs next.
-        drop(client_2);
-        drop(writer_2);
-        drop(client_3);
-        drop(writer_3);
     }
 }

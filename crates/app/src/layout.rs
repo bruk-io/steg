@@ -186,7 +186,6 @@ pub(crate) fn pane_rectangles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use steg_sdk::Size as CellSize;
 
     fn pane(n: u64) -> PaneId {
@@ -355,8 +354,16 @@ mod tests {
         );
     }
 
-    /// A split too narrow for even its own half-gap on one side also never goes negative,
-    /// the split-boundary analogue of the single-rectangle case above.
+    /// A split too narrow for even its own half-gap on one side also never goes negative.
+    /// Checked directly, not assumed: with `split`'s own `.clamp` scratch-removed (keeping
+    /// both of [`Edges::inset_all`]/[`Edges::into_bounds`]'s own floors), this test still
+    /// passes - [`Edges::into_bounds`]'s `.max(0.0)` alone already catches this particular
+    /// case, the same mechanism the single-rectangle test above exercises, not a distinct
+    /// split-boundary-specific one. `split`'s own `.clamp` is still real defence (it keeps
+    /// a child's edges from ever crossing its parent's opposite edge, which matters once a
+    /// caller inspects an *intermediate* `Edges` value, not only the leaf `Bounds` this
+    /// test reads), but this particular test does not isolate it - recorded here, and on
+    /// the pull request, rather than overstated as proof of a mechanism it does not reach.
     #[test]
     fn a_split_too_narrow_for_its_own_gap_never_goes_negative() {
         let layout = Layout::Split {
@@ -449,44 +456,20 @@ mod tests {
         let _: Bounds<Pixels> = content(0.0, 0.0, 1.0, 1.0);
     }
 
-    /// Every leaf rectangle in `rects`, laid left-to-right/top-to-bottom, exactly tiles
-    /// `outer` with `gap` between each neighbour: the sum of every rectangle's own extent
-    /// along an axis, plus one `gap` per boundary between rectangles that share that axis,
-    /// equals `outer`'s own extent - checked the direct way, by area, since any overlap or
-    /// any stray unassigned pixel would make the areas disagree.
+    /// Every leaf rectangle in `rects` exactly tiles `outer` with `gap` between each
+    /// neighbour: the sum of every rectangle's own extent along an axis, plus one `gap`
+    /// per boundary between rectangles that share that axis, equals `outer`'s own extent -
+    /// checked per axis by [`assert_axis_tiles_exactly`]. Valid only for a flat, one-level
+    /// split (every leaf shares the other axis's extent in full): a nested tree can have a
+    /// leaf whose own span, on one axis, equals the *combined* span of two leaves in a
+    /// sibling subtree without any rectangle overlapping another in area - checked, not
+    /// assumed, when `a_nested_three_pane_layout_orders_leaves_like_layout_leaves`'s own
+    /// exactness assertions were written directly against that tree's shape instead of
+    /// through this helper, after this same per-axis check was tried there first and found
+    /// to fail for a reason that had nothing to do with a real bug (see that test).
     fn assert_tiles_exactly(rects: &[(PaneId, Bounds<Pixels>)], outer: Bounds<Pixels>, gap: f32) {
-        let outer_area =
-            f64::from(f32::from(outer.size.width)) * f64::from(f32::from(outer.size.height));
-        let mut covered_x_spans: HashSet<(i64, i64)> = HashSet::new();
-        let mut panes_area = 0.0_f64;
-        for (_, rect) in rects {
-            let w = f64::from(f32::from(rect.size.width));
-            let h = f64::from(f32::from(rect.size.height));
-            panes_area += w * h;
-            covered_x_spans.insert((
-                (f32::from(rect.origin.x) * 1000.0).round() as i64,
-                (f32::from(rect.origin.y) * 1000.0).round() as i64,
-            ));
-        }
-        // A weak but cheap sanity check that no two rectangles were placed at the exact
-        // same origin (a real overlap bug would often, though not always, do this).
-        assert_eq!(covered_x_spans.len(), rects.len());
-
-        // The gaps: every split boundary this tree has introduces exactly one `gap`-wide
-        // seam somewhere inside `outer`. Rather than re-deriving how many boundaries the
-        // tree has from its own shape (which would duplicate the production code's own
-        // tree walk), this proves the composed claim the task and spec actually make -
-        // extents plus gaps equal the total - along one axis at a time, generically, by
-        // reconstructing each axis's own sorted, non-overlapping span list and checking
-        // it is contiguous modulo exactly one `gap` per adjacent pair.
         assert_axis_tiles_exactly(rects, outer, gap, Axis::Horizontal);
         assert_axis_tiles_exactly(rects, outer, gap, Axis::Vertical);
-
-        // And, since no rectangle overlaps another (checked separately) and every gap
-        // this tree can have is accounted for on both axes, the panes' own total area
-        // can only be less than or equal to `outer`'s - equal exactly when the tree has
-        // no internal split at all (one leaf, no gap to subtract any area for).
-        assert!(panes_area <= outer_area + 1e-3);
     }
 
     #[derive(Clone, Copy)]

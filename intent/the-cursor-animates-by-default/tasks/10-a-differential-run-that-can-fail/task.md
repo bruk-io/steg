@@ -336,7 +336,13 @@ generator or a second pair of tests alongside the existing ones.
 - The run asserts a minimum, measured coverage: at least half of all streams end on a fact other
   than `NoRequest`, and each of the three facts is reached by at least the floor item 4 states (or
   a higher one, measured and substituted once real numbers are in) - asserted by the test itself,
-  not merely reported.
+  not merely reported. **Corrected, 2026-12-21** (see "Amended 2026-12-21" below): met by a
+  different statistic than the one stated above, found wrong by the first review round - the
+  floor now asserts that at least one in four streams end on a fact different from their own
+  starting prefix's (`moved`), and that each of the three facts is arrived at, from a different
+  starting fact, by at least one in twenty-five streams (`arrived_at`), with the required
+  demonstration (the generator reduced to single bytes, prefixes kept, fails the floor) posted on
+  the pull request.
 - The strongest comparison the engine's existing wrapper allows is used, written out as the table
   in item 5, with no stronger oracle invented and the one checked for
   (`Terminal.Cursor.is_default`) confirmed, by reading, not exposed through the C API at all -
@@ -353,8 +359,96 @@ generator or a second pair of tests alongside the existing ones.
 - The bounded run's own measured wall time is posted on the pull request and stays inside the same
   order of magnitude already established for this tier; the `#[ignore]`d larger run and its own
   `just` recipe are kept, unchanged in shape, re-measured if their own time changed materially.
+  **Corrected, 2026-12-21** (see "Amended 2026-12-21" below): the bounded run's own stream count
+  and length changed (3,000/24 to 1,500/10), per item 8's own licence to turn that dial - met as
+  stated. The large run's own stream count and length also changed (150,000/32 to 100,000/14) -
+  a real departure from "kept, unchanged in shape", not covered by item 8's licence as stated;
+  accepted by the orchestrator below for the measured reason given.
 - `just test -p steg-sdk -p steg-kernel -p steg-server` passes (or whatever `just show-affected`
   selects for the real diff). `just check` passes on this task's own branch, built on top of
   task 07.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch, and both are
   posted on the pull request, along with the pull request's own verified push.
+
+## Amended 2026-12-21: what pull request 229 actually built, where it departs from the text above
+
+Built as pull request 229 (head `7686dbac63eb1ed0c43e0fed3c428d75ab590149`), reviewed clean in
+two rounds
+(https://github.com/bruk-io/steg/pull/229#issuecomment-7923610414 and
+https://github.com/bruk-io/steg/pull/229#issuecomment-7924678193). Four departures, recorded here
+so this document matches what is accepted.
+
+**1. The coverage floor (item 4) is a different statistic than the one proposed above.** This
+task's own text asked for a floor stated as absolute end-fact shares: "at least half of all
+streams (summed whole-run, across the three cycled prefixes) end on a fact other than
+`NoRequest`; each of the three facts ... is reached by at least one in roughly seven streams."
+The first review round showed that statistic is satisfied by the three fixed starting-fact
+prefixes alone, before the random tail does anything: with the generator's whole-token loop
+disabled (single random bytes only) but the prefixes kept exactly as committed, the floor as
+first built still passed, because the prefixes alone put roughly a third of all streams on each
+of `NoRequest`/`Blinking`/`Steady`, regardless of what the tail did - a hollow generator could
+have passed it. Found by review, not by the builder.
+
+What is accepted instead (`Coverage::assert_floor`, `crates/kernel/src/terminal.rs`): the floor
+measures the random tail's own effect relative to each stream's own starting fact, not an
+absolute share. `moved` counts how many streams end on a fact different from their own prefix's;
+`arrived_at[fact]` counts, of those, how many arrive at each of the three facts specifically from
+a different starting fact. The code asserts `moved` is at least one in four streams of the whole
+run, and each `arrived_at[fact]` is at least one in twenty-five streams of the whole run. Measured
+at the final commit, both runs consistent with each other: the bounded run (1,500 streams) has
+967 streams (64.5%) move, arriving at `NoRequest` 229 times (15.3%), `Blinking` 450 times (30.0%),
+`Steady` 288 times (19.2%); the large run (100,000 streams) has 66,544 streams (66.5%) move,
+arriving at `NoRequest` 16,700 times (16.7%), `Blinking` 30,363 times (30.4%), `Steady` 19,481
+times (19.5%). The required demonstration, posted on the pull request and reproduced by the
+second review round: with the generator reduced to single bytes (the whole-token loop disabled)
+but the three prefixes kept exactly as committed, only 6 of 1,500 streams (0.4%) ever move off
+their own prefix's fact, and the floor fails; restored, it passes.
+
+**2. The run sizes.** This task's own "Why this is sized 5" cites task 07's committed figures,
+confirmed at task 07's own merged commit (`7428e48d`,
+`crates/kernel/src/terminal.rs`): the bounded run at 3,000 streams of length 24, the large run at
+150,000 streams of length 32. The accepted build, confirmed at this task's own final commit,
+reads 1,500 streams of length 10 (bounded) and 100,000 streams of length 14 (large). The bounded
+change is sanctioned directly by item 8's own licence to turn the stream-count-or-length dial to
+stay inside the same time budget: the builder measured 0.79-0.98s across several isolated runs,
+inside the existing "comfortably under a second or two" tier. The large run's change is not
+covered by item 8's own text, which says that run is "kept, unchanged in shape" - a real
+departure, made because the richer per-stream work (whole tokens, three comparison ways) would
+have pushed the committed 150,000/32 well past a minute; the builder measured the accepted
+100,000/14 at 56.8-58.0s (two measurements, before and after the `transition_escape` fix below),
+in the same order of magnitude as pull request 219's own measured 62.8s for the old generator's
+150,000/32.
+
+**3. The watcher fix.** The run found a real disagreement in the intolerable direction (item 5's
+own table): a byte in `0xA0..=0xFF` arriving immediately after a lone `ESC` fell back to
+`Ground` instead of leaving the scan waiting in `Escape`, so a RIS (or any other recognised
+escape) arriving right after it was never seen at all - minimised to `\x1b[1 q\x1b\xA0c`. Fixed in
+`transition_escape` (`crates/kernel/src/cursor_blink_request.rs`), under item 7's own provision
+for the intolerable direction: small, inside the watcher's own state machine, reusing the
+`anywhere_high_byte` partition `transition_csi` and `transition_string` already share. Pinned by
+the unit test `cursor_blink_request::tests::a_byte_in_the_group_3_high_range_right_after_a_lone_escape_leaves_a_pending_ris_recognised`,
+and by two differential tests in `terminal.rs`:
+`a_group_2_high_byte_right_after_a_lone_escape_restarts_a_csi_and_dispatches_mode_12_set` and
+`a_group_3_high_byte_right_after_a_lone_escape_leaves_a_pending_ris_recognised`.
+
+**4. The recorded ceiling.** This comparison cannot see a mode-12 reset wrongly recorded as
+`Steady`: mode 12 only ever touches the engine's own `cursor_blinking` bit, never `cursor.style`,
+so a mode-12 reset always leaves the engine's own `blinking` reading `false` regardless - and
+`(Steady, blinking == false)` is the table's own agreement row, identical to what a correctly
+resolved `NoRequest` produces against the same, unconstrained value. Guarded instead by two
+hand-written tests, named by `cursor_blink_request.rs`'s own module documentation:
+`mode_12_reset_alone_is_no_request` and `cnorms_own_bytes_resolve_to_no_request` (both pre-dating
+this task; this task added only the module-doc paragraph naming them against this ceiling).
+Closing this ceiling - asking the vendored engine directly what a program last requested, instead
+of watching for it - belongs to the parked intent `ask-the-engine-what-the-cursor-was-asked`, not
+reopened or waited on here.
+
+**The orchestrator's decision, standing in for the owner, 2026-12-21.** All four departures are
+accepted as built: the first two rewritten `Coverage` floor's own intent (a floor that fails
+outright if the run goes vacuous again) is unchanged by the fact it now measures a different
+statistic, and the rewrite strictly dominates the one proposed above for that purpose; the large
+run's own shape change is the dial item 8 already licenses for the bounded run, extended here to
+the large run for the same, measured reason; the `transition_escape` fix is exactly what item 7's
+own provision for the intolerable direction anticipates; and the mode-12-reset ceiling is a
+confirmed limit of what the engine's wrapper exposes, not a gap in this task's own work. Pull
+request 229 stands as built and reviewed; nothing here reopens it.

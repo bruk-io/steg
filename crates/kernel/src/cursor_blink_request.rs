@@ -260,6 +260,29 @@ impl CsiState {
     }
 }
 
+/// Whether `final_byte` is one of the four final bytes
+/// [`CsiState::resolve`]'s own match (`:249-258`) can dispatch on - the
+/// only bytes any input could possibly make it return anything other
+/// than [`CsiOutcome::Unrecognised`] for: `b'q'` (`:250`, DECSCUSR),
+/// `b'h'` (`:253`, mode set), `b'l'` (`:254`, mode reset) and `b'p'`
+/// (`:255-257`, DECSTR). Every other final byte falls to `resolve`'s own
+/// catch-all (`:258`) regardless of marker, intermediate count,
+/// parameter values or anything else about the sequence.
+///
+/// A deliberate over-approximation: it does not also check the marker
+/// or intermediate each of those four arms still guards on, which is
+/// exactly what keeps it free of those guards - `the-cursor-animates-
+/// by-default/09-skipping-sequences-that-cannot-matter`'s own lazy skip
+/// (`CursorBlinkRequest::observe`) only ever needs to ask "could this
+/// final possibly matter", never "does this exact sequence match one of
+/// the four arms". If `resolve` ever gains a fifth dispatching arm on a
+/// different final byte, this must gain it too - the equivalence test
+/// (`the_fast_path_agrees_with_a_byte_at_a_time_reference_over_a_seeded_corpus`)
+/// is the mechanical guard that catches a mismatch between the two.
+fn final_byte_may_dispatch(byte: u8) -> bool {
+    matches!(byte, b'q' | b'h' | b'l' | b'p')
+}
+
 /// What a complete CSI sequence resolved to: confidently one of the
 /// three CSI-based forms this watcher recognises, or not confidently
 /// any of them, in which case the fact is left exactly as it was (the
@@ -403,8 +426,32 @@ impl CursorBlinkRequest {
     /// Ground`, every byte still goes through `observe_byte` one at a
     /// time, exactly as it already did before this fast path existed -
     /// only `Ground` itself has a one-byte search target, the five
-    /// string states and the CSI/escape states do not (the task's own
-    /// part 3: a string-state fast path is not built here, unmeasured).
+    /// string states do not (the task's own part 3: a string-state fast
+    /// path is not built here, unmeasured).
+    ///
+    /// The CSI lazy skip (`the-cursor-animates-by-default/09-skipping-
+    /// sequences-that-cannot-matter`): whenever this loop reaches
+    /// `ScanState::Csi(csi)` with `csi` at its `Default` value - true
+    /// right after a `[` has just been consumed, whichever call or byte
+    /// produced that, part 3's own predicate, not a list of causes - and
+    /// bytes remain, it looks ahead in a tight, compare-only loop over
+    /// the plain parameter and intermediate range (`0x20..=0x3F`,
+    /// `transition_csi`'s own doc) to the first byte outside it. If that
+    /// byte is a final [`is_final_byte`] recognises and
+    /// [`final_byte_may_dispatch`] returns `false` for, the whole
+    /// sequence - every byte scanned, plus that final - is consumed in
+    /// this one step, straight back to `ScanState::Ground`: `self.fact`
+    /// cannot have changed ([`final_byte_may_dispatch`]'s own doc), and
+    /// every other field of the `CsiState` built so far is discarded
+    /// with it, since none of it was ever consulted. In every other
+    /// case (a final [`final_byte_may_dispatch`] returns `true` for,
+    /// any other byte at all, or the buffer ending before any byte left
+    /// the range) this step consumes nothing at all, and falls back to
+    /// stepping just the one byte the lookahead started comparing from
+    /// through `observe_byte`, the unmodified per-byte machine, exactly
+    /// as it already runs today; a `CsiState` carried in from an earlier
+    /// call with any non-default field never reaches this branch, so it
+    /// is excluded by construction, not by a separate check.
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
@@ -426,6 +473,29 @@ impl CursorBlinkRequest {
                         // further to step.
                         break;
                     }
+                }
+            } else if matches!(&self.state, ScanState::Csi(csi) if *csi == CsiState::default()) {
+                // Just recognised `ESC [` (by whichever path led here):
+                // look ahead over the parameter/intermediate range only,
+                // never stepping `observe_byte` for any of it unless the
+                // skip itself turns out not to apply.
+                let mut j = i;
+                while j < bytes.len() && (0x20..=0x3F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && is_final_byte(bytes[j]) && !final_byte_may_dispatch(bytes[j])
+                {
+                    // The whole sequence cannot have changed the fact -
+                    // consume it in one step, nothing else touched.
+                    self.state = ScanState::Ground;
+                    i = j + 1;
+                } else {
+                    // Could matter, or the buffer ended first: consume
+                    // nothing here, fall back to the unmodified per-byte
+                    // machine, starting from the byte the lookahead's
+                    // own loop started comparing from.
+                    self.observe_byte(bytes[i]);
+                    i += 1;
                 }
             } else {
                 self.observe_byte(bytes[i]);
@@ -629,7 +699,7 @@ fn is_final_byte(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::CursorBlinkRequest;
+    use super::{CursorBlinkRequest, final_byte_may_dispatch};
     use steg_sdk::BlinkRequest;
 
     /// The same baseline the existing kernel test
@@ -1760,6 +1830,341 @@ mod tests {
                 watcher.bytes_stepped, expected,
                 "step count must not depend on how the buffer was split, split at {split}"
             );
+        }
+    }
+
+    // `the-cursor-animates-by-default/09-skipping-sequences-that-cannot-
+    // matter`: the CSI lazy skip (`final_byte_may_dispatch`, the
+    // lookahead in `observe`), its equivalence proof extended over
+    // every final byte and shape (part 4), and the step-count's own
+    // exact counts and bound under a split (part 5, amended
+    // 2026-12-21).
+
+    /// Every CSI final byte crossed with parameter/marker/intermediate
+    /// shape (part 4, required): `0x40..=0x7E` (63 values) x {no
+    /// params, one param, several params} x {no marker, the `?`
+    /// marker} x {no intermediates, one, two} - 1134 complete CSI
+    /// sequences, each `ESC [` through its own final byte. `;` is
+    /// always the separator between parameters (`:` is a different,
+    /// already-tested shape - `CsiState::saw_colon_separator`'s own
+    /// doc), and `' '` (`0x20`) is always the intermediate byte - the
+    /// per-byte machine only cares whether a byte falls in `0x20..=
+    /// 0x2F`, never which one, so one representative value covers the
+    /// range (`transition_csi`'s own `0x20..=0x2F` arm).
+    fn all_final_byte_combinations() -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(63 * 3 * 2 * 3);
+        for final_byte in 0x40u8..=0x7E {
+            for params in [&b""[..], &b"5"[..], &b"5;9"[..]] {
+                for marker in [&b""[..], &b"?"[..]] {
+                    for intermediates in [&b""[..], &b" "[..], &b"  "[..]] {
+                        let mut seq = vec![0x1B, b'['];
+                        seq.extend_from_slice(marker);
+                        seq.extend_from_slice(params);
+                        seq.extend_from_slice(intermediates);
+                        seq.push(final_byte);
+                        out.push(seq);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Part 4's own all-finals sweep: each of the 1134 combinations
+    /// above, planted at every offset `0..=16` relative to the
+    /// eight-byte word `find_byte` scans in, inside a deterministic,
+    /// seeded run of filler, fed whole and split at every byte
+    /// boundary. The fast path and the byte-at-a-time reference must
+    /// agree on every one, on both the recorded fact and the internal
+    /// scan state (`assert_fast_path_agrees_with_the_reference`'s own
+    /// doc). This is the mechanical guard `final_byte_may_dispatch`'s
+    /// own doc names: if `CsiState::resolve` ever gains a fifth
+    /// dispatching arm this sweep does not also know about, some final
+    /// byte in this range disagrees.
+    #[test]
+    fn the_fast_path_agrees_with_the_reference_over_every_csi_final_byte_and_shape() {
+        let mut rng = Lcg::new(0xFEED_C0DE_1234_5678);
+        let mut cases = 0u64;
+        for seq in all_final_byte_combinations() {
+            for prefix_len in 0..=16 {
+                let mut bytes = filler_bytes(&mut rng, prefix_len);
+                bytes.extend_from_slice(&seq);
+                bytes.extend_from_slice(&filler_bytes(&mut rng, 3));
+
+                let context = format!("final-byte sweep seq {seq:?}, prefix_len {prefix_len}");
+                for split in 0..=bytes.len() {
+                    assert_fast_path_agrees_with_the_reference(&bytes, split, &context);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(
+            cases > 100_000,
+            "the final-byte sweep must actually exercise a large number of cases, got {cases}"
+        );
+    }
+
+    /// Each kind of byte the per-byte machine treats differently inside
+    /// a CSI body (part 4's own list): `ESC`, `CAN`, `SUB`, an ordinary
+    /// C0 control, `DEL`, one byte from each of the `0x80..=0x9F`
+    /// partition's own two groups (`transition_csi`'s own doc: group 1
+    /// lands in `Ground`, group 2 in a different live state), `0x9B` on
+    /// its own (the one byte of group 2 genuinely distinguishable from
+    /// the rest - `byte_0x9a_aborts_to_ground_while_0x9b_restarts_a_
+    /// fresh_csi`, above), and one byte from `0xA0..=0xFF` (no row in
+    /// the real table at all, scanning continues undisturbed).
+    const INTERRUPTING_BYTES: [u8; 9] = [
+        0x1B, // ESC
+        0x18, // CAN
+        0x1A, // SUB
+        0x05, // an ordinary C0 control
+        0x7F, // DEL
+        0x85, // 0x80..=0x9F group 1: ends the CSI, lands in Ground
+        0x90, // 0x80..=0x9F group 2 (not 0x9B): lands in a string-skip state
+        0x9B, // 0x80..=0x9F group 2's own 0x9B: restarts a fresh CSI
+        0xA0, // 0xA0..=0xFF: no row in the table, undisturbed
+    ];
+
+    /// Each interrupting byte above, planted at four positions around a
+    /// base skippable CSI sequence (`?12;34 ` through the final `M`,
+    /// `0x4D` - outside `{q, h, l, p}`), covering both before and after
+    /// the point the lookahead would otherwise have reached a final
+    /// byte (part 4's own requirement): right after `[` (interrupting
+    /// the scan at its very first byte - "before"), in the middle of
+    /// the parameter run ("before"), in the final's own place, so the
+    /// byte the lookahead's scan stops at is the interrupting byte
+    /// itself rather than `M` (exactly "the point... a final byte" -
+    /// "at/after" in the sense that nothing of the original final
+    /// survives), and right after the complete, already-dispatched
+    /// sequence ("after" the point a real final was in fact reached).
+    fn interrupting_byte_snippets() -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(INTERRUPTING_BYTES.len() * 4);
+        for &byte in &INTERRUPTING_BYTES {
+            out.push(vec![
+                0x1B, b'[', byte, b'?', b'1', b'2', b';', b'3', b'4', b' ', b'M',
+            ]); // right after `[`
+            out.push(vec![
+                0x1B, b'[', b'?', b'1', b'2', byte, b';', b'3', b'4', b' ', b'M',
+            ]); // mid-parameter-run
+            out.push(vec![
+                0x1B, b'[', b'?', b'1', b'2', b';', b'3', b'4', b' ', byte,
+            ]); // replaces the final itself
+            out.push(vec![
+                0x1B, b'[', b'?', b'1', b'2', b';', b'3', b'4', b' ', b'M', byte,
+            ]); // right after the complete sequence
+        }
+        out
+    }
+
+    /// Part 4's own interrupting-byte coverage: each snippet above, at
+    /// every word-boundary offset and every split position - a
+    /// sequence that would have been skippable except for an
+    /// interrupting byte must fall back correctly, not merely happen
+    /// to agree by luck (part 4's own wording).
+    #[test]
+    fn the_fast_path_agrees_with_the_reference_for_every_kind_of_interrupting_byte() {
+        let mut rng = Lcg::new(0x1057_B17E_5EED_0002);
+        let mut cases = 0u64;
+        for seq in interrupting_byte_snippets() {
+            for prefix_len in 0..=16 {
+                let mut bytes = filler_bytes(&mut rng, prefix_len);
+                bytes.extend_from_slice(&seq);
+                bytes.extend_from_slice(&filler_bytes(&mut rng, 3));
+
+                let context = format!("interrupting-byte seq {seq:?}, prefix_len {prefix_len}");
+                for split in 0..=bytes.len() {
+                    assert_fast_path_agrees_with_the_reference(&bytes, split, &context);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(
+            cases > 1000,
+            "the interrupting-byte corpus must actually exercise a large number of cases, got \
+             {cases}"
+        );
+    }
+
+    // Part 5 (amended 2026-12-21): exact step counts fed whole, the
+    // general shape, and the bound under a split for a skippable
+    // stream.
+
+    /// The task's own first hand-worked example: three colour-change
+    /// sequences, each ending `m`, interleaved with one printable byte
+    /// each. Each sequence costs exactly 2 (`ESC`, then `[`, both
+    /// already stepped by the time the lookahead runs); the lookahead
+    /// consumes `31m`/`32m`/`0m` in one step apiece, for `0` further
+    /// steps per sequence, and the printable bytes cost `0` as they
+    /// already do today.
+    #[test]
+    fn step_count_is_6_for_three_colour_change_sequences_fed_whole() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[31mX\x1b[32mY\x1b[0mZ");
+        assert_eq!(watcher.bytes_stepped, 6);
+    }
+
+    /// The task's own second hand-worked example: two cursor-addressing
+    /// sequences, each ending `H` (`0x48`, not `b'h'` `0x68` - outside
+    /// `{q, h, l, p}`), interleaved with three printable bytes each.
+    /// Each sequence costs exactly 2, the same as the colour example
+    /// above, and `abc`/`def` cost `0`.
+    #[test]
+    fn step_count_is_4_for_two_cursor_addressing_sequences_fed_whole() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[1;1Habc\x1b[2;1Hdef");
+        assert_eq!(watcher.bytes_stepped, 4);
+    }
+
+    /// The task's own third hand-worked example: a DECSCUSR steady
+    /// sequence, an acted-on sequence. The lookahead's loop scans `2`,
+    /// ` ` (both in `0x20`-`0x3F`) and stops at `q` (outside the
+    /// range); `q` is a final `final_byte_may_dispatch` returns `true`
+    /// for, so nothing is consumed by the skip and the per-byte machine
+    /// steps `2`, ` `, `q` in the ordinary way, on top of the `ESC` and
+    /// `[` already stepped - the sequence's own full length.
+    #[test]
+    fn step_count_is_5_for_a_decscusr_steady_sequence_fed_whole() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b[2 q");
+        assert_eq!(watcher.bytes_stepped, 5);
+    }
+
+    /// The general shape behind the first two hand-worked examples: any
+    /// final `final_byte_may_dispatch` returns `false` for costs
+    /// exactly 2 when the whole sequence is fed in one call, regardless
+    /// of how many parameters or intermediates its body carries.
+    #[test]
+    fn every_skippable_final_steps_exactly_2_per_sequence_fed_whole() {
+        for final_byte in 0x40u8..=0x7E {
+            if final_byte_may_dispatch(final_byte) {
+                continue;
+            }
+            let mut bytes = vec![0x1B, b'[', b'?', b'1', b'2', b';', b'3', b'4', b' ', b' '];
+            bytes.push(final_byte);
+            let mut watcher = CursorBlinkRequest::new();
+            watcher.observe(&bytes);
+            assert_eq!(
+                watcher.bytes_stepped, 2,
+                "final byte {final_byte:#04x} must cost exactly 2 (ESC, then `[`) regardless of \
+                 parameters or intermediates, bytes: {bytes:?}"
+            );
+        }
+    }
+
+    /// The general shape behind the third hand-worked example, and
+    /// claim 4 of the "Amended 2026-12-21" section: a stream of only
+    /// the four sequences the watcher acts on steps its own full
+    /// length, and that total does not change under any split - every
+    /// byte is stepped either way.
+    #[test]
+    fn the_acted_on_stream_steps_its_own_full_length_unchanged_by_any_split() {
+        let bytes: &[u8] = b"\x1b[2 q\x1b[?12h\x1b[!p\x1b[?12l";
+        let whole_len = bytes.len();
+        for split in 0..=bytes.len() {
+            let mut watcher = CursorBlinkRequest::new();
+            watcher.observe(&bytes[..split]);
+            watcher.observe(&bytes[split..]);
+            assert_eq!(
+                watcher.bytes_stepped, whole_len,
+                "a stream of only sequences the watcher acts on must step its own full length \
+                 regardless of split, split at {split}"
+            );
+        }
+    }
+
+    /// The "Amended 2026-12-21" section's own required exact assertion:
+    /// `b"\x1b[31m"` split right after the `3`. The first call steps
+    /// `ESC` and `[` (2), then the lookahead scans `3` and finds the
+    /// buffer ends inside the range - "the buffer ended before any byte
+    /// left the range" (part 3) - so it falls back and steps `3` (3);
+    /// the second call's carried state (`param_acc == 3`, `phase ==
+    /// CsiPhase::Param`) is not `CsiState::default()`, so the lookahead
+    /// does not run at all, and the per-byte machine steps `1` and `m`
+    /// (5 total) - the whole-buffer count of `2` plus `31m`'s own 3
+    /// body bytes.
+    #[test]
+    fn a_skippable_sequence_split_right_after_its_first_digit_costs_the_whole_buffer_count_plus_its_own_body()
+     {
+        let bytes: &[u8] = b"\x1b[31m";
+
+        let mut whole = CursorBlinkRequest::new();
+        whole.observe(bytes);
+        assert_eq!(whole.bytes_stepped, 2, "the whole buffer costs exactly 2");
+
+        let mut split = CursorBlinkRequest::new();
+        split.observe(&bytes[..3]); // "\x1b[3"
+        split.observe(&bytes[3..]); // "1m"
+        assert_eq!(
+            split.bytes_stepped, 5,
+            "split after the `3`: the whole-buffer count of 2, plus `31m`'s own 3 body bytes"
+        );
+    }
+
+    /// Claim 3 of the "Amended 2026-12-21" section, over every split
+    /// position of the three-colour-sequence example: the step count
+    /// is never less than the whole-buffer count, never more than the
+    /// whole-buffer count plus the body bytes (the byte after `ESC [`
+    /// through the final, inclusive) of whichever single sequence the
+    /// split falls inside, and equal to the whole-buffer count exactly
+    /// on every split that falls on a sequence boundary. A split lands
+    /// strictly inside a sequence's own body only once at least one
+    /// parameter byte has already been stepped in the call that ends
+    /// there - `start + 2` is the index right after `ESC [` itself, so
+    /// a split at or before it always lands with a still-default
+    /// `CsiState` carried forward, costing nothing extra.
+    #[test]
+    fn the_step_count_for_a_skippable_only_stream_is_bounded_under_every_split() {
+        let bytes: &[u8] = b"\x1b[31mX\x1b[32mY\x1b[0mZ";
+        let whole_count = {
+            let mut w = CursorBlinkRequest::new();
+            w.observe(bytes);
+            w.bytes_stepped
+        };
+        assert_eq!(whole_count, 6);
+
+        // Each sequence's own `[start, end)` span in `bytes` and its
+        // own body byte count (the byte after `ESC [` through the
+        // final, inclusive).
+        let sequences: [(usize, usize, usize); 3] = [
+            (0, 5, 3),   // "\x1b[31m": body "31m"
+            (6, 11, 3),  // "\x1b[32m": body "32m"
+            (12, 16, 2), // "\x1b[0m": body "0m"
+        ];
+
+        for split in 0..=bytes.len() {
+            let mut watcher = CursorBlinkRequest::new();
+            watcher.observe(&bytes[..split]);
+            watcher.observe(&bytes[split..]);
+            let count = watcher.bytes_stepped;
+
+            assert!(
+                count >= whole_count,
+                "split at {split} must never cost less than the whole-buffer count \
+                 {whole_count}, got {count}"
+            );
+
+            let inside = sequences
+                .iter()
+                .find(|&&(start, end, _)| split > start + 2 && split < end);
+
+            match inside {
+                Some(&(_, _, body_len)) => {
+                    let bound = whole_count + body_len;
+                    assert!(
+                        count <= bound,
+                        "split at {split} must cost at most {bound} (whole-buffer \
+                         {whole_count} plus that sequence's own {body_len} body bytes), got \
+                         {count}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        count, whole_count,
+                        "split at {split}, on a sequence boundary, must cost exactly the \
+                         whole-buffer count {whole_count}, got {count}"
+                    );
+                }
+            }
         }
     }
 }

@@ -588,7 +588,11 @@ fn parse_target_pane_id(context: &Context, request: &Request) -> Option<PaneId> 
             } else {
                 steg_kernel::pane_part_new(target).ok()?
             };
-            pane_part.strip_prefix('@').unwrap_or(pane_part).parse().ok()
+            pane_part
+                .strip_prefix('@')
+                .unwrap_or(pane_part)
+                .parse()
+                .ok()
         }
         None => context.default_pane,
     }

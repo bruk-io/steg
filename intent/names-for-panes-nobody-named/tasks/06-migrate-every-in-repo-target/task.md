@@ -25,15 +25,41 @@ existing assertions:
   `json!(format!("{session_id}/{new_tab_id}"))` → `json!(format!("{session_id}:
   {new_tab_id}"))` (inside `resolve_pane`'s stale-pane branch). Confirm the exact lines by
   searching the file rather than trusting any line number written down earlier - this is the
-  one and only app change in this whole intent.
-- `crates/server/src/dispatch/lookup.rs`'s own test module, and `crates/server/tests/attach.rs`,
-  `pane_environment.rs`, `events.rs`, `pane_page.rs`, `pane_send.rs`, `pane_wait.rs`,
-  `pane_capture.rs`, `routing.rs`.
-- `crates/steg/tests/cli_output_formats.rs::full_pane_path`, `cli_api_call.rs`, and
-  `crates/steg/tests/cli_terminal_context.rs` - **this last file also builds one ordinary
-  `/`-joined positional target** (unrelated to the `STEG_*` environment-variable behaviour the
-  file is otherwise about), which gets the same mechanical fix every other file in this list
-  does.
+  one and only app change in this whole intent. **Naming trap, read today's file before
+  editing:** the variable at (today's) line 427, `let pane_target = format!("{session_id}/
+  {tab_id}")`, is misnamed - it holds a two-part *tab* target (`resolve_pane`'s own `pane.list`
+  call, scoped by session and tab, not a three-part pane path) and migrates to `format!
+  ("{session_id}:{tab_id}")`, the same two-part substitution as every other tab target in this
+  list. Do not "complete" it into a three-segment path; the variable's name is just stale from
+  an earlier draft of this function, confirmed by reading `resolve_pane`'s own body.
+- `crates/app/examples/capture_scenario/main.rs`: `format!("{session_id}/{tab_id}")` (building
+  `tab_target`) and `format!("{tab_target}/{pane_id}")` (building `pane_target`) - the capture
+  tool's own startup sequence hand-builds a target exactly the way the app's does, and was left
+  off this task's own file list and the intent's `spec.md`/`plan.md` alike; found by the search
+  below, not by either document naming it. Confirm with `just capture-scenario echoed-keys` and
+  `just capture-scenario scrollback` before and after (see "Amended 2026-12-21" below).
+- `crates/server/src/dispatch/lookup.rs`'s own test module (six `format!` sites); the `#[cfg(test)]`
+  modules of `crates/server/src/connection.rs` (`new_pane_path`'s own helper) and `crates/server/
+  src/runtime/attach.rs` and `crates/server/src/runtime/input.rs` (each builds a busy/other-session
+  target for their own "another pane is flooded" tests) - all four are production-crate `src/`
+  files with their own unit-test modules, not `tests/` integration files, which is why none of
+  them was on this task's original list; and `crates/server/tests/attach.rs`, `pane_environment.rs`,
+  `events.rs`, `pane_page.rs`, `pane_send.rs`, `pane_wait.rs`, `pane_capture.rs`, `routing.rs`.
+- `crates/steg/tests/cli_output_formats.rs::full_pane_path`, `cli_api_call.rs`, `crates/steg/tests/
+  server_start.rs` (also missing from the original list), and `crates/steg/tests/
+  cli_terminal_context.rs` - **this last file builds *two* ordinary `/`-joined positional
+  targets, not the one this task's text previously said**: `RealPane::path()` (its own three-part
+  pane path, used by the `STEG_PANE`-context test at the end of the file) and a second, separate
+  inline `format!("{session_id}/{tab_id}")` inside `new_pane_running`'s own setup, for a `pane
+  list` call. Neither is the `STEG_*` environment-variable behaviour the file is otherwise about
+  (that behaviour sets each of `STEG_SESSION`/`STEG_TAB`/`STEG_PANE` to a bare id, never a
+  `/`-joined string) - both get the same mechanical fix every other file in this list does.
+- Optional, cosmetic, found by the second search command below but not required for correctness:
+  `crates/sdk/src/description/request.rs::a_valid_request_using_every_kind_is_accepted`'s
+  `("to", json!("work/2/logs"))`. This is a schema-validation test (`validate` only checks a
+  `Target`-kind parameter is *a string*, never its grammar) - the literal never reaches a parser,
+  so leaving it as `/`-shaped does not make the test wrong. Migrate it anyway, for the same
+  reason the search below should find nothing unexpected afterward: `("to", json!("work:2.logs"))`.
 
 `docs/spec/doc-2 - Spec-CLI.md` section 4 is reworded wholesale here (not in the previous task,
 which built the behaviour, or the next one, which removes the old form): the grammar block, the
@@ -53,6 +79,104 @@ at all - it fails cleanly (`NotFound`/`InvalidTargetPath`), never a crash or a w
 on. The owner restarts the server when taking a build at or after this task, unless the server
 already running is itself at or after the previous task (which already understands both forms).
 
+## Amended 2026-12-21 (orchestrator, before this task is built)
+
+**(1) The file list above replaces this task's original one outright - re-run the search, don't
+trust either list.** The previous parser task's own review rounds added tests after this task's
+file list was first written (the dedicated old-form regression tests, below), so the repository
+has moved under this task's own text. Re-run, against `origin/main` at the time this task
+starts, both of:
+
+```
+rg -nE 'format!\("[^"]*\{[^}]*\}[^"]*/[^"]*"' crates/
+rg -nE 'json!\("[^"]*/[^"]*"\)' crates/
+```
+
+The first finds every `format!`-built target (and catches a literal-digit segment too, such as
+`format!("{session_id}/1/1")`, which a narrower `\{...\}/\{...\}` pattern misses); the second
+finds a literal `/` inside a bare `json!("...")` string with no `format!` at all. Expect, and
+ignore, exactly these non-target hits the two commands also surface: `crates/server/src/
+login_env.rs`'s own `format!("echo {marker}; exec /usr/bin/env -0")` (a shell command, not a
+target) and `crates/steg/tests/login_environment.rs`'s `format!("{}/custom-bin", ...)` (a
+filesystem path); `json!("/tmp")` (a `cwd` parameter) and `json!("a/b")` (a label-validity test)
+wherever either appears. Every other hit is a real site - either one this task's own file list
+above now names, or one of the three deliberate exceptions below.
+
+**(2) Three sites must stay `/`-shaped - do not migrate them, and say so on the pull request
+if the search finds them (it will):** these are the dedicated old-form regression tests the
+previous task's own review rounds added specifically to prove the old grammar still resolves
+during this transition window, parallel to (not inside) `crates/kernel/src/target.rs`'s own
+`_old` code and its tests (already excepted by this task's "Done when", below, and itself
+holding two more regression tests of this same kind - `every_existing_slash_shaped_target_
+still_resolves_exactly_as_today` and `a_target_containing_both_a_slash_and_a_colon_is_read_as_
+old_grammar` - neither named `_old` but both exercising it through the public wrapper, so both
+also stay as they are):
+
+- `crates/server/tests/dispatch/pane.rs::pane_show_still_resolves_the_old_slash_shaped_target`
+- `crates/server/tests/dispatch/tab.rs::tab_show_still_resolves_the_old_slash_shaped_target`
+- `crates/steg/tests/cli_target_grammar.rs::an_old_slash_shaped_target_still_resolves_through_
+  the_real_cli`
+
+Migrating any of these would not be a text edit at all - it would delete the one thing each
+test exists to prove, one task early. They stay slash-shaped until the task after this one
+removes `_old` and the old grammar outright; that task's own text should name them for removal
+or retirement at that point, not this one.
+
+**(3) What a migrated target becomes: never `@`, always the full chain of unmarked ids, joined
+by `:`/`.` in place of `/`.** Every hand-built site in the list above already holds a complete,
+correctly-nested chain of real ids - a session that really contains the tab, a tab that really
+contains the pane - because the code that builds it just created or just looked up each one in
+order. An **unmarked** full identifier already matches by id (kind 1 of the per-part matcher,
+`crates/kernel/src/target.rs`) at whatever level it is given, scoped to exactly the candidates
+that level's own prefix resolved to - the same walk the `/` form does today, one separator
+swapped for another:
+
+- a tab target: `{session}/{tab}` → `{session}:{tab}`
+- a pane target: `{session}/{tab}/{pane}` → `{session}:{tab}.{pane}`
+
+No part is marked with `@`. Marking one would not be wrong by the grammar's own rule (decision 1
+of the previous task's plan: a sigil-marked part behind an explicit prefix still has to resolve
+*within* that prefix, so `@{session}:@{tab}.@{pane}` is legal) - but it buys nothing here, since
+every part already has its real prefix in hand and an unmarked id matches it exactly the same
+way. `@` earns its keep only where a part must be found *without* its prefix - R3's genuinely
+scope-free case - which is never this task's situation: nothing on the list above resolves a
+target with only a leaf id and no idea which tab or session it is really in. (If some future
+hand-built site ever is in that position - knowing only a pane's raw id, not its tab - the
+right form there is the bare sigil alone, `@{pane}`, with no prefix at all; no site on today's
+list is.)
+
+**(4) Coordination with the window work, checked rather than assumed.** `crates/app/src/
+startup.rs` is also about to be rewritten by `a-window-to-work-in`'s task `03-attach-and-draw-
+every-pane`, which carries a typed `steg_sdk::PaneId` from the layout instead of parsing one back
+out of a target string. Checked directly, both ways:
+
+- Task 03 is `claimed` but has written no code yet - its own task document records that its
+  builder "was started and ... correctly stopped before writing any code" once a connection-
+  sharing defect was found underneath it, and sibling task `26-one-connection-many-panes`
+  (also `claimed`) was cut to fix that defect first; task 03 may not resume until task 26 is
+  `done` (`asdlc task list`). There is no in-flight diff on `startup.rs` to collide with today.
+- Task 26's own analysis (its task document, read directly) confirms `Writer::new` keeps taking
+  `tab_target: String` and `pane_target: String` for the life of the struct - the strings this
+  task edits keep being built and passed the same way after task 26 lands; task 26 does not make
+  this task's edit moot.
+
+This task's own `startup.rs` edit is three string literals; land it before window task 03
+resumes writing code if the timing allows, so task 03 starts from the new form directly rather
+than rebasing a parsing rewrite across a separate grammar edit. If the two land in the other
+order instead, whichever merges second takes a plain merge - `startup.rs`'s hunks here are
+narrow literal-text changes, not a structural rewrite, so there is nothing for either side to
+resolve beyond the usual line-level merge.
+
+**(5) Proof: the capture tool's own two deterministic scenarios, byte-identical.** Since
+`crates/app/examples/capture_scenario/main.rs` is now on this task's own file list (and the
+capture tool's targets therefore change too, even though the app's drawn output does not), run
+`just capture-scenario echoed-keys` and `just capture-scenario scrollback` once before this
+task's edits and once after, at the same commit on either side of the diff, and confirm every
+deterministic still each scenario produces is byte-identical before and after - the mechanical
+proof, parallel to the repository-wide search, that swapping the capture tool's own target
+strings changed nothing it draws. Post both runs' pass/fail and the still-comparison method
+(for example `cmp` or a checksum per file) on the pull request.
+
 ## Standing limits
 
 - Do not launch the app, inject keyboard or mouse input, capture the screen or touch the
@@ -64,17 +188,26 @@ already running is itself at or after the previous task (which already understan
 
 - `just check` passes on every touched file's own existing suite with no behaviour assertion
   changed - only the literal target strings.
-- A repository-wide search for a hand-built `/`-joined target (`format!("{...}/{...}")`-shaped,
-  and a literal `"/"` inside a `json!(...)` target) finds nothing outside
-  `crates/kernel/src/target.rs`'s `_old` code and that code's own tests, posted on the pull
-  request as the mechanical proof the migration is complete.
+- Both repository-wide searches in "Amended 2026-12-21" point (1) above are re-run at the final
+  commit and find nothing outside: the named non-target noise (`login_env.rs`, `login_
+  environment.rs`, a `cwd` of `"/tmp"`, a label-validity `"a/b"`); `crates/kernel/src/
+  target.rs`'s `_old` code and its own tests, and that same file's two public-wrapper old-
+  grammar regression tests named in point (2); and the two dedicated dispatch-level and
+  CLI-level old-form regression tests also named in point (2) - every one of which stays
+  `/`-shaped on purpose. Posted on the pull request as the mechanical proof the migration is
+  complete, with the exact command output, not just a claim that it passed.
 - `docs/spec/doc-2 - Spec-CLI.md` section 4 is reworded wholesale as described above.
-- `crates/steg/tests/cli_terminal_context.rs`'s one ordinary target site is migrated alongside
-  everything else, without reopening its `STEG_*` environment-variable behaviour.
+- `crates/steg/tests/cli_terminal_context.rs`'s *two* ordinary target sites (`RealPane::path()`
+  and `new_pane_running`'s own inline target) are both migrated alongside everything else,
+  without reopening its `STEG_*` environment-variable behaviour.
+- `just capture-scenario echoed-keys` and `just capture-scenario scrollback` each produce
+  byte-identical deterministic stills before and after this task's edits to `crates/app/
+  examples/capture_scenario/main.rs`, posted on the pull request (Amended 2026-12-21, point 5).
 - No negative control is owed: this task changes no mechanism, only literal target strings, and
-  re-runs each touched site's own existing assertions unchanged - the grep above is the proof
-  that nothing was missed, not a mechanism to disable and restore.
-- No image owed: nothing drawn changes. The one `crates/app/src/startup.rs` edit is three
-  target-string literals, not a visual change.
+  re-runs each touched site's own existing assertions unchanged - the two searches above are the
+  proof that nothing was missed, not a mechanism to disable and restore.
+- No image owed: nothing drawn changes. The `crates/app/src/startup.rs` and `capture_scenario/
+  main.rs` edits are target-string literals, not a visual change - the capture-scenario
+  byte-identical comparison above is the proof of that claim, not merely an assertion of it.
 - `just check` passes, posted as evidence on the pull request at the final commit.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch.

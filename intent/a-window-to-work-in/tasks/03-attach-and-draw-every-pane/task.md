@@ -21,9 +21,9 @@ Plan step 3. Sized 5 - the first real behavioural change in the plan, and this p
 
 **Ended panes:** a pane whose program has ended keeps drawing its last screen plus the existing `describe_end(reason)` banner (`AttachedState.ended`), now per entry in the collection - confirmed this needs no new code, since task 02 already carries the field per pane.
 
-**Amended 2026-12-20 - whole pixels at a split boundary, and which ratio rule to keep (see "Amended 2026-12-20" at the end of this file for the evidence behind both).** This task is `pane_rectangles`' first caller, so it is the first to put a fractional rectangle in front of `terminal_element.rs` and GPUI: decide, with evidence, whether a split's fractional boundary leaves a visible seam where two panes' own cell backgrounds meet, and either show a capture still of an uneven three-pane split is as sharp at that seam as the existing single-pane stills (pixel rows, not by eye) or change `pane_rectangles` to round each shared boundary to a whole pixel once, with its own test - whichever it does, it says why on the pull request. Separately, state which rule the kernel uses to size the same layout's panes in cells (cite the file and line) and confirm `layout.rs`'s own `split` already applies a pane's ratio the same way, to the pane's full extent before any gap - not the design mock's own CSS-grid convention of dividing the space left after the gap - or change it and say so.
+**Amended 2026-12-20 - whole pixels at a split boundary, and which ratio rule to keep (see "Amended 2026-12-20" at the end of this file for the evidence behind both).** This task is `pane_rectangles`' first caller, so it is the first to put a fractional rectangle in front of `terminal_element.rs` and GPUI: decide, with evidence, whether a split's fractional boundary leaves a visible seam where two panes' own cell backgrounds meet, and either show, from a capture still of an uneven three-pane split, that text and edges at that seam are as sharp as in the existing single-pane stills (compared by pixel rows, not by eye) or change `pane_rectangles` to round each shared boundary to a whole pixel once, with its own test - whichever it does, it says why on the pull request. Separately, state which rule the kernel uses to size the same layout's panes in cells (cite the file and line) and confirm `layout.rs`'s own `split` already applies a pane's ratio the same way, to the pane's full extent before any gap - not the design mock's own CSS-grid convention of dividing the space left after the gap - or change it and say so.
 
-**Amended 2026-12-20 - the shared `inset`.** If `crates/app/src/size.rs`'s `inset` function (from the padding task, `drawing-defects-seen-on-first-use` task 03) is itself on `main` by the time this task is built, call it from the three places `crates/app/src/layout.rs` currently write the same never-go-negative floor by hand (`Edges::into_bounds`, `Edges::inset_all`, `split`'s own clamps) and remove those three copies. If it is not yet on `main`, leave them as they are; this is not a reason to wait.
+**Amended 2026-12-20 - the shared `inset`.** If `crates/app/src/size.rs`'s `inset` function (from the padding task, `drawing-defects-seen-on-first-use` task 03) is itself on `main` by the time this task is built, use it in place of whichever of the three places `crates/app/src/layout.rs` currently write a never-go-negative floor by hand (`Edges::into_bounds`, `Edges::inset_all`, `split`'s own clamps) the substitution is actually exact for, and remove that copy; where it is not exact (a floor against a fixed zero is not the same shape as a floor against another edge, or a two-sided clamp), say on the pull request which site and why it was left as its own hand-written arithmetic. If `inset` is not yet on `main`, leave all three as they are; this is not a reason to wait.
 
 ## Design artifact
 
@@ -54,7 +54,7 @@ Attaching every leaf without drawing it, or drawing rectangles without attaching
 - The interim-state note above is on the pull request, and task 04 is the very next thing opened.
 - The fractional-boundary question (Amended 2026-12-20) is settled with evidence - a three-pane capture still's pixel rows at the seam, compared against the existing single-pane stills, or `pane_rectangles` rounding each shared boundary to a whole pixel with its own test - and the choice, and why, is stated on the pull request.
 - The pull request names which ratio rule the kernel uses to size this layout's panes in cells (file and line) and confirms `layout.rs`'s own `split` applies a pane's ratio to the pane's full extent the same way, before any gap - or says why it was changed to do otherwise.
-- If `size::inset` is on `main` when this task is built, `crates/app/src/layout.rs`'s three hand-written floor/clamp copies call it instead, with no behaviour change; if it is not yet on `main`, the copies are left as they are. Either way, which is true is stated on the pull request.
+- If `size::inset` is on `main` when this task is built, `crates/app/src/layout.rs`'s hand-written floor/clamp copies call it in place of whichever of the three the substitution is exact for, with no behaviour change, and the pull request says which site, if any, was left as its own arithmetic and why; if `inset` is not yet on `main`, all three copies are left as they are. Either way, which is true is stated on the pull request.
 - `just test` passes (it selects the affected crates itself; this change must select `steg-app` and `steg-sdk`), posted on the pull request.
 
 ## Amended 2026-12-20
@@ -68,10 +68,10 @@ it yet.
 (`crates/app/src/layout.rs`) adds no snapping of its own: `fraction(ratio)` (`:108-110`) and
 `split`'s own `boundary = edges.left + (edges.right - edges.left) * fraction(ratio)`
 (`:120`, and the vertical case's own equivalent at `:132`) keep the exact fraction, by the
-module's own doc comment's own account
-(`:30-35`) - "the two rules agree wherever the floor would not have rounded anything away, and
-differ only by less than one pixel otherwise". For an uneven ratio, or an extent that does not
-divide evenly, a pane's own origin and size can be fractional.
+module's own doc comment's own account (`:30-37`, the quote itself at `:35-36`) - "the two
+rules agree wherever the floor would not have rounded anything away, and differ only by less
+than one pixel otherwise". For an uneven ratio, or an extent that does not divide evenly, a
+pane's own origin and size can be fractional.
 
 What this task found reading the existing code, rather than assuming either way:
 
@@ -97,11 +97,10 @@ What this task found reading the existing code, rather than assuming either way:
   horizontally.
 - So neither a lone quad nor a lone glyph blurs from a fractional origin - GPUI already
   snaps/quantizes each one on its own. The risk a capture still would actually catch is a
-  **seam between two panes**, not blur within one: `split` computes each side of a boundary
-  independently (`boundary - half_gap` for one child, `boundary + half_gap` for the other,
-  `:117-128`/`:129-140`), and GPUI's own snapping is then applied separately to each pane's own
-  quads (`split`'s own two branches, `:116-144`, each independently clamping one child's new
-  edge to the shared `boundary` plus or minus `half_gap`). Two expressions of a value that are
+  **seam between two panes**, not blur within one: `split`'s own two branches (`:116-144`)
+  compute each side of a boundary independently - `boundary - half_gap` for one child,
+  `boundary + half_gap` for the other - and GPUI's own per-quad snapping (above) is then
+  applied separately to each pane's own quads. Two expressions of a value that are
   mathematically `gap` apart are not guaranteed to round to device pixels that are still
   exactly `gap` apart - single-pane work never exercised this, because it never had two
   independently-rounded edges meant to touch.
@@ -133,18 +132,24 @@ task states this on the pull request, citing `crates/kernel/src/tree.rs:449` and
 `crates/sdk/src/layout.rs:469-495`, rather than changing `split` to match the mock instead.
 
 **The shared `inset`.** `crates/app/src/layout.rs` on `main` today writes the same
-never-go-negative floor by hand three times: `Edges::into_bounds`'s own `.max(0.0)` on width
-and height (`:81-88`, the floor itself at `:82-83`), `Edges::inset_all`'s own
-`.max(left)`/`.max(top)` (`:95-104`, the floor itself at `:101-102`), and `split`'s own
-`.clamp(edges.left, edges.right)`/`.clamp(edges.top, edges.bottom)` on each child's new edge
-(`:116-144`). `crates/app/src/size.rs`'s `inset(dimension, padding) ->
-(dimension - 2.0 * padding).max(0.0)` is not yet on `main` - it exists only on
+never-go-negative floor three times by hand, in three not-quite-identical shapes:
+`Edges::into_bounds`'s own `.max(0.0)` on a computed width and height, against a fixed zero
+(`:81-88`, the floor itself at `:82-83`); `Edges::inset_all`'s own `.max(left)`/`.max(top)`,
+each floored against the *other* edge rather than zero (`:95-104`, the floor itself at
+`:101-102`); and `split`'s own two-sided `.clamp(edges.left, edges.right)`/`.clamp(edges.top,
+edges.bottom)` on each child's new edge (`:116-144`). The merged module's own doc comment
+(`:39-43`) already calls this "the same shape" as `crates/app/src/size.rs`'s `inset`,
+"reproduced, never called" - not identical arithmetic, a reproduction of the idea.
+`inset(dimension, padding) -> (dimension - 2.0 * padding).max(0.0)` is not yet on `main` - it
+exists only on
 `task/drawing-defects-seen-on-first-use/03-app-fixed-padding-through-one-shared-function`
 (`crates/app/src/size.rs:52-54`) - the same padding task named above, in "Composing with
-`padding-the-design-draws`". If that task has landed on `main` by the time this one is built, this task calls `inset` from
-those three places instead and removes the copies; if it has not, the copies are left as they
-are - this is not a reason for this task to wait on that one.
+`padding-the-design-draws`". If that task has landed on `main` by the time this one is built,
+this task uses `inset` in place of whichever of the three the substitution is actually exact
+for, and says on the pull request which site, if any, was left as its own hand-written
+arithmetic and why; if `inset` has not landed, all three copies are left as they are - this is
+not a reason for this task to wait on that one.
 
-This amendment changes only how task 03 decides and proves these three things; it adds no new
-"Done when" line that was not already true of the plan's own step 3, and takes nothing away
-from what the plan's step 3 already asked for.
+This amendment adds three "Done when" lines, each stating how task 03 decides and proves one
+of the three things above; it takes nothing away from, and changes the wording of nothing
+already in, the plan's own step 3.

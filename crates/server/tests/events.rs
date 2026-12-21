@@ -259,7 +259,7 @@ fn pane_split_emits_pane_created_only() {
     subscribe(&mut sub_stream, &mut sub_connection, None, None, true);
 
     let mut split_params = Map::new();
-    split_params.insert("target".to_string(), json!(format!("{session_id}/1/1")));
+    split_params.insert("target".to_string(), json!(format!("{session_id}:1.1")));
     split_params.insert("direction".to_string(), json!("right"));
     let response = call(
         &mut client_stream,
@@ -301,7 +301,7 @@ fn session_close_emits_the_whole_cascade_innermost_first() {
     ));
     // The session's own default tab (position 1), split into two panes.
     let mut split_params = Map::new();
-    split_params.insert("target".to_string(), json!(format!("{session_id}/1/1")));
+    split_params.insert("target".to_string(), json!(format!("{session_id}:1.1")));
     split_params.insert("direction".to_string(), json!("right"));
     call(
         &mut client_stream,
@@ -321,7 +321,7 @@ fn session_close_emits_the_whole_cascade_innermost_first() {
     let mut split_params = Map::new();
     split_params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{second_tab}/1")),
+        json!(format!("{session_id}:{second_tab}.1")),
     );
     split_params.insert("direction".to_string(), json!("right"));
     call(
@@ -415,7 +415,7 @@ fn pane_close_on_the_last_pane_of_a_tab_that_is_not_the_last_tab_closes_the_tab_
     let mut close_params = Map::new();
     close_params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{second_tab}/1")),
+        json!(format!("{session_id}:{second_tab}.1")),
     );
     close_params.insert("force".to_string(), json!(true));
     let response = call(
@@ -462,7 +462,7 @@ fn pane_close_on_the_last_pane_of_the_last_tab_closes_pane_tab_and_session_in_or
     subscribe(&mut sub_stream, &mut sub_connection, None, None, true);
 
     let mut close_params = Map::new();
-    close_params.insert("target".to_string(), json!(format!("{session_id}/1/1")));
+    close_params.insert("target".to_string(), json!(format!("{session_id}:1.1")));
     close_params.insert("force".to_string(), json!(true));
     let response = call(
         &mut client_stream,
@@ -504,7 +504,7 @@ fn tab_close_on_the_last_tab_closes_its_panes_then_the_tab_then_the_session() {
         Map::new(),
     ));
     let mut split_params = Map::new();
-    split_params.insert("target".to_string(), json!(format!("{session_id}/1/1")));
+    split_params.insert("target".to_string(), json!(format!("{session_id}:1.1")));
     split_params.insert("direction".to_string(), json!("right"));
     call(
         &mut client_stream,
@@ -517,7 +517,7 @@ fn tab_close_on_the_last_tab_closes_its_panes_then_the_tab_then_the_session() {
     subscribe(&mut sub_stream, &mut sub_connection, None, None, true);
 
     let mut close_params = Map::new();
-    close_params.insert("target".to_string(), json!(format!("{session_id}/1")));
+    close_params.insert("target".to_string(), json!(format!("{session_id}:1")));
     close_params.insert("force".to_string(), json!(true));
     let response = call(
         &mut client_stream,
@@ -565,7 +565,7 @@ fn pane_move_emptying_a_tab_that_is_not_the_sessions_last_closes_only_the_tab() 
         Map::new(),
     ));
     let mut show_params = Map::new();
-    show_params.insert("target".to_string(), json!(format!("{session_id}/1")));
+    show_params.insert("target".to_string(), json!(format!("{session_id}:1")));
     let first_tab = ok_id(call(
         &mut client_stream,
         &mut client_connection,
@@ -587,10 +587,10 @@ fn pane_move_emptying_a_tab_that_is_not_the_sessions_last_closes_only_the_tab() 
     // The first tab's own one pane (by position), moved into the second
     // tab - emptying the first tab, which is not this session's last.
     let mut move_params = Map::new();
-    move_params.insert("target".to_string(), json!(format!("{session_id}/1/1")));
+    move_params.insert("target".to_string(), json!(format!("{session_id}:1.1")));
     move_params.insert(
         "to".to_string(),
-        json!(format!("{session_id}/{second_tab}")),
+        json!(format!("{session_id}:{second_tab}")),
     );
     let response = call(
         &mut client_stream,
@@ -642,8 +642,8 @@ fn pane_move_emptying_the_sessions_last_tab_closes_the_tab_then_the_session() {
     // tab, which was the source session's last, so the source session
     // closes too.
     let mut move_params = Map::new();
-    move_params.insert("target".to_string(), json!(format!("{source_session}/1/1")));
-    move_params.insert("to".to_string(), json!(format!("{target_session}/1")));
+    move_params.insert("target".to_string(), json!(format!("{source_session}:1.1")));
+    move_params.insert("to".to_string(), json!(format!("{target_session}:1")));
     let response = call(
         &mut client_stream,
         &mut client_connection,
@@ -700,7 +700,7 @@ fn tab_focus_emits_tab_focused_with_the_whole_path() {
     let mut focus_params = Map::new();
     focus_params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call(
         &mut client_stream,
@@ -1036,7 +1036,7 @@ fn a_quiet_window_produces_nothing_and_a_change_right_after_produces_exactly_one
     let mut focus_params = Map::new();
     focus_params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{other_tab}")),
+        json!(format!("{session_id}:{other_tab}")),
     );
     call(
         &mut client_stream,

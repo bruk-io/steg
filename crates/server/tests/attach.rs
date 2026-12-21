@@ -238,7 +238,7 @@ fn new_pane_running(
     let mut params = Map::new();
     params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call_and_read_reply(stream, connection, "pane.list", params);
     let Response::Ok(panes) = response else {
@@ -256,6 +256,22 @@ fn new_pane_running(
     // A bare pane id needs this connection's own session/tab context to
     // resolve too, same reasoning as the tab id above - the full path is
     // what this file's own `attach`/`detach` targets with.
+    //
+    // Left `/`-shaped deliberately, not migrated with every other site in
+    // this file (names-for-panes-nobody-named task 06, 2026-12-21): this
+    // exact string also reaches `pane.detach` after the pane has already
+    // closed (`detaching_a_pane_that_already_closed_still_releases_the_
+    // stream`, below), which falls back to `crates/server/src/
+    // connection.rs::parse_target_pane_id` once the tree no longer has
+    // the pane to resolve normally - that function still only reads the
+    // last `/`-separated segment (a task 05 gap, found by this task, not
+    // fixed by it: see this task's own pull request). Migrating this one
+    // producer to `:`/`.` would make that fallback misread the whole
+    // string as one opaque segment and fail to parse as a bare id,
+    // breaking this test's own existing assertion - exactly the
+    // behaviour change this task may not make. `tab_path_of`, further
+    // below in this file, stays `/`-shaped too, for the same reason: it
+    // only ever consumes this function's own return value.
     format!("{session_id}/{tab_id}/{pane_id}")
 }
 

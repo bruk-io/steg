@@ -184,14 +184,26 @@ fn main() {
         .expect("a fresh session has one tab")
         .to_string();
 
-    let tab_target = format!("{session_id}/{tab_id}");
+    let tab_target = format!("{session_id}:{tab_id}");
     let pane_id = verify_pane_running_the_scenario(
         &mut stream,
         &mut connection,
         &tab_target,
         &scenario.program,
     );
-    let pane_target = format!("{tab_target}/{pane_id}");
+    // Left `/`-shaped deliberately, alongside `startup.rs`'s own
+    // `attach_target` (that file's own comment has the full reason):
+    // `AppWindow::new`, below, runs `startup::run` internally and builds
+    // its own `attach_target` independently of this variable, so
+    // migrating this one would not even remove the crash - it would
+    // only make this file's own exception less visible next to it. Built
+    // fresh from `session_id`/`tab_id`, not by appending to `tab_target`
+    // above (which is itself colon-joined, migrated): concatenating
+    // `/{pane_id}` onto a colon-joined string would mix separators into
+    // one string neither grammar accepts as the three-part path it
+    // means, found the same way the rest of this exception was - by
+    // running the real capture and reading what the server refused.
+    let pane_target = format!("{session_id}/{tab_id}/{pane_id}");
 
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane_target));

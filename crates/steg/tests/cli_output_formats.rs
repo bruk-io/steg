@@ -136,7 +136,7 @@ fn full_pane_path(socket: &std::path::Path, session_id: &str) -> String {
         .get("current_pane")
         .and_then(serde_json::Value::as_str)
         .expect("the new session's first tab names its current pane");
-    format!("{session_id}/{tab_id}/{pane_id}")
+    format!("{session_id}:{tab_id}.{pane_id}")
 }
 
 fn json_of(output: &Output) -> serde_json::Value {

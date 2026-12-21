@@ -296,9 +296,31 @@ fn attach_over(
     let tab_id = first_id(&tabs, "tab.list")?;
 
     let (tab_id, pane_id) = resolve_pane(&mut stream, &mut connection, &session_id, tab_id)?;
-    let tab_target = format!("{session_id}/{tab_id}");
+    let tab_target = format!("{session_id}:{tab_id}");
 
-    let attach_target = format!("{tab_target}/{pane_id}");
+    // Left `/`-shaped deliberately, not migrated with `tab_target` above
+    // (names-for-panes-nobody-named task 06, 2026-12-21): this exact
+    // string becomes `Attached::pane_target`, below, which `crates/app/
+    // src/window.rs::pane_id_from_target` reads back by taking the last
+    // `/`-separated segment - that function is not migrated by this task
+    // (the file is reserved for another builder, mid-flight on the
+    // window's own code), and it is not a hand-built target this task's
+    // own search can find, only a consumer of one. Proven, not assumed:
+    // migrating this one line made `just capture-scenario echoed-keys`
+    // and `scrollback` both panic at `window.rs`'s own `.expect(...)`,
+    // before drawing a single frame - this task's own required
+    // before/after proof is what caught it. The one-line fix
+    // (`pane_id_from_target` reading the last `.`-separated segment
+    // instead) belongs to whichever task next touches `window.rs`,
+    // named on this task's pull request for the orchestrator to route.
+    //
+    // Built fresh from `session_id`/`tab_id`, not by appending to
+    // `tab_target` above (which is itself colon-joined, migrated):
+    // concatenating `/{pane_id}` onto a colon-joined string would mix
+    // separators into one string neither grammar accepts as the
+    // three-part path it means - found running the real capture tool
+    // and reading what the server refused.
+    let attach_target = format!("{session_id}/{tab_id}/{pane_id}");
     let (id, bytes) = connection
         .attach(Some(&attach_target))
         .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;
@@ -424,7 +446,7 @@ fn resolve_pane(
     session_id: &str,
     tab_id: String,
 ) -> Result<(String, String), StartupError> {
-    let pane_target = format!("{session_id}/{tab_id}");
+    let pane_target = format!("{session_id}:{tab_id}");
     let panes = ok_value(call(
         stream,
         connection,
@@ -461,7 +483,7 @@ fn resolve_pane(
         stream,
         connection,
         "pane.list",
-        params(&[("target", json!(format!("{session_id}/{new_tab_id}")))]),
+        params(&[("target", json!(format!("{session_id}:{new_tab_id}")))]),
     )?)?;
     let pane = first_record(&panes, "pane.list")?;
     let pane_id = pane

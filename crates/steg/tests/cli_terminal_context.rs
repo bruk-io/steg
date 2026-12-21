@@ -188,7 +188,7 @@ struct RealPane {
 
 impl RealPane {
     fn path(&self) -> String {
-        format!("{}/{}/{}", self.session_id, self.tab_id, self.pane_id)
+        format!("{}:{}.{}", self.session_id, self.tab_id, self.pane_id)
     }
 }
 
@@ -223,7 +223,7 @@ fn new_pane_running(socket: &std::path::Path, program: &[&str]) -> RealPane {
         .to_string();
 
     let panes = run_steg(
-        &["pane", "list", &format!("{session_id}/{tab_id}"), "--json"],
+        &["pane", "list", &format!("{session_id}:{tab_id}"), "--json"],
         socket,
     );
     assert!(

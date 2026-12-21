@@ -1116,14 +1116,14 @@ mod tests {
                 other_session["id"].as_str().unwrap().parse().unwrap();
             let tab = &state.tree.session(other_session_id).unwrap().tabs()[0];
             let pane = tab.panes()[0].id();
-            format!("{other_session_id}/{}/{pane}", tab.id())
+            format!("{other_session_id}:{}.{pane}", tab.id())
         };
 
         let (busy_pane, busy_target) = {
             let state = runtime.state.lock().unwrap();
             let tab = &state.tree.session(busy_session_id).unwrap().tabs()[0];
             let pane = tab.panes()[0].id();
-            (pane, format!("{busy_session_id}/{}/{pane}", tab.id()))
+            (pane, format!("{busy_session_id}:{}.{pane}", tab.id()))
         };
 
         // Wedges the busy pane's own worker inside a real `write_all`

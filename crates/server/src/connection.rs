@@ -1121,7 +1121,7 @@ mod tests {
             context,
             &Request {
                 method: "pane.list".to_string(),
-                params: serde_json::json!({"target": format!("{session_id}/{tab_id}")})
+                params: serde_json::json!({"target": format!("{session_id}:{tab_id}")})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -1135,7 +1135,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        format!("{session_id}/{tab_id}/{pane_id}")
+        format!("{session_id}:{tab_id}.{pane_id}")
     }
 
     /// Bounded, polling the one fact that is true exactly once the
@@ -1678,7 +1678,7 @@ mod tests {
         let description = steg_sdk::description();
         let context = Context::none();
         let path = new_pane_path(&runtime, &description, &context);
-        let pane: steg_sdk::PaneId = path.rsplit('/').next().unwrap().parse().unwrap();
+        let pane: steg_sdk::PaneId = path.rsplit('.').next().unwrap().parse().unwrap();
 
         let (client_writer, _server_reader) = UnixStream::pair().unwrap();
         let outbound = Arc::new(Outbound::new());

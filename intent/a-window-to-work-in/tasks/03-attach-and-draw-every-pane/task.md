@@ -9,6 +9,8 @@ size: 5
 
 Task 01 merged as pull request 193; the function is `crate::layout::pane_rectangles`.
 
+**Added 2026-12-21.** Split out of this task's own drafted amendment: `25-end-every-attached-pane` (depends on task 02 only) carries the teardown/lifecycle fix this task's review would otherwise have needed (every attached pane's client and writer stopped, not only one) - the owner's standing rule that two changes are two tasks. **This task must not start until task 25 is `done`** (its `task.md` merged and its own pull request merged, per `asdlc task list`'s own reading of the repository) - `asdlc` has no way to record a dependency on an already-cut task's own frontmatter (`depends` is set only at `task new` time), so this is stated here, in prose, rather than in this file's frontmatter, which this amendment does not touch.
+
 ## What to build
 
 Plan step 3. Sized 5 - the first real behavioural change in the plan, and this plan found no clean cut inside it (several interlocking pieces, named below, each needed for the others to mean anything when the pull request is reviewed - see "why this is not split" at the end).
@@ -21,13 +23,13 @@ Plan step 3. Sized 5 - the first real behavioural change in the plan, and this p
 
 **Ended panes:** a pane whose program has ended keeps drawing its last screen plus the existing `describe_end(reason)` banner (`AttachedState.ended`), now per entry in the collection - confirmed this needs no new code, since task 02 already carries the field per pane.
 
+**`crates/app/examples/capture_scenario/sampler.rs`, `wait.rs` and `scenario.rs`:** these read the window's own per-pane state directly - `sampler.rs`'s `model_seq`/`wait_for_model_seq` and `wait.rs` call `AppWindow::last_applied_seq`/`scrollback_request_in_flight`; `scenario.rs`'s own mouse-step resolution and `sampler.rs` call `AppWindow::pixel_for_cell` - so they are files this task changes too, not only `startup.rs`/`window.rs`/`terminal_element.rs` above (see "Amended 2026-12-21 - every call site," below, for what each becomes).
+
 **Amended 2026-12-20 - whole pixels at a split boundary, and which ratio rule to keep (see "Amended 2026-12-20" at the end of this file for the evidence behind both).** This task is `pane_rectangles`' first caller, so it is the first to put a fractional rectangle in front of `terminal_element.rs` and GPUI: decide, with evidence, whether a split's fractional boundary leaves a visible seam where two panes' own cell backgrounds meet, and either show, from a capture still of an uneven three-pane split, that text and edges at that seam are as sharp as in the existing single-pane stills (compared by pixel rows, not by eye) or change `pane_rectangles` to round each shared boundary to a whole pixel once, with its own test - whichever it does, it says why on the pull request. Separately, state which rule the kernel uses to size the same layout's panes in cells (cite the file and line) and confirm `layout.rs`'s own `split` already applies a pane's ratio the same way, to the pane's full extent before any gap - not the design mock's own CSS-grid convention of dividing the space left after the gap - or change it and say so.
 
 **Amended 2026-12-20 - the shared `inset`.** If `crates/app/src/size.rs`'s `inset` function (from the padding task, `drawing-defects-seen-on-first-use` task 03) is itself on `main` by the time this task is built, use it in place of whichever of the three places `crates/app/src/layout.rs` currently write a never-go-negative floor by hand (`Edges::into_bounds`, `Edges::inset_all`, `split`'s own clamps) the substitution is actually exact for, and remove that copy; where it is not exact (a floor against a fixed zero is not the same shape as a floor against another edge, or a two-sided clamp), say on the pull request which site and why it was left as its own hand-written arithmetic. If `inset` is not yet on `main`, leave all three as they are; this is not a reason to wait.
 
-**Amended 2026-12-21 - every call site of "the one entry" gets a real answer, not an arbitrary one.** Task 02's pull request (206, merged) added `Phase::attached`/`attached_mut` and the two generic functions they call, `the_one_entry`/`the_one_entry_mut` (`window.rs`), each reaching a `HashMap`'s one entry with no key at all. This task is the first to put more than one entry in that map, so every caller of those four names must be decided, not left to find whichever entry `HashMap::values().next()` happens to return once there are several - see "Amended 2026-12-21 - every call site" at the end of this file for the full list, verified against pull request 206's own diff, and what each becomes. In outline: the three `handle_client_event` arms (`Update`/`Ended`/`Page`) look up the specific pane id the event's own stream is for - each pane's own `receive_task` (built once per attachment, inside whatever replaces today's single-attachment body of `apply_startup_result`) already knows which `PaneId` it is for and carries it into `handle_client_event(pane_id, event, cx)`, a `window.rs`-only change, since `ClientEvent` itself needs no pane id (each pane already has its own channel). `teardown`, `on_resize`, and the force-release check inside `Render::render` (a fourth call site the review's own list did not name - see the end section) iterate every entry, ending or resizing each. `last_applied_seq`, `scrollback_request_in_flight` (read by the capture tool's own `wait.rs`/`sampler.rs`) and `pixel_for_cell` (read by `scenario.rs`/`sampler.rs`) are capture-tooling accessors, not window behaviour: the first two become an aggregate over every attached pane (every pane's model has caught up, not an arbitrary one's), and `pixel_for_cell` gains an explicit `pane_id: steg_sdk::PaneId` parameter, so a scenario step says which pane's cell it means - both changes reach into `crates/app/examples/capture_scenario/`, which this task's own file list did not previously name. Every other call site - `send_bytes`, both `on_key_down` sites, the paste path, `on_scroll`, `on_mouse_down`/`up`/`move`, the IME commit handler, and `bounds_for_range` - is keyboard, mouse or IME routing with no real "which pane" concept to call yet (`current_pane_for_display`, the hit-test, and real key routing are tasks 05-08's own job, not this one's): these keep a single-pane accessor, renamed to say what it actually reads - the tab's plain `current_pane` field, from the same `TabTree` this task's own attach sequence already fetches via `tab.show`, not kept live after attach (no reconciliation exists before task 11) - and the limitation this leaves is stated in "A known interim state" below, not silently accepted. `the_one_entry`/`the_one_entry_mut` and the blanket `Phase::attached`/`attached_mut` are removed once every call site above is resolved to one of these three shapes.
-
-**Amended 2026-12-21 - teardown ends every attached pane, not the one an accessor happens to find.** `teardown` (`window.rs`) is the one place in today's code that calls `AttachedState::client`'s and `::writer`'s own `stop()` explicitly, rather than relying on `Drop` running whenever the map itself is eventually dropped - its own doc says why: "no thread and no socket outlive the window" is a promise about the moment `teardown` returns, not about whenever `AppWindow` later happens to drop. Once the map holds more than one pane, `teardown`'s own `state.client.stop(); state.writer.stop();`, reached through the same one-entry accessor named above, stops only one of them, leaving every other pane's reader thread, writer thread and socket running past the point this function already promises they do not. See "Amended 2026-12-21 - teardown" at the end of this file for what `AttachedState` owns that needs ending, and the window-less test and negative control that prove every one of several panes' resources, not only one's, are released.
+**Amended 2026-12-21 - every call site of "the one entry" gets a real answer, not an arbitrary one.** Task 02's pull request (206, merged) added `Phase::attached`/`attached_mut` and the two generic functions they call, `the_one_entry`/`the_one_entry_mut` (`window.rs`), each reaching a `HashMap`'s one entry with no key at all. This task is the first to put more than one entry in that map, so every caller of those four names must be decided, not left to find whichever entry `HashMap::values().next()` happens to return once there are several - see "Amended 2026-12-21 - every call site" at the end of this file for the full list, verified against pull request 206's own diff, and what each becomes. In outline: the three `handle_client_event` arms (`Update`/`Ended`/`Page`) look up the specific pane id the event's own stream is for - each pane's own `receive_task` (built once per attachment, inside whatever replaces today's single-attachment body of `apply_startup_result`) already knows which `PaneId` it is for and carries it into `handle_client_event(pane_id, event, cx)`, a `window.rs`-only change, since `ClientEvent` itself needs no pane id (each pane already has its own channel). `on_resize` and the force-release check inside `Render::render` (a second call site the review's own list did not name - see the end section) iterate every entry, resizing or releasing each; `teardown` is the same shape, but is task 25's own fix, landing before this task is built (see "Added 2026-12-21," above) - by the time this task is built, `teardown` already iterates every entry, and this task makes no further change there. `last_applied_seq`, `scrollback_request_in_flight` (read by the capture tool's own `wait.rs`/`sampler.rs`) and `pixel_for_cell` (read by `scenario.rs`/`sampler.rs`) are capture-tooling accessors, not window behaviour: the first two become an aggregate over every attached pane (every pane's model has caught up, not an arbitrary one's), and `pixel_for_cell` gains an explicit `pane_id: steg_sdk::PaneId` parameter, so a scenario step says which pane's cell it means - both changes reach into `crates/app/examples/capture_scenario/`, which this task's own file list did not previously name. Every other call site - `send_bytes`, both `on_key_down` sites, the paste path, `on_scroll`, `on_mouse_down`/`up`/`move`, the IME commit handler, and `bounds_for_range` - is keyboard, mouse or IME routing with no real "which pane" concept to call yet (`current_pane_for_display`, the hit-test, and real key routing are tasks 05-08's own job, not this one's): these keep a single-pane accessor, renamed to say what it actually reads - the tab's plain `current_pane` field, from the same `TabTree` this task's own attach sequence already fetches via `tab.show`, not kept live after attach (no reconciliation exists before task 11) - and the limitation this leaves is stated in "A known interim state" below, not silently accepted. `the_one_entry`/`the_one_entry_mut` and the blanket `Phase::attached`/`attached_mut` are removed once every call site above is resolved to one of these three shapes.
 
 **Amended 2026-12-21 - painting order comes from the layout, never the map.** `Render::render`'s own rewrite (this task's "What to build," above) already draws one terminal element per map entry in `Layout::leaves()`'s own order, reached by looking each leaf id up in the map - this amendment adds the test that proves it stays that way: see "Amended 2026-12-21 - painting order" at the end.
 
@@ -49,6 +51,8 @@ Each pane's own *declared* grid size is not corrected by this task - a split tab
 
 Attaching every leaf without drawing it, or drawing rectangles without attaching every leaf, each leaves `main` in a state nobody could review meaningfully - the server-reported tree and what the window shows would disagree about how many panes exist. The composition with `padded_bounds` has to land in the same change as the rectangles themselves, since a rectangle with the wrong content inset is not a provable intermediate state either. The size is accepted as 5, not split further, for this reason - matching the plan's own text.
 
+**Re-stated 2026-12-21, after splitting out task 25.** 5 is still honest, not raised and not lowered. What left with task 25 (the teardown/lifecycle fix, its extraction into a plain function, and its own window-less test and negative control) was real, separable work - which is exactly why it could be cut out whole, owing nothing to this task's own attach/draw mechanism. What stayed and grew with this amendment - deciding and renaming every other call site of `the_one_entry`, carrying a typed `PaneId` from the layout instead of parsing one back out of a string, and the deterministic paint-order test - is smaller, more mechanical work than teardown's own extraction and real-socket test, layered onto a task already sized 5 for the reasons above (which have not changed: attaching, drawing and the padding composition still cannot be split from each other). The net is a wash, not a reason to re-cut: this task is not split further, and 5 still fits.
+
 ## Standing limits
 
 - Do not launch the app, inject keyboard or mouse input, capture the screen or touch the clipboard.
@@ -67,7 +71,7 @@ Attaching every leaf without drawing it, or drawing rectangles without attaching
 - If `size::inset` is on `main` when this task is built, `crates/app/src/layout.rs`'s hand-written floor/clamp copies call it in place of whichever of the three the substitution is exact for, with no behaviour change, and the pull request says which site, if any, was left as its own arithmetic and why; if `inset` is not yet on `main`, all three copies are left as they are. Either way, which is true is stated on the pull request.
 - Every call site named in "Amended 2026-12-21 - every call site" (end of this file) is resolved to a lookup by a specific pane id, an all-panes iteration, or the renamed, single-pane `current_pane` accessor - confirmed by reading the diff, not assumed - and `the_one_entry`/`the_one_entry_mut` and the blanket `Phase::attached`/`attached_mut` are removed once nothing calls them unresolved.
 - The input-routing limitation (the new "Added 2026-12-21" paragraph in "A known interim state," above) is stated on the pull request in the same terms.
-- `teardown` ends every attached pane's reader thread, writer thread and socket, not only one an accessor happens to find - proven by a window-less test that attaches three panes' worth of state and tears down, asserting each of the three readers' and writers' own threads have joined within a bound, with a negative control (teardown reduced to stopping only one of the three) showing the other two are not joined within that same bound.
+- Task 25 is `done` before this task starts - confirmed (`asdlc task list a-window-to-work-in`), named on this pull request.
 - A test builds the attached-pane map in an order different from `Layout::leaves()`'s own order for that layout, and asserts painted rectangles follow the layout's order, not the map's insertion or iteration order - with a deterministic negative control (see "Amended 2026-12-21 - painting order," end of this file), not one that depends on `HashMap`'s own hash seed for that run.
 - `startup::Attached` carries a typed `steg_sdk::PaneId`, read directly off `Layout::leaves()`; `window.rs`'s `pane_id_from_target` function and its own test module are removed, and nothing in `crates/app` parses a `PaneId` back out of a formatted target string.
 - `crates/app/examples/capture_scenario/sampler.rs`'s and `wait.rs`'s own use of `last_applied_seq`/`scrollback_request_in_flight`, and `scenario.rs`'s/`sampler.rs`'s own use of `pixel_for_cell`, are updated for a map of several panes (an all-panes aggregate for the first two, an explicit `pane_id` parameter for the third).
@@ -172,10 +176,10 @@ already in, the plan's own step 3.
 
 ## Amended 2026-12-21
 
-Three findings from the review of task 02's pull request (206, merged;
+Findings from the review of task 02's pull request (206, merged;
 `https://github.com/bruk-io/steg/pull/206#issuecomment-7902812570`), decided by the
 orchestrator, standing in for the owner, before this task is built - there is no code against
-it yet beyond what task 02 already merged.
+it yet beyond what task 02 already merged, and beyond task 25 (split out below).
 
 **Every call site.** The review's own nit 1 lists the call sites of `Phase::attached`/
 `attached_mut` (both defined `window.rs:40-53`, each calling `the_one_entry`/`the_one_entry_mut`,
@@ -203,12 +207,13 @@ What each becomes, decided here:
   with `map.get_mut(&pane_id)`. `ClientEvent` itself (`client.rs:25-54`) needs no pane id added -
   each pane already has its own channel, so this is a `window.rs`-only change, not a `client.rs`
   one.
-- **All panes, iterated:** `teardown` and `on_resize` (both already named in the review), and
-  `Render::render`'s force-release check (above, missing from the review's own list) - a pane's
-  own pointer capture is reachable only through whichever pane currently receives mouse input (the
-  "by the tab's current pane" case below), but the force-release check itself costs nothing to run
-  for every entry, and doing so for every entry now is simpler to reason about than coupling its
-  correctness to that same, separately-changing routing decision.
+- **All panes, iterated:** `on_resize` (already named in the review), and `Render::render`'s
+  force-release check (above, missing from the review's own list) - a pane's own pointer capture
+  is reachable only through whichever pane currently receives mouse input (the "by the tab's
+  current pane" case below), but the force-release check itself costs nothing to run for every
+  entry, and doing so for every entry now is simpler to reason about than coupling its correctness
+  to that same, separately-changing routing decision. `teardown` is the same shape, but is cut out
+  as its own task below, not fixed here.
 - **By an explicit pane id, or an all-panes aggregate - the capture tool's own accessors, not the
   window's:** `last_applied_seq` and `scrollback_request_in_flight` are read by
   `crates/app/examples/capture_scenario/sampler.rs` (`model_seq`, `wait_for_model_seq`'s own
@@ -243,47 +248,18 @@ What each becomes, decided here:
   `attached_mut`, once every call site above reaches the map through one of the three shapes
   instead.
 
-**Teardown and every path that drops attached state.** `AttachedState` (`window.rs:41-80`) owns
-two things that need ending, not merely dropping eventually: `client: Client` and
-`writer: Writer`. Read directly (`client.rs`): `Client` (`:74-77`) owns a reader `JoinHandle<()>`
-and a cloned socket handle kept only to unblock that thread's blocking `read()`; `Writer`
-(`:162-176`) owns a writer `JoinHandle<()>` and the same shape of cloned handle for its own
-blocking `write_all`. Both implement `Drop` (`:113-117`, `:308-312`) by calling their own `stop()`,
-so dropping an `AttachedState` - by any means, including the whole map going away when
-`self.phase` is reassigned - does end its thread and its socket eventually; the defect `teardown`
-has, once the map holds more than one pane, is not an unconditional leak, but that `teardown`
-(`window.rs:487-494`) explicitly calls `state.client.stop(); state.writer.stop();` on only the
-one entry its own accessor finds, rather than on every entry - and its own doc comment's promise,
-"no thread and no socket outlive the window," is about the moment `teardown` itself returns, not
-about whenever the map is eventually dropped by some other means. `ClientEvent::Disconnected`
-(`window.rs:383`, `self.phase = Phase::Disconnected(...)`) is the one place today that *does*
-drop every entry of the map at once, correctly, for any number of panes, by ordinary ownership -
-assigning over `Phase::Attached(map)` drops the whole map, which drops every `AttachedState` in
-it, which drops every `Client`/`Writer` in each - so this path needs no change. "A pane leaving
-the layout" (removing one entry without ending the whole attachment) has no code path at all
-today or in this task's own plan step - reconciliation is task 11's job (plan step 9) - so nothing
-is owed against it here; this task's pull request says so rather than leaving it to be assumed
-either built or forgotten.
-
-Fix: `teardown` iterates every entry of the map and calls `.stop()` on each one's `client` and
-`writer`, not only the one the old accessor found.
-
-Proof, window-less (`crates/app/CLAUDE.md`'s own rule: nothing here needs a window): the fields
-`teardown` actually ends, `Client` and `Writer`, need no `AttachedState`, no `Task<()>` and no
-`Subscription` (both GPUI types `AttachedState` also owns, neither constructible outside a real
-window) - extract the ending itself as a plain function over real `Client`/`Writer` pairs (for
-example `fn end_every_attachment<'a>(entries: impl Iterator<Item = (&'a mut Client, &'a mut
-Writer)>)`, called by `teardown` against the map's own `.values_mut()`), so the test builds three
-real `(Client, Writer)` pairs the same way `client.rs`'s own existing tests already do
-(`start_client`/`start_writer`, both real `UnixStream::pair()`, no double), calls the extracted
-function against all three, and - the same bounded-join technique those existing tests use
-(`client.rs:572-587`'s own `bounded`/`bounded_within`, proven at `:682` and `:1079` for one
-reader and one writer respectively) - asserts all three readers' and all three writers' own
-threads have joined within the bound. Negative control: call the extracted function against only
-one of the three pairs (the shape `teardown`'s own accessor-based bug actually has today), and
-show the other two threads are *not* joined within the same bound - deterministic, since it is
-about which pairs the function was actually called against, not about anything timing- or
-hash-dependent.
+**Teardown and every path that drops attached state - moved out, split as its own task.** The
+review's own nit 1 also named `teardown` by name, against the same `AttachedState`
+(`window.rs:41-80`) and `Client`/`Writer` (`client.rs:74-176`) this task would otherwise have
+read directly to fix it. Decided by the orchestrator, standing in for the owner (2026-12-21): the
+owner's standing rule is that two changes are two tasks, and this one - the ending logic itself,
+and its own window-less test and negative control - needs nothing from this task's own
+attach-every-leaf/draw-every-pane work and changes no behaviour today (the map still holds one
+entry until this task's own `startup.rs` change lands). It is cut as
+`25-end-every-attached-pane` (depends on task 02 only, delivers no requirement, sized 2), to be
+built and merged *before* this task - see "Added 2026-12-21" at the top of this file for why this
+task must not start until it is `done`. That task's own `task.md` carries the full finding, the
+fix, and the proof; this file no longer restates it.
 
 **Painting order comes from the layout, never the map.** Not reachable in task 02's own diff (it
 never iterates the map at all - only `.values().next()`/`.values_mut().next()`, confirmed by the

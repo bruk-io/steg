@@ -218,9 +218,7 @@ where
     let by_name: Vec<&T> = items
         .iter()
         .copied()
-        .filter(|item| {
-            name_of(item).is_some_and(|name| crate::label::eq_ignoring_case(name, part))
-        })
+        .filter(|item| name_of(item).is_some_and(|name| crate::label::eq_ignoring_case(name, part)))
         .collect();
     match by_name.len() {
         0 => {}
@@ -693,7 +691,14 @@ impl Tree {
 /// after any session part is removed) is empty, or contains `:` or `.`.
 fn split_tab_new(part: &str) -> Result<(Option<&str>, &str), Error> {
     let (session, tab) = match part.split_once(':') {
-        Some((before, after)) => (if before.is_empty() { None } else { Some(before) }, after),
+        Some((before, after)) => (
+            if before.is_empty() {
+                None
+            } else {
+                Some(before)
+            },
+            after,
+        ),
         None => (None, part),
     };
     if tab.is_empty() || tab.contains(':') || tab.contains('.') {
@@ -719,11 +724,25 @@ fn split_tab_new(part: &str) -> Result<(Option<&str>, &str), Error> {
 /// contain a `.`, since it is itself the text *before* the first `.`).
 fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Error> {
     let (session, rest) = match part.split_once(':') {
-        Some((before, after)) => (if before.is_empty() { None } else { Some(before) }, after),
+        Some((before, after)) => (
+            if before.is_empty() {
+                None
+            } else {
+                Some(before)
+            },
+            after,
+        ),
         None => (None, part),
     };
     let (tab, pane) = match rest.split_once('.') {
-        Some((before, after)) => (if before.is_empty() { None } else { Some(before) }, after),
+        Some((before, after)) => (
+            if before.is_empty() {
+                None
+            } else {
+                Some(before)
+            },
+            after,
+        ),
         None => (None, rest),
     };
     if pane.is_empty() || pane.contains(':') || pane.contains('.') {
@@ -1262,11 +1281,11 @@ mod tests {
             Item {
                 id: "00000001",
                 label: Some("2"), // never reachable as a label (all-digit
-                                   // labels are refused by `label::
-                                   // validate`), but this fixture builds
-                                   // `Item`s directly, bypassing that
-                                   // refusal, so the matcher's own order is
-                                   // what is under test here, not the ban.
+                                  // labels are refused by `label::
+                                  // validate`), but this fixture builds
+                                  // `Item`s directly, bypassing that
+                                  // refusal, so the matcher's own order is
+                                  // what is under test here, not the ban.
             },
             Item {
                 id: "00000002",
@@ -1630,13 +1649,7 @@ mod tests {
         let work_tab = tree.session(work).unwrap().tabs()[0].id();
         let play = tree.new_session(Some("play".to_string())).unwrap();
         let play_tab = tree.session(play).unwrap().tabs()[0].id();
-        let play_pane = tree
-            .session(play)
-            .unwrap()
-            .tab(play_tab)
-            .unwrap()
-            .panes()[0]
-            .id();
+        let play_pane = tree.session(play).unwrap().tab(play_tab).unwrap().panes()[0].id();
 
         let sigil = format!("@{:x}", play_pane.into_raw());
 
@@ -1908,9 +1921,9 @@ mod tests {
         // below is what shows it never ran.
         match tree.resolve_pane_path("7", work, work_tab) {
             Err(Error::TargetNotFound { .. }) => {}
-            other => panic!(
-                "expected NotFound from the ordinary position attempt alone, got {other:?}"
-            ),
+            other => {
+                panic!("expected NotFound from the ordinary position attempt alone, got {other:?}")
+            }
         }
     }
 

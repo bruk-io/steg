@@ -241,3 +241,20 @@ fact from anywhere `Cursor`/`read_cursor` can see (task 03's own job).
   02.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch, and both are
   posted on the pull request, along with the pull request's own verified push.
+
+## Amended 2026-12-20: builds on `08-the-watchers-own-fast-path`
+
+`08-the-watchers-own-fast-path`, cut from task 02's own throughput stop-and-report (pull
+request 198) and built and merged before task 02 resumes, gives `cursor_blink_request.rs`'s
+`ScanState::Ground` - and, optionally, its string states - a fast path proved equivalent to
+stepping one byte at a time, by that task's own equivalence-proof test against a byte-at-a-time
+reference. This task's own item 1 changes exactly the string states that fast path may also
+have touched (`StringKind::Dcs`'s own header/body split; `StringKind::Sos`/`Pm`/`Apc`'s own
+three-way partition of `0x80`-`0xFF`) - a real change to the same bytes a string-state fast
+path, if task 08 built one, would have been searching for. This task's own builder re-runs
+task 08's own equivalence-proof test, unmodified in what it asserts, against this task's own
+changes before calling this task done: a fast path proved equivalent against the string
+states' *old* treatment of high bytes is not proved equivalent against their new one, and this
+task does not get to assume it still is. If task 08 did not build a string-state fast path (its
+own text leaves that optional, gated on measurement), this note does not apply, and this task's
+own item 1 proceeds exactly as already written above, unaffected.

@@ -1013,10 +1013,31 @@ mod tests {
     /// doc-15 R94 ("a tab has at least one pane... closing a tab's last pane closes the
     /// tab"): a `pane.list` reply with no records at all, for a tab target, can only mean
     /// the tab itself is gone (closed in the gap between `tab.list` and this call) - never
-    /// "keep it, there is nothing to attach," and never a silent fallback either. Also
-    /// proves neither `tab.new` nor `tab.show` is called: the fake server here answers
-    /// only `pane.list`; a further call would make `answer_one` panic on an unexpected
-    /// method, which `bounded_join` would surface as the worker thread's own panic.
+    /// "keep it, there is nothing to attach," and never a silent fallback either.
+    ///
+    /// **Rewritten (review finding): the first version of this test passed for the wrong
+    /// reason.** It asserted only `matches!(result, Err(StartupError::Protocol(_)))`, with
+    /// no check on the message or on whether a further call was ever made - and its own doc
+    /// comment claimed "a further call would make `answer_one` panic on an unexpected
+    /// method," which was never true: the fake server below only ever calls `answer_one`
+    /// once, for `pane.list`, and simply stops interacting with the socket afterward,
+    /// nothing panics on a further request. Confirmed directly, as a scratch edit: deleting
+    /// `resolve_tab`'s own `if records.is_empty() { return Err(...) }` check still made this
+    /// test pass - not because the check is unnecessary, but because the fallback branch's
+    /// own `tab.new` call then blocks waiting for a reply this fake server never sends, and
+    /// the resulting *read timeout* also decodes as `Err(StartupError::Protocol(_))`, which
+    /// is all the old assertion ever looked for. Fixed two ways, not one, each its own
+    /// independent assertion, in the order below: a read on the server's own side of the
+    /// socket, right after, proves no further request (a `tab.new` the disabled check
+    /// would have let through) ever reached it - the same "no further call was attempted"
+    /// claim the original doc comment made but never actually checked; and the error
+    /// message itself is asserted to contain the words this check's own message actually
+    /// has ("doc-15 R94"), which a generic "reading from the server: ..." timeout message
+    /// never would. Posted on the pull request as one control, not two: a panic stops a
+    /// test at its first failing assertion, so removing the real check as a scratch edit
+    /// exercises only whichever of these two runs first (the socket read, placed first on
+    /// purpose, being the more fundamental of the pair) - that one control is what is
+    /// posted, honestly described as exercising that one assertion, not both at once.
     #[test]
     fn an_empty_pane_list_reply_is_a_protocol_error_not_a_silent_keep_or_fallback() {
         let (client_side, mut server_side) = bounded_pair();
@@ -1033,10 +1054,51 @@ mod tests {
             json!([]),
         );
         let result = bounded_join(worker);
+
+        // Checked first, deliberately: this is the more fundamental of the two checks this
+        // rewrite adds, and matters most to run before the error-message assertion below,
+        // since Rust panics stop the test at whichever assertion fails first - the scratch
+        // negative control below only ever exercises the first one it reaches. Proves no
+        // further request (the `tab.new` call the disabled check would have let through)
+        // ever reached the server, rather than inferring it from the error message alone.
+        // Non-blocking, not a shortened read timeout (`set_read_timeout` on this socket
+        // pair, mid-test, was found to fail with `EINVAL` on this machine for reasons
+        // unrelated to this test's own claim) - by the time `bounded_join` above has
+        // already returned, a `tab.new` request the disabled check would have sent is long
+        // since written and sitting in the kernel's own socket buffer, so this never has to
+        // wait for it to arrive.
+        server_side
+            .set_nonblocking(true)
+            .expect("set the socket non-blocking");
+        let mut buf = [0_u8; 64];
+        let read = server_side.read(&mut buf);
+        let nothing_further_arrived = matches!(read, Ok(0))
+            || matches!(
+                &read,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            );
         assert!(
-            matches!(result, Err(StartupError::Protocol(_))),
-            "an empty pane.list reply for a tab must be reported as a protocol error, got \
-             {result:?}"
+            nothing_further_arrived,
+            "no further request should ever reach the server once resolve_tab's own \
+             empty-reply check has refused - got {read:?}"
+        );
+
+        // The second, independent check: not just that the error is `Protocol(_)` (the
+        // discriminant the first version of this test checked, and the only thing a
+        // read-timeout from the fallback branch's own `tab.new` call would also produce),
+        // but that resolve_tab's own explicit empty-reply check is what actually produced
+        // it - its own message cites doc-15 R94, which a generic "reading from the server:
+        // ..." timeout message never would.
+        let message = match result {
+            Err(StartupError::Protocol(message)) => message,
+            other => panic!("expected a protocol error, got {other:?}"),
+        };
+        assert!(
+            message.contains("doc-15 R94"),
+            "expected resolve_tab's own explicit empty-reply check (its own message cites \
+             doc-15 R94) to be what actually failed this call - not a generic failure (a \
+             read timeout from falling through to tab.new/tab.show instead, for instance) \
+             that merely happens to decode as the same error variant - got: {message:?}"
         );
     }
 

@@ -1562,6 +1562,26 @@ fn force_release_bytes(capture: &mut PointerCapture) -> Option<Vec<u8>> {
     )
 }
 
+/// `Render::render`'s own force-release check, pulled out as its own pure function so "every
+/// attached pane, not only the current one" has a test with no window (review finding on this
+/// task's own pull request: the call site still read `current_pane_and_writer_mut`, the
+/// single-pane accessor, contradicting task.md's own "Amended 2026-12-21 - every call site"
+/// amendment, which puts this site - alongside `on_resize` - in the "all panes, iterated"
+/// group, not the "current pane" one). Returns each stream whose own pane's pointer capture
+/// was actually force-released, paired with the bytes to send for it - the caller (`Render::
+/// render`) is the only window-touching glue left, handing each pair to the one shared
+/// `Writer`.
+fn force_release_every_pane(
+    panes: &mut HashMap<steg_sdk::PaneId, AttachedState>,
+) -> Vec<(u32, Vec<u8>)> {
+    panes
+        .values_mut()
+        .filter_map(|state| {
+            force_release_bytes(&mut state.pointer_capture).map(|bytes| (state.stream, bytes))
+        })
+        .collect()
+}
+
 /// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on, or Shift held
 /// regardless of mode. A named seam with nothing behind it yet (task.md: "this step only
 /// has to recognise it and hand off") - task 11 replaces this call, and this function,
@@ -1818,16 +1838,24 @@ impl Render for AppWindow {
         // all) - `render` is instead guaranteed to run again after any activation change
         // (the platform's own `on_active_status_change` callback always calls `Window::
         // refresh`, which marks the window dirty), so this is the one place that change
-        // is ever actually observable. Sent at most once: `force_release` clears the
-        // held state the moment it answers `Some` (`mouse::tests::force_release_sends_
+        // is ever actually observable. Sent at most once per pane: `force_release` clears
+        // the held state the moment it answers `Some` (`mouse::tests::force_release_sends_
         // the_release_at_most_once` proves the pure half of this directly), so a second
         // render while the window stays inactive finds nothing held and this is a no-op -
-        // cheap on every ordinary render either way.
-        if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
-            && !window.is_window_active()
-            && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
+        // cheap on every ordinary render either way. `a-window-to-work-in` task 03's own
+        // "all panes, iterated" call site (task.md's own "Amended 2026-12-21 - every call
+        // site": "the force-release check itself costs nothing to run for every entry, and
+        // doing so for every entry now is simpler to reason about than coupling its
+        // correctness to that same, separately-changing routing decision") - fixed here
+        // (review finding: this still read `current_pane_and_writer_mut`, the single-pane
+        // accessor, contradicting both the task's own amendment and this pull request's own
+        // text; see `force_release_every_pane`'s own window-less test for the proof).
+        if !window.is_window_active()
+            && let Phase::Attached(attachment) = &mut self.phase
         {
-            writer.send_input(state.stream, bytes);
+            for (stream, bytes) in force_release_every_pane(&mut attachment.panes) {
+                attachment.writer.send_input(stream, bytes);
+            }
         }
         let theme = Theme::with_default_session(self.appearance);
         match &self.phase {
@@ -2902,6 +2930,139 @@ mod wheel_scroll_tests {
     fn force_release_bytes_sends_nothing_when_nothing_is_held() {
         let mut capture = mouse::PointerCapture::default();
         assert_eq!(force_release_bytes(&mut capture), None);
+    }
+}
+
+#[cfg(test)]
+mod force_release_every_pane_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui::px;
+    use steg_sdk::{
+        BlinkRequest, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, PaneId, RowId,
+        Screen, Size,
+    };
+
+    use super::{AttachedState, GridSize, Model, PointerCapture, force_release_every_pane};
+    use crate::clock::SystemClock;
+    use crate::metrics::CellMetrics;
+    use crate::mouse;
+    use crate::scrollback::Scrollback;
+    use crate::terminal_element;
+
+    fn sgr_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Normal,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    /// A minimal, otherwise-unexercised `AttachedState`, enough to drive `force_release_
+    /// every_pane` with no window at all (`crates/app/CLAUDE.md`) - every field but `stream`
+    /// and `pointer_capture` (the two this test actually varies) is a plain, harmless
+    /// default, the same shape `startup.rs`'s own `sample_pane_attached` fixture takes for
+    /// an analogous reason.
+    fn test_attached_state(stream: u32) -> AttachedState {
+        let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        })));
+        AttachedState {
+            model,
+            metrics: CellMetrics {
+                cell_width: px(8.0),
+                line_height: px(16.0),
+                family: "test".into(),
+            },
+            row_cache: terminal_element::row_cache(),
+            cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
+            stream,
+            pane_target: "sess/tab/pane".to_owned(),
+            declared_size: Cell::new(GridSize {
+                columns: 80,
+                rows: 24,
+            }),
+            last_bounds: Rc::new(Cell::new(None)),
+            ended: None,
+            scrollback: Rc::new(RefCell::new(Scrollback::new())),
+            scroll_carry: Cell::new(0.0),
+            pointer_capture: PointerCapture::default(),
+        }
+    }
+
+    /// The review finding this test exists to catch: `Render::render`'s own force-release
+    /// check used to read `current_pane_and_writer_mut`, the single-pane accessor - a pane
+    /// other than `current_pane` could hold a reported button forever once the window went
+    /// inactive, never force-released. Two panes, stream 7 (nothing held) and stream 8 (a
+    /// left button, pressed and reported) - stream 8 is the one that must be released, with
+    /// no dependence on which one is "current" (this function is never told which pane is
+    /// current at all, which is the point).
+    #[test]
+    fn force_release_every_pane_releases_a_non_current_pane_too() {
+        let current = PaneId::from_raw(1);
+        let other = PaneId::from_raw(2);
+        let current_state = test_attached_state(7);
+        let mut other_state = test_attached_state(8);
+        other_state
+            .pointer_capture
+            .press(mouse::Button::Left, (10, 5), Some(sgr_mode()));
+
+        let mut panes =
+            std::collections::HashMap::from([(current, current_state), (other, other_state)]);
+        let released = force_release_every_pane(&mut panes);
+
+        assert_eq!(
+            released,
+            vec![(8, b"\x1b[<0;11;6m".to_vec())],
+            "the non-current pane (stream 8) must be force-released; the current one \
+             (stream 7), with nothing held, must not appear at all"
+        );
+        assert!(
+            !panes[&other].pointer_capture.is_held(),
+            "force_release always clears the held state"
+        );
+        assert!(
+            !panes[&current].pointer_capture.is_held(),
+            "nothing was ever held on the current pane, so this stays false throughout"
+        );
+    }
+
+    /// Negative control for the test above (posted on the pull request, not reproduced
+    /// here - a real negative control changes the code under test, which a unit test
+    /// cannot do to itself): a scratch edit restoring `Render::render`'s own old call,
+    /// `self.phase.current_pane_and_writer_mut()`, silently drops the non-current pane's
+    /// own held button - this test is what would have caught it, and does not exercise
+    /// `Render::render` itself at all, only the pure function it now calls.
+    #[test]
+    fn force_release_every_pane_is_empty_when_nothing_anywhere_is_held() {
+        let a = PaneId::from_raw(1);
+        let b = PaneId::from_raw(2);
+        let mut panes = std::collections::HashMap::from([
+            (a, test_attached_state(7)),
+            (b, test_attached_state(8)),
+        ]);
+        assert_eq!(force_release_every_pane(&mut panes), Vec::new());
     }
 }
 

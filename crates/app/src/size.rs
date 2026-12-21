@@ -57,10 +57,16 @@ pub(crate) fn inset(dimension: f32, padding: f32) -> f32 {
 /// that declare the grid's own size, and every pixel-to-cell conversion - builds it through
 /// (module doc; `padding-the-design-draws.R1`/`.R2`), so the origin is shifted and the size
 /// is inset by the exact same arithmetic everywhere. `horizontal` and `vertical` are each
-/// that axis's own already-composed inset (today, `pane.gap` plus that axis's own content
-/// padding - `terminal_element.rs`'s call sites), never assumed equal: the result's origin
-/// moves by exactly `horizontal` on `x` and `vertical` on `y`, and each dimension of its size
-/// is [`inset`] given that same axis's own padding.
+/// that axis's own already-composed inset - **updated, `a-window-to-work-in` task 03**: that
+/// used to mean `pane.gap` plus that axis's own content padding, composed in one step at
+/// `terminal_element.rs`'s one call site, back when a lone pane always filled the whole
+/// window; `pane.gap` is now consumed earlier instead, by `layout::pane_rectangles`'s own
+/// [`inset`] call on every pane's rectangle (window edge and inter-pane alike), so each of
+/// today's three call sites (`terminal_element.rs`'s paint, and `window.rs`'s two
+/// size-declaring ones) hands this function that axis's own *content* padding alone, never
+/// assumed equal between axes: the result's origin moves by exactly `horizontal` on `x` and
+/// `vertical` on `y`, and each dimension of its size is [`inset`] given that same axis's own
+/// padding.
 pub(crate) fn padded_bounds(
     bounds: gpui::Bounds<gpui::Pixels>,
     horizontal: gpui::Pixels,

@@ -1,5 +1,7 @@
 //! The tree: every session, tab and pane a server owns (doc-15, R85).
 
+use std::sync::Arc;
+
 use steg_sdk::{
     ClientId, ClientKind, Direction, Layout, PaneId, PaneKind, Program, Ratio, SessionId, Size,
     TabId,
@@ -11,6 +13,7 @@ use crate::error::Error;
 use crate::ids::Ids;
 use crate::label;
 use crate::moment::Moment;
+use crate::name::{self, RandomIndex};
 use crate::pane::{CommandEnded, CommandOutputStarted, Pane};
 use crate::session::{Session, TabClosed};
 use crate::tab::{DirectionalFocus, Tab};
@@ -118,7 +121,6 @@ pub struct SizeChanged {
 ///
 /// This is the whole structure doc-15 calls "a server's tree" (R85) and
 /// later tasks call simply "the tree" (TASK-1.46's title).
-#[derive(Debug)]
 pub struct Tree {
     ids: Ids,
     sessions: Vec<Session>,
@@ -129,6 +131,29 @@ pub struct Tree {
     /// `next_raw` already is, just for "more recent than", never for an
     /// identifier.
     activity: u64,
+    /// Where a generated name's entropy comes from (R4), injected rather
+    /// than reached for directly (`.claude/rules/kernel.md`) - the
+    /// server's real `Runtime` supplies this through [`Tree::
+    /// new_with_random`]; [`Tree::new`] defaults to [`name::
+    /// DefaultRandom`].
+    random: Arc<dyn RandomIndex>,
+}
+
+/// Hand-written because `Arc<dyn RandomIndex>` is not `Debug` and
+/// `RandomIndex` gains no `Debug` supertrait just for this (that would be
+/// a public obligation on every future implementor, including the
+/// server's real one, for a formatting detail) - the same placeholder
+/// shape `ServerConfig`'s own `Debug` impl already gives `launcher`.
+impl std::fmt::Debug for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tree")
+            .field("ids", &self.ids)
+            .field("sessions", &self.sessions)
+            .field("clients", &self.clients)
+            .field("activity", &self.activity)
+            .field("random", &"<dyn RandomIndex>")
+            .finish()
+    }
 }
 
 impl Default for Tree {
@@ -138,14 +163,28 @@ impl Default for Tree {
 }
 
 impl Tree {
-    /// An empty tree, with no sessions and no clients.
+    /// An empty tree, with no sessions and no clients, minting generated
+    /// names from [`name::DefaultRandom`] - deterministic, not real
+    /// entropy, but enough to keep this constructor's exact existing,
+    /// zero-argument signature for its ~140 existing call sites. The
+    /// server's real `Runtime` uses [`Tree::new_with_random`] instead.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_random(Arc::new(name::DefaultRandom::default()))
+    }
+
+    /// An empty tree, with no sessions and no clients, minting generated
+    /// names from `random` - what the server's real `Runtime` uses, so a
+    /// generated name actually varies in production rather than following
+    /// [`name::DefaultRandom`]'s own deterministic sequence.
+    #[must_use]
+    pub fn new_with_random(random: Arc<dyn RandomIndex>) -> Self {
         Self {
             ids: Ids::new(),
             sessions: Vec::new(),
             clients: Vec::new(),
             activity: 0,
+            random,
         }
     }
 
@@ -198,6 +237,7 @@ impl Tree {
         let mut session = Session::new(id, colour, first_tab, first_pane, PaneKind::Terminal);
         session.set_label(label).expect("already validated above");
         self.sessions.push(session);
+        self.mint_and_assign_pane_name(first_pane);
 
         Ok(id)
     }
@@ -318,8 +358,7 @@ impl Tree {
     /// Every pane anywhere in the tree, across every session and tab, in
     /// no particular order - the same "search the whole tree" shape
     /// [`Tree::session_owning_tab_mut`]/[`Tree::tab_owning_pane_mut`]
-    /// already give this file. Used by [`Tree::set_pane_label`]'s own
-    /// uniqueness check (R7).
+    /// already give this file. Used by [`Tree::reserved_names`].
     fn all_panes(&self) -> impl Iterator<Item = &Pane> {
         self.sessions()
             .iter()
@@ -327,44 +366,116 @@ impl Tree {
             .flat_map(Tab::panes)
     }
 
+    /// Every name one pane itself reserves right now: its label, if it
+    /// has one, and its generated name, if it is non-empty - both, not
+    /// just whichever one [`Pane::name`] currently shows
+    /// (a-panes-generated-name-stays-its-own, Design). The one place this
+    /// per-pane logic is written, so [`Tree::reserved_names`] (the flat
+    /// pool a mint checks a candidate against) and [`Tree::
+    /// set_pane_label`] (which also needs to know *which* pane a
+    /// collision belongs to, not only that one exists) cannot drift
+    /// apart.
+    fn pane_reservations(pane: &Pane) -> impl Iterator<Item = &str> {
+        let generated = (!pane.generated_name().is_empty()).then(|| pane.generated_name());
+        pane.label().into_iter().chain(generated)
+    }
+
+    /// Every name any *other* pane in the tree reserves right now - every
+    /// pane's label, where it has one, chained with every pane's
+    /// generated name, where it is non-empty, except the pane named by
+    /// `excluding` (a-panes-generated-name-stays-its-own R1, R2). This is
+    /// the one pool [`Tree::mint_and_assign_pane_name`] and [`Tree::
+    /// set_pane_label`] both check a candidate or a new label against, in
+    /// place of their former [`Pane::name`] reads, so a generated name
+    /// stays reserved against being minted or labelled onto any other
+    /// pane even while its own label shadows it - [`Pane::name`] itself,
+    /// which only ever reports the single currently-showing name, cannot
+    /// be used for this.
+    fn reserved_names(&self, excluding: PaneId) -> impl Iterator<Item = &str> + '_ {
+        self.all_panes()
+            .filter(move |pane| pane.id() != excluding)
+            .flat_map(Self::pane_reservations)
+    }
+
+    /// Mints and assigns a fresh, unique generated name (R4;
+    /// a-panes-generated-name-stays-its-own R1) for the pane with this
+    /// id, right after it is created - the one call [`Tree::
+    /// new_session`]'s first pane, [`Tree::new_tab`]'s first pane, and
+    /// [`Tree::split_pane`]'s new one each make, the same three places
+    /// `Ids::next_pane` is minted from. Collects every *other* pane's
+    /// reserved names first ([`Tree::reserved_names`]: a label and a
+    /// generated name both count, shown or shadowed), so [`name::mint`]'s
+    /// own retry can never choose a name already reserved anywhere on the
+    /// server, even one a label is currently shadowing; `pane` itself is
+    /// harmless either way to exclude or not, since its own label and
+    /// generated name are both still absent at this point.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the caller always just inserted `pane` into the
+    /// tree before calling this, so looking it up again to assign the
+    /// name cannot fail.
+    fn mint_and_assign_pane_name(&mut self, pane: PaneId) {
+        let existing: Vec<&str> = self.reserved_names(pane).collect();
+        let random = Arc::clone(&self.random);
+        let name = name::mint(&existing, random.as_ref());
+
+        self.tab_owning_pane_mut(pane)
+            .and_then(|tab| tab.pane_mut(pane))
+            .expect("just inserted this pane into the tree")
+            .set_generated_name(name);
+    }
+
     /// Sets or clears `pane`'s own label (doc-2 section 4).
     ///
     /// When `label` is `Some`, it is first checked against every *other*
-    /// pane's current [`Pane::label`] in the tree (R7), without regard to
-    /// case ([`label::eq_ignoring_case`] - the same fold `target.rs::
-    /// resolve`'s own label kind uses, doc-2 section 4, so a collision
-    /// here and an ambiguous match there agree on what "the same label"
-    /// means) - there is no `Pane::name()` yet (names-for-panes-nobody-
-    /// named/02's own addition, which changes this same check to read
-    /// `name()` instead once it exists; until then, a collision against a
-    /// *generated* name is not caught here). If any other pane's label
-    /// already equals it, this returns [`Error::LabelCollidesWithPaneName`]
-    /// naming that pane, before [`label::validate`] ever runs and before
-    /// `pane` itself is looked up for mutation, so a refused call changes
-    /// nothing. Relabelling `pane` to a different casing of its own
-    /// current label still succeeds: `pane` is excluded from the search by
-    /// id, not by its label text. When `label` is `None` (clearing), the
-    /// check is skipped entirely.
+    /// pane's reserved names in the tree (R7; a-panes-generated-name-
+    /// stays-its-own R2) - a label and a generated name both count, shown
+    /// or shadowed by that pane's own label - without regard to case
+    /// ([`label::eq_ignoring_case`] - the same fold `target.rs::resolve`'s
+    /// own label kind uses, doc-2 section 4, so a collision here and an
+    /// ambiguous match there agree on what "the same name" means). If any
+    /// other pane already reserves it, this returns [`Error::
+    /// LabelCollidesWithPaneName`] naming that pane, before [`label::
+    /// validate`] ever runs and before `pane` itself is looked up for
+    /// mutation, so a refused call changes nothing. Relabelling `pane` to
+    /// a different casing of its own current label, or giving `pane` its
+    /// own generated name as a label, both still succeed: `pane` is
+    /// excluded from the search by id, not by its reserved names' text.
+    /// When `label` is `None` (clearing), the check is skipped entirely,
+    /// and `pane`'s name becomes its generated one again (R5) - no new
+    /// word is chosen, since [`Pane::set_label`] only ever touches the
+    /// label, never the generated name underneath it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::LabelCollidesWithPaneName`] if `label` is `Some`
-    /// and equals another pane's current label, without regard to case;
-    /// [`Error::InvalidLabel`] if `label::validate` refuses its shape;
-    /// [`Error::PaneNotFound`] if no tab in the tree holds a pane with
-    /// that id.
+    /// and equals another pane's reserved label or generated name,
+    /// without regard to case; [`Error::InvalidLabel`] if [`label::
+    /// validate`] refuses its shape; [`Error::PaneNotFound`] if no tab in
+    /// the tree holds a pane with that id.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: once [`Tree::reserved_names`] has already found
+    /// a collision, the second search below, over the same tree with the
+    /// same per-pane check ([`Tree::pane_reservations`]), only runs to
+    /// name *which* other pane holds it - it cannot come back empty.
     pub fn set_pane_label(&mut self, pane: PaneId, label: Option<String>) -> Result<(), Error> {
         if let Some(text) = label.as_deref()
-            && let Some(holder) = self
+            && self
+                .reserved_names(pane)
+                .any(|reserved| label::eq_ignoring_case(reserved, text))
+        {
+            let holder = self
                 .all_panes()
                 .find(|other| {
                     other.id() != pane
-                        && other
-                            .label()
-                            .is_some_and(|other_label| label::eq_ignoring_case(other_label, text))
+                        && Self::pane_reservations(other)
+                            .any(|reserved| label::eq_ignoring_case(reserved, text))
                 })
                 .map(Pane::id)
-        {
+                .expect("reserved_names just reported a collision, so some other pane holds it");
             return Err(Error::LabelCollidesWithPaneName {
                 label: text.to_string(),
                 holder,
@@ -884,6 +995,7 @@ impl Tree {
 
         let tab = session.add_tab(tab_id, pane_id, PaneKind::Terminal);
         tab.set_label(label).expect("already validated above");
+        self.mint_and_assign_pane_name(pane_id);
 
         Ok(tab_id)
     }
@@ -941,6 +1053,7 @@ impl Tree {
 
         let new_id = ids.next_pane();
         tab.split_pane(target, direction, new_id, kind)?;
+        self.mint_and_assign_pane_name(new_id);
 
         Ok(new_id)
     }
@@ -1616,8 +1729,9 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandEnded, CommandOutputStarted, FocusMove, Focused, Tree};
+    use super::{Arc, CommandEnded, CommandOutputStarted, FocusMove, Focused, RandomIndex, Tree};
     use crate::moment::Moment;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use steg_sdk::{Colour, Status};
 
@@ -1625,6 +1739,34 @@ mod tests {
     /// data, no clock, used throughout this module's tests.
     fn moment(secs: u64) -> Moment {
         Moment::new(Duration::from_secs(secs))
+    }
+
+    /// A fake [`RandomIndex`] that answers a fixed, scripted sequence of
+    /// values (`.claude/rules/testing-rust.md`: "a fake implementing the
+    /// same trait ... holding its state in plain fields") - used only by
+    /// this module's own tests, to drive a real [`Tree`]'s name-minting
+    /// through a forced collision deterministically. `name::FixedRandom`
+    /// (the kernel's own, used by `name.rs`'s own tests) is `#[cfg(test)]`
+    /// private to that module, not reachable from here.
+    struct FixedRandom {
+        values: Vec<usize>,
+        next: AtomicUsize,
+    }
+
+    impl FixedRandom {
+        fn new(values: Vec<usize>) -> Self {
+            Self {
+                values,
+                next: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RandomIndex for FixedRandom {
+        fn below(&self, _n: usize) -> usize {
+            let index = self.next.fetch_add(1, Ordering::Relaxed) % self.values.len();
+            self.values[index]
+        }
     }
 
     #[test]
@@ -2027,6 +2169,257 @@ mod tests {
         assert_eq!(tab.panes().len(), 1);
     }
 
+    // --- generated names (R4, R5) -------------------------------------
+
+    #[test]
+    fn new_session_mints_a_non_empty_generated_name_for_its_first_pane() {
+        let mut tree = Tree::new();
+
+        let session_id = tree.new_session(None).unwrap();
+
+        let pane = &tree.session(session_id).unwrap().tabs()[0].panes()[0];
+        assert!(!pane.name().is_empty());
+    }
+
+    #[test]
+    fn new_tab_mints_a_non_empty_generated_name_for_its_first_pane() {
+        // Regression test: the spec's own "where the code changes" list
+        // names only `new_session`'s first pane and `split_pane`'s new
+        // one, but `new_tab` mints a first pane the identical way, and a
+        // plain `tab new` must not leave its one pane unnamed.
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+
+        let tab_id = tree.new_tab(session_id, None).unwrap();
+
+        let tab = tree.session(session_id).unwrap().tab(tab_id).unwrap();
+        assert!(!tab.panes()[0].name().is_empty());
+    }
+
+    #[test]
+    fn split_pane_mints_a_non_empty_generated_name_for_the_new_pane() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+
+        let new_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+
+        let tab = &tree.session(session_id).unwrap().tabs()[0];
+        assert!(!tab.pane(new_pane).unwrap().name().is_empty());
+    }
+
+    #[test]
+    fn two_panes_minted_back_to_back_with_a_forced_collision_still_get_distinct_names() {
+        // The first two scripted values mint the session's first pane's
+        // name; the split's new pane's first attempt repeats that exact
+        // pair (a forced collision with the pane that already holds it),
+        // then the retry's own fresh pair is free.
+        let random = FixedRandom::new(vec![0, 0, 0, 0, 1, 1]);
+        let mut tree = Tree::new_with_random(Arc::new(random));
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+
+        let tab = &tree.session(session_id).unwrap().tabs()[0];
+        let first_name = tab.pane(first_pane).unwrap().name().to_string();
+        let second_name = tab.pane(second_pane).unwrap().name().to_string();
+        assert!(!first_name.is_empty());
+        assert!(!second_name.is_empty());
+        assert_ne!(first_name, second_name);
+    }
+
+    // --- a-panes-generated-name-stays-its-own (R1, R2): a generated name
+    // stays reserved even while a label shadows it ------------------
+
+    #[test]
+    fn minting_retries_past_another_panes_shadowed_generated_name() {
+        // The review's own first scratch case: A's generated name is
+        // minted, then shadowed by a label. B's scripted first attempt
+        // repeats that exact, now-shadowed pair - the fix's own retry
+        // pool (`Tree::reserved_names`) must still see it reserved and
+        // retry past it, rather than handing it straight to B.
+        let random = FixedRandom::new(vec![0, 0, 0, 0, 1, 1]);
+        let mut tree = Tree::new_with_random(Arc::new(random));
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let shadowed_name = tree.session(session_id).unwrap().tabs()[0]
+            .pane(first_pane)
+            .unwrap()
+            .name()
+            .to_string();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+
+        let tab = &tree.session(session_id).unwrap().tabs()[0];
+        let second_name = tab.pane(second_pane).unwrap().name().to_string();
+        assert_ne!(second_name, shadowed_name);
+    }
+
+    #[test]
+    fn set_pane_label_refuses_a_label_equal_to_another_panes_shadowed_generated_name() {
+        // The review's own second scratch case: A's generated name is
+        // shadowed by a label, so it no longer shows anywhere - but it is
+        // still reserved, and labelling B with that exact text must still
+        // be refused, naming A.
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let shadowed_name = tree.session(session_id).unwrap().tabs()[0]
+            .pane(first_pane)
+            .unwrap()
+            .name()
+            .to_string();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+
+        assert_eq!(
+            tree.set_pane_label(second_pane, Some(shadowed_name.clone())),
+            Err(crate::error::Error::LabelCollidesWithPaneName {
+                label: shadowed_name,
+                holder: first_pane,
+            })
+        );
+    }
+
+    #[test]
+    fn clearing_a_label_restores_the_generated_name_with_no_collision_with_whatever_was_reserved_meanwhile()
+     {
+        // End to end: shadow A's generated name with a label; confirm B
+        // cannot be relabelled onto that still-reserved text (R2); clear
+        // A's label, giving it that name back (R5); confirm A's restored
+        // name and B's own name - whatever `Tree::new`'s own sequential
+        // mint gave it meanwhile - are still distinct.
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let shadowed_name = tree.session(session_id).unwrap().tabs()[0]
+            .pane(first_pane)
+            .unwrap()
+            .name()
+            .to_string();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let second_name_before = tree.session(session_id).unwrap().tabs()[0]
+            .pane(second_pane)
+            .unwrap()
+            .name()
+            .to_string();
+
+        // B cannot be relabelled onto A's shadowed name - still reserved
+        // even though "logs" is what A currently shows.
+        assert!(
+            tree.set_pane_label(second_pane, Some(shadowed_name.clone()))
+                .is_err()
+        );
+
+        tree.set_pane_label(first_pane, None).unwrap();
+
+        let tab = &tree.session(session_id).unwrap().tabs()[0];
+        let restored_name = tab.pane(first_pane).unwrap().name().to_string();
+        let second_name = tab.pane(second_pane).unwrap().name().to_string();
+        assert_eq!(restored_name, shadowed_name);
+        // The refused relabel attempt changed nothing about B.
+        assert_eq!(second_name, second_name_before);
+        assert_ne!(restored_name, second_name);
+    }
+
+    #[test]
+    fn a_pane_may_be_labelled_with_its_own_generated_name_and_keeps_it_unchanged_after_clearing() {
+        // A generated name is always `word-word`; the hyphen alone
+        // already defeats every one of `label::validate`'s bans, so this
+        // is a legal label, not a special case - and `pane` excludes
+        // itself from its own reserved-names search, so this is not a
+        // self-collision either.
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane_id = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let generated = tree.session(session_id).unwrap().tabs()[0].panes()[0]
+            .name()
+            .to_string();
+
+        tree.set_pane_label(pane_id, Some(generated.clone()))
+            .unwrap();
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].label(),
+            Some(generated.as_str())
+        );
+
+        tree.set_pane_label(pane_id, None).unwrap();
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0].panes()[0].name(),
+            generated
+        );
+    }
+
+    #[test]
+    fn minting_falls_back_to_a_suffix_rather_than_reusing_another_panes_shadowed_generated_name() {
+        // The fallback, forced: A's generated name is a plain, unsuffixed
+        // pair; shadowed by a label. Every one of B's fresh-pair picks
+        // (scripted to repeat the same pair, cycling) collides with that
+        // still-reserved pair, so the retry exhausts and the fallback
+        // must land B on a numeric suffix - never on the bare pair
+        // itself.
+        let random = FixedRandom::new(vec![0, 0]);
+        let mut tree = Tree::new_with_random(Arc::new(random));
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let shadowed_name = tree.session(session_id).unwrap().tabs()[0]
+            .pane(first_pane)
+            .unwrap()
+            .name()
+            .to_string();
+        tree.set_pane_label(first_pane, Some("logs".to_string()))
+            .unwrap();
+
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+
+        let tab = &tree.session(session_id).unwrap().tabs()[0];
+        let second_name = tab.pane(second_pane).unwrap().name().to_string();
+        assert_eq!(second_name, format!("{shadowed_name}-2"));
+    }
+
     #[test]
     fn a_failed_new_tab_does_not_consume_an_id() {
         let mut tree = Tree::new();
@@ -2307,6 +2700,40 @@ mod tests {
         assert_eq!(
             tree.resolve_pane_path("logs", session_id, tab_id),
             Ok(first_pane)
+        );
+    }
+
+    #[test]
+    fn set_pane_label_refuses_a_label_that_collides_with_another_panes_generated_name() {
+        // R7's own namespace covers a *generated* name, not only a chosen
+        // one - `second_pane` is never given a label here, so this is the
+        // direction `Pane::label()` alone could never catch.
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let tab = &tree.session(session_id).unwrap().tabs()[0];
+        let second_name = tab.pane(second_pane).unwrap().name().to_string();
+
+        assert_eq!(
+            tree.set_pane_label(first_pane, Some(second_name.clone())),
+            Err(crate::error::Error::LabelCollidesWithPaneName {
+                label: second_name,
+                holder: second_pane,
+            })
+        );
+        assert_eq!(
+            tree.session(session_id).unwrap().tabs()[0]
+                .pane(first_pane)
+                .unwrap()
+                .label(),
+            None
         );
     }
 

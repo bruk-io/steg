@@ -58,7 +58,9 @@ rules.
 
 **Build-mismatch note:** none beyond what the migration task already states. The app already
 emits only the new form; this task only takes away a safety net (the old server's silent
-`/`-acceptance) that nothing in the repository has relied on since the migration task landed.
+`/`-acceptance) that nothing in the repository has relied on since the migration task landed -
+except `parse_target_pane_id`'s own old-form branch (above), which does still rely on it, and
+which this task removes for exactly that reason.
 
 ## Amended 2026-12-21 (orchestrator, before this task is built)
 

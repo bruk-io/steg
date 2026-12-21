@@ -177,7 +177,7 @@ proof, parallel to the repository-wide search, that swapping the capture tool's 
 strings changed nothing it draws. Post both runs' pass/fail and the still-comparison method
 (for example `cmp` or a checksum per file) on the pull request.
 
-**(6) The migration is complete except for six named exceptions, each with its own reason and
+**(6) The migration is complete except for five named exceptions, each with its own reason and
 owner - checked directly against pull request 226's own evidence comment, not assumed.** A
 third search, over and above the two in point (1), finds where a target string is taken apart
 again rather than built - the two searches above only find construction:

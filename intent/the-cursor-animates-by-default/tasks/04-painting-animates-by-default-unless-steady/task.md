@@ -29,6 +29,21 @@ clear throughout, which is why it stays a 5 rather than an 8.
 
 ## What to build
 
+**Not started until task 07 is `done`, added 2026-12-20.** `the-cursor-animates-by-default/
+07-differential-run-and-string-state-high-bytes` (depending on task 02) carries pull request
+182's third review's own finding - a raw C1 byte inside an SOS, PM or APC string, or inside a
+DCS still in its own header, restarting a sequence in the engine and not in the watcher - and
+whatever its own randomised differential run finds beyond it, each either fixed there or named
+as a residual with its direction, per the orchestrator's own decision on that review. This task
+is the first one where that fact reaches painting at all (through task 03's wire change), which
+is the point any such disagreement - tolerable or not - first becomes something a program or a
+person could actually see on screen, not only in a kernel test. This task must not start before
+task 07 shows `done` (`asdlc task list the-cursor-animates-by-default`). `asdlc` has no means of
+its own to add a dependency to an already-cut task's frontmatter (`asdlc task --help` lists only
+`list`/`new`/`show`/`start`, confirmed directly, no edit or depend verb) - this is a body note
+for whoever starts this task to read, not a frontmatter change, and the order it states is
+enforced by that reading, not by `asdlc branch check` or any other tool.
+
 **Work in flight, check before starting, not only before opening the pull request.**
 `drawing-defects-seen-on-first-use` task 04 (hollow-cursor colour, pull request 167) was
 about to merge as this plan was written, and task 03 (padding) follows it; both touch

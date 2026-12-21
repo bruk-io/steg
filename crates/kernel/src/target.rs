@@ -654,6 +654,20 @@ impl Tree {
             && !pane_part.chars().all(|c| c.is_ascii_digit())
             && !crate::label::looks_like_a_full_identifier(pane_part);
 
+        // R2 (a-marked-id-stays-within-its-own-prefix): a session part was given
+        // explicitly and the tab part was not - the caller's own context
+        // (`default_tab`) is never consulted; the named session itself is the
+        // whole of the scope.
+        if let Some(part) = session_part
+            && tab_part.is_none()
+        {
+            let session_id = self.resolve_session(part)?;
+            let session = self
+                .session(session_id)
+                .ok_or(Error::SessionNotFound(session_id))?;
+            return resolve_pane_within_session(session, pane_part);
+        }
+
         // Resolve as much of a scope as an explicit part, or the
         // connection's own context, actually gives - `None` below means
         // "nothing to scope with," not "refused"; an explicit part that
@@ -904,6 +918,71 @@ fn resolve_tab_within(session: &Session, part: &str) -> Result<TabId, Error> {
         return tab_by_id(session.tabs(), hex);
     }
     to_result(part, resolve_new(part, session.tabs(), Tab::id, Tab::label))
+}
+
+/// Resolves a pane part against one session's own tabs, flattened
+/// together - the session-only-prefix shape R2 adds
+/// (`a-marked-id-stays-within-its-own-prefix`): `session_part` was given
+/// explicitly and `tab_part` was not, so the caller's own context is
+/// never consulted and the named session itself is the whole of the
+/// scope. Checked in the same order every other pane part already is -
+/// identifier-shaped before the all-ASCII-digit position guard, so the
+/// two can never overlap (`names-for-panes-nobody-named.R2`'s own length
+/// guard, unchanged).
+///
+/// # Errors
+///
+/// Returns [`Error::TargetNotFound`] (empty candidates) if a sigil's hex
+/// does not parse, or names no pane of this session, or an unmarked
+/// identifier-shaped part names no pane of it, or no pane of it has the
+/// given name; [`Error::TargetAmbiguous`] if more than one pane of it
+/// shares the given name; or [`Error::IncompleteTarget`] (naming `"tab"`)
+/// if the part is a position - a session-only prefix never supplies the
+/// one tab a position needs to be counted within.
+fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, Error> {
+    let panes = || session.tabs().iter().flat_map(Tab::panes);
+
+    if let Some(hex) = part.strip_prefix('@') {
+        return pane_by_id(panes(), hex);
+    }
+
+    if crate::label::looks_like_a_full_identifier(part) {
+        return panes()
+            .find(|pane| pane.id().to_string() == part)
+            .map(Pane::id)
+            .ok_or_else(|| Error::TargetNotFound {
+                part: part.to_string(),
+                candidates: Vec::new(),
+            });
+    }
+
+    if part.len() < 8 && part.chars().all(|c| c.is_ascii_digit()) {
+        return Err(Error::IncompleteTarget {
+            part: part.to_string(),
+            needs: "tab",
+        });
+    }
+
+    let matches: Vec<&Pane> = panes()
+        .filter(|pane| crate::label::eq_ignoring_case(pane.name(), part))
+        .collect();
+    match matches.len() {
+        0 => Err(Error::TargetNotFound {
+            part: part.to_string(),
+            candidates: Vec::new(),
+        }),
+        1 => Ok(matches[0].id()),
+        _ => Err(Error::TargetAmbiguous {
+            part: part.to_string(),
+            candidates: matches
+                .iter()
+                .map(|pane| Candidate {
+                    id: pane.id().to_string(),
+                    label: Some(pane.name().to_string()),
+                })
+                .collect(),
+        }),
+    }
 }
 
 /// Builds [`Error::IncompleteTarget`] for [`Tree::resolve_pane_path_new`]'s

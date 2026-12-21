@@ -115,7 +115,11 @@ struct Attachment {
 /// holds" ([`Phase::attached`]/[`Phase::attached_and_writer_mut`], below).
 enum Phase {
     Connecting,
-    Attached(Attachment),
+    /// `Box`ed (clippy's own `large_enum_variant`: `Attachment` owns a `Client`, a
+    /// `Writer` and two `HashMap`s, far bigger than `Disconnected`'s own `String`) - the
+    /// same shape `Phase::Attached` held before task 02's own restructuring, for the same
+    /// reason.
+    Attached(Box<Attachment>),
     Disconnected(String),
 }
 
@@ -476,7 +480,7 @@ impl AppWindow {
             );
         }
 
-        self.phase = Phase::Attached(Attachment {
+        self.phase = Phase::Attached(Box::new(Attachment {
             client,
             writer,
             _receive_task: receive_task,
@@ -500,7 +504,7 @@ impl AppWindow {
                     pointer_capture: PointerCapture::default(),
                 },
             )]),
-        });
+        }));
         cx.notify();
     }
 

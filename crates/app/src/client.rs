@@ -1636,7 +1636,11 @@ mod tests {
         let naive_guess_for_the_first_event = 7_u32;
         let actual_stream_of_the_first_event = match &received[0] {
             ClientEvent::Page { stream, .. } => *stream,
-            other => panic!("expected the page reply first, got {other:?}"),
+            other @ (ClientEvent::Update { .. }
+            | ClientEvent::Ended { .. }
+            | ClientEvent::Disconnected) => {
+                panic!("expected the page reply first, got {other:?}")
+            }
         };
         assert_ne!(
             actual_stream_of_the_first_event, naive_guess_for_the_first_event,

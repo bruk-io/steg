@@ -5712,4 +5712,122 @@ mod tests {
             "steady, then a colon-separated mode-12 reset: Steady must survive",
         );
     }
+
+    // --- the-cursor-animates-by-default/07-differential-run-and-string-state-
+    // high-bytes: the third review's own named cases (https://github.com/
+    // bruk-io/steg/pull/182#issuecomment-7898396132), fed through
+    // `Terminal::write` via this task's own harness, extended from task 02's.
+    //
+    // A departure from `.claude/skills/testing/SKILL.md`'s own bug procedure,
+    // stated plainly: the skill says to reproduce a bug in a new test file;
+    // this task's own text says to extend task 02's harness here, not build a
+    // second one ("this task extends that harness, it does not build a
+    // second one") - the repository's own stated convention for this exact
+    // harness governs over the skill's default, per the skill's own words
+    // ("the repository's existing test conventions govern where they differ
+    // from this").
+    //
+    // `assert_differential_agreement`'s own one-directional rule leaves
+    // `NoRequest` unconstrained by design (this task's own text, item 3,
+    // citing task 02's "Amended 2026-12-20" part 2) - so the two "fresh
+    // watcher" forms below would pass that lenient rule both before and
+    // after the fix (before: watcher stays `NoRequest`, engine's `blinking`
+    // reads `true`, and `NoRequest` is never checked against anything). Only
+    // the two "preceded by an explicit steady request" forms can fail the
+    // lenient rule (a `Steady` fact paired with `blinking == true` is exactly
+    // what that rule refuses). So the two fresh-watcher forms assert the
+    // fact exactly instead, which is the only assertion strong enough to
+    // prove the fix for them, and the only one this task's own negative
+    // control (item 1's fix reverted) will actually catch for those two.
+
+    /// Feeds `pieces` through `Terminal::write`, one call per piece, then
+    /// asserts the watcher's own fact is exactly `expected` - stronger than
+    /// `assert_differential_agreement`'s own one-directional rule, needed
+    /// for the two named cases below where a fresh watcher's `NoRequest`
+    /// would otherwise pass that lenient rule vacuously, proving nothing.
+    fn assert_fact_is_exactly(pieces: &[&[u8]], expected: BlinkRequest, context: &str) {
+        let mut term = Terminal::new(40, 10, 1_000).unwrap();
+        for piece in pieces {
+            term.write(piece);
+        }
+        let fact = term.blink_request_fact_for_test();
+        assert_eq!(fact, expected, "{context}: expected {expected:?}, got {fact:?}");
+    }
+
+    /// The third review's own first scratch test: `ESC X \x9b ?12h` (SOS,
+    /// then the un-overridden anywhere byte, then mode 12 set) - the real
+    /// engine restarts a CSI at `\x9b` and dispatches mode 12 set, moving
+    /// `blinking` from `false` to `true`. A fresh watcher that still
+    /// swallows `\x9b` as ordinary SOS payload never notices the restart at
+    /// all and stays at `NoRequest` - a miss `assert_differential_agreement`
+    /// cannot see (`NoRequest` is unconstrained), so this asserts the fact
+    /// exactly instead.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_sos_restarts_a_csi_and_dispatches_mode_12_set() {
+        assert_fact_is_exactly(
+            &[b"\x1bX\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC X \\x9b ?12h: the watcher must follow the engine's own CSI restart",
+        );
+    }
+
+    /// The third review's own sharper shape for the same case: `CSI 2 q`
+    /// (explicit steady) then `ESC X \x9b ?12h` - the real engine overwrites
+    /// the explicit steady request with `blinking == true`. Before the fix,
+    /// the watcher swallows `\x9b` as SOS payload and keeps a *stale*
+    /// `Steady` the engine itself superseded - this pair is what
+    /// `assert_differential_agreement`'s own rule does catch (`Steady`
+    /// paired with `blinking == true` fails it outright), unlike the fresh
+    /// form above.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_sos_after_an_explicit_steady_request_is_overwritten_to_blinking()
+     {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0007);
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1bX\x9b?12h"],
+            "steady, then 0x9b inside SOS restarting a CSI that dispatches mode 12 set, across \
+             two calls: the engine's own overwrite to blinking must be followed, not a stale \
+             Steady",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1bX\x9b?12h",
+            &mut rng,
+            "steady, then 0x9b inside SOS restarting a CSI that dispatches mode 12 set",
+        );
+    }
+
+    /// The third review's own second scratch test, confirming the DCS-header
+    /// half independently of SOS/PM/APC's own, different, single-state case:
+    /// `ESC P \x9b ?12h` (DCS, before its own final byte - still in the
+    /// header) - the same restart, the same engine behaviour, the same miss
+    /// before the fix.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_restarts_a_csi_and_dispatches_mode_12_set()
+    {
+        assert_fact_is_exactly(
+            &[b"\x1bP\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC P \\x9b ?12h: the watcher must follow the engine's own CSI restart from inside \
+             a DCS header",
+        );
+    }
+
+    /// The DCS-header form of the sharper shape: `CSI 2 q` then
+    /// `ESC P \x9b ?12h`.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_after_an_explicit_steady_request_is_overwritten_to_blinking()
+     {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0008);
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1bP\x9b?12h"],
+            "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 \
+             set, across two calls: the engine's own overwrite to blinking must be followed, \
+             not a stale Steady",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1bP\x9b?12h",
+            &mut rng,
+            "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 set",
+        );
+    }
 }

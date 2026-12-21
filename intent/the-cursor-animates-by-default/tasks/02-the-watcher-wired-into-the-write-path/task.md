@@ -109,35 +109,7 @@ behaviour change, no wire change.
    commit, once after, both posted (the same exemption task 16's own throughput test already
    took). A second measurement, after `the-cursor-animates-by-default/07-differential-run-
    and-string-state-high-bytes`'s own further change to the watcher, is that task's own job,
-   compared against this task's numbers, not repeated here. Re-run once more at this task's
-   own final commit, once the fast path (item 7, below) exists - "Amended 2026-12-20 (second
-   part)" part 6 below has the full pairing, including the same-commit, observe-calls-disabled
-   diagnostic that now judges the budget alongside this across-branch-history pairing, not in
-   place of posting it.
-
-7. **The fast path over the watcher's ground state** ("Amended 2026-12-20 (second part)"
-   below, parts 1 and 2, has the full specification): while `CursorBlinkRequest`'s own scan is
-   in its ground state, it searches ahead for the next `ESC` (`0x1B`) - proven there, from the
-   watcher's own `transition_ground` and the real engine's own ground-state handling alike, to
-   be the only byte that can leave ground - using the same eight-bytes-at-a-time search
-   `Terminal::find_byte` already has, rather than stepping one byte at a time until it is
-   found. Only from that byte until the state machine returns to ground does it step per
-   byte, exactly as it already does today. Whether the string states (OSC, DCS, SOS, PM, APC)
-   get the same treatment, and whether this `ESC` search can share one pass over the buffer
-   with `might_leave_the_alternate_screen`'s own `?` search, are each measurement-led calls
-   "Amended 2026-12-20 (second part)" parts 3 and 4 answer on their own - not required by this
-   item by itself.
-
-8. **Proof that the fast path and stepping one byte at a time always agree** ("Amended
-   2026-12-20 (second part)" part 5 has the full specification): a test, separate from and in
-   addition to the differential test against the real engine (item 5, above, which stays and
-   must still pass unmodified), comparing the fast path against a `#[cfg(test)]`-only
-   reference that steps one byte at a time with no fast path at all, over whole buffers and
-   random splits of a deterministic, seeded corpus covering plain text, UTF-8 text, high
-   bytes, and escape sequences at every offset relative to the eight-byte word boundary and
-   split across calls at every position - asserting the recorded fact is identical after every
-   stream. Negative control: break the fast path's own resume position by one byte, confirm
-   the test then fails, revert before committing, post both on the pull request.
+   compared against this task's numbers, not repeated here.
 
 ## Standing limits
 
@@ -180,27 +152,7 @@ behaviour change, no wire change.
   `Steady`) was run, shown to fail, and reverted - posted on the pull request.
 - The throughput test extends `kernel_write_throughput.rs` with a before/after pairing on a
   below-cap and an at-cap pane - four numbers, posted on the pull request against doc-9's
-  R19, with the 10% threshold honoured, or a stop-and-report if it was missed. This pairing is
-  re-run once more at the final commit once the fast path exists, alongside the same-commit,
-  observe-calls-disabled diagnostic pull request 198 already used - "Amended 2026-12-20
-  (second part)" part 6 states which of the two now judges the budget, and both are posted.
-  Not met: stop and report again, with the profile, same as before.
-- The fast path exists in `CursorBlinkRequest`'s own ground state, searching for `ESC` alone
-  with the same eight-bytes-at-a-time search `Terminal::find_byte` already has ("Amended
-  2026-12-20 (second part)" parts 1 and 2) - `find_byte` given whichever visibility or
-  location lets both modules use the one scanner, never a second copy of it.
-- The equivalence-proof test exists and passes, against a deterministic, seeded corpus of
-  whole buffers and random splits covering plain text, UTF-8 text, high bytes and escape
-  sequences at every word-boundary offset and every split-call position, with the fast path
-  and the byte-at-a-time reference agreeing on the recorded fact after every stream; its
-  negative control (the fast path's own resume position broken by one byte) was run, shown to
-  fail, and reverted - posted on the pull request ("Amended 2026-12-20 (second part)" part
-  5). The existing differential test against the real engine still passes, unmodified.
-- If a string-state fast path was built (optional, "Amended 2026-12-20 (second part)" part 3):
-  it is named on the pull request together with the measurement that justified building it,
-  and a note that `the-cursor-animates-by-default/07-differential-run-and-string-state-high-
-  bytes` must re-prove it against that task's own change to the string states' treatment of
-  high bytes.
+  R19, with the 10% threshold honoured, or a stop-and-report if it was missed.
 - `just test -p steg-sdk -p steg-kernel -p steg-server` passes (or whatever `just
   show-affected` selects for the real diff). `just check` passes on this task's own branch,
   built on top of task 01 - including the removal of task 01's `#[expect(dead_code, ...)]`
@@ -322,256 +274,37 @@ surprising result... not merely plumbing," as that section already says, now car
 named cases (part 1, above) than it did when first cut, which does not change its own shape of
 risk. `5` still holds, honestly, for the reason already on record, not a new one.
 
-## Amended 2026-12-20 (second part): a fast path for the watcher's ground state
+## Amended 2026-12-20 (second part): the fast path moves to its own task
 
-This is a second, separate addition to the amendment above, made the same day but after it and
-for a different reason - it does not rewrite anything above. It follows pull request 198
-(https://github.com/bruk-io/steg/pull/198), which built everything the amendment above and
-"What to build" ask for and found one acceptance criterion unmet: with the watcher wired into
-every `vt_write` call site, the throughput test's two named measurements - below cap and at
-cap - came in roughly 2.1-2.6x slower than before the watcher existed (minimum of five runs:
-below cap 11847 -> 27097 microseconds, +128.7%; at cap 11874 -> 24897 microseconds, +109.7%),
-against doc-9's own R19: "Typing in a local pane is drawn into the next frame the app builds
-within 12 ms at the 95th percentile, measured from the key event to the end of the paint...
-Printing a 100 MB file does not freeze the app or delay input to other panes; to hold that, the
-app caps what it feeds the emulator in one frame and carries the rest over" (`docs/spec/doc-9 -
-Spec-terminal.md`). R19 names no throughput number of its own in bytes or rows per second; the
-10% figure this task's text already judges by is this project's own derived budget on top of
-R19 - the same reading `intent/a-terminal-to-use-every-day/tasks/16-exact-prune-accounting/
-task.md` already gives it ("a slower `write` directly shrinks how much the app can feed per 12
-ms frame while still holding that cap") - not a number R19 states outright, and nothing here
-changes that reading.
+Draft pull request 198 built everything the amendment above and "What to build" ask for and
+found one acceptance criterion unmet: with the watcher wired into every `vt_write` call site,
+the throughput test's two named measurements came in roughly 2.1-2.6x slower than before the
+watcher existed (minimum of five runs: below cap 11847 -> 27097 microseconds, +128.7%; at cap
+11874 -> 24897 microseconds, +109.7%) - against doc-9's own R19 and the 10% budget this task's
+own text already judges by. Pull request 198's own same-commit diagnostic (all four `observe`
+call sites commented out at the final commit, everything else unchanged) found every number
+returning to its pre-watcher range, including the two alternate-screen redraw measurements this
+task's text never named as one of the two judged panes - the cost is a flat per-byte toll at
+every call site, not noise and not specific to the cap or pruning logic.
 
-Pull request 198's own same-commit diagnostic (posted there, reverted before any commit) is
-what the orchestrator treats as decisive, not the across-branch-history pairing alone:
-commenting out all four `observe` call sites at the final commit, with nothing else changed,
-returned every measurement to its pre-watcher range, including the two alternate-screen
-redraw measurements this task's text never named as one of the two judged panes. The cost is a
-flat per-byte toll at every call site - exactly the shape `might_leave_the_alternate_screen`'s
-own doc already measured and designed around, for a different, unrelated scan over the same
-hot path (`crates/kernel/src/terminal.rs:516-540`: a per-byte loop "costs about as much as the
-`vt_write` this optimisation is meant to be cheap next to").
+The orchestrator's decision, standing in for the owner (his own standing rule: a task doing two
+real things is split in two): the fix - a fast path over the watcher's own ground state, plus
+its own equivalence proof and its own measurement - is not built inside this task. It is
+`08-the-watchers-own-fast-path`, depending on task 01 alone, built and merged first, so `main`
+never carries the slower write path at all.
 
-The decision, by the orchestrator standing in for the owner (an architecture decision,
-2026-12-20): the watcher keeps its design - a hand-written scanner in the kernel, chosen over
-patching the vendored engine - and gains a fast path, the standard technique for terminal
-parsers, so that ordinary text costs almost nothing. What follows is specified now, before this
-task resumes building it, per the owner's own rule that a change to what a task must build goes
-into its `task.md` first.
+**This task is not to be marked ready until `08-the-watchers-own-fast-path` is `done` and
+`origin/main` (carrying that task's own merge) is merged into this task's own branch.**
+`asdlc task` has no command to add a dependency to an already-cut task's own frontmatter
+(`asdlc task --help`: only `list`, `new`, `show`, `start`), and frontmatter is never
+hand-edited - this line is the record of that dependency instead.
 
-### 1. The fast path itself
-
-While `CursorBlinkRequest`'s own scan (`crates/kernel/src/cursor_blink_request.rs`) is in
-`ScanState::Ground`, it does not call `observe_byte` once per byte. It searches the remainder
-of the piece for the next byte that can leave ground (part 2, below, establishes which byte
-that is), using the same eight-bytes-at-a-time search `Terminal::find_byte` already has
-(`crates/kernel/src/terminal.rs:593-628`, the SWAR "haszero" trick cited there) rather than a
-byte-at-a-time loop - `Terminal::might_leave_the_alternate_screen`'s own doc (`:500-564`) is the
-measurement this leans on: a per-byte loop over this exact shape of hot path "costs about as
-much as the `vt_write` this optimisation is meant to be cheap next to," and `find_byte` itself
-measured "over six times faster than the single-byte loop on the same input." Everything the
-search skips over makes no change to the fact (part 2 proves this, so skipping it is safe, not
-merely fast); only from the found byte until the state machine returns to `ScanState::Ground`
-does the scan step one byte at a time again, exactly as `observe_byte` already does today.
-
-`find_byte` is private to `Terminal`'s own `impl` block in `terminal.rs`; `CursorBlinkRequest`
-is a different module (`cursor_blink_request.rs`) with no access to it as written. The builder
-gives it `pub(crate)` visibility (`.claude/rules/rust.md`: "reach for `pub(crate)` before
-`pub`") or moves it to a module both can import from - whichever leaves `terminal.rs`'s own use
-of it unchanged - rather than writing a second, duplicate SWAR scanner: one eight-bytes-at-a-
-time byte search in this crate, not two.
-
-### 2. Which bytes can leave ground - established from the code, not assumed
-
-`CursorBlinkRequest::transition_ground` (`cursor_blink_request.rs:390-396`) is the whole answer
-on the watcher's own side:
-
-```rust
-fn transition_ground(byte: u8) -> ScanState {
-    if byte == 0x1B {
-        ScanState::Escape
-    } else {
-        ScanState::Ground
-    }
-}
-```
-
-It takes `byte: u8` and returns `ScanState` - no `&mut self`, so it cannot touch `self.fact`
-either: every byte other than `ESC` (`0x1B`) is a no-op by construction, not by omission. So,
-inside the watcher: `ESC` certainly leaves ground. `CAN` (`0x18`) and `SUB` (`0x1A`) do not,
-since `transition_ground` only branches on `0x1B`. Every other C0 control (`0x00`-`0x17`,
-`0x1C`-`0x1F`) does not, for the same reason. Every raw byte `0x80`-`0xFF` does not, for the
-same reason.
-
-That the watcher's ground state ignores all of those is not merely a simplification worth
-re-checking against the real engine - it is correct against it, found by reading `stream.zig`,
-not assumed. `parse_table.zig`'s "anywhere" block (`:56-86`) does list transitions out of
-*every* state, ground included, for `CAN`/`SUB` (`:62-63`, to ground with `.execute` - a no-op
-from ground, already there) and for `0x9B`/`0x90`/`0x9D`/`0x98`/`0x9E`/`0x9F` (`:74-85`, to
-`csi_entry`/`dcs_entry`/`osc_string`/`sos_pm_apc_string` - these would leave ground if the
-table ran literally). But `stream.zig`'s own ground-state fast path (`:832-866`) never
-consults that table for ground: it hands the bytes to `simd.vt.utf8DecodeUntilControlSeq`,
-decodes them as UTF-8, executes C0 controls (`:853-855`), and explicitly discards any C1
-control a decoded codepoint resolves to (`:856-863`, `logUnsupportedOnce("ignoring
-UTF-8-decoded C1 controls, first: 0x{x}", ...)`) rather than dispatching it. `parse_table.zig`'s
-own comment on this, beside its DCS-passthrough block, states the same thing plainly: "Ghostty
-doesn't honor 8-bit C1 controls in the ground state either (they go through UTF-8 decoding)"
-(`parse_table.zig:261-262`). A raw single byte in `0x80`-`0xFF` is not a valid lone UTF-8 lead
-byte either, so it cannot even decode to one of those ignored C1 codepoints on its own - it is
-simply not a form the real engine's ground state reacts to, which is exactly what
-`transition_ground` already assumes.
-
-So: only `ESC` matters, and the search in part 1 is for one byte - exactly as
-`might_leave_the_alternate_screen`'s own search is for one byte (`?`, `terminal.rs:565-577`)
-rather than several.
-
-### 3. The string states - named, not required
-
-`CursorBlinkRequest::transition_string` (`cursor_blink_request.rs:543-550`) is the parallel
-answer for the five string states (OSC, DCS, SOS, PM, APC):
-
-```rust
-fn transition_string(kind: StringKind, byte: u8) -> ScanState {
-    match byte {
-        0x1B => ScanState::Escape,
-        0x18 | 0x1A => ScanState::Ground, // CAN/SUB: abort
-        0x07 if kind == StringKind::Osc => ScanState::Ground, // bare BEL
-        _ => ScanState::String(kind),     // payload - not scanned
-    }
-}
-```
-
-Also no `&mut self`: nothing inside a string can change `self.fact` either, so a fast path here
-would only ever skip ahead to the next `ESC` (`0x1B`), `CAN` (`0x18`) or `SUB` (`0x1A`) -
-always - plus `BEL` (`0x07`), only while `kind == StringKind::Osc`. Unlike part 2, this is
-knowable precisely from the code today, not merely assumed; it is **not specified as required
-by this amendment**, because whether it is worth building depends on how much of the
-throughput test's own corpus is string payload rather than plain text or short escape
-sequences, which is a measurement, not a reading of the code. If the builder measures that
-strings matter to the budget and builds this, it searches for the needles named above (several
-single-byte `find_byte` passes, or one combined table/bitmap test per byte -
-`might_leave_the_alternate_screen`'s own doc (`:516-540`) already measured that three
-independent single-needle passes over the same buffer cost about as much as the `vt_write` they
-sit beside, which is the reason to prefer one combined test over three or four separate scans
-if this is built at all). If the builder measures that strings do not matter, payload stays
-per-byte and this amendment's text says so on the pull request, rather than building it
-unmeasured. Either way: `the-cursor-animates-by-default/07-differential-run-and-string-state-
-high-bytes` changes the string states' own treatment of high bytes (case 3 in the first
-"Amended 2026-12-20" section, above), so a fast path built here, over these bytes, must be
-re-proved once that task lands, not assumed to survive it.
-
-### 4. Sharing the scan with `might_leave_the_alternate_screen` - not possible as `write_piece` is built
-
-Pull request 198's own `write_piece` (`crates/kernel/src/terminal.rs:513-527` on that branch) is:
-
-```rust
-fn write_piece(&mut self, bytes: &[u8]) {
-    if !self.alternate_screen().unwrap_or(false) {
-        self.reanchor();
-        self.engine.vt_write(bytes);
-        self.blink_request.observe(bytes);
-    } else if self.prune_anchor.is_none() && Self::might_leave_the_alternate_screen(bytes) {
-        self.feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(bytes);
-    } else {
-        self.engine.vt_write(bytes);
-        self.blink_request.observe(bytes);
-    }
-
-    self.drain_events();
-    self.reconcile_prune();
-}
-```
-
-`observe(bytes)` runs on the whole piece only in the first and third branches - exactly the two
-branches that never call `might_leave_the_alternate_screen` at all. The one branch that does
-call it delegates to `feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`, which
-calls `observe` one byte at a time inside its own loop and once more on `remaining` ("What to
-build" item 3, above) - never on the whole piece `might_leave_the_alternate_screen` just
-scanned. So there is no call, anywhere in `write_piece` as pull request 198 built it, where a
-`?` search and an `ESC` search run over the same whole buffer in the same pass: the two scans
-are never actually candidates for sharing under this task's own wiring, not merely awkward to
-share. Sharing one would mean restructuring `write_piece` itself to compute both needles
-together before branching, which is a larger change to a function this task's own plan already
-treats as fixed shape, and would tie the prune-anchor's own alternate-screen concern to the
-cursor-blink concern for a saving that, on this evidence, does not exist in the hot paths that
-failed the budget (the below-cap and at-cap panes are not shown to be on the alternate screen at
-all). Left as the builder's own judgement if a real opportunity turns up once the fast path is
-measured, but not assumed here, and not required.
-
-### 5. Proof of equivalence - required
-
-A test, alongside the differential test against the real engine ("What to build" item 5, above,
-which stays and must still pass unmodified), that proves the fast path and a byte-at-a-time
-reference always land on the same fact. The reference is a second, `#[cfg(test)]`-only
-implementation that calls `observe_byte` once per byte with no fast path at all - never
-reachable from production code, the same way task 16's own byte-at-a-time reference for prune
-accounting is kept only as what the real mechanism is checked against
-(`intent/a-terminal-to-use-every-day/tasks/16-exact-prune-accounting/task.md`).
-
-The test feeds the same byte streams through both:
-
-- whole buffers, and the same buffers split at random boundaries;
-- long runs of plain text, UTF-8 text, and high bytes (`0x80`-`0xFF`, outside any escape
-  sequence);
-- escape sequences placed at every offset relative to the eight-byte word boundary `find_byte`
-  scans in (so the needle falls at the start, middle, and end of a word, and spanning two
-  words) - the same shape of boundary `find_byte_agrees_with_a_plain_scan_at_every_boundary_
-  that_matters` (`terminal.rs:1957`) already proves for the alternate-screen scan, cited here
-  as the precedent for why these offsets are required cases, not padding;
-- the same sequences split across separate `observe` calls at every position, including
-  inside the escape introducer itself, so the fast path's own carried state (where in the
-  buffer the next search should resume) is proven to resolve identically whether fed in one
-  call or many.
-
-All of it is generated from a small, deterministic generator seeded from a fixed value - no
-`rand` dependency, the same standing limit this task already holds to for the differential
-test's own random splits - so the run is reproducible, not merely "ran clean once."
-
-Negative control, required: break the fast path's own resume position by exactly one byte (for
-example, resume the per-byte step one byte early or late after a skip) and confirm the
-equivalence test now fails on at least one stream, then revert before committing. Posted on the
-pull request, the same way this task's existing differential-test negative control already is.
-
-### 6. The budget, re-measured - supersedes the across-branch-history pairing as what judges
-
-The throughput test's two named measurements (below cap, at cap), minimum of five runs each,
-re-run at the final commit with the fast path built, paired the same way pull request 198
-already paired them: with the four `observe` call sites present, and once more with them
-commented out at the identical commit (the load-independent, same-commit diagnostic pull
-request 198 used - not the across-branch-history pairing alone, which that pull request's own
-numbers show is too noisy on a shared, loaded machine to judge a budget this tight by itself).
-Both pairs are posted, with the machine's load at the time of each run, against doc-9's own R19
-and this project's own 10% budget on it (above). The two alternate-screen redraw measurements
-`kernel_write_throughput.rs` also prints are posted alongside, since they are what first
-confirmed the cost was a flat per-byte toll rather than something specific to the cap or
-pruning logic - reported, but, as before, not among the two measurements the budget is judged
-against.
-
-If the fast path (and, if built, the string-state fast path of part 3) brings both named
-measurements inside the 10% allowance: done. If not, stop and report again, with the profile,
-per this task's own standing limit ("If the throughput budget is missed on either pane, stop
-and report... rather than improvising a fix or merging the regression in") - a second fast path
-over the fast path is not this task's job either.
-
-### 7. This module came from task 01; this task's own size, after this amendment
-
-`crates/kernel/src/cursor_blink_request.rs` was delivered by `the-cursor-animates-by-default/
-01-the-watcher-and-its-direct-tests`, merged as pull request 182; this task (`02`) already
-changed it once, by wiring `observe` into `Terminal`, and now changes its *design* - a fast
-path inside `transition_ground` and, maybe, `transition_string` - which pull request 198
-itself explicitly called "a design change to task 01's own module, which is out of this task's
-scope" before this amendment existed. This amendment reverses that: the design change is now
-this task's own scope, by the owner's own rule that a scope change goes into `task.md` first,
-which this amendment is.
-
-`size: 5` is not changed by this amendment - the frontmatter is never hand-edited here. The
-orchestrator's own view, given in the pull request body that carries this amendment rather than
-in this file: this now reads as two real pieces of work bundled into one task - the wiring plus
-its two proofs (what task 02 already built, sized 5 and already at risk for exactly the reasons
-"Why this is sized 5" above gives), and a new, non-trivial change to a hand-written parser's own
-hot path plus its own equivalence-proof harness (parts 1 through 5, above) - closer in shape to
-the risk "Why this is sized 5" already named for the *whole* of plan.md's Step 1 before it was
-split in two (sized 8, "at this plan's own ceiling"). The default this orchestrator otherwise
-holds to - a task that is two real changes is split in two - argues for splitting the fast path
-and its proof out into its own task, depended on by whatever finishes task 02's wiring. The
-owner decides; this task's own frontmatter stays as it is until he does.
+Once resumed, this task's own budget (doc-9's own R19, quoted above) is judged the same way
+pull request 198 already judged it: the same-commit, same-session comparison with the four
+`observe` call sites present and with them commented out, at this task's own final commit,
+both posted - not the across-branch-history pairing alone, which pull request 198's own numbers
+show is too noisy on a shared, loaded machine to judge a budget this tight by itself. If the
+budget is still missed with the fast path in place, the builder stops and reports again, with a
+profile, per this task's own standing limit ("If the throughput budget is missed on either
+pane, stop and report... rather than improvising a fix or merging the regression in") - the
+same thing this task's own report on pull request 198 already did once.

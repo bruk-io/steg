@@ -1,7 +1,7 @@
 ---
 kind: task
 step: 9
-delivers: [R9]
+delivers: [R9, a-command-line-a-person-can-read.R9]
 size: 2
 ---
 # Task: cli: target help text and printed candidates on an unresolved target
@@ -26,6 +26,19 @@ across the generated command tree, none touched by hand). `setting.show`/`settin
 (`ApiError.candidates: Vec<String>` is already populated server-side by `map_kernel_error` for
 `NoSuchTarget`/`AmbiguousTarget` - this is the CLI finally reading a field the wire has already
 carried since before this intent).
+
+**Amended 2026-12-21 - this task also delivers `a-command-line-a-person-can-read.R9`, in part.**
+That requirement's own spec text names three places; this task's `connect.rs::run` change above
+is literally its second: *"`crates/steg/src/cli/connect.rs::run`'s error-printing arm ... prints
+only `err.message` today, never `err.candidates`. This requirement is exactly the gap that
+intent's own task `09-cli-discoverability` already closes."* The requirement's first place (the
+live-tree "try" examples `missing_context`/`incomplete_target` end their own message with) is a
+second, independent piece of work on the owner's own "two changes are two tasks" rule, and is
+cut as its own task, `12-target-errors-that-say-what-to-type`, depending on this task's own
+sibling `05-new-parser-beside-the-old` (not on this task - nothing here is a precondition for
+that task's own work). This task's text and size are otherwise unchanged from how this task was
+originally cut; the error-message and discoverability findings from `05-new-parser-beside-the-
+old`'s own review rounds are that task's text to carry, not this one's.
 
 **No spec edit in this task.** The one-line grammar sentence this task adds to `--help` text is
 documented in `docs/spec/doc-2 - Spec-CLI.md` section 4's wholesale reword, which belongs to the

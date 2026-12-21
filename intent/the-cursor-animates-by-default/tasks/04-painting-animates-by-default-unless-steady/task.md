@@ -44,6 +44,23 @@ its own to add a dependency to an already-cut task's frontmatter (`asdlc task --
 for whoever starts this task to read, not a frontmatter change, and the order it states is
 enforced by that reading, not by `asdlc branch check` or any other tool.
 
+**Also not started until `10-a-differential-run-that-can-fail` is `done`, added 2026-12-21.**
+Pull request 219's own review (https://github.com/bruk-io/steg/pull/219#issuecomment-7920700530)
+found task 07's own randomised differential run vacuous at both committed scales: it never once
+exercised a pair its own comparison rule could fail, so task 07's own named cases are the only
+confirmed check this watcher has had against the real engine beyond what task 01's own direct
+tests cover by hand. `the-cursor-animates-by-default/10-a-differential-run-that-can-fail`
+(depending on task 07) is the task that makes the randomised run actually able to fail, and
+carries the rule for whatever it then finds, fixed or named as a residual with its direction, the
+same way task 07's own text already described for its own run before the vacuousness was found.
+Task 07 being `done` is no longer enough on its own: this task is the first one where the
+watcher's own fact reaches painting at all, the point any disagreement first becomes something a
+program or a person could see on screen, and task 10 is now the actual check on the watcher's own
+correctness before that happens, not task 07's run as committed. This task must not start before
+`10-a-differential-run-that-can-fail` also shows `done`. As above, `asdlc` has no means of its own
+to add a dependency to an already-cut task's frontmatter - this is the same kind of body note for
+the same reason, not a frontmatter change.
+
 **Work in flight, check before starting, not only before opening the pull request.**
 `drawing-defects-seen-on-first-use` task 04 (hollow-cursor colour, pull request 167) was
 about to merge as this plan was written, and task 03 (padding) follows it; both touch

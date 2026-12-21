@@ -130,10 +130,21 @@ pub enum CursorShape {
 
 /// The program's own choice, decided (the-cursor-animates-by-default,
 /// spec.md's Design section "The program's own choice, decided").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// `NoRequest` is this enum's `Default` (`the-cursor-animates-by-default/
+/// 03-the-fact-on-the-wire`, `.claude/rules/sdk.md`'s field-addition rule):
+/// an older server's `Cursor`, decoded by a newer client, carries no
+/// `blink_request` key at all, and `NoRequest` - "nothing overrides the
+/// engine's own default" - is exactly what that server's silence means,
+/// the same conservative fallback the watcher itself uses for everything
+/// it cannot resolve with confidence (spec.md's Design, "The residual,
+/// named plainly, and the conservative fallback": "`Steady` is therefore
+/// only ever reported on a confident, exact match").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum BlinkRequest {
     /// The program has made no request the watcher has seen; nothing
     /// overrides the engine's own default.
+    #[default]
     NoRequest,
     /// The program's most recent request was for a blinking cursor.
     Blinking,
@@ -152,6 +163,17 @@ pub struct Cursor {
     pub visible: bool,
     /// Whether the cursor should blink.
     pub blinking: bool,
+    /// The program's own most recent request for a blinking or a steady
+    /// cursor, if any (`the-cursor-animates-by-default/
+    /// 03-the-fact-on-the-wire`; R5) - a different question from
+    /// `blinking` above, which is the engine's own current render state,
+    /// never replaced by this field. `#[serde(default)]`
+    /// (`.claude/rules/sdk.md`): this field was added to an
+    /// already-shipped record, so an older server's `Cursor` - carrying
+    /// no `blink_request` key at all - still decodes, defaulting to
+    /// `BlinkRequest::NoRequest` rather than failing the whole struct.
+    #[serde(default)]
+    pub blink_request: BlinkRequest,
     /// The cursor's shape.
     pub shape: CursorShape,
 }
@@ -688,6 +710,7 @@ mod tests {
                 y: 5,
                 visible: true,
                 blinking: false,
+                blink_request: BlinkRequest::Steady,
                 shape: CursorShape::BlockHollow,
             },
             size: Size::new(80, 24),
@@ -742,9 +765,95 @@ mod tests {
                 y: 0,
                 visible: true,
                 blinking: true,
+                blink_request: BlinkRequest::NoRequest,
                 shape,
             });
         }
+    }
+
+    /// This task's own wire-shape change
+    /// (`the-cursor-animates-by-default/03-the-fact-on-the-wire`): one
+    /// round trip per `BlinkRequest` variant, embedded in `Cursor` itself
+    /// now that it carries the field - `every_blink_request_round_trips`
+    /// above already proves the enum's own value round-trips in
+    /// isolation; this proves the same three variants in the shape that
+    /// actually crosses the wire.
+    #[test]
+    fn every_blink_request_round_trips_on_cursor() {
+        for blink_request in [
+            BlinkRequest::NoRequest,
+            BlinkRequest::Blinking,
+            BlinkRequest::Steady,
+        ] {
+            round_trips(&Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: true,
+                blink_request,
+                shape: CursorShape::Block,
+            });
+        }
+    }
+
+    /// The new sdk rule (`.claude/rules/sdk.md`, "A field added to an
+    /// already-shipped record..."), applied to `blink_request`: an older
+    /// server's own `Cursor` - a JSON object with no `blink_request` key
+    /// at all - still decodes on a newer client, defaulting to
+    /// `BlinkRequest::NoRequest` rather than failing the whole struct.
+    /// Negative control: drop `#[serde(default)]` from the field and
+    /// confirm this fails to decode at all (a bare, required field with
+    /// nothing to fall back to).
+    #[test]
+    fn a_cursor_with_no_blink_request_key_decodes_as_no_request() {
+        let json = serde_json::json!({
+            "x": 0,
+            "y": 0,
+            "visible": true,
+            "blinking": false,
+            "shape": "Block",
+        });
+        let cursor: Cursor = serde_json::from_value(json)
+            .expect("an older server's Cursor, with no blink_request key at all, still decodes");
+        assert_eq!(cursor.blink_request, BlinkRequest::NoRequest);
+    }
+
+    /// The other direction of the same rule: an older client's own
+    /// (smaller) `Cursor` shape still decodes a newer server's reply, the
+    /// extra `blink_request` key simply ignored - ordinary serde
+    /// behaviour, since nothing in this crate declares
+    /// `#[serde(deny_unknown_fields)]` (confirmed directly, grepped for
+    /// it across `crates/sdk/src`), proven here rather than assumed.
+    #[test]
+    fn an_older_clients_cursor_shape_decodes_a_newer_servers_extra_field() {
+        #[derive(serde::Deserialize)]
+        #[expect(
+            dead_code,
+            reason = "stands in for an older client's own Cursor - only its \
+                      shape (this crate's current fields minus blink_request) \
+                      matters for this test, never its values"
+        )]
+        struct OlderCursor {
+            x: u16,
+            y: u16,
+            visible: bool,
+            blinking: bool,
+            shape: CursorShape,
+        }
+
+        let json = serde_json::to_value(Cursor {
+            x: 0,
+            y: 0,
+            visible: true,
+            blinking: false,
+            blink_request: BlinkRequest::Steady,
+            shape: CursorShape::Block,
+        })
+        .unwrap();
+        let _: OlderCursor = serde_json::from_value(json).expect(
+            "an older client's smaller Cursor shape still decodes a newer \
+             server's extra blink_request key",
+        );
     }
 
     #[test]
@@ -752,9 +861,11 @@ mod tests {
         round_trips(&ScreenUpdate::Unchanged);
     }
 
-    /// Nothing carries `BlinkRequest` on the wire yet (task 03's own job),
-    /// so this round-trips the enum's own value directly rather than
-    /// embedded in `Cursor`.
+    /// Round-trips the enum's own value directly, in isolation -
+    /// `every_blink_request_round_trips_on_cursor`, below, proves the
+    /// same three variants once embedded in `Cursor`, the shape that
+    /// actually crosses the wire (`the-cursor-animates-by-default/
+    /// 03-the-fact-on-the-wire`).
     #[test]
     fn every_blink_request_round_trips() {
         for request in [

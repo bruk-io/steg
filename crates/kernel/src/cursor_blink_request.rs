@@ -12,30 +12,33 @@
 //! "The program's own choice, decided", not closed by this module. It
 //! recognises exactly four sequences (DECSCUSR, mode 12, RIS, DECSTR),
 //! skips the five VT100.net string types without scanning their
-//! payload, and otherwise leaves the fact exactly as it was rather than
-//! guessing - the conservative fallback that same section states in
-//! full.
+//! payload for those four sequences' own bytes, and otherwise leaves
+//! the fact exactly as it was rather than guessing - the conservative
+//! fallback that same section states in full.
+//!
+//! **A raw byte `0x80..=0xFF`, inside a string type, is not uniformly
+//! payload** (`the-cursor-animates-by-default/07-differential-run-and-
+//! string-state-high-bytes`, fixing pull request 182's own third
+//! review): `transition_string`'s own doc has the real engine's table,
+//! read directly, state by state. OSC overrides the full range as
+//! payload; so does a DCS once its own header has closed (`dcs_
+//! passthrough`/`dcs_ignore`, indistinguishable from here); SOS, PM and
+//! APC never override any of it, for their entire life, and neither
+//! does a DCS still in its own header (`dcs_entry`/`dcs_param`/`dcs_
+//! intermediate`) - so a raw byte there is checked against the same
+//! three-way partition `transition_csi` already has for a CSI.
 //!
 //! `Terminal::write_piece` and its one other caller of
 //! `self.engine.vt_write` (`feed_settling_an_owed_anchor_if_the_
 //! alternate_screen_is_left`) both call [`CursorBlinkRequest::observe`]
 //! now, alongside - never instead of - the engine's own write
 //! (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-write-path`).
-//! [`CursorBlinkRequest::current`] still has no production caller -
-//! `Terminal` reads nothing back out of its own watcher yet, only this
-//! task's own `#[cfg(test)]` accessor does - so its own `#[expect(dead_
-//! code)]` stays, narrowed from the whole module to that one method; a
-//! real caller arrives in `the-cursor-animates-by-default/03-the-fact-
-//! on-the-wire`, which removes it.
-//!
-//! `cargo clippy --all-targets` compiles this module twice - once
-//! plain, once with `cfg(test)` on for the unit-test binary - and this
-//! module's own tests call every `pub(crate)` item below, so nothing is
-//! dead in the second compilation: [`CursorBlinkRequest::current`]'s own
-//! `#[expect(dead_code)]` is scoped to `not(test)` so it is never asked
-//! to fire where nothing is dead, which `unfulfilled_lint_expectations`
-//! (itself `-D warnings`) would refuse the same way a stray `#[allow]`
-//! never firing would not.
+//! [`CursorBlinkRequest::current`] now has a real caller:
+//! `Terminal::screen` and `Terminal::changes_since` each read it to fill
+//! `Cursor::blink_request` on every call
+//! (`the-cursor-animates-by-default/03-the-fact-on-the-wire`) - the
+//! method's own `#[cfg_attr(not(test), expect(dead_code, ...))]` from
+//! task 02 is gone, since nothing is dead in either compilation now.
 
 use crate::byte_scan::find_byte;
 use steg_sdk::BlinkRequest;
@@ -52,24 +55,58 @@ use steg_sdk::BlinkRequest;
 const MAX_PARAMS: u8 = 24;
 
 /// A VT100.net string type the engine skips over without inspecting
-/// (spec.md's Design, "What it deliberately does not watch"): OSC, DCS,
-/// SOS, PM and APC. Every byte inside one is payload - skipped, not
-/// scanned for `CSI`/`ESC` content - until the terminator, an abort, or
-/// a literal `ESC` exits it and starts a fresh escape sequence from
-/// scratch, the same way the real engine does.
+/// for any of this watcher's own four recognised sequences (spec.md's
+/// Design, "What it deliberately does not watch"): OSC, DCS, SOS, PM
+/// and APC. Every byte inside one is payload for that purpose -
+/// skipped, not scanned for `CSI`/`ESC` content - until the
+/// terminator, an abort, or a literal `ESC` exits it and starts a
+/// fresh escape sequence from scratch, the same way the real engine
+/// does. A raw byte `0x80..=0xFF` is a different matter - `transition_
+/// string`'s own doc has it in full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringKind {
     /// `ESC ]` - the one string type that also ends on a bare `BEL`
     /// (`0x07`), not only the two-byte `ST` every string accepts.
     Osc,
-    /// `ESC P`.
-    Dcs,
+    /// `ESC P` - a DCS, which (unlike the other four) has its own
+    /// header before its payload starts; [`DcsPhase`] tracks which.
+    Dcs(DcsPhase),
     /// `ESC X`.
     Sos,
     /// `ESC ^`.
     Pm,
     /// `ESC _`.
     Apc,
+}
+
+/// A DCS's own header (`dcs_entry`/`dcs_param`/`dcs_intermediate`,
+/// `parse_table.zig:158-199`), before its own final byte closes it, or
+/// its body (`dcs_passthrough`/`dcs_ignore`) once closed. The header's
+/// three phases mirror [`CsiPhase`]'s own `Entry`/`Param`/
+/// `Intermediate` shape - the real engine's own grammar for a DCS's
+/// header is close enough to a CSI's own that the same three-state
+/// shape fits, even though nothing this watcher recognises ever
+/// dispatches from inside a DCS header, so there is no `Doomed` here:
+/// every way the header can end - a final byte, or a malformed header
+/// byte - moves straight to [`DcsPhase::Body`], which is a single,
+/// terminal state for the rest of the DCS's life regardless of which
+/// of the two ways it was reached (`transition_dcs_header`'s own doc
+/// has why the two are indistinguishable from here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DcsPhase {
+    /// Right after `ESC P` or the raw `0x90` - nothing collected yet
+    /// (`dcs_entry`).
+    Entry,
+    /// Collecting parameters (`dcs_param`).
+    Param,
+    /// Collecting intermediates, after at least one (`dcs_
+    /// intermediate`).
+    Intermediate,
+    /// The header has closed - `dcs_passthrough` (a final byte) or
+    /// `dcs_ignore` (a malformed header byte), indistinguishable from
+    /// here: both swallow `0x80..=0xFF` as payload and dispatch
+    /// nothing, ever.
+    Body,
 }
 
 /// Where a CSI sequence's own scan has got to - enough of
@@ -398,18 +435,10 @@ impl CursorBlinkRequest {
         }
     }
 
-    /// The watcher's current fact. No production caller yet - `Terminal`
-    /// reads nothing back out of its own watcher until
-    /// `the-cursor-animates-by-default/03-the-fact-on-the-wire`; only
-    /// this task's own `#[cfg(test)]` accessor on `Terminal` and this
-    /// module's own tests call it until then.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into Terminal's own read path by the-cursor-animates-by-default/03-the-fact-on-the-wire"
-        )
-    )]
+    /// The watcher's current fact, read fresh on every call
+    /// (`Terminal::screen`/`Terminal::changes_since`,
+    /// `the-cursor-animates-by-default/03-the-fact-on-the-wire`), the
+    /// same way the engine's own `blinking` already is.
     pub(crate) fn current(&self) -> BlinkRequest {
         self.fact
     }
@@ -559,7 +588,7 @@ impl CursorBlinkRequest {
                 ScanState::Ground
             }
             b']' => ScanState::String(StringKind::Osc),
-            b'P' => ScanState::String(StringKind::Dcs),
+            b'P' => ScanState::String(StringKind::Dcs(DcsPhase::Entry)),
             b'X' => ScanState::String(StringKind::Sos),
             b'^' => ScanState::String(StringKind::Pm),
             b'_' => ScanState::String(StringKind::Apc),
@@ -620,36 +649,34 @@ impl CursorBlinkRequest {
         match byte {
             0x1B => return ScanState::Escape,
             0x18 | 0x1A => return ScanState::Ground, // CAN/SUB: abort, discard
-            // Group 1: ends the CSI with no dispatch, no partial state
-            // survives - this `transition_csi`'s own doc, group 1.
-            0x80..=0x8F | 0x91..=0x97 | 0x99 | 0x9A | 0x9C => return ScanState::Ground,
-            // Group 2: ends the CSI with no dispatch, but the byte
-            // itself starts a *different* live structure - this
-            // `transition_csi`'s own doc, group 2. `0x9B` restarts a
-            // fresh CSI with `CsiState::default()`, the same
-            // constructor `ESC [` uses - its own `saw_colon_separator`
-            // and every other field start over, exactly as a program
-            // sending a brand new `CSI` after an abandoned one would
-            // expect.
-            0x90 => return ScanState::String(StringKind::Dcs),
-            0x98 => return ScanState::String(StringKind::Sos),
-            0x9B => return ScanState::Csi(CsiState::default()),
-            0x9D => return ScanState::String(StringKind::Osc),
-            0x9E => return ScanState::String(StringKind::Pm),
-            0x9F => return ScanState::String(StringKind::Apc),
-            // Group 3 (`0xA0..=0xFF`) is deliberately not matched here -
-            // this `transition_csi`'s own doc, group 3: it falls through
-            // to the ordinary per-phase match below, where it matches no
-            // marker/parameter/intermediate/final range and is correctly
-            // a no-op, the same as any other out-of-grammar byte already
-            // is.
-            _ if is_final_byte(byte) => {
-                if let Some(fact) = csi.resolve(byte).into_fact() {
-                    self.fact = fact;
-                }
-                return ScanState::Ground;
-            }
             _ => {}
+        }
+
+        // The three-way `0x80..=0xFF` partition - this `transition_
+        // csi`'s own doc, groups 1-3; `anywhere_high_byte`'s own doc
+        // has the shared classification, now also used by `transition_
+        // string` for SOS/PM/APC and a DCS still in its own header.
+        // `0x9B`'s own redirect restarts a fresh CSI with `CsiState::
+        // default()`, the same constructor `ESC [` uses - its own
+        // `saw_colon_separator` and every other field start over,
+        // exactly as a program sending a brand new `CSI` after an
+        // abandoned one would expect.
+        match anywhere_high_byte(byte) {
+            Some(AnywhereHighByte::AbortToGround) => return ScanState::Ground,
+            Some(AnywhereHighByte::Redirect(target)) => return target,
+            // Group 3 (`0xA0..=0xFF`), or not a high byte at all: falls
+            // through to the ordinary per-phase match below, where a
+            // group-3 byte matches no marker/parameter/intermediate/
+            // final range and is correctly a no-op, the same as any
+            // other out-of-grammar byte already is.
+            Some(AnywhereHighByte::Undisturbed) | None => {}
+        }
+
+        if is_final_byte(byte) {
+            if let Some(fact) = csi.resolve(byte).into_fact() {
+                self.fact = fact;
+            }
+            return ScanState::Ground;
         }
 
         if csi.phase != CsiPhase::Doomed {
@@ -693,12 +720,64 @@ impl CursorBlinkRequest {
         ScanState::Csi(csi)
     }
 
+    /// `the-cursor-animates-by-default/07-differential-run-and-string-
+    /// state-high-bytes`, fixing pull request 182's own third review: a
+    /// raw byte `0x80..=0xFF` is not uniformly payload inside every
+    /// string type, read directly against `parse_table.zig`, state by
+    /// state.
+    ///
+    /// `osc_string` (`:349-364`) overrides the full range
+    /// (`range(0x20, 0xFF, ..., .osc_put)`) - unaffected, unchanged
+    /// from before this task: every byte of `StringKind::Osc`'s own
+    /// life is payload.
+    ///
+    /// `dcs_passthrough` (`:241-266`) and `dcs_ignore` (`:201-216`)
+    /// each override the full range too, as payload or as ignored
+    /// payload - both reached only once a DCS's own header has
+    /// *closed* ([`DcsPhase::Body`]): unaffected, unchanged, the same
+    /// "swallow everything" this watcher already gave `StringKind::
+    /// Dcs` before it distinguished header from body.
+    ///
+    /// `dcs_entry`/`dcs_param`/`dcs_intermediate` (`:158-199`, the
+    /// header's own three phases, before its own final byte) and
+    /// `sos_pm_apc_string` (`:111-120`, the *only* state the engine
+    /// ever holds for SOS, PM or APC, for their entire life) override
+    /// nothing for `0x80..=0xFF` - confirmed by reading all four
+    /// blocks in full: none calls `range`/`single` for any part of
+    /// that range. The "anywhere" rows (`:56-86`) therefore apply to
+    /// each of them exactly as they apply to a CSI
+    /// (`anywhere_high_byte`'s own doc): [`DcsPhase::Entry`]/[`Param`
+    /// (`DcsPhase::Param`)]/[`Intermediate` (`DcsPhase::Intermediate`)]
+    /// and [`StringKind::Sos`]/[`Pm` (`StringKind::Pm`)]/[`Apc`
+    /// (`StringKind::Apc`)] each check the same three-way partition
+    /// `transition_csi` already has, before falling back to their own
+    /// ordinary grammar (the DCS header's own, via `transition_dcs_
+    /// header`) or to plain payload (SOS/PM/APC, which - unlike a CSI
+    /// or the DCS header - have no further grammar of their own at
+    /// all: nothing inside one can ever change `self.fact` directly,
+    /// only a group-2 redirect's own *landing state* can, later).
     fn transition_string(kind: StringKind, byte: u8) -> ScanState {
         match byte {
-            0x1B => ScanState::Escape,
-            0x18 | 0x1A => ScanState::Ground, // CAN/SUB: abort
-            0x07 if kind == StringKind::Osc => ScanState::Ground, // bare BEL
-            _ => ScanState::String(kind),     // payload - not scanned
+            0x1B => return ScanState::Escape,
+            0x18 | 0x1A => return ScanState::Ground, // CAN/SUB: abort
+            0x07 if kind == StringKind::Osc => return ScanState::Ground, // bare BEL
+            _ => {}
+        }
+
+        match kind {
+            StringKind::Osc => ScanState::String(StringKind::Osc),
+            StringKind::Dcs(DcsPhase::Body) => ScanState::String(StringKind::Dcs(DcsPhase::Body)),
+            StringKind::Dcs(phase) => match anywhere_high_byte(byte) {
+                Some(AnywhereHighByte::AbortToGround) => ScanState::Ground,
+                Some(AnywhereHighByte::Redirect(target)) => target,
+                Some(AnywhereHighByte::Undisturbed) => ScanState::String(StringKind::Dcs(phase)),
+                None => transition_dcs_header(phase, byte),
+            },
+            StringKind::Sos | StringKind::Pm | StringKind::Apc => match anywhere_high_byte(byte) {
+                Some(AnywhereHighByte::AbortToGround) => ScanState::Ground,
+                Some(AnywhereHighByte::Redirect(target)) => target,
+                Some(AnywhereHighByte::Undisturbed) | None => ScanState::String(kind),
+            },
         }
     }
 }
@@ -706,6 +785,110 @@ impl CursorBlinkRequest {
 /// A CSI final byte - the one that ends the sequence and dispatches it.
 fn is_final_byte(byte: u8) -> bool {
     (0x40..=0x7E).contains(&byte)
+}
+
+/// The real engine's own "anywhere" C1 transitions for a raw byte
+/// `0x80..=0xFF` (`parse_table.zig:56-86`), generated once per state
+/// (`inline for (stateInfo.@"enum".field_values)`) and so applying
+/// uniformly to every state that does not explicitly override them -
+/// `transition_csi`'s own four CSI states do not; neither do
+/// `sos_pm_apc_string` or a DCS header's own three phases
+/// (`dcs_entry`/`dcs_param`/`dcs_intermediate`) - confirmed by reading
+/// each block in full (`transition_csi`'s own doc, and `transition_
+/// string`'s). `osc_string`, `dcs_passthrough` and `dcs_ignore` do
+/// override it, so neither calls this at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnywhereHighByte {
+    /// Group 1 (`0x80..=0x8F`, `0x91..=0x97`, `0x99`, `0x9A`, `0x9C` -
+    /// 26 values): ends with no dispatch, landing in `Ground` - no
+    /// partial state survives.
+    AbortToGround,
+    /// Group 2 (`0x90`, `0x98`, `0x9B`, `0x9D`, `0x9E`, `0x9F` - 6
+    /// values): ends with no dispatch, but starts a different live
+    /// structure instead of `Ground` - the C1 control code each byte
+    /// actually is.
+    Redirect(ScanState),
+    /// Group 3 (`0xA0..=0xFF`, 96 values): no row anywhere in the real
+    /// table at all, so the engine's own generated default applies -
+    /// "stay in the same state, no action" - scanning continues
+    /// completely undisturbed, in whatever state the caller was
+    /// already in.
+    Undisturbed,
+}
+
+/// Classifies `byte`, or returns `None` for a byte outside
+/// `0x80..=0xFF` - not a high byte, nothing for this classification to
+/// say.
+fn anywhere_high_byte(byte: u8) -> Option<AnywhereHighByte> {
+    match byte {
+        0x80..=0x8F | 0x91..=0x97 | 0x99 | 0x9A | 0x9C => Some(AnywhereHighByte::AbortToGround),
+        0x90 => Some(AnywhereHighByte::Redirect(ScanState::String(
+            StringKind::Dcs(DcsPhase::Entry),
+        ))),
+        0x98 => Some(AnywhereHighByte::Redirect(ScanState::String(
+            StringKind::Sos,
+        ))),
+        0x9B => Some(AnywhereHighByte::Redirect(ScanState::Csi(
+            CsiState::default(),
+        ))),
+        0x9D => Some(AnywhereHighByte::Redirect(ScanState::String(
+            StringKind::Osc,
+        ))),
+        0x9E => Some(AnywhereHighByte::Redirect(ScanState::String(
+            StringKind::Pm,
+        ))),
+        0x9F => Some(AnywhereHighByte::Redirect(ScanState::String(
+            StringKind::Apc,
+        ))),
+        0xA0..=0xFF => Some(AnywhereHighByte::Undisturbed),
+        0x00..=0x7F => None,
+    }
+}
+
+/// `DcsPhase::Entry`/`Param`/`Intermediate`, translated byte-by-byte
+/// from `parse_table.zig`'s own `dcs_entry`/`dcs_param`/`dcs_
+/// intermediate` blocks (`:158-199`) - the DCS header, before its own
+/// final byte closes it. Only called once the "anywhere" rules
+/// (`ESC`/`CAN`/`SUB`, and the three-way high-byte partition,
+/// `transition_string`'s own doc) have already been checked and found
+/// not to apply, so `byte` here is always `0x00..=0x7F`.
+///
+/// A final byte (`0x40..=0x7E`) closes the header to [`DcsPhase::
+/// Body`] from any phase - `dcs_passthrough`, which this watcher does
+/// not distinguish from `dcs_ignore` ([`DcsPhase::Body`]'s own doc).
+/// Every C0 control and `DEL` leave the phase exactly as it was, in
+/// every phase (the catch-all below) - matching each block's own
+/// `.ignore` row for them. Otherwise:
+///
+/// - **`Entry`** (`dcs_entry`, `:158-181`): `0x20..=0x2F` moves to
+///   `Intermediate` (collecting); a digit, `;` or a marker byte
+///   (`0x30..=0x39`, `;`, `0x3C..=0x3F`) moves to `Param`; a lone `:`
+///   closes to `Body` (`dcs_entry`'s own `0x3A => dcs_ignore` row - a
+///   specific quirk, not a mirror of the ordinary separator handling,
+///   the same quirk `transition_csi`'s own doc already states for
+///   `csi_entry`).
+/// - **`Param`** (`dcs_param`, `:218-239`): a digit or `;` stays; a
+///   `:` or a second marker byte (`0x3C..=0x3F`) closes to `Body`
+///   (malformed); `0x20..=0x2F` moves to `Intermediate`.
+/// - **`Intermediate`** (`dcs_intermediate`, `:183-199`): `0x20..=
+///   0x2F` stays; the whole `0x30..=0x3F` range (digit, `;`, `:` or a
+///   marker byte, once an intermediate has already started) closes to
+///   `Body` (malformed).
+fn transition_dcs_header(phase: DcsPhase, byte: u8) -> ScanState {
+    let next = match (phase, byte) {
+        (_, 0x40..=0x7E) => DcsPhase::Body,
+        (DcsPhase::Intermediate, 0x20..=0x2F) => DcsPhase::Intermediate,
+        (DcsPhase::Intermediate, 0x30..=0x3F) => DcsPhase::Body,
+        (DcsPhase::Entry | DcsPhase::Param, 0x20..=0x2F) => DcsPhase::Intermediate,
+        (DcsPhase::Entry, b'0'..=b'9' | b';' | 0x3C..=0x3F) => DcsPhase::Param,
+        (DcsPhase::Entry, b':') => DcsPhase::Body,
+        (DcsPhase::Param, b'0'..=b'9' | b';') => DcsPhase::Param,
+        (DcsPhase::Param, b':' | 0x3C..=0x3F) => DcsPhase::Body,
+        // An ordinary C0 control, or 0x7F: no effect, the header stays
+        // open exactly as it was.
+        _ => phase,
+    };
+    ScanState::String(StringKind::Dcs(next))
 }
 
 #[cfg(test)]
@@ -1496,6 +1679,205 @@ mod tests {
             "the fresh CSI started by 0x9B must not inherit the abandoned sequence's own \
              colon flag"
         );
+    }
+
+    // `the-cursor-animates-by-default/07-differential-run-and-string-state-
+    // high-bytes`: the DCS header/body distinction, and the three-way
+    // `0x80..=0xFF` partition extended to SOS, PM, APC and the DCS header -
+    // fixing pull request 182's own third review. The named differential
+    // cases against the real engine (item 2) are in `terminal.rs`'s own
+    // tests, extending task 02's harness; these are the direct, kernel-only
+    // tests of the state machine itself.
+
+    /// Item 1's own required negative case: a DCS already past its own
+    /// header (fed a final byte first) still swallows a raw `0x9B` as
+    /// payload, unchanged from today's behaviour - confirming the
+    /// header/body split actually matters and is not a no-op. Without the
+    /// split, every byte of a DCS's life (header included) already
+    /// swallowed `0x9B` this way; with it, only the body does - this test
+    /// pins that the body's own half of the split is still correct.
+    #[test]
+    fn a_dcs_already_past_its_own_header_still_swallows_a_raw_high_byte_as_payload() {
+        let mut watcher = CursorBlinkRequest::new();
+        // `ESC P q` - `q` (0x71) is a final byte (0x40..=0x7E), closing the
+        // header to Body with no params/intermediates at all. Then a raw
+        // 0x9B, which must stay payload (not restart a CSI), followed by a
+        // bare `?12h` with no ESC - inert as DCS payload either way, so the
+        // fact can only be NoRequest if 0x9B was correctly swallowed.
+        watcher.observe(b"\x1bPq\x9b?12h\x1b\\");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "0x9B after a DCS's own header has closed must still be swallowed as payload"
+        );
+    }
+
+    /// The fix's own direct confirmation, independent of `terminal.rs`'s
+    /// differential version: a raw `0x9B` while a DCS header is still open
+    /// (no final byte seen yet since `ESC P`) restarts a CSI, which then
+    /// recognises `?12h` with no `ESC` of its own needed.
+    #[test]
+    fn a_raw_0x9b_inside_an_open_dcs_header_restarts_a_csi() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1bP\x9b?12h");
+        assert_eq!(watcher.current(), BlinkRequest::Blinking);
+    }
+
+    /// The SOS/PM/APC half of the same fix, directly: a raw `0x9B` inside
+    /// an SOS string restarts a CSI the same way.
+    #[test]
+    fn a_raw_0x9b_inside_an_sos_string_restarts_a_csi() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1bX\x9b?12h");
+        assert_eq!(watcher.current(), BlinkRequest::Blinking);
+    }
+
+    /// PM and APC share `sos_pm_apc_string` with SOS in the real engine (the
+    /// third review's own finding, and `transition_string`'s own code path -
+    /// `StringKind::Sos | StringKind::Pm | StringKind::Apc` is one arm) - a
+    /// light pin that both follow the identical rule, not a full repeat of
+    /// SOS's own coverage.
+    #[test]
+    fn pm_and_apc_apply_the_same_high_byte_partition_as_sos() {
+        let mut pm = CursorBlinkRequest::new();
+        pm.observe(b"\x1b^\x9b?12h");
+        assert_eq!(
+            pm.current(),
+            BlinkRequest::Blinking,
+            "PM must restart a CSI on 0x9B too"
+        );
+
+        let mut apc = CursorBlinkRequest::new();
+        apc.observe(b"\x1b_\x9b?12h");
+        assert_eq!(
+            apc.current(),
+            BlinkRequest::Blinking,
+            "APC must restart a CSI on 0x9B too"
+        );
+    }
+
+    /// Group 1 (`0x85`, within `0x80..=0x8F`) inside an SOS string: ends the
+    /// string with no dispatch, landing in plain `Ground` - a bare `?12h`
+    /// with no `ESC` of its own is then inert text, the same as group 1's
+    /// own CSI treatment (`byte_0x9a_aborts_to_ground_while_0x9b_restarts_a_
+    /// fresh_csi`, above).
+    #[test]
+    fn group_1_high_byte_inside_sos_aborts_to_ground_not_a_fresh_sos() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1bX\x85?12h");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "0x85 must abort the SOS string to plain Ground; a bare ?12h with no ESC is inert \
+             text there"
+        );
+    }
+
+    /// Group 3 (`0xA0`, no row in the real table at all) inside an SOS
+    /// string: scanning continues completely undisturbed - the string
+    /// stays open, its own later terminator still ends it properly, and
+    /// nothing the string swallows along the way can change the fact
+    /// either way.
+    #[test]
+    fn group_3_high_byte_inside_sos_leaves_the_string_undisturbed() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1bX\xa0?12h\x1b\\"); // ?12h here is still SOS payload
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "0xA0 must not end the SOS string; ?12h right after it is still ordinary payload, \
+             properly terminated by the trailing ST"
+        );
+    }
+
+    /// Group 1 and group 3 inside a still-open DCS header, mirroring the
+    /// pair above for SOS: `0x85` aborts the header to plain `Ground`;
+    /// `0xA0` leaves the header scan completely undisturbed - a DCS header
+    /// never dispatches anything of its own, so this confirms the header
+    /// stays open through a group-3 byte and still closes normally at its
+    /// own later final byte.
+    #[test]
+    fn group_1_and_group_3_high_bytes_inside_a_dcs_header() {
+        let mut aborts = CursorBlinkRequest::new();
+        aborts.observe(b"\x1bP\x85?12h");
+        assert_eq!(
+            aborts.current(),
+            BlinkRequest::NoRequest,
+            "0x85 must abort the DCS header to plain Ground; a bare ?12h with no ESC is inert \
+             text there"
+        );
+
+        let mut undisturbed = CursorBlinkRequest::new();
+        // `0xA0` inside the header, then a real final byte (`q`, with no
+        // marker and no intermediate - invalid for DECSCUSR, since this is
+        // a DCS not a CSI, so nothing dispatches regardless) closes the
+        // header to Body normally; `0x9b` afterwards, now in the body, is
+        // ordinary swallowed payload.
+        undisturbed.observe(b"\x1bP\xa0q\x9b?12h\x1b\\");
+        assert_eq!(
+            undisturbed.current(),
+            BlinkRequest::NoRequest,
+            "0xA0 must not disturb the DCS header scan; the header still closes normally at its \
+             own final byte"
+        );
+    }
+
+    /// A lone `:` right at DCS entry closes the header to `Body`
+    /// immediately (`dcs_entry`'s own `0x3A => dcs_ignore` row,
+    /// `transition_dcs_header`'s own doc) - the same specific quirk
+    /// `transition_csi` already has for `csi_entry`. Once closed this way,
+    /// a raw `0x9B` right after is ordinary swallowed payload, not a CSI
+    /// restart - confirming the header's own phase tracking, not only its
+    /// open/closed boundary, is load-bearing.
+    #[test]
+    fn a_colon_right_at_dcs_entry_closes_the_header_and_0x9b_is_then_swallowed() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1bP:\x9b?12h\x1b\\");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "a lone colon right at DCS entry must close the header; 0x9B afterwards must be \
+             swallowed as body payload, not restart a CSI"
+        );
+    }
+
+    /// `StringKind::Osc` is unaffected by this task - the full range stays
+    /// payload throughout, including `0x9B`, which must not restart a CSI
+    /// inside an OSC string either.
+    #[test]
+    fn osc_still_swallows_a_raw_high_byte_as_payload_unaffected_by_this_task() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(b"\x1b]0;\x9b?12h\x1b\\");
+        assert_eq!(
+            watcher.current(),
+            BlinkRequest::NoRequest,
+            "OSC must still swallow 0x9B as ordinary payload, unaffected by this task"
+        );
+    }
+
+    /// This task's own new risk, beyond whether the fix is correct fed
+    /// whole: whether `DcsPhase`'s own carried state (and, for SOS/PM/APC,
+    /// the plain `StringKind` carried across calls either way) resolves
+    /// identically however the stream is split - reusing `assert_resolves_
+    /// the_same_at_every_split` (above `every_recognised_sequence_
+    /// resolves_the_same_at_every_byte_boundary_split`), exhaustively, for
+    /// every byte boundary of each new sequence.
+    #[test]
+    fn every_new_high_byte_case_resolves_the_same_at_every_byte_boundary_split() {
+        assert_resolves_the_same_at_every_split(b"\x1bX\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1bP\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1b^\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1b_\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1bPq\x9b?12h\x1b\\", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bP:\x9b?12h\x1b\\", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bX\x85?12h", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bX\xa0?12h\x1b\\", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bP\x85?12h", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(
+            b"\x1bP\xa0q\x9b?12h\x1b\\",
+            BlinkRequest::NoRequest,
+        );
+        assert_resolves_the_same_at_every_split(b"\x1b]0;\x9b?12h\x1b\\", BlinkRequest::NoRequest);
     }
 
     // Amended by `the-cursor-animates-by-default/08-the-watchers-own-fast-

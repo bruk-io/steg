@@ -61,8 +61,8 @@ use ghostty_vt::style::{
 use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, PointSpace};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
-    CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb, Row, RowId,
-    Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    BlinkRequest, CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb,
+    Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
 };
 
 use crate::byte_scan::find_byte;
@@ -846,7 +846,7 @@ impl Terminal {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
         let rows = all_rows(&snapshot, &palette)?;
-        let cursor = read_cursor(&snapshot)?;
+        let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         let size = self.current_size()?;
         // `snapshot`'s own last use was `read_cursor` above, so its borrow
         // of `self.render` has already ended here (NLL) - these four
@@ -932,7 +932,7 @@ impl Terminal {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let dirty = snapshot.dirty().map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
-        let cursor = read_cursor(&snapshot)?;
+        let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         // `snapshot` is used again below (`dirty_rows`/`all_rows`, in
         // whichever arm of the match on `dirty` runs), so its borrow of
         // `self.render` is still live here - these four reads go through
@@ -1509,14 +1509,17 @@ impl Terminal {
         std::mem::take(&mut self.command_marks)
     }
 
-    /// This task's own test-only accessor
+    /// A test-only accessor
     /// (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-
-    /// write-path`): reads `blink_request`'s current fact back, so the
-    /// differential test below can compare it against the engine's own
-    /// `blinking` (read through [`Terminal::screen`]). Not part of this
-    /// crate's real public surface yet - nothing outside this task's own
-    /// tests reads the watcher's fact at all until `the-cursor-animates-
-    /// by-default/03-the-fact-on-the-wire`.
+    /// write-path`): reads `blink_request`'s current fact back directly,
+    /// so the differential test below can compare it against the
+    /// engine's own `blinking` (read through [`Terminal::screen`]) without
+    /// going through a full `Cursor`. `read_cursor`'s own `blink_request`
+    /// parameter (`the-cursor-animates-by-default/03-the-fact-on-the-
+    /// wire`) gives `Terminal::screen`/`Terminal::changes_since` a real,
+    /// production caller of the same fact; this accessor stays, kept
+    /// `#[cfg(test)]`, as this differential test's own, narrower way to
+    /// reach it.
     #[cfg(test)]
     fn blink_request_fact_for_test(&self) -> steg_sdk::BlinkRequest {
         self.blink_request.current()
@@ -1828,7 +1831,13 @@ fn cursor_shape_from(value: CursorVisualStyle) -> CursorShape {
 /// `x`/`y` are only meaningful while the cursor is within the viewport
 /// (not scrolled out of view); this task's cell model carries no separate
 /// flag for that, so an out-of-viewport cursor reports position `(0, 0)`.
-fn read_cursor(snapshot: &Snapshot<'_>) -> Result<Cursor, Error> {
+///
+/// `blink_request` is filled by the caller from `self`'s own watcher
+/// (`the-cursor-animates-by-default/03-the-fact-on-the-wire`) - a
+/// different question from `cursor.blinking` above, which stays read from
+/// the engine's own render state exactly as it always has, never replaced
+/// by the watcher's own fact.
+fn read_cursor(snapshot: &Snapshot<'_>, blink_request: BlinkRequest) -> Result<Cursor, Error> {
     let cursor = snapshot.cursor().map_err(Error::Engine)?;
     let (x, y) = cursor.viewport.map_or((0, 0), |v| (v.x, v.y));
     Ok(Cursor {
@@ -1836,6 +1845,7 @@ fn read_cursor(snapshot: &Snapshot<'_>) -> Result<Cursor, Error> {
         y,
         visible: cursor.visible,
         blinking: cursor.blinking,
+        blink_request,
         shape: cursor_shape_from(cursor.visual_style),
     })
 }
@@ -4909,6 +4919,66 @@ mod tests {
         }
     }
 
+    // --- the-cursor-animates-by-default/03-the-fact-on-the-wire: a change
+    // of the watcher's own fact alone, with no cell and no other cursor
+    // field moving, must still reach a caller as a cursor-only delta -
+    // `ReportedFacts.cursor: Cursor` compares by value (`#[derive(...,
+    // PartialEq)]`), so `blink_request` joining `Cursor` is already part
+    // of what this comparison catches; this proves it rather than
+    // assuming the derive reaches the new field.
+
+    #[test]
+    fn changes_since_reports_a_cursor_only_delta_when_only_the_blink_request_changed() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        // DECSCUSR 2 (steady block) establishes a known baseline before
+        // the first read - the same technique
+        // `changes_since_reports_a_cursor_only_delta_when_only_the_shape_
+        // changed` already uses.
+        term.write(b"hi\x1b[2 q");
+        let (baseline, seq) = expect_full(term.changes_since(None).unwrap());
+        assert_eq!(
+            baseline.cursor.blink_request,
+            BlinkRequest::Steady,
+            "the baseline must carry an explicit steady request for this test's own \
+             transition to mean anything: got {:?}",
+            baseline.cursor
+        );
+
+        // Mode 12 reset (`CSI ?12l`) is spec.md's own deliberate departure
+        // (Design, "The program's own choice, decided", item 2): the
+        // watcher resolves this to `NoRequest`, not `Steady`, even though
+        // it is the same mode bit DECSCUSR's own blink value already set
+        // - so the engine's own rendered `blinking` does not move either
+        // (both the baseline above and this write resolve to `false`);
+        // only the watcher's own fact does. No cell write, no cursor
+        // move, no shape or visibility change.
+        term.write(b"\x1b[?12l");
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Delta { rows, cursor, .. } => {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert_eq!(cursor.blink_request, BlinkRequest::NoRequest);
+                assert_eq!(
+                    cursor.blinking, baseline.cursor.blinking,
+                    "the engine's own blink flag must stay exactly as it was - only the \
+                     watcher's own fact is meant to move here"
+                );
+                assert_eq!(cursor.shape, baseline.cursor.shape);
+                assert_eq!(cursor.x, baseline.cursor.x);
+                assert_eq!(cursor.y, baseline.cursor.y);
+                assert_eq!(cursor.visible, baseline.cursor.visible);
+            }
+            other @ (ScreenUpdate::Unchanged
+            | ScreenUpdate::Full { .. }
+            | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a cursor-only Delta, got {other:?}")
+            }
+        }
+    }
+
     #[test]
     fn a_cursor_only_delta_is_reported_once_then_idle_stays_silent() {
         let mut term = Terminal::new(10, 2, 100).unwrap();
@@ -5711,5 +5781,225 @@ mod tests {
             &mut rng,
             "steady, then a colon-separated mode-12 reset: Steady must survive",
         );
+    }
+
+    // --- the-cursor-animates-by-default/07-differential-run-and-string-state-
+    // high-bytes: the third review's own named cases (https://github.com/
+    // bruk-io/steg/pull/182#issuecomment-7898396132), fed through
+    // `Terminal::write` via this task's own harness, extended from task 02's.
+    //
+    // A departure from `.claude/skills/testing/SKILL.md`'s own bug procedure,
+    // stated plainly: the skill says to reproduce a bug in a new test file;
+    // this task's own text says to extend task 02's harness here, not build a
+    // second one ("this task extends that harness, it does not build a
+    // second one") - the repository's own stated convention for this exact
+    // harness governs over the skill's default, per the skill's own words
+    // ("the repository's existing test conventions govern where they differ
+    // from this").
+    //
+    // `assert_differential_agreement`'s own one-directional rule leaves
+    // `NoRequest` unconstrained by design (this task's own text, item 3,
+    // citing task 02's "Amended 2026-12-20" part 2) - so the two "fresh
+    // watcher" forms below would pass that lenient rule both before and
+    // after the fix (before: watcher stays `NoRequest`, engine's `blinking`
+    // reads `true`, and `NoRequest` is never checked against anything). Only
+    // the two "preceded by an explicit steady request" forms can fail the
+    // lenient rule (a `Steady` fact paired with `blinking == true` is exactly
+    // what that rule refuses). So the two fresh-watcher forms assert the
+    // fact exactly instead, which is the only assertion strong enough to
+    // prove the fix for them, and the only one this task's own negative
+    // control (item 1's fix reverted) will actually catch for those two.
+
+    /// Feeds `pieces` through `Terminal::write`, one call per piece, then
+    /// asserts the watcher's own fact is exactly `expected` - stronger than
+    /// `assert_differential_agreement`'s own one-directional rule, needed
+    /// for the two named cases below where a fresh watcher's `NoRequest`
+    /// would otherwise pass that lenient rule vacuously, proving nothing.
+    fn assert_fact_is_exactly(pieces: &[&[u8]], expected: BlinkRequest, context: &str) {
+        let mut term = Terminal::new(40, 10, 1_000).unwrap();
+        for piece in pieces {
+            term.write(piece);
+        }
+        let fact = term.blink_request_fact_for_test();
+        assert_eq!(
+            fact, expected,
+            "{context}: expected {expected:?}, got {fact:?}"
+        );
+    }
+
+    /// The third review's own first scratch test: `ESC X \x9b ?12h` (SOS,
+    /// then the un-overridden anywhere byte, then mode 12 set) - the real
+    /// engine restarts a CSI at `\x9b` and dispatches mode 12 set, moving
+    /// `blinking` from `false` to `true`. A fresh watcher that still
+    /// swallows `\x9b` as ordinary SOS payload never notices the restart at
+    /// all and stays at `NoRequest` - a miss `assert_differential_agreement`
+    /// cannot see (`NoRequest` is unconstrained), so this asserts the fact
+    /// exactly instead.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_sos_restarts_a_csi_and_dispatches_mode_12_set() {
+        assert_fact_is_exactly(
+            &[b"\x1bX\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC X \\x9b ?12h: the watcher must follow the engine's own CSI restart",
+        );
+    }
+
+    /// The third review's own sharper shape for the same case: `CSI 2 q`
+    /// (explicit steady) then `ESC X \x9b ?12h` - the real engine overwrites
+    /// the explicit steady request with `blinking == true`. Before the fix,
+    /// the watcher swallows `\x9b` as SOS payload and keeps a *stale*
+    /// `Steady` the engine itself superseded - this pair is what
+    /// `assert_differential_agreement`'s own rule does catch (`Steady`
+    /// paired with `blinking == true` fails it outright), unlike the fresh
+    /// form above.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_sos_after_an_explicit_steady_request_is_overwritten_to_blinking()
+     {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0007);
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1bX\x9b?12h"],
+            "steady, then 0x9b inside SOS restarting a CSI that dispatches mode 12 set, across \
+             two calls: the engine's own overwrite to blinking must be followed, not a stale \
+             Steady",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1bX\x9b?12h",
+            &mut rng,
+            "steady, then 0x9b inside SOS restarting a CSI that dispatches mode 12 set",
+        );
+    }
+
+    /// The third review's own second scratch test, confirming the DCS-header
+    /// half independently of SOS/PM/APC's own, different, single-state case:
+    /// `ESC P \x9b ?12h` (DCS, before its own final byte - still in the
+    /// header) - the same restart, the same engine behaviour, the same miss
+    /// before the fix.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_restarts_a_csi_and_dispatches_mode_12_set() {
+        assert_fact_is_exactly(
+            &[b"\x1bP\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC P \\x9b ?12h: the watcher must follow the engine's own CSI restart from inside \
+             a DCS header",
+        );
+    }
+
+    /// The DCS-header form of the sharper shape: `CSI 2 q` then
+    /// `ESC P \x9b ?12h`.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_after_an_explicit_steady_request_is_overwritten_to_blinking()
+     {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0008);
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1bP\x9b?12h"],
+            "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 \
+             set, across two calls: the engine's own overwrite to blinking must be followed, \
+             not a stale Steady",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1bP\x9b?12h",
+            &mut rng,
+            "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 set",
+        );
+    }
+
+    // --- the-cursor-animates-by-default/07-differential-run-and-string-
+    // state-high-bytes, item 3: the randomised differential run.
+
+    /// The run's own weighted alphabet (item 3's own text, verbatim): every
+    /// named byte in one list, so a draw from it actually exercises this
+    /// watcher's grammar instead of mostly producing printed text. `ESC`
+    /// and the five string introducers are each repeated to raise their
+    /// own weight: nothing in this grammar - a CSI, a string type, a
+    /// sequence restarting mid-string - happens without one, and a single
+    /// entry among 70-odd distinct bytes would make a useful combination
+    /// too rare for a modest stream length to reach reliably (measured
+    /// directly for the chosen stream length and count, reported on the
+    /// pull request, not assumed).
+    fn weighted_alphabet() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x1B, 0x1B, 0x1B, 0x1B]); // ESC, weighted up
+        bytes.push(b'[');
+        bytes.push(b'?');
+        bytes.extend_from_slice(b"0123456789");
+        bytes.push(b';');
+        bytes.push(b':');
+        bytes.push(b' ');
+        bytes.extend_from_slice(b"qhlp!c");
+        bytes.push(0x18); // CAN
+        bytes.push(0x1A); // SUB
+        bytes.push(0x07); // BEL
+        bytes.push(b'\\'); // the 7-bit ST's second byte
+        // The four string introducers (SOS/OSC/PM/APC) and DCS, weighted
+        // up: the run needs to actually enter a string type often enough
+        // to then test a raw high byte inside one.
+        for _ in 0..3 {
+            bytes.extend_from_slice(b"X]^_P");
+        }
+        // 0x80..=0x9F in full - the "anywhere" groups 1 and 2
+        // (`anywhere_high_byte`'s own doc in `cursor_blink_request.rs`),
+        // the bytes this task's own fix is about.
+        bytes.extend((0x80u16..=0x9F).map(|b| b as u8));
+        // A representative sample of group 3 (`0xA0..=0xFF`, 96 values) -
+        // sampled, not listed in full, so it does not dilute every other
+        // byte's own weight to nothing; confirms group 3's "no special
+        // case" by construction over a run, not only task 01's own named
+        // boundary tests.
+        bytes.extend_from_slice(&[0xA0, 0xB3, 0xC6, 0xD9, 0xE2, 0xEF, 0xF5, 0xFF]);
+        bytes
+    }
+
+    /// One random stream of `len` bytes, drawn from `alphabet`.
+    fn random_stream(rng: &mut Lcg, alphabet: &[u8], len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| alphabet[rng.range(0, alphabet.len())])
+            .collect()
+    }
+
+    /// The run itself: `streams` byte streams of `stream_len` bytes each,
+    /// deterministic from `seed`, each fed whole and split at a seeded
+    /// random byte boundary - task 02's own one-directional comparison
+    /// rule (`assert_fact_agrees_with_the_engine`), applied with no
+    /// exemption of either direction, exactly as this task's own text
+    /// requires (its own "Amended 2026-12-20" part 2 has the reasoning: a
+    /// blanket exemption for the `Steady`-but-`blinking`-reads-`true` pair
+    /// would make a reverted item-1 fix pass this run unchanged).
+    fn randomised_differential_run(seed: u64, streams: usize, stream_len: usize) {
+        let mut rng = Lcg::new(seed);
+        let alphabet = weighted_alphabet();
+        for i in 0..streams {
+            let bytes = random_stream(&mut rng, &alphabet, stream_len);
+            assert_differential_agreement(&[&bytes], &format!("random stream {i}: {bytes:?}"));
+            let split = rng.range(0, bytes.len() + 1);
+            assert_differential_agreement(
+                &[&bytes[..split], &bytes[split..]],
+                &format!("random stream {i}, split at byte {split}: {bytes:?}"),
+            );
+        }
+    }
+
+    /// The run `just test`/`just check` actually carry: bounded in wall
+    /// time (measured and reported on the pull request, not asserted here,
+    /// since the kernel never reads a clock itself,
+    /// `.claude/rules/kernel.md`; read instead from `cargo test`'s own
+    /// reported run time, the same way task 08's and 09's own measurements
+    /// stay outside the kernel).
+    #[test]
+    fn randomised_differential_run_against_the_real_engine() {
+        randomised_differential_run(0x5EED_D1FF_000A_0001, 3_000, 24);
+    }
+
+    /// The larger run: orders of magnitude more streams, for occasional,
+    /// deliberate use rather than every `just check` - `#[ignore]`d, run on
+    /// demand (`just test-cursor-blink-differential-control`) and recorded
+    /// as a pull request comment, following `crates/server/tests/openpty_
+    /// race.rs`'s own module doc and `justfile`'s own `test-openpty-race-
+    /// control` as this repository's own precedent for exactly this shape
+    /// of thing (a test whose own thoroughness trades against every
+    /// ordinary run's speed, kept as code and run on demand).
+    #[test]
+    #[ignore]
+    fn randomised_differential_run_against_the_real_engine_large() {
+        randomised_differential_run(0x5EED_D1FF_000B_0002, 150_000, 32);
     }
 }

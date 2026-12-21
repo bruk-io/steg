@@ -155,6 +155,18 @@ check-packages: zig-deps-seeded
 test-openpty-race-control:
     @{{quiet}} "openpty race control" -- cargo test -p steg-server --features pty-race-fixture --test openpty_race -- --ignored --nocapture cross_process_opens_with_no_retry_the_permanent_control_eventually_fails
 
+# runs `the-cursor-animates-by-default/07-differential-run-and-string-state-high-bytes`'s own
+# larger randomised differential run on demand - not part of `just check`: the same shape of thing
+# as `test-openpty-race-control` above (a test whose own thoroughness trades against every
+# ordinary run's speed, kept as code and run on demand), its result recorded as a pull request
+# comment rather than trusted to gate every run. Needs the pinned Zig (steg-kernel links
+# ghostty-vt), unlike openpty_race.rs's own recipe above.
+test-cursor-blink-differential-control: zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "cursor-blink randomised differential run (large)" -- cargo test -p steg-kernel --lib -- --ignored --nocapture randomised_differential_run_against_the_real_engine_large
+
 # format the code
 fmt:
     @if [ "{{rust}}" = no ]; then echo "skip    format: no Rust workspace yet"; else {{quiet}} "format" -- cargo fmt --all; fi

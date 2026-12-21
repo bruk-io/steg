@@ -110,9 +110,18 @@ Decided by the orchestrator, standing in for Bruk, on 2026-12-20, not asked for 
   label, then a position, then an identifier suffix of four or more characters, stopping at the
   first kind that matches" is no longer the order once this intent's grammar is built - the
   suffix kind is gone outright, a position is tried only under an eight-character length guard,
-  and a marked identifier (`@`) resolves before either, scope-free. decision-4 is not edited by
-  this record; its own text stands as what was asked and decided on 2026-11-15, superseded by
-  this one for that one point.
+  and a marked identifier (`@`) resolves before either. **Corrected on 2026-12-21, by the
+  orchestrator standing in for Bruk, in `intent/names-for-panes-nobody-named/tasks/
+  05-new-parser-beside-the-old/plan.md`'s own decision 1:** this record, written before the
+  grammar itself was built, said the marked identifier resolves before either kind, scope-free,
+  full stop. What was decided and is built instead (`crates/kernel/src/target.rs`,
+  `resolve_tab_path_new`/`resolve_pane_path_new`) is narrower: with no prefix given at all, a
+  marked identifier is found anywhere on the server, ignoring the caller's own context; behind an
+  explicit session or tab prefix, it resolves only inside what that prefix itself resolves to,
+  never alongside it - a correct prefix that does not contain the thing named still fails, naming
+  the part that failed, rather than falling through to the scope-free search anyway. decision-4
+  is not edited by this record; its own text stands as what was asked and decided on 2026-11-15,
+  superseded by this one for that one point.
 - Fish's own job-expansion behaviour for a bare `%<digits>` word, and whether it would have broken
   a `%`-sigilled id, is read from documentation only, not a transcript (C8) - not a gap in the
   choice of `@` itself, since the `steg://` round-trip argument already settles it alone, but a

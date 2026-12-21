@@ -441,6 +441,7 @@ fn pane_attachs_stream_id_field_names_a_real_field_of_its_own_reply() {
                 y: 0,
                 visible: true,
                 blinking: false,
+                blink_request: crate::screen::BlinkRequest::NoRequest,
                 shape: crate::screen::CursorShape::Block,
             },
             size: crate::layout::Size::new(80, 24),

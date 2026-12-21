@@ -13,7 +13,11 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
                   (decision-1: the sdk's own type is the single definition of its real \
                   shape). Every event after that reply, with no further request, is one of \
                   this method's own stream items: which event fired, and its own fields, as \
-                  one record. The only stream in the first release."
+                  one record. The only stream in the first release. A setting change \
+                  (`setting.changed`) reaches every subscriber whose `for` filter allows it \
+                  regardless of session, unlike every other event here - a plain `event.watch` \
+                  on one session still receives every setting change, since a setting has no \
+                  session of its own to be narrowed by."
             .into(),
         params: vec![
             target("The session to watch. Defaults to the current session"),
@@ -54,7 +58,8 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
 /// doc-8 R38's M1 events: session, tab and pane created, closed and
 /// focused; terminal working directory, title, bell, exit and program
 /// status changed. Fourteen records; TASK-1.46 fills in behaviour, not
-/// this list.
+/// this list. `setting.changed` is the fifteenth, added later and not
+/// one of R38's own M1 names.
 pub(super) fn events() -> Vec<Event> {
     let path_fields = || {
         vec![
@@ -173,6 +178,15 @@ pub(super) fn events() -> Vec<Event> {
                     ValueKind::Text,
                     "The new status, as its own JSON shape, or none",
                 ),
+            ],
+            since: VERSION,
+        },
+        Event {
+            name: "setting.changed".into(),
+            summary: "A setting's value changed".into(),
+            fields: vec![
+                field("name", ValueKind::Text, "The setting's name"),
+                field("value", ValueKind::Text, "Its new value"),
             ],
             since: VERSION,
         },

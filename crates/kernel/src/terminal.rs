@@ -5751,7 +5751,10 @@ mod tests {
             term.write(piece);
         }
         let fact = term.blink_request_fact_for_test();
-        assert_eq!(fact, expected, "{context}: expected {expected:?}, got {fact:?}");
+        assert_eq!(
+            fact, expected,
+            "{context}: expected {expected:?}, got {fact:?}"
+        );
     }
 
     /// The third review's own first scratch test: `ESC X \x9b ?12h` (SOS,
@@ -5802,8 +5805,7 @@ mod tests {
     /// header) - the same restart, the same engine behaviour, the same miss
     /// before the fix.
     #[test]
-    fn the_third_reviews_case_0x9b_inside_a_dcs_header_restarts_a_csi_and_dispatches_mode_12_set()
-    {
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_restarts_a_csi_and_dispatches_mode_12_set() {
         assert_fact_is_exactly(
             &[b"\x1bP\x9b?12h"],
             BlinkRequest::Blinking,

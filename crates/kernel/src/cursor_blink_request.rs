@@ -1758,11 +1758,19 @@ mod tests {
     fn pm_and_apc_apply_the_same_high_byte_partition_as_sos() {
         let mut pm = CursorBlinkRequest::new();
         pm.observe(b"\x1b^\x9b?12h");
-        assert_eq!(pm.current(), BlinkRequest::Blinking, "PM must restart a CSI on 0x9B too");
+        assert_eq!(
+            pm.current(),
+            BlinkRequest::Blinking,
+            "PM must restart a CSI on 0x9B too"
+        );
 
         let mut apc = CursorBlinkRequest::new();
         apc.observe(b"\x1b_\x9b?12h");
-        assert_eq!(apc.current(), BlinkRequest::Blinking, "APC must restart a CSI on 0x9B too");
+        assert_eq!(
+            apc.current(),
+            BlinkRequest::Blinking,
+            "APC must restart a CSI on 0x9B too"
+        );
     }
 
     /// Group 1 (`0x85`, within `0x80..=0x8F`) inside an SOS string: ends the
@@ -1862,6 +1870,31 @@ mod tests {
             BlinkRequest::NoRequest,
             "OSC must still swallow 0x9B as ordinary payload, unaffected by this task"
         );
+    }
+
+    /// This task's own new risk, beyond whether the fix is correct fed
+    /// whole: whether `DcsPhase`'s own carried state (and, for SOS/PM/APC,
+    /// the plain `StringKind` carried across calls either way) resolves
+    /// identically however the stream is split - reusing `assert_resolves_
+    /// the_same_at_every_split` (above `every_recognised_sequence_
+    /// resolves_the_same_at_every_byte_boundary_split`), exhaustively, for
+    /// every byte boundary of each new sequence.
+    #[test]
+    fn every_new_high_byte_case_resolves_the_same_at_every_byte_boundary_split() {
+        assert_resolves_the_same_at_every_split(b"\x1bX\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1bP\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1b^\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1b_\x9b?12h", BlinkRequest::Blinking);
+        assert_resolves_the_same_at_every_split(b"\x1bPq\x9b?12h\x1b\\", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bP:\x9b?12h\x1b\\", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bX\x85?12h", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bX\xa0?12h\x1b\\", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(b"\x1bP\x85?12h", BlinkRequest::NoRequest);
+        assert_resolves_the_same_at_every_split(
+            b"\x1bP\xa0q\x9b?12h\x1b\\",
+            BlinkRequest::NoRequest,
+        );
+        assert_resolves_the_same_at_every_split(b"\x1b]0;\x9b?12h\x1b\\", BlinkRequest::NoRequest);
     }
 
     // Amended by `the-cursor-animates-by-default/08-the-watchers-own-fast-

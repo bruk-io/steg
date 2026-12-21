@@ -147,8 +147,11 @@ fallback relying on it being accepted. Every target this directory builds for `p
 (`attach.rs`, `pane_detach_new_grammar_target.rs`) is a real id the server itself returned, and
 every id's own `Display` (`crates/sdk/src/ids.rs::format_raw`, `{raw:08x}`) is always at least
 eight hex digits wide - a full identifier, never a short one. The only short literal targets in
-that directory (`"1"`, `"2"` and similar, in `runtime.rs`/`dispatch/pane.rs`) are positions
-resolved through the kernel's own tree-based dispatch, which never reaches this fallback.
+that directory (`"1"`, `"2"` and similar, in `runtime.rs`/`dispatch/pane.rs`) - themselves valid
+hex, so this is not a "positions never reach it" argument - are sent to `pane.show`,
+`pane.close` or `pane.focus`, never `pane.detach`; `parse_target_pane_id` is only ever reached
+from `connection.rs`'s own `"pane.detach"` arm, and only after `resolve_pane_target` has already
+failed, so none of those call sites can reach this fallback at all.
 
 **(2) Bug procedure, for two shapes, not one.** Per the testing skill's "Bugs" procedure
 (`.claude/skills/testing/SKILL.md`): reproduce as a failing test in a new file before changing

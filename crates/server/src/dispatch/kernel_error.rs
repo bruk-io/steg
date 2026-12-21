@@ -41,6 +41,13 @@ pub fn map_kernel_error(error: Error) -> ApiError {
             ApiError::new(ErrorCode::AmbiguousTarget, error.to_string()),
             candidates,
         ),
+        // A fallback only: `resolve_tab_str`/`resolve_pane_str`
+        // (`crates/server/src/dispatch/lookup.rs`) intercept this
+        // variant themselves, before it would ever reach here, so the
+        // wire text a client actually sees is `incomplete_target`'s own,
+        // established wording - this arm exists only so the match stays
+        // exhaustive for any other caller of `map_kernel_error`.
+        Error::IncompleteTarget { .. } => ApiError::new(ErrorCode::BadRequest, error.to_string()),
         Error::PositionOutOfRange { .. } => {
             ApiError::new(ErrorCode::PositionOutOfRange, error.to_string())
         }

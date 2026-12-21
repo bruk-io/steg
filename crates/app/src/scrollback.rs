@@ -361,9 +361,17 @@ impl Scrollback {
     /// Asks the server for a page, through `writer`'s own page-request path
     /// ([`Writer::page`]) - this module's only caller of it. Takes no `self`: nothing
     /// about a request depends on what this struct has fetched so far, only on which row
-    /// to start from and how many to ask for, both named by the caller.
-    pub(crate) fn request_page(writer: &mut Writer, first: RowId, max_rows: u16) {
-        writer.page(first, max_rows);
+    /// to start from and how many to ask for, both named by the caller. `stream`/
+    /// `pane_target` are this pane's own share of what `Writer::page` needs, since more
+    /// than one pane can now share `writer` (a-window-to-work-in/26).
+    pub(crate) fn request_page(
+        writer: &mut Writer,
+        stream: u32,
+        pane_target: &str,
+        first: RowId,
+        max_rows: u16,
+    ) {
+        writer.page(stream, pane_target.to_owned(), first, max_rows);
     }
 
     /// Marks a request in flight, before `writer.page` is actually called - so the
@@ -920,15 +928,7 @@ mod tests {
             events.clone(),
             pages.clone(),
         );
-        let writer = Writer::new(
-            app_side,
-            writer_connection,
-            stream,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
-            events,
-            pages,
-        );
+        let writer = Writer::new(app_side, writer_connection, events, pages);
 
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
@@ -1001,7 +1001,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if let Ok(event) = events.try_recv() {
-                let ClientEvent::Page(Ok(page)) = event else {
+                let ClientEvent::Page {
+                    result: Ok(page), ..
+                } = event
+                else {
                     panic!("expected a successful Page event, got {event:?}");
                 };
                 return page;
@@ -1025,7 +1028,7 @@ mod tests {
         scrollback.observe_screen(row_id(0, 100), row_id(0, 0), false);
 
         let first = row_id(0, 0);
-        Scrollback::request_page(&mut writer, first, 10);
+        Scrollback::request_page(&mut writer, 7, "sess/tab-1/pane-1", first, 10);
 
         let server_reply = Page {
             rows: vec![
@@ -1064,7 +1067,7 @@ mod tests {
         scrollback.observe_screen(row_id(3, 100), row_id(3, 0), false);
 
         let first = row_id(3, 10);
-        Scrollback::request_page(&mut writer, first, 5);
+        Scrollback::request_page(&mut writer, 7, "sess/tab-1/pane-1", first, 5);
 
         // Fewer rows than the 5 asked for - the server trimming a reply to fit the wire
         // (`Page`'s own doc), simulated here rather than actually built wide enough to
@@ -1086,7 +1089,7 @@ mod tests {
         // The last row actually returned was offset 11 - the continuation this test drives
         // by hand starts right after it, no gap and no repeat.
         let next = row_id(3, 12);
-        Scrollback::request_page(&mut writer, next, 5);
+        Scrollback::request_page(&mut writer, 7, "sess/tab-1/pane-1", next, 5);
         let second_reply = Page {
             rows: vec![
                 (row_id(3, 12), sample_row("twelve")),

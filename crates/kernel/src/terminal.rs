@@ -61,8 +61,8 @@ use ghostty_vt::style::{
 use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, PointSpace};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
-    CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb, Row, RowId,
-    Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    BlinkRequest, CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb,
+    Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
 };
 
 use crate::byte_scan::find_byte;
@@ -846,7 +846,7 @@ impl Terminal {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
         let rows = all_rows(&snapshot, &palette)?;
-        let cursor = read_cursor(&snapshot)?;
+        let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         let size = self.current_size()?;
         // `snapshot`'s own last use was `read_cursor` above, so its borrow
         // of `self.render` has already ended here (NLL) - these four
@@ -932,7 +932,7 @@ impl Terminal {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let dirty = snapshot.dirty().map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
-        let cursor = read_cursor(&snapshot)?;
+        let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         // `snapshot` is used again below (`dirty_rows`/`all_rows`, in
         // whichever arm of the match on `dirty` runs), so its borrow of
         // `self.render` is still live here - these four reads go through
@@ -1509,14 +1509,17 @@ impl Terminal {
         std::mem::take(&mut self.command_marks)
     }
 
-    /// This task's own test-only accessor
+    /// A test-only accessor
     /// (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-
-    /// write-path`): reads `blink_request`'s current fact back, so the
-    /// differential test below can compare it against the engine's own
-    /// `blinking` (read through [`Terminal::screen`]). Not part of this
-    /// crate's real public surface yet - nothing outside this task's own
-    /// tests reads the watcher's fact at all until `the-cursor-animates-
-    /// by-default/03-the-fact-on-the-wire`.
+    /// write-path`): reads `blink_request`'s current fact back directly,
+    /// so the differential test below can compare it against the
+    /// engine's own `blinking` (read through [`Terminal::screen`]) without
+    /// going through a full `Cursor`. `read_cursor`'s own `blink_request`
+    /// parameter (`the-cursor-animates-by-default/03-the-fact-on-the-
+    /// wire`) gives `Terminal::screen`/`Terminal::changes_since` a real,
+    /// production caller of the same fact; this accessor stays, kept
+    /// `#[cfg(test)]`, as this differential test's own, narrower way to
+    /// reach it.
     #[cfg(test)]
     fn blink_request_fact_for_test(&self) -> steg_sdk::BlinkRequest {
         self.blink_request.current()
@@ -1828,7 +1831,13 @@ fn cursor_shape_from(value: CursorVisualStyle) -> CursorShape {
 /// `x`/`y` are only meaningful while the cursor is within the viewport
 /// (not scrolled out of view); this task's cell model carries no separate
 /// flag for that, so an out-of-viewport cursor reports position `(0, 0)`.
-fn read_cursor(snapshot: &Snapshot<'_>) -> Result<Cursor, Error> {
+///
+/// `blink_request` is filled by the caller from `self`'s own watcher
+/// (`the-cursor-animates-by-default/03-the-fact-on-the-wire`) - a
+/// different question from `cursor.blinking` above, which stays read from
+/// the engine's own render state exactly as it always has, never replaced
+/// by the watcher's own fact.
+fn read_cursor(snapshot: &Snapshot<'_>, blink_request: BlinkRequest) -> Result<Cursor, Error> {
     let cursor = snapshot.cursor().map_err(Error::Engine)?;
     let (x, y) = cursor.viewport.map_or((0, 0), |v| (v.x, v.y));
     Ok(Cursor {
@@ -1836,6 +1845,7 @@ fn read_cursor(snapshot: &Snapshot<'_>) -> Result<Cursor, Error> {
         y,
         visible: cursor.visible,
         blinking: cursor.blinking,
+        blink_request,
         shape: cursor_shape_from(cursor.visual_style),
     })
 }
@@ -4909,6 +4919,66 @@ mod tests {
         }
     }
 
+    // --- the-cursor-animates-by-default/03-the-fact-on-the-wire: a change
+    // of the watcher's own fact alone, with no cell and no other cursor
+    // field moving, must still reach a caller as a cursor-only delta -
+    // `ReportedFacts.cursor: Cursor` compares by value (`#[derive(...,
+    // PartialEq)]`), so `blink_request` joining `Cursor` is already part
+    // of what this comparison catches; this proves it rather than
+    // assuming the derive reaches the new field.
+
+    #[test]
+    fn changes_since_reports_a_cursor_only_delta_when_only_the_blink_request_changed() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        // DECSCUSR 2 (steady block) establishes a known baseline before
+        // the first read - the same technique
+        // `changes_since_reports_a_cursor_only_delta_when_only_the_shape_
+        // changed` already uses.
+        term.write(b"hi\x1b[2 q");
+        let (baseline, seq) = expect_full(term.changes_since(None).unwrap());
+        assert_eq!(
+            baseline.cursor.blink_request,
+            BlinkRequest::Steady,
+            "the baseline must carry an explicit steady request for this test's own \
+             transition to mean anything: got {:?}",
+            baseline.cursor
+        );
+
+        // Mode 12 reset (`CSI ?12l`) is spec.md's own deliberate departure
+        // (Design, "The program's own choice, decided", item 2): the
+        // watcher resolves this to `NoRequest`, not `Steady`, even though
+        // it is the same mode bit DECSCUSR's own blink value already set
+        // - so the engine's own rendered `blinking` does not move either
+        // (both the baseline above and this write resolve to `false`);
+        // only the watcher's own fact does. No cell write, no cursor
+        // move, no shape or visibility change.
+        term.write(b"\x1b[?12l");
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Delta { rows, cursor, .. } => {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert_eq!(cursor.blink_request, BlinkRequest::NoRequest);
+                assert_eq!(
+                    cursor.blinking, baseline.cursor.blinking,
+                    "the engine's own blink flag must stay exactly as it was - only the \
+                     watcher's own fact is meant to move here"
+                );
+                assert_eq!(cursor.shape, baseline.cursor.shape);
+                assert_eq!(cursor.x, baseline.cursor.x);
+                assert_eq!(cursor.y, baseline.cursor.y);
+                assert_eq!(cursor.visible, baseline.cursor.visible);
+            }
+            other @ (ScreenUpdate::Unchanged
+            | ScreenUpdate::Full { .. }
+            | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a cursor-only Delta, got {other:?}")
+            }
+        }
+    }
+
     #[test]
     fn a_cursor_only_delta_is_reported_once_then_idle_stays_silent() {
         let mut term = Terminal::new(10, 2, 100).unwrap();
@@ -5540,7 +5610,12 @@ mod tests {
     /// one render state and must not be mixed by two callers acting as if
     /// each had an independent view, this module's own doc above
     /// `Terminal`).
-    fn assert_differential_agreement(pieces: &[&[u8]], context: &str) {
+    /// The shared implementation behind `assert_differential_agreement` - also called directly
+    /// by `randomised_differential_run`
+    /// (`the-cursor-animates-by-default/10-a-differential-run-that-can-fail`), which needs the
+    /// whole-stream comparison's own final fact for its own coverage floor (that task's own
+    /// item 4).
+    fn differential_agreement_fact(pieces: &[&[u8]], context: &str) -> BlinkRequest {
         let mut term = Terminal::new(40, 10, 1_000).unwrap();
         for piece in pieces {
             term.write(piece);
@@ -5548,6 +5623,11 @@ mod tests {
         let fact = term.blink_request_fact_for_test();
         let blinking = term.screen().unwrap().cursor.blinking;
         assert_fact_agrees_with_the_engine(fact, blinking, context);
+        fact
+    }
+
+    fn assert_differential_agreement(pieces: &[&[u8]], context: &str) {
+        differential_agreement_fact(pieces, context);
     }
 
     /// Checks `bytes` fed whole, in one `Terminal::write` call, and once
@@ -5680,6 +5760,56 @@ mod tests {
         );
     }
 
+    // --- the-cursor-animates-by-default/10-a-differential-run-that-can-
+    // fail: found by the rebuilt randomised run itself (stream 48368 of
+    // the 100,000-stream large run, minimised by hand), not read or
+    // anticipated. `transition_escape` never applied the same `anywhere_
+    // high_byte` partition `transition_csi` and `transition_string`
+    // already share; fixed in `cursor_blink_request.rs`. Checked against
+    // the real engine both ways a probe could resolve - group 2 (a raw
+    // byte with its own redirect) and group 3 (a raw byte with no row
+    // anywhere) - not assumed from reading `parse_table.zig` alone,
+    // since `escape`'s own raw-byte handling (UTF-8-decoded, like
+    // `ground`, or fed raw, like a CSI) was not settled by either task
+    // 07's or this task's own reading before these two tests were run.
+
+    /// Confirmed against the real engine (a one-off scratch probe, since
+    /// reverted): `ESC` then the raw byte `0x9B` - no SOS/DCS/OSC
+    /// introducer at all, nothing but a lone `ESC` pending - still
+    /// restarts a CSI and dispatches mode 12 set, exactly as it already
+    /// does from every other state. `escape` is fed raw bytes, the same
+    /// as a CSI or a string - not UTF-8-decoded first, the way `ground`
+    /// is (round 1's own finding, PR #182).
+    #[test]
+    fn a_group_2_high_byte_right_after_a_lone_escape_restarts_a_csi_and_dispatches_mode_12_set() {
+        assert_fact_is_exactly(
+            &[b"\x1b\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC \\x9b ?12h, with no string or DCS introducer at all: the watcher must follow \
+             the engine's own CSI restart from a lone pending escape",
+        );
+    }
+
+    /// The minimised stream the large randomised run actually found
+    /// (131 bytes, cut down to 8): a group-3 byte (no row anywhere in
+    /// the real table) right after a lone `ESC` must leave the scan
+    /// waiting in `Escape`, not fall back to `Ground` - the RIS that
+    /// follows it is still recognised by the real engine, moving
+    /// `blinking` from `true` back to its own default, `false`. Before
+    /// the fix, the watcher never saw the RIS at all and kept the stale
+    /// `Blinking` fact - a `(Blinking, blinking == false)` pair,
+    /// `assert_differential_agreement`'s own rule fails outright (the
+    /// intolerable direction, item 5's own table).
+    #[test]
+    fn a_group_3_high_byte_right_after_a_lone_escape_leaves_a_pending_ris_recognised() {
+        assert_differential_agreement(
+            &[b"\x1b[1 q\x1b\xA0c"],
+            "blinking, then ESC, an undisturbed group-3 byte, then RIS's own final byte: the \
+             engine's RIS must still be recognised, not missed because the group-3 byte looked \
+             like it ended the escape",
+        );
+    }
+
     /// The second review round's own case (this task's own "Amended
     /// 2026-12-20" part 1): a colon in a mode-12 sequence after an
     /// explicit steady request dispatches nothing in the engine, so the
@@ -5711,5 +5841,667 @@ mod tests {
             &mut rng,
             "steady, then a colon-separated mode-12 reset: Steady must survive",
         );
+    }
+
+    // --- the-cursor-animates-by-default/07-differential-run-and-string-state-
+    // high-bytes: the third review's own named cases (https://github.com/
+    // bruk-io/steg/pull/182#issuecomment-7898396132), fed through
+    // `Terminal::write` via this task's own harness, extended from task 02's.
+    //
+    // A departure from `.claude/skills/testing/SKILL.md`'s own bug procedure,
+    // stated plainly: the skill says to reproduce a bug in a new test file;
+    // this task's own text says to extend task 02's harness here, not build a
+    // second one ("this task extends that harness, it does not build a
+    // second one") - the repository's own stated convention for this exact
+    // harness governs over the skill's default, per the skill's own words
+    // ("the repository's existing test conventions govern where they differ
+    // from this").
+    //
+    // `assert_differential_agreement`'s own one-directional rule leaves
+    // `NoRequest` unconstrained by design (this task's own text, item 3,
+    // citing task 02's "Amended 2026-12-20" part 2) - so the two "fresh
+    // watcher" forms below would pass that lenient rule both before and
+    // after the fix (before: watcher stays `NoRequest`, engine's `blinking`
+    // reads `true`, and `NoRequest` is never checked against anything). Only
+    // the two "preceded by an explicit steady request" forms can fail the
+    // lenient rule (a `Steady` fact paired with `blinking == true` is exactly
+    // what that rule refuses). So the two fresh-watcher forms assert the
+    // fact exactly instead, which is the only assertion strong enough to
+    // prove the fix for them, and the only one this task's own negative
+    // control (item 1's fix reverted) will actually catch for those two.
+
+    /// Feeds `pieces` through `Terminal::write`, one call per piece, then
+    /// asserts the watcher's own fact is exactly `expected` - stronger than
+    /// `assert_differential_agreement`'s own one-directional rule, needed
+    /// for the two named cases below where a fresh watcher's `NoRequest`
+    /// would otherwise pass that lenient rule vacuously, proving nothing.
+    fn assert_fact_is_exactly(pieces: &[&[u8]], expected: BlinkRequest, context: &str) {
+        let mut term = Terminal::new(40, 10, 1_000).unwrap();
+        for piece in pieces {
+            term.write(piece);
+        }
+        let fact = term.blink_request_fact_for_test();
+        assert_eq!(
+            fact, expected,
+            "{context}: expected {expected:?}, got {fact:?}"
+        );
+    }
+
+    /// The third review's own first scratch test: `ESC X \x9b ?12h` (SOS,
+    /// then the un-overridden anywhere byte, then mode 12 set) - the real
+    /// engine restarts a CSI at `\x9b` and dispatches mode 12 set, moving
+    /// `blinking` from `false` to `true`. A fresh watcher that still
+    /// swallows `\x9b` as ordinary SOS payload never notices the restart at
+    /// all and stays at `NoRequest` - a miss `assert_differential_agreement`
+    /// cannot see (`NoRequest` is unconstrained), so this asserts the fact
+    /// exactly instead.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_sos_restarts_a_csi_and_dispatches_mode_12_set() {
+        assert_fact_is_exactly(
+            &[b"\x1bX\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC X \\x9b ?12h: the watcher must follow the engine's own CSI restart",
+        );
+    }
+
+    /// The third review's own sharper shape for the same case: `CSI 2 q`
+    /// (explicit steady) then `ESC X \x9b ?12h` - the real engine overwrites
+    /// the explicit steady request with `blinking == true`. Before the fix,
+    /// the watcher swallows `\x9b` as SOS payload and keeps a *stale*
+    /// `Steady` the engine itself superseded - this pair is what
+    /// `assert_differential_agreement`'s own rule does catch (`Steady`
+    /// paired with `blinking == true` fails it outright), unlike the fresh
+    /// form above.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_sos_after_an_explicit_steady_request_is_overwritten_to_blinking()
+     {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0007);
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1bX\x9b?12h"],
+            "steady, then 0x9b inside SOS restarting a CSI that dispatches mode 12 set, across \
+             two calls: the engine's own overwrite to blinking must be followed, not a stale \
+             Steady",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1bX\x9b?12h",
+            &mut rng,
+            "steady, then 0x9b inside SOS restarting a CSI that dispatches mode 12 set",
+        );
+    }
+
+    /// The third review's own second scratch test, confirming the DCS-header
+    /// half independently of SOS/PM/APC's own, different, single-state case:
+    /// `ESC P \x9b ?12h` (DCS, before its own final byte - still in the
+    /// header) - the same restart, the same engine behaviour, the same miss
+    /// before the fix.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_restarts_a_csi_and_dispatches_mode_12_set() {
+        assert_fact_is_exactly(
+            &[b"\x1bP\x9b?12h"],
+            BlinkRequest::Blinking,
+            "ESC P \\x9b ?12h: the watcher must follow the engine's own CSI restart from inside \
+             a DCS header",
+        );
+    }
+
+    /// The DCS-header form of the sharper shape: `CSI 2 q` then
+    /// `ESC P \x9b ?12h`.
+    #[test]
+    fn the_third_reviews_case_0x9b_inside_a_dcs_header_after_an_explicit_steady_request_is_overwritten_to_blinking()
+     {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0008);
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1bP\x9b?12h"],
+            "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 \
+             set, across two calls: the engine's own overwrite to blinking must be followed, \
+             not a stale Steady",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1bP\x9b?12h",
+            &mut rng,
+            "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 set",
+        );
+    }
+
+    // --- the-cursor-animates-by-default/10-a-differential-run-that-can-
+    // fail: the randomised differential run, rebuilt so it can actually
+    // fail.
+    //
+    // Pull request 219's own review
+    // (https://github.com/bruk-io/steg/pull/219#issuecomment-7920700530)
+    // found the run built to task 07's own item 3 vacuous at both
+    // committed scales: drawing only single bytes from an ~84-byte
+    // alphabet, it never once left the watcher's own fact away from
+    // `NoRequest` - 0 of 3,000 and 0 of 150,000 streams, counted directly
+    // - so the comparison rule's own unconstrained `NoRequest` cell (the
+    // table below) was the only cell the run ever reached. This section
+    // rewrites `weighted_alphabet`, `random_stream` and
+    // `randomised_differential_run` in place, and the two tests that call
+    // it, so the run can actually catch a defect: whole-token draws that
+    // assemble a dispatching or near-miss sequence often enough to
+    // matter, three starting-fact prefixes cycled across streams, a third
+    // way of feeding each stream (per-chunk comparison, not only once at
+    // the end), and a measured coverage floor the run asserts itself so
+    // it cannot silently become vacuous again.
+    //
+    // **The comparison table (item 5), written out in full** - the
+    // strongest comparison the engine's existing wrapper allows, checked
+    // directly against source before this task's own text was written:
+    // `third_party/ghostty-vt-patched/src/render.rs:819-832`'s
+    // render-state `Cursor` exposes `blinking: bool`, `visible: bool`,
+    // `password_input: bool`, `visual_style: CursorVisualStyle`
+    // (DECSCUSR's shape component only - cannot discriminate `Blinking`
+    // from `Steady`, by construction, and does not move on a mode-12
+    // toggle either) and a viewport position - nothing else.
+    // `third_party/ghostty/src/terminal/render.zig:1036`
+    // (`self.cursor.blinking = t.modes.get(.cursor_blinking)`) is the
+    // exact line that fills `blinking`, confirming
+    // `Terminal::mode(Mode::CURSOR_BLINKING)` and
+    // `render().cursor().blinking` read the identical bit, two ways, not
+    // two facts - one oracle, not two. The one field that would add
+    // something, `third_party/ghostty/src/terminal/Terminal.zig:270`'s
+    // own terminal-level `Cursor.is_default: bool`, is not exposed
+    // through the C API at all (grepped
+    // `third_party/ghostty/src/terminal/c/` and
+    // `third_party/ghostty/include/ghostty/vt/` for `is_default`: only
+    // `Style.is_default`, a cell's own style, an unrelated question) -
+    // the known ceiling, confirmed by reading, not worked around.
+    //
+    // | watcher's fact | engine's `blinking` | verdict | reason |
+    // |---|---|---|---|
+    // | `Blinking` | `true` | agrees | the program's explicit blinking request is in effect; consistent |
+    // | `Blinking` | `false` | **contradiction** | the watcher records a blinking request the engine does not hold - a change the engine never made, or one it has since undone with nothing the watcher saw; the intolerable direction |
+    // | `Steady` | `false` | agrees | the program's explicit steady request is in effect; consistent |
+    // | `Steady` | `true` | **contradiction** | the watcher holds a steady request the engine has overwritten, or invented one it never made; also the intolerable direction |
+    // | `NoRequest` | `true` | unconstrained, always passes | the ordinary case (nothing requested, the engine's own default) and a silent, complete miss read identically here - "what the comparison cannot see" |
+    // | `NoRequest` | `false` | unconstrained, always passes | the same, the other value - also why `?12l`'s own departure needs no by-name exclusion |
+    //
+    // No row is added, removed or exempted by this task:
+    // `assert_fact_agrees_with_the_engine` (above) already computes
+    // exactly this; the table is what this task adds, so a reader does
+    // not have to re-derive it.
+
+    /// One whole token this watcher's grammar can dispatch, does not act
+    /// on at all, or has been found to mishandle before (item 1's own
+    /// enumeration, a-f) - emitted as a complete unit rather than
+    /// assembled one independent byte at a time, so the generator
+    /// actually produces these sequences often enough to matter (the
+    /// single-byte alphabet's own failure mode, pull request 219's
+    /// review). Grouped by item 1's own lettered sub-list; within 1.c,
+    /// named by the pull request 182 review round each shape is cited
+    /// from.
+    fn whole_tokens() -> Vec<Vec<u8>> {
+        let mut tokens: Vec<Vec<u8>> = [
+            // 1.a: every sequence this watcher's four CSI finals
+            // (q/h/l/p) can dispatch.
+            &b"\x1b[0 q"[..],
+            &b"\x1b[1 q"[..],
+            &b"\x1b[2 q"[..],
+            &b"\x1b[3 q"[..],
+            &b"\x1b[4 q"[..],
+            &b"\x1b[5 q"[..],
+            &b"\x1b[6 q"[..],
+            &b"\x1b[7 q"[..], // one past the last recognised DECSCUSR value
+            &b"\x1b[?12h"[..],
+            &b"\x1b[?12l"[..],
+            &b"\x1b[?25;12h"[..],
+            &b"\x1b[?12;25h"[..],
+            &b"\x1b[?25;12l"[..],
+            &b"\x1b[?12;25l"[..],
+            &b"\x1bc"[..],   // RIS
+            &b"\x1b[!p"[..], // DECSTR
+            // 1.b: complete sequences this watcher does not act on at
+            // all.
+            &b"\x1b[5;10H"[..], // cursor addressing
+            &b"\x1b[31m"[..],   // SGR colour
+            &b"\x1b[2K"[..],    // erase
+            &b"\x1b[12h"[..], // the bare, ANSI-mode SRM - never this watcher's DEC-private mode 12
+            &b"\x1b[12l"[..],
+            // 1.f: plain text, as its own token, mixed with the
+            // single-byte noise.
+            &b"plain text"[..],
+            // 1.c, round 2 (fixed-length shapes).
+            &b"\x1b[?12:25h"[..],
+            &b"\x1b[?12:25l"[..],
+            // the colon forms again, each preceded by an explicit steady
+            // request within the same token - the sharper shape round
+            // 2's own review used, since a miss alone understates it:
+            // the real engine refuses the colon dispatch outright, so a
+            // correct watcher's prior Steady must survive untouched.
+            &b"\x1b[2 q\x1b[?12:25h"[..],
+            &b"\x1b[2 q\x1b[?12:25l"[..],
+            &b"\x1b[2: q"[..],
+            &b"\x1b[2; q"[..],
+            &b"\x1b[2:3 q"[..],
+            &b"\x1b[2;3 q"[..],
+            // round 2's own nit: a raw byte 0xA0 mid-CSI must never abort
+            // - the engine continues parsing straight through it, so
+            // DECSCUSR steady must still dispatch.
+            &b"\x1b[2\xa0 q"[..],
+            // round 1's own nit 2: a stray raw byte 0x85 mid-CSI aborts
+            // with no dispatch - already fixed within task 01's own
+            // 0x80-0x8F ground-abort rule, named here so a regression of
+            // that rule is reachable by the run too.
+            &b"\x1b[2\x85 q"[..],
+            // 1.c, round 3 (fixed-length shapes).
+            &b"\x1bX\x9b?12h"[..],
+            &b"\x1bP\x9b?12h"[..],
+            &b"\x1bP:"[..],
+            // 1.d: string introducers with a real body and both
+            // terminator forms, and the raw C1 form of each introducer
+            // landing directly in the matching string-skip state with no
+            // two-byte ESC form at all.
+            &b"\x1bXabc\x1b\\"[..],
+            &b"\x1b]abc\x1b\\"[..],
+            &b"\x1b]abc\x07"[..], // OSC's own bare-BEL terminator
+            &b"\x1b^abc\x1b\\"[..],
+            &b"\x1b_abc\x1b\\"[..],
+            &b"\x1bPabc\x1b\\"[..],
+            &b"\x98abc\x1b\\"[..], // raw C1 SOS
+            &b"\x9dabc\x1b\\"[..], // raw C1 OSC
+            &b"\x9eabc\x1b\\"[..], // raw C1 PM
+            &b"\x9fabc\x1b\\"[..], // raw C1 APC
+            &b"\x90abc\x1b\\"[..], // raw C1 DCS
+        ]
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+
+        // 1.c, round 1: variable-length shapes, built rather than typed
+        // out byte by byte - the same shapes `cursor_blink_request.rs`'s
+        // own named tests use.
+        tokens.push({
+            // 23 parameters, mode 12 last - one under MAX_PARAMS:
+            // dispatches.
+            let mut bytes = b"\x1b[?".to_vec();
+            for _ in 0..22 {
+                bytes.extend_from_slice(b"999;");
+            }
+            bytes.extend_from_slice(b"12h");
+            bytes
+        });
+        tokens.push({
+            // a single parameter padded with a hundred leading zeros:
+            // dispatches.
+            let mut bytes = b"\x1b[?".to_vec();
+            bytes.extend(std::iter::repeat_n(b'0', 100));
+            bytes.extend_from_slice(b"12h");
+            bytes
+        });
+        tokens.push({
+            // exactly MAX_PARAMS (24) parameters, mode 12 last:
+            // dispatches.
+            let mut bytes = b"\x1b[?".to_vec();
+            for _ in 0..23 {
+                bytes.extend_from_slice(b"999;");
+            }
+            bytes.extend_from_slice(b"12h");
+            bytes
+        });
+        tokens.push({
+            // one past MAX_PARAMS (25), mode 12 last: dispatches nothing.
+            let mut bytes = b"\x1b[?".to_vec();
+            for _ in 0..24 {
+                bytes.extend_from_slice(b"999;");
+            }
+            bytes.extend_from_slice(b"12h");
+            bytes
+        });
+        tokens.push({
+            // a parameter value that saturates rather than wraps.
+            let mut bytes = b"\x1b[".to_vec();
+            bytes.extend(std::iter::repeat_n(b'9', 20));
+            bytes.extend_from_slice(b" q");
+            bytes
+        });
+
+        tokens
+    }
+
+    /// One item this generator can draw: a single byte from the run's
+    /// own general-purpose, unanticipated-shape alphabet
+    /// (`weighted_alphabet`, unchanged by this task), or a whole token
+    /// (`whole_tokens`, this task's own addition).
+    enum AlphabetItem<'a> {
+        Byte(u8),
+        Token(&'a [u8]),
+    }
+
+    /// The run's own weighted alphabet (item 1's own text, unchanged):
+    /// every named byte in one list, so a draw from it actually exercises
+    /// this watcher's grammar instead of mostly producing printed text -
+    /// the run's own general-purpose, unanticipated-shape half, now
+    /// mixed with `whole_tokens`'s own whole-unit half rather than being
+    /// the only thing drawn. `ESC` and the five string introducers are
+    /// each repeated to raise their own weight: nothing in this grammar -
+    /// a CSI, a string type, a sequence restarting mid-string - happens
+    /// without one, and a single entry among 70-odd distinct bytes would
+    /// make a useful combination too rare for a modest stream length to
+    /// reach reliably.
+    fn weighted_alphabet() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x1B, 0x1B, 0x1B, 0x1B]); // ESC, weighted up
+        bytes.push(b'[');
+        bytes.push(b'?');
+        bytes.extend_from_slice(b"0123456789");
+        bytes.push(b';');
+        bytes.push(b':');
+        bytes.push(b' ');
+        bytes.extend_from_slice(b"qhlp!c");
+        bytes.push(0x18); // CAN
+        bytes.push(0x1A); // SUB
+        bytes.push(0x07); // BEL
+        bytes.push(b'\\'); // the 7-bit ST's second byte
+        // The four string introducers (SOS/OSC/PM/APC) and DCS, weighted
+        // up: the run needs to actually enter a string type often enough
+        // to then test a raw high byte inside one.
+        for _ in 0..3 {
+            bytes.extend_from_slice(b"X]^_P");
+        }
+        // 0x80..=0x9F in full - the "anywhere" groups 1 and 2
+        // (`anywhere_high_byte`'s own doc in `cursor_blink_request.rs`),
+        // the bytes task 07's own fix is about.
+        bytes.extend((0x80u16..=0x9F).map(|b| b as u8));
+        // A representative sample of group 3 (`0xA0..=0xFF`, 96 values) -
+        // sampled, not listed in full, so it does not dilute every other
+        // byte's own weight to nothing; confirms group 3's "no special
+        // case" by construction over a run, not only task 01's own named
+        // boundary tests.
+        bytes.extend_from_slice(&[0xA0, 0xB3, 0xC6, 0xD9, 0xE2, 0xEF, 0xF5, 0xFF]);
+        bytes
+    }
+
+    /// How many times each whole token is repeated in the combined pool
+    /// below, so that a single draw of *any one* whole token is at least
+    /// as likely as a single draw of *any one* single byte - including
+    /// `ESC`, the single byte weighted highest at `4` occurrences above
+    /// (item 1's own text: "at least as often as any one single byte is
+    /// drawn").
+    const TOKEN_WEIGHT: usize = 4;
+
+    /// The combined pool `random_stream` draws from: every single byte in
+    /// `bytes` at its own weight (repeats already baked in by
+    /// `weighted_alphabet`), and every whole token in `tokens` repeated
+    /// `TOKEN_WEIGHT` times.
+    fn build_pool<'a>(bytes: &[u8], tokens: &'a [Vec<u8>]) -> Vec<AlphabetItem<'a>> {
+        let mut pool: Vec<AlphabetItem<'a>> =
+            bytes.iter().map(|&b| AlphabetItem::Byte(b)).collect();
+        for token in tokens {
+            for _ in 0..TOKEN_WEIGHT {
+                pool.push(AlphabetItem::Token(token));
+            }
+        }
+        pool
+    }
+
+    /// One random stream: `draws` items drawn from `pool` and
+    /// concatenated. A draw is either one byte or one whole token, so the
+    /// resulting stream's own byte length varies rather than being fixed
+    /// at `draws`.
+    fn random_stream(rng: &mut Lcg, pool: &[AlphabetItem<'_>], draws: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..draws {
+            match &pool[rng.range(0, pool.len())] {
+                AlphabetItem::Byte(b) => bytes.push(*b),
+                AlphabetItem::Token(t) => bytes.extend_from_slice(t),
+            }
+        }
+        bytes
+    }
+
+    /// The three starting facts (item 2), cycled deterministically across
+    /// streams so all three are exercised in roughly equal measure:
+    /// nothing (`NoRequest`, the engine's own confirmed default - task
+    /// 07's own "Amended 2026-12-21" correction to task 02's stated
+    /// premise); `\x1b[2 q` for an explicit `Steady`; `\x1b[?12h` for an
+    /// explicit `Blinking`.
+    fn starting_fact_prefix(stream_index: usize) -> &'static [u8] {
+        match stream_index % 3 {
+            0 => b"",
+            1 => b"\x1b[2 q",
+            _ => b"\x1b[?12h",
+        }
+    }
+
+    /// The fact `starting_fact_prefix` alone establishes, before the
+    /// random tail runs at all - the same `stream_index % 3` cycling,
+    /// stated as the fact rather than the bytes that produce it. Used so
+    /// the coverage floor below can tell a stream's own final fact apart
+    /// from the one its prefix already gave it, rather than counting
+    /// absolute shares the prefixes alone would satisfy regardless of
+    /// what the random tail does (found by review on this task's own
+    /// pull request: with the three prefixes kept but the generator
+    /// reduced to single random bytes, the old, absolute-share floor
+    /// passed - see `Coverage`'s own doc).
+    fn prefix_fact(stream_index: usize) -> BlinkRequest {
+        match stream_index % 3 {
+            0 => BlinkRequest::NoRequest,
+            1 => BlinkRequest::Steady,
+            _ => BlinkRequest::Blinking,
+        }
+    }
+
+    /// A seeded-random number of chunks (at least three) at seeded-random
+    /// boundaries (item 3): the whole stream's own byte range, `0..=len`,
+    /// split at `chunk_count - 1` boundary points - some chunks may come
+    /// out empty, when two boundaries land on the same byte or the
+    /// stream itself is short, which is harmless (`Terminal::write` on an
+    /// empty slice is a no-op).
+    fn random_chunk_boundaries(rng: &mut Lcg, len: usize) -> Vec<usize> {
+        let chunk_count = rng.range(3, 6); // 3, 4 or 5 chunks
+        let mut boundaries: Vec<usize> = (0..chunk_count - 1)
+            .map(|_| rng.range(0, len + 1))
+            .collect();
+        boundaries.sort_unstable();
+        boundaries
+    }
+
+    /// `bytes` split at `boundaries` into `boundaries.len() + 1` chunks.
+    fn split_into_chunks<'a>(bytes: &'a [u8], boundaries: &[usize]) -> Vec<&'a [u8]> {
+        let mut chunks = Vec::with_capacity(boundaries.len() + 1);
+        let mut start = 0;
+        for &boundary in boundaries {
+            chunks.push(&bytes[start..boundary]);
+            start = boundary;
+        }
+        chunks.push(&bytes[start..]);
+        chunks
+    }
+
+    /// Feeds `chunks` through `Terminal::write`, one call per chunk,
+    /// comparing the watcher's fact against the engine's own `blinking`
+    /// after *every* chunk is fed - not only once at the end (item 3): a
+    /// transient wrong assertion a later chunk's own bytes would
+    /// otherwise overwrite is visible at the moment it happens, invisible
+    /// to a check that only ever looks at the final state.
+    fn assert_differential_agreement_after_every_chunk(chunks: &[&[u8]], context: &str) {
+        let mut term = Terminal::new(40, 10, 1_000).unwrap();
+        for (index, chunk) in chunks.iter().enumerate() {
+            term.write(chunk);
+            let fact = term.blink_request_fact_for_test();
+            let blinking = term.screen().unwrap().cursor.blinking;
+            assert_fact_agrees_with_the_engine(
+                fact,
+                blinking,
+                &format!("{context} (after chunk {index} of {})", chunks.len()),
+            );
+        }
+    }
+
+    /// The run's own measured coverage floor (item 4), counted across the
+    /// whole run rather than per stream, and asserted by the test itself,
+    /// so a future change to the alphabet, the prefixes or the stream
+    /// length cannot make this run quietly vacuous again without the run
+    /// itself failing to say so.
+    ///
+    /// **Corrected, after review on this task's own pull request.** The
+    /// first version of this floor counted each stream's own *absolute*
+    /// final fact (how many streams end on `NoRequest`/`Blinking`/
+    /// `Steady`, out of the whole run) - which the three starting-fact
+    /// prefixes alone already satisfy, before the random tail does
+    /// anything at all: with the generator reduced to single random
+    /// bytes (no whole tokens, so the tail essentially never dispatches
+    /// anything - item 1's own reasoning for why the single-byte
+    /// alphabet alone was vacuous) but the three prefixes kept, roughly
+    /// a third of streams start, and then stay, on each of the three
+    /// facts - comfortably clearing both the old "60% moved off
+    /// `NoRequest`" floor and the old "one in seven" per-fact floor,
+    /// while the tail changed almost nothing (the required
+    /// demonstration on the pull request: that reduced generator fails
+    /// the floor below, restored it passes). The floor has to measure
+    /// what the random tail does, not what the fixed prefix already
+    /// guarantees on its own - `prefix_fact` is exactly the fact a
+    /// stream started from, before its own tail ran, so comparing it
+    /// against the stream's own final fact isolates the tail's own
+    /// effect:
+    ///
+    /// - `moved`: how many streams end on a fact *different* from their
+    ///   own prefix's - the tail changed something, in either direction,
+    ///   whichever two facts were involved.
+    /// - `arrived_at[fact]`: of those, how many arrived at each of the
+    ///   three facts specifically, from a *different* starting fact -
+    ///   confirms the tail can reach every fact from somewhere else, not
+    ///   only ever nudge streams into one favourite corner while leaving
+    ///   the other two unreachable by the tail.
+    #[derive(Default)]
+    struct Coverage {
+        moved: usize,
+        arrived_at: [usize; 3],
+    }
+
+    impl Coverage {
+        fn fact_index(fact: BlinkRequest) -> usize {
+            match fact {
+                BlinkRequest::NoRequest => 0,
+                BlinkRequest::Blinking => 1,
+                BlinkRequest::Steady => 2,
+            }
+        }
+
+        /// `prefix_fact` is the fact the stream's own prefix alone
+        /// established; `final_fact` is what the whole-stream comparison
+        /// read once the tail had run too.
+        fn record(&mut self, prefix_fact: BlinkRequest, final_fact: BlinkRequest) {
+            if prefix_fact != final_fact {
+                self.moved += 1;
+                self.arrived_at[Self::fact_index(final_fact)] += 1;
+            }
+        }
+
+        /// At least one in four streams end on a fact different from
+        /// their own prefix's (the tail actually did something); of
+        /// those, each of the three facts is arrived at, from a
+        /// different starting fact, by at least one in twenty-five
+        /// streams of the whole run (the tail can reach every fact from
+        /// somewhere else, not only its own favourite corner).
+        ///
+        /// Measured at this task's own final commit, both runs
+        /// consistent with each other: the bounded run (1,500 streams)
+        /// has 967 streams (64.5%) move off their own prefix's fact, of
+        /// which `NoRequest` is arrived at 229 times (15.3% of the whole
+        /// run), `Blinking` 450 times (30.0%), `Steady` 288 times
+        /// (19.2%); the large run (100,000 streams) has 66,544 streams
+        /// (66.5%) move, arriving at `NoRequest` 16,700 times (16.7%),
+        /// `Blinking` 30,363 times (30.4%), `Steady` 19,481 times
+        /// (19.5%). The `moved` floor (25%) sits comfortably below both
+        /// measured ~65% shares; each `arrived_at` floor (4%, "one in
+        /// twenty-five") sits comfortably below the measured worst case
+        /// (15.3%, `NoRequest` on the bounded run) - the same reasoning
+        /// the first version of this floor already gave for not matching
+        /// the measured numbers exactly: `whole_tokens` is expected to
+        /// grow, and each addition shifts these shares (confirmed
+        /// directly: adding this task's own three extra tokens moved the
+        /// first version's own `Steady` share from 19.5% to 30.2%) - so
+        /// the floor stays clear of both the measured numbers and "zero,
+        /// always, no matter which direction", the figure the required
+        /// demonstration above reproduces for the reduced generator.
+        fn assert_floor(&self, streams: usize) {
+            assert!(
+                self.moved * 4 >= streams,
+                "coverage floor missed: only {} of {streams} streams moved off their own \
+                 prefix's fact - at least one in four is required (arrived_at={:?})",
+                self.moved,
+                self.arrived_at
+            );
+            for (name, count) in [
+                ("NoRequest", self.arrived_at[0]),
+                ("Blinking", self.arrived_at[1]),
+                ("Steady", self.arrived_at[2]),
+            ] {
+                assert!(
+                    count * 25 >= streams,
+                    "coverage floor missed: only {count} of {streams} streams arrived at \
+                     {name} from a different starting fact - at least one in twenty-five is \
+                     required (moved={}, arrived_at={:?})",
+                    self.moved,
+                    self.arrived_at
+                );
+            }
+        }
+    }
+
+    /// The run itself: `streams` byte streams, each `draws` items drawn
+    /// from the combined single-byte-and-whole-token pool (`build_pool`),
+    /// prefixed into one of the three starting facts
+    /// (`starting_fact_prefix`, cycled deterministically) and fed three
+    /// ways - whole, in one `Terminal::write` call; split at a
+    /// seeded-random byte boundary across two calls; and split into a
+    /// seeded-random number of chunks at seeded-random boundaries,
+    /// compared after every chunk - under task 02's own one-directional
+    /// comparison rule, applied with no exemption of either direction
+    /// (item 5's own table above). The whole-stream comparison's own
+    /// final fact feeds the run's own coverage floor (item 4), asserted
+    /// once the whole run has completed.
+    fn randomised_differential_run(seed: u64, streams: usize, draws: usize) {
+        let mut rng = Lcg::new(seed);
+        let bytes_alphabet = weighted_alphabet();
+        let tokens = whole_tokens();
+        let pool = build_pool(&bytes_alphabet, &tokens);
+        let mut coverage = Coverage::default();
+
+        for i in 0..streams {
+            let mut bytes = starting_fact_prefix(i).to_vec();
+            bytes.extend_from_slice(&random_stream(&mut rng, &pool, draws));
+            let context = format!("random stream {i}, prefix {}: {bytes:?}", i % 3);
+
+            let fact = differential_agreement_fact(&[&bytes], &format!("{context} (whole)"));
+            coverage.record(prefix_fact(i), fact);
+
+            let split = rng.range(0, bytes.len() + 1);
+            assert_differential_agreement(
+                &[&bytes[..split], &bytes[split..]],
+                &format!("{context} (split at byte {split})"),
+            );
+
+            let boundaries = random_chunk_boundaries(&mut rng, bytes.len());
+            let chunks = split_into_chunks(&bytes, &boundaries);
+            assert_differential_agreement_after_every_chunk(&chunks, &context);
+        }
+
+        coverage.assert_floor(streams);
+    }
+
+    /// The run `just test`/`just check` actually carry: bounded in wall
+    /// time (measured and reported on the pull request, not asserted here,
+    /// since the kernel never reads a clock itself,
+    /// `.claude/rules/kernel.md`; read instead from `cargo test`'s own
+    /// reported run time).
+    #[test]
+    fn randomised_differential_run_against_the_real_engine() {
+        randomised_differential_run(0x5EED_D1FF_000A_0001, 1_500, 10);
+    }
+
+    /// The larger run: orders of magnitude more streams, for occasional,
+    /// deliberate use rather than every `just check` - `#[ignore]`d, run on
+    /// demand (`just test-cursor-blink-differential-control`) and recorded
+    /// as a pull request comment, following `crates/server/tests/openpty_
+    /// race.rs`'s own module doc and `justfile`'s own `test-openpty-race-
+    /// control` as this repository's own precedent for exactly this shape
+    /// of thing (a test whose own thoroughness trades against every
+    /// ordinary run's speed, kept as code and run on demand).
+    #[test]
+    #[ignore]
+    fn randomised_differential_run_against_the_real_engine_large() {
+        randomised_differential_run(0x5EED_D1FF_000B_0002, 100_000, 14);
     }
 }

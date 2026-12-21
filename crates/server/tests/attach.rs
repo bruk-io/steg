@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use steg_sdk::{
-    ClientKind, Connection, EndReason, ErrorCode, Frame, Incoming, PaneAttached, Response,
-    ScreenUpdate, WireRole as Role, description, encode_frame, parse_server_hello,
+    BlinkRequest, ClientKind, Connection, EndReason, ErrorCode, Frame, Incoming, PaneAttached,
+    Response, ScreenUpdate, WireRole as Role, description, encode_frame, parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
@@ -610,6 +610,144 @@ fn attach_returns_the_real_screen_and_updates_follow_it() {
             Duration::from_secs(5),
         );
         apply_update(&mut held, update);
+    }
+
+    stop_server(&stop, handle);
+}
+
+// --- the-cursor-animates-by-default/03-the-fact-on-the-wire: a change of
+// the kernel watcher's own fact alone, with no cell and no other cursor
+// field moving, still reaches an attached client as a cursor-only delta -
+// `crates/kernel/src/terminal.rs`'s own
+// `changes_since_reports_a_cursor_only_delta_when_only_the_blink_request_
+// changed` proves this at the kernel level; this proves it once more over
+// a real socket, through a real `pane.attach`.
+
+#[test]
+fn attach_reports_a_cursor_only_delta_when_only_the_blink_request_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+
+    // `stty -echo` so the two bare newlines sent below (gates for the
+    // program's own `read`, never a sleep) never echo back and move the
+    // cursor themselves - the only two things meant to change it are the
+    // DECSCUSR and mode-12 escapes the program prints itself.
+    let pane = new_pane_running(
+        &mut stream,
+        &mut connection,
+        vec![
+            "sh",
+            "-c",
+            "stty -echo; printf blink-request-marker; read -r _; printf '\\033[2 q'; \
+             read -r _; printf '\\033[?12l'; exec sleep 100",
+        ],
+    );
+
+    let attached = attach(&mut stream, &mut connection, &pane);
+    let mut held = attached.snapshot;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !screen_text(&held).contains("blink-request-marker") {
+        assert!(
+            Instant::now() < deadline,
+            "never saw the marker, holding: {:?}",
+            screen_text(&held)
+        );
+        let update = next_update(
+            &mut stream,
+            &mut connection,
+            attached.stream,
+            Duration::from_secs(5),
+        );
+        apply_update(&mut held, update);
+    }
+    assert_eq!(
+        held.cursor.blink_request,
+        BlinkRequest::NoRequest,
+        "no DECSCUSR sent yet"
+    );
+
+    // DECSCUSR 2 (steady block): the watcher's own fact moves to `Steady`
+    // with nothing else about this cursor changing at all.
+    send_input(&mut stream, &connection, attached.stream, b"\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after_decscusr = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no delta carrying the new blink_request (Steady) arrived in time"
+        );
+        match next_update(
+            &mut stream,
+            &mut connection,
+            attached.stream,
+            Duration::from_secs(5),
+        ) {
+            ScreenUpdate::Delta { rows, cursor, .. }
+                if cursor.blink_request != held.cursor.blink_request =>
+            {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert_eq!(cursor.blink_request, BlinkRequest::Steady);
+                assert_eq!(
+                    cursor.blinking, held.cursor.blinking,
+                    "the engine's own blink flag must stay exactly as it was"
+                );
+                assert_eq!(cursor.shape, held.cursor.shape);
+                assert_eq!(cursor.x, held.cursor.x);
+                assert_eq!(cursor.y, held.cursor.y);
+                assert_eq!(cursor.visible, held.cursor.visible);
+                break cursor;
+            }
+            ScreenUpdate::Delta { .. } | ScreenUpdate::Unchanged => {} // keep draining
+            other @ (ScreenUpdate::Full { .. } | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a cursor-only Delta, got {other:?}")
+            }
+        }
+    };
+
+    // Mode 12 reset (`CSI ?12l`) - spec.md's own deliberate departure
+    // (Design, "The program's own choice, decided", item 2): resolves to
+    // `NoRequest`, not `Steady`, even though it is the same mode bit
+    // DECSCUSR's own blink value already set, so the engine's own
+    // rendered `blinking` does not move either - only the watcher's own
+    // fact does.
+    send_input(&mut stream, &connection, attached.stream, b"\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no delta carrying the new blink_request (NoRequest) arrived in time"
+        );
+        match next_update(
+            &mut stream,
+            &mut connection,
+            attached.stream,
+            Duration::from_secs(5),
+        ) {
+            ScreenUpdate::Delta { rows, cursor, .. }
+                if cursor.blink_request != after_decscusr.blink_request =>
+            {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert_eq!(cursor.blink_request, BlinkRequest::NoRequest);
+                assert_eq!(
+                    cursor.blinking, after_decscusr.blinking,
+                    "the engine's own blink flag must stay exactly as it was"
+                );
+                assert_eq!(cursor.shape, after_decscusr.shape);
+                assert_eq!(cursor.x, after_decscusr.x);
+                assert_eq!(cursor.y, after_decscusr.y);
+                assert_eq!(cursor.visible, after_decscusr.visible);
+                break;
+            }
+            ScreenUpdate::Delta { .. } | ScreenUpdate::Unchanged => {} // keep draining
+            other @ (ScreenUpdate::Full { .. } | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a cursor-only Delta, got {other:?}")
+            }
+        }
     }
 
     stop_server(&stop, handle);

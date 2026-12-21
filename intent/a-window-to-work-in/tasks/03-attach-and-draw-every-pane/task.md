@@ -72,6 +72,9 @@ Attaching every leaf without drawing it, or drawing rectangles without attaching
 - Every call site named in "Amended 2026-12-21 - every call site" (end of this file) is resolved to a lookup by a specific pane id, an all-panes iteration, or the renamed, single-pane `current_pane` accessor - confirmed by reading the diff, not assumed - and `the_one_entry`/`the_one_entry_mut` and the blanket `Phase::attached`/`attached_mut` are removed once nothing calls them unresolved.
 - The input-routing limitation (the new "Added 2026-12-21" paragraph in "A known interim state," above) is stated on the pull request in the same terms.
 - Task 25 is `done` before this task starts - confirmed (`asdlc task list a-window-to-work-in`), named on this pull request.
+- Task 26 ("Amended 2026-12-21 - withdrawn," below) is `done` before this task starts - confirmed the same way, named on this pull request.
+- `startup.rs`'s attach sequence calls `pane.attach` once per leaf over the one connection task 26 already made safe to share, and registers each pane - inserting into task 26's own `streams: HashMap<u32, steg_sdk::PaneId>` and task 02's `panes` map - as that leaf's own attach reply arrives, not through a second `Client`/receive task per pane.
+- The open design point below (start-up's ended-pane fallback, generalised to several panes) is settled and its answer stated on the pull request before this task's own code is written, not discovered partway through building it.
 - A test builds the attached-pane map in an order different from `Layout::leaves()`'s own order for that layout, and asserts painted rectangles follow the layout's order, not the map's insertion or iteration order - with a deterministic negative control (see "Amended 2026-12-21 - painting order," end of this file), not one that depends on `HashMap`'s own hash seed for that run.
 - `startup::Attached` carries a typed `steg_sdk::PaneId`, read directly off `Layout::leaves()`; `window.rs`'s `pane_id_from_target` function and its own test module are removed, and nothing in `crates/app` parses a `PaneId` back out of a formatted target string.
 - `crates/app/examples/capture_scenario/sampler.rs`'s and `wait.rs`'s own use of `last_applied_seq`/`scrollback_request_in_flight`, and `scenario.rs`'s/`sampler.rs`'s own use of `pixel_for_cell`, are updated for a map of several panes (an all-panes aggregate for the first two, an explicit `pane_id` parameter for the third).
@@ -297,3 +300,71 @@ with every caller of them.
 This amendment adds the "Done when" lines above stating how each of these four findings is
 resolved and proven; it takes nothing away from, and changes the wording of nothing already
 in, the plan's own step 3 or the 2026-12-20 amendment.
+
+## Amended 2026-12-21 - withdrawn: one `Client` per pane, and a new task this one now depends on
+
+Later than the two amendments above, on this task's own builder stopping before writing any
+code - correctly, on a contradiction between this task's own text and the code (`client.rs`,
+`crates/sdk/src/wire/connection.rs`, decision-5, `spec.md` R4, each re-read directly, not taken
+on the builder's word). This task's own draft pull request (220) carries no code yet; resuming it,
+rather than opening a new one, is still correct.
+
+**Withdrawn.** The "Amended 2026-12-21 - every call site" section above says: "`ClientEvent`
+itself (`client.rs:25-54`) needs no pane id added - each pane already has its own channel, so
+this is a `window.rs`-only change, not a `client.rs` one." This assumed one `Client` and one
+receive task per pane. Checked directly: `Client::start` takes one `UnixStream` and spawns one
+thread blocking on that one stream's own `read()`; `startup.rs`/`window.rs` each `try_clone()`
+the *one* connected socket for their own shutdown/write handles - the window holds one connection
+per server (decision-5 points 2-3), not one per pane. Several `Client`s, each reading a clone of
+the same socket from its own thread, would each receive whatever bytes the kernel's next `read()`
+happens to hand that particular thread, with no regard for frame boundaries - this is not a
+`window.rs`-only change, and `ClientEvent` does need a pane id (in the form of the stream id the
+sdk already tags every frame with) added in `client.rs`, precisely because there is only ever one
+channel, shared by every pane. The withdrawn sentence's premise - "each pane already has its own
+channel" - is false the moment this task attaches a second pane; it was never checked against
+`Client::start`'s own signature before being written. Cut as its own task, before this one, for
+the owner's own standing reason (two changes are two tasks): `26-one-connection-many-panes`
+(depends on task 25; delivers no requirement; `asdlc` has no way to record a dependency on an
+already-cut task's own frontmatter, `depends` being set only at `task new` time, the same gap
+task 25's own "Added 2026-12-21" note already states for itself - so this is stated here, in
+prose, exactly as that one is). **This task must not start until task 26 is `done`** (confirmed
+by `asdlc task list a-window-to-work-in`, named on this pull request).
+
+**What this task does on top of task 26, once it is done.** Task 26 builds, against today's one
+pane, with no behaviour change: one `Client`, one `Writer` and one receive task per connection,
+shared by whatever panes are attached through it; `ClientEvent::Update`/`Ended`/`Page` each
+carrying the stream they are for; a `streams: HashMap<u32, steg_sdk::PaneId>` on the window's own
+`Attachment`, resolved by `handle_client_event` before reaching a pane's own state; and `Writer`'s
+`send_input`/`declare_size`/`page` each taking their own stream (and, for the latter two, a
+target) per call, so one writer thread safely serves several panes. This task's own job is
+everything task 26 does not build: the attach *loop* itself. `startup.rs`'s attach sequence
+resolves the current tab's whole `Layout` and calls `pane.attach` once per leaf, in
+`Layout::leaves()`'s own order, over the one connection - opening that leaf's own stream
+(`Connection::open_stream`) and inserting its `(stream, PaneId)` pair into task 26's `streams`
+map, and its own `AttachedState` into task 02's `panes` map, as that leaf's own attach reply
+arrives, one at a time, the same "queue the attach result first, register the attachment's queue
+second" ordering `decision-2`'s addendum already states for the server's own side of this. The one
+`Client`/receive task/`Writer` are started once, after every leaf has attached, not once per leaf -
+task 26's own shape, not a new one invented here. Everything else this task's own "What to build"
+above already says - the rectangle-per-pane drawing, the padding composition, the fractional-
+boundary and ratio-rule findings, the typed `PaneId`, the painting-order proof, every other call
+site's own resolution - is unchanged by this withdrawal and still this task's own job.
+
+**An open design point for this task's own builder to settle and report before building, not
+decided here.** Noted by this task's own builder before stopping: `startup.rs`'s `resolve_pane`
+(`:421-472`) resolves *the whole tab's* fate from *one* pane's own `program_status` - if the tab's
+first pane (`pane.list`'s own first record) is not `running`, the entire tab is abandoned and a
+fresh one made in its place (`:444-472`), on the premise that a tab with no live program left in
+it has nothing worth attaching to. Once this task attaches every leaf of the tab, not only the
+first, that premise needs a considered answer, not an unexamined carry-over: a tab can have
+several panes, some ended and some still running, and "the first one happened to end" is no
+longer a sound proxy for "nothing in this tab is live." Before writing any code, this task's own
+builder settles and states on the pull request: what "the tab's program has ended" should mean
+once a tab can hold several panes (every leaf ended, at least one still running treated as "the
+tab is fine," or some other rule), and whether the fresh-tab fallback now needs to run once per
+tab after checking every leaf, or needs no change for a reason checked directly against the code
+as it stands when this task is built (findings and reasoning worth carrying, not assumed,
+whichever it turns out to be).
+
+This amendment takes nothing away from, and changes the wording of nothing already in, the
+plan's own step 3 or either amendment above, beyond the one withdrawn sentence named here.

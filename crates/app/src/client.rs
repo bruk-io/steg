@@ -4,7 +4,7 @@
 //! dedicated thread owns the write half (review finding 1, `Writer` below): no socket
 //! write ever happens on the UI thread, for input or for declared sizes alike.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -23,15 +23,20 @@ use steg_sdk::{ApiError, Connection, EndReason, Incoming, Page, Response, RowId,
 /// thread reaches the window the same way a reader-side disconnect does today").
 #[derive(Debug)]
 pub enum ClientEvent {
-    Update(ScreenUpdate),
+    /// `stream` is the connection's own multiplexing id the real frame actually arrived on
+    /// (`Incoming::StreamControl { stream, .. }`) - a-window-to-work-in/26's own addition,
+    /// so several panes' updates sharing one connection can be told apart; `window.rs` is
+    /// what maps it to a `steg_sdk::PaneId`, this crate stays ignorant of that type
+    /// (rust.md: "a session id is not a pane id").
+    Update { stream: u32, update: ScreenUpdate },
     /// The pane has ended (TASK-1.129; doc-14, "The end of a pane, on its stream") - its
     /// own, final `ScreenUpdate`, decoded by `drain` into its own event rather than folded
     /// into `Update`, since the window's own reaction (keep the last screen, show why, stop
-    /// sending) is not an ordinary screen update. Never followed by `Disconnected` for this
+    /// sending) is not an ordinary screen update. `stream` is the same multiplexing id
+    /// `Update` carries (a-window-to-work-in/26). Never followed by `Disconnected` for this
     /// same attachment: `drain` closes this connection's own side of the stream the moment
-    /// it decodes this (`Connection::close_stream`), and `crates/app/src/main.rs`'s own
-    /// handler stops reading further events once it has this one.
-    Ended(EndReason),
+    /// it decodes this (`Connection::close_stream`).
+    Ended { stream: u32, reason: EndReason },
     /// A `pane.page` request's own reply (TASK-1.115's own app-side half): `Ok` with the
     /// page the server actually found, or `Err` with the refusal it answered instead (an
     /// out-of-range `epoch`/`offset`/`rows`, among others - `crates/sdk/src/description/
@@ -39,8 +44,14 @@ pub enum ClientEvent {
     /// non-empty page can still be shorter than asked for while more exist, and only an
     /// empty one means scrollback is exhausted there - `Scrollback::apply_page`
     /// (`crates/app/src/scrollback.rs`) is what turns that distinction into what to ask
-    /// for next, not this event.
-    Page(Result<Page, ApiError>),
+    /// for next, not this event. `stream` is the stream whose own pane made this request -
+    /// `Incoming::Reply` itself carries no stream (a-window-to-work-in/26's own finding), so
+    /// this is read off [`PendingPages`]'s own value, or, for a validation failure (no id
+    /// ever minted), off the command's own `stream` field directly.
+    Page {
+        stream: u32,
+        result: Result<Page, ApiError>,
+    },
     /// The connection ended - a clean EOF, a write that failed, this task's own writer
     /// queue filling up behind a peer that never reads (`Writer`'s own module doc), or a
     /// frame this read-only app's own design does not expect at all: a genuine protocol-
@@ -49,23 +60,27 @@ pub enum ClientEvent {
     /// one of those any more, now that this connection makes calls once attached - `drain`'s
     /// own handling of `Incoming::Reply`, below, is what tells a page reply apart from a
     /// declared size's own (which still has no event of its own at all, `Writer`'s own
-    /// doc: "this app acts the same way whether it succeeds or not").
+    /// doc: "this app acts the same way whether it succeeds or not"). Carries no stream: it
+    /// is the connection going away, not any one pane's (decision-5 point 6).
     Disconnected,
 }
 
-/// Ids a `pane.page` request has minted and is still waiting on its own reply for - shared
-/// between [`Writer`]'s own write loop (inserts, before the frame for that request is
-/// actually written, so the id is published before a reply naming it could possibly race
-/// in) and the reader thread's own `drain` (checks and removes): the only way to tell a
-/// `pane.page` reply apart from `tab.declare-size`'s own once both share this one
-/// connection (this task's own review finding) - `Incoming::Reply` carries no method name,
-/// only the id whichever request minted it.
-pub(crate) type PendingPages = Arc<Mutex<HashSet<u64>>>;
+/// A `pane.page` request id this connection has minted and is still waiting on its own
+/// reply for, mapped to the stream whose own pane made it - shared between [`Writer`]'s own
+/// write loop (inserts, before the frame for that request is actually written, so the id is
+/// published before a reply naming it could possibly race in) and the reader thread's own
+/// `drain` (checks and removes): the only way to tell a `pane.page` reply apart from
+/// `tab.declare-size`'s own once both share this one connection (TASK-1.115's own review
+/// finding), and, with several panes sharing the connection (a-window-to-work-in/26), the
+/// only way to tell *which pane's own* `pane.page` reply a given id belongs to -
+/// `Incoming::Reply` carries no method name and no stream, only the id whichever request
+/// minted it.
+pub(crate) type PendingPages = Arc<Mutex<HashMap<u64, u32>>>;
 
-/// A fresh, empty [`PendingPages`] - one per attachment, shared between [`Client::start`]
+/// A fresh, empty [`PendingPages`] - one per connection, shared between [`Client::start`]
 /// and [`Writer::new`] the same way `events` already is.
 pub(crate) fn pending_pages() -> PendingPages {
-    Arc::new(Mutex::new(HashSet::new()))
+    Arc::new(Mutex::new(HashMap::new()))
 }
 
 /// The connection's own reader thread, kept only so [`Client::stop`] can end it - the
@@ -134,16 +149,28 @@ impl Drop for Client {
 /// the order the UI issued them (review finding 1's own ordering requirement): two
 /// separate queues could not promise that once either one's own write actually blocks.
 enum WriterCommand {
-    Input(Vec<u8>),
+    /// `stream` names which pane's own attachment this input is for
+    /// (a-window-to-work-in/26) - `Writer::new` no longer carries one fixed stream for the
+    /// life of the struct, since several panes now share the one writer thread.
+    Input { stream: u32, bytes: Vec<u8> },
+    /// `stream` is carried even though `DeclareSize`'s own wire target is the *tab*'s, not
+    /// the pane's - needed only as the key `write_loop`'s own per-stream `disarm` check
+    /// reads (`Writer::disarm`'s own doc), not for the RPC call itself. `tab_target` is this
+    /// command's own target, no longer one fixed value `Writer::new` was given.
     DeclareSize {
+        stream: u32,
+        tab_target: String,
         columns: u16,
         rows: u16,
     },
-    /// A `pane.page` request (TASK-1.115's own app-side half): `first` names the starting
-    /// row by its own absolute identity, `max_rows` how many to fetch from there -
-    /// `write_loop`'s own job is turning this into the wire request, the same transport
-    /// `Input`/`DeclareSize` already use.
+    /// A `pane.page` request (TASK-1.115's own app-side half): `stream` names which pane's
+    /// own attachment made it, `pane_target` is this call's own target (no longer one fixed
+    /// value `Writer::new` was given), `first` names the starting row by its own absolute
+    /// identity, `max_rows` how many to fetch from there - `write_loop`'s own job is turning
+    /// this into the wire request, the same transport `Input`/`DeclareSize` already use.
     Page {
+        stream: u32,
+        pane_target: String,
         first: RowId,
         max_rows: u16,
     },
@@ -186,25 +213,25 @@ pub(crate) struct Writer {
     /// (not merely duplicated) between this struct and the writer thread's own closure,
     /// since either side can be the one that first notices.
     reported: Arc<AtomicBool>,
+    /// Streams [`Writer::disarm`] has silenced (a-window-to-work-in/26) - shared with the
+    /// writer thread's own closure the same way `pending_pages` already is, and checked
+    /// there, per command, immediately before a frame would be built for it. A `HashSet`,
+    /// not a `bool`: several panes share this one `Writer`, so disarming one pane's own
+    /// stream must never silence another's.
+    ended: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl Writer {
-    /// `connection` must already have `stream` open (`Connection::open_stream`), mirroring
-    /// what the reader's own `Connection` did with the same id - two independent sdk state
-    /// objects representing the one logical attachment, seeded the same way. `tab_target`
-    /// is `declare_size`'s own target; `pane_target` is `page`'s own (TASK-1.115's own
-    /// app-side half: `pane.page` has no per-connection default to fall back on, unlike
-    /// a CLI run inside a pane - `startup.rs`'s own `Attached::pane_target` doc has the
-    /// full reasoning), so both are carried in rather than one standing in for the other.
-    /// `events` is the shared sender [`Client::start`] also holds a clone of (module doc);
-    /// `pending_pages` is the shared [`PendingPages`] [`Client::start`] also holds a clone
-    /// of (its own doc).
+    /// `handle`/`connection` are this connection's one write half and one encoding
+    /// `Connection`, shared by every pane attached through it (a-window-to-work-in/26) -
+    /// no stream, tab target or pane target is fixed here any more; `send_input`/
+    /// `declare_size`/`page` each name their own, per call, since more than one pane's
+    /// commands now reach this one writer thread. `events` is the shared sender
+    /// [`Client::start`] also holds a clone of (module doc); `pending_pages` is the shared
+    /// [`PendingPages`] [`Client::start`] also holds a clone of (its own doc).
     pub(crate) fn new(
         handle: UnixStream,
         connection: Connection,
-        stream: u32,
-        tab_target: String,
-        pane_target: String,
         events: UnboundedSender<ClientEvent>,
         pending_pages: PendingPages,
     ) -> Self {
@@ -215,21 +242,16 @@ impl Writer {
         let thread_events = events.clone();
         let reported = Arc::new(AtomicBool::new(false));
         let thread_reported = Arc::clone(&reported);
+        let ended = Arc::new(Mutex::new(HashSet::new()));
+        let thread_ended = Arc::clone(&ended);
         let thread = thread::spawn(move || {
             let context = WriteLoopContext {
                 events: &thread_events,
                 reported: &thread_reported,
                 pending_pages: &pending_pages,
+                ended: &thread_ended,
             };
-            write_loop(
-                handle,
-                connection,
-                stream,
-                tab_target,
-                pane_target,
-                &commands_rx,
-                context,
-            );
+            write_loop(handle, connection, &commands_rx, context);
         });
         Self {
             commands: Some(commands_tx),
@@ -237,56 +259,82 @@ impl Writer {
             shutdown_handle,
             events,
             reported,
+            ended,
         }
     }
 
-    /// Hands `bytes` to the writer thread as input on the attachment's own stream
-    /// (TASK-1.121 plan §1/§3) - a non-blocking enqueue, never a socket write on this
-    /// thread (review finding 1). If the queue is already full (the stalled-peer case
-    /// `WRITER_QUEUE_CAPACITY`'s own doc names) or the writer thread has already ended,
-    /// the connection is treated as lost: reported once, the same way a reader-side
-    /// disconnect already is, never silently dropped with no consequence at all.
-    pub(crate) fn send_input(&mut self, bytes: Vec<u8>) {
-        self.try_send(WriterCommand::Input(bytes));
+    /// Hands `bytes` to the writer thread as input on `stream` (TASK-1.121 plan §1/§3,
+    /// widened to a per-call stream by a-window-to-work-in/26) - a non-blocking enqueue,
+    /// never a socket write on this thread (review finding 1). If the queue is already
+    /// full (the stalled-peer case `WRITER_QUEUE_CAPACITY`'s own doc names) or the writer
+    /// thread has already ended, the connection is treated as lost: reported once, the
+    /// same way a reader-side disconnect already is, never silently dropped with no
+    /// consequence at all.
+    pub(crate) fn send_input(&mut self, stream: u32, bytes: Vec<u8>) {
+        self.try_send(WriterCommand::Input { stream, bytes });
     }
 
-    /// Hands `columns`/`rows` to the writer thread to declare for this attachment's own
-    /// tab (TASK-1.121 plan §4) - the same non-blocking enqueue `send_input` uses, through
-    /// the same single queue, which is what keeps the two in the order the UI issued them.
-    pub(crate) fn declare_size(&mut self, columns: u16, rows: u16) {
-        self.try_send(WriterCommand::DeclareSize { columns, rows });
+    /// Hands `columns`/`rows` to the writer thread to declare for `tab_target` (TASK-1.121
+    /// plan §4, widened to a per-call target by a-window-to-work-in/26) - the same
+    /// non-blocking enqueue `send_input` uses, through the same single queue, which is
+    /// what keeps the two in the order the UI issued them. `stream` names the pane whose
+    /// own attachment this declaration is for - not this call's own wire target, but the
+    /// key [`Writer::disarm`]'s own per-stream check reads.
+    pub(crate) fn declare_size(
+        &mut self,
+        stream: u32,
+        tab_target: String,
+        columns: u16,
+        rows: u16,
+    ) {
+        self.try_send(WriterCommand::DeclareSize {
+            stream,
+            tab_target,
+            columns,
+            rows,
+        });
     }
 
-    /// Hands a `pane.page` request to the writer thread (TASK-1.115's own app-side half):
-    /// the same non-blocking enqueue `send_input`/`declare_size` use, through the same
-    /// single queue, so a page request never jumps ahead of input or a declared size the
-    /// UI already issued first. `first` names the starting row by its own absolute
-    /// identity; `max_rows` is how many to ask for (`steg_sdk::MAX_PAGE_ROWS` is the most
-    /// the server will ever accept - enforced there, not here, the same "refused, not
-    /// clamped" contract its own doc states).
-    pub(crate) fn page(&mut self, first: RowId, max_rows: u16) {
-        self.try_send(WriterCommand::Page { first, max_rows });
+    /// Hands a `pane.page` request to the writer thread (TASK-1.115's own app-side half,
+    /// widened to a per-call target by a-window-to-work-in/26): the same non-blocking
+    /// enqueue `send_input`/`declare_size` use, through the same single queue, so a page
+    /// request never jumps ahead of input or a declared size the UI already issued first.
+    /// `stream` names the pane whose own attachment made this request; `pane_target` is
+    /// its own wire target; `first` names the starting row by its own absolute identity;
+    /// `max_rows` is how many to ask for (`steg_sdk::MAX_PAGE_ROWS` is the most the server
+    /// will ever accept - enforced there, not here, the same "refused, not clamped"
+    /// contract its own doc states).
+    pub(crate) fn page(&mut self, stream: u32, pane_target: String, first: RowId, max_rows: u16) {
+        self.try_send(WriterCommand::Page {
+            stream,
+            pane_target,
+            first,
+            max_rows,
+        });
     }
 
-    /// Makes every later `send_input`/`declare_size` call a silent no-op, with no
-    /// `Disconnected` either - the backstop `crates/app/src/main.rs`'s own `Ended`
-    /// handler uses (TASK-1.129), never [`Writer::stop`]. `stop` also shuts the socket
-    /// down, "the identical POSIX guarantee" [`Client::stop`]'s own doc already states
-    /// for the reader - and that socket is the *same* one the reader thread blocks its
-    /// own `read()` on (`crates/app/src/startup.rs`'s own `Attached::write_handle`: "a
-    /// clone of the connected socket"). Calling `stop` once a pane has ended would
-    /// therefore also end the reader's own read with `Ok(0)`, producing a `Disconnected`
-    /// right behind `Ended` that overwrites the window's own last screen and message with
-    /// "disconnected" - found by an advisor review of this task's own plan, before any
-    /// code existed, not by a test.
+    /// Silences `stream` alone - every later command named with that stream is discarded
+    /// in `write_loop`, immediately before a frame would be built for it, with no
+    /// `Disconnected` either; every other stream sharing this one `Writer` is unaffected
+    /// (a-window-to-work-in/26: "one pane ending must not silence every other pane's keys,
+    /// scrolling, mouse reports and pastes"). The backstop `handle_client_event`'s own
+    /// `Ended` arm uses (TASK-1.129), never [`Writer::stop`]: `stop` also shuts the socket
+    /// down, which is the *same* socket the reader thread blocks its own `read()` on, so
+    /// calling it for one ended pane would end every other pane's connection too - found by
+    /// an advisor review of TASK-1.129's own plan, before any code existed, not by a test,
+    /// and restated here since it is the same reason this task's own `disarm` must stay
+    /// narrower than `stop`.
     ///
-    /// Only drops the command sender - no `shutdown()`, no `join()`. `try_send`'s own
-    /// `None` branch, just below, already makes every later send harmless; the writer
-    /// thread itself ends on its own, the next time `write_loop`'s own `commands.recv()`
-    /// sees the sender gone, and [`Writer::stop`] (called later, by `teardown`, on window
-    /// close) still joins it then, same as always.
-    pub(crate) fn disarm(&mut self) {
-        self.commands = None;
+    /// Only inserts into `self.ended` - the command sender, the thread and every other
+    /// stream's own commands are all untouched. A disarmed stream's later commands are
+    /// still enqueued and still reach the writer thread; they are simply discarded there,
+    /// per stream, rather than never sent at all - the thread itself ends only when
+    /// [`Writer::stop`] is called (`teardown`'s own job, unchanged).
+    pub(crate) fn disarm(&mut self, stream: u32) {
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(stream);
     }
 
     fn try_send(&mut self, command: WriterCommand) {
@@ -337,15 +385,20 @@ impl Drop for Writer {
     }
 }
 
-/// What `write_loop` needs beyond the socket, the connection and the two string targets
-/// it already takes by value - bundled into one borrow so this task's own addition
-/// (`pending_pages`) does not push the function's own argument count past clippy's
-/// `too_many_arguments` threshold, the same reason `Writer`'s own fields are a struct and
-/// not five more parameters to every method.
+/// What `write_loop` needs beyond the socket, the connection and the commands channel -
+/// bundled into one borrow so this task's own additions (`pending_pages`, `ended`) do not
+/// push the function's own argument count past clippy's `too_many_arguments` threshold, the
+/// same reason `Writer`'s own fields are a struct and not several more parameters to every
+/// method.
 struct WriteLoopContext<'a> {
     events: &'a UnboundedSender<ClientEvent>,
     reported: &'a Arc<AtomicBool>,
     pending_pages: &'a PendingPages,
+    /// a-window-to-work-in/26: streams [`Writer::disarm`] has silenced - checked once per
+    /// command, immediately before a frame would be built for it, for `Input`/`Page` and
+    /// for `DeclareSize` (even though that command's own wire target is the tab's, not the
+    /// pane's - `stream` is its only use there).
+    ended: &'a Arc<Mutex<HashSet<u32>>>,
 }
 
 /// The writer thread's own body: blocks on `commands.recv()` (no polling, no timer) until
@@ -353,26 +406,52 @@ struct WriteLoopContext<'a> {
 /// either the channel closes (nothing further can ever arrive, module doc on
 /// `Writer::stop`) or a write fails (the connection is gone; reported once, the same
 /// `ClientEvent::Disconnected` path the reader thread already uses, and nothing further is
-/// attempted on an already-dead socket).
+/// attempted on an already-dead socket). `stream`, `tab_target` and `pane_target` no longer
+/// come in as this function's own fixed parameters (a-window-to-work-in/26: several panes
+/// now share this one thread) - each command names its own.
 fn write_loop(
     mut handle: UnixStream,
     mut connection: Connection,
-    stream: u32,
-    tab_target: String,
-    pane_target: String,
     commands: &Receiver<WriterCommand>,
     context: WriteLoopContext<'_>,
 ) {
     while let Ok(command) = commands.recv() {
+        let stream = match &command {
+            WriterCommand::Input { stream, .. }
+            | WriterCommand::DeclareSize { stream, .. }
+            | WriterCommand::Page { stream, .. } => *stream,
+        };
+        // a-window-to-work-in/26: `Writer::disarm`'s own per-stream check - a disarmed
+        // stream's command is discarded here, before any frame is built for it, with no
+        // further consequence (never an error, never `Disconnected`) and no effect on any
+        // other stream's own commands.
+        if context
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&stream)
+        {
+            continue;
+        }
         let frame = match command {
-            WriterCommand::Input(bytes) => connection.send_data(stream, &bytes).ok(),
-            WriterCommand::DeclareSize { columns, rows } => connection
+            WriterCommand::Input { stream, bytes } => connection.send_data(stream, &bytes).ok(),
+            WriterCommand::DeclareSize {
+                tab_target,
+                columns,
+                rows,
+                ..
+            } => connection
                 .declare_size(Some(&tab_target), columns, rows)
                 .ok()
                 .map(|(_id, frame)| frame),
-            WriterCommand::Page { first, max_rows } => {
+            WriterCommand::Page {
+                stream,
+                pane_target,
+                first,
+                max_rows,
+            } => {
                 let mut params = Map::new();
-                params.insert("target".to_owned(), Value::String(pane_target.clone()));
+                params.insert("target".to_owned(), Value::String(pane_target));
                 params.insert("epoch".to_owned(), Value::Number(first.epoch.into()));
                 params.insert("offset".to_owned(), Value::Number(first.offset.into()));
                 params.insert("rows".to_owned(), Value::Number(max_rows.into()));
@@ -382,12 +461,15 @@ fn write_loop(
                         // own `PendingPages` doc): a reply racing in ahead of this insert
                         // would otherwise land on `drain` as an unrecognised id and be
                         // ignored, the same as a `tab.declare-size` reply - silently
-                        // dropping the one call this task exists to make observable.
+                        // dropping the one call this task exists to make observable. The
+                        // value inserted is this command's own `stream`
+                        // (a-window-to-work-in/26) - the only way `drain` can later tell
+                        // which pane's own reply this id belongs to.
                         context
                             .pending_pages
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .insert(id);
+                            .insert(id, stream);
                         Some(frame)
                     }
                     Err(error) => {
@@ -398,8 +480,14 @@ fn write_loop(
                         // `Response::Error` this same connection's `drain` turns into this
                         // event too) - still surfaced, never silently skipped: a `pane.
                         // page` caller must never read "nothing happened" as "no more
-                        // rows" (this task's own brief).
-                        let _ = context.events.unbounded_send(ClientEvent::Page(Err(error)));
+                        // rows" (this task's own brief). No id was ever minted
+                        // (`Connection::call`'s own `validate(...)?` runs before `next_id`
+                        // is touched), so `stream` is tagged straight from the command's
+                        // own field, never through `pending_pages`.
+                        let _ = context.events.unbounded_send(ClientEvent::Page {
+                            stream,
+                            result: Err(error),
+                        });
                         None
                     }
                 }
@@ -462,7 +550,7 @@ fn drain(
     pending_pages: &PendingPages,
 ) -> bool {
     while let Some(incoming) = connection.poll() {
-        let update = match incoming {
+        let (event_stream, update) = match incoming {
             Incoming::StreamControl { stream, payload } => {
                 match serde_json::from_slice::<ScreenUpdate>(&payload) {
                     // TASK-1.129: the pane's own final update - its own event, not an
@@ -474,15 +562,20 @@ fn drain(
                     // `Ended`. `close_stream` is this connection's own half of "closed on
                     // both sides" (decision-2 §3; doc-14, "The end of a pane, on its
                     // stream") - the server's own half already happened before this frame
-                    // was ever sent.
+                    // was ever sent. `stream` is tagged onto the event
+                    // (a-window-to-work-in/26) so `window.rs` can tell which pane this is
+                    // for once more than one shares the connection.
                     Ok(ScreenUpdate::Ended { reason }) => {
                         connection.close_stream(stream);
-                        if sender.unbounded_send(ClientEvent::Ended(reason)).is_err() {
+                        if sender
+                            .unbounded_send(ClientEvent::Ended { stream, reason })
+                            .is_err()
+                        {
                             return false;
                         }
                         continue;
                     }
-                    Ok(update) => update,
+                    Ok(update) => (stream, update),
                     Err(_) => return false,
                 }
             }
@@ -496,14 +589,16 @@ fn drain(
             // still ignored exactly as before; a `pane.page` reply's id was, and is now an
             // ordinary case - no longer the protocol-level surprise it would have been
             // before this task, when nothing on this connection ever called again.
+            // `pending_pages` now maps the id to the stream that made it
+            // (a-window-to-work-in/26), which is what `ClientEvent::Page` is tagged from.
             Incoming::Reply { id, response } => {
-                let is_page_reply = pending_pages
+                let Some(stream) = pending_pages
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id);
-                if !is_page_reply {
+                    .remove(&id)
+                else {
                     continue;
-                }
+                };
                 let page = match response {
                     Response::Ok(value) => match serde_json::from_value::<Page>(value) {
                         Ok(page) => Ok(page),
@@ -518,7 +613,13 @@ fn drain(
                     },
                     Response::Error(error) => Err(error),
                 };
-                if sender.unbounded_send(ClientEvent::Page(page)).is_err() {
+                if sender
+                    .unbounded_send(ClientEvent::Page {
+                        stream,
+                        result: page,
+                    })
+                    .is_err()
+                {
                     return false;
                 }
                 continue;
@@ -533,7 +634,13 @@ fn drain(
             | Incoming::UnknownStream { .. }
             | Incoming::Malformed(_) => return false,
         };
-        if sender.unbounded_send(ClientEvent::Update(update)).is_err() {
+        if sender
+            .unbounded_send(ClientEvent::Update {
+                stream: event_stream,
+                update,
+            })
+            .is_err()
+        {
             return false;
         }
     }
@@ -623,7 +730,10 @@ mod tests {
             bounded(move || futures::executor::block_on(futures::StreamExt::next(&mut receiver)));
         assert!(matches!(
             event,
-            Some(ClientEvent::Update(ScreenUpdate::Unchanged))
+            Some(ClientEvent::Update {
+                stream: 7,
+                update: ScreenUpdate::Unchanged
+            })
         ));
     }
 
@@ -660,9 +770,10 @@ mod tests {
         assert!(
             matches!(
                 event,
-                Some(ClientEvent::Ended(EndReason::ProgramExited {
-                    exit_code: 3
-                }))
+                Some(ClientEvent::Ended {
+                    stream: 7,
+                    reason: EndReason::ProgramExited { exit_code: 3 }
+                })
             ),
             "expected Ended, not Update or Disconnected: {event:?}"
         );
@@ -694,7 +805,13 @@ mod tests {
             })
         });
         assert!(
-            matches!(first, Some(ClientEvent::Ended(EndReason::Closed))),
+            matches!(
+                first,
+                Some(ClientEvent::Ended {
+                    stream: 7,
+                    reason: EndReason::Closed
+                })
+            ),
             "expected Ended first: {first:?}"
         );
         assert!(
@@ -734,15 +851,7 @@ mod tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(stream);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(
-            app_side,
-            writer_connection,
-            stream,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
-            events,
-            pending_pages(),
-        );
+        let writer = Writer::new(app_side, writer_connection, events, pending_pages());
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
         (server_side, server_connection, writer, receiver)
@@ -765,7 +874,7 @@ mod tests {
     #[test]
     fn declare_size_writes_a_tab_declare_size_request_naming_the_tab_and_the_size() {
         let (mut server_side, mut server_connection, mut writer, _events) = start_writer(7);
-        writer.declare_size(80, 24);
+        writer.declare_size(7, "sess/tab-1".to_owned(), 80, 24);
 
         let Incoming::Request { request, .. } = read_one(&mut server_side, &mut server_connection)
         else {
@@ -786,7 +895,7 @@ mod tests {
     #[test]
     fn send_input_writes_a_data_frame_on_the_attachments_own_stream_not_stream_0() {
         let (mut server_side, mut server_connection, mut writer, _events) = start_writer(7);
-        writer.send_input(b"hello".to_vec());
+        writer.send_input(7, b"hello".to_vec());
 
         let Incoming::Data { stream, bytes } = read_one(&mut server_side, &mut server_connection)
         else {
@@ -799,9 +908,9 @@ mod tests {
     #[test]
     fn input_and_declared_sizes_arrive_on_the_wire_in_the_order_the_ui_issued_them() {
         let (mut server_side, mut server_connection, mut writer, _events) = start_writer(7);
-        writer.send_input(b"a".to_vec());
-        writer.declare_size(80, 24);
-        writer.send_input(b"b".to_vec());
+        writer.send_input(7, b"a".to_vec());
+        writer.declare_size(7, "sess/tab-1".to_owned(), 80, 24);
+        writer.send_input(7, b"b".to_vec());
 
         let first = read_one(&mut server_side, &mut server_connection);
         let second = read_one(&mut server_side, &mut server_connection);
@@ -821,12 +930,17 @@ mod tests {
         );
     }
 
-    /// `Writer::disarm` (TASK-1.129): the backstop `main.rs`'s own `Ended` handler uses
-    /// instead of `Writer::stop` (that method's own doc has the full reasoning for why).
-    /// Proves both halves of "a silent no-op": nothing reaches the wire, and no
+    /// `Writer::disarm` (TASK-1.129, widened per-stream by a-window-to-work-in/26): the
+    /// backstop `handle_client_event`'s own `Ended` arm uses instead of `Writer::stop`
+    /// (that method's own doc has the full reasoning for why). Proves both halves of "a
+    /// silent no-op" for the disarmed stream: nothing reaches the wire, and no
     /// `Disconnected` fires either (unlike a full queue or a dead socket, which both
-    /// report the connection lost - `disarm` is not that; the writer thread just quietly
-    /// has nothing left to do).
+    /// report the connection lost - `disarm` is not that). Unlike before
+    /// a-window-to-work-in/26, the sender is not dropped and the writer thread does not
+    /// quietly have nothing left to do - it stays alive, since another stream sharing this
+    /// `Writer` may still have commands of its own; this one stream's commands are instead
+    /// discarded in `write_loop`, after reaching the thread, which is why nothing still
+    /// reaches the wire for it.
     #[test]
     fn writer_disarm_makes_every_later_send_a_silent_no_op_with_no_disconnected_either() {
         let (mut server_side, _server_connection, mut writer, mut events) = start_writer(7);
@@ -834,9 +948,9 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .expect("set a short read timeout");
 
-        writer.disarm();
-        writer.send_input(b"after disarm".to_vec());
-        writer.declare_size(80, 24);
+        writer.disarm(7);
+        writer.send_input(7, b"after disarm".to_vec());
+        writer.declare_size(7, "sess/tab-1".to_owned(), 80, 24);
 
         let mut buf = [0_u8; 64];
         let read = server_side.read(&mut buf);
@@ -906,15 +1020,7 @@ mod tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(stream);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(
-            app_side,
-            writer_connection,
-            stream,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
-            events,
-            pending_pages(),
-        );
+        let writer = Writer::new(app_side, writer_connection, events, pending_pages());
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
         (
@@ -953,7 +1059,7 @@ mod tests {
     fn declare_sizes_own_reply_is_observable_over_the_connection_when_it_is_alive() {
         let (mut server_side, mut server_connection, mut writer, mut app_read_side, _events) =
             start_writer_with_reader_handle(7);
-        writer.declare_size(80, 24);
+        writer.declare_size(7, "sess/tab-1".to_owned(), 80, 24);
 
         let Incoming::Request { id, .. } = read_one(&mut server_side, &mut server_connection)
         else {
@@ -984,7 +1090,7 @@ mod tests {
             .shutdown(std::net::Shutdown::Both)
             .expect("shut the connection down, simulating the real bug");
 
-        writer.declare_size(80, 24);
+        writer.declare_size(7, "sess/tab-1".to_owned(), 80, 24);
 
         // The writer thread's own write fails on the now-dead socket, which it reports as
         // `Disconnected` - review finding 1's own requirement, where this used to be
@@ -1018,15 +1124,7 @@ mod tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(stream);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(
-            app_side,
-            writer_connection,
-            stream,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
-            events,
-            pending_pages(),
-        );
+        let writer = Writer::new(app_side, writer_connection, events, pending_pages());
         (server_side, writer, receiver)
     }
 
@@ -1044,7 +1142,7 @@ mod tests {
         let elapsed = bounded_within(Duration::from_secs(5), move || {
             let started = Instant::now();
             for _ in 0..PROMPT_RETURN_CALLS {
-                writer.send_input(bytes.clone());
+                writer.send_input(7, bytes.clone());
             }
             started.elapsed()
         });
@@ -1061,7 +1159,7 @@ mod tests {
         let (_server_side, mut writer, mut events) = writer_against_a_peer_that_never_reads(7);
         let bytes = vec![b'x'; 64];
         for _ in 0..PROMPT_RETURN_CALLS {
-            writer.send_input(bytes.clone());
+            writer.send_input(7, bytes.clone());
         }
 
         let event =
@@ -1081,7 +1179,7 @@ mod tests {
         // just the one that first crosses it - the shape under test is "every failed
         // `try_send` reports", not merely "the first one does".
         for _ in 0..(PROMPT_RETURN_CALLS * 4) {
-            writer.send_input(bytes.clone());
+            writer.send_input(7, bytes.clone());
         }
 
         let count = bounded(move || {
@@ -1109,7 +1207,7 @@ mod tests {
         // inside the kernel's own full socket buffer, not merely queued behind it -
         // `stop`'s own job is to unblock exactly this, not only an idle `recv()`.
         for _ in 0..PROMPT_RETURN_CALLS {
-            writer.send_input(bytes.clone());
+            writer.send_input(7, bytes.clone());
         }
         // `Writer::stop` itself calls `JoinHandle::join`, which has no timeout - `bounded`
         // is what keeps this test from hanging if `shutdown()` ever stopped unblocking a
@@ -1158,15 +1256,7 @@ mod tests {
             events.clone(),
             pages.clone(),
         );
-        let writer = Writer::new(
-            app_side,
-            writer_connection,
-            stream,
-            "sess/tab-1".to_owned(),
-            "sess/tab-1/pane-1".to_owned(),
-            events,
-            pages,
-        );
+        let writer = Writer::new(app_side, writer_connection, events, pages);
 
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
@@ -1259,6 +1349,8 @@ mod tests {
             start_writer_and_client(7);
 
         writer.page(
+            7,
+            "sess/tab-1/pane-1".to_owned(),
             RowId {
                 epoch: 0,
                 offset: 0,
@@ -1289,8 +1381,12 @@ mod tests {
             .expect("write the reply");
 
         let event = wait_for_event(&mut events, Duration::from_secs(2));
-        let ClientEvent::Page(Ok(page)) = event else {
-            panic!("expected a successful Page event, got {event:?}");
+        let ClientEvent::Page {
+            stream: 7,
+            result: Ok(page),
+        } = event
+        else {
+            panic!("expected a successful Page event on stream 7, got {event:?}");
         };
         assert_eq!(page, reply_page);
     }
@@ -1302,6 +1398,8 @@ mod tests {
             start_writer_and_client(7);
 
         writer.page(
+            7,
+            "sess/tab-1/pane-1".to_owned(),
             RowId {
                 epoch: 0,
                 offset: 0,
@@ -1323,8 +1421,14 @@ mod tests {
             .expect("write the reply");
 
         let event = wait_for_event(&mut events, Duration::from_secs(2));
-        let ClientEvent::Page(Err(error)) = event else {
-            panic!("expected a refused Page event, not a panic and not silence: {event:?}");
+        let ClientEvent::Page {
+            stream: 7,
+            result: Err(error),
+        } = event
+        else {
+            panic!(
+                "expected a refused Page event on stream 7, not a panic and not silence: {event:?}"
+            );
         };
         assert_eq!(error, refusal);
     }
@@ -1339,7 +1443,7 @@ mod tests {
         let (mut server_side, mut server_connection, _client, mut writer, mut events) =
             start_writer_and_client(7);
 
-        writer.declare_size(80, 24);
+        writer.declare_size(7, "sess/tab-1".to_owned(), 80, 24);
 
         let (id, request) = read_request(
             &mut server_side,
@@ -1367,6 +1471,491 @@ mod tests {
             saw_event.is_none(),
             "a tab.declare-size reply must still be silently ignored, never surfaced as a \
              ClientEvent of any kind, got {saw_event:?}",
+        );
+    }
+
+    // --- a-window-to-work-in/26: one connection, safely shared by several streams --------
+
+    /// Like [`start_writer_and_client`], opened on every stream in `streams` at once - what
+    /// this task's own routing proof needs: a real `Writer` sharing one `PendingPages` with
+    /// a real `Client`, so a `pane.page` reply's own stream tag actually comes from a real
+    /// insert, not a raw frame built by hand.
+    fn start_writer_and_client_on(
+        streams: &[u32],
+    ) -> (
+        UnixStream,
+        Connection,
+        Client,
+        Writer,
+        UnboundedReceiver<ClientEvent>,
+    ) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let reader_handle = app_side.try_clone().expect("clone for the reader");
+        let shutdown_handle = app_side.try_clone().expect("clone for shutdown");
+
+        let mut reader_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for &stream in streams {
+            reader_connection.open_stream(stream);
+            writer_connection.open_stream(stream);
+        }
+
+        let (events, receiver) = futures::channel::mpsc::unbounded();
+        let pages = pending_pages();
+        let client = Client::start(
+            reader_handle,
+            reader_connection,
+            shutdown_handle,
+            events.clone(),
+            pages.clone(),
+        );
+        let writer = Writer::new(app_side, writer_connection, events, pages);
+
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for &stream in streams {
+            server_connection.open_stream(stream);
+        }
+        (server_side, server_connection, client, writer, receiver)
+    }
+
+    /// Collects exactly `count` events, bounded the same way this file's own `bounded`
+    /// helper already is - a broken mechanism (one event never arriving) fails the
+    /// assertion below, not the test process.
+    fn collect_events(
+        receiver: &mut UnboundedReceiver<ClientEvent>,
+        count: usize,
+    ) -> Vec<ClientEvent> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut collected = Vec::new();
+        while collected.len() < count {
+            if let Ok(event) = receiver.try_recv() {
+                collected.push(event);
+                continue;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {} of {count} events arrived within the bound",
+                collected.len()
+            );
+        }
+        collected
+    }
+
+    /// task.md's own proof: three streams on one connection, a fake server sending
+    /// deliberately out-of-order frames and replies - each received `ClientEvent` must
+    /// carry the stream the real frame or reply was actually for, not the order it
+    /// arrived in.
+    #[test]
+    fn clientevent_carries_the_stream_the_real_frame_or_reply_was_actually_for() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client_on(&[7, 8, 9]);
+
+        // The real request whose id `PendingPages` records against stream 9, made first so
+        // its own reply can be the first thing the fake server writes back - before either
+        // `Update`, out of the order the three streams were opened in.
+        writer.page(
+            9,
+            "sess/tab-1/pane-3".to_owned(),
+            RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            10,
+        );
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.page");
+        let reply_page = sample_page(vec![(
+            RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            sample_row("nine"),
+        )]);
+        let reply_bytes = Connection::reply(
+            id,
+            Response::Ok(serde_json::to_value(&reply_page).expect("Page always serialises")),
+        );
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the page reply");
+        // Then an Update on 8, an Update on 7, and only then Ended on 7 - deliberately out
+        // of order against both arrival and stream-number order, so a routing scheme that
+        // read either of those instead of the event's own `stream` field would misroute.
+        server_side
+            .write_all(&encode_update(8, &sample_update()))
+            .expect("write the update on stream 8");
+        server_side
+            .write_all(&encode_update(7, &sample_update()))
+            .expect("write the update on stream 7");
+        server_side
+            .write_all(&encode_update(7, &sample_ended(EndReason::Closed)))
+            .expect("write the ended frame on stream 7");
+
+        let received = collect_events(&mut events, 4);
+
+        assert!(
+            matches!(
+                &received[0],
+                ClientEvent::Page {
+                    stream: 9,
+                    result: Ok(page)
+                } if page == &reply_page
+            ),
+            "expected the page reply, tagged stream 9, first: {:?}",
+            received[0]
+        );
+        assert!(
+            matches!(&received[1], ClientEvent::Update { stream: 8, .. }),
+            "expected the update tagged stream 8 second: {:?}",
+            received[1]
+        );
+        assert!(
+            matches!(&received[2], ClientEvent::Update { stream: 7, .. }),
+            "expected the update tagged stream 7 third: {:?}",
+            received[2]
+        );
+        assert!(
+            matches!(&received[3], ClientEvent::Ended { stream: 7, .. }),
+            "expected Ended tagged stream 7 last: {:?}",
+            received[3]
+        );
+
+        // Negative control (task.md: "routes by arrival order instead of by the event's
+        // own stream field"): the naive guess a routing scheme with no stream field to read
+        // would have to make - the three streams in the ascending order they were opened,
+        // 7 then 8 then 9 - is wrong for the very first event, which this sequence
+        // deliberately answers with stream 9's own reply, not stream 7's. Deterministic:
+        // about which field decided the routing, not timing.
+        let naive_guess_for_the_first_event = 7_u32;
+        let actual_stream_of_the_first_event = match &received[0] {
+            ClientEvent::Page { stream, .. } => *stream,
+            other @ (ClientEvent::Update { .. }
+            | ClientEvent::Ended { .. }
+            | ClientEvent::Disconnected) => {
+                panic!("expected the page reply first, got {other:?}")
+            }
+        };
+        assert_ne!(
+            actual_stream_of_the_first_event, naive_guess_for_the_first_event,
+            "routing by arrival/open order instead of by ClientEvent's own stream field \
+             would wrongly assign the first event to stream 7 here - the real stream it \
+             carries is 9, proving the field, not position, is what must decide routing",
+        );
+    }
+
+    /// task.md's own proof: with commands queued for three panes, `disarm` one of the
+    /// three - the fake server sees frames for the two that were not disarmed and nothing
+    /// for the one that was, and no `Disconnected` fires for any of them (a disarmed
+    /// stream's commands are discarded in `write_loop`, never treated as a dead
+    /// connection).
+    #[test]
+    fn disarm_silences_only_its_own_stream_not_the_other_two_sharing_the_writer() {
+        // No existing helper opens three streams on one `Writer` at once
+        // (`writer_against_a_peer_that_never_reads` only opens the one this test's own
+        // name says it needs), so this test builds its own.
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for stream in [7_u32, 8, 9] {
+            writer_connection.open_stream(stream);
+        }
+        let (events_sender, mut events) = futures::channel::mpsc::unbounded();
+        let mut writer = Writer::new(app_side, writer_connection, events_sender, pending_pages());
+        let mut server_side = server_side;
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set a short read timeout");
+
+        writer.disarm(8);
+        writer.send_input(7, b"seven".to_vec());
+        writer.send_input(8, b"eight".to_vec());
+        writer.send_input(9, b"nine".to_vec());
+
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for stream in [7_u32, 8, 9] {
+            server_connection.open_stream(stream);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut seen: HashMap<u32, Vec<u8>> = HashMap::new();
+        while Instant::now() < deadline {
+            if let Some(Incoming::Data { stream, bytes }) = server_connection.poll() {
+                seen.insert(stream, bytes);
+                continue;
+            }
+            let mut buf = [0_u8; 65536];
+            match server_side.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => server_connection.receive(&buf[..n]),
+                Err(ref err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+
+        assert_eq!(seen.get(&7), Some(&b"seven".to_vec()));
+        assert_eq!(seen.get(&9), Some(&b"nine".to_vec()));
+        assert!(
+            !seen.contains_key(&8),
+            "stream 8 was disarmed - its own input must never reach the wire, got {seen:?}"
+        );
+
+        let saw_disconnected = {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut saw = false;
+            while Instant::now() < deadline {
+                if let Ok(ClientEvent::Disconnected) = events.try_recv() {
+                    saw = true;
+                    break;
+                }
+            }
+            saw
+        };
+        assert!(
+            !saw_disconnected,
+            "disarming one stream must never report the whole connection lost"
+        );
+    }
+
+    /// task.md's own main write-side proof: three streams on one real `Writer`, shared
+    /// across three real OS threads (through `Arc<Mutex<Writer>>` - each thread holds the
+    /// lock only for the duration of one non-blocking `send_input` call, so this exercises
+    /// genuine concurrent *enqueueing*, never three sequential calls happening to run from
+    /// different threads one after another), each sending one frame sized past a single
+    /// `write()` syscall. Asserts the fake server decodes exactly three whole,
+    /// well-formed frames, each matching one sender's own bytes exactly, with no
+    /// interleaving - the one writer thread `Writer::new` already starts, and the one
+    /// encoding `Connection` it owns, are what make this sound regardless of how the lock
+    /// happens to be contended.
+    #[test]
+    fn concurrent_writers_on_one_shared_writer_produce_three_whole_frames_with_no_interleaving() {
+        const OVERSIZED_LEN: usize = 200_000;
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for stream in [7_u32, 8, 9] {
+            writer_connection.open_stream(stream);
+        }
+        let (events, _receiver) = futures::channel::mpsc::unbounded();
+        let writer = Arc::new(Mutex::new(Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            pending_pages(),
+        )));
+
+        let payload_for = |stream: u32| vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN];
+
+        let threads: Vec<_> = [7_u32, 8, 9]
+            .into_iter()
+            .map(|stream| {
+                let writer = Arc::clone(&writer);
+                let bytes = payload_for(stream);
+                thread::spawn(move || {
+                    writer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .send_input(stream, bytes);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("writer thread panicked");
+        }
+
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for stream in [7_u32, 8, 9] {
+            server_connection.open_stream(stream);
+        }
+        let mut server_side = server_side;
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set a read timeout");
+        let mut by_stream: HashMap<u32, Vec<u8>> = HashMap::new();
+        while by_stream.len() < 3 {
+            if let Some(Incoming::Data { stream, bytes }) = server_connection.poll() {
+                by_stream.insert(stream, bytes);
+                continue;
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side
+                .read(&mut buf)
+                .expect("read what a writer wrote");
+            assert_ne!(
+                n, 0,
+                "a writer's own handle closed with nothing left to read"
+            );
+            server_connection.receive(&buf[..n]);
+        }
+
+        for stream in [7_u32, 8, 9] {
+            assert_eq!(
+                by_stream.get(&stream),
+                Some(&payload_for(stream)),
+                "stream {stream}'s own frame must decode whole and byte-for-byte, with no \
+                 interleaving from the other two",
+            );
+        }
+    }
+
+    /// task.md's own write-side finding, checked directly rather than assumed: several
+    /// `Writer`s, each owning its own encoding `Connection` (the alternative design the
+    /// task's own "Write side" section rejects), mint colliding `pane.page` request ids -
+    /// every `Connection::next_id` starts at `1` (`wire/connection.rs:89,100`) with no
+    /// coordination across instances, so this collides on each one's very first call,
+    /// deterministically, not under contention or timing.
+    #[test]
+    fn three_independent_connections_each_mint_the_same_first_pane_page_request_id() {
+        let mut connections = [
+            Connection::new(WireRole::Client, steg_sdk::description()),
+            Connection::new(WireRole::Client, steg_sdk::description()),
+            Connection::new(WireRole::Client, steg_sdk::description()),
+        ];
+        let ids: Vec<u64> = connections
+            .iter_mut()
+            .enumerate()
+            .map(|(i, connection)| {
+                let stream = 7 + u32::try_from(i).expect("three streams, well under u32::MAX");
+                connection.open_stream(stream);
+                let mut params = Map::new();
+                params.insert(
+                    "target".to_owned(),
+                    Value::String(format!("sess/tab-1/pane-{stream}")),
+                );
+                params.insert("epoch".to_owned(), Value::Number(0.into()));
+                params.insert("offset".to_owned(), Value::Number(0.into()));
+                params.insert("rows".to_owned(), Value::Number(10.into()));
+                let (id, _frame) = connection
+                    .call("pane.page", params)
+                    .expect("a well-formed pane.page call always validates");
+                id
+            })
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec![1, 1, 1],
+            "three independent Connections, each minting its own pane.page request id with \
+             no coordination, collide on the very first call each makes - proving several \
+             Writers, each owning its own encoding Connection, is unsound by construction, \
+             not merely risky under contention: {ids:?}",
+        );
+    }
+
+    /// The other half of the same finding, over a real wire: two of the three id-colliding
+    /// calls above, written concurrently from independent threads with no shared thread or
+    /// lock over the one socket, produce bytes the fake server cannot cleanly tell apart as
+    /// two whole frames - the same condition `PROMPT_RETURN_CALLS`'s own sizing targets,
+    /// scaled up here so `handle.write_all` is guaranteed to issue more than one `write()`.
+    #[test]
+    fn three_independent_connections_writing_concurrently_corrupt_the_wire() {
+        const OVERSIZED_LEN: usize = 200_000;
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        let write_handles: Vec<UnixStream> = (0..3)
+            .map(|_| app_side.try_clone().expect("clone the write handle"))
+            .collect();
+        drop(app_side);
+
+        let threads: Vec<_> = write_handles
+            .into_iter()
+            .zip([7_u32, 8, 9])
+            .map(|(mut handle, stream)| {
+                thread::spawn(move || {
+                    let mut connection = Connection::new(WireRole::Client, steg_sdk::description());
+                    connection.open_stream(stream);
+                    let bytes = vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN];
+                    if let Ok(frame) = connection.send_data(stream, &bytes) {
+                        let _ = handle.write_all(&frame);
+                    }
+                })
+            })
+            .collect();
+
+        // Read *before* joining the writer threads, not after (this task's own bug,
+        // found by a hung suite, not assumed safe): each frame is far past the kernel's
+        // own socket buffer, so every thread blocks in `write_all` until this side reads
+        // - joining them first would deadlock forever, since none can finish until this
+        // loop runs, and this loop could not start until they finished.
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for stream in [7_u32, 8, 9] {
+            server_connection.open_stream(stream);
+        }
+        let mut server_side = server_side;
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set a read timeout");
+        let mut clean_frames: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut malformed = false;
+        loop {
+            match server_connection.poll() {
+                Some(Incoming::Data { stream, bytes }) => {
+                    clean_frames.insert(stream, bytes);
+                    if clean_frames.len() == 3 {
+                        break;
+                    }
+                    continue;
+                }
+                Some(Incoming::Malformed(_)) => {
+                    malformed = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            let mut buf = [0_u8; 65536];
+            match server_side.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => server_connection.receive(&buf[..n]),
+                Err(ref err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // However the read loop ended (three clean frames, malformed, timeout or EOF), a
+        // writer thread can still be blocked in `write_all` with more bytes queued behind
+        // what was actually read - `shutdown` alone was tried first and was not enough to
+        // unblock a thread already inside a blocked `write()` syscall on this platform
+        // (found by this task's own bounded-join failure, not assumed); fully closing
+        // this side instead - dropping the only handle to it, never cloned - tears the
+        // connection down outright, which does reliably fail a peer's blocked write with
+        // `BrokenPipe` (Rust's own runtime ignores `SIGPIPE` so this surfaces as a plain
+        // `Err`, not a signal) - `write_all`'s `Err` is already discarded by each thread's
+        // own closure (`let _ = handle.write_all(&frame);`), so this is the one place that
+        // actually unblocks it.
+        drop(server_side);
+        for thread in threads {
+            // Bounded, the same reason every other thread-join in this file's own tests
+            // is: a broken mechanism (the shutdown above not actually unblocking a stuck
+            // write, on some platform or some day) fails this assertion within its own
+            // bound, never hangs the suite.
+            bounded(move || thread.join().expect("writer thread panicked"));
+        }
+
+        let three_clean_frames_decoded = !malformed
+            && clean_frames.len() == 3
+            && [7_u32, 8, 9].into_iter().all(|stream| {
+                clean_frames.get(&stream)
+                    == Some(&vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN])
+            });
+        assert!(
+            !three_clean_frames_decoded,
+            "three independent Connections, each with its own cloned write handle and no \
+             shared thread or lock, writing concurrently, must fail to produce three clean \
+             frames on this exact oversized size - if they did, the control would be a \
+             strawman rather than a real failure mode",
         );
     }
 }

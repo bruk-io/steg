@@ -819,3 +819,108 @@ fn pane_swap_exchanges_two_panes() {
         .collect::<Vec<_>>();
     assert_eq!(panes, vec![second, context.default_pane.unwrap()]);
 }
+
+// --- the tmux-style grammar, through a real dispatch call ---------------
+// (`names-for-panes-nobody-named` R2, R3, R6, R11)
+
+/// Representative rows of the new grammar's own partial-target table
+/// (step 5's task document, and this task's own plan), each reached
+/// through a real `pane.show` dispatch call - proving the server's own
+/// plumbing reaches the kernel's new parser, not only the kernel's own
+/// unit tests (`crates/kernel/src/target.rs`).
+#[test]
+fn pane_show_resolves_several_rows_of_the_new_grammars_partial_target_table() {
+    let (mut tree, context, api) = fresh();
+    let work = context.default_session.unwrap();
+    tree.session_mut(work)
+        .unwrap()
+        .set_label(Some("work".to_string()))
+        .unwrap();
+    let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+    let logs_pane = tree.session(work).unwrap().tab(logs).unwrap().panes()[0].id();
+    tree.set_pane_label(logs_pane, Some("quirky-hopper".to_string()))
+        .unwrap();
+
+    for target in ["2.1", "logs.1", "work:logs.1", "work:logs.quirky-hopper"] {
+        let value = ok(dispatch(
+            &mut tree,
+            &mut Settings::new(),
+            &api,
+            &context,
+            &request("pane.show", vec![("target", json!(target))]),
+            moment(0),
+        ));
+        assert_eq!(value["id"], json!(logs_pane.to_string()), "target {target}");
+    }
+}
+
+/// R3: a sigil-marked pane with no prefix at all is found anywhere on
+/// the server, through a real dispatch call - not only within the
+/// connection's own default tab.
+#[test]
+fn pane_show_resolves_a_sigil_marked_pane_anywhere_on_the_server() {
+    let (mut tree, context, api) = fresh();
+    let other = tree.new_session(None).unwrap();
+    let other_tab = tree.session(other).unwrap().tabs()[0].id();
+    let other_pane = tree.session(other).unwrap().tab(other_tab).unwrap().panes()[0].id();
+
+    let target = format!("@{:x}", other_pane.into_raw());
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!(target))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(other_pane.to_string()));
+}
+
+/// R6: a bare pane name is found anywhere on the server, through a real
+/// dispatch call.
+#[test]
+fn pane_show_resolves_a_bare_pane_name_anywhere_on_the_server() {
+    let (mut tree, context, api) = fresh();
+    let other = tree.new_session(None).unwrap();
+    let other_tab = tree.session(other).unwrap().tabs()[0].id();
+    let other_pane = tree.session(other).unwrap().tab(other_tab).unwrap().panes()[0].id();
+    tree.set_pane_label(other_pane, Some("quirky-hopper".to_string()))
+        .unwrap();
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!("quirky-hopper"))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(other_pane.to_string()));
+}
+
+/// The old-form regression, at the dispatch level this time (the
+/// kernel's own version of this test is in `crates/kernel/src/
+/// target.rs`): a daily-driver script's `/`-shaped target still works
+/// unchanged during the whole transition window this task opens.
+#[test]
+fn pane_show_still_resolves_the_old_slash_shaped_target() {
+    let (mut tree, context, api) = fresh();
+    let session = context.default_session.unwrap();
+    let tab = context.default_tab.unwrap();
+    let pane = context.default_pane.unwrap();
+    let target = format!("{session}/{tab}/{pane}");
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!(target))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(pane.to_string()));
+}

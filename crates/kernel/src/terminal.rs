@@ -5606,6 +5606,27 @@ mod tests {
                 b"\x1b[1 q\x1b[5;10H\x1b[2Khello there, this is ordinary output\r\n",
             ),
             (
+                // Amended 2026-12-21 (after merging task 09's own CSI
+                // lookahead skip, "09-skipping-sequences-that-cannot-
+                // matter"): the final byte here is `q`, one of the four
+                // `final_byte_may_dispatch` names, so this sequence is
+                // never eligible for that task's own skip (which only
+                // ever fires for a final outside `{q, h, l, p}`) - it
+                // always falls through to the unmodified per-byte
+                // machine and reaches `CsiState::resolve`, unlike the
+                // item right above this one (final byte `H`, now
+                // skipped without ever calling `resolve` at all). Kept
+                // deliberately reachable through `resolve`'s own
+                // `Unrecognised` catch-all (two parameters is invalid
+                // for DECSCUSR) so this corpus - and this task's own
+                // negative control below - still exercises that arm
+                // after the merge, not only the lookahead's own
+                // short-circuit.
+                "an explicit blinking request, then a malformed DECSCUSR (two params) and \
+                 printed text",
+                b"\x1b[1 q\x1b[2;3 qhello there, this is ordinary output as well\r\n",
+            ),
+            (
                 "an explicit steady request, then ordinary printed text",
                 b"\x1b[2 qhello there, this is ordinary output too\r\n",
             ),

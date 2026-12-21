@@ -9,7 +9,7 @@
 //! server's own generated names actually vary from one start to the next.
 
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use steg_kernel::RandomIndex;
@@ -37,17 +37,21 @@ impl Default for RealRandom {
 }
 
 impl RandomIndex for RealRandom {
-    /// `(hasher.finish() as usize) % n` - the task's own prescribed shape.
-    /// Modulo bias exists (the hash's output space is not an exact
-    /// multiple of `n`), but is negligible at the sizes [`steg_kernel::
-    /// RandomIndex`]'s own callers use (two word lists of roughly 100
-    /// entries each, against a 64-bit hash) and is accepted here rather
-    /// than rejection-sampled away, per this task's own text.
+    /// `(self.seed.hash_one(i) as usize) % n` - the task's own prescribed
+    /// shape (`let mut hasher = self.seed.build_hasher(); i.hash(&mut
+    /// hasher); (hasher.finish() as usize) % n`), rewritten as a single
+    /// call to `BuildHasher::hash_one`, exactly what clippy's own
+    /// `manual_hash_one` lint (deny, this workspace's `-D warnings`)
+    /// names that build-hash-finish sequence as - the identical
+    /// computation, not a different one. Modulo bias exists (the hash's
+    /// output space is not an exact multiple of `n`), but is negligible
+    /// at the sizes [`steg_kernel::RandomIndex`]'s own callers use (two
+    /// word lists of roughly 100 entries each, against a 64-bit hash) and
+    /// is accepted here rather than rejection-sampled away, per this
+    /// task's own text.
     fn below(&self, n: usize) -> usize {
         let i = self.counter.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = self.seed.build_hasher();
-        i.hash(&mut hasher);
-        (hasher.finish() as usize) % n
+        (self.seed.hash_one(i) as usize) % n
     }
 }
 

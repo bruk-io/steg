@@ -51,6 +51,33 @@ fn join_bounded<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send +
 /// this file's own tests attach to a pane.
 const TEST_TICK: Duration = Duration::from_millis(1);
 
+/// A deterministic `steg_kernel::RandomIndex` double, local to this file:
+/// an integration test under `tests/` is its own compilation unit with
+/// no access to `crate::runtime::testing` (`steg-server`'s own private,
+/// `pub(super)`-scoped module) - `steg_kernel` itself is reachable here
+/// only because it is already a regular dependency of `steg-server`
+/// (Cargo makes a package's own dependencies available to its
+/// integration tests too). A function, not a shared value, so one
+/// test's own counter never starts somewhere other than zero because
+/// another test running concurrently already advanced a shared
+/// instance.
+fn test_random() -> Arc<dyn steg_kernel::RandomIndex> {
+    #[derive(Debug, Default)]
+    struct TestRandom {
+        counter: std::sync::atomic::AtomicUsize,
+    }
+
+    impl steg_kernel::RandomIndex for TestRandom {
+        fn below(&self, n: usize) -> usize {
+            self.counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % n
+        }
+    }
+
+    Arc::new(TestRandom::default())
+}
+
 /// A working `PATH` is required (TASK-1.87): `RealLauncher::spawn`'s own
 /// `.env_clear()` means a `base_env` with none cannot resolve a relative
 /// program name like `"sh"` - this test file's own ambient `PATH` is
@@ -78,6 +105,7 @@ fn runtime() -> (Runtime, Description) {
             login_for_force_tests(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         ),
         description(),
     )
@@ -323,6 +351,7 @@ fn a_panes_pty_that_cannot_be_opened_after_every_attempt_fails_cleanly_and_leave
         login_for_force_tests(),
         TEST_GRACE,
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let before = counts(&runtime, &api);
@@ -748,6 +777,7 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             login.clone(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let api = description();
         let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
@@ -771,6 +801,7 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             login.clone(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let api = description();
         let (_session_id, _tab_id, context) = session_with_a_foreground_job(&runtime, &api);
@@ -808,6 +839,7 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             login.clone(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let api = description();
         let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
@@ -1269,6 +1301,7 @@ fn a_flooding_program_that_exits_by_itself_mid_grace_completes_promptly_as_a_reg
         login_for_force_tests(),
         grace,
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     // Floods a real backlog (20,000 lines through the pty, not a file -
@@ -1340,6 +1373,7 @@ fn tab_close_with_force_ends_every_program_in_scope_within_one_grace_window() {
         login_for_force_tests(),
         grace,
         TEST_TICK,
+        test_random(),
     );
     let api = description();
 
@@ -1596,6 +1630,7 @@ fn a_pane_being_forced_is_unreachable_by_another_request_meanwhile() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1677,6 +1712,7 @@ fn a_pane_being_forced_is_unreachable_by_every_method_that_can_name_it() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1766,6 +1802,7 @@ fn a_tab_being_forced_is_unreachable_by_every_method_that_can_name_it() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1844,6 +1881,7 @@ fn a_session_being_forced_is_unreachable_by_every_method_that_can_name_it() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1938,6 +1976,7 @@ fn a_force_racing_another_force_on_the_same_pane_never_double_acts() {
         login_for_force_tests(),
         Duration::from_secs(2),
         TEST_TICK,
+        test_random(),
     );
     let (session_id, tab_id, pid) =
         session_with_a_pane_reporting_its_pid(&runtime, &description(), "sleep 1000");

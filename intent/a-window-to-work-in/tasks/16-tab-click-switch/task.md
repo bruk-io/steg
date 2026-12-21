@@ -22,4 +22,4 @@ A click on an unselected tab's own rectangle (task 14) sends `tab.focus` for it 
 ## Done when
 
 - A capture-scenario (new, `tab-click-switch.toml`) using task 15's own step kind clicks an unselected tab; a still afterward shows that tab's own panes drawn in place of the previous tab's - posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

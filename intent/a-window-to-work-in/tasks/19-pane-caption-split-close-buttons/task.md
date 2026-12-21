@@ -30,4 +30,4 @@ Read directly, at build time: `project/Organisms.dc.html`'s Pane story, for the 
 - The artifact re-read above is reported on the pull request, naming what was actually found for the caption's own buttons.
 - A capture-scenario using task 15's own step kind clicks the split button and the close button in turn, each followed by a `tab.show` readback matching the CLI's own effect - posted on the pull request.
 - A capture-scenario clicks close on a pane with a foreground job and asserts it is still there, the same refusal `closing-an-idle-pane.R2`'s own test already proves at the CLI.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

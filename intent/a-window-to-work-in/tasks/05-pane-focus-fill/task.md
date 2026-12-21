@@ -32,4 +32,4 @@ Read directly: `project/Organisms.dc.html`, the Pane story's own "Rules" - "The 
 - The `the-cursor-animates-by-default` task 04 merge check above was made before any `terminal_element.rs` code was written, and the outcome (and, if task 04 had not merged, the exact signature left behind) is reported on this task's own pull request.
 - A unit test of the per-pane paint-plan logic asserts the terminal element's own background reads `theme.bg` for the pane `current_pane_for_display` names and `theme.bg_inactive` for every other drawn pane, and that only that one pane's call to `cursor_paint_plan` ever receives `pane_focused: true`. Negative control: hardcode `pane_focused: true` for every pane and confirm this test fails.
 - The capture-scenario still described above is posted on the pull request.
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

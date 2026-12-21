@@ -28,4 +28,4 @@ Read directly: `project/Molecules.dc.html`'s "Pane caption" and "Tab" stories; d
 
 - `just check-ui-levels`/`check-ui-colours` pass against the new molecules and whichever level the organism(s) actually land at.
 - `just capture-gallery` output, both themes, posted on the pull request.
-- `just test -p steg-ui` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-ui`), posted on the pull request.

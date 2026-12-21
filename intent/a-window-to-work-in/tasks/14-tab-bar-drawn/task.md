@@ -28,4 +28,4 @@ Read directly: `project/Tokens.dc.html`, "Rules: sessions and tabs" - "The right
 ## Done when
 
 - The `tab-bar-shown.toml` still described above is posted on the pull request.
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

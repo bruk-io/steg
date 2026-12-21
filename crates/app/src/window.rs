@@ -2552,15 +2552,25 @@ mod end_every_attachment_tests {
     /// `JoinHandle::join` has no timeout - the same reason `client.rs`'s own `bounded`
     /// helper exists (its module doc) - so the call under test runs on its own thread and
     /// this waits on a plain, timeout-capable channel from the test's own thread instead: a
-    /// broken mechanism fails the assertion below, not the test process.
-    fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    /// broken mechanism fails the assertion below, not the test process. `thread::scope`
+    /// rather than `thread::spawn` (unlike `client.rs`'s own `bounded`, which has nothing
+    /// to borrow): `f` only needs to borrow this test's own pairs for as long as the call
+    /// under test runs, and a pair this test deliberately leaves untouched must stay owned
+    /// by the test itself until its own assertion runs - moving it into a spawned closure
+    /// instead, even one that never touches it, would drop (and so stop) it the moment
+    /// that closure returns, which would make every pair look stopped regardless of which
+    /// ones `end_every_attachment` was actually called against (found by this task's own
+    /// negative control, which this shape exists to keep working).
+    fn bounded<T: Send>(f: impl FnOnce() -> T + Send) -> T {
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(f());
-        });
-        receiver
-            .recv_timeout(Duration::from_secs(2))
-            .expect("did not finish within the test's own bound")
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = sender.send(f());
+            });
+            receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("did not finish within the test's own bound")
+        })
     }
 
     /// Whether `peer`'s own socket has already been shut down from the other side -
@@ -2592,7 +2602,7 @@ mod end_every_attachment_tests {
         let (mut peer_2, mut client_2, mut writer_2) = start_pair(8, bound);
         let (mut peer_3, mut client_3, mut writer_3) = start_pair(9, bound);
 
-        bounded(move || {
+        bounded(|| {
             end_every_attachment(
                 [
                     (&mut client_1, &mut writer_1),
@@ -2631,7 +2641,7 @@ mod end_every_attachment_tests {
         let (mut peer_2, client_2, writer_2) = start_pair(8, Duration::from_millis(200));
         let (mut peer_3, client_3, writer_3) = start_pair(9, Duration::from_millis(200));
 
-        bounded(move || {
+        bounded(|| {
             end_every_attachment([(&mut client_1, &mut writer_1)].into_iter());
         });
 

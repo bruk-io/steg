@@ -1678,7 +1678,7 @@ mod tests {
         let description = steg_sdk::description();
         let context = Context::none();
         let path = new_pane_path(&runtime, &description, &context);
-        let pane: steg_sdk::PaneId = path.rsplit('/').next().unwrap().parse().unwrap();
+        let pane: steg_sdk::PaneId = path.rsplit('.').next().unwrap().parse().unwrap();
 
         let (client_writer, _server_reader) = UnixStream::pair().unwrap();
         let outbound = Arc::new(Outbound::new());

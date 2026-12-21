@@ -400,13 +400,13 @@ fn send_input(
 }
 
 /// The tab a `new_pane_running`/`attach` pane path names, as its own
-/// target string (`session/tab`, the pane's own last segment dropped) -
+/// target string (`session:tab`, the pane's own last segment dropped) -
 /// `attach.rs`'s own `tab_path_of`, duplicated here for the same reason
 /// as `send_input`, above: `tab.declare-size` names a tab, not a pane.
 fn tab_path_of(pane_path: &str) -> String {
     let (tab_path, _pane) = pane_path
-        .rsplit_once('/')
-        .expect("a pane path is always session/tab/pane");
+        .rsplit_once('.')
+        .expect("a pane path is always session:tab.pane");
     tab_path.to_string()
 }
 

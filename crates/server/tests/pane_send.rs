@@ -270,13 +270,13 @@ fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> P
 }
 
 /// The tab a `new_pane_running`/`attach` pane path names, as its own
-/// target string (`session/tab`, the pane's own last segment dropped) -
+/// target string (`session:tab`, the pane's own last segment dropped) -
 /// `tab.declare-size`'s own target - the same shape `attach.rs`'s own
 /// `tab_path_of` already has.
 fn tab_path_of(pane_path: &str) -> String {
     let (tab_path, _pane) = pane_path
-        .rsplit_once('/')
-        .expect("a pane path is always session/tab/pane");
+        .rsplit_once('.')
+        .expect("a pane path is always session:tab.pane");
     tab_path.to_string()
 }
 

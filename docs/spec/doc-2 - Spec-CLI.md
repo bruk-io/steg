@@ -126,29 +126,48 @@ Adding a verb to either table is a change to this document.
 
 ## 4. Targets
 
-A target names one session, tab or pane. It is a path of up to three parts, most specific last:
+A target names one session, tab or pane, written tmux-style, most specific last:
 
 ```
-[session/][tab/]pane        for a pane
-[session/]tab               for a tab
-session                     for a session
+[session:][tab.]pane        for a pane
+[session:]tab                for a tab
+session                      for a session
 ```
 
-- Each part is a full identifier, a label, a position (1, 2, ...), or the last four or more characters of an identifier (R10). They are tried in that order, and the first kind that matches is the answer, as in Rex.
-- A label is matched without regard to case.
-- A part left out comes from the context: `logs` is the pane labelled logs in the current tab, `2/logs` the same in tab 2 of the current session, `work/2/logs` in the session labelled work.
+- Each part, unless marked `@` (below), is tried in this order, stopping at the first kind that matches: a full identifier, exact string match; a name - a person's own label or a pane's generated name (every pane with no label has one, decision-12) - matched without regard to case; a one-based position (1, 2, ...), only when the whole part is nothing but ASCII digits and fewer than eight characters long. A part of eight or more characters is tried only as a full identifier or a name, never as a position: an identifier is always printed at least eight hexadecimal digits wide, so the length guard is what keeps the two from ever being misread as each other.
+- A part written `@<hex>` - any width, leading zeros dropped - means exactly the identifier with that raw value, found by searching the whole server directly, not only the part's own narrowed candidates. It never falls through to a name or a position match, and never reports more than one match: two things cannot share a raw id.
+- A bare pane name - one unmarked part with no session or tab part given at all, including a lone leading `.` with nothing before it - is looked up across every pane on the server, not only the current tab's own: `quirky-hopper` finds that pane wherever it is. An explicit session or tab part narrows the search to that scope instead, and does not fall back to the whole server: `work:logs.quirky-hopper` looks only inside tab `logs` of session `work`, and fails if the pane is really elsewhere even though the bare name would have found it.
+- A part left out comes from the context: `logs` is the tab or pane named logs in the current session, `2.logs` the pane named logs in tab 2 of the current session, `work:2.logs` the same, fully explicit.
 - With no target at all, the command acts on where it was run: the current pane, tab or session.
 - A target that matches nothing, or more than one thing, fails with status 3 and lists the candidates on stderr. Nothing is done.
-- A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; and may not be eight or more characters of nothing but hexadecimal digits - so a path always reads one way, and a label can never be misread as a full identifier.
-- A pane's label is refused if it equals another pane's current name, without regard to case, the same fold a label is matched with above - so two pane names that would otherwise fold to one and the same text at lookup are refused when the second is set, rather than left to be reported ambiguous later.
+- A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; may not be eight or more characters of nothing but hexadecimal digits; and may not equal another pane's current name (its label if it has one, its generated name otherwise), without regard to case - so a path always reads one way, a label can never be misread as a full identifier, and two pane names that would otherwise fold to one and the same text are refused when the second is set, rather than left to be reported ambiguous later.
+- A target may also be written `steg://local/<target>`, where `<target>` is the same tmux-style string and `local` is a reserved word naming this host - accepted and printed wherever a target is.
 
 For `new`, the target is the parent the new thing is created in. `steg tab new work` creates a tab in the session labelled work.
 
 Focus is a path down the server's tree (doc-1, R85): `pane focus` makes the pane current in its tab and its tab current in its session, and `tab focus` makes the tab current in its session. Neither changes what any client views or which session a window shows (R88).
 
-`session focus` is different in kind: which session a window shows belongs to the app, so it is a request to one client to show that session. With `--client` it goes to that client. Without, it goes to the app's client when exactly one is connected, as in Rex; with none, or more than one, it fails with status 3 and lists them. A client is named like anything else: by identifier, label, position or identifier suffix.
+`session focus` is different in kind: which session a window shows belongs to the app, so it is a request to one client to show that session. With `--client` it goes to that client. Without, it goes to the app's client when exactly one is connected, as in Rex; with none, or more than one, it fails with status 3 and lists them. A client is named like anything else: by a full identifier, a sigil-marked id, a label or a position - never a suffix, and it has no generated name of its own.
 
 One exception: with `--direction`, the target of `pane focus` is the pane the move starts from, and the pane that gains focus is its neighbour. At the edge of the layout focus does not move and the command exits 0; `--wrap` continues from the other side.
+
+Every parameter whose value is a target - the main positional on `session`/`tab`/`pane`/`event watch`, and a target-shaped flag such as `pane swap --with`, `pane move --to`, `tab move --to`, `session focus --client` - names these forms in its own generated `--help` text, in one added sentence (a full identifier, a sigil-marked id, a name, a position, and `steg://`). `setting show`/`setting set --value`/`api show`/`api call`'s own target-shaped parameter is read as text, not this grammar, and gets no such sentence.
+
+### The partial-target table
+
+A leading `:` or `.` on a single given part is always optional, and, when given, must match the level it claims (a lone `.2` on a session command is bad usage, not read as anything). Giving two or three parts always needs the separators between them; there is no form where a separator is dropped while more than one part is given.
+
+| Command's own kind | Example | Reads as |
+|---|---|---|
+| session | `work` | the session, full stop - no separator ever applies |
+| tab | `logs` or `2` | the tab, in the current session (context) |
+| tab | `:2` | same as `2` - the optional leading `:` |
+| tab | `work:logs` | session `work`, tab `logs`, both explicit |
+| pane | `quirky-hopper` | the pane named that, anywhere on the server |
+| pane | `2` or `.2` | pane position 2, in the current tab (context) |
+| pane | `2.1` | tab 2 (current session, context), pane 1 of it |
+| pane | `1:2.1` | session 1, tab 2, pane 1, fully explicit |
+| pane | `work:logs.quirky-hopper` | session `work`, tab `logs`, the pane named that *within* it |
 
 ### Context
 

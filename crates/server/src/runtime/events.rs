@@ -323,8 +323,8 @@ pub(super) fn emit_setting_changed_event(state: &State, request: &Request) {
 /// has no session of its own to match against, so every subscriber whose
 /// `filter.name` allows the event receives it, with `filter.session`
 /// never checked at all (spec.md's own "a deliberate asymmetry from every
-/// other event"). Otherwise the exact same loop `broadcast` already runs
-/// - the same `Connection::emit_event`/`enqueue_control`, and the same
+/// other event"). Otherwise the exact same loop `broadcast` already runs,
+/// the same `Connection::emit_event`/`enqueue_control`, and the same
 /// shutdown-on-failure for a subscriber whose queue is full.
 pub(super) fn broadcast_to_every_subscriber(state: &State, event: &steg_sdk::TreeEvent) {
     let (name, body) = event.to_wire();

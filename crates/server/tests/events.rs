@@ -1160,8 +1160,8 @@ fn setting_unset_broadcasts_setting_changed_with_the_reverted_default() {
     stop_server(&stop, handle);
 }
 
-/// C2's own asymmetry, proven against a subscriber that is *not* `--all`
-/// - `filter.session` set to one real session, never checked for a
+/// C2's own asymmetry, proven against a subscriber that is *not* `--all`,
+/// with `filter.session` set to one real session, never checked for a
 /// setting change (spec.md's own "a deliberate asymmetry from every
 /// other event"). The primary proof above already uses `--all`/`session:
 /// None`, which the task's own text names for its negative control - but

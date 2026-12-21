@@ -7,6 +7,7 @@
 //! doc says why.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::thread::JoinHandle;
@@ -79,11 +80,84 @@ struct AttachedState {
     pointer_capture: PointerCapture,
 }
 
-/// What the window shows right now (TASK-1.117's plan §3/§6).
+/// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` holds a
+/// collection keyed by [`steg_sdk::PaneId`] rather than one boxed value (this task's own
+/// restructuring, `a-window-to-work-in/02-attached-state-map`, groundwork for drawing more
+/// than one pane - plan.md's own Step 2, no delivers): a plain `HashMap` rather than a
+/// hashing dependency this task does not need to decide (task.md's own words), still
+/// holding exactly one entry throughout this task's whole life - nothing here attaches a
+/// second pane, detaches one, or reads the map by any key other than "the one entry it
+/// holds" ([`Phase::attached`]/[`Phase::attached_mut`], below).
 enum Phase {
     Connecting,
-    Attached(Box<AttachedState>),
+    Attached(HashMap<steg_sdk::PaneId, AttachedState>),
     Disconnected(String),
+}
+
+impl Phase {
+    /// This window's one attached pane's state, if attached - every call site that used to
+    /// destructure `Phase::Attached(state)` directly (`task.md`'s own list of every one of
+    /// them: keys, mouse, the wheel, the scroll view, the IME anchor, resize, painting,
+    /// startup) now reaches it through this one function instead, so a later task that
+    /// actually holds more than one pane changes this one place's own notion of "which
+    /// one," not every call site all over again.
+    fn attached(&self) -> Option<&AttachedState> {
+        match self {
+            Self::Attached(map) => the_one_entry(map),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// [`Self::attached`]'s mutable half.
+    fn attached_mut(&mut self) -> Option<&mut AttachedState> {
+        match self {
+            Self::Attached(map) => the_one_entry_mut(map),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+}
+
+/// The one value a map with exactly one entry holds - generic over the map's own key and
+/// value types purely so this has a test with neither a window nor a real `AttachedState`
+/// (`app.md`: what can be decided without a window is a plain function tested without
+/// one). `HashMap::values().next()` has no notion of "the one true key"; it only stays
+/// correct while the map truly never holds more than one entry, which is this task's own
+/// invariant ([`Phase::Attached`]'s own doc), not something this function enforces on its
+/// own.
+fn the_one_entry<K, V>(map: &HashMap<K, V>) -> Option<&V> {
+    map.values().next()
+}
+
+/// [`the_one_entry`]'s mutable half.
+fn the_one_entry_mut<K, V>(map: &mut HashMap<K, V>) -> Option<&mut V> {
+    map.values_mut().next()
+}
+
+/// The pane id this attachment is for, parsed back out of `startup::Attached::pane_target`
+/// (`"{session}/{tab}/{pane}"`, that struct's own doc): the last `/`-separated segment is
+/// exactly the hex string [`steg_sdk::PaneId`]'s own `Display` writes - the same string
+/// `pane.list`'s own `"id"` field already carries (`steg_sdk::ids`'s own module doc: "an
+/// identifier crosses the API as the same string... `Display` prints"), which
+/// `startup::resolve_pane` reads straight off that field and `attach_over` folds, unparsed,
+/// into `pane_target`. This task's own addition: the one place this collection's single key
+/// comes from - `startup.rs` resolves the pane (that module's own doc, unchanged by this
+/// task) but never had a reason to hand back a typed `PaneId` of its own until now.
+///
+/// # Panics
+///
+/// If `pane_target`'s last segment does not parse as a valid `PaneId` - never true in
+/// practice, since every `pane_target` this function is ever called with was built by
+/// `startup::attach_over` from exactly this form (rust.md: "an `expect` states the
+/// invariant that makes failure impossible").
+fn pane_id_from_target(pane_target: &str) -> steg_sdk::PaneId {
+    pane_target
+        .rsplit('/')
+        .next()
+        .and_then(|segment| segment.parse().ok())
+        .expect(
+            "startup::Attached::pane_target's last segment is always a valid PaneId - the \
+             same hex string pane.list's own \"id\" field already serialised",
+        )
 }
 
 pub struct AppWindow {
@@ -188,6 +262,10 @@ impl AppWindow {
             }
         };
 
+        // This task's own addition, read before anything below moves `attached.pane_
+        // target` out (`Writer::new`'s own call, further down) - `pane_id_from_target`'s
+        // own doc on where this comes from.
+        let pane_id = pane_id_from_target(&attached.pane_target);
         let metrics = CellMetrics::measure(window);
         let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
         let row_cache = terminal_element::row_cache();
@@ -235,10 +313,19 @@ impl AppWindow {
 
         // Declared once on open (TASK-1.121 plan §4), from whatever the window's own
         // viewport already is - before any resize has happened, so the grid starts
-        // filling the window rather than waiting for the first one.
+        // filling the window rather than waiting for the first one. Composed through
+        // `size::padded_bounds` - the same function, and the same two composed insets,
+        // the paint closure uses (`terminal_element.rs`), rather than the raw viewport -
+        // so the grid declared here never disagrees with the smaller area actually
+        // painted into (`padding-the-design-draws.R2`).
+        let padded = size::padded_bounds(
+            Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size()),
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_HORIZONTAL,
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_VERTICAL,
+        );
         let declared_size = size::grid_size(
-            f32::from(window.viewport_size().width),
-            f32::from(window.viewport_size().height),
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
             f32::from(metrics.cell_width),
             f32::from(metrics.line_height),
         );
@@ -276,22 +363,25 @@ impl AppWindow {
             );
         }
 
-        self.phase = Phase::Attached(Box::new(AttachedState {
-            model,
-            metrics,
-            row_cache,
-            cursor_fade,
-            client,
-            writer,
-            declared_size: Cell::new(declared_size),
-            last_bounds: Rc::new(Cell::new(None)),
-            _resize_subscription: resize_subscription,
-            _receive_task: receive_task,
-            ended: None,
-            scrollback: Rc::new(RefCell::new(scrollback)),
-            scroll_carry: Cell::new(0.0),
-            pointer_capture: PointerCapture::default(),
-        }));
+        self.phase = Phase::Attached(HashMap::from([(
+            pane_id,
+            AttachedState {
+                model,
+                metrics,
+                row_cache,
+                cursor_fade,
+                client,
+                writer,
+                declared_size: Cell::new(declared_size),
+                last_bounds: Rc::new(Cell::new(None)),
+                _resize_subscription: resize_subscription,
+                _receive_task: receive_task,
+                ended: None,
+                scrollback: Rc::new(RefCell::new(scrollback)),
+                scroll_carry: Cell::new(0.0),
+                pointer_capture: PointerCapture::default(),
+            },
+        )]));
         cx.notify();
     }
 
@@ -305,7 +395,7 @@ impl AppWindow {
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
             ClientEvent::Update(update) => {
-                if let Phase::Attached(state) = &mut self.phase {
+                if let Some(state) = self.phase.attached_mut() {
                     state.model.borrow_mut().apply(update);
                     // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
                     // `oldest_row`/`alternate_screen` on every update - this is the one
@@ -343,7 +433,7 @@ impl AppWindow {
                 false
             }
             ClientEvent::Ended(reason) => {
-                if let Phase::Attached(state) = &mut self.phase {
+                if let Some(state) = self.phase.attached_mut() {
                     state.ended = Some(reason);
                     // Task 10's own fix, review round 3 (orchestrator's own
                     // decision): the pane ending while a button is held clears the held
@@ -385,7 +475,7 @@ impl AppWindow {
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
             ClientEvent::Page(result) => {
-                if let Phase::Attached(state) = &mut self.phase {
+                if let Some(state) = self.phase.attached_mut() {
                     match result {
                         Ok(page) => {
                             let visible_rows = visible_rows_for(state);
@@ -420,10 +510,9 @@ impl AppWindow {
     /// anything through it.
     #[must_use]
     pub fn last_applied_seq(&self) -> Option<u64> {
-        match &self.phase {
-            Phase::Attached(state) => Some(state.model.borrow().last_seq()),
-            Phase::Connecting | Phase::Disconnected(_) => None,
-        }
+        self.phase
+            .attached()
+            .map(|state| state.model.borrow().last_seq())
     }
 
     /// Whether this window's own `Scrollback` currently has a `pane.page` request
@@ -437,10 +526,9 @@ impl AppWindow {
     /// unlike ordinary pane output.
     #[must_use]
     pub fn scrollback_request_in_flight(&self) -> Option<bool> {
-        match &self.phase {
-            Phase::Attached(state) => Some(state.scrollback.borrow().is_request_in_flight()),
-            Phase::Connecting | Phase::Disconnected(_) => None,
-        }
+        self.phase
+            .attached()
+            .map(|state| state.scrollback.borrow().is_request_in_flight())
     }
 
     /// The pixel point at the top-left of grid cell `(column, row)`, in this window's own
@@ -456,9 +544,7 @@ impl AppWindow {
     /// no setter, no way for a caller to change anything through it.
     #[must_use]
     pub fn pixel_for_cell(&self, column: u16, row: u16) -> Option<Point<Pixels>> {
-        let Phase::Attached(state) = &self.phase else {
-            return None;
-        };
+        let state = self.phase.attached()?;
         let bounds = state.last_bounds.get()?;
         Some(gpui::point(
             bounds.origin.x + state.metrics.cell_width * f32::from(column),
@@ -478,7 +564,7 @@ impl AppWindow {
     fn teardown(&mut self) {
         startup::interrupt(&self.startup_shutdown);
         drop(self.startup_thread.take());
-        if let Phase::Attached(state) = &mut self.phase {
+        if let Some(state) = self.phase.attached_mut() {
             state.client.stop();
             state.writer.stop();
         }
@@ -490,7 +576,7 @@ impl AppWindow {
     /// a `Subscription` only once attached (`apply_startup_result`), so this is reachable
     /// only while `Phase::Attached` anyway; the `let else` is defensive, not expected.
     fn on_resize(&mut self, window: &mut Window) {
-        let Phase::Attached(state) = &mut self.phase else {
+        let Some(state) = self.phase.attached_mut() else {
             return;
         };
         // No point declaring a size nothing will ever read again
@@ -501,9 +587,17 @@ impl AppWindow {
             return;
         }
         let viewport = window.viewport_size();
+        // The same one function, and the same two composed insets, `apply_startup_result`
+        // and the paint closure both use (`terminal_element.rs`; `padding-the-design-
+        // draws.R2`), never the raw viewport.
+        let padded = size::padded_bounds(
+            Bounds::new(gpui::point(px(0.0), px(0.0)), viewport),
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_HORIZONTAL,
+            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_VERTICAL,
+        );
         let computed = size::grid_size(
-            f32::from(viewport.width),
-            f32::from(viewport.height),
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
             f32::from(state.metrics.cell_width),
             f32::from(state.metrics.line_height),
         );
@@ -531,7 +625,7 @@ impl AppWindow {
     /// disarm` is what actually guarantees nothing reaches the wire either way; this is
     /// for clarity, not load-bearing on its own.
     fn send_bytes(&mut self, bytes: Vec<u8>) {
-        if let Phase::Attached(state) = &mut self.phase
+        if let Some(state) = self.phase.attached_mut()
             && state.ended.is_none()
         {
             // R3: "typing a key ... returns the view to the live screen first" - every
@@ -554,7 +648,7 @@ impl AppWindow {
         // only the ones `key_to_bytes` maps to something; `cx.notify()` is what actually
         // paints the whole cursor this frame rather than waiting for whatever the key
         // itself does next (a server round trip, or nothing at all for an unbound key).
-        if let Phase::Attached(state) = &self.phase
+        if let Some(state) = self.phase.attached()
             && state.ended.is_none()
         {
             state.cursor_fade.borrow_mut().show_whole();
@@ -571,7 +665,7 @@ impl AppWindow {
             // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
             // `Writer::disarm` already makes the send itself a no-op; there is simply
             // nothing left to paste into.
-            if let Phase::Attached(state) = &mut self.phase
+            if let Some(state) = self.phase.attached_mut()
                 && state.ended.is_none()
             {
                 // R3: "... or pasting returns the view to the live screen first" -
@@ -589,7 +683,7 @@ impl AppWindow {
             cx.stop_propagation();
             return;
         }
-        let bytes = if let Phase::Attached(state) = &self.phase {
+        let bytes = if let Some(state) = self.phase.attached() {
             key_bytes_for_model(
                 &state.model.borrow(),
                 &keystroke.key,
@@ -618,7 +712,7 @@ impl AppWindow {
     /// decision is a plain function, given the event's own fields and a little carried
     /// state; this method only reads them off `self`/`state` and calls them.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Phase::Attached(state) = &mut self.phase else {
+        let Some(state) = self.phase.attached_mut() else {
             return;
         };
         let (mode, alternate_screen, top_row, oldest_row) = {
@@ -703,7 +797,7 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Phase::Attached(state) = &mut self.phase else {
+        let Some(state) = self.phase.attached_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -777,7 +871,7 @@ impl AppWindow {
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
     pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
-        let Phase::Attached(state) = &mut self.phase else {
+        let Some(state) = self.phase.attached_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -824,7 +918,7 @@ impl AppWindow {
     /// where the press itself landed. Never stops propagation, the same reason
     /// `on_mouse_up` does not.
     pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
-        let Phase::Attached(state) = &mut self.phase else {
+        let Some(state) = self.phase.attached_mut() else {
             return;
         };
         if state.ended.is_some() || !state.pointer_capture.is_held() {
@@ -1379,7 +1473,7 @@ impl EntityInputHandler for AppWindow {
         let bytes = self.ime.commit(text);
         // TASK-1.127, AC#2: a committed IME composition is a key press too - the same
         // whole-cursor, restarted-cycle treatment `on_key_down`'s own raw key path gets.
-        if let Phase::Attached(state) = &self.phase
+        if let Some(state) = self.phase.attached()
             && state.ended.is_none()
         {
             state.cursor_fade.borrow_mut().show_whole();
@@ -1412,9 +1506,7 @@ impl EntityInputHandler for AppWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let Phase::Attached(state) = &self.phase else {
-            return None;
-        };
+        let state = self.phase.attached()?;
         let bounds = state.last_bounds.get()?;
         let cursor = state.model.borrow().cursor();
         let metrics = &state.metrics;
@@ -1459,7 +1551,7 @@ impl Render for AppWindow {
         // the_release_at_most_once` proves the pure half of this directly), so a second
         // render while the window stays inactive finds nothing held and this is a no-op -
         // cheap on every ordinary render either way.
-        if let Phase::Attached(state) = &mut self.phase
+        if let Some(state) = self.phase.attached_mut()
             && !window.is_window_active()
             && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
         {
@@ -1471,51 +1563,89 @@ impl Render for AppWindow {
             Phase::Disconnected(message) => {
                 placeholder(&theme, &format!("disconnected: {message}"))
             }
-            Phase::Attached(state) => {
-                let terminal_theme = match theme.appearance() {
-                    Appearance::Dark => foundations::steg_dark(theme.session()),
-                    Appearance::Light => foundations::steg_light(theme.session()),
-                };
-                // The unfocused (and program-requested `BlockHollow`) cursor's outline
-                // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
-                // outline otherwise"), read from this same `theme` - built once, above, for
-                // this frame's `self.appearance` - so the session colour `terminal_theme`
-                // carries and this outline colour can never disagree with each other.
-                let unfocused_outline_colour = theme.text_secondary();
-                // TASK-1.129: when `ended` is `None` (the ordinary case, for the whole
-                // of this attachment's life until its pane ends, if ever), this branch
-                // is unchanged from before this task - same chain, same arguments, no
-                // wrapping flex container - on purpose: an advisor review of this
-                // task's own plan named the risk of a flex-column wrapper shrinking the
-                // terminal by a row's worth of space on *every* window, ended or not,
-                // which neither this task's own tests nor a live run it is not allowed
-                // to perform would catch.
-                if let Some(reason) = state.ended {
-                    // Task 10's own addition: `.on_mouse_down` takes one `gpui::
-                    // MouseButton` per fluent registration, with no "any button" form of
-                    // its own (confirmed directly against the pinned `gpui` source,
-                    // `elements/div.rs`'s own `InteractiveElement` trait) - `on_any_mouse_
-                    // down` exists only on `Interactivity` itself (R5 names "a click", not
-                    // "a left click"), reached here via `.interactivity()` on an
-                    // otherwise-fluent chain, the same `mut` binding `InteractiveElement::
-                    // interactivity`'s own doc expects. The press is the one gesture still
-                    // registered on this element at all - the drag and the release that
-                    // may follow it are window-level listeners instead, registered fresh
-                    // every paint from inside `terminal_element::terminal`'s own canvas
-                    // (that function's own doc, this task's own review round 3, the
-                    // second Important finding's own fix).
-                    let mut container = div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .track_focus(&self.focus_handle)
-                        .on_key_down(cx.listener(Self::on_key_down))
-                        .on_scroll(cx.listener(Self::on_scroll));
-                    container
-                        .interactivity()
-                        .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                    container
-                        .child(div().flex_1().child(terminal_element::terminal(
+            // This task's own restructuring: `map` still holds exactly one entry
+            // throughout this task's whole life (`Phase::Attached`'s own doc) - `the_one_
+            // entry` reaches it the same way every other call site now does, and the
+            // `None` arm is an honest, never-taken-in-practice fallback rather than a
+            // panic, since a task whose whole point is "nothing behaves differently"
+            // should not newly make a frame's own render a panic site, even one this
+            // task's own invariant never actually reaches.
+            Phase::Attached(map) => match the_one_entry(map) {
+                None => placeholder(&theme, "connecting…"),
+                Some(state) => {
+                    let terminal_theme = match theme.appearance() {
+                        Appearance::Dark => foundations::steg_dark(theme.session()),
+                        Appearance::Light => foundations::steg_light(theme.session()),
+                    };
+                    // The unfocused (and program-requested `BlockHollow`) cursor's outline
+                    // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
+                    // outline otherwise"), read from this same `theme` - built once, above, for
+                    // this frame's `self.appearance` - so the session colour `terminal_theme`
+                    // carries and this outline colour can never disagree with each other.
+                    let unfocused_outline_colour = theme.text_secondary();
+                    // TASK-1.129: when `ended` is `None` (the ordinary case, for the whole
+                    // of this attachment's life until its pane ends, if ever), this branch
+                    // is unchanged from before this task - same chain, same arguments, no
+                    // wrapping flex container - on purpose: an advisor review of this
+                    // task's own plan named the risk of a flex-column wrapper shrinking the
+                    // terminal by a row's worth of space on *every* window, ended or not,
+                    // which neither this task's own tests nor a live run it is not allowed
+                    // to perform would catch.
+                    if let Some(reason) = state.ended {
+                        // Task 10's own addition: `.on_mouse_down` takes one `gpui::
+                        // MouseButton` per fluent registration, with no "any button" form of
+                        // its own (confirmed directly against the pinned `gpui` source,
+                        // `elements/div.rs`'s own `InteractiveElement` trait) - `on_any_mouse_
+                        // down` exists only on `Interactivity` itself (R5 names "a click", not
+                        // "a left click"), reached here via `.interactivity()` on an
+                        // otherwise-fluent chain, the same `mut` binding `InteractiveElement::
+                        // interactivity`'s own doc expects. The press is the one gesture still
+                        // registered on this element at all - the drag and the release that
+                        // may follow it are window-level listeners instead, registered fresh
+                        // every paint from inside `terminal_element::terminal`'s own canvas
+                        // (that function's own doc, this task's own review round 3, the
+                        // second Important finding's own fix).
+                        let mut container = div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .track_focus(&self.focus_handle)
+                            .on_key_down(cx.listener(Self::on_key_down))
+                            .on_scroll(cx.listener(Self::on_scroll));
+                        container
+                            .interactivity()
+                            .on_any_mouse_down(cx.listener(Self::on_mouse_down));
+                        container
+                            .child(div().flex_1().child(terminal_element::terminal(
+                                Rc::clone(&state.model),
+                                Rc::clone(&state.scrollback),
+                                state.metrics.clone(),
+                                terminal_theme,
+                                unfocused_outline_colour,
+                                Rc::clone(&state.row_cache),
+                                self.focus_handle.clone(),
+                                cx.entity(),
+                                Rc::clone(&state.last_bounds),
+                                Rc::clone(&state.cursor_fade),
+                                state.ended.is_some(),
+                            )))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .bg(theme.surface_ground())
+                                    .text_color(theme.text())
+                                    .child(describe_end(reason)),
+                            )
+                    } else {
+                        let mut container = div()
+                            .size_full()
+                            .track_focus(&self.focus_handle)
+                            .on_key_down(cx.listener(Self::on_key_down))
+                            .on_scroll(cx.listener(Self::on_scroll));
+                        container
+                            .interactivity()
+                            .on_any_mouse_down(cx.listener(Self::on_mouse_down));
+                        container.child(terminal_element::terminal(
                             Rc::clone(&state.model),
                             Rc::clone(&state.scrollback),
                             state.metrics.clone(),
@@ -1527,38 +1657,10 @@ impl Render for AppWindow {
                             Rc::clone(&state.last_bounds),
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
-                        )))
-                        .child(
-                            div()
-                                .flex_none()
-                                .bg(theme.surface_ground())
-                                .text_color(theme.text())
-                                .child(describe_end(reason)),
-                        )
-                } else {
-                    let mut container = div()
-                        .size_full()
-                        .track_focus(&self.focus_handle)
-                        .on_key_down(cx.listener(Self::on_key_down))
-                        .on_scroll(cx.listener(Self::on_scroll));
-                    container
-                        .interactivity()
-                        .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                    container.child(terminal_element::terminal(
-                        Rc::clone(&state.model),
-                        Rc::clone(&state.scrollback),
-                        state.metrics.clone(),
-                        terminal_theme,
-                        unfocused_outline_colour,
-                        Rc::clone(&state.row_cache),
-                        self.focus_handle.clone(),
-                        cx.entity(),
-                        Rc::clone(&state.last_bounds),
-                        Rc::clone(&state.cursor_fade),
-                        state.ended.is_some(),
-                    ))
+                        ))
+                    }
                 }
-            }
+            },
         }
     }
 }
@@ -1617,6 +1719,82 @@ pub fn run() {
         }
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod the_one_entry_tests {
+    use std::collections::HashMap;
+
+    use super::{the_one_entry, the_one_entry_mut};
+
+    /// The "not attached yet" case, and the case a pane ending or the server going away
+    /// leave the window in today (`Phase::Disconnected` replaces the whole phase rather
+    /// than emptying this map, and nothing in this task ever removes an entry from it) -
+    /// an empty map has nothing to find, by either borrow.
+    #[test]
+    fn an_empty_map_has_no_entry() {
+        let map: HashMap<u32, &str> = HashMap::new();
+        assert_eq!(the_one_entry(&map), None);
+
+        let mut map: HashMap<u32, &str> = HashMap::new();
+        assert_eq!(the_one_entry_mut(&mut map), None);
+    }
+
+    /// The one-pane invariant this task keeps (task.md: "still holding exactly one
+    /// pane"): once attached (`apply_startup_result`'s own insert), the one entry is
+    /// found regardless of which key it was inserted under - this task's whole point is
+    /// that no call site needs to know the key to reach it.
+    #[test]
+    fn a_map_with_one_entry_finds_it_by_either_borrow() {
+        let mut map = HashMap::new();
+        map.insert(7_u32, "pane");
+
+        assert_eq!(the_one_entry(&map), Some(&"pane"));
+        assert_eq!(the_one_entry_mut(&mut map), Some(&mut "pane"));
+    }
+
+    /// The collection's own ordinary lookup-by-id rule still holds underneath this
+    /// task's own "there is only one, so find it without the key" shortcut - the next
+    /// task to actually hold more than one pane relies on `HashMap::get` finding the
+    /// right one by its own id, not on anything this task adds.
+    #[test]
+    fn the_map_also_finds_an_entry_by_its_own_key() {
+        let mut map = HashMap::new();
+        map.insert(steg_sdk::PaneId::from_raw(7), "pane");
+
+        assert_eq!(map.get(&steg_sdk::PaneId::from_raw(7)), Some(&"pane"));
+        assert_eq!(map.get(&steg_sdk::PaneId::from_raw(8)), None);
+    }
+
+    /// Detaching a pane (removing its entry from this map) is `a-window-to-work-in/03`'s
+    /// own mechanism, not built here - nothing in this task ever calls `HashMap::remove`
+    /// on this collection. This only proves the shape such a removal would leave behind:
+    /// once the one entry is gone, by whatever means, there is nothing left to find -
+    /// the same answer an empty map gives before the first attach.
+    #[test]
+    fn removing_the_one_entry_returns_to_no_entry_at_all() {
+        let mut map = HashMap::new();
+        map.insert(7_u32, "pane");
+        map.remove(&7_u32);
+
+        assert_eq!(the_one_entry(&map), None);
+    }
+}
+
+#[cfg(test)]
+mod pane_id_from_target_tests {
+    use super::pane_id_from_target;
+
+    /// `startup::Attached::pane_target`'s own shape, `"{session}/{tab}/{pane}"` - the
+    /// last segment is the one this task reads, regardless of how many segments (or
+    /// slashes) come before it.
+    #[test]
+    fn parses_the_last_slash_separated_segment_as_the_pane_id() {
+        assert_eq!(
+            pane_id_from_target("00000001/00000002/0000002a"),
+            steg_sdk::PaneId::from_raw(0x2a)
+        );
+    }
 }
 
 #[cfg(test)]

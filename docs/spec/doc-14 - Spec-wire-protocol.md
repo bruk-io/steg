@@ -39,7 +39,7 @@ The tree snapshot, returned by one request and kept current by events:
 ```
 session  id, label, position, colour, current_tab
 tab      id, label, title, position, current_pane, layout, shown_status
-pane     id, label, title, cwd, program, exit_code, status
+pane     id, label, title, cwd, program, exit_code, status, name
 ```
 
 - **Focus is two fields:** a session's `current_tab` and a tab's `current_pane` (R85). Nothing

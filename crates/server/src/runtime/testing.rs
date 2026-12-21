@@ -11,12 +11,44 @@
 //! `crate::test_support` (a different, narrower helper: `run_bounded`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use steg_kernel::RandomIndex;
 use steg_sdk::Program;
 
 use super::{LoginShell, State};
 use crate::pane::PaneHandle;
+
+/// A deterministic [`RandomIndex`] double matching `steg_kernel::name::
+/// DefaultRandom`'s own `AtomicUsize`-counter shape - duplicated here
+/// rather than reused, since that fake is `#[cfg(test)]`-private to
+/// `steg-kernel` and cannot cross the crate boundary
+/// (`.claude/rules/testing-rust.md`: "a fake implementing the same
+/// trait... holding its state in plain fields").
+#[derive(Debug, Default)]
+struct TestRandom {
+    counter: AtomicUsize,
+}
+
+impl RandomIndex for TestRandom {
+    fn below(&self, n: usize) -> usize {
+        self.counter.fetch_add(1, Ordering::Relaxed) % n
+    }
+}
+
+/// A fresh [`RandomIndex`] double for a test's own `Runtime::new` call -
+/// a function, not a shared `static`, so one test's own counter never
+/// starts somewhere other than zero because another test (running
+/// concurrently, under `cargo test`'s default parallelism) already
+/// advanced a shared instance; each `Runtime` built this way gets a
+/// counter starting at zero, the same deterministic sequence
+/// `steg_kernel`'s own `Tree::new()` already gives every one of its
+/// existing, untouched call sites.
+pub(super) fn test_random() -> Arc<dyn RandomIndex> {
+    Arc::new(TestRandom::default())
+}
 
 /// A working `PATH` is required (TASK-1.87): `RealLauncher::spawn`'s
 /// own `.env_clear()` means a `LaunchSpec.env` with no `PATH` at all

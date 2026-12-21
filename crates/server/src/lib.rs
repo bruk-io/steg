@@ -32,6 +32,7 @@ mod pane;
 mod paths;
 mod program_param;
 mod pty;
+mod random;
 mod runtime;
 mod signal;
 #[cfg(test)]

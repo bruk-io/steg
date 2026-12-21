@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use steg_kernel::{Moment, Settings, Tree};
+use steg_kernel::{Moment, RandomIndex, Settings, Tree};
 use steg_sdk::{ClientId, Description, PaneId, Request, Response};
 
 use crate::connection::ConnectionEvent;
@@ -193,6 +193,12 @@ impl Runtime {
     /// pane's own polite signal before escalating (§3) - injected, not
     /// read from anywhere, so a caller choosing to construct a `Runtime`
     /// decides it explicitly (`FORCE_GRACE_DEFAULT` for production).
+    /// `random` is where a generated pane name's entropy comes from
+    /// (doc-15 R4/R128): built into `State.tree` through
+    /// [`Tree::new_with_random`] rather than `Tree::new`'s own
+    /// deterministic default, so this `Runtime`'s own tree actually
+    /// varies in production (`ServerConfig`'s own `random` field defaults
+    /// to `crate::random::RealRandom`).
     ///
     /// # Panics
     ///
@@ -206,10 +212,11 @@ impl Runtime {
         login: LoginShell,
         force_grace: Duration,
         attach_tick: Duration,
+        random: Arc<dyn RandomIndex>,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(State {
-            tree: Tree::new(),
+            tree: Tree::new_with_random(random),
             panes: HashMap::new(),
             settings: Settings::new(),
             clock_origin: Instant::now(),
@@ -354,7 +361,7 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::Runtime;
-    use super::testing::{TEST_GRACE, TEST_TICK, login};
+    use super::testing::{TEST_GRACE, TEST_TICK, login, test_random};
     use crate::pty::RealLauncher;
     use crate::test_support::run_bounded;
 
@@ -374,6 +381,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
 
         let state_handle = std::sync::Arc::clone(&runtime.state);
@@ -422,6 +430,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = crate::dispatch::Context::none();

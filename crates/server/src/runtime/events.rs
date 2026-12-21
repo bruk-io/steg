@@ -344,7 +344,7 @@ mod tests {
     use crate::pty::RealLauncher;
     use crate::runtime::close::force_end;
     use crate::runtime::testing::{
-        TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, test_base_env, test_state,
+        TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, test_base_env, test_random, test_state,
     };
     use crate::runtime::{Filter, LoginShell, Runtime, Subscriber};
     use crate::test_support::run_bounded;
@@ -975,6 +975,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (_, tab_id, pane) = start_real_pane(
             &runtime,
@@ -1008,6 +1009,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (_, _, pane) = start_real_pane(
             &runtime,
@@ -1032,6 +1034,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (_, _, pane) = start_real_pane(
             &runtime,
@@ -1065,6 +1068,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (_, _, pane) = start_real_pane(
             &runtime,
@@ -1117,6 +1121,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (session_id, _, pane) = start_real_pane(
             &runtime,
@@ -1228,6 +1233,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
 
         let script = "printf '\\033]133;C\\007'; sleep 0.3; printf '\\033]133;D;3\\007'; \
@@ -1325,6 +1331,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (session, tab_id, pane) = start_real_pane(
             &runtime,
@@ -1369,6 +1376,7 @@ mod tests {
             login_for_marks(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let (session, tab_id, pane) = start_real_pane(
             &runtime,

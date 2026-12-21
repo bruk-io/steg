@@ -379,6 +379,7 @@ pub fn run(
         config.login.clone(),
         config.force_grace,
         config.attach_tick,
+        config.random.clone(),
     );
 
     // Unconditionally, unlike the idle wiring just below (TASK-1.88): a
@@ -769,6 +770,28 @@ mod tests {
         assert!(connections.is_empty());
     }
 
+    /// A deterministic `steg_kernel::RandomIndex` double, local to this
+    /// one test: this module is a crate-root sibling of `runtime`, so it
+    /// cannot reach `runtime::testing::test_random` (`pub(super)`-scoped
+    /// to `crate::runtime`) - `connection.rs`'s own test module carries
+    /// an identical copy for the same reason.
+    fn test_random() -> std::sync::Arc<dyn steg_kernel::RandomIndex> {
+        #[derive(Debug, Default)]
+        struct TestRandom {
+            counter: std::sync::atomic::AtomicUsize,
+        }
+
+        impl steg_kernel::RandomIndex for TestRandom {
+            fn below(&self, n: usize) -> usize {
+                self.counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % n
+            }
+        }
+
+        std::sync::Arc::new(TestRandom::default())
+    }
+
     /// TASK-1.86 (idle stop): the structural proof that an explicit start
     /// (`idle_timeout: None`) never idle-stops, because it never even
     /// builds the thread that could - not a timing-bounded test, which
@@ -783,6 +806,7 @@ mod tests {
             crate::runtime::LoginShell::default(),
             Duration::from_millis(1),
             Duration::from_millis(1),
+            test_random(),
         );
         let stop = super::Stopper::new();
 

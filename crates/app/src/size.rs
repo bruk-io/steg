@@ -2,7 +2,13 @@
 //! flooding `tab.declare-size` calls (TASK-1.121 plan, section 4). Pure state and functions -
 //! no `gpui::Window`, no socket. Dimensions are plain pixel values (`f32`, matching
 //! `gpui::Pixels`'s own representation, `geometry.rs:2573`); the real call site converts via
-//! `f32::from(pixels)`.
+//! `f32::from(pixels)`. One exception: [`padded_bounds`] takes and returns a real
+//! `gpui::Bounds<gpui::Pixels>` rather than plain floats, because it is the one function
+//! every caller that needs the padded rectangle - painting, both places that declare the
+//! grid's own size, and every pixel-to-cell conversion - builds it through, so the origin is
+//! shifted and the size is inset by the exact same arithmetic everywhere rather than by code
+//! written twice that could drift apart (`padding-the-design-draws.R1`/`.R2`). It is built
+//! directly from [`inset`], kept here beside it for that reason.
 
 /// A terminal's size in whole cells. Never zero in either dimension - `grid_size`'s own
 /// floor is what guarantees that, upstream of the server's own refusal of a zero size
@@ -37,6 +43,36 @@ pub(crate) fn grid_size(width: f32, height: f32, cell_width: f32, line_height: f
         columns: (width / cell_width).floor().max(1.0) as u16,
         rows: (height / line_height).floor().max(1.0) as u16,
     }
+}
+
+/// Shrinks `dimension` by `padding` on each of its two sides, floored at zero rather than
+/// going negative for a window narrower or shorter than twice this one axis's own padding -
+/// `grid_size`'s own existing floor to one column and one row still applies on top of this,
+/// for the degenerate case where even one whole cell no longer fits.
+pub(crate) fn inset(dimension: f32, padding: f32) -> f32 {
+    (dimension - 2.0 * padding).max(0.0)
+}
+
+/// The one function every caller that needs the padded rectangle - painting, both places
+/// that declare the grid's own size, and every pixel-to-cell conversion - builds it through
+/// (module doc; `padding-the-design-draws.R1`/`.R2`), so the origin is shifted and the size
+/// is inset by the exact same arithmetic everywhere. `horizontal` and `vertical` are each
+/// that axis's own already-composed inset (today, `pane.gap` plus that axis's own content
+/// padding - `terminal_element.rs`'s call sites), never assumed equal: the result's origin
+/// moves by exactly `horizontal` on `x` and `vertical` on `y`, and each dimension of its size
+/// is [`inset`] given that same axis's own padding.
+pub(crate) fn padded_bounds(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    horizontal: gpui::Pixels,
+    vertical: gpui::Pixels,
+) -> gpui::Bounds<gpui::Pixels> {
+    gpui::Bounds::new(
+        gpui::point(bounds.origin.x + horizontal, bounds.origin.y + vertical),
+        gpui::size(
+            gpui::px(inset(f32::from(bounds.size.width), f32::from(horizontal))),
+            gpui::px(inset(f32::from(bounds.size.height), f32::from(vertical))),
+        ),
+    )
 }
 
 /// One step of the resize coalescer: given the size last actually declared and a freshly
@@ -102,6 +138,45 @@ mod tests {
     #[should_panic(expected = "cell_width must be a positive, finite number")]
     fn a_zero_cell_width_is_a_caller_bug_not_a_zero_grid() {
         grid_size(800.0, 480.0, 0.0, 16.0);
+    }
+
+    // --- inset / padded_bounds (padding-the-design-draws.R1/.R2) -----------------
+
+    #[test]
+    fn inset_removes_padding_from_both_sides() {
+        // A cell 8px wide, 16px tall; a padding of 4px horizontally and 8px vertically -
+        // each exactly half a cell, so the *total* inset (both sides) crosses exactly one
+        // whole column and one whole row.
+        let raw = grid_size(800.0, 480.0, 8.0, 16.0);
+        let padded = grid_size(inset(800.0, 4.0), inset(480.0, 8.0), 8.0, 16.0);
+        assert_eq!(raw, size(100, 30));
+        assert_eq!(padded, size(99, 29));
+    }
+
+    #[test]
+    fn inset_floors_at_zero_rather_than_going_negative() {
+        // Narrower, and shorter, than twice that axis's own padding - would go negative
+        // (10.0 - 2.0 * 20.0 = -30.0) without the floor.
+        assert_eq!(inset(10.0, 20.0), 0.0);
+        assert_eq!(inset(5.0, 10.0), 0.0);
+    }
+
+    #[test]
+    fn padded_bounds_shifts_the_origin_and_insets_the_size_together() {
+        let bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(50.0), gpui::px(30.0)),
+            gpui::size(gpui::px(800.0), gpui::px(480.0)),
+        );
+        // Deliberately unequal insets - proves the function never assumes the two axes
+        // agree, which a test built from equal insets could not (module doc).
+        let result = padded_bounds(bounds, gpui::px(14.0), gpui::px(8.0));
+        assert_eq!(
+            result,
+            gpui::Bounds::new(
+                gpui::point(gpui::px(64.0), gpui::px(38.0)),
+                gpui::size(gpui::px(inset(800.0, 14.0)), gpui::px(inset(480.0, 8.0)),),
+            )
+        );
     }
 
     #[test]

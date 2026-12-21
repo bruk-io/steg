@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steg_sdk::{Description, ErrorCode, PaneId, Request, Response, SessionId, TabId, description};
-use steg_server::{Context, LoginShell, RealLauncher, Runtime};
+use steg_server::{Context, LoginShell, RealLauncher, Runtime, ServerConfig};
 
 /// How long any one real-pty test waits before failing with a message
 /// instead of hanging a job on a misbehaving child (the same bound
@@ -51,6 +51,33 @@ fn join_bounded<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send +
 /// this file's own tests attach to a pane.
 const TEST_TICK: Duration = Duration::from_millis(1);
 
+/// A deterministic `steg_kernel::RandomIndex` double, local to this file:
+/// an integration test under `tests/` is its own compilation unit with
+/// no access to `crate::runtime::testing` (`steg-server`'s own private,
+/// `pub(super)`-scoped module) - `steg_kernel` itself is reachable here
+/// only because it is already a regular dependency of `steg-server`
+/// (Cargo makes a package's own dependencies available to its
+/// integration tests too). A function, not a shared value, so one
+/// test's own counter never starts somewhere other than zero because
+/// another test running concurrently already advanced a shared
+/// instance.
+fn test_random() -> Arc<dyn steg_kernel::RandomIndex> {
+    #[derive(Debug, Default)]
+    struct TestRandom {
+        counter: std::sync::atomic::AtomicUsize,
+    }
+
+    impl steg_kernel::RandomIndex for TestRandom {
+        fn below(&self, n: usize) -> usize {
+            self.counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % n
+        }
+    }
+
+    Arc::new(TestRandom::default())
+}
+
 /// A working `PATH` is required (TASK-1.87): `RealLauncher::spawn`'s own
 /// `.env_clear()` means a `base_env` with none cannot resolve a relative
 /// program name like `"sh"` - this test file's own ambient `PATH` is
@@ -71,16 +98,27 @@ fn login_for_force_tests() -> LoginShell {
     }
 }
 
-fn runtime() -> (Runtime, Description) {
+/// Shared by every test in this file that doesn't care which source of
+/// entropy its `Runtime` mints a generated name from - `runtime()`'s own
+/// fixed, deterministic double for everything above; the production
+/// default (`ServerConfig::default().random`, built from `RealRandom`)
+/// for the two tests at the bottom of this file that are specifically
+/// about that source.
+fn runtime_with_random(random: Arc<dyn steg_kernel::RandomIndex>) -> (Runtime, Description) {
     (
         Runtime::new(
             Arc::new(RealLauncher::default()),
             login_for_force_tests(),
             TEST_GRACE,
             TEST_TICK,
+            random,
         ),
         description(),
     )
+}
+
+fn runtime() -> (Runtime, Description) {
+    runtime_with_random(test_random())
 }
 
 /// No real session exists yet, so there is nothing to default to -
@@ -323,6 +361,7 @@ fn a_panes_pty_that_cannot_be_opened_after_every_attempt_fails_cleanly_and_leave
         login_for_force_tests(),
         TEST_GRACE,
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let before = counts(&runtime, &api);
@@ -748,6 +787,7 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             login.clone(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let api = description();
         let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
@@ -771,6 +811,7 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             login.clone(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let api = description();
         let (_session_id, _tab_id, context) = session_with_a_foreground_job(&runtime, &api);
@@ -808,6 +849,7 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             login.clone(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let api = description();
         let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
@@ -1269,6 +1311,7 @@ fn a_flooding_program_that_exits_by_itself_mid_grace_completes_promptly_as_a_reg
         login_for_force_tests(),
         grace,
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     // Floods a real backlog (20,000 lines through the pty, not a file -
@@ -1340,6 +1383,7 @@ fn tab_close_with_force_ends_every_program_in_scope_within_one_grace_window() {
         login_for_force_tests(),
         grace,
         TEST_TICK,
+        test_random(),
     );
     let api = description();
 
@@ -1596,6 +1640,7 @@ fn a_pane_being_forced_is_unreachable_by_another_request_meanwhile() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1677,6 +1722,7 @@ fn a_pane_being_forced_is_unreachable_by_every_method_that_can_name_it() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1766,6 +1812,7 @@ fn a_tab_being_forced_is_unreachable_by_every_method_that_can_name_it() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1844,6 +1891,7 @@ fn a_session_being_forced_is_unreachable_by_every_method_that_can_name_it() {
         login_for_force_tests(),
         Duration::from_secs(5),
         TEST_TICK,
+        test_random(),
     );
     let api = description();
     let (session_id, tab_id, pid) = session_with_a_pane_reporting_its_pid(
@@ -1938,6 +1986,7 @@ fn a_force_racing_another_force_on_the_same_pane_never_double_acts() {
         login_for_force_tests(),
         Duration::from_secs(2),
         TEST_TICK,
+        test_random(),
     );
     let (session_id, tab_id, pid) =
         session_with_a_pane_reporting_its_pid(&runtime, &description(), "sleep 1000");
@@ -2279,4 +2328,132 @@ fn a_nonexistent_cwd_through_api_call_leaves_nothing_behind() {
 
     assert_eq!(error.code, ErrorCode::ProgramFailed);
     assert_eq!(counts(&runtime, &api), before);
+}
+
+// --- Real randomness (names-for-panes-nobody-named, step 3): the
+// production source actually varies between runtimes, and the fixed
+// test source stays deterministic ------------------------------------------
+
+/// Builds one session (its own first pane already minted a generated
+/// name) and splits that same first pane seven more times - eight panes
+/// total, all in the one tab a fresh session always has (R94) - then
+/// reads every one of their `name` fields back through `pane.list`, the
+/// wire's own reply (doc-16 R101: a test at this level sees only what a
+/// real connection would), in `pane.list`'s own left-to-right order
+/// (R112), which is stable for a layout built the same way every time.
+/// Splitting the *same* pane each time (its real id, captured once, not
+/// the shifting position `"1"`) rather than splitting whatever the
+/// previous split left current avoids depending on which pane a split
+/// leaves focused. No client ever declares a size for this tab, so
+/// `Tab::would_violate_floor_inserting` never triggers `SplitTooSmall`
+/// (`crates/kernel/src/tab.rs`: "`false` (never violates) if `self.size`
+/// is `None`") - safe to split eight ways with no sizing of its own.
+fn eight_generated_names(runtime: &Runtime, api: &Description) -> Vec<String> {
+    let session = ok(runtime.handle(api, &no_context(), &request("session.new", vec![])));
+    let session_id: SessionId = id_of(&session).parse().unwrap();
+    let shown = ok(runtime.handle(
+        api,
+        &no_context(),
+        &request("session.show", vec![("target", json!(id_of(&session)))]),
+    ));
+    let tab_id: TabId = shown["current_tab"].as_str().unwrap().parse().unwrap();
+    let context = Context {
+        default_session: Some(session_id),
+        default_tab: Some(tab_id),
+        default_pane: Some(PaneId::from_raw(0)),
+    };
+
+    let first_pane = ok(runtime.handle(
+        api,
+        &context,
+        &request("pane.list", vec![("target", json!(tab_id.to_string()))]),
+    ));
+    let first_pane_id = id_of(&first_pane.as_array().unwrap()[0]);
+
+    for _ in 0..7 {
+        ok(runtime.handle(
+            api,
+            &context,
+            &request(
+                "pane.split",
+                vec![
+                    ("target", json!(first_pane_id)),
+                    ("direction", json!("right")),
+                ],
+            ),
+        ));
+    }
+
+    let list = ok(runtime.handle(
+        api,
+        &context,
+        &request("pane.list", vec![("target", json!(tab_id.to_string()))]),
+    ));
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// R4 (`names-for-panes-nobody-named`), proved at the level this task
+/// adds: two `Runtime`s, each built with `ServerConfig::default()`'s own
+/// `random` field (`RealRandom`, the production source this task wires
+/// in - never a fake here, since a fake is exactly what would make this
+/// pass for the wrong reason), mint two different eight-name sequences.
+///
+/// **Odds of a false failure, stated plainly:** each pane's generated
+/// name is one of 10,000 pairs (100 adjectives x 100 nouns,
+/// `crates/kernel/src/name.rs`); comparing the two *whole* eight-name
+/// sequences (not one name at a time) means a false failure needs all
+/// eight of one runtime's own names to coincide with all eight of the
+/// other's, in the same order - at most (1/10,000)^8, several orders of
+/// magnitude below anything this suite's own flaky-under-load tolerance
+/// has ever needed to accept. (The true odds are smaller still: a mint's
+/// own retry-on-collision within one run correlates its later picks with
+/// its earlier ones, which only makes an accidental cross-run match
+/// rarer, never more likely.)
+///
+/// Negative control (recorded on the pull request): with
+/// `RealRandom::below` scratch-edited to always return `0` (the real
+/// entropy removed, the counter and the per-instance seed both
+/// ignored), this test fails - both runtimes mint the identical
+/// deterministic sequence. Restored, it passes.
+#[test]
+fn two_runtimes_built_with_the_production_random_source_mint_different_name_sequences() {
+    let (runtime_a, api_a) = runtime_with_random(ServerConfig::default().random);
+    let (runtime_b, api_b) = runtime_with_random(ServerConfig::default().random);
+
+    let names_a = eight_generated_names(&runtime_a, &api_a);
+    let names_b = eight_generated_names(&runtime_b, &api_b);
+
+    assert_eq!(names_a.len(), 8);
+    assert_eq!(names_b.len(), 8);
+    assert_ne!(
+        names_a, names_b,
+        "two independently-seeded RealRandom sources minted the same eight-name sequence"
+    );
+}
+
+/// The complement of the test above, proving this suite's own
+/// determinism rather than assuming it: two `Runtime`s, each built with
+/// a *fresh* `test_random()` double (the fixed source every other test
+/// in this file already relies on), mint the *same* eight-name
+/// sequence - a fresh double per construction starts its counter at
+/// zero every time (`test_random`'s own doc), so nothing about which
+/// other tests ran first or concurrently can change what either of
+/// these two runtimes mints.
+#[test]
+fn two_runtimes_built_with_the_fixed_test_source_mint_the_same_name_sequence() {
+    let (runtime_a, api_a) = runtime_with_random(test_random());
+    let (runtime_b, api_b) = runtime_with_random(test_random());
+
+    let names_a = eight_generated_names(&runtime_a, &api_a);
+    let names_b = eight_generated_names(&runtime_b, &api_b);
+
+    assert_eq!(names_a.len(), 8);
+    assert_eq!(
+        names_a, names_b,
+        "the fixed test double must mint the identical sequence every construction"
+    );
 }

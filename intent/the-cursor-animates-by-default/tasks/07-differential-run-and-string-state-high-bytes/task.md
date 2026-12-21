@@ -528,9 +528,10 @@ its `_large` sibling), must fail on each.
   tokens (item 1.c) exist: either, drawn from a `NoRequest` or `Steady` start, dispatches mode 12
   in the engine and must do so in the watcher too; a too-tight cap abandons the sequence instead,
   producing a miss (`Blinking` expected, `NoRequest` or stale `Steady` produced) item 5's table
-  catches from a `Steady` start, and the coverage floor (item 4) makes a pure miss from a
-  `NoRequest` start visible too, since it would depress the "ends on `Blinking`" share below its
-  own floor.
+  catches from a `Steady` start; a pure miss from a `NoRequest` start may also show up as a
+  depressed "ends on `Blinking`" share against the coverage floor (item 4), depending on where the
+  measured floor actually lands once this is built - the `Steady`-start half above is sound and
+  sufficient on its own regardless.
 - **Task 02's own fallback-guesses-`Steady` bug** (`Unrecognised => Some(Steady)` in `into_fact`).
   Reachable once a stream is prefixed into `Blinking` and its random tail later reaches an
   `Unrecognised` CSI (any malformed shape among item 1's own tokens, or the existing single-byte

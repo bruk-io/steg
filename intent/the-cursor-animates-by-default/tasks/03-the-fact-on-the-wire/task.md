@@ -111,8 +111,7 @@ reaches the wire before anything in painting (task 04) reads it, never after.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch, and both are
   posted on the pull request, along with the pull request's own verified push.
 
-## Amended 2026-12-21: the field is defaulted, not bare, following a rule added after this
-## task's own text was written
+## Amended 2026-12-21: the field is defaulted, not bare, following a rule added after this task's own text was written
 
 This task's text, above, asks for `Cursor::blink_request` as a plain, always-present field, with
 no fallback - written 2026-12-20 (`git log`, `intent/the-cursor-animates-by-default/tasks/

@@ -474,7 +474,7 @@ mod tests {
     use super::{PAGE_REPLY_BUDGET, Runtime, trim_page_to_budget};
     use crate::pty::RealLauncher;
     use crate::runtime::testing::{
-        TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, login, test_base_env,
+        TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, login, test_base_env, test_random,
     };
 
     // --- `trim_page_to_budget` (the re-review's own finding) -------------
@@ -726,6 +726,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();
@@ -1073,6 +1074,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         ));
         let description = steg_sdk::description();
         let context = crate::dispatch::Context::none();

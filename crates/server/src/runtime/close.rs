@@ -504,7 +504,7 @@ mod tests {
 
     use super::Runtime;
     use crate::pty::RealLauncher;
-    use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login};
+    use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login, test_random};
 
     /// The idle-handle fix itself (TASK-1.78 §5, item 2), proven where it
     /// can actually be observed - `state.panes`, private to this module,
@@ -520,6 +520,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();

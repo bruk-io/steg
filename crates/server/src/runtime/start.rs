@@ -440,7 +440,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::super::testing::{TEST_GRACE, TEST_TICK, login};
+    use super::super::testing::{TEST_GRACE, TEST_TICK, login, test_random};
     use super::super::{LoginShell, Runtime};
     use crate::pty::RealLauncher;
 
@@ -527,6 +527,7 @@ mod tests {
             login,
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();
@@ -612,6 +613,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();
@@ -710,6 +712,7 @@ mod tests {
             login,
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();
@@ -801,6 +804,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();
@@ -929,6 +933,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = crate::dispatch::Context::none();

@@ -1036,6 +1036,29 @@ mod tests {
     const TEST_GRACE: Duration = Duration::from_millis(30);
     const TEST_TICK: Duration = Duration::from_millis(1);
 
+    /// A deterministic `steg_kernel::RandomIndex` double, duplicated here
+    /// rather than shared with `runtime::testing::test_random` - that
+    /// module is `pub(super)`-scoped to `crate::runtime`, not reachable
+    /// from this crate-root sibling module, the same reason `login`/
+    /// `TEST_GRACE`/`TEST_TICK` just above are this module's own copies
+    /// rather than imports.
+    #[derive(Debug, Default)]
+    struct TestRandom {
+        counter: std::sync::atomic::AtomicUsize,
+    }
+
+    impl steg_kernel::RandomIndex for TestRandom {
+        fn below(&self, n: usize) -> usize {
+            self.counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % n
+        }
+    }
+
+    fn test_random() -> Arc<dyn steg_kernel::RandomIndex> {
+        Arc::new(TestRandom::default())
+    }
+
     fn login() -> LoginShell {
         LoginShell {
             argv0: "/bin/sh".to_string(),
@@ -1152,6 +1175,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = Context::none();
@@ -1227,6 +1251,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = Context::none();
@@ -1397,6 +1422,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = Context::none();
@@ -1476,6 +1502,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let no_context = Context::none();
@@ -1557,6 +1584,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         runtime.set_stopper(crate::listen::Stopper::new());
 
@@ -1645,6 +1673,7 @@ mod tests {
             login(),
             TEST_GRACE,
             TEST_TICK,
+            test_random(),
         );
         let description = steg_sdk::description();
         let context = Context::none();

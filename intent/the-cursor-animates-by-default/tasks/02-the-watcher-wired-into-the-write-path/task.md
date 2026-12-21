@@ -387,7 +387,7 @@ kernel_write_throughput.rs`'s own module comment states in full:
 > write`, and this task's own final commit) and comparing the printed numbers, reported on the
 > task's own pull request against doc-9 R19.
 
-- that is, "the task's own" convention, reported *against* R19 as the product-level reason it
+That is, "the task's own" convention, reported *against* R19 as the product-level reason it
 matters (a slower `write` shrinks how much the app can feed per 12 ms frame, R19's own budget),
 never as a number R19 itself states. This is exactly how `a-terminal-to-use-every-day/16-exact-
 prune-accounting/task.md` (`:196-204`), the task that first set this convention, already puts

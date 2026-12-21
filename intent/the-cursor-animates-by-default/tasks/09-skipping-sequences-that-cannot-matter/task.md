@@ -92,11 +92,10 @@ intermediate that `resolve`'s own guards require), which is exactly what makes t
 correctness free of those guards: the skip only ever needs to ask "could this final possibly
 matter", never "does this exact sequence match one of the four arms". If `resolve` ever gains a
 fifth arm on a different final byte, `final_byte_may_dispatch` must gain it too - the all-finals
-equivalence test (part 5, below) is the mechanical guard that catches a mismatch between the two
+equivalence test (part 4, below) is the mechanical guard that catches a mismatch between the two
 if one is ever missed.
 
-### 2. Which bytes can appear in a CSI's body without ending or aborting it - established from
-the code, not assumed
+### 2. Which bytes can appear in a CSI's body without ending or aborting it - established from the code, not assumed
 
 Four kinds of byte, read directly from `transition_csi` (`:538-613`) and `is_final_byte`
 (`:626-627`):
@@ -134,24 +133,33 @@ on any other byte outside `0x20`-`0x3F` (part 3, below).
 
 ### 3. The lazy skip
 
-While the watcher's scan has **just recognised `ESC [`** - defined precisely as: the state has
-become `ScanState::Csi(CsiState::default())`, with every field at its `Default` value, either
-because `observe_byte` has just consumed the `[` right after an `ESC` in this same `observe`
-call, or because this `observe` call's first byte is `[` and the watcher carried `ScanState::
-Escape` in from the previous call (the resulting state is identical either way, so both arm the
-skip) - and bytes remain in the buffer, the watcher looks ahead instead of starting the per-byte
-machine:
+**The arming rule, stated as a single predicate, not a list of causes:** the lookahead runs
+whenever `observe`'s loop reaches `ScanState::Csi(csi)` with `csi == CsiState::default()` (every
+field at its `Default` value) and bytes remain in the buffer. This is true immediately after
+`observe_byte` consumes the `[` right after an `ESC` (the ordinary case), but the predicate - not
+that cause - is the rule, so it is also true, for the identical reason, in two other cases that
+reach the same state: this `observe` call's first byte is `[`, with `ScanState::Escape` carried
+in from the previous call; and `transition_csi`'s own `0x9B` arm (`:555`, `ScanState::Csi(CsiState
+::default())`, restarting a fresh CSI mid-scan). It is momentarily true, and then immediately
+false again, when an Entry-phase byte that matches no arm of the inner match (`:574-609`) falls
+to the catch-all at `:608` and returns `ScanState::Csi(csi)` with `csi` still at its default - the
+lookahead would still be correct to run there too (part 1's own proof does not depend on how the
+scan arrived at a default `CsiState`, only on what it is), but the loop in part 3's own
+implementation runs once per call site that produces this state, so it need not special-case this
+momentary return separately from the ordinary one - both are instances of the same predicate.
+Once bytes remain and the predicate holds, the watcher looks ahead instead of starting the
+per-byte machine:
 
 1. From the next byte onward, in a tight loop that does nothing but compare each byte against
    `0x20..=0x3F` (part 2, above), advance past every byte inside that range, stopping at the
    first byte outside it or at the end of the buffer.
 2. If a byte outside the range was found and it is a final (`is_final_byte`, `:626-627`) for
-   which `final_byte_may_dispatch` (part 1, above) is `false`: the entire sequence - every byte
-   from `[` through that final, inclusive - is consumed in this one step. The watcher returns to
-   `ScanState::Ground`. `self.fact` is untouched (the sequence cannot have changed it, part 1's
-   own proof), and every other field of the `CsiState` built so far - `marker`, `intermediate_
-   count`, `params_idx`, `param_acc`, `saw_param_12`, `saw_colon_separator`, all of it - is
-   discarded along with it, since none of it was ever consulted.
+   which `final_byte_may_dispatch` (part 1, above) is `false`: the remainder of the sequence -
+   every byte the loop scanned, plus that final itself - is consumed in this one step. The
+   watcher returns to `ScanState::Ground`. `self.fact` is untouched (the sequence cannot have
+   changed it, part 1's own proof), and every other field of the `CsiState` built so far -
+   `marker`, `intermediate_count`, `params_idx`, `param_acc`, `saw_param_12`, `saw_colon_
+   separator`, all of it - is discarded along with it, since none of it was ever consulted.
 3. In every other case - the byte outside the range is a final `final_byte_may_dispatch` returns
    `true` for, or is any other byte at all (`ESC`, `CAN`/`SUB`, a C0 control, `DEL`, or a byte
    `0x80`-`0xFF`), or the buffer ended before any byte left the range - this step consumes
@@ -241,6 +249,10 @@ Exact counts, worked by hand here so the test's own expectation is checked, not 
   each) in one step apiece, for `0` further steps per sequence. The printable bytes and any plain
   text around the sequences cost `0`, as they already do today (`ScanState::Ground`'s own search,
   task 08).
+- `b"\x1b[1;1Habc\x1b[2;1Hdef"` (a cursor-addressing redraw: two cursor-position sequences, each
+  ending `H`, interleaved with three printable bytes each): `bytes_stepped == 4`. `H` is `0x48`,
+  not `b'h'` (`0x68`) - outside `{q, h, l, p}` - so each sequence costs exactly 2, the same as the
+  colour example above, and `abc`/`def` cost `0`.
 - `b"\x1b[2 q"` (DECSCUSR steady - an acted-on sequence): `bytes_stepped == 5`, the sequence's
   own full length. The lookahead's loop scans `2`, ` ` (both in `0x20`-`0x3F`) and stops at `q`
   (outside the range); `q` is a final `final_byte_may_dispatch` returns `true` for, so nothing is
@@ -248,7 +260,7 @@ Exact counts, worked by hand here so the test's own expectation is checked, not 
   the `ESC` and `[` already stepped - unchanged from what `observe_byte_by_byte_reference` would
   also report for this input, since every byte is stepped either way.
 
-Tests assert these two exact counts, plus the general shape task 08's own measurement already
+Tests assert these three exact counts, plus the general shape task 08's own measurement already
 established extended to escape-heavy streams:
 
 - A stream of only sequences ending in a final `final_byte_may_dispatch` returns `false` for (any
@@ -313,9 +325,10 @@ in - not repeated here, and not attempted here by having the kernel read its own
   reverted - posted on the pull request.
 - Task 01's and task 08's own existing direct tests on `cursor_blink_request.rs` still pass
   unmodified.
-- The step-count test exists and passes with the two hand-worked exact counts above
-  (`bytes_stepped == 6` for the three-colour-sequence example; `== 5` for the DECSCUSR-steady
-  example), plus the general shape (exactly 2 per skippable sequence; unchanged, full-length
+- The step-count test exists and passes with the three hand-worked exact counts above
+  (`bytes_stepped == 6` for the three-colour-sequence example; `== 4` for the cursor-addressing
+  example; `== 5` for the DECSCUSR-steady example), plus the general shape (exactly 2 per
+  skippable sequence; unchanged, full-length
   stepping for the four acted-on sequences; unchanged totals under arbitrary call splits). No
   clock is read anywhere in this task's own code or tests, and `crates/kernel/clippy.toml` is
   unchanged.

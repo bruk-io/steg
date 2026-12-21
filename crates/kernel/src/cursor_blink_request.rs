@@ -16,26 +16,26 @@
 //! guessing - the conservative fallback that same section states in
 //! full.
 //!
-//! No caller exists yet: `Terminal::write_piece` and its one other
-//! caller of `self.engine.vt_write` gain the call to [`CursorBlinkRequest::observe`]
-//! in `the-cursor-animates-by-default/02-the-watcher-wired-into-the-write-path`,
-//! alongside - never instead of - the engine's own write.
+//! `Terminal::write_piece` and its one other caller of
+//! `self.engine.vt_write` (`feed_settling_an_owed_anchor_if_the_
+//! alternate_screen_is_left`) both call [`CursorBlinkRequest::observe`]
+//! now, alongside - never instead of - the engine's own write
+//! (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-write-path`).
+//! [`CursorBlinkRequest::current`] still has no production caller -
+//! `Terminal` reads nothing back out of its own watcher yet, only this
+//! task's own `#[cfg(test)]` accessor does - so its own `#[expect(dead_
+//! code)]` stays, narrowed from the whole module to that one method; a
+//! real caller arrives in `the-cursor-animates-by-default/03-the-fact-
+//! on-the-wire`, which removes it.
 //!
 //! `cargo clippy --all-targets` compiles this module twice - once
 //! plain, once with `cfg(test)` on for the unit-test binary - and this
 //! module's own tests call every `pub(crate)` item below, so nothing is
-//! dead in the second compilation: the `#[expect(dead_code)]` this
-//! module needs for the first compilation (below) is scoped to
-//! `not(test)` so it is never asked to fire where nothing is dead,
-//! which `unfulfilled_lint_expectations` (itself `-D warnings`) would
-//! refuse the same way a stray `#[allow]` never firing would not.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into Terminal::write_piece by the-cursor-animates-by-default/02-the-watcher-wired-into-the-write-path"
-    )
-)]
+//! dead in the second compilation: [`CursorBlinkRequest::current`]'s own
+//! `#[expect(dead_code)]` is scoped to `not(test)` so it is never asked
+//! to fire where nothing is dead, which `unfulfilled_lint_expectations`
+//! (itself `-D warnings`) would refuse the same way a stray `#[allow]`
+//! never firing would not.
 
 use steg_sdk::BlinkRequest;
 
@@ -360,7 +360,18 @@ impl CursorBlinkRequest {
         }
     }
 
-    /// The watcher's current fact.
+    /// The watcher's current fact. No production caller yet - `Terminal`
+    /// reads nothing back out of its own watcher until
+    /// `the-cursor-animates-by-default/03-the-fact-on-the-wire`; only
+    /// this task's own `#[cfg(test)]` accessor on `Terminal` and this
+    /// module's own tests call it until then.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into Terminal's own read path by the-cursor-animates-by-default/03-the-fact-on-the-wire"
+        )
+    )]
     pub(crate) fn current(&self) -> BlinkRequest {
         self.fact
     }

@@ -65,6 +65,7 @@ use steg_sdk::{
     Run, Screen, ScreenUpdate, Size, Underline, Wide,
 };
 
+use crate::cursor_blink_request::CursorBlinkRequest;
 use crate::error::Error;
 
 /// A terminal: ghostty's VT engine, plus the facts the kernel reports that
@@ -79,6 +80,20 @@ use crate::error::Error;
 #[derive(Debug)]
 pub struct Terminal {
     engine: Engine,
+    /// Watches the same bytes [`Terminal::write_piece`] and
+    /// [`Terminal::feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]
+    /// feed `engine`, for the one fact R5
+    /// (`the-cursor-animates-by-default`) needs that the engine's own
+    /// public surface never exposes (`cursor_blink_request`'s own module
+    /// doc). One watcher per pane, matching one engine per pane
+    /// (spec.md's Design, "Where it lives and what it watches") - built
+    /// fresh alongside `engine` in [`Terminal::new`] and never replaced,
+    /// so a re-created `Terminal` always starts with a fresh watcher too;
+    /// nothing in this crate rebuilds or replaces `engine` on an existing
+    /// `Terminal` (confirmed by reading every assignment to `engine` in
+    /// this file: only [`Terminal::new`]'s own constructor sets it), so
+    /// there is no separate reset path for this field to miss.
+    blink_request: CursorBlinkRequest,
     /// The one render state this terminal ever creates (doc-9's scrollback
     /// task: proved by test that a second, independent render state
     /// against the same engine does not work - its own first update sees
@@ -290,6 +305,7 @@ impl Terminal {
         let render = RenderState::new().map_err(Error::Engine)?;
         Ok(Self {
             engine,
+            blink_request: CursorBlinkRequest::new(),
             render,
             cwd: None,
             title: String::new(),
@@ -483,14 +499,27 @@ impl Terminal {
     /// and [`Terminal::reconcile_prune`]'s own existing `None`-branch
     /// check (unchanged since round 1) is what catches it if the scan was
     /// wrong to say so.
+    ///
+    /// **`blink_request.observe` runs alongside every direct `vt_write`
+    /// call this function makes** (`the-cursor-animates-by-default/
+    /// 02-the-watcher-wired-into-the-write-path`), on the exact same
+    /// `bytes` slice, in the same order, never instead of `vt_write` and
+    /// never altering or delaying what reaches it - the same read-only
+    /// relationship [`Terminal::might_leave_the_alternate_screen`]'s own
+    /// scan already has to this path. The one branch that does not call
+    /// it directly, below, delegates to [`Terminal::feed_settling_an_
+    /// owed_anchor_if_the_alternate_screen_is_left`], whose own calls
+    /// cover it instead.
     fn write_piece(&mut self, bytes: &[u8]) {
         if !self.alternate_screen().unwrap_or(false) {
             self.reanchor();
             self.engine.vt_write(bytes);
+            self.blink_request.observe(bytes);
         } else if self.prune_anchor.is_none() && Self::might_leave_the_alternate_screen(bytes) {
             self.feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(bytes);
         } else {
             self.engine.vt_write(bytes);
+            self.blink_request.observe(bytes);
         }
 
         self.drain_events();
@@ -638,10 +667,24 @@ impl Terminal {
     /// through, is to notice the instant it does and anchor right then -
     /// before any more of this piece's own bytes reach the primary
     /// screen, not after.
+    ///
+    /// **`blink_request.observe` runs alongside each `vt_write` call
+    /// here too** (`the-cursor-animates-by-default/02-the-watcher-
+    /// wired-into-the-write-path`): one byte at a time inside the loop
+    /// below, with the exact same single byte `vt_write` just took, and
+    /// once more alongside the final `vt_write(remaining)` with that
+    /// same slice - so the watcher is fed byte-at-a-time here and
+    /// whole-piece in [`Terminal::write_piece`]'s own other two call
+    /// sites, resolving identically either way (confirmed by this task's
+    /// own differential test, not merely assumed - the watcher's own
+    /// scan state already carries any partial sequence across calls,
+    /// `cursor_blink_request`'s own module doc).
     fn feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(&mut self, bytes: &[u8]) {
         let mut consumed = bytes.len();
         for (i, &byte) in bytes.iter().enumerate() {
-            self.engine.vt_write(std::slice::from_ref(&byte));
+            let one_byte = std::slice::from_ref(&byte);
+            self.engine.vt_write(one_byte);
+            self.blink_request.observe(one_byte);
             if !self.alternate_screen().unwrap_or(false) {
                 consumed = i + 1;
                 break;
@@ -664,6 +707,7 @@ impl Terminal {
         let remaining = &bytes[consumed..];
         if !remaining.is_empty() {
             self.engine.vt_write(remaining);
+            self.blink_request.observe(remaining);
         }
     }
 
@@ -1513,6 +1557,19 @@ impl Terminal {
     pub fn take_command_marks(&mut self) -> Vec<CommandMark> {
         std::mem::take(&mut self.command_marks)
     }
+
+    /// This task's own test-only accessor
+    /// (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-
+    /// write-path`): reads `blink_request`'s current fact back, so the
+    /// differential test below can compare it against the engine's own
+    /// `blinking` (read through [`Terminal::screen`]). Not part of this
+    /// crate's real public surface yet - nothing outside this task's own
+    /// tests reads the watcher's fact at all until `the-cursor-animates-
+    /// by-default/03-the-fact-on-the-wire`.
+    #[cfg(test)]
+    fn blink_request_fact_for_test(&self) -> steg_sdk::BlinkRequest {
+        self.blink_request.current()
+    }
 }
 
 /// What a call to [`Terminal::changes_since`] found, before it is turned
@@ -1931,7 +1988,8 @@ fn uri_from_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use steg_sdk::{
-        MouseFormat, MouseMode, MouseTracking, Rgb, RowId, ScreenUpdate, Underline, Wide,
+        BlinkRequest, MouseFormat, MouseMode, MouseTracking, Rgb, RowId, ScreenUpdate, Underline,
+        Wide,
     };
 
     use ghostty_vt::screen::Screen as EngineScreen;
@@ -5524,6 +5582,198 @@ mod tests {
             ScreenUpdate::Unchanged,
             "nothing happened since the last report - top_row and oldest_row read fresh \
              every call must not, on their own, turn an idle tick into a spurious update"
+        );
+    }
+
+    // --- the-cursor-animates-by-default/02-the-watcher-wired-into-the-write-path:
+    // the differential test, against the real engine, through `Terminal::write`.
+
+    /// spec.md's own one-directional comparison rule (`spec.md:442-444`),
+    /// applied with no exemption in either direction (this task's own
+    /// "Amended 2026-12-20" part 2 has the reasoning in full): a
+    /// `Blinking` fact whose engine `blinking` reads `false`, or a
+    /// `Steady` fact whose engine `blinking` reads `true`, each fail this
+    /// check outright, every time. `NoRequest` constrains nothing at all -
+    /// "what the comparison cannot see", the same amendment's own words.
+    fn assert_fact_agrees_with_the_engine(fact: BlinkRequest, blinking: bool, context: &str) {
+        match fact {
+            BlinkRequest::Blinking => assert!(
+                blinking,
+                "{context}: the watcher reports Blinking but the engine's own blinking reads \
+                 false"
+            ),
+            BlinkRequest::Steady => assert!(
+                !blinking,
+                "{context}: the watcher reports Steady but the engine's own blinking reads true"
+            ),
+            BlinkRequest::NoRequest => {
+                // Unconstrained either way - spec.md's own rule leaves this
+                // case unchecked by design (this task's own "Amended
+                // 2026-12-20" part 2: "what the comparison cannot see").
+            }
+        }
+    }
+
+    /// Feeds `pieces` through `Terminal::write`, one call per piece - so a
+    /// transcript spanning more than one call (the second review round's
+    /// own named case, below) exercises the real write path across calls,
+    /// not only a single `observe` - then checks the final fact (this
+    /// task's own test-only accessor, `Terminal::blink_request_fact_for_
+    /// test`) against the engine's own `blinking`, read through
+    /// `Terminal::screen` alone - never `changes_since` (this task's own
+    /// "Amended 2026-12-20" part 2 has why: the two share this terminal's
+    /// one render state and must not be mixed by two callers acting as if
+    /// each had an independent view, this module's own doc above
+    /// `Terminal`).
+    fn assert_differential_agreement(pieces: &[&[u8]], context: &str) {
+        let mut term = Terminal::new(40, 10, 1_000).unwrap();
+        for piece in pieces {
+            term.write(piece);
+        }
+        let fact = term.blink_request_fact_for_test();
+        let blinking = term.screen().unwrap().cursor.blinking;
+        assert_fact_agrees_with_the_engine(fact, blinking, context);
+    }
+
+    /// Checks `bytes` fed whole, in one `Terminal::write` call, and once
+    /// more split at a seeded-random byte boundary across two calls - the
+    /// "resolves identically either way" property this task's own item 3
+    /// states for `feed_settling_an_owed_anchor_if_the_alternate_screen_
+    /// is_left`'s own byte-at-a-time path, now checked against the real
+    /// engine over an arbitrary split, not only between two watchers.
+    fn assert_differential_agreement_whole_and_split(bytes: &[u8], rng: &mut Lcg, context: &str) {
+        assert_differential_agreement(&[bytes], &format!("{context} (whole)"));
+        let split = rng.range(0, bytes.len() + 1);
+        assert_differential_agreement(
+            &[&bytes[..split], &bytes[split..]],
+            &format!("{context} (split at byte {split} of {})", bytes.len()),
+        );
+    }
+
+    /// The differential test's own corpus: real escape-sequence
+    /// transcripts - printed text, cursor addressing, DECSCUSR variants,
+    /// mode 12 toggling, RIS, DECSTR, mixed with ordinary output - each
+    /// checked whole and at one seeded-random split (this task's own item
+    /// 5). No case here is expected to disagree with the engine: the
+    /// merged watcher (task 01's own fixes) already resolves every one of
+    /// them correctly, confirmed directly against the engine by this test,
+    /// not assumed (this task's own "Amended 2026-12-20" part 2).
+    #[test]
+    fn differential_test_against_the_real_engine_over_a_corpus_and_its_random_splits() {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0002);
+
+        let corpus: &[(&str, &[u8])] = &[
+            (
+                "printed text only, no cursor-style request at all",
+                b"hello, world\r\nsecond line of output\r\n",
+            ),
+            (
+                "cursor addressing only, no cursor-style request",
+                b"\x1b[5;10Hfoo\x1b[2;2Hbar",
+            ),
+            ("decscusr blinking block", b"\x1b[1 q"),
+            ("decscusr steady block", b"\x1b[2 q"),
+            ("decscusr explicit default", b"\x1b[0 q"),
+            ("mode 12 set alone", b"\x1b[?12h"),
+            ("mode 12 reset alone", b"\x1b[?12l"),
+            (
+                "mode 12 combined with an unrelated mode, set",
+                b"\x1b[?25;12h",
+            ),
+            (
+                "mode 12 set then reset combined with an unrelated mode",
+                b"\x1b[?12h\x1b[?25;12l",
+            ),
+            ("ris after an explicit steady choice", b"\x1b[2 q\x1bc"),
+            ("decstr after an explicit steady choice", b"\x1b[4 q\x1b[!p"),
+            (
+                "an explicit blinking request, then an unrelated CSI and printed text",
+                b"\x1b[1 q\x1b[5;10H\x1b[2Khello there, this is ordinary output\r\n",
+            ),
+            (
+                "an explicit steady request, then ordinary printed text",
+                b"\x1b[2 qhello there, this is ordinary output too\r\n",
+            ),
+            (
+                "steady overwritten by a later blinking request",
+                b"\x1b[2 q\x1b[1 q",
+            ),
+            (
+                "blinking overwritten by a later steady request",
+                b"\x1b[1 q\x1b[2 q",
+            ),
+            (
+                "cnorm's own bytes, a curses program's ordinary exit",
+                b"\x1b[?12l\x1b[?25h",
+            ),
+        ];
+
+        for (name, bytes) in corpus {
+            assert_differential_agreement_whole_and_split(bytes, &mut rng, name);
+        }
+    }
+
+    /// The first review round's own two cases (this task's own "Amended
+    /// 2026-12-20" part 1): closed within task 01 by removing the 64-byte
+    /// buffer cap, not carried forward as a disagreement, but kept here as
+    /// permanent differential tests since nothing before this task ran
+    /// them against the real engine through `Terminal::write` rather than
+    /// the watcher alone - plus each one's own seeded random split.
+    #[test]
+    fn differential_test_first_review_rounds_named_cases() {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0003);
+
+        let mut twenty_three_params = b"\x1b[?".to_vec();
+        for _ in 0..22 {
+            twenty_three_params.extend_from_slice(b"999;");
+        }
+        twenty_three_params.extend_from_slice(b"12h");
+        assert_differential_agreement_whole_and_split(
+            &twenty_three_params,
+            &mut rng,
+            "a 23-parameter mode-12-set sequence dispatches mode 12 in the engine",
+        );
+
+        let mut hundred_leading_zeros = b"\x1b[?".to_vec();
+        hundred_leading_zeros.extend(std::iter::repeat_n(b'0', 100));
+        hundred_leading_zeros.extend_from_slice(b"12h");
+        assert_differential_agreement_whole_and_split(
+            &hundred_leading_zeros,
+            &mut rng,
+            "a single parameter padded with a hundred leading zeros still dispatches mode 12",
+        );
+    }
+
+    /// The second review round's own case (this task's own "Amended
+    /// 2026-12-20" part 1): a colon in a mode-12 sequence after an
+    /// explicit steady request dispatches nothing in the engine, so the
+    /// prior `Steady` fact survives - fed here through `Terminal::write`
+    /// across two calls (the steady request, then the colon-separated
+    /// mode-12 sequence, exactly as the amendment states it), for both
+    /// mode 12's set and reset forms, plus each form's own seeded random
+    /// split of the whole, concatenated transcript.
+    #[test]
+    fn differential_test_second_review_rounds_named_case() {
+        let mut rng = Lcg::new(0x5EED_D1FF_0000_0004);
+
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1b[?12:25h"],
+            "steady, then a colon-separated mode-12 set, across two calls: Steady must survive",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1b[?12:25h",
+            &mut rng,
+            "steady, then a colon-separated mode-12 set: Steady must survive",
+        );
+
+        assert_differential_agreement(
+            &[b"\x1b[2 q", b"\x1b[?12:25l"],
+            "steady, then a colon-separated mode-12 reset, across two calls: Steady must survive",
+        );
+        assert_differential_agreement_whole_and_split(
+            b"\x1b[2 q\x1b[?12:25l",
+            &mut rng,
+            "steady, then a colon-separated mode-12 reset: Steady must survive",
         );
     }
 }

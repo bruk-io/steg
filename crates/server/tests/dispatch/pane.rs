@@ -37,6 +37,76 @@ fn pane_show_returns_the_panes_record() {
     assert_eq!(value["title"], Value::Null);
 }
 
+/// `names-for-panes-nobody-named` R10: `pane.show`'s and `pane.list`'s own
+/// reply both carry `name`, `record_for`'s own new field, read from
+/// `Pane::name()` directly (`crates/kernel/src/pane.rs`) rather than
+/// re-derived here - the kernel is the one source of truth for what a
+/// pane's name is, so this test checks the wire field against it instead
+/// of guessing a generated name's exact text by hand. With no label, the
+/// pane's generated name (minted by `Tree::new_session`, `02-generated-
+/// names`) shows; once a label is set, the label shadows it (R5) and
+/// `name` tracks that instead.
+#[test]
+fn pane_show_and_list_carry_name_matching_the_label_or_the_generated_name() {
+    let (mut tree, context, api) = fresh();
+    let pane_id = context.default_pane.unwrap();
+    let tab_id = context.default_tab.unwrap();
+
+    let generated_name = tree
+        .session(context.default_session.unwrap())
+        .unwrap()
+        .tab(tab_id)
+        .unwrap()
+        .pane(pane_id)
+        .unwrap()
+        .name()
+        .to_string();
+    assert!(!generated_name.is_empty(), "every pane is minted a name");
+
+    let show_before = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!(pane_id.to_string()))]),
+        moment(0),
+    ));
+    assert_eq!(show_before["name"], json!(generated_name));
+
+    let list_before = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.list", vec![("target", json!(tab_id.to_string()))]),
+        moment(0),
+    ));
+    assert_eq!(list_before[0]["name"], json!(generated_name));
+
+    tree.set_pane_label(pane_id, Some("logs".to_string()))
+        .unwrap();
+
+    let show_after = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!(pane_id.to_string()))]),
+        moment(0),
+    ));
+    assert_eq!(show_after["name"], json!("logs"));
+
+    let list_after = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.list", vec![("target", json!(tab_id.to_string()))]),
+        moment(0),
+    ));
+    assert_eq!(list_after[0]["name"], json!("logs"));
+}
+
 /// Mechanism: `status` and `program_status` are two separate fields, each
 /// read from its own place on the kernel's `Pane` - not one derived from
 /// the other. A shell pane idling at its own prompt is the case that

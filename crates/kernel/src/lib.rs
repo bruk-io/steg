@@ -16,6 +16,7 @@
 //! `.cargo/config.toml`, `third_party/README.md`), never from `just check`.
 #![forbid(unsafe_code)]
 
+mod byte_scan;
 mod client;
 mod colour;
 mod cursor_blink_request;

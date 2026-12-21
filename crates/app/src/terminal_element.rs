@@ -61,10 +61,22 @@ use crate::clock::{Clock, SystemClock};
 use crate::metrics::{CellMetrics, terminal_font_features};
 use crate::model::{Model, run_columns};
 use crate::scrollback::Scrollback;
+use crate::size;
 
 fn rgb_to_hsla(rgb: Rgb) -> Hsla {
     gpui::rgb(u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b)).into()
 }
+
+/// The pane's own content padding, read directly off the design artifact's own markup
+/// (decision-10, `https://claude.ai/artifact/Ex9HHnDNY8C8fxV6BR4WVZ`) rather than from a
+/// named token: `Organisms.dc.html`'s Pane stories and `App.dc.html` both draw the
+/// terminal's own text with `padding: 8px 14px`, confirmed directly against the artifact
+/// (`padding-the-design-draws.R1`, area of concern C2) - not yet a `foundations` export,
+/// since the content padding has no row of its own in `Tokens.dc.html`'s sizes table (that
+/// stays Bruk's to decide). Horizontal (left/right).
+pub(crate) const CONTENT_PADDING_HORIZONTAL: Pixels = px(14.0);
+/// Same source as [`CONTENT_PADDING_HORIZONTAL`], vertical (top/bottom).
+pub(crate) const CONTENT_PADDING_VERTICAL: Pixels = px(8.0);
 
 /// How a run was painted, kept exactly as painted - so a cache hit replays the same path,
 /// never mixing the fast path's single line with the slow path's per-grapheme one (module
@@ -180,6 +192,22 @@ pub fn terminal(
         canvas(
             move |_bounds, _window, _cx| (),
             move |bounds, (), window, cx| {
+                // Composes `pane.gap` with this axis's own content padding (module-level
+                // doc on `CONTENT_PADDING_HORIZONTAL`/`VERTICAL`;
+                // `padding-the-design-draws.R1`/`.R2`), through the one function every
+                // caller that needs the padded rectangle builds it through (`size.rs`'s
+                // own doc) - shadowed here, before this closure's own first read of
+                // `bounds`, so every later read (`window.handle_input`, `last_bounds.set`,
+                // `metrics.visible_rows`, `paint_grid`, `paint_cursor`) sees the padded
+                // rectangle with no further change, including the IME's own hit region
+                // (`last_bounds` is what `AppWindow::bounds_for_range` reads) and every
+                // pixel-to-cell conversion already merged from task 10, which reads
+                // `last_bounds` the same way.
+                let bounds = size::padded_bounds(
+                    bounds,
+                    steg_ui::foundations::PANE_GAP.resting + CONTENT_PADDING_HORIZONTAL,
+                    steg_ui::foundations::PANE_GAP.resting + CONTENT_PADDING_VERTICAL,
+                );
                 window.handle_input(
                     &focus_handle,
                     ElementInputHandler::new(bounds, entity.clone()),

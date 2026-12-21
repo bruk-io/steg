@@ -564,14 +564,26 @@ impl Tree {
     /// searched only inside the tab that chain resolved to (decision 1,
     /// 2026-12-21, as above).
     ///
+    /// For an unmarked pane part, when the ordinary, tab-scoped attempt
+    /// answers `NotFound`, this retries once against [`Tree::
+    /// resolve_pane_by_name_anywhere`] (R6) - but only under the exact
+    /// same "no prefix given at all" condition the sigil above uses (a
+    /// bare pane part, or one with only an empty leading `.`), and only
+    /// when the part is not all-ASCII-digits (a numeric position miss
+    /// never searches the whole server - no real name is ever all-digit,
+    /// so this never blocks a legitimate lookup). On the fallback's own
+    /// failure, the *original* tab-scoped `NotFound` is returned, not a
+    /// new one with the fallback's own (always empty) candidates -
+    /// decision 2, 2026-12-21: the candidate list stays scoped.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidTargetPath`] if the pane part is empty or
     /// contains `:` or `.`, or if an explicit tab part contains `:`;
     /// [`Error::SessionNotFound`] or [`Error::TabNotFound`] if an explicit
     /// part, or a default, names nothing in the tree; or whatever the
-    /// pane part's own match (by id, by sigil, or against that tab's own
-    /// panes) returns.
+    /// pane part's own match (by id, by sigil, against that tab's own
+    /// panes, or R6's own whole-server name fallback) returns.
     pub(crate) fn resolve_pane_path_new(
         &self,
         path: &str,
@@ -579,10 +591,13 @@ impl Tree {
         default_tab: TabId,
     ) -> Result<PaneId, Error> {
         let (session_part, tab_part, pane_part) = split_pane_new(path)?;
+        // R3 and R6 share this exact condition: "nothing at all before
+        // the pane's own part" - no session part, no tab part (which
+        // `split_pane_new` already normalises an empty leading `.` into).
+        let no_prefix_at_all = session_part.is_none() && tab_part.is_none();
 
         if let Some(hex) = pane_part.strip_prefix('@')
-            && session_part.is_none()
-            && tab_part.is_none()
+            && no_prefix_at_all
         {
             return pane_by_id(self.all_panes(), hex);
         }
@@ -605,12 +620,62 @@ impl Tree {
             return pane_by_id(tab.panes(), hex);
         }
 
-        to_result(
+        let scoped = to_result(
             pane_part,
             resolve_new(pane_part, tab.panes(), Pane::id, |pane| {
                 Some(Pane::name(pane))
             }),
-        )
+        );
+
+        let eligible_for_r6_fallback =
+            no_prefix_at_all && !pane_part.chars().all(|c| c.is_ascii_digit());
+        if eligible_for_r6_fallback && matches!(scoped, Err(Error::TargetNotFound { .. })) {
+            return self.resolve_pane_by_name_anywhere(pane_part).or(scoped);
+        }
+        scoped
+    }
+
+    /// Finds a pane by its current name (`names-for-panes-nobody-named`
+    /// R6: a label, or - with no label - the generated name
+    /// [`Pane::name`] already gives; never the wider reserved pool
+    /// `a-panes-generated-name-stays-its-own` adds, which is about what a
+    /// name *reserves*, not what it *resolves to* - that child spec's
+    /// own C1 leaves this exact default in place), searched across the
+    /// whole server ([`Tree::all_panes`]), not only a context-supplied
+    /// tab. R4's own uniqueness guarantee - at any moment, no two panes
+    /// share a current name - is what makes a single, unscoped search
+    /// here safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TargetNotFound`] (empty candidates) if no pane's
+    /// current name matches `part`, ignoring case. Returns
+    /// [`Error::TargetAmbiguous`] if more than one does - which the
+    /// uniqueness guarantee above should make unreachable in practice;
+    /// answered correctly rather than guessed if it is ever actually
+    /// broken.
+    pub(crate) fn resolve_pane_by_name_anywhere(&self, part: &str) -> Result<PaneId, Error> {
+        let matches: Vec<&Pane> = self
+            .all_panes()
+            .filter(|pane| crate::label::eq_ignoring_case(pane.name(), part))
+            .collect();
+        match matches.len() {
+            0 => Err(Error::TargetNotFound {
+                part: part.to_string(),
+                candidates: Vec::new(),
+            }),
+            1 => Ok(matches[0].id()),
+            _ => Err(Error::TargetAmbiguous {
+                part: part.to_string(),
+                candidates: matches
+                    .iter()
+                    .map(|pane| Candidate {
+                        id: pane.id().to_string(),
+                        label: Some(pane.name().to_string()),
+                    })
+                    .collect(),
+            }),
+        }
     }
 }
 
@@ -1675,6 +1740,142 @@ mod tests {
             Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, "ghost"),
             other => panic!(
                 "expected the bogus session to be refused before the sigil is ever tried, got {other:?}"
+            ),
+        }
+    }
+
+    // --- the bare-name fallback (names-for-panes-nobody-named R6) -------
+
+    #[test]
+    fn a_bare_pane_name_is_found_anywhere_on_the_server() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+        let labelled_pane = tree.session(play).unwrap().tab(play_tab).unwrap().panes()[0].id();
+        tree.session_mut(play)
+            .unwrap()
+            .tab_mut(play_tab)
+            .unwrap()
+            .pane_mut(labelled_pane)
+            .unwrap()
+            .set_label(Some("quirky-hopper".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.resolve_pane_path("quirky-hopper", work, work_tab)
+                .unwrap(),
+            labelled_pane
+        );
+    }
+
+    #[test]
+    fn an_explicit_tab_prefix_narrows_the_name_search_and_does_not_fall_back() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        // "quirky-hopper" is really in `work`'s own *first* (default)
+        // tab, not `logs`.
+        let default_tab = tree.session(work).unwrap().tabs()[0].id();
+        let pane = tree
+            .session(work)
+            .unwrap()
+            .tab(default_tab)
+            .unwrap()
+            .panes()[0]
+            .id();
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(default_tab)
+            .unwrap()
+            .pane_mut(pane)
+            .unwrap()
+            .set_label(Some("quirky-hopper".to_string()))
+            .unwrap();
+
+        match tree.resolve_pane_path("work:logs.quirky-hopper", work, default_tab) {
+            Err(Error::TargetNotFound { .. }) => {}
+            other => panic!(
+                "expected NotFound (quirky-hopper is really in a different tab), got {other:?}"
+            ),
+        }
+
+        // The bare name, with no prefix at all, still finds it (C3: only
+        // an explicit prefix narrows; nothing before the name's own part
+        // searches the whole server).
+        assert_eq!(
+            tree.resolve_pane_path("quirky-hopper", work, default_tab)
+                .unwrap(),
+            pane
+        );
+        let _ = logs;
+    }
+
+    #[test]
+    fn an_empty_leading_dot_reads_the_same_as_a_bare_name() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+        let pane = tree.session(play).unwrap().tab(play_tab).unwrap().panes()[0].id();
+        tree.session_mut(play)
+            .unwrap()
+            .tab_mut(play_tab)
+            .unwrap()
+            .pane_mut(pane)
+            .unwrap()
+            .set_label(Some("quirky-hopper".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            tree.resolve_pane_path(".quirky-hopper", work, work_tab)
+                .unwrap(),
+            pane
+        );
+    }
+
+    #[test]
+    fn resolve_pane_path_never_tries_the_r6_fallback_for_an_all_digit_part() {
+        // No real pane can ever have an all-digit current name
+        // (`label::validate` bans an all-digit label, and `name::mint`
+        // never produces one), so this forces one directly, bypassing
+        // the mint, to prove the exclusion really lives in the caller
+        // (`resolve_pane_path_new` skips the fallback outright for a
+        // digit-shaped part), not merely that nothing was ever there to
+        // find.
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+        let digit_named = tree.session(play).unwrap().tab(play_tab).unwrap().panes()[0].id();
+        tree.session_mut(play)
+            .unwrap()
+            .tab_mut(play_tab)
+            .unwrap()
+            .pane_mut(digit_named)
+            .unwrap()
+            .set_generated_name("7".to_string());
+
+        // `resolve_pane_by_name_anywhere` itself has no digit exclusion
+        // at all - it would find this pane if ever asked.
+        assert_eq!(
+            tree.resolve_pane_by_name_anywhere("7").unwrap(),
+            digit_named
+        );
+
+        // But the caller never asks it for a bare, all-digit pane part:
+        // "7" is tried only as a position in `work`'s own default tab
+        // (which has no seventh pane), never as a name search of the
+        // whole server - if the fallback ever ran here, it would
+        // succeed (as the assertion above just proved), so `NotFound`
+        // below is what shows it never ran.
+        match tree.resolve_pane_path("7", work, work_tab) {
+            Err(Error::TargetNotFound { .. }) => {}
+            other => panic!(
+                "expected NotFound from the ordinary position attempt alone, got {other:?}"
             ),
         }
     }

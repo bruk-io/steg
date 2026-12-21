@@ -48,9 +48,10 @@ ceiling," `plan.md:67`) - not a 3 and not an 8:
   is trusted - real work with a real chance of a surprising result, the same reason task 02's
   own differential test and task 07's own randomised run were each sized 5 rather than folded
   into plumbing.
-- The measurement this task owes (part 5, below) needs its own mechanism, not an existing one -
-  confirmed by reading the repository, not assumed (`## What to build`, part 5, has what was
-  checked and what was not found).
+- The measurement this task owes (part 6, below) has to prove the fast path is actually taken
+  without breaking the kernel's own rule that it never reads a clock itself
+  (`.claude/rules/kernel.md`) - a deterministic byte-stepped/byte-skipped counter, exact under
+  test, in place of timing, is a real design decision of its own, not a mechanical one.
 
 Not an 8: this is one bounded piece of the step's own original ceiling - the search, its proof,
 and its own measurement - not the wiring, the differential test against the real engine, or the
@@ -85,6 +86,13 @@ with no `Terminal` and no write path anywhere in this task's own proof.
    are unchanged by the move. This is the one change this task makes outside
    `cursor_blink_request.rs` itself, and it gives the module no caller it does not already
    have - `write_piece` and the rest of `terminal.rs`'s own production code are untouched.
+
+   Draft pull request 198 (task 02) also edits `terminal.rs`, independently of this move - its
+   own wiring of `observe` into `write_piece` and `feed_settling_an_owed_anchor_if_the_
+   alternate_screen_is_left`. Task 02 does not merge `find_byte`'s own move; it meets it only
+   once task 02 merges `origin/main` after this task lands, at which point task 02's own branch
+   picks up `byte_scan.rs` and `might_leave_the_alternate_screen`'s own call site through the
+   ordinary merge, with nothing further for this task to do about it.
 
 2. **Which bytes can leave ground - established from the code, not assumed.**
    `CursorBlinkRequest::transition_ground` (`cursor_blink_request.rs:390-396`) is the whole
@@ -194,42 +202,42 @@ with no `Terminal` and no write path anywhere in this task's own proof.
    equivalence test now fails on at least one stream, then revert before committing. Posted on
    the pull request.
 
-6. **The measurement - the watcher's own `observe`, alone, with no write path.** Checked first,
-   not assumed: the repository's one existing pattern for timing a kernel type
-   (`crates/server/tests/kernel_write_throughput.rs`) times `Terminal::write` from *outside*
-   the kernel crate, in `crates/server`, specifically because the kernel may not read the clock
-   itself (`crates/kernel/clippy.toml`'s `disallowed-methods`, doc-16 R110,
-   `.claude/rules/kernel.md`). That pattern does not reach this task's own target:
-   `CursorBlinkRequest` is `pub(crate)` and `cursor_blink_request` is a private module
-   (`crates/kernel/src/lib.rs:21`), so nothing outside `steg-kernel` can construct one or call
-   `observe` on it at all - there is no existing measurement of anything this private already
-   in the repository, confirmed by grep across `crates/server/tests/` and `crates/kernel/`
-   (no `criterion`/`divan`/`#[bench]` anywhere in the workspace either).
+6. **The measurement - proving the fast path is taken, with no clock.** The kernel's own rule
+   is exactly this: "An operation that needs the outside world - spawning a program, reading
+   the clock - takes a trait or a callback the server supplies; the kernel never calls the real
+   thing itself" (`.claude/rules/kernel.md`). A scoped clippy exception on one test function
+   would still be the kernel crate reading a clock for the first time, in passing, inside a
+   task whose own job is the search, not a decision about the kernel's own rules - so this task
+   does not carve that exception. It proves the fast path runs, and the per-byte path does not,
+   without timing anything.
 
-   The mechanism this task uses instead is already named in this repository's own rules, just
-   not yet used for a timing measurement: a scoped `#[expect(clippy::disallowed_methods,
-   reason = "...")]`, on the one test function that needs `Instant::now`, the same shape the
-   sdk crate's own `local-socket` feature already takes for its own, narrower exception
-   (`crates/sdk/clippy.toml`: "its own test module carries its own
-   `#[expect(clippy::disallowed_types, clippy::disallowed_methods, reason = "...")]` rather
-   than widening this file") - never by loosening `crates/kernel/clippy.toml` itself, and never
-   anywhere outside this one measurement function. `crates/kernel/src/moment.rs`'s own doc
-   comment (`:14-22`) discusses this exact mechanism and chooses not to need it for building a
-   `Moment` - this task is the first place in this crate that genuinely needs it, for the one
-   thing it is for: timing, not ordinary logic.
+   Under `#[cfg(test)]`, `CursorBlinkRequest` (or its `ScanState`) gains a counter of how many
+   bytes `observe` stepped through `observe_byte`'s own per-byte state machine, as opposed to
+   how many the search in part 1 skipped in one step. The counter exists only in test
+   builds - the same `#[cfg(test)]` boundary the equivalence test's own byte-at-a-time
+   reference (part 5, above) already sits behind - and costs nothing in production: this is how
+   "the fast path is taken" is proved, in place of timing it.
 
-   Inside `cursor_blink_request.rs`'s own `#[cfg(test)]` module (or a sibling test-only module
-   in the same crate, builder's choice): time `CursorBlinkRequest::observe` alone, before this
-   task's own fast path and after it, over large buffers (the same shape task 02's own
-   throughput test already uses for the write path: plain text, UTF-8 text, and
-   escape-heavy/alternate-screen-redraw-shaped content), minimum of five runs each, the same
-   "take each measurement several times and report the spread" convention
-   `kernel_write_throughput.rs`'s own `measure_five_times` already follows, with the machine's
-   load posted alongside every run. Not a pass/fail gate on its own (the write-path throughput
-   test, task 02's own, already owes R19 and the 10% budget on it) - this measurement is what
-   this task owes on its own: proof the fast path actually removes the flat per-byte toll task
-   02's own diagnostic found, in isolation from `vt_write`, before task 02 resumes and re-proves
-   the budget on the real write path.
+   Tests assert exact counts, not approximate ones:
+
+   - zero, for a buffer of plain text and of UTF-8 text with no `ESC` anywhere in it - the
+     whole buffer is skipped by the search in one step, never stepped byte by byte at all;
+   - exactly the bytes of the sequences - from each `ESC` to the state machine's return to
+     `ScanState::Ground` - for escape-heavy output, with the plain text around each sequence
+     contributing nothing to the count;
+   - the same totals, unchanged, when the identical buffer is fed split at arbitrary
+     boundaries across separate `observe` calls.
+
+   Negative control, required: disable the search (fall back to stepping one byte at a time
+   unconditionally, as `observe` did before this task) and confirm the plain-text buffer's own
+   count now equals the buffer's own length, then revert before committing. Posted on the pull
+   request.
+
+   The wall-clock judgement of whether this actually brings the write path inside doc-9 R19's
+   own budget stays exactly where the repository's existing pattern already puts it: task 02's
+   own throughput test over `Terminal::write`, timed from `crates/server`, outside the kernel
+   crate entirely, once task 02 resumes with this task's own fast path already wired in - not
+   repeated here, and not attempted here by having the kernel read its own clock.
 
 ## Standing limits
 
@@ -237,9 +245,10 @@ with no `Terminal` and no write path anywhere in this task's own proof.
   under `third_party/`.
 - No `unsafe`; no new workspace dependency, including no `rand` crate for the equivalence
   test's random splits and offsets - write a small deterministic generator instead.
-- The scoped `#[expect(clippy::disallowed_methods, ...)]` this task's own measurement needs
-  (part 6) is scoped to that one measurement function alone, with a reason, never a change to
-  `crates/kernel/clippy.toml` itself.
+- No clock, anywhere in this task's own code or tests: the kernel never reads one itself
+  (`.claude/rules/kernel.md`), and this task adds no exception to that - not a scoped
+  `#[expect(clippy::disallowed_methods, ...)]`, and no change to `crates/kernel/clippy.toml`.
+  Part 6's own measurement is a deterministic byte count, never a timing.
 - Never paste raw environment output or raw failing test output into a commit, pull request or
   comment.
 - The branch and the task document come only from `asdlc` (`asdlc task start the-cursor-
@@ -277,9 +286,13 @@ with no `Terminal` and no write path anywhere in this task's own proof.
   reverted - posted on the pull request.
 - Task 01's own existing direct tests on `cursor_blink_request.rs` still pass unmodified - this
   task changes the module's internals, never the facts its existing named-input tests assert.
-- The watcher-alone measurement (part 6) is built and run, before this task's own fast path and
-  after it, minimum of five runs each, with the machine's load posted alongside every run - the
-  scoped clippy exception confirmed to be exactly as narrow as the standing limits require.
+- The `#[cfg(test)]`-only step-count counter (part 6) exists and its tests pass with exact
+  counts: zero for a plain-text/UTF-8 buffer with no `ESC`; exactly the escape sequences' own
+  bytes for escape-heavy input; unchanged totals when the same buffer is split at arbitrary
+  boundaries across calls. Its negative control (the search disabled) was run, shown to make
+  the plain-text count equal the buffer's own length, and reverted - posted on the pull
+  request. No clock is read anywhere in this task's own code or tests, and
+  `crates/kernel/clippy.toml` is unchanged.
 - `just test -p steg-kernel` passes (or whatever `just show-affected` selects for the real
   diff). `just check` passes on this task's own branch, built on top of task 01.
 - `asdlc document check` and `asdlc branch check` pass on this task's own branch, and both are

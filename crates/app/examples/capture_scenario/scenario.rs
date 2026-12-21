@@ -19,8 +19,29 @@ pub struct Scenario {
     pub program: Vec<String>,
     /// How often the sampler takes a frame, on the scenario's own clock (R5).
     pub interval: Duration,
+    /// Calls `main.rs` makes, in order, after the session and its first pane exist but
+    /// before the scripted timeline (and the window) ever starts - `a-window-to-work-in`
+    /// task 03's own addition, generalising the driver's own one-time setup calls
+    /// (`session.new`/`tab.list`, already hardcoded in `main.rs`) into something a
+    /// scenario can add to with no new wire capability and no new step kind (R2's own
+    /// "already possible today through the driver's own one-time setup calls"; R11's
+    /// own *mid-scenario* mutation step is a different, separate, not-yet-built thing,
+    /// reachable only once the timeline has started - this never is). Empty for every
+    /// scenario before this task, which is why none of them needed a `[[setup]]` table at
+    /// all.
+    pub setup: Vec<SetupCall>,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
+}
+
+/// One `[[setup]]` table: an API method name and its own flat parameters, the same shape
+/// `main.rs`'s own `call()` helper already takes for `session.new`/`tab.list` - `params`
+/// is converted from TOML's own value type to `serde_json::Value` once, at load time
+/// (`toml::Value` and `serde_json::Value` are both plain, serde-compatible trees), so
+/// `main.rs` hands it to `call()` unchanged.
+pub struct SetupCall {
+    pub method: String,
+    pub params: serde_json::Map<String, serde_json::Value>,
 }
 
 /// How a scenario's own author says a [`Step::Key`]'s effect is to be confirmed before the
@@ -191,7 +212,19 @@ struct RawFile {
     #[serde(default)]
     interval_ms: Option<u64>,
     #[serde(default)]
+    setup: Vec<RawSetupCall>,
+    #[serde(default)]
     step: Vec<RawStep>,
+}
+
+/// One `[[setup]]` table's own raw shape: `call = "pane.split"` plus that method's own
+/// parameters, flattened alongside it - the same `call = "..."` naming convention R11's
+/// own (not-yet-built) mid-scenario mutation step is expected to use, named here first.
+#[derive(Deserialize)]
+struct RawSetupCall {
+    call: String,
+    #[serde(flatten)]
+    params: toml::Table,
 }
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
@@ -428,9 +461,36 @@ impl Scenario {
                 );
             }
         }
+        let setup = raw
+            .setup
+            .into_iter()
+            .map(|raw_call| {
+                let params_value = serde_json::to_value(toml::Value::Table(raw_call.params))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "scenario {path:?}: setup call {:?}'s own params do not convert \
+                             to JSON: {error}",
+                            raw_call.call
+                        )
+                    });
+                let serde_json::Value::Object(params) = params_value else {
+                    panic!(
+                        "scenario {path:?}: setup call {:?}'s own params must be a table, \
+                         got {params_value:?}",
+                        raw_call.call
+                    )
+                };
+                SetupCall {
+                    method: raw_call.call,
+                    params,
+                }
+            })
+            .collect();
+
         Self {
             program: raw.program,
             interval: Duration::from_millis(interval_ms),
+            setup,
             steps,
         }
     }

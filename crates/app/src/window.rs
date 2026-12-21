@@ -26,6 +26,7 @@ use crate::client::{self, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
 use crate::keys;
+use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
 use crate::mouse::{self, Decision, Gesture, PointerCapture};
@@ -41,7 +42,11 @@ use crate::terminal_element::{self, CursorFadeState, RowCache};
 /// a-window-to-work-in/26: no longer owns a `Client`, a `Writer` or a `_receive_task` -
 /// exactly one of each exists per *connection*, on [`Attachment`] below, shared by every
 /// pane sharing it. `stream` and `pane_target` are this pane's own share of what `Writer`
-/// needs for every call made on its behalf (`Phase::attached_and_writer_mut`'s own doc).
+/// needs for every call made on its behalf (`Phase::current_pane_and_writer_mut`'s own
+/// doc). `a-window-to-work-in` task 03's own addition: nor does it own a resize
+/// subscription any more - that moved to `Attachment` too, since redeclaring every
+/// pane's own size on one resize event is a whole-connection concern, not a per-pane one
+/// (`Attachment`'s own doc).
 struct AttachedState {
     model: Rc<RefCell<Model>>,
     metrics: CellMetrics,
@@ -60,7 +65,6 @@ struct AttachedState {
     pane_target: String,
     declared_size: Cell<GridSize>,
     last_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    _resize_subscription: Subscription,
     /// `Some` once the pane has ended (TASK-1.129) - `None` for the whole
     /// of this attachment's ordinary life. Keeps the last screen and the
     /// reason, never cleared: a pane does not spontaneously un-end, and
@@ -98,21 +102,41 @@ struct AttachedState {
 /// ever spawned) - `handle_client_event` resolves every stream-borne event through it
 /// before reaching that pane's own `AttachedState` in `panes`. `tab_target` is the current
 /// tab's own `declare_size` target, shared by every pane in it.
+///
+/// `a-window-to-work-in` task 03's own additions: `layout` (R2) is the tab's own layout
+/// tree as of attach - what `Render::render` draws every pane's own rectangle from
+/// (`crate::layout::pane_rectangles`) and orders them by (`Layout::leaves`, doc-15 R112);
+/// `current_pane` is the tab's own `current_pane` as of attach - the "known interim
+/// state" this task's own pull request states plainly: which one pane keyboard, mouse and
+/// IME input reach, never updated again until the reconciliation tasks (10-11) land. The
+/// resize subscription moved here from `AttachedState` (task 26 held it per pane, back
+/// when there was only ever one): `on_resize` is a whole-connection concern once it
+/// redeclares every pane's own size on one resize event, not a per-pane one, so one
+/// subscription registering it once is what this task's own call-site resolution means by
+/// "all panes, iterated" for that site, not `N` redundant subscriptions firing the same
+/// iteration `N` times over.
 struct Attachment {
     client: Client,
     writer: Writer,
     _receive_task: Task<()>,
+    _resize_subscription: Subscription,
     tab_target: String,
+    layout: steg_sdk::Layout,
+    current_pane: steg_sdk::PaneId,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` wraps one
-/// [`Attachment`] (a-window-to-work-in/26) rather than a bare map of per-pane state
-/// directly - still holding exactly one pane throughout this task's whole life (task 02's
-/// own invariant, carried forward into `Attachment::panes`) - nothing here attaches a
-/// second pane, detaches one, or reads `panes` by any key other than "the one entry it
-/// holds" ([`Phase::attached`]/[`Phase::attached_and_writer_mut`], below).
+/// [`Attachment`] (a-window-to-work-in/26) - `a-window-to-work-in` task 03 is the first to
+/// put more than one entry in `Attachment::panes`, so every former "the one entry" call
+/// site ([`Phase::attached`]/[`Phase::attached_and_writer_mut`], both removed by this
+/// task) is resolved to one of three real shapes instead: a lookup by the specific pane
+/// id an event's own stream is for ([`resolve_stream`]/[`resolve_ended_stream`]), an
+/// iteration over every entry (`on_resize`, `Render::render`'s own force-release check),
+/// or the tab's own `current_pane` ([`Phase::current_pane`]/[`Phase::current_pane_and_
+/// writer_mut`], below) for keyboard, mouse, paste and IME routing - task.md's own
+/// "Amended 2026-12-21 - every call site" names which is which.
 enum Phase {
     Connecting,
     /// `Box`ed (clippy's own `large_enum_variant`: `Attachment` owns a `Client`, a
@@ -124,64 +148,36 @@ enum Phase {
 }
 
 impl Phase {
-    /// This window's one attached pane's state, if attached - every call site that only
-    /// reads it (`last_applied_seq`, `scrollback_request_in_flight`, `pixel_for_cell`)
-    /// reaches it through this one function; every call site that also needs to mutate it
-    /// reaches it through [`Self::attached_and_writer_mut`] instead, since every production
-    /// mutator of `AttachedState` also needs the shared `Writer` (a-window-to-work-in/26)
-    /// - there is no third, write-only accessor to keep in step with the other two.
-    fn attached(&self) -> Option<&AttachedState> {
+    /// The tab's own `current_pane` as of attach (task.md's "Amended 2026-12-21 - every
+    /// call site," the "tab's own `current_pane`, renamed to say so" bullet) and the one
+    /// shared `Writer`, together - every call site that routes a key, a paste, a wheel, a
+    /// mouse gesture or committed IME text by "the one entry" now reaches it through this
+    /// instead. An ordinary disjoint-field-then-map-lookup borrow (`attachment.panes`,
+    /// keyed by `attachment.current_pane`, and `attachment.writer`, a different field of
+    /// the same struct), not a second notion of "current" invented here: task 05's own
+    /// `current_pane_for_display` upgrades this exact field into R1's full rule (the
+    /// app's own unanswered focus request, when one is outstanding) rather than this task
+    /// building a second one it would later have to reconcile away (plan.md's own words
+    /// for that step).
+    fn current_pane_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
         match self {
-            Self::Attached(attachment) => the_one_entry(&attachment.panes),
+            Self::Attached(attachment) => {
+                let current = attachment.current_pane;
+                Some((attachment.panes.get_mut(&current)?, &mut attachment.writer))
+            }
             Self::Connecting | Self::Disconnected(_) => None,
         }
     }
 
-    /// a-window-to-work-in/26: the one attached pane's state *and* the one shared
-    /// `Writer`, together - every call site that used to reach `state.writer` directly
-    /// now calls this instead, since the writer moved off `AttachedState` onto
-    /// `Attachment`. An ordinary disjoint-field borrow (`attachment.panes` and
-    /// `attachment.writer` are different fields of the same struct), not a second notion
-    /// of "current" - this still answers "the one entry" exactly as the task.md's own
-    /// now-removed `attached_mut` did; what it resolves the pane *by* is task 03's to
-    /// change, not this.
-    fn attached_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
+    /// [`Self::current_pane_and_writer_mut`]'s read-only half, for the two call sites
+    /// that read the current pane's state but send nothing (`on_key_down`'s cursor-fade
+    /// check, `bounds_for_range`).
+    fn current_pane(&self) -> Option<&AttachedState> {
         match self {
-            Self::Attached(attachment) => Some((
-                the_one_entry_mut(&mut attachment.panes)?,
-                &mut attachment.writer,
-            )),
+            Self::Attached(attachment) => attachment.panes.get(&attachment.current_pane),
             Self::Connecting | Self::Disconnected(_) => None,
         }
     }
-
-    /// a-window-to-work-in/26: the current tab's own `declare_size` target, read
-    /// separately from [`Self::attached_and_writer_mut`] - a caller needing both reads
-    /// this one *first* (an immutable borrow of `self`, so it does not overlap with the
-    /// mutable borrow `attached_and_writer_mut` takes for as long as its own result is
-    /// alive).
-    fn tab_target(&self) -> Option<&str> {
-        match self {
-            Self::Attached(attachment) => Some(&attachment.tab_target),
-            Self::Connecting | Self::Disconnected(_) => None,
-        }
-    }
-}
-
-/// The one value a map with exactly one entry holds - generic over the map's own key and
-/// value types purely so this has a test with neither a window nor a real `AttachedState`
-/// (`app.md`: what can be decided without a window is a plain function tested without
-/// one). `HashMap::values().next()` has no notion of "the one true key"; it only stays
-/// correct while the map truly never holds more than one entry, which is this task's own
-/// invariant ([`Phase::Attached`]'s own doc), not something this function enforces on its
-/// own.
-fn the_one_entry<K, V>(map: &HashMap<K, V>) -> Option<&V> {
-    map.values().next()
-}
-
-/// [`the_one_entry`]'s mutable half.
-fn the_one_entry_mut<K, V>(map: &mut HashMap<K, V>) -> Option<&mut V> {
-    map.values_mut().next()
 }
 
 /// a-window-to-work-in/26: resolves a stream-borne event's own stream to that pane's
@@ -244,31 +240,28 @@ fn end_attachment(client: &mut Client, writer: &mut Writer) {
     writer.stop();
 }
 
-/// The pane id this attachment is for, parsed back out of `startup::Attached::pane_target`
-/// (`"{session}/{tab}/{pane}"`, that struct's own doc): the last `/`-separated segment is
-/// exactly the hex string [`steg_sdk::PaneId`]'s own `Display` writes - the same string
-/// `pane.list`'s own `"id"` field already carries (`steg_sdk::ids`'s own module doc: "an
-/// identifier crosses the API as the same string... `Display` prints"), which
-/// `startup::resolve_pane` reads straight off that field and `attach_over` folds, unparsed,
-/// into `pane_target`. This task's own addition: the one place this collection's single key
-/// comes from - `startup.rs` resolves the pane (that module's own doc, unchanged by this
-/// task) but never had a reason to hand back a typed `PaneId` of its own until now.
-///
-/// # Panics
-///
-/// If `pane_target`'s last segment does not parse as a valid `PaneId` - never true in
-/// practice, since every `pane_target` this function is ever called with was built by
-/// `startup::attach_over` from exactly this form (rust.md: "an `expect` states the
-/// invariant that makes failure impossible").
-fn pane_id_from_target(pane_target: &str) -> steg_sdk::PaneId {
-    pane_target
-        .rsplit('/')
-        .next()
-        .and_then(|segment| segment.parse().ok())
-        .expect(
-            "startup::Attached::pane_target's last segment is always a valid PaneId - the \
-             same hex string pane.list's own \"id\" field already serialised",
-        )
+/// Pairs every leaf of `layout` with its own rectangle ([`layout::pane_rectangles`]) and
+/// the state `panes` holds for it, in [`steg_sdk::Layout::leaves`]'s own order (doc-15
+/// R112) - never the map's own insertion or iteration order, which a `HashMap` makes no
+/// promise about at all. `Render::render` is the one real caller; pulled out as its own
+/// pure function (generic over `V`, the same window-less-testing reason [`resolve_stream`]
+/// is) so the painting-order claim has a test with no window and no real `AttachedState`
+/// (`crates/app/CLAUDE.md`): the order returned is read off `pane_rectangles`'s own
+/// `Vec`, composed from `Layout::leaves` the same way that module's own doc already
+/// states, and a lookup into `panes` per entry - never a loop over `panes` itself, which
+/// is exactly what makes the result independent of the map's own iteration order. A leaf
+/// `panes` holds no entry for is skipped, never a panic - defensive only: every leaf this
+/// task attaches gets inserted before `Render::render` can ever see it, so this is not
+/// expected to filter anything out in practice.
+fn panes_in_layout_order<'a, V>(
+    layout: &steg_sdk::Layout,
+    content: Bounds<Pixels>,
+    panes: &'a HashMap<steg_sdk::PaneId, V>,
+) -> Vec<(steg_sdk::PaneId, Bounds<Pixels>, &'a V)> {
+    layout::pane_rectangles(layout, content)
+        .into_iter()
+        .filter_map(|(pane_id, rect)| panes.get(&pane_id).map(|state| (pane_id, rect, state)))
+        .collect()
 }
 
 pub struct AppWindow {
@@ -373,17 +366,10 @@ impl AppWindow {
             }
         };
 
-        // This task's own addition, read before anything below moves `attached.pane_
-        // target` out (`Writer::new`'s own call, further down) - `pane_id_from_target`'s
-        // own doc on where this comes from.
-        let pane_id = pane_id_from_target(&attached.pane_target);
+        // The font's own shaped metrics are one value for the whole window (no per-pane
+        // font settings exist yet) - measured once and cloned into every pane's own
+        // `AttachedState` below.
         let metrics = CellMetrics::measure(window);
-        let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
-        let row_cache = terminal_element::row_cache();
-        // This window's own clock (R8): the shipped app's default, `SystemClock`, or
-        // whatever a scenario supplied at construction instead - the same clock on every
-        // attach this window ever makes, through the same `cursor_fade_state` either way.
-        let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(&self.clock));
 
         // One shared event channel for both threads (review finding 1): the reader's own
         // `Disconnected` and the writer thread's own now travel the exact same path to the
@@ -402,16 +388,19 @@ impl AppWindow {
         );
 
         // The writer: a second, encode-only `Connection`, seeded the same way the reader's
-        // was (`Connection::open_stream` on the same id) - TASK-1.121 plan §3, TASK-1.117's
-        // plan §1's own slot for this; now (review finding 1) its own dedicated thread, fed
-        // by a bounded queue, never a socket write on this thread. Its own `tab.declare-
-        // size` reply lands on the reader's connection instead (`client.rs`'s own `drain`,
-        // which tolerates it); a `pane.page` reply (Task 08's own caller of `Writer::page`,
-        // task.md's own words - nothing in this file calls it yet) lands there too, told
-        // apart by `pending_pages`.
+        // was (`Connection::open_stream`, once per pane now that this task attaches more
+        // than one - task 26's own "one connection, many panes" shape) - TASK-1.121 plan
+        // §3, TASK-1.117's plan §1's own slot for this; now (review finding 1) its own
+        // dedicated thread, fed by a bounded queue, never a socket write on this thread.
+        // Its own `tab.declare-size` reply lands on the reader's connection instead
+        // (`client.rs`'s own `drain`, which tolerates it); a `pane.page` reply (Task 08's
+        // own caller of `Writer::page`, task.md's own words - nothing in this file calls
+        // it yet) lands there too, told apart by `pending_pages`.
         let mut writer_connection =
             steg_sdk::Connection::new(steg_sdk::WireRole::Client, steg_sdk::description());
-        writer_connection.open_stream(attached.stream_id);
+        for pane_attachment in &attached.panes {
+            writer_connection.open_stream(pane_attachment.stream_id);
+        }
         // a-window-to-work-in/26: `Writer::new` no longer takes a fixed stream or target -
         // every pane's own command names its own, since more than one may share this
         // writer. `tab_target`/`pane_target` move onto `Attachment`/`AttachedState`
@@ -423,34 +412,101 @@ impl AppWindow {
             pending_pages,
         );
 
-        // Declared once on open (TASK-1.121 plan §4), from whatever the window's own
-        // viewport already is - before any resize has happened, so the grid starts
-        // filling the window rather than waiting for the first one. Composed through
-        // `size::padded_bounds` - the same function, and the same two composed insets,
-        // the paint closure uses (`terminal_element.rs`), rather than the raw viewport -
-        // so the grid declared here never disagrees with the smaller area actually
-        // painted into (`padding-the-design-draws.R2`).
-        let padded = size::padded_bounds(
-            Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size()),
-            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_HORIZONTAL,
-            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_VERTICAL,
-        );
-        let declared_size = size::grid_size(
-            f32::from(padded.size.width),
-            f32::from(padded.size.height),
-            f32::from(metrics.cell_width),
-            f32::from(metrics.line_height),
-        );
-        writer.declare_size(
-            attached.stream_id,
-            attached.tab_target.clone(),
-            declared_size.columns,
-            declared_size.rows,
-        );
+        // R2/R3: every pane's own rectangle inside the window's current content area -
+        // `PANE_GAP.resting` is consumed entirely by this one call, both at the window's
+        // own edge and at every split boundary (`crate::layout`'s own module doc), which
+        // is why each pane's own `padded_bounds` call below composes the content padding
+        // *alone*, never `PANE_GAP.resting + content padding` a second time.
+        let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
+        let rects: HashMap<steg_sdk::PaneId, Bounds<Pixels>> =
+            layout::pane_rectangles(&attached.layout, content)
+                .into_iter()
+                .collect();
 
         let resize_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             this.on_resize(window);
         });
+
+        let mut streams = HashMap::new();
+        let mut panes = HashMap::new();
+        for pane_attachment in attached.panes {
+            // Falls back to the whole content area only if this leaf's own rectangle is
+            // somehow missing (never expected - `rects` is built from the same `Layout`
+            // this pane's own id came from) - an honest, never-taken-in-practice default
+            // rather than a panic, the same choice this task's own `panes_in_layout_order`
+            // makes for the same reason.
+            let rect = rects
+                .get(&pane_attachment.pane_id)
+                .copied()
+                .unwrap_or(content);
+
+            // Declared once per pane on open (TASK-1.121 plan §4), from that pane's own
+            // rectangle - the known interim state this task's own pull request states
+            // plainly: `tab.declare-size`'s own target is the *tab*, not the pane
+            // (`crate::client::Writer::declare_size`'s own doc), so several panes each
+            // declaring their own, different, cropped size for the one tab in a loop is
+            // not yet corrected to mean anything coherent for a split tab until task 04
+            // lands - a single, unsplit pane (today's only real use) is unaffected, since
+            // its one rectangle already equals the whole content area.
+            let padded = size::padded_bounds(
+                rect,
+                terminal_element::CONTENT_PADDING_HORIZONTAL,
+                terminal_element::CONTENT_PADDING_VERTICAL,
+            );
+            let declared_size = size::grid_size(
+                f32::from(padded.size.width),
+                f32::from(padded.size.height),
+                f32::from(metrics.cell_width),
+                f32::from(metrics.line_height),
+            );
+            writer.declare_size(
+                pane_attachment.stream_id,
+                attached.tab_target.clone(),
+                declared_size.columns,
+                declared_size.rows,
+            );
+
+            let model = Rc::new(RefCell::new(Model::from_snapshot(pane_attachment.snapshot)));
+            let row_cache = terminal_element::row_cache();
+            // This window's own clock (R8): the shipped app's default, `SystemClock`, or
+            // whatever a scenario supplied at construction instead - the same clock on
+            // every attach this window ever makes, through the same `cursor_fade_state`
+            // either way.
+            let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(&self.clock));
+
+            // Seeded from this pane's own attach snapshot, before anything else ever
+            // reads it - `observe_screen`'s own epoch/oldest_row bookkeeping starts here
+            // rather than the first `ClientEvent::Update`, the same way `Model::
+            // from_snapshot` itself does not wait for one.
+            let mut scrollback = Scrollback::new();
+            {
+                let model_ref = model.borrow();
+                scrollback.observe_screen(
+                    model_ref.top_row(),
+                    model_ref.oldest_row(),
+                    model_ref.alternate_screen(),
+                );
+            }
+
+            streams.insert(pane_attachment.stream_id, pane_attachment.pane_id);
+            panes.insert(
+                pane_attachment.pane_id,
+                AttachedState {
+                    model,
+                    metrics: metrics.clone(),
+                    row_cache,
+                    cursor_fade,
+                    stream: pane_attachment.stream_id,
+                    pane_target: pane_attachment.pane_target,
+                    declared_size: Cell::new(declared_size),
+                    last_bounds: Rc::new(Cell::new(None)),
+                    ended: None,
+                    scrollback: Rc::new(RefCell::new(scrollback)),
+                    scroll_carry: Cell::new(0.0),
+                    pointer_capture: PointerCapture::default(),
+                },
+            );
+        }
 
         let weak = cx.weak_entity();
         let receive_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
@@ -466,44 +522,16 @@ impl AppWindow {
             }
         });
 
-        // Seeded from the attach snapshot's own fields, before anything else ever reads
-        // them - `observe_screen`'s own epoch/oldest_row bookkeeping starts here rather
-        // than the first `ClientEvent::Update`, the same way `Model::from_snapshot` itself
-        // does not wait for one.
-        let mut scrollback = Scrollback::new();
-        {
-            let model_ref = model.borrow();
-            scrollback.observe_screen(
-                model_ref.top_row(),
-                model_ref.oldest_row(),
-                model_ref.alternate_screen(),
-            );
-        }
-
         self.phase = Phase::Attached(Box::new(Attachment {
             client,
             writer,
             _receive_task: receive_task,
+            _resize_subscription: resize_subscription,
             tab_target: attached.tab_target,
-            streams: HashMap::from([(attached.stream_id, pane_id)]),
-            panes: HashMap::from([(
-                pane_id,
-                AttachedState {
-                    model,
-                    metrics,
-                    row_cache,
-                    cursor_fade,
-                    stream: attached.stream_id,
-                    pane_target: attached.pane_target,
-                    declared_size: Cell::new(declared_size),
-                    last_bounds: Rc::new(Cell::new(None)),
-                    _resize_subscription: resize_subscription,
-                    ended: None,
-                    scrollback: Rc::new(RefCell::new(scrollback)),
-                    scroll_carry: Cell::new(0.0),
-                    pointer_capture: PointerCapture::default(),
-                },
-            )]),
+            layout: attached.layout,
+            current_pane: attached.current_pane,
+            streams,
+            panes,
         }));
         cx.notify();
     }
@@ -671,11 +699,23 @@ impl AppWindow {
     /// R11's "no surface only for a tool" (named on that task's own pull request): three
     /// lines, nothing but a plain read, no hook, no callback, no way for a caller to change
     /// anything through it.
+    ///
+    /// `a-window-to-work-in` task 03's own widening: with more than one pane now
+    /// possible, "has this window's own model caught up" is a scenario-wide question, not
+    /// one pane's - the *minimum* `seq` across every attached pane, so a capture-scenario
+    /// still is never sampled before the *slowest* pane's own update has applied, not
+    /// only the first one the map happens to hold (task.md's "Amended 2026-12-21 - every
+    /// call site," the capture-tooling accessors bullet).
     #[must_use]
     pub fn last_applied_seq(&self) -> Option<u64> {
-        self.phase
-            .attached()
-            .map(|state| state.model.borrow().last_seq())
+        match &self.phase {
+            Phase::Attached(attachment) => attachment
+                .panes
+                .values()
+                .map(|state| state.model.borrow().last_seq())
+                .min(),
+            Phase::Connecting | Phase::Disconnected(_) => None,
+        }
     }
 
     /// Whether this window's own `Scrollback` currently has a `pane.page` request
@@ -687,27 +727,64 @@ impl AppWindow {
     /// reaches the harness's own second connection - a `pane.page` reply travels only
     /// over this window's own attachment stream, matched by request id, never broadcast,
     /// unlike ordinary pane output.
+    ///
+    /// `a-window-to-work-in` task 03's own widening, the same reason as [`Self::
+    /// last_applied_seq`]: `true` if *any* attached pane still has one outstanding, not
+    /// only the first the map happens to hold.
     #[must_use]
     pub fn scrollback_request_in_flight(&self) -> Option<bool> {
-        self.phase
-            .attached()
-            .map(|state| state.scrollback.borrow().is_request_in_flight())
+        match &self.phase {
+            Phase::Attached(attachment) => Some(
+                attachment
+                    .panes
+                    .values()
+                    .any(|state| state.scrollback.borrow().is_request_in_flight()),
+            ),
+            Phase::Connecting | Phase::Disconnected(_) => None,
+        }
     }
 
-    /// The pixel point at the top-left of grid cell `(column, row)`, in this window's own
-    /// coordinate space - `None` before the first paint (`last_bounds`'s own doc) or
-    /// before this window has attached to anything. A third, disclosed, narrow, read-only
-    /// departure from R11, the same shape as [`Self::last_applied_seq`]/[`Self::
+    /// The tab's own `current_pane` as of attach (`task.md`'s own "known interim state" -
+    /// never updated since) - `None` before this window has attached to anything. Exposed
+    /// for the capture harness's own cell-to-pixel resolution below (`pixel_for_cell` now
+    /// needs to be told which pane's grid a cell belongs to): every existing scenario
+    /// attaches exactly one pane, so this is the only one its own mouse steps could ever
+    /// mean, with no new scenario-file field (`a-window-to-work-in` task 03's own pull
+    /// request: a new capability in the capture tool is its own task, not built here).
+    #[must_use]
+    pub fn current_pane_id(&self) -> Option<steg_sdk::PaneId> {
+        match &self.phase {
+            Phase::Attached(attachment) => Some(attachment.current_pane),
+            Phase::Connecting | Phase::Disconnected(_) => None,
+        }
+    }
+
+    /// The pixel point at the top-left of grid cell `(column, row)` of `pane_id`'s own
+    /// grid, in this window's own coordinate space - `None` before that pane's first
+    /// paint (`last_bounds`'s own doc), before this window has attached to anything, or
+    /// if `pane_id` names no pane this window has attached. A third, disclosed, narrow,
+    /// read-only departure from R11, the same shape as [`Self::last_applied_seq`]/[`Self::
     /// scrollback_request_in_flight`] and for the same reason (named on task 10's own
     /// pull request): the capture harness's own mouse steps need a real pixel position for
     /// a named cell to dispatch a gesture gpui's own window would actually receive there,
     /// and nothing about this window's own metrics or painted bounds reaches the harness's
     /// second connection, or anywhere else public, otherwise. Plain arithmetic, the same
     /// formula `terminal_element::cell_origin` uses to place anything else on the grid -
-    /// no setter, no way for a caller to change anything through it.
+    /// no setter, no way for a caller to change anything through it. `pane_id` is this
+    /// task's own addition (task.md's own "Amended 2026-12-21 - every call site"): with
+    /// more than one pane now possible, a scenario naming a cell must also name which
+    /// pane's grid it is in, rather than this always meaning "the one entry."
     #[must_use]
-    pub fn pixel_for_cell(&self, column: u16, row: u16) -> Option<Point<Pixels>> {
-        let state = self.phase.attached()?;
+    pub fn pixel_for_cell(
+        &self,
+        pane_id: steg_sdk::PaneId,
+        column: u16,
+        row: u16,
+    ) -> Option<Point<Pixels>> {
+        let Phase::Attached(attachment) = &self.phase else {
+            return None;
+        };
+        let state = attachment.panes.get(&pane_id)?;
         let bounds = state.last_bounds.get()?;
         Some(gpui::point(
             bounds.origin.x + state.metrics.cell_width * f32::from(column),
@@ -734,46 +811,59 @@ impl AppWindow {
         }
     }
 
-    /// The resize coalescer's own window-level half (TASK-1.121 plan §4): computes the
-    /// viewport's own grid size and, if it differs from what was last actually declared,
-    /// declares it. A no-op before attachment (nothing to declare for yet) - registered as
-    /// a `Subscription` only once attached (`apply_startup_result`), so this is reachable
-    /// only while `Phase::Attached` anyway; the `let else` is defensive, not expected.
+    /// The resize coalescer's own window-level half (TASK-1.121 plan §4): computes every
+    /// attached pane's own grid size, from that pane's own rectangle, and, for each one
+    /// that differs from what was last actually declared, declares it - `a-window-to-
+    /// work-in` task 03's own "all panes, iterated" call site (task.md's own "Amended
+    /// 2026-12-21 - every call site"). A no-op before attachment (nothing to declare for
+    /// yet) - registered as a `Subscription` only once attached (`apply_startup_result`),
+    /// so this is reachable only while `Phase::Attached` anyway; the `let else` is
+    /// defensive, not expected.
     fn on_resize(&mut self, window: &mut Window) {
-        // a-window-to-work-in/26: `tab_target` is read before `attached_and_writer_mut`'s
-        // own mutable borrow of `self.phase` begins - the two cannot overlap (`Phase::tab_
-        // target`'s own doc).
-        let Some(tab_target) = self.phase.tab_target().map(str::to_owned) else {
+        let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
-        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
-            return;
-        };
-        // No point declaring a size nothing will ever read again
-        // (TASK-1.129) - `Writer::disarm` already makes the wire call
-        // itself a no-op once `ended` is set, this just skips the
-        // computation that would lead to one.
-        if state.ended.is_some() {
-            return;
-        }
-        let viewport = window.viewport_size();
-        // The same one function, and the same two composed insets, `apply_startup_result`
-        // and the paint closure both use (`terminal_element.rs`; `padding-the-design-
-        // draws.R2`), never the raw viewport.
-        let padded = size::padded_bounds(
-            Bounds::new(gpui::point(px(0.0), px(0.0)), viewport),
-            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_HORIZONTAL,
-            foundations::PANE_GAP.resting + terminal_element::CONTENT_PADDING_VERTICAL,
-        );
-        let computed = size::grid_size(
-            f32::from(padded.size.width),
-            f32::from(padded.size.height),
-            f32::from(state.metrics.cell_width),
-            f32::from(state.metrics.line_height),
-        );
-        if let Some(next) = size::declare_if_changed(state.declared_size.get(), computed) {
+        let tab_target = attachment.tab_target.clone();
+        // R2/R3, the same composition `apply_startup_result` uses: `PANE_GAP.resting` is
+        // consumed entirely by `pane_rectangles`, both at the window's own edge and at
+        // every split boundary - each pane's own `padded_bounds` call below composes the
+        // content padding alone.
+        let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
+        let rects = layout::pane_rectangles(&attachment.layout, content);
+        // Disjoint field borrows through the one `&mut Attachment` above - `panes` and
+        // `writer` are different fields of the same struct, so looking one up mutably and
+        // sending through the other in the same loop iteration borrow-checks exactly the
+        // way `send_bytes`/`on_scroll`/every other writer-touching call site already does
+        // via `Phase::current_pane_and_writer_mut`, which this one call site cannot use
+        // (it needs *every* pane, not the one current one).
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        for (pane_id, rect) in rects {
+            let Some(state) = panes.get_mut(&pane_id) else {
+                continue;
+            };
+            // No point declaring a size nothing will ever read again
+            // (TASK-1.129) - `Writer::disarm` already makes the wire call
+            // itself a no-op once `ended` is set, this just skips the
+            // computation that would lead to one.
+            if state.ended.is_some() {
+                continue;
+            }
+            let padded = size::padded_bounds(
+                rect,
+                terminal_element::CONTENT_PADDING_HORIZONTAL,
+                terminal_element::CONTENT_PADDING_VERTICAL,
+            );
+            let computed = size::grid_size(
+                f32::from(padded.size.width),
+                f32::from(padded.size.height),
+                f32::from(state.metrics.cell_width),
+                f32::from(state.metrics.line_height),
+            );
+            let Some(next) = size::declare_if_changed(state.declared_size.get(), computed) else {
+                continue;
+            };
             state.declared_size.set(next);
-            writer.declare_size(state.stream, tab_target, next.columns, next.rows);
+            writer.declare_size(state.stream, tab_target.clone(), next.columns, next.rows);
             // This task's own rework, replacing reviewer decision 2's unconditional
             // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
             // pull request): whether a declared size change is actually a column-count
@@ -795,7 +885,7 @@ impl AppWindow {
     /// disarm` is what actually guarantees nothing reaches the wire either way; this is
     /// for clarity, not load-bearing on its own.
     fn send_bytes(&mut self, bytes: Vec<u8>) {
-        if let Some((state, writer)) = self.phase.attached_and_writer_mut()
+        if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
             && state.ended.is_none()
         {
             // R3: "typing a key ... returns the view to the live screen first" - every
@@ -818,7 +908,7 @@ impl AppWindow {
         // only the ones `key_to_bytes` maps to something; `cx.notify()` is what actually
         // paints the whole cursor this frame rather than waiting for whatever the key
         // itself does next (a server round trip, or nothing at all for an unbound key).
-        if let Some(state) = self.phase.attached()
+        if let Some(state) = self.phase.current_pane()
             && state.ended.is_none()
         {
             state.cursor_fade.borrow_mut().show_whole();
@@ -835,7 +925,7 @@ impl AppWindow {
             // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
             // `Writer::disarm` already makes the send itself a no-op; there is simply
             // nothing left to paste into.
-            if let Some((state, writer)) = self.phase.attached_and_writer_mut()
+            if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
                 && state.ended.is_none()
             {
                 // R3: "... or pasting returns the view to the live screen first" -
@@ -854,7 +944,7 @@ impl AppWindow {
             cx.stop_propagation();
             return;
         }
-        let bytes = if let Some(state) = self.phase.attached() {
+        let bytes = if let Some(state) = self.phase.current_pane() {
             key_bytes_for_model(
                 &state.model.borrow(),
                 &keystroke.key,
@@ -883,7 +973,7 @@ impl AppWindow {
     /// decision is a plain function, given the event's own fields and a little carried
     /// state; this method only reads them off `self`/`state` and calls them.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
+        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
             return;
         };
         let (mode, alternate_screen, top_row, oldest_row) = {
@@ -968,7 +1058,7 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
+        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -1042,7 +1132,7 @@ impl AppWindow {
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
     pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
-        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
+        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -1089,7 +1179,7 @@ impl AppWindow {
     /// where the press itself landed. Never stops propagation, the same reason
     /// `on_mouse_up` does not.
     pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
-        let Some((state, writer)) = self.phase.attached_and_writer_mut() else {
+        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() || !state.pointer_capture.is_held() {
@@ -1655,7 +1745,7 @@ impl EntityInputHandler for AppWindow {
         let bytes = self.ime.commit(text);
         // TASK-1.127, AC#2: a committed IME composition is a key press too - the same
         // whole-cursor, restarted-cycle treatment `on_key_down`'s own raw key path gets.
-        if let Some(state) = self.phase.attached()
+        if let Some(state) = self.phase.current_pane()
             && state.ended.is_none()
         {
             state.cursor_fade.borrow_mut().show_whole();
@@ -1688,7 +1778,7 @@ impl EntityInputHandler for AppWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let state = self.phase.attached()?;
+        let state = self.phase.current_pane()?;
         let bounds = state.last_bounds.get()?;
         let cursor = state.model.borrow().cursor();
         let metrics = &state.metrics;
@@ -1733,7 +1823,7 @@ impl Render for AppWindow {
         // the_release_at_most_once` proves the pure half of this directly), so a second
         // render while the window stays inactive finds nothing held and this is a no-op -
         // cheap on every ordinary render either way.
-        if let Some((state, writer)) = self.phase.attached_and_writer_mut()
+        if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
             && !window.is_window_active()
             && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
         {
@@ -1745,26 +1835,72 @@ impl Render for AppWindow {
             Phase::Disconnected(message) => {
                 placeholder(&theme, &format!("disconnected: {message}"))
             }
-            // This task's own restructuring: `panes` still holds exactly one entry
-            // throughout this task's whole life (`Phase::Attached`'s own doc) - `the_one_
-            // entry` reaches it the same way every other call site now does, and the
-            // `None` arm is an honest, never-taken-in-practice fallback rather than a
-            // panic, since a task whose whole point is "nothing behaves differently"
-            // should not newly make a frame's own render a panic site, even one this
-            // task's own invariant never actually reaches.
-            Phase::Attached(attachment) => match the_one_entry(&attachment.panes) {
-                None => placeholder(&theme, "connecting…"),
-                Some(state) => {
-                    let terminal_theme = match theme.appearance() {
-                        Appearance::Dark => foundations::steg_dark(theme.session()),
-                        Appearance::Light => foundations::steg_light(theme.session()),
-                    };
-                    // The unfocused (and program-requested `BlockHollow`) cursor's outline
-                    // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
-                    // outline otherwise"), read from this same `theme` - built once, above, for
-                    // this frame's `self.appearance` - so the session colour `terminal_theme`
-                    // carries and this outline colour can never disagree with each other.
-                    let unfocused_outline_colour = theme.text_secondary();
+            // R2/R3/R4 (this intent's own spec): one terminal element per attached pane,
+            // at the rectangle `layout::pane_rectangles` computes for it, in `Layout::
+            // leaves()`'s own order (doc-15 R112) - `panes_in_layout_order`'s own doc on
+            // why this is never `panes`'s own iteration order. The focused pane's own
+            // lighter fill (R6) is task 05's, not this one's: every pane drawn here gets
+            // the same fill, stated plainly on this task's own pull request rather than
+            // silently left for that task to notice.
+            Phase::Attached(attachment) => {
+                let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
+                let terminal_theme = match theme.appearance() {
+                    Appearance::Dark => foundations::steg_dark(theme.session()),
+                    Appearance::Light => foundations::steg_light(theme.session()),
+                };
+                // The unfocused (and program-requested `BlockHollow`) cursor's outline
+                // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
+                // outline otherwise"), read from this same `theme` - built once, above, for
+                // this frame's `self.appearance` - so the session colour `terminal_theme`
+                // carries and this outline colour can never disagree with each other.
+                let unfocused_outline_colour = theme.text_secondary();
+                // Task 10's own addition: `.on_mouse_down` takes one `gpui::MouseButton`
+                // per fluent registration, with no "any button" form of its own
+                // (confirmed directly against the pinned `gpui` source, `elements/div.rs`'s
+                // own `InteractiveElement` trait) - `on_any_mouse_down` exists only on
+                // `Interactivity` itself (R5 names "a click", not "a left click"), reached
+                // here via `.interactivity()` on an otherwise-fluent chain, the same `mut`
+                // binding `InteractiveElement::interactivity`'s own doc expects. One
+                // window-level container, exactly as before this task - the input-routing
+                // limitation stated on this pull request means which pane these three
+                // handlers actually reach is `Phase::current_pane_and_writer_mut`'s own
+                // call, not anything this element's own shape decides.
+                //
+                // `.bg(theme.surface_ground())` - the design's own "the window" fill, the
+                // first of the three steps `project/Tokens.dc.html`'s "Rules: surfaces"
+                // names ("the window, a pane, the active pane"), read directly: this task
+                // is the first to draw a pane smaller than the whole window (R3's own
+                // gap), so this is the first call site that needs the window's own
+                // background painted at all - before this, `terminal_element::terminal`'s
+                // own `.bg(theme.bg)` covered the entire window on its own, since the one
+                // pane always filled it; found while re-running `echoed-keys.toml` (the
+                // gap drew as this window's own undefined default instead of a real fill,
+                // proving an echoed-keys regression this task's own "Done when" exists to
+                // catch), not assumed in advance.
+                let mut container = div()
+                    .size_full()
+                    .bg(theme.surface_ground())
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .on_scroll(cx.listener(Self::on_scroll));
+                container
+                    .interactivity()
+                    .on_any_mouse_down(cx.listener(Self::on_mouse_down));
+                for (_, rect, state) in
+                    panes_in_layout_order(&attachment.layout, content, &attachment.panes)
+                {
+                    // Each pane's own rectangle, absolutely positioned inside the one
+                    // window-level container above - never a second gap or inset applied
+                    // here: `rect` already has `PANE_GAP.resting` consumed by `pane_
+                    // rectangles` (R3), and the canvas paint closure inside `terminal_
+                    // element::terminal` composes the content padding alone against
+                    // whatever bounds this positioning gives it.
+                    let positioned = div()
+                        .absolute()
+                        .left(rect.origin.x)
+                        .top(rect.origin.y)
+                        .w(rect.size.width)
+                        .h(rect.size.height);
                     // TASK-1.129: when `ended` is `None` (the ordinary case, for the whole
                     // of this attachment's life until its pane ends, if ever), this branch
                     // is unchanged from before this task - same chain, same arguments, no
@@ -1773,31 +1909,10 @@ impl Render for AppWindow {
                     // terminal by a row's worth of space on *every* window, ended or not,
                     // which neither this task's own tests nor a live run it is not allowed
                     // to perform would catch.
-                    if let Some(reason) = state.ended {
-                        // Task 10's own addition: `.on_mouse_down` takes one `gpui::
-                        // MouseButton` per fluent registration, with no "any button" form of
-                        // its own (confirmed directly against the pinned `gpui` source,
-                        // `elements/div.rs`'s own `InteractiveElement` trait) - `on_any_mouse_
-                        // down` exists only on `Interactivity` itself (R5 names "a click", not
-                        // "a left click"), reached here via `.interactivity()` on an
-                        // otherwise-fluent chain, the same `mut` binding `InteractiveElement::
-                        // interactivity`'s own doc expects. The press is the one gesture still
-                        // registered on this element at all - the drag and the release that
-                        // may follow it are window-level listeners instead, registered fresh
-                        // every paint from inside `terminal_element::terminal`'s own canvas
-                        // (that function's own doc, this task's own review round 3, the
-                        // second Important finding's own fix).
-                        let mut container = div()
-                            .size_full()
+                    let pane_element = if let Some(reason) = state.ended {
+                        positioned
                             .flex()
                             .flex_col()
-                            .track_focus(&self.focus_handle)
-                            .on_key_down(cx.listener(Self::on_key_down))
-                            .on_scroll(cx.listener(Self::on_scroll));
-                        container
-                            .interactivity()
-                            .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                        container
                             .child(div().flex_1().child(terminal_element::terminal(
                                 Rc::clone(&state.model),
                                 Rc::clone(&state.scrollback),
@@ -1819,15 +1934,7 @@ impl Render for AppWindow {
                                     .child(describe_end(reason)),
                             )
                     } else {
-                        let mut container = div()
-                            .size_full()
-                            .track_focus(&self.focus_handle)
-                            .on_key_down(cx.listener(Self::on_key_down))
-                            .on_scroll(cx.listener(Self::on_scroll));
-                        container
-                            .interactivity()
-                            .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                        container.child(terminal_element::terminal(
+                        positioned.child(terminal_element::terminal(
                             Rc::clone(&state.model),
                             Rc::clone(&state.scrollback),
                             state.metrics.clone(),
@@ -1840,9 +1947,11 @@ impl Render for AppWindow {
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
                         ))
-                    }
+                    };
+                    container = container.child(pane_element);
                 }
-            },
+                container
+            }
         }
     }
 }
@@ -1904,62 +2013,75 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod the_one_entry_tests {
+mod panes_in_layout_order_tests {
     use std::collections::HashMap;
 
-    use super::{the_one_entry, the_one_entry_mut};
+    use gpui::{Bounds, Pixels, point, px, size};
+    use steg_sdk::{Layout, Orientation, PaneId, Ratio};
 
-    /// The "not attached yet" case, and the case a pane ending or the server going away
-    /// leave the window in today (`Phase::Disconnected` replaces the whole phase rather
-    /// than emptying this map, and nothing in this task ever removes an entry from it) -
-    /// an empty map has nothing to find, by either borrow.
-    #[test]
-    fn an_empty_map_has_no_entry() {
-        let map: HashMap<u32, &str> = HashMap::new();
-        assert_eq!(the_one_entry(&map), None);
+    use super::panes_in_layout_order;
 
-        let mut map: HashMap<u32, &str> = HashMap::new();
-        assert_eq!(the_one_entry_mut(&mut map), None);
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
     }
 
-    /// The one-pane invariant this task keeps (task.md: "still holding exactly one
-    /// pane"): once attached (`apply_startup_result`'s own insert), the one entry is
-    /// found regardless of which key it was inserted under - this task's whole point is
-    /// that no call site needs to know the key to reach it.
-    #[test]
-    fn a_map_with_one_entry_finds_it_by_either_borrow() {
-        let mut map = HashMap::new();
-        map.insert(7_u32, "pane");
-
-        assert_eq!(the_one_entry(&map), Some(&"pane"));
-        assert_eq!(the_one_entry_mut(&mut map), Some(&mut "pane"));
+    fn content() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)))
     }
 
-    /// The collection's own ordinary lookup-by-id rule still holds underneath this
-    /// task's own "there is only one, so find it without the key" shortcut - the next
-    /// task to actually hold more than one pane relies on `HashMap::get` finding the
-    /// right one by its own id, not on anything this task adds.
+    /// `a-window-to-work-in` task 03's own "Amended 2026-12-21 - painting order": a
+    /// layout whose own `Layout::leaves()` order is not pane-id-ascending (asserted
+    /// below, not assumed), with the map's three entries inserted in yet a third order
+    /// (ascending by id) - so neither the map's own insertion order nor its hash-driven
+    /// iteration order could accidentally produce the right answer; only reading `layout::
+    /// pane_rectangles`'s own order, as `panes_in_layout_order` does, can.
     #[test]
-    fn the_map_also_finds_an_entry_by_its_own_key() {
-        let mut map = HashMap::new();
-        map.insert(steg_sdk::PaneId::from_raw(7), "pane");
+    fn panes_in_layout_order_follows_layout_leaves_not_the_maps_own_order() {
+        let layout = Layout::Split {
+            orientation: Orientation::Vertical,
+            ratio: Ratio::new(200).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(3))),
+            second: Box::new(Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(700).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            }),
+        };
+        assert_eq!(
+            layout.leaves(),
+            vec![pane(3), pane(1), pane(2)],
+            "this layout's own leaf order is deliberately not pane-id-ascending"
+        );
+        let panes: HashMap<PaneId, &str> =
+            HashMap::from([(pane(1), "one"), (pane(2), "two"), (pane(3), "three")]);
 
-        assert_eq!(map.get(&steg_sdk::PaneId::from_raw(7)), Some(&"pane"));
-        assert_eq!(map.get(&steg_sdk::PaneId::from_raw(8)), None);
+        let ordered = panes_in_layout_order(&layout, content(), &panes);
+        let ids: Vec<PaneId> = ordered.iter().map(|(id, _, _)| *id).collect();
+        let values: Vec<&str> = ordered.iter().map(|(_, _, state)| **state).collect();
+        assert_eq!(ids, vec![pane(3), pane(1), pane(2)]);
+        assert_eq!(values, vec!["three", "one", "two"]);
+
+        // Negative control (posted on the pull request, not reproduced here - a real
+        // negative control changes the code under test, which a unit test cannot do to
+        // itself): a scratch edit making this function sort `panes` by `PaneId` instead
+        // of reading `pane_rectangles`'s own order makes this exact assertion fail,
+        // deterministically painting pane 1 first instead of pane 3 - never a 1-in-6
+        // chance tied to `HashMap`'s own per-process hash seed, since the order compared
+        // against is this layout's own explicit, asserted-above `leaves()` order.
     }
 
-    /// Detaching a pane (removing its entry from this map) is `a-window-to-work-in/03`'s
-    /// own mechanism, not built here - nothing in this task ever calls `HashMap::remove`
-    /// on this collection. This only proves the shape such a removal would leave behind:
-    /// once the one entry is gone, by whatever means, there is nothing left to find -
-    /// the same answer an empty map gives before the first attach.
+    /// The defensive, never-taken-in-practice fallback `panes_in_layout_order`'s own doc
+    /// names, proven rather than assumed: a leaf with no entry in `panes` is skipped,
+    /// never a panic.
     #[test]
-    fn removing_the_one_entry_returns_to_no_entry_at_all() {
-        let mut map = HashMap::new();
-        map.insert(7_u32, "pane");
-        map.remove(&7_u32);
-
-        assert_eq!(the_one_entry(&map), None);
+    fn a_leaf_with_no_entry_in_panes_is_skipped_not_panicked() {
+        let layout = Layout::Pane(pane(1));
+        let panes: HashMap<PaneId, &str> = HashMap::new();
+        assert_eq!(
+            panes_in_layout_order(&layout, content(), &panes),
+            Vec::new()
+        );
     }
 }
 
@@ -2110,22 +2232,6 @@ mod resolve_stream_tests {
     fn should_replace_phase_on_disconnect_is_true_for_no_panes_attached_at_all() {
         let panes: HashMap<steg_sdk::PaneId, bool> = HashMap::new();
         assert!(should_replace_phase_on_disconnect(&panes, |ended| *ended));
-    }
-}
-
-#[cfg(test)]
-mod pane_id_from_target_tests {
-    use super::pane_id_from_target;
-
-    /// `startup::Attached::pane_target`'s own shape, `"{session}/{tab}/{pane}"` - the
-    /// last segment is the one this task reads, regardless of how many segments (or
-    /// slashes) come before it.
-    #[test]
-    fn parses_the_last_slash_separated_segment_as_the_pane_id() {
-        assert_eq!(
-            pane_id_from_target("00000001/00000002/0000002a"),
-            steg_sdk::PaneId::from_raw(0x2a)
-        );
     }
 }
 

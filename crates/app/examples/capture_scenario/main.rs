@@ -185,6 +185,75 @@ fn main() {
         .to_string();
 
     let tab_target = format!("{session_id}/{tab_id}");
+
+    // `a-window-to-work-in` task 03's own addition (`scenario::SetupCall`'s own doc): every
+    // `[[setup]]` call the scenario names, in order, over this same control connection -
+    // before the window ever opens, so `AppWindow::new` (below) attaches to whatever shape
+    // these calls left the tab in, exactly as if a person had typed them at the command line
+    // first. A fresh scenario with no `[[setup]]` table (every one before this task) makes
+    // this loop a no-op, unchanged from before.
+    //
+    // Two substitutions, resolved fresh for each call (`main.rs`'s own, not `scenario::
+    // SetupCall`'s - a setup call for a method still on the *old* slash grammar, if one is
+    // ever added, would need a different substitution entirely, which is why this is
+    // spelled out here, at the one place that actually knows which methods this task's own
+    // scenario calls): `"$tab"` is this run's own tab, in the *new*, colon-separated
+    // `[session:]tab` grammar (`crates/kernel/src/target.rs::resolve_tab_path_new`'s own
+    // doc) - found empirically, not assumed, that `pane.split`/`pane.resize` refuse the old
+    // slash form `tab_target` already uses for `pane.list`/`tab.show`/`pane.attach` above
+    // (`Error::IncompleteTarget`, "needs session" - the new parser never splits on `/` at
+    // all, so the whole slash string reads as one opaque tab part with no `:` in it), and
+    // refuse no target at all just as loudly (this CLI-kind connection, `ClientKind::Cli`
+    // above, carries no context of its own to fall back on either way). `"$last_pane"` is
+    // the pane the most recent setup call resolved or created, in that same grammar's own
+    // `[session:][tab.]pane` form (`Tree::resolve_pane_path_new`'s own doc) - `pane.split`'s
+    // own target names the pane to split, never a bare tab (found the same way: "has no
+    // tab, and this connection has no tab context to fall back on" is `pane.split`'s own
+    // refusal of a tab-only target with no pane part at all), seeded from the tab's one
+    // pane before any split (an ordinary `pane.list`, the same old-grammar `tab_target` call
+    // `verify_pane_running_the_scenario` makes further down, just made once here, earlier,
+    // for this purpose) and updated from whichever pane id a `Returns::Identifier` call
+    // (`pane.split`'s own reply) hands back - exactly the chain this scenario's own comment
+    // describes: each split lands on the pane the previous one just made.
+    let tab_target_new_grammar = format!("{session_id}:{tab_id}");
+    let mut initial_pane_params = Map::new();
+    initial_pane_params.insert("target".to_string(), json!(tab_target));
+    let initial_panes = ok_value(call(
+        &mut stream,
+        &mut connection,
+        "pane.list",
+        initial_pane_params,
+    ));
+    let mut last_pane_id = initial_panes
+        .as_array()
+        .and_then(|panes| panes.first())
+        .and_then(|pane| pane.get("id"))
+        .and_then(Value::as_str)
+        .expect("a freshly created session's one tab has one pane")
+        .to_string();
+    for setup_call in &scenario.setup {
+        let mut params = setup_call.params.clone();
+        if let Some(Value::String(target)) = params.get_mut("target") {
+            *target = match target.as_str() {
+                "$tab" => tab_target_new_grammar.clone(),
+                "$last_pane" => format!("{tab_target_new_grammar}.{last_pane_id}"),
+                other => other.to_string(),
+            };
+        }
+        let result = ok_value(call(
+            &mut stream,
+            &mut connection,
+            &setup_call.method,
+            params,
+        ));
+        // `pane.split`'s own reply, read directly (found while building this scenario, not
+        // assumed from `tab.new`'s own bare-string shape above): `Returns::Identifier`'s
+        // wire form for this method is `{"id": "<hex>"}`, an object, never a bare string.
+        if let Some(new_pane_id) = result.get("id").and_then(Value::as_str) {
+            last_pane_id = new_pane_id.to_string();
+        }
+    }
+
     let pane_id = verify_pane_running_the_scenario(
         &mut stream,
         &mut connection,

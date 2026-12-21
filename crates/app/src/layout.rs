@@ -165,14 +165,8 @@ fn rectangles(layout: &Layout, edges: Edges, gap: f32) -> Vec<Bounds<Pixels>> {
 
 /// `layout`'s own leaves, each with its own pixel rectangle inside `content` - the window's
 /// content area, in the current window size - in [`Layout::leaves`]'s order (`doc-15 R112`).
-/// No `gpui::Window`, no caller yet (`a-window-to-work-in` task 03 is the first).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until a-window-to-work-in task 03 attaches and draws every pane"
-    )
-)]
+/// No `gpui::Window`, no socket. `a-window-to-work-in` task 03's own `window.rs` is the
+/// first caller (`Render::render`'s own per-pane drawing, the two `grid_size` call sites).
 pub(crate) fn pane_rectangles(
     layout: &Layout,
     content: Bounds<Pixels>,

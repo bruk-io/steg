@@ -309,22 +309,27 @@ fn gpui_mouse_button(button: crate::scenario::MouseButton) -> gpui::MouseButton 
 }
 
 /// The real pixel position of grid cell `(column, row)`, read through `AppWindow::
-/// pixel_for_cell` (that method's own doc on why it exists at all).
+/// pixel_for_cell` (that method's own doc on why it exists at all). `a-window-to-work-in`
+/// task 03's own addition: `pixel_for_cell` now needs telling which pane's grid the cell
+/// is in - every scenario this harness runs today attaches exactly one pane, so `AppWindow
+/// ::current_pane_id` (that method's own doc) is the only one any of them could mean.
 ///
 /// # Panics
-/// If no frame has painted this attachment's grid yet - the same "fail loudly with the
-/// real reason" choice `Scenario::load` itself makes (that type's own doc).
+/// If no pane is attached yet, or if no frame has painted its grid yet - the same "fail
+/// loudly with the real reason" choice `Scenario::load` itself makes (that type's own
+/// doc).
 fn cell_position(drawing: &mut Drawing<'_>, column: u16, row: u16) -> gpui::Point<gpui::Pixels> {
     drawing
         .typed_window
         .update(drawing.cx, |view, _window, _cx| {
-            view.pixel_for_cell(column, row)
+            let pane_id = view.current_pane_id()?;
+            view.pixel_for_cell(pane_id, column, row)
         })
         .expect("the headless window is still open")
         .unwrap_or_else(|| {
             panic!(
-                "cell ({column}, {row}) has no pixel position yet - no frame has painted \
-                 this attachment's grid"
+                "cell ({column}, {row}) has no pixel position yet - no pane is attached, \
+                 or no frame has painted this attachment's grid"
             )
         })
 }

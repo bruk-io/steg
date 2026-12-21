@@ -412,7 +412,12 @@ impl AppWindow {
         // every pane's own command names its own, since more than one may share this
         // writer. `tab_target`/`pane_target` move onto `Attachment`/`AttachedState`
         // instead of being consumed here.
-        let mut writer = Writer::new(attached.write_handle, writer_connection, events, pending_pages);
+        let mut writer = Writer::new(
+            attached.write_handle,
+            writer_connection,
+            events,
+            pending_pages,
+        );
 
         // Declared once on open (TASK-1.121 plan §4), from whatever the window's own
         // viewport already is - before any resize has happened, so the grid starts
@@ -519,7 +524,8 @@ impl AppWindow {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
                 };
-                let Some(state) = resolve_stream(&attachment.streams, &mut attachment.panes, stream)
+                let Some(state) =
+                    resolve_stream(&attachment.streams, &mut attachment.panes, stream)
                 else {
                     eprintln!("unexpected Update for unregistered stream {stream}");
                     return false;
@@ -624,7 +630,8 @@ impl AppWindow {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
                 };
-                let Some(state) = resolve_stream(&attachment.streams, &mut attachment.panes, stream)
+                let Some(state) =
+                    resolve_stream(&attachment.streams, &mut attachment.panes, stream)
                 else {
                     eprintln!("unexpected Page reply for unregistered stream {stream}");
                     return false;
@@ -1979,7 +1986,10 @@ mod resolve_stream_tests {
 
         let state = resolve_stream(&streams, &mut panes, 7).expect("stream 7 is registered");
         state.push_str("-touched");
-        assert_eq!(panes.get(&steg_sdk::PaneId::from_raw(0xA)).unwrap(), "a-touched");
+        assert_eq!(
+            panes.get(&steg_sdk::PaneId::from_raw(0xA)).unwrap(),
+            "a-touched"
+        );
         assert_eq!(panes.get(&steg_sdk::PaneId::from_raw(0xB)).unwrap(), "b");
 
         let before = panes.clone();
@@ -1997,8 +2007,11 @@ mod resolve_stream_tests {
         let pane_b = steg_sdk::PaneId::from_raw(0xB);
         let pane_c = steg_sdk::PaneId::from_raw(0xC);
         let mut streams = HashMap::from([(7_u32, pane_a), (8_u32, pane_b), (9_u32, pane_c)]);
-        let mut panes: HashMap<steg_sdk::PaneId, Vec<&str>> =
-            HashMap::from([(pane_a, Vec::new()), (pane_b, Vec::new()), (pane_c, Vec::new())]);
+        let mut panes: HashMap<steg_sdk::PaneId, Vec<&str>> = HashMap::from([
+            (pane_a, Vec::new()),
+            (pane_b, Vec::new()),
+            (pane_c, Vec::new()),
+        ]);
 
         resolve_stream(&streams, &mut panes, 7)
             .expect("stream 7 is registered")
@@ -2037,8 +2050,11 @@ mod resolve_stream_tests {
         let pane_b = steg_sdk::PaneId::from_raw(0xB);
         let pane_c = steg_sdk::PaneId::from_raw(0xC);
         let mut streams = HashMap::from([(7_u32, pane_a), (8_u32, pane_b), (9_u32, pane_c)]);
-        let mut panes: HashMap<steg_sdk::PaneId, Vec<&str>> =
-            HashMap::from([(pane_a, Vec::new()), (pane_b, Vec::new()), (pane_c, Vec::new())]);
+        let mut panes: HashMap<steg_sdk::PaneId, Vec<&str>> = HashMap::from([
+            (pane_a, Vec::new()),
+            (pane_b, Vec::new()),
+            (pane_c, Vec::new()),
+        ]);
 
         resolve_stream(&streams, &mut panes, 7)
             .expect("stream 7 is registered")
@@ -2293,7 +2309,12 @@ mod send_pasted_text_tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(7);
         let (events, _receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(app_side, writer_connection, events, crate::client::pending_pages());
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            crate::client::pending_pages(),
+        );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(7);
         (server_side, server_connection, writer)

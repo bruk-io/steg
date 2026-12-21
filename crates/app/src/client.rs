@@ -48,7 +48,10 @@ pub enum ClientEvent {
     /// `Incoming::Reply` itself carries no stream (a-window-to-work-in/26's own finding), so
     /// this is read off [`PendingPages`]'s own value, or, for a validation failure (no id
     /// ever minted), off the command's own `stream` field directly.
-    Page { stream: u32, result: Result<Page, ApiError> },
+    Page {
+        stream: u32,
+        result: Result<Page, ApiError>,
+    },
     /// The connection ended - a clean EOF, a write that failed, this task's own writer
     /// queue filling up behind a peer that never reads (`Writer`'s own module doc), or a
     /// frame this read-only app's own design does not expect at all: a genuine protocol-
@@ -277,7 +280,13 @@ impl Writer {
     /// what keeps the two in the order the UI issued them. `stream` names the pane whose
     /// own attachment this declaration is for - not this call's own wire target, but the
     /// key [`Writer::disarm`]'s own per-stream check reads.
-    pub(crate) fn declare_size(&mut self, stream: u32, tab_target: String, columns: u16, rows: u16) {
+    pub(crate) fn declare_size(
+        &mut self,
+        stream: u32,
+        tab_target: String,
+        columns: u16,
+        rows: u16,
+    ) {
         self.try_send(WriterCommand::DeclareSize {
             stream,
             tab_target,
@@ -475,9 +484,10 @@ fn write_loop(
                         // (`Connection::call`'s own `validate(...)?` runs before `next_id`
                         // is touched), so `stream` is tagged straight from the command's
                         // own field, never through `pending_pages`.
-                        let _ = context
-                            .events
-                            .unbounded_send(ClientEvent::Page { stream, result: Err(error) });
+                        let _ = context.events.unbounded_send(ClientEvent::Page {
+                            stream,
+                            result: Err(error),
+                        });
                         None
                     }
                 }
@@ -1416,7 +1426,9 @@ mod tests {
             result: Err(error),
         } = event
         else {
-            panic!("expected a refused Page event on stream 7, not a panic and not silence: {event:?}");
+            panic!(
+                "expected a refused Page event on stream 7, not a panic and not silence: {event:?}"
+            );
         };
         assert_eq!(error, refusal);
     }
@@ -1600,26 +1612,17 @@ mod tests {
             received[0]
         );
         assert!(
-            matches!(
-                &received[1],
-                ClientEvent::Update { stream: 8, .. }
-            ),
+            matches!(&received[1], ClientEvent::Update { stream: 8, .. }),
             "expected the update tagged stream 8 second: {:?}",
             received[1]
         );
         assert!(
-            matches!(
-                &received[2],
-                ClientEvent::Update { stream: 7, .. }
-            ),
+            matches!(&received[2], ClientEvent::Update { stream: 7, .. }),
             "expected the update tagged stream 7 third: {:?}",
             received[2]
         );
         assert!(
-            matches!(
-                &received[3],
-                ClientEvent::Ended { stream: 7, .. }
-            ),
+            matches!(&received[3], ClientEvent::Ended { stream: 7, .. }),
             "expected Ended tagged stream 7 last: {:?}",
             received[3]
         );
@@ -1729,8 +1732,7 @@ mod tests {
     /// encoding `Connection` it owns, are what make this sound regardless of how the lock
     /// happens to be contended.
     #[test]
-    fn concurrent_writers_on_one_shared_writer_produce_three_whole_frames_with_no_interleaving()
-     {
+    fn concurrent_writers_on_one_shared_writer_produce_three_whole_frames_with_no_interleaving() {
         const OVERSIZED_LEN: usize = 200_000;
         let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
@@ -1782,7 +1784,10 @@ mod tests {
             let n = server_side
                 .read(&mut buf)
                 .expect("read what a writer wrote");
-            assert_ne!(n, 0, "a writer's own handle closed with nothing left to read");
+            assert_ne!(
+                n, 0,
+                "a writer's own handle closed with nothing left to read"
+            );
             server_connection.receive(&buf[..n]);
         }
 
@@ -1938,7 +1943,8 @@ mod tests {
         let three_clean_frames_decoded = !malformed
             && clean_frames.len() == 3
             && [7_u32, 8, 9].into_iter().all(|stream| {
-                clean_frames.get(&stream) == Some(&vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN])
+                clean_frames.get(&stream)
+                    == Some(&vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN])
             });
         assert!(
             !three_clean_frames_decoded,

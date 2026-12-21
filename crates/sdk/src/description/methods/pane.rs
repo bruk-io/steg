@@ -46,6 +46,11 @@ pub(super) fn pane_fields() -> Vec<Field> {
             ValueKind::Text,
             "Its terminal's size in whole cells, if a client has declared one for its tab",
         ),
+        field(
+            "name",
+            ValueKind::Text,
+            "Its name: the label if it has one, the generated name otherwise",
+        ),
     ]
 }
 

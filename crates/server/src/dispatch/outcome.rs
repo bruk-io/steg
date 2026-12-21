@@ -232,6 +232,7 @@ mod tests {
             program_status: Some("running".to_string()),
             status: Some(steg_sdk::Status::Running),
             size: None,
+            name: "quiet-otter".to_string(),
         }
     }
 

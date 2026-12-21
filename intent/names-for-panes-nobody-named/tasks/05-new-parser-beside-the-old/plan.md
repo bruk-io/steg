@@ -63,6 +63,40 @@ neither is touched by this task).
    removed; a test that the new function and the kernel's own resolution agree on every row of
    the grammar table replaces it.
 
+6. **Review, first round, 2026-12-21 - superseding decision 5(b) above.** `tab_target_
+   supplies_session`/`pane_target_supplies` (decision 5(b)'s own two functions) answered what a
+   target string *supplies*, not what resolution actually *needs* - wrong exactly for a sigil or
+   a bare name that resolves scope-free: a connection with no context at all was refused "has no
+   session" before the kernel was even asked, even though neither needed any context. Fixed by
+   removing both functions outright and changing `Tree::resolve_tab_path_new`/
+   `resolve_pane_path_new`'s own signatures to `Option<SessionId>`/`Option<TabId>`: the kernel
+   now decides, after every scope-free or fallback alternative has already been tried, whether a
+   default was genuinely needed, via a new `Error::IncompleteTarget { part, needs }`; the server
+   passes `context.default_session`/`default_tab` straight through (both already `Option`) and
+   maps that one error to the existing `incomplete_target` wire text. One existing test's own
+   expectation changed with it: a bare pane id with no context at all now reports `"tab"` missing,
+   not `"session"` - made consistent with its own sibling test (same target, only the tab
+   missing), which already expected `"tab"`.
+7. **Review, second round, 2026-12-21 - an unmarked identifier-shaped part stays scoped.** Fixing
+   decision 6 made a second case reachable: a bare, unmarked pane part shaped like a full
+   identifier (eight or more hexadecimal digits, such as `"0000000d"`) was wrongly eligible for
+   R6's whole-server name search (it is "not all digits", the only exclusion decision 6's own code
+   checked), so it reported `NotFound` with the name search's own, always-empty candidate list
+   instead of `IncompleteTarget` naming `"tab"` - its all-decimal sibling (`"00000004"`) already
+   got the right answer, since the all-digit exclusion already caught it. Decided: an unmarked
+   identifier-shaped part stays scoped, exactly like any other unmarked part - R3's scope-free
+   reading is for the *marked* `@` form only. Fixed by excluding an identifier-shaped part from
+   R6 eligibility the same way an all-digit part already is, reusing (not copying) the one test
+   `label::validate` already has for this shape (`label::looks_like_a_full_identifier`, newly
+   named and exported `pub(crate)` from the function `validate` already had inline) - no label or
+   generated name can ever have that shape either, the same reasoning that already excludes a
+   position. **The alternative not taken**: widening an *unmarked* full identifier to resolve
+   scope-free across the whole server too, the way the *marked* `@` form already does - a real
+   change beyond what R2 and R3 state, needing its own requirement, not decided here. Carried
+   forward as a follow-up for the discoverability task (R9): that task's own added help sentence
+   should point a person at the `@` form, rather than this task silently widening what an
+   unmarked part does.
+
 **On splitting this task further: accepted as one task**, on this plan's own reasoning - one
 grammar, and a split would not let the migration task start any sooner. Each step below lands as
 its own commit, in order, so a reviewer can read them in sequence.

@@ -580,13 +580,32 @@ impl Tree {
     /// resolve_pane_by_name_anywhere`] (R6) instead - under the exact
     /// same "no prefix given at all" condition the sigil above uses (a
     /// bare pane part, or one with only an empty leading `.`), and only
-    /// when the part is not all-ASCII-digits (a numeric position miss
-    /// never searches the whole server - no real name is ever all-digit,
-    /// so this never blocks a legitimate lookup). When the scoped attempt
-    /// *was* tried and also failed, R6's own fallback failing too returns
-    /// that *original* tab-scoped `NotFound`, not a new one with the
+    /// when the part could ever actually *be* a name: not all-ASCII-digits
+    /// (a position) and not shaped like a full identifier - eight or more
+    /// hexadecimal digits, [`crate::label::looks_like_a_full_identifier`],
+    /// the same test [`crate::label::validate`] itself refuses a label
+    /// for (review, second round: an unmarked identifier-shaped part such
+    /// as `"0000000d"` is still scoped, same as any other unmarked part -
+    /// R3's scope-free reading is for the *marked* `@`-prefixed form
+    /// only, a decision named again below). Neither a position nor an
+    /// identifier-shaped part ever searches the whole server, since no
+    /// label or generated name can ever have either shape - this never
+    /// blocks a legitimate lookup. When the scoped attempt *was* tried
+    /// and also failed, R6's own fallback failing too returns that
+    /// *original* tab-scoped `NotFound`, not a new one with the
     /// fallback's own (always empty) candidates - decision 2, 2026-12-21:
     /// the candidate list stays scoped.
+    ///
+    /// **Decision, 2026-12-21, second round of review: an unmarked part
+    /// shaped like a full identifier stays scoped - requiring a tab, like
+    /// any other unmarked part - rather than widening it to resolve
+    /// scope-free across the whole server the way the marked `@` form
+    /// does.** The alternative not taken: letting an unmarked full
+    /// identifier resolve server-wide too, which would go beyond R2 and
+    /// R3 as this spec states them and would need its own requirement -
+    /// carried forward as a follow-up for the discoverability task (R9),
+    /// whose own added help sentence should point a person at the `@`
+    /// form instead of silently widening what an unmarked part does.
     ///
     /// `default_session`/`default_tab` are each `None` exactly when the
     /// caller's own context has nothing to fall back on for that level -
@@ -631,8 +650,9 @@ impl Tree {
             return pane_by_id(self.all_panes(), hex);
         }
 
-        let eligible_for_r6_fallback =
-            no_prefix_at_all && !pane_part.chars().all(|c| c.is_ascii_digit());
+        let eligible_for_r6_fallback = no_prefix_at_all
+            && !pane_part.chars().all(|c| c.is_ascii_digit())
+            && !crate::label::looks_like_a_full_identifier(pane_part);
 
         // Resolve as much of a scope as an explicit part, or the
         // connection's own context, actually gives - `None` below means
@@ -2159,5 +2179,204 @@ mod tests {
             }
             other => panic!("expected TargetAmbiguous, got {other:?}"),
         }
+    }
+
+    // --- an unmarked identifier-shaped part stays scoped (review, second
+    // round): R3's scope-free reading is for the *marked* `@` form only -
+    // an unmarked part of eight or more hex digits (`"0000000d"`, every
+    // bit as identifier-shaped as an all-decimal `"00000004"`) must never
+    // reach R6's whole-server name search, since no label or generated
+    // name can ever have that shape either. -----------------------------
+
+    /// Splits `pane` repeatedly, in the same tab, until one of the new
+    /// panes this mints has an id containing a hexadecimal *letter* -
+    /// `Ids`'s shared counter starts at 0, so a fresh tree's first ten
+    /// things are all-decimal; a letter first appears at raw value
+    /// `10` (`0x0a`). Minting for real, rather than constructing a
+    /// `PaneId` directly, so the returned id actually names something in
+    /// `tree` - the found/not-found tests below need a real pane, not a
+    /// fabricated id that happens to look right.
+    fn split_until_a_hex_letter_pane_id(
+        tree: &mut Tree,
+        pane: steg_sdk::PaneId,
+    ) -> steg_sdk::PaneId {
+        for _ in 0..32 {
+            let new_id = tree
+                .split_pane(
+                    pane,
+                    steg_sdk::Direction::Right,
+                    steg_sdk::PaneKind::Terminal,
+                )
+                .unwrap();
+            if new_id
+                .to_string()
+                .chars()
+                .any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit())
+            {
+                return new_id;
+            }
+        }
+        panic!("32 splits minted no hex-letter id - Ids's own counter must have changed shape");
+    }
+
+    /// A session with two tabs: `home` (its own first, default tab, one
+    /// plain pane) and `logs` (a second tab, with one all-decimal pane
+    /// and one hex-letter pane, both minted for real). Returns `(tree,
+    /// session, home_tab, home_pane, logs_tab, logs_decimal_pane,
+    /// logs_hex_pane)`.
+    fn tree_with_decimal_and_hex_letter_panes() -> (
+        Tree,
+        steg_sdk::SessionId,
+        steg_sdk::TabId,
+        steg_sdk::PaneId,
+        steg_sdk::TabId,
+        steg_sdk::PaneId,
+        steg_sdk::PaneId,
+    ) {
+        let mut tree = Tree::new();
+        let session = tree.new_session(None).unwrap();
+        let home_tab = tree.session(session).unwrap().tabs()[0].id();
+        let home_pane = tree
+            .session(session)
+            .unwrap()
+            .tab(home_tab)
+            .unwrap()
+            .panes()[0]
+            .id();
+        let logs_tab = tree.new_tab(session, Some("logs".to_string())).unwrap();
+        let logs_decimal_pane = tree
+            .session(session)
+            .unwrap()
+            .tab(logs_tab)
+            .unwrap()
+            .panes()[0]
+            .id();
+        let logs_hex_pane = split_until_a_hex_letter_pane_id(&mut tree, logs_decimal_pane);
+        (
+            tree,
+            session,
+            home_tab,
+            home_pane,
+            logs_tab,
+            logs_decimal_pane,
+            logs_hex_pane,
+        )
+    }
+
+    #[test]
+    fn both_identifier_shapes_need_a_tab_with_no_context_at_all() {
+        let (tree, _session, _home_tab, _home_pane, _logs_tab, decimal_pane, hex_pane) =
+            tree_with_decimal_and_hex_letter_panes();
+
+        for pane in [decimal_pane, hex_pane] {
+            let part = pane.to_string();
+            match tree.resolve_pane_path_new(&part, None, None) {
+                Err(Error::IncompleteTarget { part: got, needs }) => {
+                    assert_eq!(got, part);
+                    assert_eq!(needs, "tab");
+                }
+                other => {
+                    panic!("expected IncompleteTarget naming \"tab\" for {part:?}, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_identifier_shapes_need_a_tab_with_a_session_but_no_tab_in_context() {
+        let (tree, session, _home_tab, _home_pane, _logs_tab, decimal_pane, hex_pane) =
+            tree_with_decimal_and_hex_letter_panes();
+
+        for pane in [decimal_pane, hex_pane] {
+            let part = pane.to_string();
+            match tree.resolve_pane_path_new(&part, Some(session), None) {
+                Err(Error::IncompleteTarget { part: got, needs }) => {
+                    assert_eq!(got, part);
+                    assert_eq!(needs, "tab");
+                }
+                other => {
+                    panic!("expected IncompleteTarget naming \"tab\" for {part:?}, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_identifier_shapes_are_found_when_the_pane_is_in_the_scoped_tab() {
+        let (tree, session, _home_tab, _home_pane, logs_tab, decimal_pane, hex_pane) =
+            tree_with_decimal_and_hex_letter_panes();
+
+        for pane in [decimal_pane, hex_pane] {
+            let part = pane.to_string();
+            assert_eq!(
+                tree.resolve_pane_path_new(&part, Some(session), Some(logs_tab))
+                    .unwrap(),
+                pane,
+                "part {part:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_identifier_shapes_are_truthfully_not_found_when_the_pane_is_in_another_tab() {
+        // The bug this fix closes: before it, the hex-letter shape
+        // (`!chars().all(ascii_digit)`) was wrongly eligible for R6's
+        // whole-server search, so it reported "matches nothing among 0
+        // candidate(s)" - the *name* search's own, always-empty
+        // candidate list - instead of the *scoped* search's real one
+        // (`home`'s own single pane, below). Both shapes must now agree:
+        // scoped, and honest about what was actually searched.
+        let (tree, session, home_tab, home_pane, _logs_tab, decimal_pane, hex_pane) =
+            tree_with_decimal_and_hex_letter_panes();
+
+        for pane in [decimal_pane, hex_pane] {
+            let part = pane.to_string();
+            match tree.resolve_pane_path_new(&part, Some(session), Some(home_tab)) {
+                Err(Error::TargetNotFound {
+                    part: got,
+                    candidates,
+                }) => {
+                    assert_eq!(got, part);
+                    assert_eq!(
+                        candidates.len(),
+                        1,
+                        "part {part:?} should report home's own one pane as the only candidate \
+                         actually searched, never the name search's own (always empty) one"
+                    );
+                    assert_eq!(candidates[0].id, home_pane.to_string());
+                }
+                other => {
+                    panic!("expected TargetNotFound scoped to home, got {other:?} for {part:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seven_character_hex_letter_part_is_not_identifier_shaped_and_honestly_not_found() {
+        // Seven characters, including a letter: not all-digit (not a
+        // position) and not eight long (not identifier-shaped) - still
+        // eligible for R6's name search, which honestly finds nothing,
+        // since nothing is named this.
+        let tree = Tree::new();
+
+        match tree.resolve_pane_path_new("abcdef1", None, None) {
+            Err(Error::TargetNotFound { part, candidates }) => {
+                assert_eq!(part, "abcdef1");
+                assert_eq!(candidates, Vec::new());
+            }
+            other => panic!("expected TargetNotFound (the name search ran), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn looks_like_a_full_identifier_matches_label_validates_own_boundary() {
+        // The one function both `label::validate` and this eligibility
+        // check now share - proven directly against the same boundary
+        // `label.rs`'s own tests already prove for `validate`.
+        assert!(!crate::label::looks_like_a_full_identifier("deadbee")); // 7
+        assert!(crate::label::looks_like_a_full_identifier("deadbeef")); // 8
+        assert!(crate::label::looks_like_a_full_identifier("deadbeef0")); // 9
+        assert!(!crate::label::looks_like_a_full_identifier("0000000g")); // not hex
     }
 }

@@ -148,6 +148,20 @@ and never tears the whole connection down for it (every *other* pane's own state
 the finding above is that there is no per-pane notion of "the server is gone," and a stray or late
 frame for one stream is not that either). A unit test (see "Proof," below) proves this directly.
 
+**Amended 2026-12-21 - `Ended` ends routing for its own stream only, not the receive task.** Found
+by this task's own builder while drafting pull request 222: today's `Ended` arm returns `true`,
+stopping `window.spawn`'s own loop (`:358-369`) for good - correct with one pane, since there is
+nothing else left for it to deliver, but wrong the moment this task lets several panes share one
+receive task, where it would stop every other pane's updates too. The arm instead removes only
+this stream's entry from `streams` (marking the pane's own state ended, clearing its pointer
+capture and disarming its own stream exactly as it does today) and returns `false`; the receive
+task stops only on `ClientEvent::Disconnected` or at `teardown`. `Disconnected`'s own arm gains a
+guard - it replaces `self.phase` only when at least one attached pane has not yet ended, leaving
+`self.phase` as it is otherwise, still returning `true` unconditionally - so a connection closing
+after a single pane has already ended shows exactly what it does today. See "Amended 2026-12-21"
+at the end of this file for the full finding, including why the obvious fix alone changes what a
+single pane shows, and what a late frame for the ended stream actually hits.
+
 **Ownership: `Client`/`Writer` move from each pane to the one connection.** `AttachedState`
 (`:42-81`) loses `client: Client`, `writer: Writer` and `_receive_task: Task<()>` - none of the
 three is a property of one pane once the connection is shared. `Phase::Attached` (`:91-95`) stops
@@ -355,6 +369,30 @@ and `steg-sdk`.
 - An event for a stream `streams` has no entry for is reported (`eprintln!`, naming the stream and
   the event kind) and otherwise discarded - never routed to another pane's state, never a panic,
   never ending the connection for every other pane too; proven by the unit test above.
+- `ClientEvent::Ended`'s arm removes only its own stream's entry from `streams` and returns
+  `false`, not `true` - the receive task is stopped only by `ClientEvent::Disconnected` or by
+  `teardown`, never by one pane ending.
+- `ClientEvent::Disconnected`'s arm replaces `self.phase` with `Phase::Disconnected` only when at
+  least one attached pane has not yet ended, leaving `self.phase` untouched when every attached
+  pane already has - still returning `true` unconditionally either way - confirmed by a
+  window-less test: one already-ended pane, given a `Disconnected` event, keeps `self.phase` as
+  `Phase::Attached` with that pane's own `ended` reason untouched.
+- The `Ended`/`Disconnected` routing and stop decision is a plain function over `Attachment`'s own
+  data, not a `Context<Self>` method (`crates/app/CLAUDE.md`: `main.rs` cannot open a window in a
+  test run), proven by a window-less test with its own negative control: three streams on one
+  connection, one ends, the other two keep receiving and routing to their own pane's state
+  correctly afterwards; restoring the unconditional stop shows the other two receive nothing
+  further.
+- The pull request states what a late frame for an already-ended stream actually hits - not the
+  "no entry" policy above, but `client.rs`'s own `Connection::close_stream` and
+  `Incoming::UnknownStream`, which ends the whole connection, not only the one stream - and that
+  this is unreachable today by the server's own ordering guarantee (`client.rs:474-477`), not
+  fixed by this task.
+- The pull request names which of the eight scenarios listed below, if any, end a pane during
+  capture (none do, confirmed by reading each one's own `program` line directly - each `exec`s
+  into a reader that outlives the capture) and relies on the two window-less tests above, not the
+  scenario re-capture, as the proof that a single pane's observable behaviour after its program
+  ends is unchanged.
 - `AttachedState` no longer owns a `Client`, a `Writer` or a `_receive_task`; exactly one of each
   exists per connection, on the new `Attachment` `Phase::Attached` wraps, regardless of how many
   panes it holds.
@@ -392,3 +430,208 @@ the top of the scale, for exactly this reason: not because any one piece - the `
 the id-collision finding, the per-stream `disarm` fix, the ownership move, the teardown
 simplification - is itself large, but because all of them have to land, and be provable, in the one
 change that makes them consistent with each other.
+
+## Amended 2026-12-21
+
+Found by this task's own builder while drafting pull request 222, before writing any code: the
+present code assumes a single pane in one more place than "What to build" above named when this
+task was cut. Decided here by the orchestrator, standing in for the owner - this belongs to task
+26, the task whose whole purpose is a connection safe to share, not a task of its own.
+
+**The `Ended` arm stops the one shared receive task, not only its own pane.**
+`handle_client_event`'s `Ended` arm, read directly off `origin/main`
+(`crates/app/src/window.rs:454-481`):
+
+```rust
+ClientEvent::Ended(reason) => {
+    if let Some(state) = self.phase.attached_mut() {
+        state.ended = Some(reason);
+        // Task 10's own fix, review round 3 (orchestrator's own
+        // decision): the pane ending while a button is held clears the held
+        // state and sends nothing - there is nothing left to send to.
+        state.pointer_capture.clear();
+        // The backstop against sending anything further
+        // (TASK-1.129) - `Writer::disarm`, never `Writer::
+        // stop` (that method's own doc has the full
+        // reasoning: `stop` would also end the reader's own
+        // read, turning "the pane ended" into "the
+        // connection ended" right here).
+        state.writer.disarm();
+    }
+    cx.notify();
+    // Stops this receive loop for good, rather than guarding
+    // the `Disconnected` arm above against a later, stray
+    // frame too (`client.rs`'s own `drain` already closes
+    // this connection's side of the stream, so any further
+    // frame on it decodes as a protocol surprise and would
+    // otherwise reach `Disconnected`, overwriting this exact
+    // phase change): nothing can reach this function again
+    // to undo it. The reader thread itself is left running,
+    // parked in its own blocking read, harmless until the
+    // window closes (`teardown`'s own job, unchanged).
+    true
+}
+```
+
+marks the pane's own state ended, clears its pointer capture and disarms its writer - all correct
+per-pane already, or made per-pane by this task's own "disarm must become per-stream" fix above -
+and then returns `true`. That `true` is read by the one loop this connection has
+(`window.spawn`, `:358-369`):
+
+```rust
+let receive_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
+    while let Some(event) = receiver.next().await {
+        let stop = weak
+            .update(cx, |this: &mut Self, cx| {
+                this.handle_client_event(event, cx)
+            })
+            .unwrap_or(true);
+        if stop {
+            break;
+        }
+    }
+});
+```
+
+`stop` ends the `while let` loop outright, for every pane the connection serves, not only the one
+that ended. Today, with one pane, this is the same thing: the loop was only ever going to process
+events for that one pane anyway. Once this task lets several panes share the connection, it stops
+updates for every other pane the moment any one pane's program ends - exactly the single-pane
+assumption task 26 exists to remove, in a place "What to build" above did not name.
+
+The comment's own account of what is left running is accurate and unaffected by this fix: the
+reader OS thread (`Client`'s own `read_loop`, `client.rs:434-453`) keeps blocking on
+`stream.read()` regardless of whether the receive task is running - it is stopped only by
+`Client::stop()`, called from `teardown` (task 25's own fix) or from `Client`/`Writer`'s own
+`Drop`. What this fix changes is only whether anything downstream of the channel keeps reading the
+events that thread keeps sending.
+
+**The fix: `Ended` ends routing for its own stream only.** The arm's
+`if let Some(state) = self.phase.attached_mut()` branch (resolved by stream through `streams`,
+once this task's own read-side change lands) keeps marking that pane's own state ended, clearing
+its pointer capture and disarming its own stream (`state.writer.disarm(stream)`, this task's own
+per-stream `disarm` above) - exactly as today - and additionally removes this one stream's entry
+from `attachment.streams`, the same map "An event for a stream with no entry in `streams`" already
+describes an entry leaving for the *detached* case. The arm returns `false`, not `true`: the
+receive task is not stopped by a pane ending. It now stops only on `ClientEvent::Disconnected`
+(below) or when `teardown` drops it.
+
+**`Disconnected` needs a guard, or removing the unconditional stop changes what a single pane
+shows.** Checked directly, not assumed: `handle_client_event`'s `Disconnected` arm (`:482-486`)
+
+```rust
+ClientEvent::Disconnected => {
+    self.phase = Phase::Disconnected("the server closed the connection".into());
+    cx.notify();
+    true
+}
+```
+
+replaces `self.phase` outright, and `Render::render`'s own match on `Phase::Disconnected(message)`
+(`:1586-1588`) draws a bare `placeholder(&theme, &format!("disconnected: {message}"))`, discarding
+the whole `Attached` map - the frozen terminal and the `describe_end(reason)` banner (`:1617`,
+`:1655-1661`) a person is looking at go away with it. Today, with the `Ended` arm stopping the
+receive task for good, a `Disconnected` event the reader thread sends afterwards (`read_loop`'s own
+unconditional cleanup line, `client.rs:452`, which fires whenever the socket's `read()` returns
+`Ok(0)` or an error - an ordinary thing once the one pane's program has exited and nothing is left
+holding the connection open) is never drained: the window keeps showing the ended banner, forever,
+which is the behaviour "No behaviour change with one pane" and the eight scenarios' own re-capture
+already rely on. Returning `false` from `Ended` instead removes that accidental protection: the
+same later `Disconnected` would now reach this arm and overwrite the ended banner with
+"disconnected: the server closed the connection" - a real, visible change for a single pane, not
+an unreachable corner case; it is the ordinary way a one-pane session ends today (the program
+exits, then the connection closes behind it).
+
+The guard: `Disconnected`'s arm replaces `self.phase` only when at least one pane in
+`attachment.panes` has not yet ended (for example
+`!attachment.panes.values().all(|state| state.ended.is_some())`); when every attached pane is
+already ended, `self.phase` is left exactly as it is. The arm still returns `true`
+unconditionally either way - the connection has genuinely ended, so the receive task stops
+regardless of whether the phase changed - which keeps "the receive task stops only when the
+connection itself ends or the window tears down" true without reaching into the phase decision at
+all. With one pane, already ended, this reproduces today's outcome exactly: the window keeps
+showing the frozen screen and the `describe_end(reason)` banner, nothing further changes what is
+drawn, and the connection's own threads are what `teardown` ends, unchanged.
+
+**What a person and a test can observe, for one pane, after its program ends - stated, and
+required unchanged.** Read off the code above and the render match, this is:
+
+- *What the window shows:* the pane's last screen, frozen, with the `describe_end(reason)` banner
+  beneath it (`Render::render`, `:1617`, `:1655-1661`) - unchanged, since this fix touches neither
+  `AttachedState.ended` nor that render branch.
+- *What still arrives:* nothing that changes what is drawn. The one pane's own stream has no
+  further frames, since the server itself closes its half before ever sending `Ended` (next
+  finding, below); a genuine later `Disconnected` is absorbed by the new guard, exactly as it was
+  previously absorbed by the receive task having already stopped.
+- *Whether anything is still read from the socket:* yes, unchanged either way - the reader OS
+  thread keeps blocking on `read()` until `teardown` or `Drop` calls `Client::stop()`; this was
+  true before this fix and remains true after it, and was never something the receive task's own
+  stop-or-continue decision controlled.
+
+Proof: the eight scenarios' own byte-identical re-capture (above) does not reach this path at all -
+each one's own `program` line was read directly and `exec`s into a long-running reader (`cat`,
+`hexdump`, or a `bash`/`perl` loop) that outlives the capture, never ending a pane. A dedicated
+window-less test is therefore the proof for this path instead (see "Done when," above): one
+attached, already-ended pane, given a `Disconnected` event, must leave `self.phase` as
+`Phase::Attached` with that pane's own `ended` untouched.
+
+**A late frame for the ended stream - checked across all three layers it could be stopped at, not
+only the one this task's own text already names.** The finding that prompted this amendment
+expected a late frame for the just-ended stream to reach `handle_client_event` as an ordinary
+`ClientEvent::Update`/`Ended` tagged with a stream `streams` no longer has an entry for, hitting
+the policy "What to build" already states ("An event for a stream with no entry in `streams`...
+reported (`eprintln!`...) and otherwise discarded"). Checked directly against `client.rs` and
+`wire/connection.rs`, that is not what happens:
+
+1. `client.rs`'s own `drain`, decoding the `Ended` frame itself, already calls
+   `connection.close_stream(stream)` (`:479`) before `window.rs` ever sees the event - existing,
+   unchanged behaviour (decision-2 §3; doc-14, "The end of a pane, on its stream" - the comment
+   immediately above the call names it, `:474-477`: "the server's own half already happened
+   before this frame was ever sent").
+2. A further frame tagged with that same, now-closed stream id therefore never reaches `window.rs`
+   as `Update`/`Ended`/`Page` at all: `Connection::poll` checks
+   `self.open_streams.contains(&frame.stream)` first (`wire/connection.rs:168-173`) and, finding
+   it closed, returns `Incoming::UnknownStream` instead. `client.rs`'s own `drain` groups
+   `UnknownStream` with the frames "this app's own design does not produce or expect"
+   (`:526-534`, `return false`), which makes `read_loop` break its own `loop` and send
+   `ClientEvent::Disconnected` unconditionally (`:452`) - for the whole connection, not only the
+   one stream the stray frame named.
+3. This is unreachable today, and stays unreachable after this fix: the comment at
+   `client.rs:474-477` states the server already closed its own half of the stream before ever
+   sending the `Ended` frame, so it has nothing left to send on that stream id afterwards. The "no
+   entry" policy's own two named cases ("not yet registered," "detached") are therefore the only
+   live ways `handle_client_event` ever sees a stream `streams` has no entry for; a stray frame for
+   a stream that *was* registered and has since ended is not a third way to reach that policy - it
+   is a way to end the whole connection instead, at a layer below `window.rs` and outside this
+   task's own file list.
+
+Named here because the finding that prompted this amendment assumed otherwise and the source says
+differently, not because this task fixes it: sharing one connection among several panes means one
+pane's stray late frame, if the server's own ordering guarantee were ever violated, would end
+every other pane's updates too, the same way the `Ended` arm's unconditional `true` did before this
+fix - just one layer further down, in `client.rs`/`wire/connection.rs`, which this task does not
+touch. Whoever next changes that layer's per-stream handling should read this paragraph first.
+
+**The stop/guard decision is a plain function, not a `Context<Self>` method, because the required
+test cannot open a window.** `crates/app/CLAUDE.md` and `.claude/rules/app.md` both say `main.rs`
+cannot open a window in a test run, and nothing in this crate's own tests constructs a real
+`AppWindow` or calls `handle_client_event` directly - `AttachedState` owns `Task<()>` and
+`Subscription`, neither constructible outside one, the same reason task 25 gave for extracting
+`end_every_attachment` as a plain function rather than testing `teardown` itself. The three-stream
+test and its negative control required above (one stream ends, the other two keep receiving and
+routing correctly; restoring the unconditional stop shows the other two receive nothing further),
+and the one-pane `Disconnected`-after-`Ended` test, must therefore run against a plain function
+taking `Attachment`'s own `streams` map and each pane's `ended` state as data and returning what
+changed and whether to stop - `handle_client_event` calls it and does only the GPUI-touching work
+(the model mutation, `cx.notify()`) around the answer, the same split task 25 already made for
+`end_every_attachment`.
+
+**Size.** Still 8, not raised. Nothing here is a new type or a new mechanism: it reuses the
+`streams` map and the "no entry" policy this task's own text already specifies, and the
+`Disconnected` guard is one boolean check over data the `Attachment` struct already carries. The
+added surface is the extracted stop/guard function, the `Disconnected` guard itself, and two new
+window-less tests (the three-stream routing test with its negative control, and the one-pane
+`Disconnected`-after-`Ended` regression test) - small and mechanical next to the ownership move,
+the id-collision fix and the per-stream `disarm` this task already carries, which is where the
+size-8 ceiling came from in the first place ("Why this is not split further," above). Nothing is
+proposed to move out.

@@ -16,6 +16,7 @@
 //! `.cargo/config.toml`, `third_party/README.md`), never from `just check`.
 #![forbid(unsafe_code)]
 
+mod byte_scan;
 mod client;
 mod colour;
 mod cursor_blink_request;
@@ -23,6 +24,7 @@ mod error;
 mod ids;
 mod label;
 mod moment;
+mod name;
 mod pane;
 mod session;
 mod setting;
@@ -34,6 +36,7 @@ mod tree;
 pub use client::Client;
 pub use error::Error;
 pub use moment::Moment;
+pub use name::RandomIndex;
 pub use pane::{CommandEnded, CommandOutputStarted, Pane};
 pub use session::{Session, TabClosed};
 pub use setting::Settings;

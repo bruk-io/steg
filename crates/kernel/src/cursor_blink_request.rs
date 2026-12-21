@@ -37,6 +37,7 @@
 //! (itself `-D warnings`) would refuse the same way a stray `#[allow]`
 //! never firing would not.
 
+use crate::byte_scan::find_byte;
 use steg_sdk::BlinkRequest;
 
 /// The engine's own cap on how many parameters one CSI sequence carries
@@ -347,6 +348,18 @@ enum ScanState {
 pub(crate) struct CursorBlinkRequest {
     fact: BlinkRequest,
     state: ScanState,
+    /// Test-only: how many bytes this watcher's own `observe_byte`
+    /// actually stepped through its per-byte state machine, as opposed
+    /// to how many `observe`'s own fast path (below) skipped in one
+    /// `find_byte` call while in `ScanState::Ground`. Exists only in a
+    /// test build - gone entirely from a release build of this crate,
+    /// confirmed by `just build (steg-kernel)`'s own non-test
+    /// compilation - and proves the fast path is taken without the
+    /// kernel reading a clock itself (`.claude/rules/kernel.md`):
+    /// `the-cursor-animates-by-default/08-the-watchers-own-fast-path`'s
+    /// own measurement, part 6.
+    #[cfg(test)]
+    bytes_stepped: usize,
 }
 
 impl CursorBlinkRequest {
@@ -357,6 +370,8 @@ impl CursorBlinkRequest {
         Self {
             fact: BlinkRequest::NoRequest,
             state: ScanState::Ground,
+            #[cfg(test)]
+            bytes_stepped: 0,
         }
     }
 
@@ -382,13 +397,70 @@ impl CursorBlinkRequest {
     /// left at the end of `bytes` to the next call. No I/O, no
     /// allocation at all, on any path; logic only, over bytes and this
     /// watcher's own, fixed-size state (`.claude/rules/kernel.md`).
+    ///
+    /// The fast path: while the scan is in `ScanState::Ground`, nothing
+    /// but a literal `ESC` (`0x1B`) can ever leave it
+    /// (`Self::transition_ground`'s own doc, and
+    /// `the-cursor-animates-by-default/08-the-watchers-own-fast-path`'s
+    /// own part 2, which checks that against the real engine's own
+    /// ground-state fast path in `stream.zig`, not merely assumes it),
+    /// so the whole remainder of `bytes` up to the next `ESC` is
+    /// provably a no-op and is skipped in one [`find_byte`] call rather
+    /// than stepped one byte at a time. The search re-runs every time
+    /// the state returns to `ScanState::Ground` mid-buffer - not just
+    /// once at the top - since a recognised sequence can finish, and the
+    /// scan fall back to `Ground`, before `bytes` itself ends. From
+    /// `ESC` onward, until the state machine is back in `ScanState::
+    /// Ground`, every byte still goes through `observe_byte` one at a
+    /// time, exactly as it already did before this fast path existed -
+    /// only `Ground` itself has a one-byte search target, the five
+    /// string states and the CSI/escape states do not (the task's own
+    /// part 3: a string-state fast path is not built here, unmeasured).
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(self.state, ScanState::Ground) {
+                match find_byte(&bytes[i..], 0x1B) {
+                    Some(relative) => {
+                        // Skip straight to the `ESC` - everything before
+                        // it in `ScanState::Ground` is a no-op by
+                        // construction - then step it one byte, the
+                        // ordinary way, since it is the byte that
+                        // actually changes state.
+                        i += relative;
+                        self.observe_byte(bytes[i]);
+                        i += 1;
+                    }
+                    None => {
+                        // No `ESC` anywhere in the remainder: all of it
+                        // is a no-op in `ScanState::Ground`, so nothing
+                        // further to step.
+                        break;
+                    }
+                }
+            } else {
+                self.observe_byte(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+
+    /// The `#[cfg(test)]`-only reference this fast path is checked
+    /// against: `observe`'s own body before this task, with no fast
+    /// path at all - every byte of `bytes` steps `observe_byte` one at a
+    /// time, regardless of state.
+    #[cfg(test)]
+    fn observe_byte_by_byte_reference(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.observe_byte(byte);
         }
     }
 
     fn observe_byte(&mut self, byte: u8) {
+        #[cfg(test)]
+        {
+            self.bytes_stepped += 1;
+        }
         let state = std::mem::replace(&mut self.state, ScanState::Ground);
         self.state = match state {
             ScanState::Ground => Self::transition_ground(byte),
@@ -1354,5 +1426,351 @@ mod tests {
             "the fresh CSI started by 0x9B must not inherit the abandoned sequence's own \
              colon flag"
         );
+    }
+
+    // Amended by `the-cursor-animates-by-default/08-the-watchers-own-fast-
+    // path`: the fast path over `ScanState::Ground`, proved equivalent to a
+    // byte-at-a-time reference (part 5), and the `#[cfg(test)]`-only
+    // step-count counter proving it is actually taken (part 6).
+
+    /// A small, seeded generator (splitmix64) for this module's own
+    /// equivalence corpus - no `rand` dependency, this task's own
+    /// standing limit - chosen for being cheap and well mixed, not for
+    /// cryptographic strength, which a reproducible test fixture never
+    /// needs.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// A value in `[low, high)`.
+        fn range(&mut self, low: usize, high: usize) -> usize {
+            low + (self.next_u64() % (high - low) as u64) as usize
+        }
+    }
+
+    /// `len` bytes of filler that can never itself contain `ESC`
+    /// (`0x1B`) - a mix of plain ASCII text, UTF-8-encoded multi-byte
+    /// text, and raw high bytes (`0x80..=0xFF`), the per-byte kind
+    /// chosen by the generator so one run can land on any of the three -
+    /// exactly the three kinds part 5's own text names ("long runs of
+    /// plain text, UTF-8 text, and high bytes"). Plain ASCII
+    /// (`0x20..=0x7E`) and every byte of a UTF-8 encoding outside ASCII
+    /// (always `>= 0x80`) can never equal `0x1B`; nor can a raw high
+    /// byte, by construction.
+    fn filler_bytes(rng: &mut Lcg, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            match rng.range(0, 3) {
+                0 => out.push(rng.range(0x20, 0x7F) as u8), // plain ASCII
+                1 => {
+                    // A codepoint outside ASCII, encoded as UTF-8: every
+                    // byte of it is >= 0x80.
+                    let codepoint = rng.range(0x00A0, 0x2000) as u32;
+                    if let Some(ch) = char::from_u32(codepoint) {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                _ => out.push(rng.range(0x80, 0x100) as u8), // raw high byte
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Escape-bearing snippets the equivalence corpus plants inside
+    /// filler: every one of the four recognised sequences (including an
+    /// invalid/combined form of each), an unrecognised-but-complete CSI,
+    /// each of the five string types (ST-terminated, and OSC's own bare
+    /// `BEL`), a colon-refused mode-12 sequence, a raw high byte mid-CSI
+    /// in each of the table's three groups
+    /// (`Self::transition_csi`'s own doc), and several forms left
+    /// incomplete at the snippet's own end (the "ends mid-sequence" and
+    /// "ESC as the last byte" cases also get their own dedicated tests,
+    /// below, with no filler after them at all).
+    ///
+    /// The last four snippets each carry **two** sequences, with plain
+    /// text (or nothing at all) between them: every single-sequence
+    /// snippet above only ever exercises `observe`'s own *first*
+    /// `find_byte` search, which always starts at `i == 0` - where
+    /// `i += relative` and a wrong `i = relative` are indistinguishable.
+    /// Only a second, mid-buffer search (after the scan has returned to
+    /// `ScanState::Ground` partway through the buffer) can tell those
+    /// apart, and these four snippets, run through the same offset/split
+    /// machinery below, are what actually exercises it.
+    const EQUIVALENCE_SNIPPETS: &[&[u8]] = &[
+        b"\x1b[2 q",                    // DECSCUSR steady
+        b"\x1b[1 q",                    // DECSCUSR blinking
+        b"\x1b[0 q",                    // DECSCUSR default (explicit 0)
+        b"\x1b[ q",                     // DECSCUSR default (no params)
+        b"\x1b[7 q",                    // DECSCUSR invalid single param
+        b"\x1b[2;3 q",                  // DECSCUSR invalid, more than one param
+        b"\x1b[?12h",                   // mode 12 set, alone
+        b"\x1b[?12l",                   // mode 12 reset, alone
+        b"\x1b[?25;12h",                // mode 12 set, combined
+        b"\x1b[?12:25h",                // mode 12 set, colon-refused
+        b"\x1bc",                       // RIS
+        b"\x1b[!p",                     // DECSTR
+        b"\x1b[5;10H",                  // unrecognised but complete CSI (cursor move)
+        b"\x1b[2K",                     // unrecognised but complete CSI (erase line)
+        b"\x1b]0;title\x1b\\",          // OSC, ST-terminated
+        b"\x1b]0;bell\x07",             // OSC, bare-BEL-terminated
+        b"\x1bP+q544e\x1b\\",           // DCS, ST-terminated
+        b"\x1bX hi \x1b\\",             // SOS, ST-terminated
+        b"\x1b^ pm \x1b\\",             // PM, ST-terminated
+        b"\x1b_ apc \x1b\\",            // APC, ST-terminated
+        b"\x1b[2\x9b?12h",              // raw high byte mid-CSI, group 2 (restarts a CSI)
+        b"\x1b[2\x85 q",                // raw high byte mid-CSI, group 1 (aborts to ground)
+        b"\x1b[2\xa0 q",                // raw high byte mid-CSI, group 3 (undisturbed)
+        b"\x1b[1 qplain text\x1b[?12h", // two sequences, with a ground gap between them
+        b"\x1b[1 q\x1b[?12l",           // two sequences, with no gap at all between them
+        b"\x1b]0;x\x1b\\\x1b[2 q",      // a string, then a CSI, with no gap between them
+        b"\x1b[?12hxyz\x1b[?12l",       // mode 12 set, then reset, with a ground gap
+    ];
+
+    /// Feeds the same `bytes`, split at `split`, to a fast-path watcher
+    /// and to the `#[cfg(test)]`-only byte-at-a-time reference, each as
+    /// two separate calls on the same watcher (so a sequence split
+    /// across calls, including inside its own escape introducer, is
+    /// exercised) - and asserts they land on the same recorded fact
+    /// **and** the same internal `ScanState`. The state comparison is
+    /// not redundant with the fact: two watchers could agree on the
+    /// fact by coincidence (for example, both mid-way through an
+    /// unresolved sequence that has not changed the fact yet) while
+    /// disagreeing on where the fast path's own resume position left
+    /// the scan - the state catches that, the fact alone would not.
+    fn assert_fast_path_agrees_with_the_reference(bytes: &[u8], split: usize, context: &str) {
+        let mut fast = CursorBlinkRequest::new();
+        fast.observe(&bytes[..split]);
+        fast.observe(&bytes[split..]);
+
+        let mut reference = CursorBlinkRequest::new();
+        reference.observe_byte_by_byte_reference(&bytes[..split]);
+        reference.observe_byte_by_byte_reference(&bytes[split..]);
+
+        assert_eq!(
+            fast.fact, reference.fact,
+            "{context}: fact disagrees at split {split} of {bytes:?}"
+        );
+        assert_eq!(
+            fast.state, reference.state,
+            "{context}: internal scan state disagrees at split {split} of {bytes:?}"
+        );
+    }
+
+    /// The equivalence proof (part 5, required): every snippet above,
+    /// planted at every offset `0..=16` relative to the eight-byte word
+    /// `find_byte` scans in (covering the start, middle and end of a
+    /// word, and a search spanning two words), inside a deterministic,
+    /// seeded run of filler drawn from plain text, UTF-8 text and high
+    /// bytes, fed whole and split at every byte boundary across two
+    /// separate `observe` calls - the fast path and the byte-at-a-time
+    /// reference must agree on every one.
+    #[test]
+    fn the_fast_path_agrees_with_a_byte_at_a_time_reference_over_a_seeded_corpus() {
+        let mut rng = Lcg::new(0x5EED_BEEF_CAFE_1234);
+        let mut cases = 0u64;
+        for snippet in EQUIVALENCE_SNIPPETS {
+            for prefix_len in 0..=16 {
+                let mut bytes = filler_bytes(&mut rng, prefix_len);
+                bytes.extend_from_slice(snippet);
+                bytes.extend_from_slice(&filler_bytes(&mut rng, 5));
+
+                let context = format!("snippet {snippet:?}, prefix_len {prefix_len}");
+                for split in 0..=bytes.len() {
+                    assert_fast_path_agrees_with_the_reference(&bytes, split, &context);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(
+            cases > 1000,
+            "the corpus must actually exercise a large number of cases, got {cases}"
+        );
+    }
+
+    /// Long runs with no `ESC` anywhere - plain text, UTF-8 text, and
+    /// high bytes alone - must agree too (and, combined with the step
+    /// count tests below, are what proves the whole run is skipped in
+    /// one step rather than merely "happens to agree").
+    #[test]
+    fn the_fast_path_agrees_with_the_reference_over_long_runs_with_no_escape_at_all() {
+        let mut rng = Lcg::new(0xC0FF_EE15_F00D_BAAD);
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 100] {
+            let bytes = filler_bytes(&mut rng, len);
+            for split in 0..=bytes.len() {
+                assert_fast_path_agrees_with_the_reference(&bytes, split, "no-escape run");
+            }
+        }
+    }
+
+    /// The careful points named explicitly: an empty buffer, a buffer
+    /// shorter than eight bytes, `ESC` as the last byte of a buffer, and
+    /// a buffer that ends in the middle of a sequence - each fed with no
+    /// filler after it at all, so the condition actually lands at the
+    /// buffer's own end rather than being masked by a trailing byte.
+    #[test]
+    fn equivalence_holds_for_an_empty_buffer() {
+        assert_fast_path_agrees_with_the_reference(b"", 0, "empty buffer");
+    }
+
+    #[test]
+    fn equivalence_holds_for_a_buffer_shorter_than_eight_bytes() {
+        let cases: &[&[u8]] = &[b"", b"\x1b", b"ab", b"\x1b[", b"\x1bc", b"1234567"];
+        for bytes in cases {
+            for split in 0..=bytes.len() {
+                assert_fast_path_agrees_with_the_reference(
+                    bytes,
+                    split,
+                    "buffer shorter than eight bytes",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equivalence_holds_when_escape_is_the_last_byte_of_the_buffer() {
+        let cases: &[&[u8]] = &[
+            b"\x1b",
+            b"hello\x1b",
+            b"12345678\x1b",
+            b"\x1b[2 q\x1b",
+            b"\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\x1b",
+        ];
+        for bytes in cases {
+            for split in 0..=bytes.len() {
+                assert_fast_path_agrees_with_the_reference(
+                    bytes,
+                    split,
+                    "ESC as the last byte of the buffer",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equivalence_holds_when_the_buffer_ends_in_the_middle_of_a_sequence() {
+        let cases: &[&[u8]] = &[
+            b"\x1b[",
+            b"\x1b[?12",
+            b"\x1b]0;title",
+            b"\x1b[2:",
+            b"\x1b[2\x9b?12",
+            b"plain text then \x1b[2;",
+        ];
+        for bytes in cases {
+            for split in 0..=bytes.len() {
+                assert_fast_path_agrees_with_the_reference(
+                    bytes,
+                    split,
+                    "buffer ending mid-sequence",
+                );
+            }
+        }
+    }
+
+    // Part 6: the `#[cfg(test)]`-only step-count counter, proving the
+    // fast path is actually taken, with no clock anywhere.
+
+    /// Zero, for a buffer of plain text with no `ESC` anywhere in it -
+    /// the whole buffer is skipped by the search in one step, never
+    /// stepped byte by byte at all.
+    #[test]
+    fn step_count_is_zero_for_a_plain_text_buffer_with_no_escape() {
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(
+            b"the quick brown fox jumps over the lazy dog, again and again, with no escape \
+              anywhere in it at all",
+        );
+        assert_eq!(
+            watcher.bytes_stepped, 0,
+            "a buffer with no ESC must never step observe_byte"
+        );
+    }
+
+    /// Zero, for a buffer of UTF-8 text with no `ESC` anywhere in it.
+    #[test]
+    fn step_count_is_zero_for_a_utf8_text_buffer_with_no_escape() {
+        let mut watcher = CursorBlinkRequest::new();
+        let text = "héllo wörld — café — 日本語のテキストも、長めに、エスケープなしで";
+        watcher.observe(text.as_bytes());
+        assert_eq!(
+            watcher.bytes_stepped, 0,
+            "a UTF-8 buffer with no ESC must never step observe_byte"
+        );
+    }
+
+    /// Zero, for a long run of raw high bytes (`0x80..=0xFF`) with no
+    /// `ESC` anywhere in it either.
+    #[test]
+    fn step_count_is_zero_for_a_high_byte_buffer_with_no_escape() {
+        let mut watcher = CursorBlinkRequest::new();
+        let bytes: Vec<u8> = (0..200).map(|i| 0x80 + (i % 0x80) as u8).collect();
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.bytes_stepped, 0,
+            "a high-byte buffer with no ESC must never step observe_byte"
+        );
+    }
+
+    /// The bytes of each named sequence (`ESC` through the state
+    /// machine's own return to `ScanState::Ground`), for escape-heavy
+    /// input - exactly, with the plain text around each sequence
+    /// contributing nothing to the count.
+    fn escape_heavy_corpus() -> (Vec<u8>, usize) {
+        let filler_a = b"plain text before ";
+        let seq1 = b"\x1b[2 q";
+        let filler_b = b" more plain text in between ";
+        let seq2 = b"\x1b[?12h";
+        let filler_c = b" trailing plain text";
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(filler_a);
+        bytes.extend_from_slice(seq1);
+        bytes.extend_from_slice(filler_b);
+        bytes.extend_from_slice(seq2);
+        bytes.extend_from_slice(filler_c);
+
+        (bytes, seq1.len() + seq2.len())
+    }
+
+    #[test]
+    fn step_count_is_exactly_the_escape_sequences_own_bytes_for_escape_heavy_input() {
+        let (bytes, expected) = escape_heavy_corpus();
+        let mut watcher = CursorBlinkRequest::new();
+        watcher.observe(&bytes);
+        assert_eq!(
+            watcher.bytes_stepped, expected,
+            "only the escape sequences' own bytes are stepped; the plain text around them \
+             must contribute nothing to the count"
+        );
+    }
+
+    /// The same totals, unchanged, when the identical buffer is fed
+    /// split at arbitrary boundaries across separate `observe` calls.
+    #[test]
+    fn step_count_is_unchanged_when_the_same_buffer_is_split_at_arbitrary_boundaries() {
+        let (bytes, expected) = escape_heavy_corpus();
+
+        for split in 0..=bytes.len() {
+            let mut watcher = CursorBlinkRequest::new();
+            watcher.observe(&bytes[..split]);
+            watcher.observe(&bytes[split..]);
+            assert_eq!(
+                watcher.bytes_stepped, expected,
+                "step count must not depend on how the buffer was split, split at {split}"
+            );
+        }
     }
 }

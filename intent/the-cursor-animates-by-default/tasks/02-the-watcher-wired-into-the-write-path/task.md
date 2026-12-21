@@ -273,3 +273,38 @@ the throughput measurement's own before/after pairing - "real work with a real c
 surprising result... not merely plumbing," as that section already says, now carrying two more
 named cases (part 1, above) than it did when first cut, which does not change its own shape of
 risk. `5` still holds, honestly, for the reason already on record, not a new one.
+
+## Amended 2026-12-20 (second part): the fast path moves to its own task
+
+Draft pull request 198 built everything the amendment above and "What to build" ask for and
+found one acceptance criterion unmet: with the watcher wired into every `vt_write` call site,
+the throughput test's two named measurements came in roughly 2.1-2.6x slower than before the
+watcher existed (minimum of five runs: below cap 11847 -> 27097 microseconds, +128.7%; at cap
+11874 -> 24897 microseconds, +109.7%) - against doc-9's own R19 and the 10% budget this task's
+own text already judges by. Pull request 198's own same-commit diagnostic (all four `observe`
+call sites commented out at the final commit, everything else unchanged) found every number
+returning to its pre-watcher range, including the two alternate-screen redraw measurements this
+task's text never named as one of the two judged panes - the cost is a flat per-byte toll at
+every call site, not noise and not specific to the cap or pruning logic.
+
+The orchestrator's decision, standing in for the owner (his own standing rule: a task doing two
+real things is split in two): the fix - a fast path over the watcher's own ground state, plus
+its own equivalence proof and its own measurement - is not built inside this task. It is
+`08-the-watchers-own-fast-path`, depending on task 01 alone, built and merged first, so `main`
+never carries the slower write path at all.
+
+**This task is not to be marked ready until `08-the-watchers-own-fast-path` is `done` and
+`origin/main` (carrying that task's own merge) is merged into this task's own branch.**
+`asdlc task` has no command to add a dependency to an already-cut task's own frontmatter
+(`asdlc task --help`: only `list`, `new`, `show`, `start`), and frontmatter is never
+hand-edited - this line is the record of that dependency instead.
+
+Once resumed, this task's own budget (doc-9's own R19, quoted above) is judged the same way
+pull request 198 already judged it: the same-commit, same-session comparison with the four
+`observe` call sites present and with them commented out, at this task's own final commit,
+both posted - not the across-branch-history pairing alone, which pull request 198's own numbers
+show is too noisy on a shared, loaded machine to judge a budget this tight by itself. If the
+budget is still missed with the fast path in place, the builder stops and reports again, with a
+profile, per this task's own standing limit ("If the throughput budget is missed on either
+pane, stop and report... rather than improvising a fix or merging the regression in") - the
+same thing this task's own report on pull request 198 already did once.

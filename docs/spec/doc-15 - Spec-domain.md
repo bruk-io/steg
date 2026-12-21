@@ -54,6 +54,11 @@ server
 - R10 (M1). Sessions, tabs, and panes can carry labels. Each is addressable by full ID,
   label, position, or an ID suffix of four or more characters. An ambiguous target is an
   error, never a guess.
+- R128 (M1). A pane with no person-given label carries a generated name instead: two
+  lowercase words, minted once when the pane is created. It is never reminted for that
+  pane's life, and it is unique, at the moment it is minted, among every pane's label and
+  every pane's generated name on the whole server, whether or not each is currently
+  showing.
 - R11 (M3). A pane can float above a tab's splits, be moved and resized, and be minimised
   and restored.
 - R12 (M1). The pane model allows kinds other than terminals, even though v1 ships only

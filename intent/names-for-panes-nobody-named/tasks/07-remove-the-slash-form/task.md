@@ -10,8 +10,10 @@ size: 3
 ## What to build
 
 This is plan step 7, the last of the three grammar tasks, landing immediately after the
-migration task with nothing else merged between them. Depends on that task: nothing in the
-repository may still depend on `/` working when this task deletes the path that makes it work.
+migration task with nothing else merged between them *as far as this intent's own grammar work
+goes* - "Amended 2026-12-21" below qualifies this for two more tasks this task must also wait
+on. Depends on that task: nothing in the repository may still depend on `/` working when this
+task deletes the path that makes it work.
 
 `crates/kernel/src/target.rs` - delete the `_old` module/functions wholesale (`split_path`,
 `resolve`'s kind 4 and the rest of it, `resolve_tab_path`/`resolve_pane_path`'s old bodies)
@@ -28,6 +30,16 @@ target: use ':' between a session and what follows it, '.' between a tab and a p
 
 `crates/server/src/dispatch/lookup.rs` - the same `if ... contains('/') { <old> }` branches
 removed, calling the kernel's now-single parser directly.
+
+`crates/server/src/connection.rs::parse_target_pane_id` - task 13 gives this function an
+old-form branch (its own `rsplit('/')`) beside the new one, for the span while both grammars
+are still live. Once this task refuses `/` everywhere else, that branch is not merely unused -
+left in, it would still parse a `/`-containing target and let `pane.detach`'s fallback succeed
+on one, even though the tree itself now refuses that same target outright (`Err(error)`'s own
+new `InvalidTargetPath` is what reaches this fallback in the first place, same as any other
+resolution failure): a `/`-joined target would keep working through this one path after R1
+says it no longer does anywhere. Delete the old-form branch along with the rest of the old path,
+leaving only the new-grammar wrapper task 13 added.
 
 `docs/spec/doc-15 - Spec-domain.md` R10 loses its suffix clause here, gains the marked-id and
 position-guard wording (the length bound, kind 1/kind 2-only path for eight-or-more characters)
@@ -77,28 +89,35 @@ since task 06) still split a target string by hand:**
 rg -nE "rsplit\('[/:.]'\)|split\('[/:.]'\)|splitn\([^)]*'[/:.]'|rsplitn\([^)]*'[/:.]'|split_once\('[/:.]'\)|rsplit_once\('[/:.]'\)|strip_prefix\('[/:.]'\)|strip_suffix\('[/:.]'\)" -g '*.rs' crates/
 ```
 
-Checked directly against the repository as it stands today (before task 13 or window task 03
-land), re-running this now finds nine lines, not six - not because anything is wrong, but
-because this wider pattern also catches two classes task 06's own `/`-only search cannot see:
-the kernel's own new-grammar parser (legitimate - it is the one parser everything else is meant
-to call), and two more sites of unrelated noise that happen to split on `.` or `:` for a reason
-that has nothing to do with a target:
+Checked directly against pull request 226's own final commit (`21bc58f4`) - not `origin/main`,
+which lacks that pull request's own migration and so cannot show what this task will actually
+face - re-running this now finds 14 lines, not six, grouped into five kinds:
 
-- `crates/kernel/src/target.rs`'s own `split_tab_new`/`split_pane_new` (splitting on `:` and
-  `.`) - the new grammar's own parser, the one place this splitting is meant to live.
-- `crates/server/src/dispatch/mod.rs::dispatch_raw`'s `request.method.split_once('.')` - a
-  dispatched method's own `{noun}.{verb}` name (`pane.attach`, `tab.show`, ...), not a target.
-- `crates/server/tests/openpty_race.rs::parse_line`'s `rest.split(':')` - a worker fixture's own
-  `"done:<total>:<failures>"` protocol line, not a target.
-- `crates/kernel/src/terminal.rs`'s `steg://`-style URI host/path split (point (6) of task 06's
-  own amendment, above) - still unrelated, still there.
-- `crates/server/tests/attach.rs`, `pane_page.rs` and `pane_send.rs`'s own `tab_path_of`, and
-  `crates/server/src/connection.rs`'s own `new_pane_path` test helper - each derives one target
-  or id from another target *this same test already built and already knows is valid*, not a
-  second parse of anything a caller sent in; task 06's own plan text already names this exact
-  shape, for this exact function, as a deliberate exception (`attach.rs`: "`tab_path_of`...
-  stays `/`-shaped too... it only ever consumes this function's own return value"), and task 13
-  does not change that.
+- Three lines are the kernel's own new-grammar parser, `crates/kernel/src/target.rs`'s
+  `split_tab_new`/`split_pane_new` (splitting on `:` and `.`) - legitimate, the one parser
+  everything else is meant to call.
+- Two lines are the old grammar's own structural code, already named in task 06's own point
+  (6): `crates/kernel/src/target.rs`'s `split_path_old` and `crates/server/src/dispatch/
+  lookup.rs`'s matching branch. Both are deleted by this task's own "What to build," above -
+  gone by the time this task's own Done when is checked.
+- Two lines are the real de-parsers task 06's own point (6) named and gave an owner: `crates/
+  app/src/window.rs::pane_id_from_target` (owner: window task 03) and `crates/server/src/
+  connection.rs::parse_target_pane_id` (owner: task 13, and now also this task's own "What to
+  build," above, for its old-form branch specifically).
+- Four lines are test-fixture conveniences that derive one target or id from another target
+  *this same test already built and already knows is valid*, not a second parse of anything a
+  caller sent in: `crates/server/tests/attach.rs`, `pane_page.rs` and `pane_send.rs`'s own
+  `tab_path_of`, and `crates/server/src/connection.rs`'s own `new_pane_path` test helper. Task
+  06's own plan text already names this exact shape, for this exact function, as a deliberate
+  exception (`attach.rs`: "`tab_path_of`... stays `/`-shaped too... it only ever consumes this
+  function's own return value") - task 13 migrates `attach.rs`'s copy off `/` but does not
+  change what kind of thing it is, and does not touch the other three.
+- Three lines are unrelated noise, where `/`, `:` or `.` is a separator for something that is
+  not a target at all: `crates/kernel/src/terminal.rs`'s `steg://`-style URI host/path split
+  (already named in task 06's point (6)); `crates/server/src/dispatch/mod.rs::dispatch_raw`'s
+  `request.method.split_once('.')` (a dispatched method's own `{noun}.{verb}` name, such as
+  `pane.attach`, not a target); and `crates/server/tests/openpty_race.rs::parse_line`'s
+  `rest.split(':')` (a worker fixture's own `"done:<total>:<failures>"` protocol line).
 
 Once task 13 and window task 03 both land, re-run this same search: it must return nothing
 outside the kernel's own new-grammar parser (`split_tab_new`/`split_pane_new`, now the *only*
@@ -126,6 +145,9 @@ rather than take this task's word for it.
   '/'"`, proven by a refusal test using that exact message.
 - `crates/server/src/dispatch/lookup.rs`'s old-vs-new branches are removed, calling the kernel's
   single parser directly.
+- `crates/server/src/connection.rs::parse_target_pane_id`'s old-form branch (task 13's own
+  `rsplit('/')` path) is removed; only the new-grammar wrapper remains, confirmed by reading the
+  diff, not assumed.
 - `docs/spec/doc-15 - Spec-domain.md` R10 is reworded: the suffix clause is gone, the marked-id
   and position-guard wording is in.
 - The negative control is posted on the pull request: the new refusal test fails against the

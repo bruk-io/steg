@@ -186,15 +186,16 @@ again rather than built - the two searches above only find construction:
 rg -n "rsplit\('/'\)|split\('/'\)|splitn\(.*'/'|rsplitn\(.*'/'|split_once\('/'\)|rsplit_once\('/'\)|strip_prefix\('/'\)|strip_suffix\('/'\)" -g '*.rs' crates/
 ```
 
-Re-run at this task's own final commit, this finds exactly six lines. One is named non-target
-noise, parallel to point (1)'s own list: `crates/kernel/src/terminal.rs`'s `steg://`-style URI's
-own host/path split (`after_scheme.split_once('/')`), nothing to do with a session/tab/pane
-target. The other five are every one of today's real exceptions:
+Re-run at this task's own final commit, this finds exactly six lines (this search matches a
+split call, not a call chain, so the three dedicated regression tests named in point (2) above
+do not appear here at all - they build their target with `format!`, which is what point (1)'s
+two searches already match them by; this search is a different, narrower list, of every site
+that takes a target apart rather than builds one). One of the six is named non-target noise,
+parallel to point (1)'s own list: `crates/kernel/src/terminal.rs`'s `steg://`-style URI's own
+host/path split (`after_scheme.split_once('/')`), nothing to do with a session/tab/pane target.
+The other five are every one of today's real exceptions:
 
-- The three dedicated old-form regression tests named in point (2) above, which this same
-  search also matches (each resolves its target through the public wrapper, which itself still
-  reads the old form by splitting on `/`) - already excepted there, not repeated here.
-- `crates/kernel/src/target.rs`'s `_old` code (`split_path`, matched at point (1)'s own line) and
+- `crates/kernel/src/target.rs`'s `_old` code (its own `split('/')`, inside `split_path_old`) and
   `crates/server/src/dispatch/lookup.rs`'s matching `if ... contains('/')` branch - the old
   grammar's own structural code, untouched by design until the task after this one deletes it.
   Owner: task `07-remove-the-slash-form`.

@@ -152,13 +152,26 @@ behaviour change, no wire change.
   `Steady`) was run, shown to fail, and reverted - posted on the pull request.
 - The throughput test extends `kernel_write_throughput.rs` with a before/after pairing on a
   below-cap and an at-cap pane, and is judged, once `09-skipping-sequences-that-cannot-matter`
-  is `done` and merged into this task's own branch ("Amended 2026-12-21" below), on three
-  measurements - the below-cap and at-cap panes plus `throughput_alternate_screen_redraw_
-  with_no_resize` - by the median of at least five same-commit, with/without-`observe`
-  pairings per measurement, posted on the pull request against the task convention
-  `kernel_write_throughput.rs`'s own module comment states (quoted in full in "Amended
-  2026-12-21"), with the 10% threshold honoured on all three, or a stop-and-report with the
-  absolute times per megabyte as well as the percentages if any of the three missed it.
+  is `done` and merged into this task's own branch ("Amended 2026-12-21: a second fast path
+  first, and the budget judged on three measurements" below), on three measurements - the
+  below-cap and at-cap panes plus `throughput_alternate_screen_redraw_with_no_resize` - by the
+  median of at least five same-commit, with/without-`observe` pairings per measurement, posted
+  on the pull request against the task convention `kernel_write_throughput.rs`'s own module
+  comment states (quoted in full in "Amended 2026-12-21: a second fast path first, and the
+  budget judged on three measurements"). **Met, per "Amended 2026-12-21 (second part)"
+  below:** the below-cap and at-cap panes are inside the 10% convention (median +3.6% and
+  +4.5%); the escape-heavy measurement is still outside it (median +30.4%) and is accepted by
+  the owner at the figure measured, as a known cost rather than a met budget - this is no
+  longer a stop-and-report, now that the owner has decided.
+- The accepted escape-heavy cost is guarded against quietly growing, without a clock in the
+  kernel and without a flaky timing gate: the watcher's own deterministic step-count tests in
+  `09-skipping-sequences-that-cannot-matter` (merged, `crates/kernel/src/cursor_blink_
+  request.rs`), on the two fixture-shaped streams, plus the wall-clock numbers already recorded
+  on this pull request, stand as that guard - see "Amended 2026-12-21 (second part)" below;
+  nothing further is added by this amendment.
+- The question of asking the vendored engine directly for what a program asked of the cursor's
+  blink, instead of watching for it, is carried to a new intent - not yet opened, and not
+  waited on by this task or by anything else in the current chain.
 - `just test -p steg-sdk -p steg-kernel -p steg-server` passes (or whatever `just
   show-affected` selects for the real diff). `just check` passes on this task's own branch,
   built on top of task 01 - including the removal of task 01's `#[expect(dead_code, ...)]`
@@ -398,3 +411,74 @@ wording above ("this task's own budget (doc-9's own R19, quoted above)") lost th
 along the way; this amendment restores it for how this task's budget is reported from here on:
 against R19, by name, as the reason it matters - never as R19's own figure, and never claimed as
 quoted when it was only cited.
+
+## Amended 2026-12-21 (second part): merged, the escape-heavy cost accepted as a known cost, and the engine-direct question carried onward
+
+Pull request 198 did exactly what this task's own standing limit calls for ("If the throughput
+budget is missed on either pane, stop and report on the pull request with the measured numbers,
+rather than improvising a fix or merging the regression in") once `09-skipping-sequences-that-
+cannot-matter` was merged and the budget re-judged on all three measurements per "Amended
+2026-12-21: a second fast path first, and the budget judged on three measurements" above: it
+stopped, posted the numbers below, and did not mark the pull request ready. The orchestrator
+took that finding to the owner rather than attempting a further fix inside this task.
+
+**The measurements**, read at their source
+(https://github.com/bruk-io/steg/pull/198#issuecomment-7904311978, posted 2026-12-21, the
+measurement taken after `09-skipping-sequences-that-cannot-matter` merged): the below-cap pane's
+median across five same-commit pairings is +3.6%, the at-cap pane's is +4.5% - both inside the
+10% convention `kernel_write_throughput.rs`'s own module comment states (quoted in full above);
+neither is, or is claimed to be, a figure doc-9 R19 itself states - R19 (quoted in full above)
+states no percentage at all. `throughput_alternate_screen_redraw_with_no_resize`'s median across
+five pairings is +30.4%, every one of the five between +23% and +33%, still outside that
+convention: 0.989 ms/MiB with the watcher against 0.758 ms/MiB without, +0.230 ms/MiB extra. The
+same comment confirms the watcher's own byte-stepped share on this fixture matches
+`09-skipping-sequences-that-cannot-matter`'s own claimed figure exactly (3.47%), so the remaining
+~30% wall-clock cost is not explained by bytes stepped at all; its cause is not established - the
+builder's own hypothesis, unconfirmed and not measured here, is the fixed, per-invocation cost of
+the lookahead/search machinery itself, run far more often (relative to the plain text between
+sequences) on this fixture than on the two plain-text panes.
+
+**The owner's decision.** Asked on 2026-12-21 how to proceed between accepting this cost and
+merging, or holding the pull request for a further fix, the owner answered, in his own words
+(relayed by the orchestrator; there is no further source for this exchange, the same way the
+owner's "im not looking to get this sooner" is recorded above with no other source): "Lets merge
+and then add an intent to take on at a later date that looks at 3 as an option." Option 3, as put
+to him: reconsider patching the vendored engine directly - drop this hand-written watcher
+entirely and ask the engine itself what a program requested, at no per-byte cost at all, at the
+price of carrying a patch to third-party code (which the owner chose against earlier, when this
+intent began) and removing the three watcher tasks already merged (01, 08, 09). That trade is why
+it is carried as its own intent rather than decided, or built, inside this one.
+
+**What "done" now means, for this task's own throughput acceptance criterion:**
+
+1. The two plain-text measurements (below-cap, at-cap) are inside the 10% convention by the
+   median of at least five same-commit pairings - met, at +3.6% and +4.5%.
+2. The escape-heavy measurement (`throughput_alternate_screen_redraw_with_no_resize`) is
+   reported with both its percentage (+30.4%, every one of five pairings between +23% and +33%)
+   and its absolute cost (0.989 ms/MiB with, 0.758 ms/MiB without, +0.230 ms/MiB extra), and is
+   accepted by the owner at the figure measured - a known cost carried forward, not a budget this
+   task is being called on to meet.
+3. **A regression guard, so the accepted figure cannot quietly grow.** No clock is added to the
+   kernel and no flaky timing gate is added to this task's own tests or to CI - consistent with
+   `kernel_write_throughput.rs`'s own module comment (quoted above: "Not a pass/fail gate in this
+   file... checked by hand... reported on the task's own pull request against doc-9 R19") and
+   with `.claude/rules/kernel.md`'s standing rule against the kernel reading the clock itself
+   (cited in `09-skipping-sequences-that-cannot-matter`, part 5). The guard this task relies on
+   instead is what `09-skipping-sequences-that-cannot-matter` already built and merged
+   (`crates/kernel/src/cursor_blink_request.rs`, confirmed present at `origin/main` by `git
+   grep bytes_stepped`): its deterministic, non-timing step-count tests on the two fixture-shaped
+   streams that stand in for the measurements above - the cursor-addressing stream
+   (`b"\x1b[1;1Habc\x1b[2;1Hdef"`, `bytes_stepped == 4` fed whole), shaped like
+   `throughput_alternate_screen_redraw_with_no_resize`'s one-cursor-position-sequence-per-row
+   redraw, and the three-colour-sequence stream (`b"\x1b[31mX\x1b[32mY\x1b[0mZ"`,
+   `bytes_stepped == 6` fed whole), shaped like the informational colour-per-cell measurement -
+   plus the wall-clock numbers already recorded on pull request 198, read above. If a later
+   change steps more bytes on either shape, these exact assertions fail before any wall-clock
+   number would need to be re-run to notice. Nothing new is added by this amendment: the guard is
+   exactly these two things, already built and already posted, stated plainly rather than built
+   again.
+4. The question of asking the vendored engine directly, instead of watching for what it asked,
+   is carried to a new intent - not yet opened, to be named in its own document, and not waited
+   on by this task or by anything else in the current chain. `the-cursor-animates-by-default`'s
+   own requirements (R1-R7) and this task's own "Done when" stand as they are regardless of how,
+   or whether, that intent is later taken up.

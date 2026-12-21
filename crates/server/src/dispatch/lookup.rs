@@ -493,7 +493,7 @@ mod tests {
     fn a_fully_explicit_target_resolves_from_context_none_unaffected() {
         let (tree, session, tab, _pane) = tree_with_one_of_each();
         let context = Context::none();
-        let full_path = format!("{session}/{tab}");
+        let full_path = format!("{session}:{tab}");
 
         assert_eq!(resolve_tab_str(&tree, &context, &full_path), Ok(tab));
     }
@@ -505,7 +505,7 @@ mod tests {
     fn a_fully_explicit_pane_target_resolves_from_context_none_unaffected() {
         let (tree, session, tab, pane) = tree_with_one_of_each();
         let context = Context::none();
-        let full_path = format!("{session}/{tab}/{pane}");
+        let full_path = format!("{session}:{tab}.{pane}");
 
         assert_eq!(resolve_pane_str(&tree, &context, &full_path), Ok(pane));
     }
@@ -553,7 +553,7 @@ mod tests {
         let (tree, session, tab, pane) = tree_with_one_of_each();
         let context = Context::none();
 
-        let path = format!("{session}/{tab}/{pane}");
+        let path = format!("{session}:{tab}.{pane}");
         let error = resolve_tab_str(&tree, &context, &path).unwrap_err();
         // InvalidTargetPath also maps to BadRequest (kernel_error.rs), the
         // same code missing_context uses - the code alone cannot tell
@@ -690,10 +690,10 @@ mod tests {
         let (tree, session, tab, pane) = tree_with_one_of_each();
         let context = Context::none();
 
-        let tab_request = request_with_target(&format!("{session}/{tab}"));
+        let tab_request = request_with_target(&format!("{session}:{tab}"));
         assert_eq!(target_tab(&tree, &context, &tab_request), Ok(tab));
 
-        let pane_request = request_with_target(&format!("{session}/{tab}/{pane}"));
+        let pane_request = request_with_target(&format!("{session}:{tab}.{pane}"));
         assert_eq!(target_pane(&tree, &context, &pane_request), Ok(pane));
     }
 
@@ -708,7 +708,7 @@ mod tests {
         let wrong_tab = super::TabId::from_raw(999);
 
         let error =
-            resolve_tab_str(&tree, &context, &format!("{session}/{wrong_tab}")).unwrap_err();
+            resolve_tab_str(&tree, &context, &format!("{session}:{wrong_tab}")).unwrap_err();
         assert_eq!(error.code, ErrorCode::NoSuchTarget);
     }
 

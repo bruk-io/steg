@@ -184,14 +184,14 @@ fn main() {
         .expect("a fresh session has one tab")
         .to_string();
 
-    let tab_target = format!("{session_id}/{tab_id}");
+    let tab_target = format!("{session_id}:{tab_id}");
     let pane_id = verify_pane_running_the_scenario(
         &mut stream,
         &mut connection,
         &tab_target,
         &scenario.program,
     );
-    let pane_target = format!("{tab_target}/{pane_id}");
+    let pane_target = format!("{tab_target}.{pane_id}");
 
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane_target));

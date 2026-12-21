@@ -633,7 +633,7 @@ fn surviving_descriptor_exhaustion_still_serves_existing_connections_and_recover
         &mut client,
         &mut connection,
         "pane.show",
-        json!({"target": format!("{session_id}/1/1")})
+        json!({"target": format!("{session_id}:1.1")})
             .as_object()
             .unwrap()
             .clone(),

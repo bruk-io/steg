@@ -238,7 +238,7 @@ fn new_pane_running(
     let mut params = Map::new();
     params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call_and_read_reply(stream, connection, "pane.list", params);
     let Response::Ok(panes) = response else {
@@ -256,7 +256,7 @@ fn new_pane_running(
     // A bare pane id needs this connection's own session/tab context to
     // resolve too, same reasoning as the tab id above - the full path is
     // what this file's own `attach`/`detach` targets with.
-    format!("{session_id}/{tab_id}/{pane_id}")
+    format!("{session_id}:{tab_id}.{pane_id}")
 }
 
 /// Calls `pane.attach`, decodes the reply as `PaneAttached`, and opens the

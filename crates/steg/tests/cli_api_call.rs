@@ -127,7 +127,7 @@ fn api_call_sends_stdin_params_flat_to_the_named_method() {
     // doc-2 section 4: a bare, one-segment target is read as "in the
     // current session", which this connection has none of - the full
     // `session/tab` path is what a connection with no context must give.
-    let tab_target = format!("{session_id}/{tab_id}");
+    let tab_target = format!("{session_id}:{tab_id}");
 
     let panes_before = run_steg(&["pane", "list", tab_target.as_str(), "--json"], &socket);
     assert_eq!(
@@ -144,7 +144,7 @@ fn api_call_sends_stdin_params_flat_to_the_named_method() {
         .and_then(serde_json::Value::as_str)
         .expect("the first pane has an id")
         .to_owned();
-    let pane_target = format!("{tab_target}/{pane_id}");
+    let pane_target = format!("{tab_target}.{pane_id}");
 
     let stdin = format!(r#"{{"target": "{pane_target}", "direction": "right"}}"#);
     let call = run_steg_with_stdin(&["api", "call", "pane.split"], &socket, &stdin);

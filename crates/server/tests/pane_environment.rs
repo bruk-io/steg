@@ -161,7 +161,7 @@ struct RealPane {
 
 impl RealPane {
     fn path(&self) -> String {
-        format!("{}/{}/{}", self.session_id, self.tab_id, self.pane_id)
+        format!("{}:{}.{}", self.session_id, self.tab_id, self.pane_id)
     }
 }
 
@@ -201,7 +201,7 @@ fn new_pane_running(
     let mut params = Map::new();
     params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call_and_read_reply(stream, connection, "pane.list", params);
     let Response::Ok(panes) = response else {

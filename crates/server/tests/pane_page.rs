@@ -177,7 +177,7 @@ fn new_pane_running(
     let mut params = Map::new();
     params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call_and_read_reply(stream, connection, "pane.list", params);
     let Response::Ok(panes) = response else {
@@ -192,7 +192,7 @@ fn new_pane_running(
         .and_then(Value::as_str)
         .expect("each pane record has an id");
 
-    format!("{session_id}/{tab_id}/{pane_id}")
+    format!("{session_id}:{tab_id}.{pane_id}")
 }
 
 fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> PaneAttached {

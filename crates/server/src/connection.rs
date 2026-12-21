@@ -1121,7 +1121,7 @@ mod tests {
             context,
             &Request {
                 method: "pane.list".to_string(),
-                params: serde_json::json!({"target": format!("{session_id}/{tab_id}")})
+                params: serde_json::json!({"target": format!("{session_id}:{tab_id}")})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -1135,7 +1135,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        format!("{session_id}/{tab_id}/{pane_id}")
+        format!("{session_id}:{tab_id}.{pane_id}")
     }
 
     /// Bounded, polling the one fact that is true exactly once the

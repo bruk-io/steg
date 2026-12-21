@@ -296,9 +296,9 @@ fn attach_over(
     let tab_id = first_id(&tabs, "tab.list")?;
 
     let (tab_id, pane_id) = resolve_pane(&mut stream, &mut connection, &session_id, tab_id)?;
-    let tab_target = format!("{session_id}/{tab_id}");
+    let tab_target = format!("{session_id}:{tab_id}");
 
-    let attach_target = format!("{tab_target}/{pane_id}");
+    let attach_target = format!("{tab_target}.{pane_id}");
     let (id, bytes) = connection
         .attach(Some(&attach_target))
         .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;
@@ -424,7 +424,7 @@ fn resolve_pane(
     session_id: &str,
     tab_id: String,
 ) -> Result<(String, String), StartupError> {
-    let pane_target = format!("{session_id}/{tab_id}");
+    let pane_target = format!("{session_id}:{tab_id}");
     let panes = ok_value(call(
         stream,
         connection,
@@ -461,7 +461,7 @@ fn resolve_pane(
         stream,
         connection,
         "pane.list",
-        params(&[("target", json!(format!("{session_id}/{new_tab_id}")))]),
+        params(&[("target", json!(format!("{session_id}:{new_tab_id}")))]),
     )?)?;
     let pane = first_record(&panes, "pane.list")?;
     let pane_id = pane

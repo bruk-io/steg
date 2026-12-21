@@ -6263,6 +6263,24 @@ mod tests {
         }
     }
 
+    /// The fact `starting_fact_prefix` alone establishes, before the
+    /// random tail runs at all - the same `stream_index % 3` cycling,
+    /// stated as the fact rather than the bytes that produce it. Used so
+    /// the coverage floor below can tell a stream's own final fact apart
+    /// from the one its prefix already gave it, rather than counting
+    /// absolute shares the prefixes alone would satisfy regardless of
+    /// what the random tail does (found by review on this task's own
+    /// pull request: with the three prefixes kept but the generator
+    /// reduced to single random bytes, the old, absolute-share floor
+    /// passed - see `Coverage`'s own doc).
+    fn prefix_fact(stream_index: usize) -> BlinkRequest {
+        match stream_index % 3 {
+            0 => BlinkRequest::NoRequest,
+            1 => BlinkRequest::Steady,
+            _ => BlinkRequest::Blinking,
+        }
+    }
+
     /// A seeded-random number of chunks (at least three) at seeded-random
     /// boundaries (item 3): the whole stream's own byte range, `0..=len`,
     /// split at `chunk_count - 1` boundary points - some chunks may come
@@ -6314,75 +6332,109 @@ mod tests {
     /// whole run rather than per stream, and asserted by the test itself,
     /// so a future change to the alphabet, the prefixes or the stream
     /// length cannot make this run quietly vacuous again without the run
-    /// itself failing to say so. Counts the stream's own *final* fact
-    /// (the same one the whole-stream comparison already reads), not
-    /// every per-chunk intermediate fact.
+    /// itself failing to say so.
+    ///
+    /// **Corrected, after review on this task's own pull request.** The
+    /// first version of this floor counted each stream's own *absolute*
+    /// final fact (how many streams end on `NoRequest`/`Blinking`/
+    /// `Steady`, out of the whole run) - which the three starting-fact
+    /// prefixes alone already satisfy, before the random tail does
+    /// anything at all: with the generator reduced to single random
+    /// bytes (no whole tokens, so the tail essentially never dispatches
+    /// anything - item 1's own reasoning for why the single-byte
+    /// alphabet alone was vacuous) but the three prefixes kept, roughly
+    /// a third of streams start, and then stay, on each of the three
+    /// facts - comfortably clearing both the old "60% moved off
+    /// `NoRequest`" floor and the old "one in seven" per-fact floor,
+    /// while the tail changed almost nothing (the required
+    /// demonstration on the pull request: that reduced generator fails
+    /// the floor below, restored it passes). The floor has to measure
+    /// what the random tail does, not what the fixed prefix already
+    /// guarantees on its own - `prefix_fact` is exactly the fact a
+    /// stream started from, before its own tail ran, so comparing it
+    /// against the stream's own final fact isolates the tail's own
+    /// effect:
+    ///
+    /// - `moved`: how many streams end on a fact *different* from their
+    ///   own prefix's - the tail changed something, in either direction,
+    ///   whichever two facts were involved.
+    /// - `arrived_at[fact]`: of those, how many arrived at each of the
+    ///   three facts specifically, from a *different* starting fact -
+    ///   confirms the tail can reach every fact from somewhere else, not
+    ///   only ever nudge streams into one favourite corner while leaving
+    ///   the other two unreachable by the tail.
     #[derive(Default)]
     struct Coverage {
-        no_request: usize,
-        blinking: usize,
-        steady: usize,
+        moved: usize,
+        arrived_at: [usize; 3],
     }
 
     impl Coverage {
-        fn record(&mut self, fact: BlinkRequest) {
+        fn fact_index(fact: BlinkRequest) -> usize {
             match fact {
-                BlinkRequest::NoRequest => self.no_request += 1,
-                BlinkRequest::Blinking => self.blinking += 1,
-                BlinkRequest::Steady => self.steady += 1,
+                BlinkRequest::NoRequest => 0,
+                BlinkRequest::Blinking => 1,
+                BlinkRequest::Steady => 2,
             }
         }
 
-        /// At least 60% of all streams end on a fact other than
-        /// `NoRequest`; each of the three facts is reached by at least
-        /// one in seven streams (item 4's own floors, measured when this
-        /// task was built and raised above the proposed defaults once
-        /// the real numbers were in - never lowered without a further
-        /// task amendment).
+        /// `prefix_fact` is the fact the stream's own prefix alone
+        /// established; `final_fact` is what the whole-stream comparison
+        /// read once the tail had run too.
+        fn record(&mut self, prefix_fact: BlinkRequest, final_fact: BlinkRequest) {
+            if prefix_fact != final_fact {
+                self.moved += 1;
+                self.arrived_at[Self::fact_index(final_fact)] += 1;
+            }
+        }
+
+        /// At least one in four streams end on a fact different from
+        /// their own prefix's (the tail actually did something); of
+        /// those, each of the three facts is arrived at, from a
+        /// different starting fact, by at least one in twenty-five
+        /// streams of the whole run (the tail can reach every fact from
+        /// somewhere else, not only its own favourite corner).
         ///
         /// Measured at this task's own final commit, both runs
         /// consistent with each other: the bounded run (1,500 streams)
-        /// ends `NoRequest` 24.3% (364), `Blinking` 45.5% (683), `Steady`
-        /// 30.2% (453) - 75.7% moved off `NoRequest`; the large run
-        /// (100,000 streams) ends `NoRequest` 25.1% (25,145), `Blinking`
-        /// 45.5% (45,546), `Steady` 29.3% (29,309) - 74.9% moved. The
-        /// `moved` floor is raised to 60% (comfortably below both
-        /// measured ~75% shares, so a legitimate future change to the
-        /// alphabet or the prefixes has room to move it without tripping
-        /// this floor by accident) - well above task 07's own committed
-        /// run, which never moved at all (0%). The per-fact floor is
-        /// kept at the proposed one-in-seven, deliberately not raised
-        /// to match the measured worst case (`NoRequest` at 24.3%,
-        /// bounded): the token list in `whole_tokens` is expected to
-        /// grow, and each addition shifts these shares (adding the three
-        /// tokens below moved `Steady` from 19.5% to 30.2% on its own) -
-        /// one in seven stays comfortably clear of both the measured
-        /// floor and "zero, always", the figure this task exists to
-        /// correct.
+        /// has 967 streams (64.5%) move off their own prefix's fact, of
+        /// which `NoRequest` is arrived at 229 times (15.3% of the whole
+        /// run), `Blinking` 450 times (30.0%), `Steady` 288 times
+        /// (19.2%); the large run (100,000 streams) has 66,544 streams
+        /// (66.5%) move, arriving at `NoRequest` 16,700 times (16.7%),
+        /// `Blinking` 30,363 times (30.4%), `Steady` 19,481 times
+        /// (19.5%). The `moved` floor (25%) sits comfortably below both
+        /// measured ~65% shares; each `arrived_at` floor (4%, "one in
+        /// twenty-five") sits comfortably below the measured worst case
+        /// (15.3%, `NoRequest` on the bounded run) - the same reasoning
+        /// the first version of this floor already gave for not matching
+        /// the measured numbers exactly: `whole_tokens` is expected to
+        /// grow, and each addition shifts these shares (confirmed
+        /// directly: adding this task's own three extra tokens moved the
+        /// first version's own `Steady` share from 19.5% to 30.2%) - so
+        /// the floor stays clear of both the measured numbers and "zero,
+        /// always, no matter which direction", the figure the required
+        /// demonstration above reproduces for the reduced generator.
         fn assert_floor(&self, streams: usize) {
-            let moved = self.blinking + self.steady;
             assert!(
-                moved * 5 >= streams * 3,
-                "coverage floor missed: only {moved} of {streams} streams ended on a fact \
-                 other than NoRequest (no_request={}, blinking={}, steady={}) - at least 60% \
-                 are required",
-                self.no_request,
-                self.blinking,
-                self.steady
+                self.moved * 4 >= streams,
+                "coverage floor missed: only {} of {streams} streams moved off their own \
+                 prefix's fact - at least one in four is required (arrived_at={:?})",
+                self.moved,
+                self.arrived_at
             );
             for (name, count) in [
-                ("NoRequest", self.no_request),
-                ("Blinking", self.blinking),
-                ("Steady", self.steady),
+                ("NoRequest", self.arrived_at[0]),
+                ("Blinking", self.arrived_at[1]),
+                ("Steady", self.arrived_at[2]),
             ] {
                 assert!(
-                    count * 7 >= streams,
-                    "coverage floor missed: only {count} of {streams} streams ended on {name} \
-                     - at least one in seven is required (no_request={}, blinking={}, \
-                     steady={})",
-                    self.no_request,
-                    self.blinking,
-                    self.steady
+                    count * 25 >= streams,
+                    "coverage floor missed: only {count} of {streams} streams arrived at \
+                     {name} from a different starting fact - at least one in twenty-five is \
+                     required (moved={}, arrived_at={:?})",
+                    self.moved,
+                    self.arrived_at
                 );
             }
         }
@@ -6413,7 +6465,7 @@ mod tests {
             let context = format!("random stream {i}, prefix {}: {bytes:?}", i % 3);
 
             let fact = differential_agreement_fact(&[&bytes], &format!("{context} (whole)"));
-            coverage.record(fact);
+            coverage.record(prefix_fact(i), fact);
 
             let split = rng.range(0, bytes.len() + 1);
             assert_differential_agreement(

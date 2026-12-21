@@ -50,6 +50,42 @@
 //! undisturbed - losing a RIS, or any other recognised escape, arriving
 //! right after one. Fixed; `transition_escape`'s own doc has the
 //! reasoning.
+//!
+//! **A ceiling of the differential run itself, named here so nobody
+//! mistakes it for more than it is** (found by review on
+//! `the-cursor-animates-by-default/10-a-differential-run-that-can-
+//! fail`'s own pull request): a watcher that regressed `Mode12Reset`'s
+//! own mapping (`CsiOutcome::into_fact`) from `Some(BlinkRequest::
+//! NoRequest)` to `Some(BlinkRequest::Steady)` - wrongly treating a
+//! mode-12 reset (`?12l`, the terminfo `cnorm` hazard this module's own
+//! `?12l` correction exists for) as an explicit steady request rather
+//! than no request at all - cannot be caught by that run's own
+//! comparison, at any scale, no matter how it is strengthened: mode 12
+//! only ever touches the engine's own `cursor_blinking` bit, never
+//! `cursor.style`, so a mode-12 reset always leaves the engine's own
+//! `blinking` reading `false` - and `(Steady, blinking == false)` is an
+//! *agreement* row in the comparison table (`terminal.rs`'s own item 5),
+//! identical to what a correctly-resolved `NoRequest` produces against
+//! the same `blinking` value (itself unconstrained). The two outcomes
+//! are indistinguishable to this comparison by construction: nothing
+//! about *how* the engine's own `blinking` reads `false` is visible to
+//! it, only that it does. This is exactly "what the comparison cannot
+//! see" (task 02's own words, carried throughout this intent) applied to
+//! a specific, nameable regression, not a new gap - the differential run
+//! was never going to close it, strengthened or not.
+//!
+//! Two hand-written, direct tests guard this case instead, pinning the
+//! correct mapping the way the differential comparison structurally
+//! cannot: `mode_12_reset_alone_is_no_request` (`?12l` alone) and
+//! `cnorms_own_bytes_resolve_to_no_request` (`cnorm`'s own bytes,
+//! `\x1b[?12l\x1b[?25h`), both below in this module's own `tests`.
+//! Asking the vendored engine directly for
+//! what a program last requested, instead of watching for it, would
+//! close this ceiling along with the rest of this module's own residual
+//! risk - exactly the parked intent task 02's own "Amended 2026-12-21
+//! (second part)" already names ("the question of asking the vendored
+//! engine directly... is carried to a new intent - not yet opened"), not
+//! reopened or waited on here.
 
 use crate::byte_scan::find_byte;
 use steg_sdk::BlinkRequest;

@@ -105,7 +105,8 @@ fn stop_server(stop: &Stopper, handle: std::thread::JoinHandle<()>) {
 fn connect_and_handshake(socket_path: &std::path::Path) -> (UnixStream, Connection) {
     let mut stream = UnixStream::connect(socket_path).unwrap();
     stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
-    let hello_bytes = Connection::send_hello("short-id-collision-test-client", ClientKind::Cli, None);
+    let hello_bytes =
+        Connection::send_hello("short-id-collision-test-client", ClientKind::Cli, None);
     stream.write_all(&hello_bytes).unwrap();
 
     let mut connection = Connection::new(Role::Client, description());
@@ -265,7 +266,12 @@ fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> P
 }
 
 /// Same shape as `attach.rs`'s own `send_input`.
-fn send_input(stream: &mut UnixStream, connection: &Connection, attachment_stream: u32, bytes: &[u8]) {
+fn send_input(
+    stream: &mut UnixStream,
+    connection: &Connection,
+    attachment_stream: u32,
+    bytes: &[u8],
+) {
     let frame = connection
         .send_data(attachment_stream, bytes)
         .expect("a stream this connection has open");
@@ -438,7 +444,8 @@ fn detaching_a_cross_session_target_ending_in_a_short_unmarked_segment_does_not_
     // A second, unrelated session and tab - the malicious target below
     // names *this* tab, not pane A's own, with a trailing part that
     // resolves to nothing inside it.
-    let (session_b, tab_b, _pane_c) = new_pane_running(&mut stream, &mut connection, vec!["sh", "-c", "exit 0"]);
+    let (session_b, tab_b, _pane_c) =
+        new_pane_running(&mut stream, &mut connection, vec!["sh", "-c", "exit 0"]);
 
     let malicious_target = format!("{session_b}:{tab_b}.{short}");
     let mut params = Map::new();
@@ -454,7 +461,12 @@ fn detaching_a_cross_session_target_ending_in_a_short_unmarked_segment_does_not_
 
     // Still delivers: pane A's real program still echoes input sent now,
     // proving the attachment above was never actually torn down.
-    send_input(&mut stream, &connection, attached_a.stream, b"still-alive\n");
+    send_input(
+        &mut stream,
+        &connection,
+        attached_a.stream,
+        b"still-alive\n",
+    );
     let mut held = attached_a.snapshot;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !screen_text(&held).contains("still-alive") {
@@ -463,7 +475,12 @@ fn detaching_a_cross_session_target_ending_in_a_short_unmarked_segment_does_not_
             "pane A never echoed input sent after the malicious detach attempt, holding: {:?}",
             screen_text(&held)
         );
-        let update = next_update(&mut stream, &mut connection, attached_a.stream, Duration::from_secs(5));
+        let update = next_update(
+            &mut stream,
+            &mut connection,
+            attached_a.stream,
+            Duration::from_secs(5),
+        );
         apply_update(&mut held, update);
     }
 
@@ -510,7 +527,12 @@ fn detaching_a_bare_unscoped_short_unmarked_target_does_not_release_an_unrelated
          silently released by coincidence: {response:?}"
     );
 
-    send_input(&mut stream, &connection, attached_a.stream, b"still-alive\n");
+    send_input(
+        &mut stream,
+        &connection,
+        attached_a.stream,
+        b"still-alive\n",
+    );
     let mut held = attached_a.snapshot;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !screen_text(&held).contains("still-alive") {
@@ -519,7 +541,12 @@ fn detaching_a_bare_unscoped_short_unmarked_target_does_not_release_an_unrelated
             "pane A never echoed input sent after the malicious detach attempt, holding: {:?}",
             screen_text(&held)
         );
-        let update = next_update(&mut stream, &mut connection, attached_a.stream, Duration::from_secs(5));
+        let update = next_update(
+            &mut stream,
+            &mut connection,
+            attached_a.stream,
+            Duration::from_secs(5),
+        );
         apply_update(&mut held, update);
     }
 

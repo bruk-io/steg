@@ -191,7 +191,13 @@ fn main() {
         &tab_target,
         &scenario.program,
     );
-    let pane_target = format!("{tab_target}.{pane_id}");
+    // Left `/`-shaped deliberately, alongside `startup.rs`'s own
+    // `attach_target` (that file's own comment has the full reason):
+    // `AppWindow::new`, below, runs `startup::run` internally and builds
+    // its own `attach_target` independently of this variable, so
+    // migrating this one would not even remove the crash - it would
+    // only make this file's own exception less visible next to it.
+    let pane_target = format!("{tab_target}/{pane_id}");
 
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane_target));

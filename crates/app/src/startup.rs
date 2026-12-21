@@ -298,7 +298,22 @@ fn attach_over(
     let (tab_id, pane_id) = resolve_pane(&mut stream, &mut connection, &session_id, tab_id)?;
     let tab_target = format!("{session_id}:{tab_id}");
 
-    let attach_target = format!("{tab_target}.{pane_id}");
+    // Left `/`-shaped deliberately, not migrated with `tab_target` above
+    // (names-for-panes-nobody-named task 06, 2026-12-21): this exact
+    // string becomes `Attached::pane_target`, below, which `crates/app/
+    // src/window.rs::pane_id_from_target` reads back by taking the last
+    // `/`-separated segment - that function is not migrated by this task
+    // (the file is reserved for another builder, mid-flight on the
+    // window's own code), and it is not a hand-built target this task's
+    // own search can find, only a consumer of one. Proven, not assumed:
+    // migrating this one line made `just capture-scenario echoed-keys`
+    // and `scrollback` both panic at `window.rs`'s own `.expect(...)`,
+    // before drawing a single frame - this task's own required
+    // before/after proof is what caught it. The one-line fix
+    // (`pane_id_from_target` reading the last `.`-separated segment
+    // instead) belongs to whichever task next touches `window.rs`,
+    // named on this task's pull request for the orchestrator to route.
+    let attach_target = format!("{tab_target}/{pane_id}");
     let (id, bytes) = connection
         .attach(Some(&attach_target))
         .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;

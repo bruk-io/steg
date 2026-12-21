@@ -35,26 +35,39 @@ pub(crate) fn eq_ignoring_case(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Whether `s` has the shape of a full identifier: eight or more
+/// characters, every one a hexadecimal digit (`steg_sdk::ids`'s own
+/// `format_raw` never prints fewer). [`validate`] refuses a label of this
+/// shape (R7) so a label can never be misread as a full identifier; the
+/// same test is reused, not copied, by `target.rs`'s own R6 eligibility
+/// check (review of `names-for-panes-nobody-named`'s task 05, second
+/// round) - no label or generated name can ever have this shape either,
+/// so a bare part shaped like one is never a name worth searching for,
+/// the same reasoning that already excludes an all-digit part.
+#[must_use]
+pub(crate) fn looks_like_a_full_identifier(s: &str) -> bool {
+    s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Validates a label before it is stored, passing `None` through unchanged.
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidLabel`] if the label contains `/`, `:` or `.`;
 /// begins with `@`; is made only of digits; or is eight or more characters
-/// of nothing but hexadecimal digits (R7). An empty string has no digits to
-/// be "only digits", and is left as a separate, undecided question — this
-/// function does not refuse it.
+/// of nothing but hexadecimal digits (R7, [`looks_like_a_full_identifier`]).
+/// An empty string has no digits to be "only digits", and is left as a
+/// separate, undecided question — this function does not refuse it.
 pub(crate) fn validate(label: Option<String>) -> Result<Option<String>, Error> {
     match label {
         Some(label) => {
             let is_all_digits = !label.is_empty() && label.chars().all(|c| c.is_ascii_digit());
-            let is_long_hex = label.len() >= 8 && label.chars().all(|c| c.is_ascii_hexdigit());
             if label.contains('/')
                 || label.contains(':')
                 || label.contains('.')
                 || label.starts_with('@')
                 || is_all_digits
-                || is_long_hex
+                || looks_like_a_full_identifier(&label)
             {
                 Err(Error::InvalidLabel(label))
             } else {

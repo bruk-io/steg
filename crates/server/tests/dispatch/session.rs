@@ -217,3 +217,46 @@ fn session_show_with_an_unknown_target_is_no_such_target() {
 
     assert_eq!(error.code, ErrorCode::NoSuchTarget);
 }
+
+/// `names-for-panes-nobody-named` R3: a sigil-marked session target
+/// (`@<hex>`, leading zeros dropped) is found by raw id, through a real
+/// dispatch call.
+#[test]
+fn session_show_resolves_a_sigil_marked_session() {
+    let (mut tree, context, api) = fresh();
+    let other = tree.new_session(None).unwrap();
+    let target = format!("@{:x}", other.into_raw());
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("session.show", vec![("target", json!(target))]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(other.to_string()));
+}
+
+/// R11: a session target's own length-guarded position kind, and the
+/// absence of the old identifier-suffix kind - both already true of the
+/// shared matcher every noun goes through, exercised here once more at
+/// the dispatch level for sessions specifically.
+#[test]
+fn session_show_no_longer_resolves_by_identifier_suffix() {
+    let (mut tree, context, api) = fresh();
+    let session = context.default_session.unwrap();
+    let suffix = session.to_string()[4..].to_string();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("session.show", vec![("target", json!(suffix))]),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::NoSuchTarget);
+}

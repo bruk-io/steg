@@ -257,10 +257,9 @@ fact from anywhere `Cursor`/`read_cursor` can see (task 03's own job).
 - Any disagreement the randomised run found beyond the named cases was resolved per the rule in
   item 4: fixed in this task, or named as a residual in the module's own documentation with its
   direction and its own narrow exclusion and pinning test, never in the intolerable direction -
-  met: pull request 219's own run found no disagreement beyond the named cases, at every scale
-  tried. (The run's own power to have found one, had it existed, is exactly what "Amended
-  2026-12-21" below corrects - this bullet is about what was found, not a claim that nothing could
-  have been missed.)
+  met: nothing triggered this rule. Pull request 219's own run reported no disagreement beyond the
+  named cases, at every scale tried, but per the correction above that silence is not itself a
+  clearance - the run, as built, was never shown able to report one.
 - **Added, 2026-12-21**: the amendment below records the reviewer's own confirmation, on pull
   request 219, that task 02's "Amended 2026-12-20" part 2 states a false premise about the
   engine's own default - corrected there, with task 02's own document left unedited, per this

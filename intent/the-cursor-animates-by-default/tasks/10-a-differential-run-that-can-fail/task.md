@@ -39,6 +39,12 @@ this task's own text below, with no open design question left for the builder to
 the genuinely open-ended risk task 07's own "Why this is sized 5" named for reopening the
 watcher's own hand-written parser.
 
+`04-painting-animates-by-default-unless-steady` gained a dated note, 2026-12-21, that it must not
+start before this task is `done` as well as task 07: this task is now the actual check on the
+watcher's own correctness before anything visible depends on it, not task 07's run as committed.
+Nothing here is sized or built differently because of that gate - it is recorded in task 04's own
+text, not repeated as a criterion of this one.
+
 ## What to build
 
 No behaviour change, no wire change, and no further change to `cursor_blink_request.rs`'s own
@@ -347,9 +353,6 @@ generator or a second pair of tests alongside the existing ones.
 - The bounded run's own measured wall time is posted on the pull request and stays inside the same
   order of magnitude already established for this tier; the `#[ignore]`d larger run and its own
   `just` recipe are kept, unchanged in shape, re-measured if their own time changed materially.
-- `04-painting-animates-by-default-unless-steady`'s own dated note naming this task as a gate
-  (added by this amendment, see that task's own text) is not contradicted: nothing here changes
-  the watcher's own behaviour, only the proof of it.
 - `just test -p steg-sdk -p steg-kernel -p steg-server` passes (or whatever `just show-affected`
   selects for the real diff). `just check` passes on this task's own branch, built on top of
   task 07.

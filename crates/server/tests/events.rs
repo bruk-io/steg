@@ -1054,3 +1054,163 @@ fn a_quiet_window_produces_nothing_and_a_change_right_after_produces_exactly_one
 
     stop_server(&stop, handle);
 }
+
+// --- setting.changed: scope-free, this task's own §6/§7 --------------------
+
+/// Proof: `setting.set` on `appearance` (the one setting that already
+/// exists - `cursor-animation` does not exist until task 06) broadcasts
+/// `setting.changed` to a subscriber watching with `--all`/`session:
+/// None`, never scoped to any session - unlike every other event here.
+///
+/// Negative control: with `broadcast_to_every_subscriber` in
+/// `runtime/events.rs` swapped for a call to the existing, session-scoped
+/// `broadcast` (which this `setting.set` has no session to pass as the
+/// scope), this test fails - the second connection, subscribed with
+/// `--all`, receives nothing. Run and reverted, posted on the pull
+/// request.
+#[test]
+fn setting_set_broadcasts_setting_changed_to_every_subscriber_regardless_of_session() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        None,
+        Some("setting.changed"),
+        true,
+    );
+
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    let mut set_params = Map::new();
+    set_params.insert("target".to_string(), json!("appearance"));
+    set_params.insert("value".to_string(), json!("dark"));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "setting.set",
+        set_params,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let event = read_event(&mut sub_stream, &mut sub_connection);
+    assert_eq!(
+        event,
+        TreeEvent::SettingChanged {
+            name: "appearance".into(),
+            value: "dark".into(),
+        }
+    );
+
+    stop_server(&stop, handle);
+}
+
+/// The other verb §5 names: `setting.unset` reverts `appearance` to its
+/// own registry default (`system`, `crates/kernel/src/setting.rs`'s own
+/// `unset_after_set_reverts_to_the_default`) - and broadcasts that
+/// *resulting* value, read from `state.settings.value_of` after dispatch,
+/// never from the request's own params (`setting.unset` carries no
+/// `value` at all, unlike `setting.set`).
+#[test]
+fn setting_unset_broadcasts_setting_changed_with_the_reverted_default() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    let mut set_params = Map::new();
+    set_params.insert("target".to_string(), json!("appearance"));
+    set_params.insert("value".to_string(), json!("dark"));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "setting.set",
+        set_params,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    // Subscribed only after the `set` above, so the one event this test
+    // is about is the only one it has to read.
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        None,
+        Some("setting.changed"),
+        true,
+    );
+
+    let mut unset_params = Map::new();
+    unset_params.insert("target".to_string(), json!("appearance"));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "setting.unset",
+        unset_params,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let event = read_event(&mut sub_stream, &mut sub_connection);
+    assert_eq!(
+        event,
+        TreeEvent::SettingChanged {
+            name: "appearance".into(),
+            value: "system".into(),
+        }
+    );
+
+    stop_server(&stop, handle);
+}
+
+/// C2's own asymmetry, proven against a subscriber that is *not* `--all`
+/// - `filter.session` set to one real session, never checked for a
+/// setting change (spec.md's own "a deliberate asymmetry from every
+/// other event"). The primary proof above already uses `--all`/`session:
+/// None`, which the task's own text names for its negative control - but
+/// `Filter::matches`'s own `scope_ok` is vacuously true whenever `self.
+/// session` is `None`, regardless of the `scope` a session-scoped
+/// `broadcast` is given, so that control cannot actually tell `broadcast`
+/// and `broadcast_to_every_subscriber` apart for a `--all` subscriber.
+/// This test, subscribed to one session and never `--all`, is what a
+/// session-scoped `broadcast` call (wrong `scope`) really fails against -
+/// see this test's own negative control, posted on the pull request.
+#[test]
+fn a_session_scoped_subscriber_still_receives_setting_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    let session_id = ok_id(call(
+        &mut client_stream,
+        &mut client_connection,
+        "session.new",
+        Map::new(),
+    ));
+
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        Some(&session_id),
+        Some("setting.changed"),
+        false,
+    );
+
+    let mut set_params = Map::new();
+    set_params.insert("target".to_string(), json!("appearance"));
+    set_params.insert("value".to_string(), json!("dark"));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "setting.set",
+        set_params,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let event = read_event(&mut sub_stream, &mut sub_connection);
+    assert_eq!(
+        event,
+        TreeEvent::SettingChanged {
+            name: "appearance".into(),
+            value: "dark".into(),
+        }
+    );
+
+    stop_server(&stop, handle);
+}

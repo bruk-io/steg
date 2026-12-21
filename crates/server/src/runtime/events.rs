@@ -285,6 +285,59 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
     }
 }
 
+/// Emits `setting.changed` (this task's own §6) for `"setting.set"`/
+/// `"setting.unset"`: the setting's name comes from `resolved.params`'s
+/// own `target` (both methods require it, already validated by the time
+/// `Response::Ok` reaches this call's own caller), its *resulting* value
+/// from `state.settings.value_of(name)` - read after dispatch already
+/// ran, never re-derived from the request's own `value` parameter, since
+/// `unset` carries none. Silently does nothing if `target` is somehow
+/// missing or not text, or if the name no longer resolves - neither is
+/// reachable once dispatch has already returned `Ok` for one of these two
+/// methods, but this is observability, not a second source of truth, so
+/// it never panics on a shape it merely expects.
+pub(super) fn emit_setting_changed_event(state: &State, request: &Request) {
+    if !matches!(request.method.as_str(), "setting.set" | "setting.unset") {
+        return;
+    }
+    let Some(name) = request.params.get("target").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Ok(value) = state.settings.value_of(name) else {
+        return;
+    };
+    broadcast_to_every_subscriber(
+        state,
+        &steg_sdk::TreeEvent::SettingChanged {
+            name: name.to_string(),
+            value,
+        },
+    );
+}
+
+/// `broadcast`'s own scope-free sibling (this task's own §6): a setting
+/// has no session of its own to match against, so every subscriber whose
+/// `filter.name` allows the event receives it, with `filter.session`
+/// never checked at all (spec.md's own "a deliberate asymmetry from every
+/// other event"). Otherwise the exact same loop `broadcast` already runs
+/// - the same `Connection::emit_event`/`enqueue_control`, and the same
+/// shutdown-on-failure for a subscriber whose queue is full.
+pub(super) fn broadcast_to_every_subscriber(state: &State, event: &steg_sdk::TreeEvent) {
+    let (name, body) = event.to_wire();
+    for subscriber in state.subscribers.values() {
+        let Some(filter) = &subscriber.filter else {
+            continue;
+        };
+        if !filter.name.as_deref().is_none_or(|only| only == name) {
+            continue;
+        }
+        let bytes = Connection::emit_event(&name, body.clone());
+        if subscriber.outbound.enqueue_control(bytes).is_err() {
+            let _ = subscriber.shutdown.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Delivers one event to every subscriber whose own filter matches it
 /// (TASK-1.46 §5/§6/§7) - called from every tree-changing site in this
 /// file, still under the lock that site already holds, with `scope` the

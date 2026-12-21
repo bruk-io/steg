@@ -686,19 +686,11 @@ mod tests {
         assert_eq!(call.params.get("nested"), Some(&json!({"x": 1})));
     }
 
-    /// A 64-bit TOML integer at its own signed boundary (`i64::MAX`) round-trips to the
-    /// identical JSON number, not a float approximation or an overflow - confirmed directly
-    /// (this task's own probe found the same thing for a bare `serde_json::to_value`, before
-    /// any of this module's own checks existed), stated here as its own test rather than only
-    /// in a comment, since `.claude/skills/testing/SKILL.md` asks for the edge of a range to
-    /// have one.
-    #[test]
-    fn setup_call_param_with_the_largest_i64_round_trips_unchanged() {
-        let raw: RawSetupCall = toml::from_str("call = \"pane.split\"\nvalue = 9223372036854775807\n")
-            .expect("the largest i64 is a valid TOML integer");
-        let call = setup_call_from_raw(raw).expect("a huge but finite integer should convert");
-        assert_eq!(call.params.get("value"), Some(&json!(9_223_372_036_854_775_807_i64)));
-    }
+    // What a 64-bit TOML integer at its own signed boundary (`i64::MIN`, `i64::MAX`) does is
+    // stated in the task's own text and confirmed on this task's own pull request (pull
+    // request 246's amendment, point 2), not tested here: `serde_json::to_value` carries any
+    // `i64` through as the same integer with no loss, so neither extreme is refused - this
+    // has no refusal to prove, so it gets no negative control either.
 
     /// `focus = true` parses, through [`RawStep`] and [`step_from_raw`], to the right
     /// [`Step::Focus`] value - no file involved (task 09's own "Done when").

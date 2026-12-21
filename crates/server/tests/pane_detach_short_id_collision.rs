@@ -350,14 +350,14 @@ fn screen_text(screen: &steg_sdk::Screen) -> String {
 
 /// `full_id`'s own raw hex id, stripped of every leading zero - the short,
 /// unmarked text this file's own tests use as the colliding segment.
-/// Panics if the result is empty (the id was all zeros - never happens in
-/// practice, since the counter this server mints ids from is already past
-/// zero by the time a session, its tab and a client have each taken one
-/// first) or is made only of ASCII digits (would risk the *tree's own*
-/// position matching, kind 3, accidentally resolving it within whatever
-/// tab the test's own target names, rather than the target genuinely
-/// failing to resolve and reaching the fallback this file is about) -
-/// either way a loud, named panic rather than a silently wrong test.
+/// Panics if the result is empty (the id was all zeros) or is made only
+/// of ASCII digits (would risk the *tree's own* position matching, kind
+/// 3, accidentally resolving it within whatever tab the test's own
+/// target names, rather than the target genuinely failing to resolve and
+/// reaching the fallback this file is about) - callers are expected to
+/// have already chosen a pane whose id avoids this
+/// ([`new_pane_with_a_letter_in_its_short_id`]), so firing here means
+/// that choice was skipped, not that the server did anything wrong.
 fn short_unmarked_form(full_id: &str) -> String {
     let short = full_id.trim_start_matches('0');
     assert!(
@@ -372,6 +372,43 @@ fn short_unmarked_form(full_id: &str) -> String {
          instead of exercising parse_target_pane_id's fallback at all"
     );
     short.to_string()
+}
+
+/// Mints real panes running `program`, each its own new session, until
+/// one's own raw id's short form ([`short_unmarked_form`]) contains at
+/// least one non-digit hex character (`a`-`f`) - the collision shape
+/// every test in this file needs. Ids come from one small, shared,
+/// sequential counter, so which exact raw value the first pane in a
+/// fresh server gets depends on how many ids whatever else the server
+/// does at startup already consumed - found to differ between
+/// environments directly (the review that found this bug saw `12`
+/// first; this same test, run here, sees `3` first) - so this loop
+/// finds a usable id rather than this test assuming one particular
+/// value stays fixed. Every earlier, unwanted candidate is a short-
+/// lived session left idle for the rest of the test (harmless: this
+/// file's own tests only ever look at the one pane this function
+/// returns).
+///
+/// # Panics
+/// If no candidate in 64 attempts has a short form with a letter in it -
+/// this server's id counter would have to be producing an unexpectedly
+/// narrow range of values for that to happen.
+fn new_pane_with_a_letter_in_its_short_id(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    program: Vec<&str>,
+) -> (String, String, String) {
+    for _ in 0..64 {
+        let candidate = new_pane_running(stream, connection, program.clone());
+        let short = candidate.2.trim_start_matches('0');
+        if !short.is_empty() && !short.chars().all(|c| c.is_ascii_digit()) {
+            return candidate;
+        }
+    }
+    panic!(
+        "no pane's own raw id produced a short form with a hex letter in it within 64 \
+         attempts - this server's own id counter may have changed shape"
+    );
 }
 
 /// The reviewer's own case, reproduced directly: a fully scoped target
@@ -390,7 +427,8 @@ fn detaching_a_cross_session_target_ending_in_a_short_unmarked_segment_does_not_
     // The live, still-attached victim: a real program that keeps
     // running and echoes input, so this test can later prove it is
     // still delivering, not merely still present in a map.
-    let (session_a, tab_a, pane_a) = new_pane_running(&mut stream, &mut connection, vec!["cat"]);
+    let (session_a, tab_a, pane_a) =
+        new_pane_with_a_letter_in_its_short_id(&mut stream, &mut connection, vec!["cat"]);
     let target_a = format!("{session_a}:{tab_a}.{pane_a}");
     let attached_a = attach(&mut stream, &mut connection, &target_a);
     assert!(attached_a.stream > 0);
@@ -454,7 +492,8 @@ fn detaching_a_bare_unscoped_short_unmarked_target_does_not_release_an_unrelated
     let (_socket_dir, socket_path, stop, handle) = start_server();
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
-    let (session_a, tab_a, pane_a) = new_pane_running(&mut stream, &mut connection, vec!["cat"]);
+    let (session_a, tab_a, pane_a) =
+        new_pane_with_a_letter_in_its_short_id(&mut stream, &mut connection, vec!["cat"]);
     let target_a = format!("{session_a}:{tab_a}.{pane_a}");
     let attached_a = attach(&mut stream, &mut connection, &target_a);
     assert!(attached_a.stream > 0);
@@ -507,8 +546,11 @@ fn detaching_a_closed_pane_by_a_marked_short_id_still_releases_it() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
-    let (session_a, tab_a, pane_a) =
-        new_pane_running(&mut stream, &mut connection, vec!["sh", "-c", "exit 0"]);
+    let (session_a, tab_a, pane_a) = new_pane_with_a_letter_in_its_short_id(
+        &mut stream,
+        &mut connection,
+        vec!["sh", "-c", "exit 0"],
+    );
     let target_a = format!("{session_a}:{tab_a}.{pane_a}");
     let attached_a = attach(&mut stream, &mut connection, &target_a);
     assert!(attached_a.stream > 0);

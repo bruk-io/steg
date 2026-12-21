@@ -242,9 +242,16 @@ fn segments_exactly(part: &str, n: usize) -> bool {
 /// actually has (`None` for a part it lacks), and decides for itself,
 /// after every alternative has already failed.
 fn map_new_grammar_error(part: &str, error: steg_kernel::Error) -> ApiError {
-    match error {
-        steg_kernel::Error::IncompleteTarget { needs, .. } => incomplete_target(part, needs),
-        other => map_kernel_error(other),
+    // `if let`, not `match` - a `match` here would need a wildcard arm
+    // over `steg_kernel::Error` (`wildcard_enum_match_arm`, denied:
+    // rust.md's own "match your own enums without a `_` arm" extends to
+    // matching another crate's enum from outside it too), and this is
+    // the one variant this file ever treats differently from
+    // [`map_kernel_error`]'s own, already-exhaustive match.
+    if let steg_kernel::Error::IncompleteTarget { needs, .. } = error {
+        incomplete_target(part, needs)
+    } else {
+        map_kernel_error(error)
     }
 }
 

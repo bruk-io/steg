@@ -144,6 +144,13 @@ struct StatusRecord {
 pub struct Pane {
     id: PaneId,
     label: Option<String>,
+    /// This pane's generated name (R4), minted once by `Tree::
+    /// mint_and_assign_pane_name` right after this pane is created and
+    /// never reminted for its life (R5). Empty only in the window between
+    /// `Pane::new` returning and that one call running - never observed
+    /// empty by anything outside `crate::tree::Tree`'s own pane-creation
+    /// methods, which always mint before returning. See [`Pane::name`].
+    generated_name: String,
     kind: PaneKind,
     program: Option<Program>,
     program_status: Option<ProgramStatus>,
@@ -155,6 +162,7 @@ impl Pane {
         Self {
             id,
             label: None,
+            generated_name: String::new(),
             kind,
             program: None,
             program_status: None,
@@ -172,6 +180,25 @@ impl Pane {
     #[must_use]
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    /// This pane's current name (R4, R5): its label if it has one, its
+    /// generated name otherwise. This is what both `Tree`'s tree-wide
+    /// lookups and the wire's own `name` field read - never [`Pane::
+    /// label`] directly for either purpose, so a generated name is never
+    /// left out of either.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.label().unwrap_or(&self.generated_name)
+    }
+
+    /// Sets this pane's generated name (R4) - `pub(crate)`, called
+    /// exactly once per pane's life, by `Tree::mint_and_assign_pane_name`
+    /// right after the pane is created. Setting or clearing a label never
+    /// calls this: a generated name is retired by a label only by being
+    /// shadowed (R5), never overwritten.
+    pub(crate) fn set_generated_name(&mut self, name: String) {
+        self.generated_name = name;
     }
 
     /// What this pane runs.
@@ -495,6 +522,42 @@ mod tests {
         assert_eq!(pane.program_status(), None);
         assert_eq!(pane.status(moment(0)), None);
         assert!(!pane.closes_on_exit());
+    }
+
+    // --- name (R4, R5) ------------------------------------------------
+
+    #[test]
+    fn name_falls_back_to_the_generated_name_with_no_label() {
+        let mut pane = Pane::new(PaneId::from_raw(1), PaneKind::Terminal);
+        pane.set_generated_name("quiet-otter".to_string());
+
+        assert_eq!(pane.name(), "quiet-otter");
+    }
+
+    #[test]
+    fn name_prefers_the_label_once_one_is_set() {
+        let mut pane = Pane::new(PaneId::from_raw(1), PaneKind::Terminal);
+        pane.set_generated_name("quiet-otter".to_string());
+
+        pane.set_label(Some("logs".to_string())).unwrap();
+
+        assert_eq!(pane.name(), "logs");
+    }
+
+    #[test]
+    fn name_is_unchanged_by_setting_and_then_clearing_a_label() {
+        // R5: "restored when cleared, with no new word chosen" - the same
+        // generated-name string, before and after, proves nothing re-minted
+        // it along the way.
+        let mut pane = Pane::new(PaneId::from_raw(1), PaneKind::Terminal);
+        pane.set_generated_name("quiet-otter".to_string());
+        let before = pane.name().to_string();
+
+        pane.set_label(Some("logs".to_string())).unwrap();
+        pane.set_label(None).unwrap();
+
+        assert_eq!(pane.name(), before);
+        assert_eq!(pane.name(), "quiet-otter");
     }
 
     #[test]

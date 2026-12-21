@@ -313,7 +313,14 @@ fn attach_over(
     // (`pane_id_from_target` reading the last `.`-separated segment
     // instead) belongs to whichever task next touches `window.rs`,
     // named on this task's pull request for the orchestrator to route.
-    let attach_target = format!("{tab_target}/{pane_id}");
+    //
+    // Built fresh from `session_id`/`tab_id`, not by appending to
+    // `tab_target` above (which is itself colon-joined, migrated):
+    // concatenating `/{pane_id}` onto a colon-joined string would mix
+    // separators into one string neither grammar accepts as the
+    // three-part path it means - found running the real capture tool
+    // and reading what the server refused.
+    let attach_target = format!("{session_id}/{tab_id}/{pane_id}");
     let (id, bytes) = connection
         .attach(Some(&attach_target))
         .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;

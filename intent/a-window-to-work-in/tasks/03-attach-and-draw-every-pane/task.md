@@ -368,3 +368,65 @@ whichever it turns out to be).
 
 This amendment takes nothing away from, and changes the wording of nothing already in, the
 plan's own step 3 or either amendment above, beyond the one withdrawn sentence named here.
+
+## Amended 2026-12-21 - third part: the set-up mechanism moves to its own task
+
+From the review of this task's own draft pull request (220,
+`https://github.com/bruk-io/steg/pull/220#issuecomment-7929557902`), decided by the orchestrator,
+standing in for the owner.
+
+**The capture tool's `[[setup]]` mechanism is not part of this task.** The review's own finding 3:
+this task's text licenses only three narrow capture-tool accessor changes
+(`last_applied_seq`/`scrollback_request_in_flight` becoming an all-panes aggregate, and
+`pixel_for_cell` gaining an explicit `pane_id` parameter) - never a new scenario-file mechanism -
+and the one the draft pull request built besides those three (a `[[setup]]` table naming calls
+made before the timeline starts, generalising the driver's own one-time setup calls) has no test
+of its own. The owner's standing rule, the same one that already split out tasks 25 and 26 from
+this exact task, applies again: a new capability of a shared tool is its own task, with tests of
+its own. It is cut as `27-capture-scenario-setup-calls` (depends on nothing but `main`; delivers
+no requirement - `R2`'s own "Checked by" text assumed this mechanism already existed, found false
+by this task's own builder, which is why it is cut now rather than assumed). **It merges first.
+Unlike tasks 25 and 26, this does not hold up starting this task: task 03 already has a full diff
+on its own draft pull request (220); the work this amendment asks for is to merge `origin/main`
+once task 27 lands on it, not to hold off beginning.**
+
+**What this task keeps.** Once task 27 has merged, this task merges `origin/main` at that commit
+and carries forward only the one thing that mechanism exists for here: the scenario fixture
+`split-three-panes.toml`, rewritten if needed to use task 27's own `[[setup]]` mechanism exactly
+as task 27 left it, to build its nested, three-pane layout. This task's own diff drops whatever
+parser, call loop and failure-reporting code its draft (pull request 220) built for this -
+superseded by task 27's own, tested version - and keeps everything else: the rectangle math, the
+per-pane attach loop, the painting-order and typed-`PaneId` work, and every other finding already
+in this file.
+
+**The "existing scenarios unaffected" proof is redone with decoded colour pixels, not an
+alpha-only check.** The review's own finding 2: this task's own posted comparison
+(`PIL.ImageChops.difference(a, b).getbbox() is None` on a decoded RGBA image) only ever compared
+the alpha channel, uniformly 255 in every one of these stills, making the check vacuous; a real
+`Image.convert("RGBA").tobytes()` equality check (or an exact SHA-256 match of the PNG files,
+falling back to decoded pixels when that does not hold) is what this task's own "Done when" claim
+about every existing scenario must actually be checked with, and the result stated truthfully for
+each scenario - not assumed unchanged because the check used before said so.
+
+**Where that truthful comparison finds a real difference, it is shown, not asserted around.** The
+review found one: `pane_rectangles` now insets every pane, including a single, never-split one,
+by `PANE_GAP.resting` from the window edge, exposing this task's own new window-level
+`.bg(theme.surface_ground())` fill through a margin that did not exist before this task - confirmed
+by the review's own direct pixel sampling (columns 0-11 reading `surface.ground`'s own value after
+this task, the pane's own fill before it; column 12 onward identical either way). This task's own
+pull request carries a before-and-after still of a never-split pane (for example
+`echoed-keys.toml`) showing this margin, named as such. This task's own builder reads the design
+artifact directly (decision-10) for the passage that bears on it - at minimum `project/Tokens.dc.html`'s
+"Rules: surfaces," re-read at the source rather than taken from this file or from the review
+comment that found the margin, since neither is itself the artifact - and cites it beside the
+still, with where it was read. Whether this margin is what R3 actually asks for, or a defect to
+fix before this task is done, is for this task's own builder to establish from that reading and
+the rest of the sources, and to report on the pull request - not decided here.
+
+This amendment takes nothing away from, and changes the wording of nothing already in, the plan's
+own step 3 or either amendment above, beyond moving the `[[setup]]` mechanism itself to task 27 and
+redoing the scenario-comparison method named here. It adds one "Done when" line: every existing
+scenario is compared by decoded colour pixels, never an alpha-only check, each scenario's
+difference from `main` stated truthfully, and the never-split-pane margin (if the comparison still
+finds it once task 27's mechanism is in place of this task's own draft) shown before and after with
+its design-artifact citation, as described above.

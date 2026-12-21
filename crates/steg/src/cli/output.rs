@@ -101,15 +101,15 @@ fn render_identifier(value: &Value, json: bool) -> Result<Vec<u8>, RenderError> 
 }
 
 /// `Returns::Record`: one object. `--json` prints it unchanged; plain
-/// text is one tab-separated line, `fields`-order columns (decision 6:
-/// control characters replaced with a single space); `-q` reduces to
-/// `fields[0]`'s own value alone (decision 4) - checked directly: `"id"`
-/// is already `fields[0]` everywhere a record has one (`session`/`tab`/
-/// `pane`/`client`'s own `_fields()` functions), so this is a
-/// generalisation of "the full identifier," not a second rule. A record
-/// with no declared fields at all prints nothing, in every form - not
-/// reachable through any method described today, proved only by this
-/// module's own unit tests with a hand-built empty `fields` list.
+/// text is `render_fields`'s own aligned `field: value` lines (R4,
+/// `display_order`'s own order); `-q` reduces to `fields[0]`'s own value
+/// alone (decision 4) - checked directly: `"id"` is already `fields[0]`
+/// everywhere a record has one (`session`/`tab`/`pane`/`client`'s own
+/// `_fields()` functions), so this is a generalisation of "the full
+/// identifier," not a second rule. A record with no declared fields at
+/// all prints nothing, in every form - not reachable through any method
+/// described today, proved only by this module's own unit tests with a
+/// hand-built empty `fields` list.
 fn render_record(
     fields: &[Field],
     value: &Value,
@@ -131,7 +131,7 @@ fn render_record(
     if json {
         return Ok(json_line(value));
     }
-    Ok(line(&record_row(fields, object)))
+    Ok(render_fields(fields, object))
 }
 
 /// `Returns::Records`: one array of objects. `--json` prints it
@@ -242,15 +242,6 @@ fn lines(texts: impl Iterator<Item = String>) -> Vec<u8> {
         bytes.push(b'\n');
     }
     bytes
-}
-
-/// One record's own tab-separated row, `fields`-order columns.
-fn record_row(fields: &[Field], object: &Map<String, Value>) -> String {
-    fields
-        .iter()
-        .map(|field| scalar_text(&field_value(object, &field.name)))
-        .collect::<Vec<_>>()
-        .join("\t")
 }
 
 /// `fields`, reordered for display (R5) - a pure, presentation-only
@@ -410,6 +401,141 @@ fn table_row(cells: &[String], widths: &[usize]) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// `show`'s own plain-text form (R4): one `field: value` line per
+/// `display_order` (R5) entry, upper-case field names (`render_table`'s
+/// own header convention) padded so every value's own starting column
+/// lines up - the widest name, its own colon, then the same two-space
+/// gap `render_table`'s header uses between columns (`width + 3`: `+1`
+/// for the colon, `+2` for the gap), counted in `char`s, same as R3's
+/// own named limit. A scalar value is `table_cell_text`'s own text (R3:
+/// `-`, `yes`/`no`, `WxH`), inline after the colon - except when that
+/// text is itself empty (today, only a JSON empty string: the kernel
+/// allows `session set --label ""`, and `table_cell_text`'s own
+/// `Value::Null` arm already becomes `"-"`, never empty, so only a
+/// present-but-empty string reaches this), in which case no padding is
+/// printed either - the line is the name and colon alone, the same bare
+/// shape a nested field's own line already has below, rather than
+/// trailing spaces with nothing after them (R3's own words name `null`
+/// and an absent field, not this; widening `-` to cover an empty string
+/// too is a spec question, not decided here). A value that is
+/// genuinely structured - `is_structured` below, which still keeps the
+/// `size` shape inline through `table_cell_text`'s own `WxH` rule rather
+/// than nesting it - prints nothing inline: its own `field:` line ends
+/// bare, and `push_value_lines` indents its contents two spaces
+/// underneath, recursively for any further nesting (today, only
+/// `tab_fields.layout`'s own layout tree reaches this). Called only when
+/// `fields` is non-empty - `render_record`'s own existing guard, left in
+/// place, is what actually keeps a fieldless record printing nothing;
+/// this function repeats that guard defensively, the same way
+/// `render_table` repeats `render_records`'s.
+fn render_fields(fields: &[Field], object: &Map<String, Value>) -> Vec<u8> {
+    if fields.is_empty() {
+        return Vec::new();
+    }
+
+    let ordered = display_order(fields);
+    let names: Vec<String> = ordered
+        .iter()
+        .map(|field| field.name.to_uppercase())
+        .collect();
+    let width = names
+        .iter()
+        .map(|name| name.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let mut field_lines: Vec<String> = Vec::new();
+    for (field, name) in ordered.iter().zip(names.iter()) {
+        let value = field_value(object, &field.name);
+        let prefix = format!("{name}:");
+        if is_structured(&value) {
+            field_lines.push(prefix);
+            push_value_lines(&mut field_lines, &value, 2);
+        } else {
+            let cell = table_cell_text(&value);
+            if cell.is_empty() {
+                field_lines.push(prefix);
+            } else {
+                let pad = (width + 3).saturating_sub(prefix.chars().count());
+                field_lines.push(format!("{prefix}{}{cell}", " ".repeat(pad)));
+            }
+        }
+    }
+
+    let mut bytes = Vec::new();
+    for line in field_lines {
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+/// Whether `value` is genuinely structured for `render_fields`'s own
+/// nesting rule, rather than one more scalar `table_cell_text` already
+/// renders inline (R3). A JSON array is always structured; a JSON
+/// object is structured unless it is the `size` shape
+/// (`is_size_shape`), which `table_cell_text`'s own `WxH` rule keeps
+/// inline even inside `show` (R3's own text: "apply here exactly as in
+/// the table") - the one near miss this function must not nest.
+fn is_structured(value: &Value) -> bool {
+    match value {
+        Value::Array(_) => true,
+        Value::Object(map) => !is_size_shape(map),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+/// `value`'s own lines, recursively, each indented `indent` spaces - the
+/// block `render_fields`'s own `field:` line, or one `key:`/`-` entry
+/// below it, puts underneath itself. A JSON object is one `key: value`
+/// (or, structured, bare `key:` then its own further-indented lines) per
+/// entry, in the object's own key order (`serde_json`'s `preserve_order`
+/// feature, the root `Cargo.toml`'s own comment on it: insertion order,
+/// which for a struct's derived `Serialize` is its own declared field
+/// order - `Layout::Split`'s `orientation`, `ratio`, `first`, `second`,
+/// for instance). A JSON array is one `-`-prefixed entry per element,
+/// the same way - not reachable through any method described today (no
+/// described field is ever itself an array), proved only by this
+/// module's own hand-built unit tests, the same caveat `render_table`'s
+/// own empty-`fields`/empty-`objects` cases already carry. Every scalar
+/// leaf, at any depth, is `table_cell_text`'s own text (R3), exactly as
+/// a table's own cells. Only ever called with a value `is_structured`
+/// already found genuinely structured (`render_fields`/`push_entry`,
+/// both of which check first) - the `Null`/`Bool`/`Number`/`String` arm
+/// below is unreached in practice, kept only so this match stays
+/// exhaustive over every `Value` variant rather than a `_` catch-all.
+fn push_value_lines(out: &mut Vec<String>, value: &Value, indent: usize) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                push_entry(out, &format!("{key}:"), child, indent);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                push_entry(out, "-", item, indent);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            out.push(format!("{}{}", " ".repeat(indent), table_cell_text(value)));
+        }
+    }
+}
+
+/// One `key:`/`-`-labelled entry of `push_value_lines`'s own object or
+/// array form: a scalar prints `"{label} {value}"` on one line; a
+/// structured value prints the bare label alone, then its own lines
+/// (`push_value_lines`, recursively) two further spaces indented.
+fn push_entry(out: &mut Vec<String>, label: &str, value: &Value, indent: usize) {
+    let pad = " ".repeat(indent);
+    if is_structured(value) {
+        out.push(format!("{pad}{label}"));
+        push_value_lines(out, value, indent + 2);
+    } else {
+        out.push(format!("{pad}{label} {}", table_cell_text(value)));
+    }
+}
+
 /// `object`'s own value at `name`, or `Value::Null` when the key is
 /// absent (`pane_fields.exit_code` before a program has ended, for
 /// instance) - a missing field is an empty column, never a dropped one
@@ -554,14 +680,157 @@ mod tests {
 
     // --- Record --------------------------------------------------------------
 
+    /// Task `04-show-as-labelled-lines` (R4): `show`'s plain-text form is
+    /// now one `FIELD: value` line per `display_order` entry, every
+    /// value's own starting column aligned to the widest field name
+    /// (here, `"LABEL:"`, six characters, so every line's own value
+    /// starts at column nine: the colon, plus two spaces, the same gap
+    /// `render_table`'s header uses).
     #[test]
-    fn record_plain_is_one_tab_separated_line_in_fields_order() {
+    fn record_plain_is_aligned_field_value_lines_in_display_order() {
         let returns = Returns::Record {
             fields: id_label_fields(),
         };
         let value = json!({"id": "s1", "label": "work"});
         let bytes = render(&returns, &value, false, false).unwrap();
-        assert_eq!(as_text(bytes), "s1\twork\n");
+        assert_eq!(as_text(bytes), "ID:     s1\nLABEL:  work\n");
+    }
+
+    /// A field name wider than the others pulls every value's own
+    /// starting column out to match it - not fixed to the shortest or an
+    /// arbitrary constant.
+    #[test]
+    fn record_plain_pads_field_names_to_the_widest() {
+        let returns = Returns::Record {
+            fields: vec![
+                field("id", ValueKind::Text),
+                field("program_status", ValueKind::Text),
+            ],
+        };
+        let value = json!({"id": "p1", "program_status": "running"});
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(
+            as_text(bytes),
+            "ID:              p1\nPROGRAM_STATUS:  running\n"
+        );
+    }
+
+    /// R3's own cell rules (`-`, `yes`/`no`, `WxH`) apply to `show`'s own
+    /// scalar values exactly as they do to a table's cells (the spec's
+    /// own text for R4) - proved here independently of
+    /// `table_cell_text`'s own unit tests, through `render_fields` (via
+    /// `render`) directly.
+    #[test]
+    fn record_plain_applies_r3s_cell_rules_to_each_scalar_value() {
+        let returns = Returns::Record {
+            fields: vec![
+                field("id", ValueKind::Text),
+                field("exit_code", ValueKind::Integer),
+                field("running", ValueKind::Text),
+                field("size", ValueKind::Text),
+            ],
+        };
+        let value = json!({
+            "id": "p1",
+            "exit_code": null,
+            "running": true,
+            "size": {"columns": 115, "rows": 30},
+        });
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(
+            as_text(bytes),
+            "ID:         p1\nEXIT_CODE:  -\nRUNNING:    yes\nSIZE:       115x30\n"
+        );
+    }
+
+    /// R4's own one place this spec changes what a reader is shown, not
+    /// only how it is laid out: a `Value::Object` field (`tab_fields.
+    /// layout`'s own shape, hand-built here) prints no value inline on
+    /// its own `field:` line - it ends bare - and its contents are
+    /// indented two spaces underneath instead, recursively: `"second"`
+    /// is itself a further `Value::Object`, nested one level deeper
+    /// again, which is what actually proves the recursion (a single
+    /// level could be written by hand with no recursive call at all).
+    #[test]
+    fn record_plain_nests_a_structured_object_value_indented_underneath_recursively() {
+        let returns = Returns::Record {
+            fields: vec![
+                field("id", ValueKind::Text),
+                field("layout", ValueKind::Text),
+            ],
+        };
+        let value = json!({
+            "id": "t1",
+            "layout": {
+                "split": {
+                    "orientation": "horizontal",
+                    "ratio": 0.5,
+                    "first": {"pane": "p1"},
+                    "second": {
+                        "split": {
+                            "orientation": "vertical",
+                            "ratio": 0.5,
+                            "first": {"pane": "p2"},
+                            "second": {"pane": "p3"},
+                        }
+                    },
+                }
+            },
+        });
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(
+            as_text(bytes),
+            "ID:      t1\n\
+             LAYOUT:\n\
+             \x20\x20split:\n\
+             \x20\x20\x20\x20orientation: horizontal\n\
+             \x20\x20\x20\x20ratio: 0.5\n\
+             \x20\x20\x20\x20first:\n\
+             \x20\x20\x20\x20\x20\x20pane: p1\n\
+             \x20\x20\x20\x20second:\n\
+             \x20\x20\x20\x20\x20\x20split:\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20orientation: vertical\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20ratio: 0.5\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20first:\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20pane: p2\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20second:\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20pane: p3\n"
+        );
+    }
+
+    /// The one near miss `is_structured` must not nest: a `size`-shaped
+    /// object (`pane_fields.size`'s own real shape) stays inline, as
+    /// `WxH`, exactly like `table_cell_text`'s own rule for it - already
+    /// covered by `record_plain_applies_r3s_cell_rules_to_each_scalar_
+    /// value` above; this test instead fixes the *other* half: a near
+    /// miss of that shape (an extra key) still nests, since it is not
+    /// actually the `size` shape.
+    #[test]
+    fn record_plain_nests_an_object_that_is_only_a_near_miss_of_the_size_shape() {
+        let returns = Returns::Record {
+            fields: vec![field("id", ValueKind::Text), field("odd", ValueKind::Text)],
+        };
+        let value = json!({"id": "p1", "odd": {"columns": 1, "rows": 2, "extra": 3}});
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(
+            as_text(bytes),
+            "ID:   p1\nODD:\n  columns: 1\n  rows: 2\n  extra: 3\n"
+        );
+    }
+
+    /// A `Value::Array` nests the same way as a `Value::Object`, one
+    /// `-`-prefixed line per element - not reachable through any method
+    /// described today (no described field is ever itself an array),
+    /// proved only by this hand-built case (`render_table`'s own
+    /// zero-`fields`/zero-`objects` tests carry the same caveat).
+    #[test]
+    fn record_plain_nests_an_array_value_one_line_per_element() {
+        let returns = Returns::Record {
+            fields: vec![field("id", ValueKind::Text), field("tags", ValueKind::Text)],
+        };
+        let value = json!({"id": "p1", "tags": ["a", "b"]});
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(as_text(bytes), "ID:    p1\nTAGS:\n  - a\n  - b\n");
     }
 
     #[test]
@@ -740,8 +1009,13 @@ mod tests {
     /// `size`: declared `ValueKind::Text` but really structured JSON -
     /// rendered correctly with no per-field-name code, because this
     /// module matches the real `Value`, never the declared `ValueKind`.
+    /// Task `04-show-as-labelled-lines`: in `show`'s own form (here), a
+    /// structured value nests under its own bare `field:` line (R4,
+    /// `is_structured`) rather than inlining as compact JSON - a list's
+    /// own row still does that (`render_table`'s own cells, untouched by
+    /// this task: `table_cell_text`'s fallback is still `scalar_text`).
     #[test]
-    fn a_field_declared_text_but_really_structured_renders_its_own_compact_json() {
+    fn a_field_declared_text_but_really_structured_nests_under_its_own_line() {
         let returns = Returns::Record {
             fields: vec![
                 field("id", ValueKind::Text),
@@ -752,12 +1026,17 @@ mod tests {
         let bytes = render(&returns, &value, false, false).unwrap();
         assert_eq!(
             as_text(bytes),
-            "t1\t{\"split\":\"horizontal\",\"panes\":[\"p1\",\"p2\"]}\n"
+            "ID:      t1\nLAYOUT:\n  split: horizontal\n  panes:\n    - p1\n    - p2\n"
         );
     }
 
+    /// A missing field (R3: substituted as `Value::Null` by `field_value`)
+    /// still gets its own `field:` line, never a dropped one - as `-`
+    /// (`table_cell_text`'s own rule for `Value::Null`, R3), not the
+    /// empty string `scalar_text`'s own `-q`/`--json`-shared code path
+    /// prints for it (R6: that path is untouched by this task).
     #[test]
-    fn a_null_field_renders_as_an_empty_column_never_a_dropped_one() {
+    fn a_null_or_absent_field_renders_as_a_dash_never_a_dropped_line() {
         let returns = Returns::Record {
             fields: vec![
                 field("id", ValueKind::Text),
@@ -765,27 +1044,25 @@ mod tests {
             ],
         };
         // The key is absent entirely, not merely null - `pane.exit_code`
-        // before the program has ended (doc-2 section 6's fixed column
-        // count: a missing field is an empty column, never one fewer tab).
+        // before the program has ended.
         let value = json!({"id": "p1"});
         let bytes = render(&returns, &value, false, false).unwrap();
-        assert_eq!(as_text(bytes), "p1\t\n");
+        assert_eq!(as_text(bytes), "ID:         p1\nEXIT_CODE:  -\n");
     }
 
     /// Decision 6: a literal tab, newline and carriage return inside a
-    /// field's own value each become a single space in plain text, so
-    /// "tab-separated" and "one record per line" hold unconditionally -
-    /// `pane_fields.title`, for instance, comes from the program and is
-    /// not otherwise bounded. A record (not `Records`) is enough to
-    /// prove the substitution itself; `scalar_text` is shared by both.
+    /// field's own value each become a single space in plain text
+    /// (`table_cell_text`'s own fallback, `scalar_text`'s sanitisation,
+    /// unchanged by this task) - `pane_fields.title`, for instance, comes
+    /// from the program and is not otherwise bounded. A record (not
+    /// `Records`) is enough to prove the substitution itself.
     ///
     /// Negative control, performed by hand and reverted before
     /// committing (not left as a second `#[test]`): with
     /// `sanitize_for_plain_text` changed to return `raw.to_owned()`
-    /// unconditionally (a no-op), this test fails - `label`'s own
-    /// column keeps its literal `\t`/`\n`/`\r` instead of spaces, so the
-    /// row has more than four tab-separated fields and the assertion
-    /// below does not match.
+    /// unconditionally (a no-op), this test fails - `label`'s own value
+    /// keeps its literal `\t`/`\n`/`\r` instead of spaces, breaking what
+    /// should be its own single line into several.
     #[test]
     fn a_tab_newline_and_carriage_return_inside_a_field_become_single_spaces_in_plain_text() {
         let returns = Returns::Record {
@@ -796,7 +1073,7 @@ mod tests {
         };
         let value = json!({"id": "p1", "label": "a\tb\nc\rd"});
         let bytes = render(&returns, &value, false, false).unwrap();
-        assert_eq!(as_text(bytes), "p1\ta b c d\n");
+        assert_eq!(as_text(bytes), "ID:     p1\nLABEL:  a b c d\n");
     }
 
     /// Decision 6's other half: `--json` keeps the exact value, every
@@ -816,6 +1093,132 @@ mod tests {
             as_text(bytes),
             "{\"id\":\"p1\",\"label\":\"a\\tb\\nc\\rd\"}\n"
         );
+    }
+
+    // --- A present-but-empty value (review finding, PR 188) ------------------
+
+    /// The Important finding from PR 188's review: a field that is present
+    /// but set to the empty string (`session set --label ""` succeeds - the
+    /// kernel only rejects a `/` and an all-digits label, and explicitly
+    /// skips the all-digits check for an empty string, `crates/kernel/src/
+    /// label.rs::validate`) used to leave `render_fields`'s own padding in
+    /// place with nothing after it, so the line ended in trailing spaces.
+    /// R3's own words ("a value that is JSON `null`, or a missing field...
+    /// prints `-`") name `null` and an absent field, not an empty string,
+    /// so the fix narrows to `render_fields` itself rather than widening
+    /// `table_cell_text`'s `-` rule to cover this case too (a spec
+    /// question, not decided here): the line is the name and colon alone,
+    /// the same bare shape a nested field's own line already has.
+    ///
+    /// Negative control, performed by hand and reverted before committing
+    /// (not left as a second `#[test]`): with `render_fields`'s own `if
+    /// cell.is_empty()` branch removed (back to always padding), this test
+    /// fails - the `LABEL` line reads `"LABEL:  "` with two trailing spaces
+    /// before the newline, not ending bare at the colon.
+    #[test]
+    fn a_present_but_empty_string_field_ends_its_show_line_bare_no_trailing_spaces() {
+        let returns = Returns::Record {
+            fields: id_label_fields(),
+        };
+        let value = json!({"id": "s1", "label": ""});
+        let bytes = render(&returns, &value, false, false).unwrap();
+        assert_eq!(as_text(bytes), "ID:     s1\nLABEL:\n");
+    }
+
+    /// A sweep across this module's own fixtures - every shape already
+    /// covered by a test above, plus the present-but-empty-string field the
+    /// review named - asserting the general property the fix above
+    /// restores for `show`: no line of any `show` or `list` output ends in
+    /// a trailing space. `list`'s own last column already never carries
+    /// trailing padding (`render_table`/`table_row`, untouched by this
+    /// task), so this is mostly a regression guard against `show`'s own
+    /// per-field padding reaching past an empty value again, for any shape,
+    /// not only the one fixture above.
+    ///
+    /// Negative control, performed by hand and reverted before committing
+    /// (not left as a second `#[test]`): with the same `if cell.is_empty()`
+    /// branch removed, this test fails on the present-but-empty-string
+    /// `show` fixture below, for the same reason the test above does.
+    #[test]
+    fn no_show_or_list_line_in_this_modules_own_fixtures_ends_in_a_space() {
+        let assert_no_trailing_space = |bytes: Vec<u8>| {
+            for line in as_text(bytes).lines() {
+                assert!(!line.ends_with(' '), "trailing space in line: {line:?}");
+            }
+        };
+
+        let shows: Vec<(Returns, Value)> = vec![
+            (
+                Returns::Record {
+                    fields: id_label_fields(),
+                },
+                json!({"id": "s1", "label": "work"}),
+            ),
+            (
+                Returns::Record {
+                    fields: id_label_fields(),
+                },
+                json!({"id": "s1", "label": ""}),
+            ),
+            (
+                Returns::Record {
+                    fields: vec![
+                        field("id", ValueKind::Text),
+                        field("exit_code", ValueKind::Integer),
+                        field("running", ValueKind::Text),
+                        field("size", ValueKind::Text),
+                    ],
+                },
+                json!({
+                    "id": "p1",
+                    "exit_code": null,
+                    "running": true,
+                    "size": {"columns": 115, "rows": 30},
+                }),
+            ),
+            (
+                Returns::Record {
+                    fields: vec![
+                        field("id", ValueKind::Text),
+                        field("layout", ValueKind::Text),
+                    ],
+                },
+                json!({
+                    "id": "t1",
+                    "layout": {"split": "horizontal", "panes": ["p1", "p2"]},
+                }),
+            ),
+        ];
+        for (returns, value) in shows {
+            assert_no_trailing_space(render(&returns, &value, false, false).unwrap());
+        }
+
+        let lists: Vec<(Vec<Field>, Value)> = vec![
+            (
+                id_label_fields(),
+                json!([
+                    {"id": "s1", "label": "work"},
+                    {"id": "s2", "label": "play-longer"},
+                ]),
+            ),
+            (
+                vec![
+                    field("id", ValueKind::Text),
+                    field("label", ValueKind::Text),
+                    field("kind", ValueKind::Text),
+                ],
+                json!([{"id": "p1", "label": "", "kind": "terminal"}]),
+            ),
+        ];
+        for (fields, value) in lists {
+            let objects: Vec<&Map<String, Value>> = value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|object| object.as_object().unwrap())
+                .collect();
+            assert_no_trailing_space(render_table(&fields, &objects));
+        }
     }
 
     // --- Text ------------------------------------------------------------------

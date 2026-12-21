@@ -1062,12 +1062,17 @@ fn a_quiet_window_produces_nothing_and_a_change_right_after_produces_exactly_one
 /// `setting.changed` to a subscriber watching with `--all`/`session:
 /// None`, never scoped to any session - unlike every other event here.
 ///
-/// Negative control: with `broadcast_to_every_subscriber` in
-/// `runtime/events.rs` swapped for a call to the existing, session-scoped
-/// `broadcast` (which this `setting.set` has no session to pass as the
-/// scope), this test fails - the second connection, subscribed with
-/// `--all`, receives nothing. Run and reverted, posted on the pull
-/// request.
+/// Negative control: deleting the one call to `emit_setting_changed_event`
+/// in `runtime/mod.rs`'s own dispatch arm makes this test fail - nothing
+/// ever broadcasts `setting.changed` at all. Swapping `broadcast_to_every_
+/// subscriber` for the existing, session-scoped `broadcast` does *not*
+/// make it fail: with this subscription's own `filter.session` already
+/// `None` (`--all`), `Filter::matches`'s own `scope_ok` is vacuously true
+/// regardless of what scope a session-scoped `broadcast` is given, so
+/// that particular swap cannot tell the two functions apart here -
+/// `a_session_scoped_subscriber_still_receives_setting_changed`, below,
+/// is the test that swap actually fails against. Both runs, posted on
+/// the pull request.
 #[test]
 fn setting_set_broadcasts_setting_changed_to_every_subscriber_regardless_of_session() {
     let (_socket_dir, socket_path, stop, handle) = start_server();

@@ -46,9 +46,9 @@ R2, R5, and R8 through R11 of this same spec are not narrowed by the plan's seve
 
 Checking the plan's seven decisions against R3's and R6's own words also found two more places
 that read differently from what is built - decision 7 and decision 3, folded into the proposed
-outcome below - and one the owner has to weigh, since the orchestrator's own first reading of it
-and the owner's own lean disagree: decision 1's own scoping of a marked pane behind a
-session-only prefix (Q1, below).
+outcome below - and one the owner has not yet weighed: what is built follows the orchestrator's
+own decision 1 (2026-12-21); the orchestrator's later lean, on seeing this case, is the other way
+(Q1, below).
 
 ## Proposed outcome
 
@@ -103,14 +103,16 @@ session-only prefix (Q1, below).
 giving a session part but no tab part (`work:@1a2b`) scopes the sigil search to `default_tab` -
 the connection's own context tab - not every tab of session `work`. So `work:@1a2b` fails as
 `NotFound` if the identifier is really in a different tab of `work` than the one the connection
-is currently in, even though it is still inside the session the prefix names.
+is currently in, even though it is still inside the session the prefix names. This is what the
+orchestrator's own decision 1 (2026-12-21) called for, not an undiscovered bug.
 
-The owner's own lean, recorded as a lean and not a decision: a person who names a session and a
-marked pane most plausibly means "that pane, in that session," so the sigil should be looked for
-in every tab of the named session - a context tab silently filling in a part the person skipped
-is the same kind of surprise decision 1 already refused for the session and tab parts themselves.
-If the spec takes this lean, it is a code change and this intent then has a task; if it keeps
-what is built, the requirement's words must say so precisely rather than repeating "resolves only
-inside what that prefix resolves to" imprecisely. Either way, the spec establishes by test what
-happens when the connection's own context tab is not itself in the named session, and when there
-is no context at all.
+The orchestrator's own later lean, on seeing this case, recorded as a lean and not a decision -
+the owner has not yet weighed it either way: a person who names a session and a marked pane most
+plausibly means "that pane, in that session," so the sigil should be looked for in every tab of
+the named session - a context tab silently filling in a part the person skipped is the same kind
+of surprise decision 1 already refused for the session and tab parts themselves. If the spec
+takes this lean, it is a code change and this intent then has a task; if it keeps what is built,
+the requirement's words must say so precisely rather than repeating "resolves only inside what
+that prefix resolves to" imprecisely. Either way, the spec establishes by test what happens when
+the connection's own context tab is not itself in the named session, and when there is no
+context at all.

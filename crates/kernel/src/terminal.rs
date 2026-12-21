@@ -61,8 +61,8 @@ use ghostty_vt::style::{
 use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, PointSpace};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
-    CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb, Row, RowId,
-    Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    BlinkRequest, CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb,
+    Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
 };
 
 use crate::byte_scan::find_byte;
@@ -846,7 +846,7 @@ impl Terminal {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
         let rows = all_rows(&snapshot, &palette)?;
-        let cursor = read_cursor(&snapshot)?;
+        let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         let size = self.current_size()?;
         // `snapshot`'s own last use was `read_cursor` above, so its borrow
         // of `self.render` has already ended here (NLL) - these four
@@ -932,7 +932,7 @@ impl Terminal {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let dirty = snapshot.dirty().map_err(Error::Engine)?;
         let palette = snapshot.colors().map_err(Error::Engine)?.palette;
-        let cursor = read_cursor(&snapshot)?;
+        let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         // `snapshot` is used again below (`dirty_rows`/`all_rows`, in
         // whichever arm of the match on `dirty` runs), so its borrow of
         // `self.render` is still live here - these four reads go through
@@ -1509,14 +1509,17 @@ impl Terminal {
         std::mem::take(&mut self.command_marks)
     }
 
-    /// This task's own test-only accessor
+    /// A test-only accessor
     /// (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-
-    /// write-path`): reads `blink_request`'s current fact back, so the
-    /// differential test below can compare it against the engine's own
-    /// `blinking` (read through [`Terminal::screen`]). Not part of this
-    /// crate's real public surface yet - nothing outside this task's own
-    /// tests reads the watcher's fact at all until `the-cursor-animates-
-    /// by-default/03-the-fact-on-the-wire`.
+    /// write-path`): reads `blink_request`'s current fact back directly,
+    /// so the differential test below can compare it against the
+    /// engine's own `blinking` (read through [`Terminal::screen`]) without
+    /// going through a full `Cursor`. `read_cursor`'s own `blink_request`
+    /// parameter (`the-cursor-animates-by-default/03-the-fact-on-the-
+    /// wire`) gives `Terminal::screen`/`Terminal::changes_since` a real,
+    /// production caller of the same fact; this accessor stays, kept
+    /// `#[cfg(test)]`, as this differential test's own, narrower way to
+    /// reach it.
     #[cfg(test)]
     fn blink_request_fact_for_test(&self) -> steg_sdk::BlinkRequest {
         self.blink_request.current()
@@ -1828,7 +1831,13 @@ fn cursor_shape_from(value: CursorVisualStyle) -> CursorShape {
 /// `x`/`y` are only meaningful while the cursor is within the viewport
 /// (not scrolled out of view); this task's cell model carries no separate
 /// flag for that, so an out-of-viewport cursor reports position `(0, 0)`.
-fn read_cursor(snapshot: &Snapshot<'_>) -> Result<Cursor, Error> {
+///
+/// `blink_request` is filled by the caller from `self`'s own watcher
+/// (`the-cursor-animates-by-default/03-the-fact-on-the-wire`) - a
+/// different question from `cursor.blinking` above, which stays read from
+/// the engine's own render state exactly as it always has, never replaced
+/// by the watcher's own fact.
+fn read_cursor(snapshot: &Snapshot<'_>, blink_request: BlinkRequest) -> Result<Cursor, Error> {
     let cursor = snapshot.cursor().map_err(Error::Engine)?;
     let (x, y) = cursor.viewport.map_or((0, 0), |v| (v.x, v.y));
     Ok(Cursor {
@@ -1836,6 +1845,7 @@ fn read_cursor(snapshot: &Snapshot<'_>) -> Result<Cursor, Error> {
         y,
         visible: cursor.visible,
         blinking: cursor.blinking,
+        blink_request,
         shape: cursor_shape_from(cursor.visual_style),
     })
 }
@@ -4900,6 +4910,66 @@ mod tests {
                 assert!(rows.is_empty());
                 assert_eq!(cursor.shape, CursorShape::Block);
                 assert!(cursor.blinking, "DECSCUSR 1 is blinking");
+            }
+            other @ (ScreenUpdate::Unchanged
+            | ScreenUpdate::Full { .. }
+            | ScreenUpdate::Ended { .. }) => {
+                panic!("expected a cursor-only Delta, got {other:?}")
+            }
+        }
+    }
+
+    // --- the-cursor-animates-by-default/03-the-fact-on-the-wire: a change
+    // of the watcher's own fact alone, with no cell and no other cursor
+    // field moving, must still reach a caller as a cursor-only delta -
+    // `ReportedFacts.cursor: Cursor` compares by value (`#[derive(...,
+    // PartialEq)]`), so `blink_request` joining `Cursor` is already part
+    // of what this comparison catches; this proves it rather than
+    // assuming the derive reaches the new field.
+
+    #[test]
+    fn changes_since_reports_a_cursor_only_delta_when_only_the_blink_request_changed() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        // DECSCUSR 2 (steady block) establishes a known baseline before
+        // the first read - the same technique
+        // `changes_since_reports_a_cursor_only_delta_when_only_the_shape_
+        // changed` already uses.
+        term.write(b"hi\x1b[2 q");
+        let (baseline, seq) = expect_full(term.changes_since(None).unwrap());
+        assert_eq!(
+            baseline.cursor.blink_request,
+            BlinkRequest::Steady,
+            "the baseline must carry an explicit steady request for this test's own \
+             transition to mean anything: got {:?}",
+            baseline.cursor
+        );
+
+        // Mode 12 reset (`CSI ?12l`) is spec.md's own deliberate departure
+        // (Design, "The program's own choice, decided", item 2): the
+        // watcher resolves this to `NoRequest`, not `Steady`, even though
+        // it is the same mode bit DECSCUSR's own blink value already set
+        // - so the engine's own rendered `blinking` does not move either
+        // (both the baseline above and this write resolve to `false`);
+        // only the watcher's own fact does. No cell write, no cursor
+        // move, no shape or visibility change.
+        term.write(b"\x1b[?12l");
+
+        match term.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Delta { rows, cursor, .. } => {
+                assert!(
+                    rows.is_empty(),
+                    "no cell changed, so no row should be in the delta"
+                );
+                assert_eq!(cursor.blink_request, BlinkRequest::NoRequest);
+                assert_eq!(
+                    cursor.blinking, baseline.cursor.blinking,
+                    "the engine's own blink flag must stay exactly as it was - only the \
+                     watcher's own fact is meant to move here"
+                );
+                assert_eq!(cursor.shape, baseline.cursor.shape);
+                assert_eq!(cursor.x, baseline.cursor.x);
+                assert_eq!(cursor.y, baseline.cursor.y);
+                assert_eq!(cursor.visible, baseline.cursor.visible);
             }
             other @ (ScreenUpdate::Unchanged
             | ScreenUpdate::Full { .. }

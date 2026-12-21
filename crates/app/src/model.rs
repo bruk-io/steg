@@ -245,7 +245,9 @@ pub(crate) fn describe_end(reason: EndReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::{CellStyle, CursorShape, MouseFormat, MouseTracking, Run, Size, Underline};
+    use steg_sdk::{
+        BlinkRequest, CellStyle, CursorShape, MouseFormat, MouseTracking, Run, Size, Underline,
+    };
 
     use super::*;
 
@@ -304,6 +306,7 @@ mod tests {
             y: 0,
             visible: true,
             blinking: false,
+            blink_request: BlinkRequest::NoRequest,
             shape: CursorShape::Block,
         }
     }

@@ -21,21 +21,12 @@
 //! alternate_screen_is_left`) both call [`CursorBlinkRequest::observe`]
 //! now, alongside - never instead of - the engine's own write
 //! (`the-cursor-animates-by-default/02-the-watcher-wired-into-the-write-path`).
-//! [`CursorBlinkRequest::current`] still has no production caller -
-//! `Terminal` reads nothing back out of its own watcher yet, only this
-//! task's own `#[cfg(test)]` accessor does - so its own `#[expect(dead_
-//! code)]` stays, narrowed from the whole module to that one method; a
-//! real caller arrives in `the-cursor-animates-by-default/03-the-fact-
-//! on-the-wire`, which removes it.
-//!
-//! `cargo clippy --all-targets` compiles this module twice - once
-//! plain, once with `cfg(test)` on for the unit-test binary - and this
-//! module's own tests call every `pub(crate)` item below, so nothing is
-//! dead in the second compilation: [`CursorBlinkRequest::current`]'s own
-//! `#[expect(dead_code)]` is scoped to `not(test)` so it is never asked
-//! to fire where nothing is dead, which `unfulfilled_lint_expectations`
-//! (itself `-D warnings`) would refuse the same way a stray `#[allow]`
-//! never firing would not.
+//! [`CursorBlinkRequest::current`] now has a real caller:
+//! `Terminal::screen` and `Terminal::changes_since` each read it to fill
+//! `Cursor::blink_request` on every call
+//! (`the-cursor-animates-by-default/03-the-fact-on-the-wire`) - the
+//! method's own `#[cfg_attr(not(test), expect(dead_code, ...))]` from
+//! task 02 is gone, since nothing is dead in either compilation now.
 
 use crate::byte_scan::find_byte;
 use steg_sdk::BlinkRequest;
@@ -398,18 +389,10 @@ impl CursorBlinkRequest {
         }
     }
 
-    /// The watcher's current fact. No production caller yet - `Terminal`
-    /// reads nothing back out of its own watcher until
-    /// `the-cursor-animates-by-default/03-the-fact-on-the-wire`; only
-    /// this task's own `#[cfg(test)]` accessor on `Terminal` and this
-    /// module's own tests call it until then.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into Terminal's own read path by the-cursor-animates-by-default/03-the-fact-on-the-wire"
-        )
-    )]
+    /// The watcher's current fact, read fresh on every call
+    /// (`Terminal::screen`/`Terminal::changes_since`,
+    /// `the-cursor-animates-by-default/03-the-fact-on-the-wire`), the
+    /// same way the engine's own `blinking` already is.
     pub(crate) fn current(&self) -> BlinkRequest {
         self.fact
     }

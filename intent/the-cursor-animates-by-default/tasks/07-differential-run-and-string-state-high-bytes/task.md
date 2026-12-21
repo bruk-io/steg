@@ -258,3 +258,13 @@ states' *old* treatment of high bytes is not proved equivalent against their new
 task does not get to assume it still is. If task 08 did not build a string-state fast path (its
 own text leaves that optional, gated on measurement), this note does not apply, and this task's
 own item 1 proceeds exactly as already written above, unaffected.
+
+## Amended 2026-12-21: builds on `09-skipping-sequences-that-cannot-matter` too
+
+This task now also builds on `09-skipping-sequences-that-cannot-matter` (cut from pull request
+198's own review of task 02, a lazy lookahead fast path over `ScanState::Csi`, proved equivalent
+to stepping one byte at a time over every CSI final byte the watcher could act on); this task's
+own builder re-runs that task's own equivalence-proof test, unmodified in what it asserts,
+against this task's own item 1 before calling this task done - the same obligation, and the
+same reasoning, as the note above already states for `08-the-watchers-own-fast-path`'s own
+ground-state and optional string-state fast paths.

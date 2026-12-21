@@ -151,8 +151,14 @@ behaviour change, no wire change.
   corpus agrees with the engine outright. Its negative control (fallback changed to guess
   `Steady`) was run, shown to fail, and reverted - posted on the pull request.
 - The throughput test extends `kernel_write_throughput.rs` with a before/after pairing on a
-  below-cap and an at-cap pane - four numbers, posted on the pull request against doc-9's
-  R19, with the 10% threshold honoured, or a stop-and-report if it was missed.
+  below-cap and an at-cap pane, and is judged, once `09-skipping-sequences-that-cannot-matter`
+  is `done` and merged into this task's own branch ("Amended 2026-12-21" below), on three
+  measurements - the below-cap and at-cap panes plus `throughput_alternate_screen_redraw_
+  with_no_resize` - by the median of at least five same-commit, with/without-`observe`
+  pairings per measurement, posted on the pull request against the task convention
+  `kernel_write_throughput.rs`'s own module comment states (quoted in full in "Amended
+  2026-12-21"), with the 10% threshold honoured on all three, or a stop-and-report with the
+  absolute times per megabyte as well as the percentages if any of the three missed it.
 - `just test -p steg-sdk -p steg-kernel -p steg-server` passes (or whatever `just
   show-affected` selects for the real diff). `just check` passes on this task's own branch,
   built on top of task 01 - including the removal of task 01's `#[expect(dead_code, ...)]`
@@ -308,3 +314,87 @@ budget is still missed with the fast path in place, the builder stops and report
 profile, per this task's own standing limit ("If the throughput budget is missed on either
 pane, stop and report... rather than improvising a fix or merging the regression in") - the
 same thing this task's own report on pull request 198 already did once.
+
+## Amended 2026-12-21: a second fast path first, and the budget judged on three measurements
+
+Pull request 198's review
+(https://github.com/bruk-io/steg/pull/198#issuecomment-7902301589) checked the second part's own
+numbers above and corroborated them - median of five same-commit pairings, below cap +4.6%, at
+cap +0.4%, neither over 10% in a majority of pairings - but found that those two panes, both
+built from plain filler text at roughly 0% escape-byte density, are not the workload this
+task's own write path has to carry. Measured on the same write path, same method: the
+repository's own pre-existing `throughput_alternate_screen_redraw_with_no_resize` fixture
+(`crates/server/tests/kernel_write_throughput.rs:162`, an htop/vim-shaped full-screen redraw,
+roughly 10% escape-byte density from one cursor-position sequence per row) regressed +98.3% and
++66.6% across two pairings; a synthetic colour-on-every-cell redraw (not a named fixture, a
+scratch one) regressed +104.3% and +82.9%. `cursor_blink_request`'s own test-only step counter
+(task 08's own instrumentation) showed why: roughly 91% of the colour stream's bytes were
+stepped one at a time through `observe_byte`, since task 08's own fast path only ever helps in
+`ScanState::Ground`, and an escape-heavy stream spends most of its life in `ScanState::Csi`
+instead.
+
+The orchestrator's decision, standing in for the owner (the same standing rule the second part
+above already applied to the ground-state fast path): the fix - a lazy, lookahead fast path over
+`ScanState::Csi` itself, proved exact by construction against every CSI final byte the watcher
+could possibly act on - is not built inside this task. It is `09-skipping-sequences-that-cannot-
+matter`, depending on task 08 alone, built and merged first.
+
+**This task is not to be marked ready until `09-skipping-sequences-that-cannot-matter` is `done`
+and `origin/main` (carrying that task's own merge) is merged into this task's own branch** - the
+same record-in-the-body `asdlc task` has no command to add a dependency to an already-cut task's
+own frontmatter, stated the same way the second part above already states it for task 08.
+
+Once resumed, this task's own budget is judged the same same-commit method the second part above
+already uses, refined by what pull request 198's review found necessary and what it found this
+task's own text had left loose: the median of **at least five** same-commit, same-session
+pairings (`observe` present, then absent, alternating), with the machine's own load (`uptime`)
+recorded alongside each run - not posted on the pull request itself (the standing limit against
+pasting raw environment output), but confirmed by the builder as part of judging the spread, the
+way pull request 198's own review already did. A single pairing is not the method: both the
+builder's own report on pull request 198 and its reviewer found one pairing unreliable on a
+busy, shared machine (the reviewer's own round 1, taken alone, read as a clear miss on both
+panes; the median of five did not).
+
+The budget is judged on **three** measurements, not two: the below-cap and at-cap panes this
+task's own text already names, and `throughput_alternate_screen_redraw_with_no_resize` - added
+because pull request 198's review found it is not covered by the other two at all (0% versus
+roughly 10% escape-byte density), not because the other two stopped mattering. If the
+escape-heavy measurement is still outside the allowance after `09-skipping-sequences-that-
+cannot-matter`'s own fix, the builder stops and reports, with the absolute times per megabyte
+as well as the percentages - not only the percentages, since a percentage alone does not say
+whether the absolute cost is still small against a 12 ms frame budget - and the orchestrator
+takes the decision to the owner, rather than improvising a further fix inside this task.
+
+**The allowance, corrected:** this task's own second part above (and pull request 198's own
+review comment) each call this "doc-9's own R19['s] 10% budget" or say the budget is judged
+"against doc-9's own R19 (quoted above)" - but R19 was never literally quoted anywhere in this
+task's text, and checked at its source (`docs/spec/doc-9 - Spec-terminal.md`, the R19 bullet in
+full), it states no percentage at all:
+
+> R19 (M1). Typing in a local pane is drawn into the next frame the app builds within 12 ms at
+> the 95th percentile, measured from the key event to the end of the paint. Including the wait
+> for the display's refresh, the time from key to frame is within 20 ms at the 95th percentile
+> on a 120 Hz display. Both are measured with the app's own instrumentation. Printing a 100 MB
+> file does not freeze the app or delay input to other panes; to hold that, the app caps what it
+> feeds the emulator in one frame and carries the rest over. These replace the first proposal of
+> 16 ms, which did not say where the clock stops; decision-3 section 5 has the measurements.
+
+The 10% figure this task is actually judged against is the convention `crates/server/tests/
+kernel_write_throughput.rs`'s own module comment states in full:
+
+> Not a pass/fail gate in this file: the task's own 10% regression budget is checked by hand, by
+> running this at two different points in the branch's history (`origin/main`'s own `Terminal::
+> write`, and this task's own final commit) and comparing the printed numbers, reported on the
+> task's own pull request against doc-9 R19.
+
+- that is, "the task's own" convention, reported *against* R19 as the product-level reason it
+matters (a slower `write` shrinks how much the app can feed per 12 ms frame, R19's own budget),
+never as a number R19 itself states. This is exactly how `a-terminal-to-use-every-day/16-exact-
+prune-accounting/task.md` (`:196-204`), the task that first set this convention, already puts
+it: "The product spec names no separate throughput number in bytes or rows per second... the
+number this task is held to is doc-9's own R19... which is the product-level reason the 10%
+budget above matters, **not a number this task invents independently of R19**." This task's own
+wording above ("this task's own budget (doc-9's own R19, quoted above)") lost that distinction
+along the way; this amendment restores it for how this task's budget is reported from here on:
+against R19, by name, as the reason it matters - never as R19's own figure, and never claimed as
+quoted when it was only cited.

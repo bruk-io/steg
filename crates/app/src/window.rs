@@ -133,6 +133,25 @@ fn the_one_entry_mut<K, V>(map: &mut HashMap<K, V>) -> Option<&mut V> {
     map.values_mut().next()
 }
 
+/// Ends every pair handed in - not only one an accessor happens to find
+/// (`a-window-to-work-in/25-end-every-attached-pane`'s own task: `teardown`'s own doc
+/// comment, "no thread and no socket outlive the window," is about every entry the map
+/// holds once it holds more than one, not only the one [`Phase::attached_mut`]'s own
+/// accessor returns). A plain function over the connection objects themselves, not over
+/// [`AttachedState`] (which owns a `Task<()>` and a `Subscription`, neither constructible
+/// outside a real window - `crates/app/CLAUDE.md`'s own rule: what can be decided without
+/// a window is a plain function tested without one), so the window-less tests below
+/// exercise exactly this and nothing else. `Client::stop`/`Writer::stop` each shut their
+/// own socket down and join their own thread (`client.rs`'s own doc on both); calling both
+/// on every pair handed in is everything `teardown` itself used to do for the one entry it
+/// found.
+fn end_every_attachment<'a>(entries: impl Iterator<Item = (&'a mut Client, &'a mut Writer)>) {
+    for (client, writer) in entries {
+        client.stop();
+        writer.stop();
+    }
+}
+
 /// The pane id this attachment is for, parsed back out of `startup::Attached::pane_target`
 /// (`"{session}/{tab}/{pane}"`, that struct's own doc): the last `/`-separated segment is
 /// exactly the hex string [`steg_sdk::PaneId`]'s own `Display` writes - the same string
@@ -552,21 +571,25 @@ impl AppWindow {
         ))
     }
 
-    /// Stops the client (if attached) and, if the startup thread hasn't resolved yet,
-    /// marks it cancelled and lets go of it - called from `on_window_should_close`, so
-    /// closing the window never blocks the main thread on a thread that might still be
-    /// running (startup.rs's module doc: a thread this side cannot be sure of unblocking
-    /// must not be joined here). `interrupt` ends it sooner if it already has a socket to
-    /// shut down, but either way the thread finishes on its own - bounded by its own read
-    /// timeout once connected, or by `connect_timeout` while still inside `connect()`'s own
-    /// retry loop - never by this call waiting for it. If `apply_startup_result` already
-    /// ran, `startup_thread` is already `None` and this is a no-op for it.
+    /// Stops every attached pane's own client and writer - every entry the map holds, not
+    /// only the one [`Phase::attached_mut`]'s own accessor would find ([`end_every_attachment`]'s
+    /// own doc) - and, if the startup thread hasn't resolved yet, marks it cancelled and
+    /// lets go of it - called from `on_window_should_close`, so closing the window never
+    /// blocks the main thread on a thread that might still be running (startup.rs's module
+    /// doc: a thread this side cannot be sure of unblocking must not be joined here).
+    /// `interrupt` ends it sooner if it already has a socket to shut down, but either way
+    /// the thread finishes on its own - bounded by its own read timeout once connected, or
+    /// by `connect_timeout` while still inside `connect()`'s own retry loop - never by this
+    /// call waiting for it. If `apply_startup_result` already ran, `startup_thread` is
+    /// already `None` and this is a no-op for it.
     fn teardown(&mut self) {
         startup::interrupt(&self.startup_shutdown);
         drop(self.startup_thread.take());
-        if let Some(state) = self.phase.attached_mut() {
-            state.client.stop();
-            state.writer.stop();
+        if let Phase::Attached(map) = &mut self.phase {
+            end_every_attachment(
+                map.values_mut()
+                    .map(|state| (&mut state.client, &mut state.writer)),
+            );
         }
     }
 
@@ -2461,5 +2484,177 @@ mod wheel_scroll_tests {
     fn force_release_bytes_sends_nothing_when_nothing_is_held() {
         let mut capture = mouse::PointerCapture::default();
         assert_eq!(force_release_bytes(&mut capture), None);
+    }
+}
+
+#[cfg(test)]
+mod end_every_attachment_tests {
+    use std::io::{self, Read};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use steg_sdk::{Connection, WireRole};
+
+    use super::end_every_attachment;
+    use crate::client::{self, Client, Writer};
+
+    /// A real socket pair standing in for one attachment's own connection to the server -
+    /// `Client`'s reader and `Writer`'s writer sharing clones of the one socket, the same
+    /// construction `client.rs`'s own `start_writer_and_client` test helper already uses
+    /// for a single pair (testing-rust.md: "a real socket in one is cheap and is not a
+    /// double"). Returns the peer end too, with `read_timeout` already set on it, before
+    /// this pair's own reader thread ever starts blocking on the other side of the same
+    /// socket: setting it only later, after a real shutdown has already unblocked a real
+    /// blocked read on this socket (found empirically, not in any doc), fails with `EINVAL`
+    /// on this platform - the existing `start_writer`/`start_writer_and_client` helpers in
+    /// `client.rs` happen never to set a timeout after calling `stop`, so this is not a
+    /// defect they would have caught. `Client::stop`/`Writer::stop` each shut their own
+    /// socket down (`client.rs`'s own doc on both - the reader and the writer share one
+    /// socket by design, the same one `shutdown_handle` is a clone of in each), which the
+    /// peer observes as EOF on its very next read - the only outside signal this test has
+    /// that a pair was actually stopped (and, since `stop` joins before returning, that its
+    /// own thread actually joined), with no need to reach either struct's own private
+    /// `JoinHandle`.
+    fn start_pair(stream: u32, read_timeout: Duration) -> (UnixStream, Client, Writer) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(read_timeout))
+            .expect("set a read timeout before any shutdown can race it");
+        let reader_handle = app_side.try_clone().expect("clone for the reader");
+        let shutdown_handle = app_side.try_clone().expect("clone for shutdown");
+
+        let mut reader_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        reader_connection.open_stream(stream);
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        writer_connection.open_stream(stream);
+
+        let (events, _receiver) = futures::channel::mpsc::unbounded();
+        let pages = client::pending_pages();
+        let app_client = Client::start(
+            reader_handle,
+            reader_connection,
+            shutdown_handle,
+            events.clone(),
+            pages.clone(),
+        );
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            stream,
+            "sess/tab-1".to_owned(),
+            "sess/tab-1/pane-1".to_owned(),
+            events,
+            pages,
+        );
+        (server_side, app_client, writer)
+    }
+
+    /// `JoinHandle::join` has no timeout - the same reason `client.rs`'s own `bounded`
+    /// helper exists (its module doc) - so the call under test runs on its own thread and
+    /// this waits on a plain, timeout-capable channel from the test's own thread instead: a
+    /// broken mechanism fails the assertion below, not the test process.
+    fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(f());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("did not finish within the test's own bound")
+    }
+
+    /// Whether `peer`'s own socket has already been shut down from the other side -
+    /// `true` for an immediate EOF, `false` if nothing arrives within `peer`'s own read
+    /// timeout (`start_pair`'s own doc on why it is set there, up front, rather than
+    /// here) - meaning the other side's own socket, and so its reader and writer threads,
+    /// are still running. Never waits past that timeout either way - a `peer` whose own
+    /// counterpart is stuck, not merely slow, still returns `false` here rather than
+    /// hanging the test process.
+    fn peer_sees_shutdown_within(peer: &mut UnixStream) -> bool {
+        let mut buf = [0_u8; 1];
+        match peer.read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => panic!("the peer side of this test's own socket never writes anything"),
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                false
+            }
+            Err(err) => panic!("read failed: {err}"),
+        }
+    }
+
+    #[test]
+    fn ends_every_pair_handed_in_not_only_the_first() {
+        let bound = Duration::from_millis(500);
+        let (mut peer_1, mut client_1, mut writer_1) = start_pair(7, bound);
+        let (mut peer_2, mut client_2, mut writer_2) = start_pair(8, bound);
+        let (mut peer_3, mut client_3, mut writer_3) = start_pair(9, bound);
+
+        bounded(move || {
+            end_every_attachment(
+                [
+                    (&mut client_1, &mut writer_1),
+                    (&mut client_2, &mut writer_2),
+                    (&mut client_3, &mut writer_3),
+                ]
+                .into_iter(),
+            );
+        });
+
+        assert!(
+            peer_sees_shutdown_within(&mut peer_1),
+            "the first pair's own client and writer must be stopped and joined"
+        );
+        assert!(
+            peer_sees_shutdown_within(&mut peer_2),
+            "the second pair's own client and writer must be stopped and joined too"
+        );
+        assert!(
+            peer_sees_shutdown_within(&mut peer_3),
+            "the third pair's own client and writer must be stopped and joined too"
+        );
+    }
+
+    /// Negative control (task.md: "call the extracted function against only one of the
+    /// three pairs... and show the other two threads are not joined within the same
+    /// bound"): today's defect, before this task, is exactly this shape - `teardown`
+    /// calling `stop` through an accessor that finds only one entry. Deterministic
+    /// because it is about which pairs the function was actually called against, not
+    /// about timing: the second and third pairs' own sockets are never touched by
+    /// `end_every_attachment` here, so nothing races to make them look shut down within
+    /// the bound regardless of how long the bound is.
+    #[test]
+    fn calling_it_against_only_one_pair_leaves_the_others_running() {
+        let (mut peer_1, mut client_1, mut writer_1) = start_pair(7, Duration::from_millis(500));
+        let (mut peer_2, client_2, writer_2) = start_pair(8, Duration::from_millis(200));
+        let (mut peer_3, client_3, writer_3) = start_pair(9, Duration::from_millis(200));
+
+        bounded(move || {
+            end_every_attachment([(&mut client_1, &mut writer_1)].into_iter());
+        });
+
+        assert!(
+            peer_sees_shutdown_within(&mut peer_1),
+            "the one pair actually passed in must still be stopped and joined"
+        );
+        assert!(
+            !peer_sees_shutdown_within(&mut peer_2),
+            "a pair never passed to end_every_attachment must not be stopped or joined"
+        );
+        assert!(
+            !peer_sees_shutdown_within(&mut peer_3),
+            "a pair never passed to end_every_attachment must not be stopped or joined"
+        );
+
+        // This test's own cleanup, not part of what it proves: `Client`/`Writer` each
+        // stop themselves on `Drop` (`client.rs`'s own doc on both), so the two pairs
+        // this test deliberately left running still end here, rather than leaking their
+        // threads into whatever test the process runs next.
+        drop(client_2);
+        drop(writer_2);
+        drop(client_3);
+        drop(writer_3);
     }
 }

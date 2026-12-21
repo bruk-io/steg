@@ -383,11 +383,12 @@ task's own text asked for a floor stated as absolute end-fact shares: "at least 
 streams (summed whole-run, across the three cycled prefixes) end on a fact other than
 `NoRequest`; each of the three facts ... is reached by at least one in roughly seven streams."
 The first review round showed that statistic is satisfied by the three fixed starting-fact
-prefixes alone, before the random tail does anything: with the generator's whole-token loop
-disabled (single random bytes only) but the prefixes kept exactly as committed, the floor as
-first built still passed, because the prefixes alone put roughly a third of all streams on each
-of `NoRequest`/`Blinking`/`Steady`, regardless of what the tail did - a hollow generator could
-have passed it. Found by review, not by the builder.
+prefixes alone, before the random tail does anything: the reviewer's own instrumented run, with
+the generator's whole-token loop disabled (single random bytes only) but the prefixes kept
+exactly as committed, counted 506 streams ending on `NoRequest`, 498 on `Blinking`, 496 on
+`Steady`, of 1,500 - each close to an even third, comfortably clearing both the proposed "at
+least half end on non-`NoRequest`" and "one in roughly seven per fact" floors, with the random
+tail essentially uninvolved. Found by review, not by the builder.
 
 What is accepted instead (`Coverage::assert_floor`, `crates/kernel/src/terminal.rs`): the floor
 measures the random tail's own effect relative to each stream's own starting fact, not an
@@ -444,11 +445,12 @@ of watching for it - belongs to the parked intent `ask-the-engine-what-the-curso
 reopened or waited on here.
 
 **The orchestrator's decision, standing in for the owner, 2026-12-21.** All four departures are
-accepted as built: the first two rewritten `Coverage` floor's own intent (a floor that fails
-outright if the run goes vacuous again) is unchanged by the fact it now measures a different
-statistic, and the rewrite strictly dominates the one proposed above for that purpose; the large
-run's own shape change is the dial item 8 already licenses for the bounded run, extended here to
-the large run for the same, measured reason; the `transition_escape` fix is exactly what item 7's
-own provision for the intolerable direction anticipates; and the mode-12-reset ceiling is a
+accepted as built: the rewritten `Coverage` floor's own intent (a floor that fails outright if
+the run goes vacuous again) is unchanged by the fact it now measures a different statistic, and
+the rewrite strictly dominates the one proposed above for that purpose; the large run's own
+shape change is not covered by item 8's own licence, which names that dial for the bounded run
+only - accepted here as an uncovered departure, for the measured reason given above, not as
+something item 8 already licensed; the `transition_escape` fix is exactly what item 7's own
+provision for the intolerable direction anticipates; and the mode-12-reset ceiling is a
 confirmed limit of what the engine's wrapper exposes, not a gap in this task's own work. Pull
 request 229 stands as built and reviewed; nothing here reopens it.

@@ -270,9 +270,7 @@ fn every_target_shaped_parameter_help_names_the_forms_a_target_can_take() {
             .unwrap_or_else(|| panic!("no {} subcommand", method.name.noun));
         let verb_command = noun_command
             .find_subcommand(&method.name.verb)
-            .unwrap_or_else(|| {
-                panic!("no {}.{} subcommand", method.name.noun, method.name.verb)
-            });
+            .unwrap_or_else(|| panic!("no {}.{} subcommand", method.name.noun, method.name.verb));
 
         for param in method.params.iter().filter(|p| p.role != Role::Switch) {
             let help = verb_command

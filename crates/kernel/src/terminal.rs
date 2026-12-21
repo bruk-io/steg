@@ -5832,4 +5832,104 @@ mod tests {
             "steady, then 0x9b inside a DCS header restarting a CSI that dispatches mode 12 set",
         );
     }
+
+    // --- the-cursor-animates-by-default/07-differential-run-and-string-
+    // state-high-bytes, item 3: the randomised differential run.
+
+    /// The run's own weighted alphabet (item 3's own text, verbatim): every
+    /// named byte in one list, so a draw from it actually exercises this
+    /// watcher's grammar instead of mostly producing printed text. `ESC`
+    /// and the five string introducers are each repeated to raise their
+    /// own weight: nothing in this grammar - a CSI, a string type, a
+    /// sequence restarting mid-string - happens without one, and a single
+    /// entry among 70-odd distinct bytes would make a useful combination
+    /// too rare for a modest stream length to reach reliably (measured
+    /// directly for the chosen stream length and count, reported on the
+    /// pull request, not assumed).
+    fn weighted_alphabet() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x1B, 0x1B, 0x1B, 0x1B]); // ESC, weighted up
+        bytes.push(b'[');
+        bytes.push(b'?');
+        bytes.extend_from_slice(b"0123456789");
+        bytes.push(b';');
+        bytes.push(b':');
+        bytes.push(b' ');
+        bytes.extend_from_slice(b"qhlp!c");
+        bytes.push(0x18); // CAN
+        bytes.push(0x1A); // SUB
+        bytes.push(0x07); // BEL
+        bytes.push(b'\\'); // the 7-bit ST's second byte
+        // The four string introducers (SOS/OSC/PM/APC) and DCS, weighted
+        // up: the run needs to actually enter a string type often enough
+        // to then test a raw high byte inside one.
+        for _ in 0..3 {
+            bytes.extend_from_slice(b"X]^_P");
+        }
+        // 0x80..=0x9F in full - the "anywhere" groups 1 and 2
+        // (`anywhere_high_byte`'s own doc in `cursor_blink_request.rs`),
+        // the bytes this task's own fix is about.
+        bytes.extend((0x80u16..=0x9F).map(|b| b as u8));
+        // A representative sample of group 3 (`0xA0..=0xFF`, 96 values) -
+        // sampled, not listed in full, so it does not dilute every other
+        // byte's own weight to nothing; confirms group 3's "no special
+        // case" by construction over a run, not only task 01's own named
+        // boundary tests.
+        bytes.extend_from_slice(&[0xA0, 0xB3, 0xC6, 0xD9, 0xE2, 0xEF, 0xF5, 0xFF]);
+        bytes
+    }
+
+    /// One random stream of `len` bytes, drawn from `alphabet`.
+    fn random_stream(rng: &mut Lcg, alphabet: &[u8], len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| alphabet[rng.range(0, alphabet.len())])
+            .collect()
+    }
+
+    /// The run itself: `streams` byte streams of `stream_len` bytes each,
+    /// deterministic from `seed`, each fed whole and split at a seeded
+    /// random byte boundary - task 02's own one-directional comparison
+    /// rule (`assert_fact_agrees_with_the_engine`), applied with no
+    /// exemption of either direction, exactly as this task's own text
+    /// requires (its own "Amended 2026-12-20" part 2 has the reasoning: a
+    /// blanket exemption for the `Steady`-but-`blinking`-reads-`true` pair
+    /// would make a reverted item-1 fix pass this run unchanged).
+    fn randomised_differential_run(seed: u64, streams: usize, stream_len: usize) {
+        let mut rng = Lcg::new(seed);
+        let alphabet = weighted_alphabet();
+        for i in 0..streams {
+            let bytes = random_stream(&mut rng, &alphabet, stream_len);
+            assert_differential_agreement(&[&bytes], &format!("random stream {i}: {bytes:?}"));
+            let split = rng.range(0, bytes.len() + 1);
+            assert_differential_agreement(
+                &[&bytes[..split], &bytes[split..]],
+                &format!("random stream {i}, split at byte {split}: {bytes:?}"),
+            );
+        }
+    }
+
+    /// The run `just test`/`just check` actually carry: bounded in wall
+    /// time (measured and reported on the pull request, not asserted here,
+    /// since the kernel never reads a clock itself,
+    /// `.claude/rules/kernel.md`; read instead from `cargo test`'s own
+    /// reported run time, the same way task 08's and 09's own measurements
+    /// stay outside the kernel).
+    #[test]
+    fn randomised_differential_run_against_the_real_engine() {
+        randomised_differential_run(0x5EED_D1FF_000A_0001, 3_000, 24);
+    }
+
+    /// The larger run: orders of magnitude more streams, for occasional,
+    /// deliberate use rather than every `just check` - `#[ignore]`d, run on
+    /// demand (`just test-cursor-blink-differential-control`) and recorded
+    /// as a pull request comment, following `crates/server/tests/openpty_
+    /// race.rs`'s own module doc and `justfile`'s own `test-openpty-race-
+    /// control` as this repository's own precedent for exactly this shape
+    /// of thing (a test whose own thoroughness trades against every
+    /// ordinary run's speed, kept as code and run on demand).
+    #[test]
+    #[ignore]
+    fn randomised_differential_run_against_the_real_engine_large() {
+        randomised_differential_run(0x5EED_D1FF_000B_0002, 150_000, 32);
+    }
 }

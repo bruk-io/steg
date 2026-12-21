@@ -278,40 +278,165 @@ fn split_path_old(path: &str, max: usize) -> Result<Vec<&str>, Error> {
 }
 
 impl Tree {
-    /// Resolves a session from its own part of a target (doc-15 R10).
+    /// Resolves a session from its own part of a target: the `/`-path
+    /// grammar's doc-15 R10 for a part containing `/`, the tmux-style
+    /// grammar's R2 otherwise (`names-for-panes-nobody-named`) - a session
+    /// target is never split into more than one part, under either
+    /// grammar, so the whole given string is always "the session's own
+    /// part."
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TargetNotFound`] if `part` matches no session, or
-    /// [`Error::TargetAmbiguous`] if it matches more than one.
+    /// Returns [`Error::InvalidTargetPath`] (new grammar only) if `part`
+    /// contains `:` or `.` - the table's own "a lone `.2` on a session
+    /// command is bad usage." Returns [`Error::TargetNotFound`] if `part`
+    /// matches no session, or [`Error::TargetAmbiguous`] if it matches
+    /// more than one.
     pub fn resolve_session(&self, part: &str) -> Result<SessionId, Error> {
+        if part.contains('/') {
+            return to_result(
+                part,
+                resolve_old(part, self.sessions(), Session::id, Session::label),
+            );
+        }
+        if let Some(hex) = part.strip_prefix('@') {
+            return self.resolve_session_by_id(hex);
+        }
+        if part.contains(':') || part.contains('.') {
+            return Err(Error::InvalidTargetPath(part.to_string()));
+        }
         to_result(
             part,
-            resolve_old(part, self.sessions(), Session::id, Session::label),
+            resolve_new(part, self.sessions(), Session::id, Session::label),
         )
     }
 
-    /// Resolves a client from its own part of a target (doc-15 R10;
-    /// decision-5: "A client is named like anything else: by identifier,
-    /// label, position or identifier suffix"). Mirrors
-    /// [`Tree::resolve_session`] exactly - the same generic match, over
-    /// [`Tree::clients`] instead of [`Tree::sessions`].
+    /// Resolves a session by its full raw identifier, typed with its
+    /// leading zeros optionally dropped
+    /// (`names-for-panes-nobody-named` R3): [`SessionId`]'s own `FromStr`
+    /// already accepts any width, and the search is always scope-free
+    /// (over the whole tree) - a session has no prefix of its own for an
+    /// explicit scope to narrow it to.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TargetNotFound`] if `part` matches no client, or
-    /// [`Error::TargetAmbiguous`] if it matches more than one.
+    /// Returns [`Error::TargetNotFound`] (empty candidates) if `hex` does
+    /// not parse as a session id, or no session on the server has it.
+    /// Never [`Error::TargetAmbiguous`]: two sessions cannot share a raw
+    /// id.
+    fn resolve_session_by_id(&self, hex: &str) -> Result<SessionId, Error> {
+        let Ok(raw) = hex.parse::<SessionId>() else {
+            return Err(sigil_not_found(hex));
+        };
+        self.sessions()
+            .iter()
+            .map(Session::id)
+            .find(|id| *id == raw)
+            .ok_or_else(|| sigil_not_found(hex))
+    }
+
+    /// Resolves a client from its own part of a target - mirrors
+    /// [`Tree::resolve_session`] exactly (R11: a client goes through the
+    /// same ordered match as everyone else, with no generated name of its
+    /// own), over [`Tree::clients`] instead of [`Tree::sessions`]. A
+    /// client target is never path-shaped either way (an id, a label and
+    /// a position never contain `/`), so every client resolution goes
+    /// through the new matcher from this task onward - this is the whole
+    /// of what delivers R11, with no code of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidTargetPath`] (new grammar only) if `part`
+    /// contains `:` or `.`. Returns [`Error::TargetNotFound`] if `part`
+    /// matches no client, or [`Error::TargetAmbiguous`] if it matches more
+    /// than one.
     pub fn resolve_client(&self, part: &str) -> Result<ClientId, Error> {
+        if part.contains('/') {
+            return to_result(
+                part,
+                resolve_old(part, self.clients(), Client::id, Client::label),
+            );
+        }
+        if let Some(hex) = part.strip_prefix('@') {
+            return self.resolve_client_by_id(hex);
+        }
+        if part.contains(':') || part.contains('.') {
+            return Err(Error::InvalidTargetPath(part.to_string()));
+        }
         to_result(
             part,
-            resolve_old(part, self.clients(), Client::id, Client::label),
+            resolve_new(part, self.clients(), Client::id, Client::label),
         )
     }
 
-    /// Resolves a tab from a target path, `"[session/]tab"` (doc-2
-    /// section 4). `default_session` is used when the session part is
-    /// left out; filling an omitted part in from context — a client's own
-    /// job (doc-2 section 4) — is not this method's.
+    /// Resolves a client by its full raw identifier - the client
+    /// equivalent of [`Tree::resolve_session_by_id`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TargetNotFound`] (empty candidates) if `hex` does
+    /// not parse as a client id, or no client on the server has it.
+    fn resolve_client_by_id(&self, hex: &str) -> Result<ClientId, Error> {
+        let Ok(raw) = hex.parse::<ClientId>() else {
+            return Err(sigil_not_found(hex));
+        };
+        self.clients()
+            .iter()
+            .map(Client::id)
+            .find(|id| *id == raw)
+            .ok_or_else(|| sigil_not_found(hex))
+    }
+
+    /// Resolves a tab from a target path: the old `/`-path grammar
+    /// (doc-2 section 4) for a path containing `/`, the tmux-style
+    /// grammar (`names-for-panes-nobody-named` R1, R2) otherwise - the
+    /// `/`-check runs first and is the whole of how the two are told
+    /// apart (the earlier label-rules task's own widened bans already
+    /// mean no real label's text can take either path by accident).
+    /// `default_session` is used when the session part is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidTargetPath`] if `path` is malformed under
+    /// whichever grammar it is read as; [`Error::SessionNotFound`] if an
+    /// explicit session part, or `default_session`, names no session in
+    /// the tree; or whatever the tab part's own match returns.
+    pub fn resolve_tab_path(&self, path: &str, default_session: SessionId) -> Result<TabId, Error> {
+        if path.contains('/') {
+            self.resolve_tab_path_old(path, default_session)
+        } else {
+            self.resolve_tab_path_new(path, default_session)
+        }
+    }
+
+    /// Resolves a pane from a target path - the pane equivalent of
+    /// [`Tree::resolve_tab_path`], same disambiguation. `default_session`
+    /// and `default_tab` are used for parts left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidTargetPath`] if `path` is malformed under
+    /// whichever grammar it is read as; [`Error::SessionNotFound`] or
+    /// [`Error::TabNotFound`] if an explicit part, or a default, names
+    /// nothing in the tree; or whatever the pane part's own match returns.
+    pub fn resolve_pane_path(
+        &self,
+        path: &str,
+        default_session: SessionId,
+        default_tab: TabId,
+    ) -> Result<PaneId, Error> {
+        if path.contains('/') {
+            self.resolve_pane_path_old(path, default_session, default_tab)
+        } else {
+            self.resolve_pane_path_new(path, default_session, default_tab)
+        }
+    }
+
+    /// The `/`-path grammar's own `resolve_tab_path` (doc-2 section 4, as
+    /// it reads before `names-for-panes-nobody-named`), copied aside
+    /// unchanged - `pub(crate)`, called only by [`Tree::resolve_tab_path`]
+    /// above once `path` is known to contain `/`. Deleted outright, not
+    /// edited, once nothing in the repository emits `/` any more.
     ///
     /// # Errors
     ///
@@ -320,12 +445,16 @@ impl Tree {
     /// explicit session part, or `default_session`, names no session in
     /// the tree; or whatever [`Session::resolve_tab`] returns for the tab
     /// part.
-    pub fn resolve_tab_path(&self, path: &str, default_session: SessionId) -> Result<TabId, Error> {
+    pub(crate) fn resolve_tab_path_old(
+        &self,
+        path: &str,
+        default_session: SessionId,
+    ) -> Result<TabId, Error> {
         let parts = split_path_old(path, 2)?;
         let (session_part, tab_part) = match parts.as_slice() {
             [tab] => (None, *tab),
             [session, tab] => (Some(*session), *tab),
-            _ => unreachable!("split_path(path, 2) returns one or two parts"),
+            _ => unreachable!("split_path_old(path, 2) returns one or two parts"),
         };
 
         let session_id = match session_part {
@@ -339,9 +468,8 @@ impl Tree {
         session.resolve_tab(tab_part)
     }
 
-    /// Resolves a pane from a target path, `"[session/][tab/]pane"`
-    /// (doc-2 section 4). `default_session` and `default_tab` are used
-    /// for parts left out, same as [`Tree::resolve_tab_path`].
+    /// The `/`-path grammar's own `resolve_pane_path`, copied aside
+    /// unchanged - the pane equivalent of [`Tree::resolve_tab_path_old`].
     ///
     /// # Errors
     ///
@@ -350,7 +478,7 @@ impl Tree {
     /// [`Error::TabNotFound`] if an explicit part, or a default, names
     /// nothing in the tree; or whatever [`Tab::resolve_pane`] returns for
     /// the pane part.
-    pub fn resolve_pane_path(
+    pub(crate) fn resolve_pane_path_old(
         &self,
         path: &str,
         default_session: SessionId,
@@ -361,7 +489,7 @@ impl Tree {
             [pane] => (None, None, *pane),
             [tab, pane] => (None, Some(*tab), *pane),
             [session, tab, pane] => (Some(*session), Some(*tab), *pane),
-            _ => unreachable!("split_path(path, 3) returns one to three parts"),
+            _ => unreachable!("split_path_old(path, 3) returns one to three parts"),
         };
 
         let session_id = match session_part {
@@ -380,6 +508,241 @@ impl Tree {
 
         tab.resolve_pane(pane_part)
     }
+
+    /// The tmux-style grammar's own `resolve_tab_path`
+    /// (`names-for-panes-nobody-named` R1, R2): `[session:]tab`, split by
+    /// [`split_tab_new`] - the one place this splitting is written (see
+    /// also [`tab_target_supplies_session`], built from the same split).
+    ///
+    /// A sigil-marked tab part (R3) with no session part given at all is
+    /// scope-free, searched by raw id across [`Tree::all_tabs`], ignoring
+    /// `default_session` entirely; with a session part given (explicit,
+    /// or itself sigil-marked), the session must resolve first, and the
+    /// sigil is then searched only inside *that* session's own tabs, not
+    /// the whole tree (decision 1, 2026-12-21: a sigil behind an explicit
+    /// prefix resolves within it, never alongside it).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidTargetPath`] if the tab part is empty, or
+    /// contains `:` or `.`; [`Error::SessionNotFound`] if an explicit
+    /// session part, or `default_session`, names no session in the tree;
+    /// or whatever the tab part's own match (by id, by sigil, or against
+    /// that session's own tabs) returns.
+    pub(crate) fn resolve_tab_path_new(
+        &self,
+        path: &str,
+        default_session: SessionId,
+    ) -> Result<TabId, Error> {
+        let (session_part, tab_part) = split_tab_new(path)?;
+
+        if let Some(hex) = tab_part.strip_prefix('@')
+            && session_part.is_none()
+        {
+            return tab_by_id(self.all_tabs(), hex);
+        }
+
+        let session_id = match session_part {
+            Some(part) => self.resolve_session(part)?,
+            None => default_session,
+        };
+        let session = self
+            .session(session_id)
+            .ok_or(Error::SessionNotFound(session_id))?;
+
+        resolve_tab_within(session, tab_part)
+    }
+
+    /// The tmux-style grammar's own `resolve_pane_path`:
+    /// `[session:][tab.]pane`, split by [`split_pane_new`] - the pane
+    /// equivalent of [`Tree::resolve_tab_path_new`], one level deeper: a
+    /// sigil-marked pane part (R3) is scope-free, over [`Tree::
+    /// all_panes`], only when *neither* a session part *nor* a tab part
+    /// was given at all; either one given forces the ordinary chain to
+    /// resolve first (using `default_session`/`default_tab` only for
+    /// whichever part was itself left out), and the sigil is then
+    /// searched only inside the tab that chain resolved to (decision 1,
+    /// 2026-12-21, as above).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidTargetPath`] if the pane part is empty or
+    /// contains `:` or `.`, or if an explicit tab part contains `:`;
+    /// [`Error::SessionNotFound`] or [`Error::TabNotFound`] if an explicit
+    /// part, or a default, names nothing in the tree; or whatever the
+    /// pane part's own match (by id, by sigil, or against that tab's own
+    /// panes) returns.
+    pub(crate) fn resolve_pane_path_new(
+        &self,
+        path: &str,
+        default_session: SessionId,
+        default_tab: TabId,
+    ) -> Result<PaneId, Error> {
+        let (session_part, tab_part, pane_part) = split_pane_new(path)?;
+
+        if let Some(hex) = pane_part.strip_prefix('@')
+            && session_part.is_none()
+            && tab_part.is_none()
+        {
+            return pane_by_id(self.all_panes(), hex);
+        }
+
+        let session_id = match session_part {
+            Some(part) => self.resolve_session(part)?,
+            None => default_session,
+        };
+        let session = self
+            .session(session_id)
+            .ok_or(Error::SessionNotFound(session_id))?;
+
+        let tab_id = match tab_part {
+            Some(part) => resolve_tab_within(session, part)?,
+            None => default_tab,
+        };
+        let tab = session.tab(tab_id).ok_or(Error::TabNotFound(tab_id))?;
+
+        if let Some(hex) = pane_part.strip_prefix('@') {
+            return pane_by_id(tab.panes(), hex);
+        }
+
+        to_result(
+            pane_part,
+            resolve_new(pane_part, tab.panes(), Pane::id, |pane| {
+                Some(Pane::name(pane))
+            }),
+        )
+    }
+}
+
+/// Splits a new-grammar tab target into its optional session part and its
+/// tab part (`names-for-panes-nobody-named` R1: `[session:]tab`), with the
+/// empty-leading-separator normalisation (a bare leading `:` is the same
+/// as no `:` at all) applied once, here - the one place this splitting is
+/// written, so [`Tree::resolve_tab_path_new`] and
+/// [`tab_target_supplies_session`] (decision 5(b), 2026-12-21) cannot
+/// disagree about what a given string supplies.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidTargetPath`] if the tab part (whatever remains
+/// after any session part is removed) is empty, or contains `:` or `.`.
+fn split_tab_new(part: &str) -> Result<(Option<&str>, &str), Error> {
+    let (session, tab) = match part.split_once(':') {
+        Some((before, after)) => (if before.is_empty() { None } else { Some(before) }, after),
+        None => (None, part),
+    };
+    if tab.is_empty() || tab.contains(':') || tab.contains('.') {
+        return Err(Error::InvalidTargetPath(part.to_string()));
+    }
+    Ok((session, tab))
+}
+
+/// Splits a new-grammar pane target into its optional session part, its
+/// optional tab part, and its pane part
+/// (`names-for-panes-nobody-named` R1: `[session:][tab.]pane`) - splits on
+/// the first `:` first, then splits what follows that on the first `.`,
+/// exactly as the task's own text states, with the same empty-leading-
+/// separator normalisation [`split_tab_new`] gives. The one place this
+/// splitting is written, so [`Tree::resolve_pane_path_new`] and
+/// [`pane_target_supplies`] (decision 5(b), 2026-12-21) cannot disagree.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidTargetPath`] if the pane part is empty, or
+/// contains `:` or `.`; or if an explicit tab part itself still contains
+/// a `:` (two colons before the first dot - `"work:2:3.1"`; it can never
+/// contain a `.`, since it is itself the text *before* the first `.`).
+fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Error> {
+    let (session, rest) = match part.split_once(':') {
+        Some((before, after)) => (if before.is_empty() { None } else { Some(before) }, after),
+        None => (None, part),
+    };
+    let (tab, pane) = match rest.split_once('.') {
+        Some((before, after)) => (if before.is_empty() { None } else { Some(before) }, after),
+        None => (None, rest),
+    };
+    if pane.is_empty() || pane.contains(':') || pane.contains('.') {
+        return Err(Error::InvalidTargetPath(part.to_string()));
+    }
+    if tab.is_some_and(|t| t.contains(':')) {
+        return Err(Error::InvalidTargetPath(part.to_string()));
+    }
+    Ok((session, tab, pane))
+}
+
+/// The refusal every sigil lookup (R3) gives on a parse failure or on no
+/// match: `NotFound`, never `InvalidTargetPath` (a bad hex string after
+/// `@`, or an id nothing on the server has, is "no such id," not
+/// malformed syntax) and never `Ambiguous` (two things cannot share a raw
+/// id, so there is no case to write for it). `hex` is the text after the
+/// sigil, re-prefixed with `@` for the error's own `part` field, so a
+/// candidate list (always empty here) and the text that failed still
+/// read as what was actually typed.
+fn sigil_not_found(hex: &str) -> Error {
+    Error::TargetNotFound {
+        part: format!("@{hex}"),
+        candidates: Vec::new(),
+    }
+}
+
+/// Resolves a tab by its full raw identifier (R3) among `tabs` -
+/// `self.all_tabs()` for a scope-free lookup, or one session's own
+/// `tabs()` when a sigil is reached behind an explicit prefix (decision
+/// 1, 2026-12-21) - the caller decides scope; this function only
+/// searches whichever collection it is given.
+///
+/// # Errors
+///
+/// Returns [`Error::TargetNotFound`] if `hex` does not parse as a tab id,
+/// or no tab in `tabs` has it.
+fn tab_by_id<'a>(tabs: impl IntoIterator<Item = &'a Tab>, hex: &str) -> Result<TabId, Error> {
+    let Ok(raw) = hex.parse::<TabId>() else {
+        return Err(sigil_not_found(hex));
+    };
+    tabs.into_iter()
+        .map(Tab::id)
+        .find(|id| *id == raw)
+        .ok_or_else(|| sigil_not_found(hex))
+}
+
+/// Resolves a pane by its full raw identifier (R3) among `panes` - the
+/// pane equivalent of [`tab_by_id`].
+///
+/// # Errors
+///
+/// Returns [`Error::TargetNotFound`] if `hex` does not parse as a pane
+/// id, or no pane in `panes` has it.
+fn pane_by_id<'a>(panes: impl IntoIterator<Item = &'a Pane>, hex: &str) -> Result<PaneId, Error> {
+    let Ok(raw) = hex.parse::<PaneId>() else {
+        return Err(sigil_not_found(hex));
+    };
+    panes
+        .into_iter()
+        .map(Pane::id)
+        .find(|id| *id == raw)
+        .ok_or_else(|| sigil_not_found(hex))
+}
+
+/// Resolves a tab part against `session`'s own tabs, under the new
+/// grammar - used by [`Tree::resolve_pane_path_new`] for its own tab
+/// part, which may itself carry the `@` sigil (`work:@2.1`) independently
+/// of whether the pane part does, and by [`Tree::resolve_tab_path_new`]
+/// once a session part (explicit or default) is already known. A
+/// sigil-marked part here is always scoped to `session.tabs()`, never the
+/// whole tree - this function is only ever reached once a session is
+/// already resolved, which is itself the "explicit prefix" decision 1
+/// (2026-12-21) scopes a sigil to.
+///
+/// # Errors
+///
+/// Returns [`Error::TargetNotFound`] if a sigil's hex does not parse, or
+/// names nothing in `session`; or whatever the ordinary match against
+/// `session.tabs()` returns.
+fn resolve_tab_within(session: &Session, part: &str) -> Result<TabId, Error> {
+    if let Some(hex) = part.strip_prefix('@') {
+        return tab_by_id(session.tabs(), hex);
+    }
+    to_result(part, resolve_new(part, session.tabs(), Tab::id, Tab::label))
 }
 
 impl Session {
@@ -914,7 +1277,17 @@ mod tests {
     }
 
     #[test]
-    fn tree_resolve_client_resolves_by_identifier_suffix() {
+    fn tree_resolve_client_no_longer_resolves_by_identifier_suffix() {
+        // R11 (`names-for-panes-nobody-named`): the suffix kind is gone
+        // for a client target, the moment this task's own code exists - a
+        // client target is never path-shaped (an id, a label or a
+        // position never contains `/`), so every client resolution goes
+        // through `resolve_new` unconditionally, which has no suffix
+        // kind at all. This is the regression evidence: the exact suffix
+        // that `resolve_old`'s own kind 4 would have matched (this
+        // module's test fixture used four characters, the suffix kind's
+        // own minimum) no longer resolves a client, through the public
+        // `Tree::resolve_client` entry point.
         use steg_sdk::ClientKind;
 
         let mut tree = Tree::new();
@@ -922,7 +1295,10 @@ mod tests {
         let _second = tree.connect_client(ClientKind::Cli, None);
         let suffix = &first.to_string()[4..];
 
-        assert_eq!(tree.resolve_client(suffix).unwrap(), first);
+        match tree.resolve_client(suffix) {
+            Err(Error::TargetNotFound { .. }) => {}
+            other => panic!("expected a suffix to no longer resolve (NotFound), got {other:?}"),
+        }
     }
 
     #[test]
@@ -1051,5 +1427,255 @@ mod tests {
             tree.resolve_pane_path("a/b/c/d", dummy_session, dummy_tab),
             Err(Error::InvalidTargetPath("a/b/c/d".to_string()))
         );
+    }
+
+    // --- the old-vs-new split itself (this task's own regression) -------
+
+    #[test]
+    fn every_existing_slash_shaped_target_still_resolves_exactly_as_today() {
+        // The task's own required regression test: with the old path
+        // copied aside, untouched, every `/`-shaped target that resolved
+        // before this task must still resolve to the same thing, through
+        // the public entry points (not `_old` directly - this is what
+        // actually proves the dispatching wrapper routes a
+        // `/`-containing string to the old path, not merely that the
+        // renamed function still works alone).
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let pane = tree.session(work).unwrap().tab(logs).unwrap().panes()[0].id();
+
+        assert_eq!(tree.resolve_session("work").unwrap(), work);
+        assert_eq!(tree.resolve_tab_path("work/logs", work).unwrap(), logs);
+        assert_eq!(
+            tree.resolve_pane_path("work/logs/1", work, logs).unwrap(),
+            pane
+        );
+
+        // A client's own full id - never path-shaped either way (see this
+        // module's own doc comment), unaffected by anything this task
+        // adds, included here for completeness.
+        use steg_sdk::ClientKind;
+        let client = tree.connect_client(ClientKind::App, None);
+        assert_eq!(tree.resolve_client(&client.to_string()).unwrap(), client);
+    }
+
+    #[test]
+    fn a_target_containing_both_a_slash_and_a_colon_is_read_as_old_grammar() {
+        // `work/2:1`: the `/`-check runs first, so this is read as one
+        // `/`-separated path whose "tab" segment happens to be the
+        // literal text "2:1" - today's own, unchanged `Session::
+        // resolve_tab` simply fails to match anything named that
+        // (`TargetNotFound`), never `InvalidTargetPath`, which only the
+        // *new* grammar's own tab-part check could raise for an embedded
+        // `:`. Nobody types this; nothing in the repository ever will
+        // (the migration task's own job) - this proves it falls out of
+        // the unchanged old path with no new case to handle, exactly as
+        // this task's plan says.
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+
+        match tree.resolve_tab_path("work/2:1", work) {
+            Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, "2:1"),
+            other => panic!(
+                "expected TargetNotFound for the old grammar's own tab segment, got {other:?}"
+            ),
+        }
+    }
+
+    // --- the `@` sigil (names-for-panes-nobody-named R3) -----------------
+
+    #[test]
+    fn a_sigil_marked_session_is_found_by_raw_id() {
+        let mut tree = Tree::new();
+        let _work = tree.new_session(Some("work".to_string())).unwrap();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+
+        let sigil = format!("@{:x}", play.into_raw());
+
+        assert_eq!(tree.resolve_session(&sigil).unwrap(), play);
+    }
+
+    #[test]
+    fn a_sigil_marked_client_is_found_by_raw_id() {
+        use steg_sdk::ClientKind;
+        let mut tree = Tree::new();
+        let first = tree.connect_client(ClientKind::App, None);
+        let _second = tree.connect_client(ClientKind::Cli, None);
+
+        let sigil = format!("@{:x}", first.into_raw());
+
+        assert_eq!(tree.resolve_client(&sigil).unwrap(), first);
+    }
+
+    #[test]
+    fn a_sigil_marked_tab_with_no_prefix_is_found_anywhere_on_the_server_ignoring_context() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+
+        let sigil = format!("@{:x}", play_tab.into_raw());
+
+        // Context defaults to `work`'s own tab - the bare sigil must
+        // still find `play_tab`, ignoring that default entirely.
+        assert_eq!(tree.resolve_tab_path(&sigil, work).unwrap(), play_tab);
+        let _ = work_tab;
+    }
+
+    #[test]
+    fn a_sigil_marked_pane_with_no_prefix_is_found_anywhere_on_the_server_ignoring_context() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+        let play_pane = tree
+            .session(play)
+            .unwrap()
+            .tab(play_tab)
+            .unwrap()
+            .panes()[0]
+            .id();
+
+        let sigil = format!("@{:x}", play_pane.into_raw());
+
+        assert_eq!(
+            tree.resolve_pane_path(&sigil, work, work_tab).unwrap(),
+            play_pane
+        );
+    }
+
+    #[test]
+    fn a_malformed_sigil_is_not_found_never_invalid_target_path() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+
+        for part in ["@zz", "@", "@-1"] {
+            match tree.resolve_session(part) {
+                Err(Error::TargetNotFound { .. }) => {}
+                other => panic!("expected NotFound for {part:?}, got {other:?}"),
+            }
+            match tree.resolve_tab_path(part, work) {
+                Err(Error::TargetNotFound { .. }) => {}
+                other => panic!("expected NotFound for {part:?} (as a tab), got {other:?}"),
+            }
+            match tree.resolve_pane_path(part, work, work_tab) {
+                Err(Error::TargetNotFound { .. }) => {}
+                other => panic!("expected NotFound for {part:?} (as a pane), got {other:?}"),
+            }
+        }
+    }
+
+    // --- a sigil behind an explicit prefix (decision 1, 2026-12-21) ------
+    //
+    // Overturning this plan's own first draft (which read a sigil as
+    // scope-free regardless of any explicit prefix): a prefix must
+    // itself resolve, *and* the thing the sigil names must be inside
+    // what it resolved to - never found "anyway" just because the sigil
+    // alone would have found it somewhere else on the server.
+
+    #[test]
+    fn a_sigil_marked_pane_behind_a_correct_explicit_session_and_tab_succeeds() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let default_tab = tree.session(work).unwrap().tabs()[0].id();
+        let pane = tree.session(work).unwrap().tab(logs).unwrap().panes()[0].id();
+
+        let target = format!("work:logs.@{:x}", pane.into_raw());
+
+        assert_eq!(
+            tree.resolve_pane_path(&target, work, default_tab).unwrap(),
+            pane
+        );
+    }
+
+    #[test]
+    fn a_sigil_marked_pane_behind_a_correct_session_but_a_different_tab_is_not_found() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let _logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let default_tab = tree.session(work).unwrap().tabs()[0].id();
+        // `elsewhere_pane` is in `default_tab`, not `logs` - the sigil
+        // alone would find it anywhere on the server, but the explicit
+        // `logs` prefix above narrows the search to inside it.
+        let elsewhere_pane = tree
+            .session(work)
+            .unwrap()
+            .tab(default_tab)
+            .unwrap()
+            .panes()[0]
+            .id();
+
+        let target = format!("work:logs.@{:x}", elsewhere_pane.into_raw());
+
+        match tree.resolve_pane_path(&target, work, default_tab) {
+            Err(Error::TargetNotFound { .. }) => {}
+            other => {
+                panic!("expected NotFound (the pane is really in a different tab), got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_sigil_marked_tab_behind_a_correct_session_but_a_different_session_is_not_found() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let play = tree.new_session(Some("play".to_string())).unwrap();
+        let play_tab = tree.session(play).unwrap().tabs()[0].id();
+
+        let target = format!("work:@{:x}", play_tab.into_raw());
+
+        match tree.resolve_tab_path(&target, work) {
+            Err(Error::TargetNotFound { .. }) => {}
+            other => panic!(
+                "expected NotFound (the tab is really in a different session), got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_sigil_marked_tab_behind_a_session_that_does_not_exist_fails_there() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+
+        let target = format!("ghost:@{:x}", work_tab.into_raw());
+
+        // "ghost" names no session, so `self.resolve_session("ghost")`
+        // itself answers `TargetNotFound` (not `SessionNotFound`, which
+        // is only ever raised once a session id has already resolved but
+        // a lookup for it then fails) - the point under test is that this
+        // refusal happens at all, before the sigil is ever tried, not
+        // which of the kernel's two "no such session" variants it is.
+        match tree.resolve_tab_path(&target, work) {
+            Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, "ghost"),
+            other => panic!(
+                "expected the bogus session to be refused before the sigil is ever tried, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_sigil_marked_pane_behind_a_session_that_does_not_exist_fails_there() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let work_tab = tree.session(work).unwrap().tabs()[0].id();
+        let pane = tree.session(work).unwrap().tab(work_tab).unwrap().panes()[0].id();
+
+        // The sigil alone (`@pane`) would find `pane` immediately - the
+        // bogus explicit "ghost" session must still be refused first,
+        // never silently ignored in favour of the scope-free lookup.
+        let target = format!("ghost:{work_tab}.@{:x}", pane.into_raw());
+
+        match tree.resolve_pane_path(&target, work, work_tab) {
+            Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, "ghost"),
+            other => panic!(
+                "expected the bogus session to be refused before the sigil is ever tried, got {other:?}"
+            ),
+        }
     }
 }

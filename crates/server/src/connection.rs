@@ -552,20 +552,44 @@ struct ConnectionState<'a> {
 }
 
 /// `request`'s own `target`, as a bare `PaneId` (or `context.default_pane`
-/// when it gave none) - parsed directly from the last path segment, never
-/// through the kernel's tree (TASK-1.47 review's own nit): a pane that
-/// has already closed is gone from the tree by the time `pane.detach`
-/// runs, but the exact `PaneId` it closed under never changes, and this
-/// connection's own `pane_streams` is keyed by that same id regardless of
-/// whether the tree still agrees the pane exists. `None` on anything that
-/// does not parse as a bare id at all (a malformed target, or one naming
-/// a session/tab with no trailing pane) - the caller only treats this as
+/// when it gave none) - parsed directly from the target's own pane
+/// segment, never through the kernel's tree (TASK-1.47 review's own nit):
+/// a pane that has already closed is gone from the tree by the time
+/// `pane.detach` runs, but the exact `PaneId` it closed under never
+/// changes, and this connection's own `pane_streams` is keyed by that
+/// same id regardless of whether the tree still agrees the pane exists.
+///
+/// Picks between the two grammars the same way [`steg_kernel::Tree`]'s
+/// own `resolve_pane_path` does - `target.contains('/')` - rather than
+/// hand-rolling a second splitter here: the old grammar's own one-line
+/// split for a `/`-joined target, or [`steg_kernel::pane_part_new`] for
+/// a `:`/`.`-joined one (`names-for-panes-nobody-named` task 13, fixing
+/// the gap task 06's own migration found - the old split found nothing
+/// at all on a target with no `/` in it, so this fallback never actually
+/// worked for any new-grammar target: an unmarked chain, a marked id, or
+/// a bare name). Either way, one leading `@` is stripped from the
+/// resulting pane part if present (an exact id match, marked or not,
+/// needs no tree) before it is parsed as the raw hex id, exactly as
+/// before this task.
+///
+/// A bare name or a position genuinely cannot be resolved here - both
+/// need the tree to say what they mean, and the tree no longer has this
+/// pane to ask. `None` on anything that does not resolve to a bare id
+/// this way (a malformed target, a name, a position, or one naming a
+/// session/tab with no trailing pane) - the caller only treats this as
 /// a match if the id it finds is also one `pane_streams` already holds,
 /// so a target that happens to parse but names something unrelated is
 /// never silently accepted here.
 fn parse_target_pane_id(context: &Context, request: &Request) -> Option<PaneId> {
     match param_str(request, "target") {
-        Some(target) => target.rsplit('/').next()?.parse().ok(),
+        Some(target) => {
+            let pane_part = if target.contains('/') {
+                target.rsplit('/').next()?
+            } else {
+                steg_kernel::pane_part_new(target).ok()?
+            };
+            pane_part.strip_prefix('@').unwrap_or(pane_part).parse().ok()
+        }
         None => context.default_pane,
     }
 }

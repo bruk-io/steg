@@ -39,11 +39,11 @@ const ADJECTIVES: &[&str] = &[
     "fond", "frisky", "frosty", "fuzzy", "giddy", "glossy", "golden", "grand", "gritty", "happy",
     "hardy", "hasty", "hearty", "humble", "jaunty", "keen", "kindly", "lanky", "lively", "loyal",
     "lucky", "lush", "merry", "mighty", "mild", "modest", "moody", "muddy", "nifty", "nosy",
-    "peppy", "perky", "plain", "pleasant", "plump", "polite", "proud", "quaint", "quick", "quirky",
+    "peppy", "perky", "plain", "pleasant", "zesty", "polite", "proud", "quaint", "quick", "quirky",
     "rapid", "ready", "rosy", "rowdy", "rugged", "scrappy", "shiny", "shrewd", "silly", "sleek",
     "slim", "smart", "smooth", "snappy", "sneaky", "snug", "sober", "solid", "sound", "spry",
     "stark", "steady", "stealthy", "stern", "stout", "stray", "stubborn", "sunny", "tame", "tangy",
-    "tart",
+    "spiffy",
 ];
 
 /// See [`ADJECTIVES`]'s own doc comment for the bans every entry here
@@ -53,7 +53,7 @@ const NOUNS: &[&str] = &[
     "puffin", "marten", "fox", "wolf", "bear", "hare", "deer", "elk", "seal", "crane", "swan",
     "duck", "robin", "finch", "raven", "hawk", "eagle", "owl", "lark", "dove", "quail", "stork",
     "egret", "tern", "gull", "loon", "grebe", "plover", "snipe", "teal", "mallard", "gander",
-    "goose", "beaver", "weasel", "ferret", "stoat", "mink", "vole", "shrew", "mole", "gopher",
+    "goose", "beaver", "weasel", "ferret", "stoat", "mink", "vole", "toucan", "mole", "gopher",
     "marmot", "muskrat", "possum", "skunk", "coyote", "jackal", "dingo", "lemur", "gibbon",
     "panda", "koala", "wombat", "bison", "yak", "llama", "alpaca", "camel", "zebra", "gazelle",
     "impala", "oryx", "chamois", "tapir", "boar", "pony", "mule", "donkey", "bittern", "kite",

@@ -201,6 +201,16 @@ impl Pane {
         self.generated_name = name;
     }
 
+    /// This pane's generated name, directly, regardless of whether a
+    /// label currently shadows it (a-panes-generated-name-stays-its-own,
+    /// Design) - used only by `Tree::pane_reservations`/`Tree::
+    /// reserved_names`. Anything that wants the single name currently
+    /// showing for a pane uses [`Pane::name`] instead, never this.
+    #[must_use]
+    pub(crate) fn generated_name(&self) -> &str {
+        &self.generated_name
+    }
+
     /// What this pane runs.
     ///
     /// Nothing that reads this may assume it is `Terminal` (R12): match it

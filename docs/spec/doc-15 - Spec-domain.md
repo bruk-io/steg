@@ -56,8 +56,9 @@ server
   error, never a guess.
 - R128 (M1). A pane with no person-given label carries a generated name instead: two
   lowercase words, minted once when the pane is created. It is never reminted for that
-  pane's life, and it is unique, at the moment it is minted, among every pane's current
-  name - its label if it has one, its generated name otherwise - on the whole server.
+  pane's life, and it is unique, at the moment it is minted, among every pane's label and
+  every pane's generated name on the whole server, whether or not each is currently
+  showing.
 - R11 (M3). A pane can float above a tab's splits, be moved and resized, and be minimised
   and restored.
 - R12 (M1). The pane model allows kinds other than terminals, even though v1 ships only

@@ -88,6 +88,14 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
         },
         Ok(Response::Error(err)) => {
             eprintln!("steg: {}", err.message);
+            // R9 (`names-for-panes-nobody-named`): `err.candidates` is
+            // already populated server-side for `NoSuchTarget`/
+            // `AmbiguousTarget` (`map_kernel_error`) - this is the one
+            // place that field finally reaches a terminal, one candidate
+            // per line, after the message, only when there are any.
+            for candidate in &err.candidates {
+                eprintln!("{candidate}");
+            }
             api_error_status(api, err.code)
         }
         Err(err) => {

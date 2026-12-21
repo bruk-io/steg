@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use clap::Command;
 use serde_json::json;
 use steg::cli::{NON_METHOD_COMMANDS, build, extract_params};
-use steg_sdk::{Description, Role, description};
+use steg_sdk::{Description, Role, ValueKind, description};
 
 type Pair = (String, String);
 
@@ -233,4 +233,92 @@ fn a_switchs_off_help_describes_what_turning_it_off_does() {
             );
         }
     }
+}
+
+// --- target help text (`names-for-panes-nobody-named` R9) ------------
+
+/// A fragment of `add_param`'s own fixed sentence, present only on a
+/// `ValueKind::Target` parameter's generated help - distinctive enough
+/// that no hand-written `summary` in the description would ever contain
+/// it by coincidence.
+const TARGET_HELP_FRAGMENT: &str = "steg://local/";
+
+/// R9: every `ValueKind::Target` parameter's generated `--help` carries
+/// the one added sentence naming the forms a target can take, whichever
+/// `Role` puts it on the command line (the main positional, `Role::
+/// Target`, or a target-shaped flag such as `pane move --to`, `Role::
+/// Flag`); every other parameter's help does not gain it -
+/// `setting.show`/`setting.set --value`/`api.show`/`api.call`'s own
+/// target-shaped parameter is `Role::Target` but declared `ValueKind::
+/// Text` (a setting's or a method's own name is never resolved by this
+/// grammar), so it is the one `Role::Target` parameter in the whole tree
+/// this test expects to come back *without* the sentence - a loop over
+/// every parameter, not a single hand-picked command, so a thirty-first
+/// `ValueKind::Target` call site added later is checked the same way as
+/// the first.
+#[test]
+fn every_target_shaped_parameter_help_names_the_forms_a_target_can_take() {
+    let api = description();
+    let tree = build(&api);
+
+    let mut checked_a_target = false;
+    let mut checked_a_non_target = false;
+
+    for method in &api.methods {
+        let noun_command = tree
+            .find_subcommand(&method.name.noun)
+            .unwrap_or_else(|| panic!("no {} subcommand", method.name.noun));
+        let verb_command = noun_command
+            .find_subcommand(&method.name.verb)
+            .unwrap_or_else(|| {
+                panic!("no {}.{} subcommand", method.name.noun, method.name.verb)
+            });
+
+        for param in method.params.iter().filter(|p| p.role != Role::Switch) {
+            let help = verb_command
+                .get_arguments()
+                .find(|a| a.get_id().as_str() == param.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {} arg on {}.{}",
+                        param.name, method.name.noun, method.name.verb
+                    )
+                })
+                .get_help()
+                .map(|help| help.to_string())
+                .unwrap_or_default();
+
+            if param.value == ValueKind::Target {
+                checked_a_target = true;
+                assert!(
+                    help.contains(TARGET_HELP_FRAGMENT),
+                    "{}.{}'s {} is ValueKind::Target; its help should name the forms a target \
+                     can take, including `steg://local/...`, but was {help:?}",
+                    method.name.noun,
+                    method.name.verb,
+                    param.name
+                );
+            } else {
+                checked_a_non_target = true;
+                assert!(
+                    !help.contains(TARGET_HELP_FRAGMENT),
+                    "{}.{}'s {} is not ValueKind::Target ({:?}); its help should not name a \
+                     target's forms, but was {help:?}",
+                    method.name.noun,
+                    method.name.verb,
+                    param.name,
+                    param.value
+                );
+            }
+        }
+    }
+
+    assert!(
+        checked_a_target,
+        "no ValueKind::Target parameter was found in the whole tree - this test proved nothing"
+    );
+    assert!(
+        checked_a_non_target,
+        "no non-target parameter was found in the whole tree - this test proved nothing"
+    );
 }

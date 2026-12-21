@@ -25,4 +25,4 @@ Until task 11 exists, the unanswered-focus-request field (task 06) is cleared on
 
 - A unit test dispatches a click event immediately followed by a key event, with no simulated server round trip in between, and asserts the key's own bytes are sent to the newly-clicked pane's writer, never the one focused before the click. Negative control: route keys by "whichever pane the latest `TabTree` says is current" instead of the unanswered-request field, and confirm this test now fails.
 - A capture-scenario `key` step immediately after a `mouse` step, with no `wait_ms` between them, is confirmed by the newly-focused pane's own program echoing the key - posted on the pull request.
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

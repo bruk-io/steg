@@ -20,4 +20,4 @@ Plan step 16. **Re-read `crates/app/src/actions.rs` as task 17 left it before st
 ## Done when
 
 - A capture-scenario (new, `tab-switch-key.toml`, two or more tabs) `key` step, the same still-based assertion task 16's own proof makes, posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

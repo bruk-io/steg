@@ -22,4 +22,4 @@ Plan step 8. Touches only `crates/app/examples/capture_scenario/scenario.rs`, `s
 
 - A new scenario fixture splits a pane mid-timeline using the new step, and asserts the next sampled frame shows two panes where the previous one showed one.
 - That fixture is run twice and its captures diffed byte-identical, the same proof `record-the-app-without-a-window`'s own requirements were built against - posted on the pull request.
-- `just test -p steg-app` passes (the example target compiles under `cargo test`/`cargo build`, per `crates/app/CLAUDE.md`'s own note that neither command executes it).
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`; the example target compiles under `cargo test`/`cargo build`, per `crates/app/CLAUDE.md`'s own note that neither command executes it).

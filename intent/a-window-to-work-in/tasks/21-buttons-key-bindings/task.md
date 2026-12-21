@@ -20,4 +20,4 @@ Plan step 18. **Re-read `crates/app/src/actions.rs` (task 17) and the button han
 ## Done when
 
 - A capture-scenario, one `key` step per bound action, asserts the same tree change tasks 19/20's own clicks prove - posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

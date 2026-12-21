@@ -28,4 +28,4 @@ Read directly: `project/Molecules.dc.html`'s `.lv-srow.on .lv-plus` rule - visib
 ## Done when
 
 - The capture-scenario still described above is posted on the pull request.
-- `just test -p steg-app` passes.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`).

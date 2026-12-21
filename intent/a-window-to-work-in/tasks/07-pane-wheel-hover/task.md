@@ -29,4 +29,4 @@ The artifact is silent; cite that on the pull request rather than a passage.
 
 - A wheel/scroll event is hit-tested with `pane_at_point` before being handled, and dispatched to that pane's own state, not the window's single former one.
 - The capture-scenario still described above is posted on the pull request, and a second still or assertion confirms the focused pane's own focus mark is unaffected by a gesture over a different pane.
-- `just test -p steg-app` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.

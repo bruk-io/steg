@@ -27,4 +27,4 @@ Nothing in `window.rs` reads `ClientEvent::Tree` yet in this task - that is task
 - The six broadcast-scope citations above were re-checked against `main` as it stands when this task is built, and the outcome is reported on this task's own pull request.
 - A functional test (server crate) asserts a connection subscribed with `event.watch --for <one of the six> <session>`, no `--all`, receives that event when it is broadcast for that session and not when broadcast for a different one.
 - A unit test asserts an `Incoming::Event` carrying a valid `TreeEvent` reaches `ClientEvent::Tree`, not the fatal-disconnect path; a second asserts an unrecognised event name is ignored, not fatal. Negative control: revert `Incoming::Event` to the old fatal arm and confirm both tests fail.
-- `just test -p steg-app -p steg-server` passes, posted on the pull request.
+- `just test` passes (it selects the affected crates itself; this change must select `steg-app` and `steg-server`), posted on the pull request.

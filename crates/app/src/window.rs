@@ -2511,10 +2511,12 @@ mod end_every_attachment_tests {
     /// defect they would have caught. `Client::stop`/`Writer::stop` each shut their own
     /// socket down (`client.rs`'s own doc on both - the reader and the writer share one
     /// socket by design, the same one `shutdown_handle` is a clone of in each), which the
-    /// peer observes as EOF on its very next read - the only outside signal this test has
-    /// that a pair was actually stopped (and, since `stop` joins before returning, that its
-    /// own thread actually joined), with no need to reach either struct's own private
-    /// `JoinHandle`.
+    /// peer observes as EOF on its very next read - a real, end-to-end effect of a pair
+    /// being stopped, but not, on its own, a signal of *which* struct's own stop produced
+    /// it (review on pull request 212: either one alone already shuts the shared socket
+    /// down). `Client::is_stopped`/`Writer::is_stopped`, both test-only, are what the
+    /// tests below use to tell the two apart; this peer end is kept for the real-effect
+    /// check alongside them.
     fn start_pair(stream: u32, read_timeout: Duration) -> (UnixStream, Client, Writer) {
         let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
         server_side
@@ -2613,17 +2615,49 @@ mod end_every_attachment_tests {
             );
         });
 
+        // The check that matters (review on pull request 212): `peer_sees_shutdown_
+        // within` below is a real effect, but not one this struct's own stop can claim
+        // alone - `Client::stop`/`Writer::stop` shut down a clone of the very same
+        // socket, so either one alone already produces that peer-side EOF. `is_stopped`
+        // reads each struct's own state directly, so a loop that stopped the client but
+        // not the writer (or the reverse) is caught here, not only a loop that skipped a
+        // pair outright.
+        assert!(
+            client_1.is_stopped(),
+            "the first pair's own client must be stopped"
+        );
+        assert!(
+            writer_1.is_stopped(),
+            "the first pair's own writer must be stopped"
+        );
+        assert!(
+            client_2.is_stopped(),
+            "the second pair's own client must be stopped too"
+        );
+        assert!(
+            writer_2.is_stopped(),
+            "the second pair's own writer must be stopped too"
+        );
+        assert!(
+            client_3.is_stopped(),
+            "the third pair's own client must be stopped too"
+        );
+        assert!(
+            writer_3.is_stopped(),
+            "the third pair's own writer must be stopped too"
+        );
+
         assert!(
             peer_sees_shutdown_within(&mut peer_1),
-            "the first pair's own client and writer must be stopped and joined"
+            "the first pair's own socket must show the real effect of that stop too"
         );
         assert!(
             peer_sees_shutdown_within(&mut peer_2),
-            "the second pair's own client and writer must be stopped and joined too"
+            "the second pair's own socket must show the real effect of that stop too"
         );
         assert!(
             peer_sees_shutdown_within(&mut peer_3),
-            "the third pair's own client and writer must be stopped and joined too"
+            "the third pair's own socket must show the real effect of that stop too"
         );
     }
 

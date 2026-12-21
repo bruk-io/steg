@@ -108,6 +108,19 @@ impl Client {
             let _ = reader.join();
         }
     }
+
+    /// Test-only: whether `stop` has already taken - and, since `stop` blocks on
+    /// `JoinHandle::join` before returning, already joined - this client's own reader
+    /// thread. Added for `window.rs`'s own `end_every_attachment_tests` (review on pull
+    /// request 212): the peer side of this client's own socket seeing EOF is not, on its
+    /// own, a signal of *this* struct's stop - `Writer::stop` shuts down a clone of the
+    /// very same socket (both doc comments explain why), so either one alone already
+    /// produces that EOF. This reads `self.reader` directly rather than adding any new
+    /// state, so there is nothing here for production code to depend on.
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.reader.is_none()
+    }
 }
 
 impl Drop for Client {
@@ -302,6 +315,19 @@ impl Writer {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// Test-only: whether `stop` has already taken - and, since `stop` blocks on
+    /// `JoinHandle::join` before returning, already joined - this writer's own thread.
+    /// Added for `window.rs`'s own `end_every_attachment_tests` (review on pull request
+    /// 212), the same reason and the same shape as [`Client::is_stopped`]: the peer side
+    /// of this writer's own socket seeing EOF is not, on its own, a signal of *this*
+    /// struct's stop, since `Client::stop` shuts down a clone of the very same socket.
+    /// This reads `self.thread` directly rather than adding any new state, so there is
+    /// nothing here for production code to depend on.
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.thread.is_none()
     }
 }
 

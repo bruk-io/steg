@@ -100,6 +100,20 @@ def touched_crates(changed_files: tuple[str, ...], crates: tuple[Crate, ...]) ->
     return frozenset(name for path in changed_files if (name := owner(path, crates)) is not None)
 
 
+def runs_for_prefixes(changed_files: tuple[str, ...], prefixes: frozenset[str], crates: tuple[Crate, ...]) -> bool:
+    """Say whether a step whose own inputs are one or more flat path prefixes should run.
+
+    True when `is_global` fires for any changed file, or any changed file starts with one of
+    `prefixes` - the rule `check-architecture` uses, with `prefixes={"architecture/"}`.
+
+    `crates` plays no part in this decision (a flat path-prefix rule, not a crate-graph one)
+    but is accepted anyway, so every scope decision `check_affected.py` calls - this one,
+    `selection`, `touched_crates` - takes the same shape of arguments.
+    """
+    del crates  # unused: see the docstring
+    return any(is_global(path) or path.startswith(tuple(prefixes)) for path in changed_files)
+
+
 def selection(changed_files: tuple[str, ...], crates: tuple[Crate, ...]) -> str:
     """Decide what to test for a set of changed files."""
     if any(is_global(path) for path in changed_files):

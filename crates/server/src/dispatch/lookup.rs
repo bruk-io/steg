@@ -6,7 +6,7 @@
 //! `use super::{...}` import is unchanged.
 
 use serde_json::Value;
-use steg_kernel::{Pane, Session, Tab, Tree};
+use steg_kernel::{Pane, Session, Tab, Tree, is_old_grammar};
 use steg_sdk::{ApiError, PaneId, Request, SessionId, TabId};
 
 use super::{Context, bad_request, map_kernel_error};
@@ -241,32 +241,47 @@ fn segments_exactly(part: &str, n: usize) -> bool {
 /// kernel is always called, with whatever context the connection
 /// actually has (`None` for a part it lacks), and decides for itself,
 /// after every alternative has already failed.
-fn map_new_grammar_error(part: &str, error: steg_kernel::Error) -> ApiError {
+///
+/// Takes the error's own `part` field, not a `part: &str` of its own
+/// caller's (review of task 10's own pull request: this function used
+/// to take the caller's raw, unstripped target text and build the
+/// message from *that*, discarding the kernel's own `part` - correctly
+/// stripped of a `steg://local/` wrapper, R8 - with `..`; the message
+/// named the target the caller typed, scheme and all, rather than what
+/// the kernel actually could not complete).
+fn map_new_grammar_error(error: steg_kernel::Error) -> ApiError {
     // `if let`, not `match` - a `match` here would need a wildcard arm
     // over `steg_kernel::Error` (`wildcard_enum_match_arm`, denied:
     // rust.md's own "match your own enums without a `_` arm" extends to
     // matching another crate's enum from outside it too), and this is
     // the one variant this file ever treats differently from
     // [`map_kernel_error`]'s own, already-exhaustive match.
-    if let steg_kernel::Error::IncompleteTarget { needs, .. } = error {
-        incomplete_target(part, needs)
+    if let steg_kernel::Error::IncompleteTarget { part, needs } = error {
+        incomplete_target(&part, needs)
     } else {
         map_kernel_error(error)
     }
 }
 
 /// Resolves a tab from a target path given as a bare string: the old
-/// `/`-path grammar's own shape for a path containing `/`
-/// (`segments_exactly`, unchanged), or the new grammar's own for one
-/// that does not - [`Tree::resolve_tab_path_new`] is given the
-/// connection's own `default_session` exactly as it is (`None` when the
-/// connection has none), and decides for itself whether it is needed.
+/// `/`-path grammar's own shape for a target [`is_old_grammar`] says is
+/// one (`segments_exactly`, unchanged), or the new grammar's own
+/// otherwise - [`Tree::resolve_tab_path_new`] is given the connection's
+/// own `default_session` exactly as it is (`None` when the connection
+/// has none), and decides for itself whether it is needed.
+///
+/// `is_old_grammar`, not this function's own `contains('/')` check on
+/// `part` (review of task 10's own pull request): the kernel strips a
+/// `steg://local/` wrapper (R8) before deciding, so a wrapped target -
+/// three literal `/` characters, the scheme itself - is correctly read
+/// as whichever grammar its own, unwrapped payload actually is, rather
+/// than always the old one merely because of the scheme's own slashes.
 pub(crate) fn resolve_tab_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<TabId, ApiError> {
-    if part.contains('/') {
+    if is_old_grammar(part) {
         let default_session = if segments_exactly(part, 1) {
             context
                 .default_session
@@ -278,18 +293,19 @@ pub(crate) fn resolve_tab_str(
             .map_err(map_kernel_error)
     } else {
         tree.resolve_tab_path_new(part, context.default_session)
-            .map_err(|error| map_new_grammar_error(part, error))
+            .map_err(map_new_grammar_error)
     }
 }
 
 /// Resolves a pane from a target path given as a bare string - the pane
-/// equivalent of [`resolve_tab_str`].
+/// equivalent of [`resolve_tab_str`], same reason for calling
+/// [`is_old_grammar`] rather than its own `contains('/')` check.
 pub(crate) fn resolve_pane_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<PaneId, ApiError> {
-    if part.contains('/') {
+    if is_old_grammar(part) {
         let default_session = if segments_exactly(part, 1) || segments_exactly(part, 2) {
             context
                 .default_session
@@ -308,7 +324,7 @@ pub(crate) fn resolve_pane_str(
             .map_err(map_kernel_error)
     } else {
         tree.resolve_pane_path_new(part, context.default_session, context.default_tab)
-            .map_err(|error| map_new_grammar_error(part, error))
+            .map_err(map_new_grammar_error)
     }
 }
 

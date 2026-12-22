@@ -582,6 +582,7 @@ impl Tree {
         path: &str,
         default_session: Option<SessionId>,
     ) -> Result<TabId, Error> {
+        let path = strip_local_scheme(path);
         let (session_part, tab_part) = split_tab_new(path)?;
 
         if let Some(hex) = tab_part.strip_prefix('@')
@@ -679,6 +680,7 @@ impl Tree {
         default_session: Option<SessionId>,
         default_tab: Option<TabId>,
     ) -> Result<PaneId, Error> {
+        let path = strip_local_scheme(path);
         let (session_part, tab_part, pane_part) = split_pane_new(path)?;
         // R3 and R6 share this exact condition: "nothing at all before
         // the pane's own part" - no session part, no tab part (which
@@ -897,12 +899,43 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
 /// methods already do, rather than making the private splitter itself
 /// part of the kernel's public surface.
 ///
+/// Strips a `steg://local/` wrapper first (R8), the same as every other
+/// entry point a whole target string first arrives at - so the caller
+/// strips nothing itself (review of task 10's own pull request: before
+/// this, `parse_target_pane_id` read its own raw target text to decide
+/// old-vs-new grammar, so a wrapped target's own three literal `/`
+/// characters sent it down the old-grammar path instead of ever
+/// reaching here at all; [`is_old_grammar`] is that fix, this function's
+/// own stripping is the other half of it).
+///
 /// # Errors
 ///
 /// Returns [`Error::InvalidTargetPath`] exactly when [`split_pane_new`]
 /// does, for the same reasons.
 pub fn pane_part_new(path: &str) -> Result<&str, Error> {
+    let path = strip_local_scheme(path);
     split_pane_new(path).map(|(_session, _tab, pane)| pane)
+}
+
+/// Whether `target` is read by the old, `/`-joined grammar (doc-2
+/// section 4 as it reads before `names-for-panes-nobody-named`) rather
+/// than the tmux-style one - after stripping a `steg://local/` wrapper
+/// first (R8), so a wrapped target, whose own scheme is three literal
+/// `/` characters, is never mistaken for the old grammar merely because
+/// of them.
+///
+/// `pub`, re-exported from the crate root, the same narrow way
+/// [`pane_part_new`] and [`crate::label::looks_like_a_full_identifier`]
+/// already cross the kernel/server boundary (review of task 10's own
+/// pull request): the kernel is the only place that knows a target's
+/// grammar, so `crates/server/src/dispatch/lookup.rs`'s
+/// `resolve_tab_str`/`resolve_pane_str` and `crates/server/src/
+/// connection.rs::parse_target_pane_id` each call this in place of their
+/// own `contains('/')` check on the target's raw text, rather than keep
+/// a second copy of the rule.
+#[must_use]
+pub fn is_old_grammar(target: &str) -> bool {
+    strip_local_scheme(target).contains('/')
 }
 
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no

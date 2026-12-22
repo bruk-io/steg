@@ -1121,7 +1121,9 @@ impl Tab {
 
 #[cfg(test)]
 mod tests {
-    use super::{Resolution, resolve_new, resolve_old, split_path_old, strip_local_scheme};
+    use super::{
+        Resolution, is_old_grammar, resolve_new, resolve_old, split_path_old, strip_local_scheme,
+    };
     use crate::error::Error;
     use crate::tree::Tree;
     use std::fmt;
@@ -3050,5 +3052,27 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// [`is_old_grammar`] (`crates/server/src/dispatch/lookup.rs`'s
+    /// `resolve_tab_str`/`resolve_pane_str`, and `crates/server/src/
+    /// connection.rs::parse_target_pane_id`, each call this in place of
+    /// their own `contains('/')` check, review of task 10's own pull
+    /// request): old-grammar unwrapped; new-grammar unwrapped; the same
+    /// new-grammar target wrapped (the whole point - the scheme's own
+    /// three `/` characters must not flip this); and the one case left
+    /// deliberately unhandled - a wrapped payload that itself contains
+    /// `/`, which is already outside R8 (a tmux-style string never
+    /// contains one, so a real `steg://local/` wrapper's own payload
+    /// never does either), so there is nothing in R8's own words this
+    /// reads as a lie: `segments_exactly` still sees the unstripped
+    /// text for this one malformed case, and nothing downstream
+    /// synthesises a default differently because of it.
+    #[test]
+    fn is_old_grammar_strips_the_scheme_before_checking_for_a_slash() {
+        assert!(is_old_grammar("work/logs"));
+        assert!(!is_old_grammar("work:logs.pane"));
+        assert!(!is_old_grammar("steg://local/work:logs.pane"));
+        assert!(is_old_grammar("steg://local/a/b"));
     }
 }

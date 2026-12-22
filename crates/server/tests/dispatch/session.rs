@@ -3,7 +3,7 @@ use steg_kernel::Settings;
 use steg_sdk::{Description, ErrorCode, SessionId};
 use steg_server::dispatch;
 
-use crate::fixtures::{err, fresh, moment, ok, request};
+use crate::fixtures::{err, fresh, moment, ok, request, tree_with_no_context};
 
 #[test]
 fn session_new_creates_a_plain_shell_session() {
@@ -259,4 +259,46 @@ fn session_show_no_longer_resolves_by_identifier_suffix() {
     ));
 
     assert_eq!(error.code, ErrorCode::NoSuchTarget);
+}
+
+/// Review of `names-for-panes-nobody-named/12-target-errors-that-say-
+/// what-to-type`'s own prerequisite, second round: `session.close`
+/// with no target and no context, against a one-session server, must
+/// not use a server-worked-out default - it changes something, so it
+/// is refused exactly as before this requirement, now with candidates.
+/// The session is still there afterward, proved by a second, explicit
+/// call.
+#[test]
+fn session_close_with_no_target_and_no_context_is_refused_and_the_session_is_still_there() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("session.close", vec![]),
+        moment(0),
+    ));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        "no target given, and this connection has no session context to fall back on"
+    );
+    assert!(!error.candidates.is_empty());
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("session.show", vec![("target", json!(session.to_string()))]),
+        moment(0),
+    ));
+    assert_eq!(
+        value["id"],
+        json!(session.to_string()),
+        "the session must still exist"
+    );
 }

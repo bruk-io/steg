@@ -108,6 +108,14 @@ from pathlib import Path
 
 from steg_tools import workspace
 
+# This tool's three real inputs, relative to the repository root - named here, not inline
+# in `main()`, so `tools/src/steg_tools/check_affected.py`'s own scoping can import them
+# rather than copy them (review finding on pull request 262: two of these three live
+# outside `crates/ui/` entirely, which the UI family's own scoping rule had missed).
+DATA_FILE = "crates/ui/design/foundations.json"
+TOKENS_PAGE = "design/canvas/project/Tokens.dc.html"
+DETAILS_PAGE = "design/canvas/project/Details.dc.html"
+
 # ---------------------------------------------------------------------------
 # Parsed shapes
 # ---------------------------------------------------------------------------
@@ -1114,10 +1122,10 @@ def main(argv: list[str] | None = None) -> int:
         print("steg-design-check: not in a git repository", file=sys.stderr)
         return 2
 
-    data_path = Path(data_override) if data_override else root / "crates/ui/design/foundations.json"
+    data_path = Path(data_override) if data_override else root / DATA_FILE
     data = _read_data_file(data_path)
-    tokens_page = parse_page((root / "design/canvas/project/Tokens.dc.html").read_text())
-    details_page = parse_page((root / "design/canvas/project/Details.dc.html").read_text())
+    tokens_page = parse_page((root / TOKENS_PAGE).read_text())
+    details_page = parse_page((root / DETAILS_PAGE).read_text())
     pages = {"Tokens.dc.html": tokens_page, "Details.dc.html": details_page}
 
     problems = shape_problems(pages)

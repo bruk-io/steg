@@ -190,7 +190,7 @@ Inside a steg terminal the server sets these, and the CLI reads them. They carry
 
 The server also puts that directory at the front of `PATH` in every terminal it opens, so the `steg` a program finds is the one that matches its server.
 
-Outside a steg terminal there is no context, so a command that needs a target and is given none fails with status 2 and says so.
+Outside a steg terminal there is no context, but a command that needs a target and is given none still works one out before failing: the server's own one session, if it holds exactly one; otherwise the one session the single connected app window is showing, if there is exactly one app window and it shows exactly one session. With neither, the command fails with status 2, naming every session on the server as a candidate.
 
 ## 5. Flags
 

@@ -29,3 +29,22 @@ Read doc-15 R100 precisely, not as one floor: a split below 20 columns by 4 rows
 - A capture-scenario with two side-by-side panes, each running a program that reports its own size (`stty size`, echoed into the pane's own screen), shows the two sizes differ and each matches `pane_rectangles`' own prediction for that rectangle. Posted on the pull request.
 - A unit test shrinking one pane's rectangle below the 20-by-4-cell floor asserts no smaller size is declared, and that the render path draws a cropped view of the still-declared, floor-sized grid. Negative control: remove the floor check and confirm this test fails (a smaller size is declared below the floor).
 - `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.
+
+## Added 2026-12-22 - declares through `pane.declare-size`, not `tab.declare-size`
+
+This task's own builder was started, read this document and the code as it stands on `main`, and
+correctly stopped before writing any code: `tab.declare-size` has no way to record one pane's own
+size independent of its siblings - the kernel divides one whole-tab size by ratio for every leaf,
+with no gap subtracted, which cannot match what this task's own "Done when" already asks for
+(each pane's reported size matching `pane_rectangles`' own prediction). Settled by the
+orchestrator, standing in for the owner, as an architecture decision: the API gains
+`pane.declare-size`, cut as its own task (`28-pane-declare-size`, no requirement of its own,
+depends on nothing) because a capability the app needs is added to the API first - the same
+reason tasks 25 to 27 were cut from task 03 before it. It merges first; this task waits for it,
+the same way task 03 waited for task 26.
+
+This task's own deliverable is unchanged (R5, the same "Done when" lines above): once task 28 has
+merged, `window.rs` calls `pane.declare-size` per pane, naming that pane's own target, in place of
+the `tab.declare-size` call this document's own "What to build" originally named - `size.rs`'s
+`grid_size`/`declare_if_changed` and the per-pane rectangle computation are unaffected, only which
+wire method and target each pane's own computed size is sent through.

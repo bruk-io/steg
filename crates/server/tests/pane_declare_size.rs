@@ -392,6 +392,94 @@ fn next_update(
     }
 }
 
+/// Drains every update already waiting on `wanted_stream` within a short,
+/// bounded settle window (never a fixed sleep: returns the moment
+/// `quiet_for` has passed with nothing new) - used to consume whatever an
+/// attach or an earlier call already produced, so only the specific
+/// sequence a test is actually about remains to examine with
+/// [`next_update`]/[`assert_no_update_within`].
+fn drain_updates_quiet(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    wanted_stream: u32,
+    quiet_for: Duration,
+) {
+    let mut last_event = Instant::now();
+    loop {
+        match connection.poll() {
+            Some(Incoming::StreamControl {
+                stream: frame_stream,
+                ..
+            }) if frame_stream == wanted_stream => {
+                last_event = Instant::now();
+            }
+            Some(_) => {}
+            None => {
+                if last_event.elapsed() >= quiet_for {
+                    return;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                let mut buf = [0_u8; 65536];
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => connection.receive(&buf[..n]),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(e) => panic!("read failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// Asserts no update arrives on `wanted_stream` within `timeout` - the real proof that a
+/// call changed nothing observable for this pane, not merely that this test did not
+/// happen to read one before its own deadline.
+fn assert_no_update_within(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    wanted_stream: u32,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match connection.poll() {
+            Some(Incoming::StreamControl {
+                stream: frame_stream,
+                payload,
+            }) if frame_stream == wanted_stream => {
+                let update: ScreenUpdate =
+                    serde_json::from_slice(&payload).expect("a screen update always deserialises");
+                panic!(
+                    "expected no update on stream {wanted_stream} within {timeout:?}, got \
+                     {update:?}"
+                );
+            }
+            Some(_) => {}
+            None => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                let mut buf = [0_u8; 65536];
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => connection.receive(&buf[..n]),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(e) => panic!("read failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
 /// Waits (bounded) for `ScreenUpdate::Ended` on `wanted_stream` - the
 /// program behind the attached pane has really exited, not merely
 /// printed something that looks like it has.
@@ -917,6 +1005,135 @@ fn an_old_client_declaring_only_the_tab_behaves_as_before() {
         shown_size(&mut stream, &mut connection, &second),
         Some((167, 77)),
         "exactly leaf_sizes' own ratio division, as it reported before this task existed"
+    );
+
+    stop_server(&stop, handle);
+}
+
+// --- `a-window-to-work-in` task 04's own call order (tab-wide, then each pane, on every
+// --- resize): a resize changes each pane's size once, never flickering it through its
+// --- own ratio share first - proven at the wire, reproducing window.rs's own real
+// --- sequence through the real server, not merely asserted from reading its code. ------
+
+#[test]
+fn a_resize_in_the_apps_own_order_never_flickers_either_pane_through_its_ratio_size() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let (tab, first) = new_session_with_pane(
+        &mut stream,
+        &mut connection,
+        vec!["sh", "-c", "exec sleep 10000"],
+    );
+    let second = split_pane(
+        &mut stream,
+        &mut connection,
+        &first,
+        vec!["sh", "-c", "exec sleep 10000"],
+    );
+
+    // Attach-time baseline, in the app's own order: tab-wide, then each pane - establishes
+    // both panes' own declarations before the resize this test is actually about, so the
+    // attach-only ratio-sized instant task 04's own document names is already behind both
+    // of them by the time the resize below happens.
+    declare_tab_size(&mut stream, &mut connection, &tab, 100, 30);
+    declare_pane_size(&mut stream, &mut connection, &first, 40, 10);
+    declare_pane_size(&mut stream, &mut connection, &second, 55, 25);
+
+    let (mut first_obs_stream, mut first_obs_connection) = connect_and_handshake(&socket_path);
+    let first_attached = attach(&mut first_obs_stream, &mut first_obs_connection, &first);
+    let (mut second_obs_stream, mut second_obs_connection) = connect_and_handshake(&socket_path);
+    let second_attached = attach(&mut second_obs_stream, &mut second_obs_connection, &second);
+    drain_updates_quiet(
+        &mut first_obs_stream,
+        &mut first_obs_connection,
+        first_attached.stream,
+        Duration::from_millis(300),
+    );
+    drain_updates_quiet(
+        &mut second_obs_stream,
+        &mut second_obs_connection,
+        second_attached.stream,
+        Duration::from_millis(300),
+    );
+
+    // The resize itself, in window.rs's own order: tab-wide first, then each pane.
+    declare_tab_size(&mut stream, &mut connection, &tab, 200, 60);
+
+    // The tab-wide call alone changes nothing either pane can observe: both already have
+    // their own declarations, which `declared.or(ratio)` keeps over the new ratio share -
+    // the real proof, not an assertion against this test's own expectation of what should
+    // happen.
+    assert_no_update_within(
+        &mut first_obs_stream,
+        &mut first_obs_connection,
+        first_attached.stream,
+        Duration::from_millis(400),
+    );
+    assert_no_update_within(
+        &mut second_obs_stream,
+        &mut second_obs_connection,
+        second_attached.stream,
+        Duration::from_millis(400),
+    );
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &first),
+        Some((40, 10)),
+        "the tab-wide call alone must not have changed the first pane's own reported size"
+    );
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &second),
+        Some((55, 25)),
+        "the tab-wide call alone must not have changed the second pane's own reported size"
+    );
+
+    // Now each pane's own call - each changes only that one pane, exactly once.
+    declare_pane_size(&mut stream, &mut connection, &first, 80, 20);
+    let first_update = next_update(
+        &mut first_obs_stream,
+        &mut first_obs_connection,
+        first_attached.stream,
+        Duration::from_secs(10),
+    );
+    let ScreenUpdate::Full { screen, .. } = first_update else {
+        panic!("expected a Full update reflecting the first pane's own new size: {first_update:?}")
+    };
+    assert_eq!(
+        screen.rows.len(),
+        20,
+        "the first pane's own update reflects its own new row count, not the tab-wide one"
+    );
+    assert_no_update_within(
+        &mut second_obs_stream,
+        &mut second_obs_connection,
+        second_attached.stream,
+        Duration::from_millis(300),
+    );
+
+    declare_pane_size(&mut stream, &mut connection, &second, 90, 45);
+    let second_update = next_update(
+        &mut second_obs_stream,
+        &mut second_obs_connection,
+        second_attached.stream,
+        Duration::from_secs(10),
+    );
+    let ScreenUpdate::Full { screen, .. } = second_update else {
+        panic!(
+            "expected a Full update reflecting the second pane's own new size: {second_update:?}"
+        )
+    };
+    assert_eq!(
+        screen.rows.len(),
+        45,
+        "the second pane's own update reflects its own new row count"
+    );
+
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &first),
+        Some((80, 20))
+    );
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &second),
+        Some((90, 45))
     );
 
     stop_server(&stop, handle);

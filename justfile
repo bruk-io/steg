@@ -20,6 +20,7 @@ rust := if path_exists("Cargo.toml") == "true" { "yes" } else { "no" }
 # The tools are a small Python package in tools/, run through uv.
 quiet := "uv run --quiet --project tools steg-quiet"
 affected := "uv run --quiet --project tools steg-affected"
+check_affected := "uv run --quiet --project tools steg-check-affected"
 
 # mise.toml pins the Zig toolchain ghostty-vt-sys's build needs (TASK-1.34). Resolved once
 # here, never required: if mise isn't installed, or hasn't installed this pin yet, this is
@@ -136,12 +137,19 @@ test-tools:
 # the identical reason - its two fixture binaries (the process-group-leader and autostart
 # -client cases) should not build for an ordinary `cargo build -p steg`, so without this run
 # `server_start.rs` (AC #1-#6) would never execute under `just check` either.
-check-packages: zig-deps-seeded
+#
+# `packages` defaults to all six, so a plain `just check-packages` (what `check` itself calls,
+# and what a builder types) builds and tests exactly what it always has (R2, byte for byte) -
+# `check-affected` (R3) is the only caller that ever passes a narrower list, space-separated,
+# the same shape `selection()`'s own `-p a -p b` string becomes once the `-p` flags are
+# stripped, so this one loop is shared rather than copied between the scoped and unscoped
+# recipe, and the two can never drift apart.
+check-packages packages="steg-sdk steg-kernel steg-server steg steg-ui steg-app": zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{rust}}" = no ]; then echo "skip    check-packages: no Rust workspace yet"; exit 0; fi
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
-    for pkg in steg-sdk steg-kernel steg-server steg steg-ui steg-app; do
+    for pkg in {{packages}}; do
         {{quiet}} "build ($pkg)" -- cargo build -p "$pkg"
         {{quiet}} "test ($pkg)" -- cargo test -p "$pkg"
         if [ "$pkg" = steg-sdk ]; then
@@ -189,12 +197,17 @@ check-fmt:
 # local-socket provider, R103) is linted too, not silently skipped by every check that runs here.
 # Seeded first (zig-deps-seeded): --all-features turns on steg-sdk's local-socket feature for
 # everything in the --workspace build, which still links ghostty-vt through steg-kernel.
-lint: zig-deps-seeded
+#
+# `scope` defaults to `--workspace`, so a plain `just lint` (what `check` itself calls) lints
+# exactly what it always has (R2, byte for byte); `check-affected` (R3) is the only caller
+# that ever narrows it, to `selection()`'s own `-p a -p b` string - keeping `--all-features`
+# even then, since R3 scopes which crates lint sees, not what it checks on them.
+lint scope="--workspace": zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{rust}}" = no ]; then echo "skip    lint: no Rust workspace yet"; exit 0; fi
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
-    {{quiet}} "lint" -- cargo clippy --workspace --all-targets --all-features -- -D warnings
+    {{quiet}} "lint" -- cargo clippy {{scope}} --all-targets --all-features -- -D warnings
 
 # refuse a dependency whose licence is not allowed (MIT project, nothing GPL or AGPL)
 deny:
@@ -485,6 +498,85 @@ capture-scenario name: zig-deps-seeded
 # which crates this change affects: all, none, or the -p flags `just test` passes to cargo
 show-affected:
     @{{affected}}
+
+# `check`'s own fifteen steps, each narrowed to what this change can affect (R3) - for work
+# in progress, never the merge gate: no scoped recipe ever prints the banner `check`'s own
+# recipe body prints once every one of its prerequisites has actually passed (R9), so a
+# scoped pass can never be pasted as that evidence by mistake. Reads steg-check-affected's
+# three lines (CRATES/UI/ARCHITECTURE) with `eval`, the same division of labour `test`
+# already has between `{{affected}}`'s print and its own `case`. `base` defaults to
+# `origin/main`, `steg-check-affected`'s (and `steg-affected`'s) own default - overridable
+# for the same reason `steg-affected --base` already is: to point the diff at a commit
+# other than `origin/main` (this pull request's own demonstrations, made before this task
+# merges, pass this explicitly).
+check-affected base="origin/main":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit="$(git rev-parse HEAD)"
+    echo "scoped check — $commit — not gate evidence"
+    scope="$({{check_affected}} --base {{base}})"
+    eval "$scope"
+
+    just check-fmt
+
+    case "$CRATES" in
+        none) echo "skip    lint: this change touches no crate" ;;
+        all)  just lint ;;
+        *)    just lint "$CRATES" ;;
+    esac
+
+    if [ "$CRATES" = all ]; then
+        just check-boundaries
+        just check-shipped-features
+    else
+        echo "skip    check-boundaries: this change touches nothing global"
+        echo "skip    check-shipped-features: this change touches nothing global"
+    fi
+
+    if [ "$UI" = yes ]; then
+        just check-foundations
+        just check-foundations-public-surface
+        just check-design
+    else
+        echo "skip    check-foundations: this change touches no crates/ui/"
+        echo "skip    check-foundations-public-surface: this change touches no crates/ui/"
+        echo "skip    check-design: this change touches no crates/ui/"
+    fi
+
+    just deny
+    just test
+
+    case "$CRATES" in
+        none) echo "skip    check-packages: this change touches no crate" ;;
+        all)  just check-packages ;;
+        *)    just check-packages "${CRATES//-p /}" ;;
+    esac
+
+    if [ "$CRATES" = all ]; then
+        just test-tools
+    else
+        echo "skip    test-tools: this change touches nothing global"
+    fi
+
+    if [ "$ARCHITECTURE" = yes ]; then
+        just check-architecture
+    else
+        echo "skip    check-architecture: this change touches no architecture/"
+    fi
+
+    if [ "$CRATES" = all ]; then
+        just check-recipes
+    else
+        echo "skip    check-recipes: this change touches nothing global"
+    fi
+
+    if [ "$UI" = yes ]; then
+        just check-ui-levels
+        just check-ui-colours
+    else
+        echo "skip    check-ui-levels: this change touches no crates/ui/"
+        echo "skip    check-ui-colours: this change touches no crates/ui/"
+    fi
 
 # the architecture model (architecture/) validates against the LikeC4 grammar (doc-16, R108)
 check-architecture:

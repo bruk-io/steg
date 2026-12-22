@@ -316,6 +316,56 @@ fn attach_over(
     )?)?;
     let session_id = find_or_make_session(&mut stream, &mut connection, &sessions, program)?;
 
+    // `a-window-to-work-in` task 10: the one subscription this app ever opens, alongside
+    // the other control requests above and below, before this connection is ever handed
+    // to `Client`/`Writer` (`client.rs`'s own doc) - the same shape one level up as
+    // `decision-2`'s own "queue the attach result first, register the attachment's queue
+    // second" ordering: everything this sequence does on this connection finishes before
+    // the reader and writer threads ever touch it, so no reply or event of this
+    // subscription's own can race either thread's own start.
+    //
+    // **Departure from the task's own literal text, recorded on the pull request:**
+    // subscribing with `--for` cannot narrow to the six event names task 11 will act on.
+    // `Filter::name` (`crates/server/src/dispatch/event.rs`) is one `ValueKind::Choice`
+    // value, never a list; the CLI only ever reads one with `get_one::<String>`
+    // (`crates/steg/src/cli/params.rs:69`), and `validate` checks a `Choice` parameter
+    // against exactly one string (`crates/sdk/src/description/request.rs:72`) - an array
+    // would be refused before it ever reached the wire. So this subscribes with no `for`
+    // at all: every one of this build's own described events for `session_id` reaches
+    // this connection (`Filter::matches`'s own `name_ok`, vacuously true when `self.name`
+    // is `None`), a superset of the six, including `setting.changed` (broadcast to every
+    // subscriber regardless of session, `event.watch`'s own doc) - `client.rs`'s own
+    // `ClientEvent::Tree` doc has the consequences of that.
+    let (watch_id, watch_bytes) = connection
+        .watch(Some(&session_id), None, false)
+        .map_err(|err| StartupError::Protocol(format!("event.watch: {err:?}")))?;
+    write_all(&mut stream, &watch_bytes)?;
+    let watch_response = block_until(&mut stream, &mut connection, |incoming| match incoming {
+        Incoming::Reply {
+            id: reply_id,
+            response,
+        } if reply_id == watch_id => Some(response),
+        Incoming::Reply { .. }
+        | Incoming::Hello(_)
+        | Incoming::Request { .. }
+        | Incoming::Event { .. }
+        | Incoming::UnknownEvent { .. }
+        | Incoming::StreamControl { .. }
+        | Incoming::Data { .. }
+        | Incoming::UnknownStream { .. }
+        | Incoming::Malformed(_) => None,
+    })?;
+    // Decoded, then discarded - this task's own "What to build": "nothing yet acts on
+    // it". Task 11 reconciles through `tab.show`, not this snapshot. Decoding it here
+    // anyway, rather than leaving `ok_value`'s own bare `Value` untouched, is what makes
+    // this task genuinely the first thing in `crates/app` that ever decodes a
+    // `TreeSnapshot` (this task's own "Amended 2026-12-21" paragraph), and what gives the
+    // version-skew tolerance this task also proves (`PaneRecord::name`'s own
+    // `#[serde(default)]`, already on `main`) a real decode call in this crate to hold
+    // against, not only the sdk's own.
+    let _snapshot: steg_sdk::TreeSnapshot = serde_json::from_value(ok_value(watch_response)?)
+        .map_err(|err| StartupError::Protocol(format!("event.watch: {err}")))?;
+
     let tabs = ok_value(call(
         &mut stream,
         &mut connection,
@@ -914,6 +964,73 @@ mod tests {
         .expect("TabRecord always serialises")
     }
 
+    /// `event.watch`'s own reply: an empty `TreeSnapshot` - every full `attach_over`
+    /// sequence below answers one, this task's own addition, between `session.list` and
+    /// `tab.list`. Built through the real `steg_sdk::TreeSnapshot`, the same reason
+    /// [`sample_tab_record`] builds through `TabRecord`.
+    fn sample_tree_snapshot_value() -> Value {
+        serde_json::to_value(steg_sdk::TreeSnapshot {
+            sessions: Vec::new(),
+        })
+        .expect("TreeSnapshot always serialises")
+    }
+
+    /// `event.watch`'s own reply when the server predates `names-for-panes-nobody-named`
+    /// task 08 (this task's own "Amended 2026-12-21" paragraph): the same shape as
+    /// [`sample_tree_snapshot_value`], one session/tab/pane deep, but with the one pane
+    /// record's own `name` key removed entirely - built through the real `steg_sdk` types
+    /// first (so every other field matches what a real server would send), then the one
+    /// key this fixture is actually about is stripped from the resulting JSON, the only
+    /// part of this fixture hand-edited.
+    fn sample_tree_snapshot_with_a_pane_missing_name_value() -> Value {
+        let session_id: steg_sdk::SessionId = "1".parse().expect("a valid hex session id");
+        let tab_id: steg_sdk::TabId = "1".parse().expect("a valid hex tab id");
+        let pane_id = pane(1);
+        let snapshot = steg_sdk::TreeSnapshot {
+            sessions: vec![steg_sdk::SessionTree {
+                session: steg_sdk::SessionRecord {
+                    id: session_id,
+                    label: None,
+                    position: 1,
+                    colour: steg_sdk::Colour::Violet,
+                    current_tab: tab_id,
+                },
+                tabs: vec![steg_sdk::TabTree {
+                    tab: TabRecord {
+                        id: tab_id,
+                        label: None,
+                        title: None,
+                        position: 1,
+                        current_pane: pane_id,
+                        layout: steg_sdk::Layout::Pane(pane_id),
+                        shown_status: None,
+                    },
+                    panes: vec![steg_sdk::PaneRecord {
+                        id: pane_id,
+                        label: None,
+                        title: None,
+                        kind: steg_sdk::PaneKind::Terminal,
+                        cwd: "/tmp".to_owned(),
+                        program: "shell".to_owned(),
+                        exit_code: None,
+                        program_status: Some("running".to_owned()),
+                        status: None,
+                        size: None,
+                        // Stripped below - this fixture's whole point. Any non-empty
+                        // placeholder here just makes the removal below visible in a diff.
+                        name: "will-be-removed".to_owned(),
+                    }],
+                }],
+            }],
+        };
+        let mut value = serde_json::to_value(snapshot).expect("TreeSnapshot always serialises");
+        value["sessions"][0]["tabs"][0]["panes"][0]
+            .as_object_mut()
+            .expect("a pane record serialises as a JSON object")
+            .remove("name");
+        value
+    }
+
     /// The case today's own rule gets wrong (`resolve_tab`'s own doc on the decided
     /// fallback, accepted by the orchestrator standing in for the owner): a tab whose
     /// first leaf has ended but whose second is still running is kept, not abandoned.
@@ -1149,6 +1266,181 @@ mod tests {
         }
     }
 
+    // --- `a-window-to-work-in` task 10: event.watch, the subscription this task adds ---
+
+    /// The subscription this task actually sends: `target` names the shown session, and
+    /// neither `for` nor `all` is present at all - the departure this task's own pull
+    /// request records (`attach_over`'s own doc on why `--for` cannot narrow to six names
+    /// at once). Proven on the request itself, not inferred from behaviour: a filter bug
+    /// that silently added `"all": true` or a `"for"` key would still let every other test
+    /// in this file pass, since none of them is watching from a second session.
+    #[test]
+    fn event_watch_subscribes_to_the_shown_session_with_no_name_filter_and_no_all() {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let slot_for_worker = Arc::clone(&slot);
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
+
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut server_connection);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "session.list",
+            json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        let (id, params) =
+            read_one_request(&mut server_side, &mut server_connection, "event.watch");
+        assert_eq!(
+            params.get("target"),
+            Some(&json!("sess")),
+            "event.watch must target the session this window shows"
+        );
+        assert_eq!(
+            params.get("for"),
+            None,
+            "no name filter - Filter::name is one Choice value, never six at once"
+        );
+        assert_eq!(
+            params.get("all"),
+            None,
+            "no --all - this subscription stays scoped to the one shown session"
+        );
+        let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
+        server_side.write_all(&bytes).expect("write the reply");
+
+        // The worker is left blocked on `tab.list` after this - dropping `server_side`
+        // ends the socket, which is enough to let `attach_over` fail and `thread::spawn`'s
+        // own closure return, with nothing left in this test needing that result.
+        drop(server_side);
+        let _ = bounded_join(worker);
+    }
+
+    /// Consistent with every other call `attach_over` already makes: a `Response::Error`
+    /// to `event.watch` fails startup the same way, rather than being treated as "no
+    /// subscription, carry on anyway" - the task's text is silent on this, so this is the
+    /// one answer consistent with `ok_value`'s own blanket rule, already proven for every
+    /// other call in this file.
+    #[test]
+    fn attach_over_fails_when_event_watch_is_refused() {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let slot_for_worker = Arc::clone(&slot);
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
+
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut server_connection);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "session.list",
+            json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        let (id, _params) =
+            read_one_request(&mut server_side, &mut server_connection, "event.watch");
+        let bytes = Connection::reply(
+            id,
+            Response::Error(steg_sdk::ApiError {
+                code: steg_sdk::ErrorCode::NoSuchTarget,
+                message: "no such session".to_owned(),
+                candidates: Vec::new(),
+            }),
+        );
+        server_side
+            .write_all(&bytes)
+            .expect("write the error reply");
+
+        let result = bounded_join(worker);
+        // `Attached` carries a `Connection`, which has no `Debug` impl (`crates/sdk`'s own
+        // file, not this task's) - matched explicitly, rather than `assert!(matches!(...),
+        // "...{result:?}")`, so the `Ok` branch is never formatted at all.
+        match result {
+            Err(StartupError::Protocol(_)) => {}
+            Err(other) => panic!(
+                "a refused event.watch must fail startup with StartupError::Protocol, got \
+                 a different StartupError variant: {other}"
+            ),
+            Ok(_) => panic!(
+                "a refused event.watch must fail startup, the same as any other refused \
+                 call, got Ok instead"
+            ),
+        }
+    }
+
+    /// The version-skew finding (this task's own "Amended 2026-12-21" paragraph), proven
+    /// end to end through the real decode call `attach_over` now makes, not only through
+    /// the sdk's own type: `event.watch`'s own reply carries one pane record with its
+    /// `name` key removed entirely - what a server built before `names-for-panes-nobody-
+    /// named` task 08 would send - and `attach_over` must still succeed, `name` decoding
+    /// as `""` (`PaneRecord::name`'s own `#[serde(default)]`, already on `main`) rather
+    /// than failing the whole startup sequence with "missing field name".
+    #[test]
+    fn a_pane_records_missing_name_field_still_lets_attach_over_succeed() {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let slot_for_worker = Arc::clone(&slot);
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
+
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut server_connection);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "session.list",
+            json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "event.watch",
+            sample_tree_snapshot_with_a_pane_missing_name_value(),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.list",
+            json!([{"id": "tab-1"}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.list",
+            json!([{"id": "00000001", "program_status": "running"}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(1), steg_sdk::Layout::Pane(pane(1))),
+        );
+        let attached_value =
+            serde_json::to_value(sample_pane_attached()).expect("PaneAttached serialises");
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.attach",
+            attached_value,
+        );
+
+        let result = bounded_join(worker);
+        // `Attached` carries a `Connection`, which has no `Debug` impl (`crates/sdk`'s own
+        // file, not this task's), so the failure branch alone is formatted - `Result`'s
+        // own blanket `Debug` impl needs both sides, which `assert!(result.is_ok(), ...)`
+        // would otherwise reach for.
+        if let Err(err) = result {
+            panic!(
+                "a pane record missing its own name key must still decode, via \
+                 #[serde(default)], not fail the whole startup sequence: {err}"
+            );
+        }
+    }
+
     /// Drives `attach_over` to a real success over a fake server, then calls the real
     /// `interrupt` - exactly what a racing `teardown` could still do right after success -
     /// and proves the connection `attach_over` handed back is still usable afterwards: one
@@ -1176,6 +1468,12 @@ mod tests {
             &mut server_connection,
             "session.list",
             json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "event.watch",
+            sample_tree_snapshot_value(),
         );
         answer_one(
             &mut server_side,
@@ -1399,6 +1697,12 @@ mod tests {
             &mut server_connection,
             "session.list",
             json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "event.watch",
+            sample_tree_snapshot_value(),
         );
         answer_one(
             &mut server_side,

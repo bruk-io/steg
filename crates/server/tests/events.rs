@@ -822,6 +822,83 @@ fn a_filter_by_session_excludes_another_sessions_events() {
     stop_server(&stop, handle);
 }
 
+/// `a-window-to-work-in` task 10's own "Done when" criterion, literally: a connection
+/// subscribed with `event.watch --for <one of the six>` and a target session, no `--all`,
+/// receives that event when it is broadcast for that session and not when broadcast for a
+/// different one. Task 10's own real subscription passes no `for` at all (its own pull
+/// request's departure - `Filter::name` is one `ValueKind::Choice` value, never a list), so
+/// this proves the mechanism that subscription still relies on (`Filter::matches` needs
+/// both `name_ok` and `scope_ok`), narrowed by name here only because the criterion's own
+/// text asks for exactly that shape.
+#[test]
+fn a_filter_by_name_and_session_together_excludes_the_same_name_on_another_session() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    let watched_session = ok_id(call(
+        &mut client_stream,
+        &mut client_connection,
+        "session.new",
+        Map::new(),
+    ));
+    let other_session = ok_id(call(
+        &mut client_stream,
+        &mut client_connection,
+        "session.new",
+        Map::new(),
+    ));
+
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        Some(&watched_session),
+        Some("pane.closed"),
+        false,
+    );
+
+    // The other session's own pane closes with the exact name this subscription is
+    // watching for - narrowed out by session alone, so nothing must arrive.
+    let mut close_other = Map::new();
+    close_other.insert("target".to_string(), json!(format!("{other_session}:1.1")));
+    close_other.insert("force".to_string(), json!(true));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "pane.close",
+        close_other,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    assert_nothing_arrives_within(
+        &mut sub_stream,
+        &mut sub_connection,
+        Duration::from_millis(300),
+    );
+
+    // The watched session's own pane closes with the same name - both halves of the
+    // filter now match, so this one must arrive.
+    let mut close_watched = Map::new();
+    close_watched.insert(
+        "target".to_string(),
+        json!(format!("{watched_session}:1.1")),
+    );
+    close_watched.insert("force".to_string(), json!(true));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "pane.close",
+        close_watched,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let event = read_event(&mut sub_stream, &mut sub_connection);
+    assert!(
+        matches!(event, TreeEvent::PaneClosed { .. }),
+        "expected pane.closed for the watched session, got {event:?}"
+    );
+
+    stop_server(&stop, handle);
+}
+
 /// Asserts nothing further arrives on `stream` within `bound` - checking
 /// `connection`'s own already-decoded buffer *first*, not just whether
 /// new bytes land on the raw socket: a single `read()` can (and does)

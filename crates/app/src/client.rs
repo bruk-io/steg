@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::{Map, Value};
-use steg_sdk::{ApiError, Connection, EndReason, Incoming, Page, Response, RowId, ScreenUpdate};
+use steg_sdk::{
+    ApiError, Connection, EndReason, Incoming, Page, Response, RowId, ScreenUpdate, TreeEvent,
+};
 
 /// What the reader thread, and now the writer thread too, hand the foreground task - one
 /// shared channel, so either side reporting the connection lost reaches the window through
@@ -52,6 +54,37 @@ pub enum ClientEvent {
         stream: u32,
         result: Result<Page, ApiError>,
     },
+    /// One `event.watch` event (`a-window-to-work-in` task 10), decoded off this
+    /// connection's own one, session-scoped subscription (`startup.rs`'s own `attach_over`),
+    /// groundwork only: nothing in this crate acts on it yet, task 11 is what reconciles
+    /// the window's own state from it. `drain` forwards every event this build's own
+    /// `steg_sdk::description()` declares and this build's own `TreeEvent` successfully
+    /// parses, never only the six task 11 will act on, because the subscription itself
+    /// carries no `for` filter (this task's own departure, recorded on its pull request:
+    /// `Filter::name` is one `ValueKind::Choice` value, never a list, so a single
+    /// subscription cannot be narrowed to six names at once), so every one of the
+    /// description's own event kinds for this session reaches here, `setting.changed`
+    /// among them (`event.watch`'s own doc: broadcast to every subscriber regardless of
+    /// session, the one event not scoped to this subscription's own session at all).
+    /// Decoded here, acted on nowhere in this task, since a later task is what reads
+    /// `setting.changed` for anything, same as every other variant here.
+    ///
+    /// `window.rs`'s own `handle_client_event` matches this variant with `_` (task 11's
+    /// own placeholder, since this task carries no window.rs change of its own beyond
+    /// that one arm), so the carried `TreeEvent` is genuinely unread in production - this
+    /// task's own tests are what read it, `#[cfg_attr(not(test), ...)]` is what keeps the
+    /// lint honest about which compilation that is true in (the same idiom `crates/kernel/
+    /// src/cursor_blink_request.rs` used for the same reason, one task earlier in a
+    /// different intent).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "task 11 is what reads this; nothing in this crate \
+            does yet outside this module's own tests"
+        )
+    )]
+    Tree(TreeEvent),
     /// The connection ended - a clean EOF, a write that failed, this task's own writer
     /// queue filling up behind a peer that never reads (`Writer`'s own module doc), or a
     /// frame this read-only app's own design does not expect at all: a genuine protocol-
@@ -666,12 +699,45 @@ fn drain(
                 }
                 continue;
             }
+            // `a-window-to-work-in` task 10: the one subscription `startup.rs`'s own
+            // `attach_over` opens (no `for` filter - `ClientEvent::Tree`'s own doc on why)
+            // delivers every one of this build's own described events for the shown
+            // session here, `event.watch`'s own reply itself already consumed by
+            // `attach_over` before this connection was ever handed to `Client`/`Writer`
+            // (so no id for it is ever outstanding here, the same reason a `tab.declare-
+            // size` reply is never looked for). `name` is already known to be one this
+            // build's own compiled `Description` declares (`Connection::poll`'s own gate,
+            // `wire/connection.rs`) - what is not known is whether *this* build's own
+            // `TreeEvent` enum still agrees with that `Description` field for field (the
+            // version-skew this task's own amendment names for `PaneRecord::name`, the same
+            // risk one level up): a decode failure here is that disagreement, never a
+            // reason to end the connection - skipped, the same tolerance `UnknownEvent`
+            // gets just below, and the only one of the two that can actually happen while
+            // this crate's own compiled sdk is internally consistent
+            // (`tree_event.rs`'s own `every_variant_matches_the_fields_its_own_event_
+            // declares` test).
+            Incoming::Event { name, body } => {
+                if let Ok(event) = TreeEvent::parse(&name, body)
+                    && sender.unbounded_send(ClientEvent::Tree(event)).is_err()
+                {
+                    return false;
+                }
+                continue;
+            }
+            // An event by a name this build's own compiled `Description` does not declare
+            // at all (an older client reading a newer server, doc-2 §7's own "a client may
+            // know of methods this server does not have" - the same direction for an event
+            // name as for a method) - R38's own list only ever grows, never shrinks, so
+            // this is a newer-server/older-client skew, not a bug. Skipped, never fatal
+            // (this task's own brief: "an event kind the app does not know must be skipped,
+            // never fatal").
+            Incoming::UnknownEvent { .. } => continue,
             // Still a protocol-level surprise this app's own design does not produce or
-            // expect: no event subscription, no second attachment, no handshake replay.
+            // expect: no second attachment, no handshake replay, and a frame for a stream
+            // this connection never opened stays exactly the hazard it always was (this
+            // task's own brief) - only `Event`/`UnknownEvent`, above, are tolerated now.
             Incoming::Hello(_)
             | Incoming::Request { .. }
-            | Incoming::Event { .. }
-            | Incoming::UnknownEvent { .. }
             | Incoming::Data { .. }
             | Incoming::UnknownStream { .. }
             | Incoming::Malformed(_) => return false,
@@ -695,7 +761,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use futures::channel::mpsc::UnboundedReceiver;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use steg_sdk::{
         Connection, Description, ErrorCode, Frame, Request, Response, ScreenUpdate, WireRole,
         encode_frame,
@@ -789,6 +855,122 @@ mod tests {
         let event =
             bounded(move || futures::executor::block_on(futures::StreamExt::next(&mut receiver)));
         assert!(matches!(event, Some(ClientEvent::Disconnected)));
+    }
+
+    // --- `a-window-to-work-in` task 10: event.watch's own events, decoded or skipped,
+    // never fatal --------------------------------------------------------------------
+
+    /// Like [`start_client`], but with this build's own full, real `Description`
+    /// (`steg_sdk::description()`), rather than the event-less fixture `start_client`
+    /// uses - needed by every test below, since `Connection::poll`'s own known/unknown
+    /// split (`wire/connection.rs`) decides `Incoming::Event` vs `Incoming::UnknownEvent`
+    /// by looking a name up in exactly this `Description`.
+    fn start_client_with_full_description() -> (UnixStream, Client, UnboundedReceiver<ClientEvent>)
+    {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        let shutdown_handle = app_side.try_clone().expect("clone the socket");
+        let connection = Connection::new(WireRole::Client, steg_sdk::description());
+        let (events, receiver) = futures::channel::mpsc::unbounded();
+        let client = Client::start(
+            app_side,
+            connection,
+            shutdown_handle,
+            events,
+            pending_pages(),
+        );
+        (server_side, client, receiver)
+    }
+
+    fn encode_event(name: &str, body: Value) -> Vec<u8> {
+        Connection::emit_event(name, body)
+    }
+
+    /// The task's own first criterion: a valid `TreeEvent` reaches `ClientEvent::Tree`,
+    /// not the fatal "protocol-level surprise" path `Incoming::Event` used to share with
+    /// `Hello`/`Request`/`UnknownStream`/`Malformed`.
+    ///
+    /// Negative control (posted on the pull request, not reproduced here - a real
+    /// negative control changes the code under test): reverting `drain`'s own `Incoming::
+    /// Event`/`Incoming::UnknownEvent` arms back into that one fatal group makes this
+    /// test, and the one below it, both fail - the whole original grouping, not only
+    /// `Event` alone, since a scratch edit that left `UnknownEvent` tolerant would still
+    /// pass the test below for the wrong reason.
+    #[test]
+    fn a_known_event_reaches_client_event_tree_not_the_fatal_path() {
+        let (mut server_side, _client, mut receiver) = start_client_with_full_description();
+        let event = TreeEvent::PaneClosed {
+            id: steg_sdk::PaneId::from_raw(1),
+        };
+        let (name, body) = event.to_wire();
+        server_side
+            .write_all(&encode_event(&name, body))
+            .expect("write the event");
+
+        let received =
+            bounded(move || futures::executor::block_on(futures::StreamExt::next(&mut receiver)));
+        assert!(
+            matches!(received, Some(ClientEvent::Tree(ref got)) if *got == event),
+            "expected ClientEvent::Tree carrying the same event, got {received:?}"
+        );
+    }
+
+    /// The task's own second criterion: an event by a name this build's own `Description`
+    /// does not declare is ignored, never fatal - proven by what follows it: a known event
+    /// written right after still arrives as `ClientEvent::Tree`, rather than the
+    /// connection having already ended on the made-up one.
+    #[test]
+    fn an_unrecognised_event_name_is_ignored_and_a_known_event_after_it_still_arrives() {
+        let (mut server_side, _client, mut receiver) = start_client_with_full_description();
+        server_side
+            .write_all(&encode_event("made.up", json!({})))
+            .expect("write the unrecognised event");
+        let event = TreeEvent::PaneBell {
+            pane: steg_sdk::PaneId::from_raw(1),
+        };
+        let (name, body) = event.to_wire();
+        server_side
+            .write_all(&encode_event(&name, body))
+            .expect("write the known event");
+
+        let received =
+            bounded(move || futures::executor::block_on(futures::StreamExt::next(&mut receiver)));
+        assert!(
+            matches!(received, Some(ClientEvent::Tree(ref got)) if *got == event),
+            "the unrecognised event must be skipped, not fatal - expected the known event \
+             that followed it, got {received:?}"
+        );
+    }
+
+    /// The one case neither the task's text nor the plan names directly: `Incoming::
+    /// Event` only ever carries a name this build's own `Description` declares
+    /// (`Connection::poll`'s own gate), so the only way `TreeEvent::parse` can still fail
+    /// on it is a body that does not match that name's declared shape - a version skew
+    /// between this build's own `Description` and its own `TreeEvent` enum (the same risk
+    /// one level up from `PaneRecord::name`'s). Skipped the same way, never fatal, proven
+    /// the same way as the unrecognised-name case above: a known-good event right after
+    /// still arrives.
+    #[test]
+    fn a_known_events_malformed_body_is_skipped_and_a_known_event_after_it_still_arrives() {
+        let (mut server_side, _client, mut receiver) = start_client_with_full_description();
+        // `pane.closed`'s own declared shape always carries `id` - this body has none.
+        server_side
+            .write_all(&encode_event("pane.closed", json!({})))
+            .expect("write the malformed event");
+        let event = TreeEvent::PaneBell {
+            pane: steg_sdk::PaneId::from_raw(1),
+        };
+        let (name, body) = event.to_wire();
+        server_side
+            .write_all(&encode_event(&name, body))
+            .expect("write the known event");
+
+        let received =
+            bounded(move || futures::executor::block_on(futures::StreamExt::next(&mut receiver)));
+        assert!(
+            matches!(received, Some(ClientEvent::Tree(ref got)) if *got == event),
+            "a known event's own malformed body must be skipped, not fatal - expected the \
+             known event that followed it, got {received:?}"
+        );
     }
 
     // --- TASK-1.129: the pane ending, as its own client event ------------------------
@@ -1680,6 +1862,7 @@ mod tests {
             ClientEvent::Page { stream, .. } => *stream,
             other @ (ClientEvent::Update { .. }
             | ClientEvent::Ended { .. }
+            | ClientEvent::Tree(_)
             | ClientEvent::Disconnected) => {
                 panic!("expected the page reply first, got {other:?}")
             }

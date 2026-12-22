@@ -30,7 +30,10 @@ policy itself, and how to record evidence on a task, is `.claude/skills/testing/
 - Run tests with `just test`, never `cargo test` directly: it chooses which crates to run from
   the diff against `origin/main`, so fetch first and don't pick crates by hand.
   `just show-affected` prints what it chose. `just test-all` runs every crate; use it when you
-  doubt the selection, and say so in the evidence. `just check` is what a change must pass
-  before it is called done.
+  doubt the selection, and say so in the evidence. `just check-affected` is what a builder
+  runs while working, scoped to what the diff can affect; `just check`, the full run, is
+  still what a change must pass before it is called done, run once at the final commit - the
+  evidence posted on the pull request for that is the full run's own gate line, not a scoped
+  run's output.
 - When a step fails, the full output is in the log under `.quiet/` that the failure names.
   `STEG_VERBOSE=1` prints everything.

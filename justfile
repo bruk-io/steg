@@ -41,6 +41,7 @@ default:
 
 # what a change must pass before it is called done: format, lint, boundaries, licences, the affected tests, every package alone, the tools' own tests, the architecture model, this file's own recipe names, the design's data file against the saved pages, steg-ui's levels and named values (doc-17 R119, R120, R121, R122, R123), and that the shipped app never carries GPUI's test-support feature (doc-16 R12)
 check: check-fmt lint check-boundaries check-shipped-features check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
+    @echo "ok      check (full, $(git rev-parse HEAD))"
 
 # Seeds Zig's own package cache (`ZIG_GLOBAL_CACHE_DIR`, .cargo/config.toml) from the
 # committed, read-only tarballs in third_party/ghostty-vt-zig-deps/p/, so a real build never

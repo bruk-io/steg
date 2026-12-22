@@ -665,11 +665,13 @@ fn detaching_drops_the_declaration_and_the_ratio_size_returns() {
     let second = split_pane(&mut stream, &mut connection, &first, stty_size_program());
     declare_tab_size(&mut stream, &mut connection, &tab, 100, 30);
 
-    // A second client also views the pane, so it is not left with zero
-    // viewers (and torn down some other way) once the first detaches -
-    // the tab, the pane and the session all keep existing throughout.
-    let (mut other_stream, mut other_connection) = connect_and_handshake(&socket_path);
-    let other_attached = attach(&mut other_stream, &mut other_connection, &first);
+    // The declaring client stays attached to `second` throughout, so it
+    // remains this session's latest client (and a viewer of it) after it
+    // detaches from `first` - otherwise detaching from its only pane
+    // would drop it from being a candidate "latest" client at all, and
+    // the ratio share would return for that reason alone, telling
+    // nothing apart from whether `forget_pane` itself ran.
+    let second_attached = attach(&mut stream, &mut connection, &second);
 
     let response = declare_pane_size(&mut stream, &mut connection, &first, 40, 10);
     assert!(
@@ -694,7 +696,7 @@ fn detaching_drops_the_declaration_and_the_ratio_size_returns() {
         "the sibling was always ratio-derived and is unaffected either way"
     );
 
-    let _ = other_attached;
+    let _ = second_attached;
     stop_server(&stop, handle);
 }
 

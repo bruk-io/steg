@@ -3,7 +3,7 @@ use steg_kernel::{Settings, Tree};
 use steg_sdk::{ErrorCode, SessionId, TabId};
 use steg_server::dispatch;
 
-use crate::fixtures::{err, fresh, moment, ok, request};
+use crate::fixtures::{err, fresh, moment, ok, request, tree_with_no_context};
 
 #[test]
 fn tab_new_makes_the_new_tab_current_by_default() {
@@ -699,4 +699,53 @@ fn tab_show_still_resolves_the_old_slash_shaped_target() {
     ));
 
     assert_eq!(value["id"], json!(tab.to_string()));
+}
+
+/// Review of `names-for-panes-nobody-named/12-target-errors-that-say-
+/// what-to-type`'s own prerequisite, second round: `tab.close` with no
+/// target and no context, against a one-session server, must not use a
+/// server-worked-out default - it changes something, so it is refused
+/// exactly as before this requirement, now with candidates. The tab is
+/// still there afterward, proved by a second, explicit call.
+#[test]
+fn tab_close_with_no_target_and_no_context_is_refused_and_the_tab_is_still_there() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+    let tab = tree.session(session).unwrap().tabs()[0].id();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("tab.close", vec![]),
+        moment(0),
+    ));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        "no target given, and this connection has no tab context to fall back on"
+    );
+    assert!(!error.candidates.is_empty());
+
+    // Fully scoped (`session:tab`), not the bare id: with no context at
+    // all, an unmarked, identifier-shaped part still needs a session in
+    // scope (R2/R3) - this verification call is about whether the tab
+    // still exists, not about the grammar's own scoping rules.
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "tab.show",
+            vec![("target", json!(format!("{session}:{tab}")))],
+        ),
+        moment(0),
+    ));
+    assert_eq!(
+        value["id"],
+        json!(tab.to_string()),
+        "the tab must still exist"
+    );
 }

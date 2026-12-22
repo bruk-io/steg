@@ -3,7 +3,7 @@ use steg_kernel::Settings;
 use steg_sdk::{ErrorCode, TabId};
 use steg_server::dispatch;
 
-use crate::fixtures::{err, fresh, moment, ok, request};
+use crate::fixtures::{err, fresh, moment, ok, request, tree_with_no_context};
 
 #[test]
 fn pane_show_returns_the_panes_record() {
@@ -934,16 +934,9 @@ fn pane_show_still_resolves_the_old_slash_shaped_target() {
 /// deterministic ids), with nothing set in that pane's label - the same
 /// shape `fixtures::fresh` builds, but paired with `Context::none()`
 /// instead of a context defaulted to it, for this file's own no-context
-/// tests.
-fn tree_with_no_context() -> (
-    steg_kernel::Tree,
-    steg_server::Context,
-    steg_sdk::Description,
-) {
-    let tree = steg_kernel::Tree::new();
-    (tree, steg_server::Context::none(), steg_sdk::description())
-}
-
+/// tests. Now `fixtures::tree_with_no_context` (review of task 06's
+/// own pull request, second round): `tab.rs`/`session.rs` needed the
+/// identical fixture too.
 #[test]
 fn pane_show_resolves_a_bare_name_with_no_context_at_all() {
     let (mut tree, context, api) = tree_with_no_context();
@@ -1150,4 +1143,115 @@ fn pane_show_with_no_target_and_no_context_still_refuses_with_two_sessions() {
         "no target given, and this connection has no pane context to fall back on"
     );
     assert!(!error.candidates.is_empty());
+}
+
+// --- review of this task's own pull request, second round: a server-
+// worked-out default is for reads only - `pane.close`/`pane.send`
+// change something, so neither may use it, even against a one-pane
+// server where the guess would have been unambiguous ---------------
+
+/// `pane.close` with no target and no context, against a one-pane
+/// server: before this round's fix, the worked-out default closed that
+/// pane, naming nothing the caller typed. Refused now, with candidates,
+/// and the pane is still there - proved by a second, explicit call,
+/// not merely by the absence of an error from the first.
+#[test]
+fn pane_close_with_no_target_and_no_context_is_refused_and_the_pane_is_still_there() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+    let tab = tree.session(session).unwrap().tabs()[0].id();
+    let pane = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.close", vec![]),
+        moment(0),
+    ));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        "no target given, and this connection has no pane context to fall back on"
+    );
+    assert!(!error.candidates.is_empty());
+
+    // Fully scoped (`session:tab.pane`), not the bare id: with no
+    // context at all, an unmarked, identifier-shaped part still needs
+    // a tab in scope (R2/R3) - this verification call is about whether
+    // the pane still exists, not about the grammar's own scoping rules.
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.show",
+            vec![("target", json!(format!("{session}:{tab}.{pane}")))],
+        ),
+        moment(0),
+    ));
+    assert_eq!(
+        value["id"],
+        json!(pane.to_string()),
+        "the pane must still exist"
+    );
+}
+
+/// `pane.send` with no target and no context, against a one-pane
+/// server running a real program: refused before anything it carries
+/// (`text`) could ever be queued - `target_pane` is the first thing
+/// `dispatch::pane::send` does, so a refusal there means the program
+/// has received nothing, by construction, not merely by observation
+/// after the fact.
+#[test]
+fn pane_send_with_no_target_and_no_context_is_refused_and_the_pane_has_received_nothing() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+    let tab = tree.session(session).unwrap().tabs()[0].id();
+    let pane = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+    tree.start_program(
+        pane,
+        steg_sdk::Program::Command {
+            argv: vec!["cat".to_string()],
+            cwd: "/tmp".to_string(),
+        },
+    )
+    .unwrap();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.send", vec![("text", json!("hello"))]),
+        moment(0),
+    ));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        "no target given, and this connection has no pane context to fall back on"
+    );
+    assert!(!error.candidates.is_empty());
+
+    // The explicit-target form of the exact same call still reaches the
+    // (unrelated) `ProgramRunning`/`ProgramNotRunning` logic unaffected -
+    // confirming the refusal above came from target resolution alone,
+    // not from some other change to `send`'s own behaviour.
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.send",
+            vec![
+                ("target", json!(format!("{session}:{tab}.{pane}"))),
+                ("text", json!("hello")),
+            ],
+        ),
+        moment(0),
+    ));
+    assert_eq!(value, Value::Null);
 }

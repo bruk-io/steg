@@ -431,49 +431,30 @@ impl AppWindow {
                 .into_iter()
                 .collect();
 
-        // `a-window-to-work-in` task 04's own "Added 2026-12-22" paragraph: the tab-wide
-        // call's own size is the window's whole content area, inset by the content
-        // padding *alone* - never `rect`, any one pane's own rectangle, and never
-        // recomputed from one. Sent once here, before any pane's own call below (the same
-        // order `on_resize` keeps, and for the same reason: every pane is briefly,
-        // harmlessly resized to its ratio share of this the instant it lands, never the
-        // reverse). Keyed by the current pane's own stream for `Writer::disarm` - not this
-        // call's wire target, which is the tab's - the same role `stream` already plays on
-        // every per-pane `DeclareSize`/`DeclarePaneSize` command. Safe to key on
-        // `current_pane` alone here, unlike `on_resize` below: nothing has ended yet this
-        // early in a fresh attach, so there is no live/ended distinction to make.
-        let tab_wide_padded = size::padded_bounds(
-            content,
-            terminal_element::CONTENT_PADDING_HORIZONTAL,
-            terminal_element::CONTENT_PADDING_VERTICAL,
-        );
-        let tab_wide_size = size::grid_size(
-            f32::from(tab_wide_padded.size.width),
-            f32::from(tab_wide_padded.size.height),
-            f32::from(metrics.cell_width),
-            f32::from(metrics.line_height),
-        );
-        // Falls back to the first pane's own stream only if `current_pane` is somehow
-        // missing (never expected - the same honest, never-taken-in-practice default
-        // `panes_in_layout_order` and the fallback just above make for the same reason).
+        // `a-window-to-work-in` task 04's own call order, reversed by the owner's own
+        // "Added 2026-12-22" paragraph's own correction (2026-12-22, this task's own pull
+        // request - the first version sent this tab-wide call first; the reviewer's own
+        // stills showed a one-pane window's program resized twice at every attach, 111x29
+        // then 110x28, exactly the flicker this order was meant to avoid): **each pane's
+        // own call is sent first**, then this one, tab-wide - a pane's own call needs no
+        // tab-wide size to exist first (task 28's own design), and a later tab-wide
+        // declaration never changes a pane that already has its own
+        // (`declared.or(ratio)`), so sending every pane's own call first means each
+        // pane's own program goes straight to its real size, once, and this call - the
+        // fallback basis for a leaf this window has not (yet) declared its own size for -
+        // never touches an already-correctly-sized pane at all. Falls back to the first
+        // pane's own stream only if `current_pane` is somehow missing (never expected -
+        // the same honest, never-taken-in-practice default `panes_in_layout_order` and
+        // the fallback a few lines below make for the same reason) - computed here,
+        // before the loop below consumes `attached.panes`, but not sent until after it:
+        // safe to key on `current_pane` alone, unlike `on_resize`'s own version of this
+        // same call, since nothing has ended yet this early in a fresh attach.
         let current_pane_stream = attached
             .panes
             .iter()
             .find(|pane_attachment| pane_attachment.pane_id == attached.current_pane)
             .or_else(|| attached.panes.first())
             .map(|pane_attachment| pane_attachment.stream_id);
-        if let Some(current_pane_stream) = current_pane_stream {
-            writer.declare_size(
-                current_pane_stream,
-                attached.tab_target.clone(),
-                tab_wide_size.columns,
-                tab_wide_size.rows,
-            );
-        }
-
-        let resize_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
-            this.on_resize(window);
-        });
 
         let mut streams = HashMap::new();
         let mut panes = HashMap::new();
@@ -490,8 +471,9 @@ impl AppWindow {
 
             // Declared once per pane on open (TASK-1.121 plan §4), from that pane's own
             // rectangle, through `pane.declare-size` naming that pane's own target
-            // (`a-window-to-work-in` task 04/28 - the tab-wide call above is the fallback
-            // basis, kept, never this pane's own source of truth once this call lands).
+            // (`a-window-to-work-in` task 04/28), sent before the tab-wide call below -
+            // never this pane's own source of truth once this call lands, regardless of
+            // whatever the tab-wide call, sent after, later gives any undeclared sibling.
             // Never checked against the floor here, unlike `on_resize`'s own
             // `declare_pane_size_if_due`: this is the first size this window has ever
             // declared for this pane, so there is no prior, floor-or-above size to hold
@@ -556,6 +538,37 @@ impl AppWindow {
                 },
             );
         }
+
+        // The tab-wide call, sent last (this task's own 2026-12-22 reversal, explained
+        // above): the window's whole content area, inset by the content padding *alone* -
+        // never `rect`, any one pane's own rectangle, and never recomputed from one. The
+        // fallback basis for a leaf this window has not (yet) declared its own size for
+        // (a pane newly split by another client, say, before reconciliation lands) -
+        // every pane attached above already has its own declaration by the time this
+        // lands, so it changes nothing for any of them.
+        let tab_wide_padded = size::padded_bounds(
+            content,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        let tab_wide_size = size::grid_size(
+            f32::from(tab_wide_padded.size.width),
+            f32::from(tab_wide_padded.size.height),
+            f32::from(metrics.cell_width),
+            f32::from(metrics.line_height),
+        );
+        if let Some(current_pane_stream) = current_pane_stream {
+            writer.declare_size(
+                current_pane_stream,
+                attached.tab_target.clone(),
+                tab_wide_size.columns,
+                tab_wide_size.rows,
+            );
+        }
+
+        let resize_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.on_resize(window);
+        });
 
         let weak = cx.weak_entity();
         let receive_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
@@ -881,55 +894,14 @@ impl AppWindow {
         let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
         let rects = layout::pane_rectangles(&attachment.layout, content);
 
-        // The tab-wide call (`a-window-to-work-in` task 04's own "Added 2026-12-22"
-        // paragraph), sent first - the window's whole content area, never any one pane's
-        // own rectangle, deduplicated against its own last-declared size
-        // (`Attachment::declared_tab_size`), not any one pane's. Keyed by a *live* pane's
-        // own stream, preferring `current_pane` when it still qualifies - unlike
-        // `apply_startup_result`'s own version of this same call, which may always use
-        // `current_pane` (nothing has ended yet that early in a fresh attach):
-        // `write_loop`'s own per-stream `disarm` check discards a command keyed by an
-        // ended pane's stream with no further consequence, so keying this tab-wide call
-        // (which is not any one pane's own call) to a pane that happens to have ended
-        // would silently stop it for every other, still-live pane in the tab too, found
-        // while fixing this - every pane shares one font, so whichever live pane answers
-        // this also answers the metrics this call needs.
-        let live_pane_state = attachment
-            .panes
-            .get(&attachment.current_pane)
-            .filter(|state| state.ended.is_none())
-            .or_else(|| {
-                attachment
-                    .panes
-                    .values()
-                    .find(|state| state.ended.is_none())
-            });
-        if let Some(live_pane_state) = live_pane_state {
-            let live_pane_stream = live_pane_state.stream;
-            let tab_wide_padded = size::padded_bounds(
-                content,
-                terminal_element::CONTENT_PADDING_HORIZONTAL,
-                terminal_element::CONTENT_PADDING_VERTICAL,
-            );
-            let tab_wide_computed = size::grid_size(
-                f32::from(tab_wide_padded.size.width),
-                f32::from(tab_wide_padded.size.height),
-                f32::from(live_pane_state.metrics.cell_width),
-                f32::from(live_pane_state.metrics.line_height),
-            );
-            if let Some(next) =
-                size::declare_if_changed(attachment.declared_tab_size.get(), tab_wide_computed)
-            {
-                attachment.declared_tab_size.set(next);
-                attachment.writer.declare_size(
-                    live_pane_stream,
-                    tab_target,
-                    next.columns,
-                    next.rows,
-                );
-            }
-        }
-
+        // `a-window-to-work-in` task 04's own call order, reversed by the owner's own
+        // "Added 2026-12-22" paragraph's own correction (`apply_startup_result`'s own doc
+        // has the reviewer's own finding that made this necessary): **each pane's own
+        // call is sent first**, then the tab-wide one - a pane's own call needs no
+        // tab-wide size to exist, and a later tab-wide declaration never changes a pane
+        // that already has its own, so every pane already correctly sized by the loop
+        // below is untouched by the tab-wide call that follows it.
+        //
         // Disjoint field borrows through the one `&mut Attachment` above - `panes` and
         // `writer` are different fields of the same struct, so looking one up mutably and
         // sending through the other in the same loop iteration borrow-checks exactly the
@@ -990,6 +962,57 @@ impl AppWindow {
             // detects a real epoch change directly, by comparing `top_row.epoch` - a
             // row-count-only resize, which never changes the epoch, correctly keeps every
             // held row instead of discarding them for nothing.
+        }
+
+        // The tab-wide call, sent last (this task's own 2026-12-22 reversal): the
+        // window's whole content area, never any one pane's own rectangle, deduplicated
+        // against its own last-declared size (`Attachment::declared_tab_size`), not any
+        // one pane's. Keyed by a *live* pane's own stream, preferring `current_pane` when
+        // it still qualifies - unlike `apply_startup_result`'s own version of this same
+        // call, which may always use `current_pane` (nothing has ended yet that early in
+        // a fresh attach): `write_loop`'s own per-stream `disarm` check discards a
+        // command keyed by an ended pane's stream with no further consequence, so keying
+        // this tab-wide call (which is not any one pane's own call) to a pane that
+        // happens to have ended would silently stop it for every other, still-live pane
+        // in the tab too, found while fixing this - every pane shares one font, so
+        // whichever live pane answers this also answers the metrics this call needs.
+        // Every pane already above has its own declaration by now, sent first, so this
+        // call changes nothing for any of them - only for a leaf this window has not
+        // (yet) declared its own size for.
+        let live_pane_state = attachment
+            .panes
+            .get(&attachment.current_pane)
+            .filter(|state| state.ended.is_none())
+            .or_else(|| {
+                attachment
+                    .panes
+                    .values()
+                    .find(|state| state.ended.is_none())
+            });
+        if let Some(live_pane_state) = live_pane_state {
+            let live_pane_stream = live_pane_state.stream;
+            let tab_wide_padded = size::padded_bounds(
+                content,
+                terminal_element::CONTENT_PADDING_HORIZONTAL,
+                terminal_element::CONTENT_PADDING_VERTICAL,
+            );
+            let tab_wide_computed = size::grid_size(
+                f32::from(tab_wide_padded.size.width),
+                f32::from(tab_wide_padded.size.height),
+                f32::from(live_pane_state.metrics.cell_width),
+                f32::from(live_pane_state.metrics.line_height),
+            );
+            if let Some(next) =
+                size::declare_if_changed(attachment.declared_tab_size.get(), tab_wide_computed)
+            {
+                attachment.declared_tab_size.set(next);
+                attachment.writer.declare_size(
+                    live_pane_stream,
+                    tab_target,
+                    next.columns,
+                    next.rows,
+                );
+            }
         }
     }
 

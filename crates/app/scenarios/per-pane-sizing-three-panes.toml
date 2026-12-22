@@ -6,9 +6,15 @@
 # so the still shows each pane's own real size on its own screen - the three must not all
 # agree, and each must match `layout::pane_rectangles`' own prediction for that pane's own
 # rectangle, composed with the content padding and the real cell metrics this run's own
-# font measures (the arithmetic `split-three-panes.toml`'s own comment already works out in
-# pixels: pane A's own rectangle is 444px wide, pane B's is 441px wide, split again 1:1 into
-# B and C - a genuinely different width from A's own, and from each other by rounding).
+# font measures. `split-three-panes.toml`'s own comment already works out the *pixel*
+# geometry (corrected here - an earlier version of this comment wrongly called 441px "pane
+# B's own width"; it is not): pane A, the first split's own left child, is 444px wide (half
+# of the content's own 888px, even, no fraction). Its own right-hand sibling - *not yet*
+# pane B or C - is 441px wide (894, the content's own right edge, minus 453, that sibling's
+# own left edge): an *odd* extent, split again 1:1 into B and C, each roughly half of 441,
+# not of 444 - the genuinely fractional boundary this scenario (like `split-three-panes.
+# toml`) exercises, and why B and C's own columns differ from A's by more than simple
+# halving would suggest, and from each other by rounding.
 #
 # Every pane program here is fixed and explicit (R4), never `$SHELL`, and prints nothing
 # from its environment or working directory, the same convention `echoed-keys.toml`'s own

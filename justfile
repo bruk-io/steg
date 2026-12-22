@@ -73,13 +73,18 @@ zig-deps-seeded:
         fi
     done
 
-# the tests for the crates this change touches and the crates that depend on them (steg-affected chooses)
-test: zig-deps-seeded
+# the tests for the crates this change touches and the crates that depend on them
+# (steg-affected chooses). `base` defaults to `origin/main`, steg-affected's own default, so
+# a plain `just test` (what `check` itself calls) is unaffected; `check-affected` (R3) passes
+# its own `base` through here too, so `test`'s own self-scoping reads the same diff
+# check-affected's other fourteen steps do, not `origin/main` regardless (review finding on
+# pull request 262 - see check-affected's own comment).
+test base="origin/main": zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{rust}}" = no ]; then echo "skip    tests: no Rust workspace yet"; exit 0; fi
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
-    selection="$({{affected}})"
+    selection="$({{affected}} --base "{{base}}")"
     case "$selection" in
         none) echo "skip    tests: this change touches no crate" ;;
         all)  {{quiet}} "tests (every crate)" -- cargo test --workspace ;;
@@ -500,21 +505,31 @@ show-affected:
     @{{affected}}
 
 # `check`'s own fifteen steps, each narrowed to what this change can affect (R3) - for work
-# in progress, never the merge gate: no scoped recipe ever prints the banner `check`'s own
-# recipe body prints once every one of its prerequisites has actually passed (R9), so a
-# scoped pass can never be pasted as that evidence by mistake. Reads steg-check-affected's
-# three lines (CRATES/UI/ARCHITECTURE) with `eval`, the same division of labour `test`
-# already has between `{{affected}}`'s print and its own `case`. `base` defaults to
-# `origin/main`, `steg-check-affected`'s (and `steg-affected`'s) own default - overridable
-# for the same reason `steg-affected --base` already is: to point the diff at a commit
-# other than `origin/main` (this pull request's own demonstrations, made before this task
-# merges, pass this explicitly).
+# in progress, never the merge gate, whatever it prints: no scoped recipe ever prints the
+# banner `check`'s own recipe body prints once every one of its prerequisites has actually
+# passed (R9), so a scoped pass can never be pasted as that evidence by mistake. Reads
+# steg-check-affected's three lines (CRATES/UI/ARCHITECTURE) with `eval`, the same division
+# of labour `test` already has between `{{affected}}`'s print and its own `case`.
+#
+# `base` defaults to `origin/main`, `steg-check-affected`'s (and `steg-affected`'s) own
+# default - overridable for the same reason `steg-affected --base` already is: to point the
+# diff at a commit other than `origin/main` (this pull request's own demonstrations, made
+# before this task merges, pass this explicitly). A wrong or stale `base` makes every one of
+# these fifteen steps under-select, not over-select: `workspace.git`'s own `merge-base` call
+# fails silently on an invalid ref (returns no files, not an error), so a typo here reads as
+# "nothing changed" rather than refusing to run - another reason this recipe is never gate
+# evidence. `test` (below) takes the same `base`, passed through, so its own self-scoping
+# reads the same diff the other fourteen steps do instead of always diffing against the real
+# `origin/main` regardless of this parameter - the gap a reviewer found the first time this
+# recipe ran pre-merge (every demonstration's `test` step read this still-unmerged branch's
+# own global files from the real `origin/main`, however narrow the demonstration's own diff
+# was).
 check-affected base="origin/main":
     #!/usr/bin/env bash
     set -euo pipefail
     commit="$(git rev-parse HEAD)"
     echo "scoped check — $commit — not gate evidence"
-    scope="$({{check_affected}} --base {{base}})"
+    scope="$({{check_affected}} --base "{{base}}")"
     eval "$scope"
 
     just check-fmt
@@ -544,7 +559,7 @@ check-affected base="origin/main":
     fi
 
     just deny
-    just test
+    just test "{{base}}"
 
     case "$CRATES" in
         none) echo "skip    check-packages: this change touches no crate" ;;

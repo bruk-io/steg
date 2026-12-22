@@ -1,0 +1,70 @@
+# `a-window-to-work-in` task 03's own proof (R2/R3/R4, and the 2026-12-20 amendment's own
+# fractional-boundary and ratio-rule findings): a nested, three-pane layout exercising a
+# genuinely fractional split boundary, built entirely from `[[setup]]` calls
+# (`scenario::SetupCall`'s own doc) before the window or the scripted timeline ever starts -
+# the same shape R2's own "Checked by" text names ("a capture-scenario still whose setup
+# splits the tab before the timeline starts (already possible today through the driver's
+# own one-time setup calls)").
+#
+# **Why this layout is two *chained, same-axis* splits, not an uneven ratio, found while
+# building this task, not assumed:** the amendment's own "Fractional origins and whole
+# pixels" section names two distinct ways a boundary can land off a whole pixel - "an uneven
+# ratio, OR an extent that does not divide evenly" - and only the second is reachable today.
+# `pane.split` takes no ratio parameter at all (`crates/sdk/src/description/methods/
+# pane.rs`'s own params list, read directly: `target`/`direction`/`cwd`/`label`/`focus`/
+# `program`, every split landing at the kernel's own fixed 1:1), and `pane.resize` - the only
+# other API method that could move a boundary off 1:1 - refuses every call with `ApiError {
+# code: NotImplementedYet, message: "waiting on TASK-1.110... Tree::resize_pane takes a
+# ratio, not a cell delta, and Tab::size() can be unknown" }` (checked directly against the
+# real server, not assumed from reading the method list alone). An uneven *ratio* is
+# therefore not buildable through the public API as it stands - stated here, and on this
+# task's own pull request, rather than worked around with a private channel this app's own
+# architecture rule (`crates/app` may hold no channel the CLI and a plugin do not also have)
+# already forbids. The *other* half of the amendment's own sentence is still fully reachable:
+# this window's own fixed 900x600 content area, inset by `PANE_GAP.resting` (6px) on every
+# side, is 888px wide - *even* - so one split at the kernel's only available ratio (1:1)
+# lands exactly on a whole pixel (888/2=444, no half-gap fraction either, since the 6px gap
+# itself halves evenly too) and proves nothing about rounding on its own. Splitting the
+# *second* pane again, along the *same* axis, divides what is left of that first split's own
+# right-hand side instead - 894 (the content's own right edge) minus 453 (that first split's
+# own right child's own left edge, itself already shifted by half the gap) is 441px, an *odd*
+# extent - so the second split's own boundary, still at the kernel's only ratio, 1:1, lands at
+# a genuine `x.5` pixel coordinate: `453 + 441 * 0.5 = 673.5`. Three panes, genuinely nested
+# (`Layout::Split` containing another `Layout::Split`, read directly against `steg_sdk::
+# Layout`'s own shape), with one boundary this task's own fractional-boundary question is
+# actually about.
+#
+# Each pane runs a fixed, non-interactive program that prints its own name once and then
+# idles forever (`exec sleep 1000`, never producing further output on its own) - no further
+# pane output to wait for after the one `wait_ms` step below, so this scenario needs none of
+# `Step::Key`/`Step::Type`'s own per-event confirmation machinery; a generous, bounded
+# `wait_ms` is enough for every pane's own near-instant `printf` to have landed and settled
+# (the same margin `echoed-keys.toml`'s own `wait_ms = 500`, right after its pane starts,
+# already relies on for the identical reason - giving a freshly-exec'd program real time to
+# run before anything depends on it).
+#
+# Every call below targets `"$last_pane"` (`main.rs`'s own substitution - the pane a setup
+# call just created, or the tab's one original pane before the first - never a bare tab or
+# no target at all, which this tool's CLI-kind control connection has no context of its own
+# to fall back on for, found empirically), so each lands on whichever pane the previous one
+# just made, with no pane id ever written in this file: pane A (`program`, below) is split
+# `right`, making pane B (`Split { Horizontal, first: A, second: B }`, and focus moves to
+# B); B, now current, is split `right` again, making pane C (the second slot becomes
+# `Split { Horizontal, first: B, second: C }`) - the chained, same-axis split the comment
+# above explains.
+program = ["sh", "-c", "printf PANE-A; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf PANE-B; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf PANE-C; exec sleep 1000"]
+
+[[step]]
+wait_ms = 2000

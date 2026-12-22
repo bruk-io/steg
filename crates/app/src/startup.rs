@@ -49,8 +49,8 @@ use std::time::Duration;
 use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
-    ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, Response,
-    WireRole, connect, description, parse_server_hello,
+    ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
+    TabRecord, WireRole, connect, description, parse_server_hello,
 };
 
 /// The label every session this app makes or finds carries (TASK-1.117's plan §"For the
@@ -89,32 +89,59 @@ impl std::fmt::Display for StartupError {
 }
 
 /// What a successful startup hands the main thread: a connected stream, a `Connection`
-/// past the handshake with the one attachment's stream already open (decision-2 §3's
-/// ordering rule), and the snapshot that stream's attachment began at.
+/// past the handshake with every attached pane's own stream already open on it
+/// (decision-2 §3's ordering rule; `a-window-to-work-in` task 26's own "one connection,
+/// shared by every pane" shape, task 03's own job being the loop that fills it with more
+/// than one), and the per-leaf results ([`PaneAttachment`]) that connection's attachments
+/// began at.
 pub struct Attached {
     pub stream: UnixStream,
     pub connection: Connection,
     pub shutdown_handle: UnixStream,
-    pub snapshot: steg_sdk::Screen,
-    /// The attachment's own stream id (`PaneAttached.stream`) - what the writer's own
-    /// `Connection::send_data`/`Connection::open_stream` need (TASK-1.121 plan §3: the
-    /// writer is a second `Connection` instance, seeded the same way the reader's was).
-    pub stream_id: u32,
     /// A clone of the connected socket, for the writer's own `Connection` to write
     /// through directly - the same socket, a second handle (TASK-1.117's plan §1: "two
     /// `Connection` instances... writing directly over its own cloned handle").
     pub write_handle: UnixStream,
     /// `{session}/{tab}` - `tab.declare-size`'s own target (TASK-1.114 §2: declaring a
-    /// size targets a tab, not the pane this startup attached to).
+    /// size targets a tab, not any one pane in it), shared by every pane this attachment
+    /// covers.
     pub tab_target: String,
-    /// `{session}/{tab}/{pane}` - the pane this startup actually attached to, and `pane.
-    /// page`'s own target (TASK-1.115's own app-side half): unlike `tab.declare-size`,
-    /// `pane.page` has no per-connection default to fall back on here (`Context::from_
-    /// hello` only ever fills one in for a client whose own hello carried `STEG_SESSION`/
-    /// `TAB`/`PANE`, which this app's own hello never does, `Connection::send_hello`'s own
-    /// call above) - so the target has to be named explicitly, the same `attach_target`
-    /// this function already resolved for `pane.attach` itself, carried forward rather
-    /// than thrown away once attached.
+    /// The tab's own `current_pane` as of this attach (doc-14's tab row: `tab
+    /// current_pane`) - `a-window-to-work-in` task 03's own "known interim state": which
+    /// pane keyboard, mouse and IME input reach, read once here and never updated again
+    /// until the reconciliation tasks (10-11) land (`task.md`'s own "Added 2026-12-21"
+    /// paragraph).
+    pub current_pane: PaneId,
+    /// The tab's own layout tree as of this attach (R2, this intent's own spec) - what
+    /// `window.rs`'s `layout::pane_rectangles` draws every pane's own rectangle from, and
+    /// what orders them (`Layout::leaves`, doc-15 R112). Read once here, never updated
+    /// again until the reconciliation tasks (10-11) land, the same interim limit
+    /// `current_pane` states above.
+    pub layout: steg_sdk::Layout,
+    /// One entry per leaf of the tab's layout, in [`steg_sdk::Layout::leaves`]'s own
+    /// order (doc-15 R112) - never empty (doc-15 R94: a tab always has at least one
+    /// pane).
+    pub panes: Vec<PaneAttachment>,
+}
+
+/// One leaf's own `pane.attach` result, typed from the start: `pane_id` is read directly
+/// off [`steg_sdk::Layout::leaves`], never reconstructed by parsing a target string back
+/// apart the way `window.rs`'s now-removed `pane_id_from_target` used to
+/// (`a-window-to-work-in` task 03's own "Amended 2026-12-21 - the pane id").
+pub struct PaneAttachment {
+    pub pane_id: PaneId,
+    /// The attachment's own stream id (`PaneAttached.stream`) - what the shared writer's
+    /// own `Connection::send_data`/`Connection::open_stream` need for this pane
+    /// (TASK-1.121 plan §3, widened to one-per-pane by task 26).
+    pub stream_id: u32,
+    pub snapshot: steg_sdk::Screen,
+    /// `{session}/{tab}/{pane}` - this pane's own target, and `pane.page`'s own
+    /// (TASK-1.115's own app-side half): unlike `tab.declare-size`, `pane.page` has no
+    /// per-connection default to fall back on here (`Context::from_hello` only ever
+    /// fills one in for a client whose own hello carried `STEG_SESSION`/`TAB`/`PANE`,
+    /// which this app's own hello never does, `Connection::send_hello`'s own call
+    /// above). The target has to be named explicitly, carried forward from the same
+    /// string this function already built to call `pane.attach` itself.
     pub pane_target: String,
 }
 
@@ -295,55 +322,49 @@ fn attach_over(
     )?)?;
     let tab_id = first_id(&tabs, "tab.list")?;
 
-    let (tab_id, pane_id) = resolve_pane(&mut stream, &mut connection, &session_id, tab_id)?;
-    let tab_target = format!("{session_id}:{tab_id}");
+    let (tab_id, tab_record) = resolve_tab(&mut stream, &mut connection, &session_id, tab_id)?;
+    let tab_target = format!("{session_id}/{tab_id}");
+    let current_pane = tab_record.current_pane;
+    let layout = tab_record.layout;
 
-    // Left `/`-shaped deliberately, not migrated with `tab_target` above
-    // (names-for-panes-nobody-named task 06, 2026-12-21): this exact
-    // string becomes `Attached::pane_target`, below, which `crates/app/
-    // src/window.rs::pane_id_from_target` reads back by taking the last
-    // `/`-separated segment - that function is not migrated by this task
-    // (the file is reserved for another builder, mid-flight on the
-    // window's own code), and it is not a hand-built target this task's
-    // own search can find, only a consumer of one. Proven, not assumed:
-    // migrating this one line made `just capture-scenario echoed-keys`
-    // and `scrollback` both panic at `window.rs`'s own `.expect(...)`,
-    // before drawing a single frame - this task's own required
-    // before/after proof is what caught it. The one-line fix
-    // (`pane_id_from_target` reading the last `.`-separated segment
-    // instead) belongs to whichever task next touches `window.rs`,
-    // named on this task's pull request for the orchestrator to route.
-    //
-    // Built fresh from `session_id`/`tab_id`, not by appending to
-    // `tab_target` above (which is itself colon-joined, migrated):
-    // concatenating `/{pane_id}` onto a colon-joined string would mix
-    // separators into one string neither grammar accepts as the
-    // three-part path it means - found running the real capture tool
-    // and reading what the server refused.
-    let attach_target = format!("{session_id}/{tab_id}/{pane_id}");
-    let (id, bytes) = connection
-        .attach(Some(&attach_target))
-        .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;
-    write_all(&mut stream, &bytes)?;
-    let response = block_until(&mut stream, &mut connection, |incoming| match incoming {
-        Incoming::Reply {
-            id: reply_id,
-            response,
-        } if reply_id == id => Some(response),
-        Incoming::Reply { .. }
-        | Incoming::Hello(_)
-        | Incoming::Request { .. }
-        | Incoming::Event { .. }
-        | Incoming::UnknownEvent { .. }
-        | Incoming::StreamControl { .. }
-        | Incoming::Data { .. }
-        | Incoming::UnknownStream { .. }
-        | Incoming::Malformed(_) => None,
-    })?;
-    let attached_value = ok_value(response)?;
-    let attached: PaneAttached = serde_json::from_value(attached_value)
-        .map_err(|err| StartupError::Protocol(format!("pane.attach: {err}")))?;
-    connection.open_stream(attached.stream);
+    // `a-window-to-work-in` task 03's own "What to build": one `pane.attach` call per
+    // leaf, in `Layout::leaves()`'s own order (doc-15 R112), over the one connection
+    // `tab.list`'s own `Reply` above already decoded with - task 26's own "one
+    // connection, many panes" shape is what makes opening more than one stream on it
+    // here safe at all.
+    let mut panes = Vec::new();
+    for pane_id in layout.leaves() {
+        let attach_target = format!("{tab_target}/{pane_id}");
+        let (id, bytes) = connection
+            .attach(Some(&attach_target))
+            .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;
+        write_all(&mut stream, &bytes)?;
+        let response = block_until(&mut stream, &mut connection, |incoming| match incoming {
+            Incoming::Reply {
+                id: reply_id,
+                response,
+            } if reply_id == id => Some(response),
+            Incoming::Reply { .. }
+            | Incoming::Hello(_)
+            | Incoming::Request { .. }
+            | Incoming::Event { .. }
+            | Incoming::UnknownEvent { .. }
+            | Incoming::StreamControl { .. }
+            | Incoming::Data { .. }
+            | Incoming::UnknownStream { .. }
+            | Incoming::Malformed(_) => None,
+        })?;
+        let attached_value = ok_value(response)?;
+        let attached: PaneAttached = serde_json::from_value(attached_value)
+            .map_err(|err| StartupError::Protocol(format!("pane.attach: {err}")))?;
+        connection.open_stream(attached.stream);
+        panes.push(PaneAttachment {
+            pane_id,
+            stream_id: attached.stream,
+            snapshot: attached.snapshot,
+            pane_target: attach_target,
+        });
+    }
     let write_handle = stream
         .try_clone()
         .map_err(|err| StartupError::Protocol(format!("could not clone the socket: {err}")))?;
@@ -390,11 +411,11 @@ fn attach_over(
         stream,
         connection,
         shutdown_handle,
-        snapshot: attached.snapshot,
-        stream_id: attached.stream,
         write_handle,
         tab_target,
-        pane_target: attach_target,
+        current_pane,
+        layout,
+        panes,
     })
 }
 
@@ -436,62 +457,97 @@ fn find_or_make_session(
         .ok_or_else(|| StartupError::Protocol("session.new: not {\"id\": ...}".into()))
 }
 
-/// Resolves the pane to attach to, within `session_id`'s own `tab_id`: the tab's first
-/// pane if its program is still running, or a fresh tab in the *same* session if it has
-/// already ended (TASK-1.117's plan §3 and §6 - review finding: extracted from `run` so
-/// this branch is reachable by a test with no window at all).
-fn resolve_pane(
+/// Resolves the tab to attach to, within `session_id`'s own `tab_id`: that tab, whole, if
+/// any of its panes is still running, or a fresh tab in the *same* session if every one of
+/// its panes has already ended (TASK-1.117's plan §3 and §6, generalised from one pane to
+/// several by `a-window-to-work-in` task 03).
+///
+/// **The ended-pane fallback, decided by the orchestrator standing in for the owner
+/// (2026-12-21), accepted as this task's own proposal:** before this task, this function
+/// (then `resolve_pane`) decided the *whole tab's* fate from `pane.list`'s own first
+/// record alone - the one pane that could exist. `pane.list`'s own reply, targeted at a
+/// tab, already carries every pane of that tab ("The panes of a tab",
+/// `crates/sdk/src/description/methods/pane.rs:61`), not only the first; now that a tab
+/// can hold several (this task attaches every leaf, not only one), the rule generalises to
+/// "any leaf still running keeps the tab, attaching every leaf (an ended one draws its
+/// frozen screen and its own end description, `AttachedState.ended`/`describe_end` -
+/// already built, no new code needed for that part); every leaf ended falls back" - read
+/// every record, not `first_record`'s own single entry, which is the one change from
+/// before this task. This is the same rule as today's, generalised from one pane to many,
+/// not a new one: "the tab's only program has ended" becomes "every one of the tab's
+/// programs has ended."
+///
+/// Alternatives considered and rejected: deciding by the first leaf's own status alone
+/// (order-dependent - a tab with its second and third panes still alive would be abandoned
+/// solely because its first happened to exit first, and "first" is not even a stable
+/// notion once a split can reorder); never falling back once a tab holds more than one
+/// pane (an inconsistent special case with no basis in the intent - a tab every one of
+/// whose panes has died is "nothing worth attaching to" regardless of how many it has);
+/// abandoning the whole session rather than the one tab (bigger than what today's code
+/// does, and `a-window-to-work-in.R23` - a session survives restart - is out of scope for
+/// this task per the spec's own lineage table).
+///
+/// doc-15 R94 ("a tab has at least one pane... closing a tab's last pane closes the tab")
+/// means `pane.list` targeted at a tab that still exists can never answer with zero
+/// records - an empty reply here means the tab itself is gone (closed in the gap between
+/// `tab.list` and this call), never "keep it, there is nothing to attach": reported as a
+/// protocol error, the same way any other vanished target already is (`ok_value`'s own
+/// `Response::Error` path, which `apply_startup_result` turns into `Phase::Disconnected`),
+/// rather than silently falling back or silently attaching nothing.
+fn resolve_tab(
     stream: &mut UnixStream,
     connection: &mut Connection,
     session_id: &str,
     tab_id: String,
-) -> Result<(String, String), StartupError> {
-    let pane_target = format!("{session_id}:{tab_id}");
+) -> Result<(String, TabRecord), StartupError> {
+    let tab_target = format!("{session_id}/{tab_id}");
     let panes = ok_value(call(
         stream,
         connection,
         "pane.list",
-        params(&[("target", json!(pane_target))]),
+        params(&[("target", json!(tab_target))]),
     )?)?;
-    let pane = first_record(&panes, "pane.list")?;
-    let pane_id = pane
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| StartupError::Protocol("pane.list: a pane record with no id".into()))?;
-    let running = pane
-        .get("program_status")
-        .and_then(Value::as_str)
-        .is_some_and(|status| status == "running");
-
-    if running {
-        return Ok((tab_id, pane_id.to_owned()));
+    let records = panes
+        .as_array()
+        .ok_or_else(|| StartupError::Protocol("pane.list: not an array".into()))?;
+    if records.is_empty() {
+        return Err(StartupError::Protocol(
+            "pane.list: no records at all for a tab that should always hold at least one \
+             (doc-15 R94) - the tab is most likely gone"
+                .into(),
+        ));
     }
+    let any_running = records
+        .iter()
+        .any(|pane| pane.get("program_status").and_then(Value::as_str) == Some("running"));
 
-    // The found session's own pane has nothing live behind it (TASK-1.117's plan §3): a
-    // fresh tab in the *same* session, never a second session under the same label.
-    let new_tab = ok_value(call(
+    let tab_id = if any_running {
+        tab_id
+    } else {
+        // Every pane this tab holds has nothing live behind it (TASK-1.117's plan §3,
+        // generalised above): a fresh tab in the *same* session, never a second session
+        // under the same label.
+        let new_tab = ok_value(call(
+            stream,
+            connection,
+            "tab.new",
+            params(&[("target", json!(session_id))]),
+        )?)?;
+        new_tab
+            .as_str()
+            .ok_or_else(|| StartupError::Protocol("tab.new: not a bare identifier".into()))?
+            .to_owned()
+    };
+
+    let tab_record_value = ok_value(call(
         stream,
         connection,
-        "tab.new",
-        params(&[("target", json!(session_id))]),
+        "tab.show",
+        params(&[("target", json!(format!("{session_id}/{tab_id}")))]),
     )?)?;
-    let new_tab_id = new_tab
-        .as_str()
-        .ok_or_else(|| StartupError::Protocol("tab.new: not a bare identifier".into()))?
-        .to_owned();
-    let panes = ok_value(call(
-        stream,
-        connection,
-        "pane.list",
-        params(&[("target", json!(format!("{session_id}:{new_tab_id}")))]),
-    )?)?;
-    let pane = first_record(&panes, "pane.list")?;
-    let pane_id = pane
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| StartupError::Protocol("pane.list: a pane record with no id".into()))?
-        .to_owned();
-    Ok((new_tab_id, pane_id))
+    let tab_record: TabRecord = serde_json::from_value(tab_record_value)
+        .map_err(|err| StartupError::Protocol(format!("tab.show: {err}")))?;
+    Ok((tab_id, tab_record))
 }
 
 fn first_id(records: &Value, method: &'static str) -> Result<String, StartupError> {
@@ -829,65 +885,220 @@ mod tests {
         );
     }
 
-    // --- resolve_pane (review finding: the stale-pane/tab.new branch had no test) -------
+    // --- resolve_tab (generalised, by the orchestrator's own accepted proposal, from
+    // "the tab's one pane is running" to "any of the tab's leaves is running"; review
+    // finding behind the original pair: the stale-pane/tab.new branch had no test) -------
 
-    /// Also proves no `tab.new` call happens on this path: the fake server here only
-    /// ever answers one request (`pane.list`); if `resolve_pane` tried to call `tab.new`
-    /// too, the worker thread would block waiting for a second reply nothing ever sends,
-    /// and `bounded_join` would time this test out rather than let it pass silently.
-    #[test]
-    fn a_running_pane_from_a_real_reply_is_returned_unchanged() {
-        let (client_side, mut server_side) = bounded_pair();
-        let worker = thread::spawn(move || {
-            let mut stream = client_side;
-            let mut connection = Connection::new(WireRole::Client, description());
-            resolve_pane(&mut stream, &mut connection, "sess", "tab-1".to_owned())
-        });
-        let mut server_connection = Connection::new(WireRole::Server, description());
-        answer_one(
-            &mut server_side,
-            &mut server_connection,
-            "pane.list",
-            json!([{"id": "pane-1", "program_status": "running"}]),
-        );
-        let result = bounded_join(worker);
-        assert_eq!(
-            result.expect("the running pane is returned"),
-            ("tab-1".to_owned(), "pane-1".to_owned())
-        );
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
     }
 
+    /// A `tab.show` reply's own JSON, built through the real `TabRecord` (never hand-
+    /// written) so a field this test does not care about can never silently drift from
+    /// what `tab.show` actually declares.
+    fn sample_tab_record(current_pane: PaneId, layout: steg_sdk::Layout) -> Value {
+        serde_json::to_value(TabRecord {
+            id: "1".parse().expect("a valid hex tab id"),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane,
+            layout,
+            shown_status: None,
+        })
+        .expect("TabRecord always serialises")
+    }
+
+    /// The case today's own rule gets wrong (`resolve_tab`'s own doc on the decided
+    /// fallback, accepted by the orchestrator standing in for the owner): a tab whose
+    /// first leaf has ended but whose second is still running is kept, not abandoned.
+    /// Also proves no `tab.new` call happens on this path: the fake server here only
+    /// ever answers `pane.list` then `tab.show`; if `resolve_tab` fell back instead, the
+    /// worker thread would block waiting for a `tab.new` reply nothing ever sends, and
+    /// `bounded_join` would time this test out rather than let it pass silently.
+    ///
+    /// Negative control (posted on the pull request, not reproduced here - a real
+    /// negative control changes the code under test, which a unit test cannot do to
+    /// itself): a scratch edit restoring today's own rule (deciding from `records.
+    /// first()` alone, rather than `records.iter().any(...)`) makes this exact test fail,
+    /// because `resolve_tab` would then call `tab.new` where this test's own fake server
+    /// expects `tab.show` next - `answer_one`'s own method assertion turns that into a
+    /// panic, not a silent pass.
     #[test]
-    fn an_ended_panes_program_gets_a_fresh_tab_in_the_same_session() {
+    fn a_tab_whose_first_leaf_has_ended_and_second_is_running_is_kept() {
         let (client_side, mut server_side) = bounded_pair();
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            resolve_pane(&mut stream, &mut connection, "sess", "tab-1".to_owned())
+            resolve_tab(&mut stream, &mut connection, "sess", "1".to_owned())
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_one(
             &mut server_side,
             &mut server_connection,
             "pane.list",
-            json!([{"id": "pane-1", "program_status": "ended"}]),
+            json!([
+                {"id": "00000001", "program_status": "ended"},
+                {"id": "00000002", "program_status": "running"},
+            ]),
+        );
+        let layout = steg_sdk::Layout::Split {
+            orientation: steg_sdk::Orientation::Horizontal,
+            ratio: steg_sdk::Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(steg_sdk::Layout::Pane(pane(1))),
+            second: Box::new(steg_sdk::Layout::Pane(pane(2))),
+        };
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(2), layout.clone()),
+        );
+        let (tab_id, tab_record) = bounded_join(worker).expect("the tab is kept, not abandoned");
+        assert_eq!(
+            tab_id, "1",
+            "the original tab id, not a fresh one from tab.new"
+        );
+        assert_eq!(tab_record.layout, layout);
+        assert_eq!(tab_record.current_pane, pane(2));
+    }
+
+    /// Every leaf ended: the fallback kept from today's own rule, generalised - a fresh
+    /// tab in the same session, exactly as a tab with its one pane ended already did
+    /// before this task.
+    ///
+    /// Negative control (posted on the pull request, not reproduced here, same reason as
+    /// the test above): a scratch edit hardcoding `any_running` to `true` makes this
+    /// exact test fail, because `resolve_tab` would then call `tab.show` on the *original*
+    /// tab id where this test's own fake server expects `tab.new` next -
+    /// `answer_one`'s own method assertion turns that into a panic too.
+    #[test]
+    fn a_tab_whose_every_leaf_has_ended_falls_back_to_a_fresh_tab() {
+        let (client_side, mut server_side) = bounded_pair();
+        let worker = thread::spawn(move || {
+            let mut stream = client_side;
+            let mut connection = Connection::new(WireRole::Client, description());
+            resolve_tab(&mut stream, &mut connection, "sess", "1".to_owned())
+        });
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.list",
+            json!([
+                {"id": "00000001", "program_status": "ended"},
+                {"id": "00000002", "program_status": "ended"},
+            ]),
         );
         answer_one(
             &mut server_side,
             &mut server_connection,
             "tab.new",
-            json!("tab-2"),
+            json!("2"),
         );
         answer_one(
             &mut server_side,
             &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(3), steg_sdk::Layout::Pane(pane(3))),
+        );
+        let (tab_id, tab_record) = bounded_join(worker).expect("a fresh tab is returned");
+        assert_eq!(
+            tab_id, "2",
+            "the fresh tab's own id, from tab.new's own reply"
+        );
+        assert_eq!(tab_record.current_pane, pane(3));
+    }
+
+    /// doc-15 R94 ("a tab has at least one pane... closing a tab's last pane closes the
+    /// tab"): a `pane.list` reply with no records at all, for a tab target, can only mean
+    /// the tab itself is gone (closed in the gap between `tab.list` and this call) - never
+    /// "keep it, there is nothing to attach," and never a silent fallback either.
+    ///
+    /// **Rewritten (review finding): the first version of this test passed for the wrong
+    /// reason.** It asserted only `matches!(result, Err(StartupError::Protocol(_)))`, with
+    /// no check on the message or on whether a further call was ever made - and its own doc
+    /// comment claimed "a further call would make `answer_one` panic on an unexpected
+    /// method," which was never true: the fake server below only ever calls `answer_one`
+    /// once, for `pane.list`, and simply stops interacting with the socket afterward,
+    /// nothing panics on a further request. Confirmed directly, as a scratch edit: deleting
+    /// `resolve_tab`'s own `if records.is_empty() { return Err(...) }` check still made this
+    /// test pass - not because the check is unnecessary, but because the fallback branch's
+    /// own `tab.new` call then blocks waiting for a reply this fake server never sends, and
+    /// the resulting *read timeout* also decodes as `Err(StartupError::Protocol(_))`, which
+    /// is all the old assertion ever looked for. Fixed two ways, not one, each its own
+    /// independent assertion, in the order below: a read on the server's own side of the
+    /// socket, right after, proves no further request (a `tab.new` the disabled check
+    /// would have let through) ever reached it - the same "no further call was attempted"
+    /// claim the original doc comment made but never actually checked; and the error
+    /// message itself is asserted to contain the words this check's own message actually
+    /// has ("doc-15 R94"), which a generic "reading from the server: ..." timeout message
+    /// never would. Posted on the pull request as one control, not two: a panic stops a
+    /// test at its first failing assertion, so removing the real check as a scratch edit
+    /// exercises only whichever of these two runs first (the socket read, placed first on
+    /// purpose, being the more fundamental of the pair) - that one control is what is
+    /// posted, honestly described as exercising that one assertion, not both at once.
+    #[test]
+    fn an_empty_pane_list_reply_is_a_protocol_error_not_a_silent_keep_or_fallback() {
+        let (client_side, mut server_side) = bounded_pair();
+        let worker = thread::spawn(move || {
+            let mut stream = client_side;
+            let mut connection = Connection::new(WireRole::Client, description());
+            resolve_tab(&mut stream, &mut connection, "sess", "1".to_owned())
+        });
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
             "pane.list",
-            json!([{"id": "pane-2", "program_status": "running"}]),
+            json!([]),
         );
         let result = bounded_join(worker);
-        assert_eq!(
-            result.expect("a fresh tab's pane is returned"),
-            ("tab-2".to_owned(), "pane-2".to_owned())
+
+        // Checked first, deliberately: this is the more fundamental of the two checks this
+        // rewrite adds, and matters most to run before the error-message assertion below,
+        // since Rust panics stop the test at whichever assertion fails first - the scratch
+        // negative control below only ever exercises the first one it reaches. Proves no
+        // further request (the `tab.new` call the disabled check would have let through)
+        // ever reached the server, rather than inferring it from the error message alone.
+        // Non-blocking, not a shortened read timeout (`set_read_timeout` on this socket
+        // pair, mid-test, was found to fail with `EINVAL` on this machine for reasons
+        // unrelated to this test's own claim) - by the time `bounded_join` above has
+        // already returned, a `tab.new` request the disabled check would have sent is long
+        // since written and sitting in the kernel's own socket buffer, so this never has to
+        // wait for it to arrive.
+        server_side
+            .set_nonblocking(true)
+            .expect("set the socket non-blocking");
+        let mut buf = [0_u8; 64];
+        let read = server_side.read(&mut buf);
+        let nothing_further_arrived = matches!(read, Ok(0))
+            || matches!(
+                &read,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            );
+        assert!(
+            nothing_further_arrived,
+            "no further request should ever reach the server once resolve_tab's own \
+             empty-reply check has refused - got {read:?}"
+        );
+
+        // The second, independent check: not just that the error is `Protocol(_)` (the
+        // discriminant the first version of this test checked, and the only thing a
+        // read-timeout from the fallback branch's own `tab.new` call would also produce),
+        // but that resolve_tab's own explicit empty-reply check is what actually produced
+        // it - its own message cites doc-15 R94, which a generic "reading from the server:
+        // ..." timeout message never would.
+        let message = match result {
+            Err(StartupError::Protocol(message)) => message,
+            other => panic!("expected a protocol error, got {other:?}"),
+        };
+        assert!(
+            message.contains("doc-15 R94"),
+            "expected resolve_tab's own explicit empty-reply check (its own message cites \
+             doc-15 R94) to be what actually failed this call - not a generic failure (a \
+             read timeout from falling through to tab.new/tab.show instead, for instance) \
+             that merely happens to decode as the same error variant - got: {message:?}"
         );
     }
 
@@ -971,7 +1182,13 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "pane.list",
-            json!([{"id": "pane-1", "program_status": "running"}]),
+            json!([{"id": "00000001", "program_status": "running"}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(1), steg_sdk::Layout::Pane(pane(1))),
         );
         let attached_value =
             serde_json::to_value(sample_pane_attached()).expect("PaneAttached serialises");
@@ -1146,6 +1363,130 @@ mod tests {
             started.elapsed() < TEST_READ_TIMEOUT / 2,
             "a teardown landing mid-read should end the thread quickly via the early \
              shutdown, well inside the read timeout, not by waiting the timeout out"
+        );
+    }
+
+    // --- R4 (this intent's own spec): `Connection::open_stream` is called once per
+    // attached pane, with that pane's own `PaneAttached` reply's own stream id, never a
+    // second pane reusing the first's --------------------------------------------------
+
+    /// Drives `attach_over` over a two-leaf layout (`tab.show`'s own reply), answering two
+    /// `pane.attach` calls with two *distinct* stream ids - then proves both are actually
+    /// registered open on the one connection `attach_over` hands back, not only the first:
+    /// feeding a `StreamControl` frame for the *second* pane's own stream id through
+    /// `attached.connection` decodes as `Incoming::StreamControl`, never `Incoming::
+    /// UnknownStream` - the only way that can happen is if `open_stream` was actually
+    /// called for it, since an unopened stream id is exactly what `UnknownStream` means
+    /// (`crates/sdk/src/wire/connection.rs`'s own `open_streams` check).
+    #[test]
+    fn open_stream_is_called_once_per_attached_pane_never_one_reusing_the_others_stream() {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let slot_for_worker = Arc::clone(&slot);
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
+
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut server_connection);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "session.list",
+            json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.list",
+            json!([{"id": "1"}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.list",
+            json!([
+                {"id": "00000001", "program_status": "running"},
+                {"id": "00000002", "program_status": "running"},
+            ]),
+        );
+        let layout = steg_sdk::Layout::Split {
+            orientation: steg_sdk::Orientation::Horizontal,
+            ratio: steg_sdk::Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(steg_sdk::Layout::Pane(pane(1))),
+            second: Box::new(steg_sdk::Layout::Pane(pane(2))),
+        };
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(1), layout),
+        );
+        // Two `pane.attach` replies, each its own, distinct stream id - never the same one
+        // twice, which is exactly the bug this test exists to catch if it ever recurred.
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.attach",
+            serde_json::to_value(PaneAttached {
+                stream: 7,
+                ..sample_pane_attached()
+            })
+            .expect("PaneAttached serialises"),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.attach",
+            serde_json::to_value(PaneAttached {
+                stream: 8,
+                ..sample_pane_attached()
+            })
+            .expect("PaneAttached serialises"),
+        );
+
+        let mut attached = bounded_join(worker).expect("attach_over succeeds");
+        assert_eq!(attached.panes.len(), 2, "one PaneAttachment per leaf");
+        let stream_ids: Vec<u32> = attached.panes.iter().map(|p| p.stream_id).collect();
+        assert_eq!(
+            stream_ids,
+            vec![7, 8],
+            "each leaf's own PaneAttached.stream, in Layout::leaves() order - never one \
+             pane's stream id reused for the other"
+        );
+        assert_eq!(attached.panes[0].pane_id, pane(1));
+        assert_eq!(attached.panes[1].pane_id, pane(2));
+
+        // Proves `open_stream(8)` (the *second* pane's own stream) was really called on
+        // this returned connection, not only `open_stream(7)` (the first) - a stream id
+        // `open_stream` was never called for decodes as `Incoming::UnknownStream`
+        // instead, confirmed by the negative half of this same check, below.
+        let frame = steg_sdk::encode_frame(&steg_sdk::Frame::control(8, b"{}".to_vec()))
+            .expect("fits the frame cap");
+        attached.connection.receive(&frame);
+        assert!(
+            matches!(
+                attached.connection.poll(),
+                Some(Incoming::StreamControl { stream: 8, .. })
+            ),
+            "stream 8 (the second pane's own) must already be open on the returned \
+             connection"
+        );
+
+        // Negative control, same connection, same shape: a stream id never named by any
+        // `PaneAttached` reply in this test (9) must still be unknown - proving the check
+        // above is real (it would not fail this way if `poll()` accepted every stream
+        // regardless of `open_stream`).
+        let unopened = steg_sdk::encode_frame(&steg_sdk::Frame::control(9, b"{}".to_vec()))
+            .expect("fits the cap");
+        attached.connection.receive(&unopened);
+        assert!(
+            matches!(
+                attached.connection.poll(),
+                Some(Incoming::UnknownStream { stream: 9, .. })
+            ),
+            "a stream id no attach reply ever carried must stay unknown - proving open_\
+             stream is only called for a pane actually attached, never blanket-opened"
         );
     }
 }

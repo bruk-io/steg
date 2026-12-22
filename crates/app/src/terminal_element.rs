@@ -203,10 +203,15 @@ pub fn terminal(
                 // (`last_bounds` is what `AppWindow::bounds_for_range` reads) and every
                 // pixel-to-cell conversion already merged from task 10, which reads
                 // `last_bounds` the same way.
+                // `a-window-to-work-in` task 03: `bounds` is now this pane's own
+                // rectangle (`crate::layout::pane_rectangles`), already inset by `pane.
+                // gap` both at the window's own edge and at every split boundary (that
+                // module's own doc) - composing `PANE_GAP.resting` here too would double
+                // it for every pane, so this composes the content padding alone.
                 let bounds = size::padded_bounds(
                     bounds,
-                    steg_ui::foundations::PANE_GAP.resting + CONTENT_PADDING_HORIZONTAL,
-                    steg_ui::foundations::PANE_GAP.resting + CONTENT_PADDING_VERTICAL,
+                    CONTENT_PADDING_HORIZONTAL,
+                    CONTENT_PADDING_VERTICAL,
                 );
                 window.handle_input(
                     &focus_handle,

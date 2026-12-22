@@ -721,6 +721,9 @@ impl AppWindow {
             // changed, so an immediate re-drive would recompute and reissue the identical
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
+            // Task 10's own groundwork: decoding only, nothing acted on yet. Task 11
+            // replaces this arm with the reconciliation this event exists to drive.
+            ClientEvent::Tree(_) => false,
             ClientEvent::Page { stream, result } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;

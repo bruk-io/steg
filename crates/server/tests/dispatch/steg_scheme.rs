@@ -219,3 +219,67 @@ fn tab_show_refuses_a_wrapped_bare_position_with_no_context_the_same_as_unwrappe
     );
     assert_eq!(wrapped.message, bare.message);
 }
+
+// --- a wrapped *old-grammar* target (second round of review on this
+// same task's pull request: the old, `/`-joined grammar is still live -
+// doc-2 section 4's form has no retirement date yet - so a caller can
+// still wrap one in `steg://local/`, and it must behave exactly as its
+// bare equivalent does, the same guarantee the tests above already
+// prove for a wrapped *new*-grammar target) -----------------------
+
+/// `resolve_pane_str`'s own `segments_exactly` (now `steg_kernel::
+/// old_grammar_has_exactly`) used to count a wrapped target's three
+/// literal `/` characters along with its own payload's: `steg://
+/// local/logs/quirky-hopper` (tab `logs`, pane `quirky-hopper`, old
+/// grammar, session omitted - exactly two segments) was misread as
+/// having far more than two, so the "is a default needed" check came
+/// back false and a synthesised session (`SessionId::from_raw(0)`) was
+/// used instead of correctly refusing - exactly the shape of defect
+/// `is_old_grammar` already fixed for the branch choice itself, one
+/// level deeper, inside the branch it chooses.
+#[test]
+fn pane_show_refuses_a_wrapped_old_grammar_target_with_no_context_the_same_as_unwrapped() {
+    let (mut tree, context, api, session, tab, pane) =
+        tree_with_no_context_and_a_non_zero_session_and_tab();
+    tree.session_mut(session)
+        .unwrap()
+        .tab_mut(tab)
+        .unwrap()
+        .set_label(Some("logs".to_string()))
+        .unwrap();
+    tree.set_pane_label(pane, Some("quirky-hopper".to_string()))
+        .unwrap();
+
+    let bare = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!("logs/quirky-hopper"))]),
+        moment(0),
+    ));
+    let wrapped = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request(
+            "pane.show",
+            vec![("target", json!("steg://local/logs/quirky-hopper"))],
+        ),
+        moment(0),
+    ));
+
+    assert_eq!(bare.code, ErrorCode::BadRequest);
+    assert_eq!(
+        bare.message,
+        "target `logs/quirky-hopper` has no session, and this connection has no session \
+         context to fall back on"
+    );
+    assert_eq!(
+        wrapped.code, bare.code,
+        "a steg://local/-wrapped *old-grammar* target must be refused exactly as its bare \
+         equivalent is"
+    );
+    assert_eq!(wrapped.message, bare.message);
+}

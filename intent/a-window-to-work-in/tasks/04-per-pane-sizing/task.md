@@ -44,7 +44,15 @@ reason tasks 25 to 27 were cut from task 03 before it. It merges first; this tas
 the same way task 03 waited for task 26.
 
 This task's own deliverable is unchanged (R5, the same "Done when" lines above): once task 28 has
-merged, `window.rs` calls `pane.declare-size` per pane, naming that pane's own target, in place of
-the `tab.declare-size` call this document's own "What to build" originally named - `size.rs`'s
-`grid_size`/`declare_if_changed` and the per-pane rectangle computation are unaffected, only which
-wire method and target each pane's own computed size is sent through.
+merged, `window.rs` calls `pane.declare-size` per pane, naming that pane's own target, **alongside
+the existing `tab.declare-size` call this document's own "What to build" originally named, not in
+place of it** - task 28's own kernel-side rule refuses a per-pane declaration for a tab with no
+size of its own yet to divide (`Error::TabHasNoSize`), so the tab-wide call stays the one thing
+that keeps a ratio basis in force for any leaf this window has not (yet) declared a size for on
+its own - a pane newly split by another client, say, before reconciliation (tasks 10/11, not built
+yet) has caught up to it. The tab-wide call's own size is the window's whole content area in
+cells (`content`'s own `grid_size`, inset by the content padding alone, the same computation this
+document's own "What to build" already had before per-pane rectangles existed) - not any one
+pane's own rectangle, and never recomputed from one. `size.rs`'s `grid_size`/`declare_if_changed`
+and the per-pane rectangle computation are unaffected; this task gains one additional wire call
+per attach/resize (the existing tab-wide one, kept) rather than losing it.

@@ -198,7 +198,11 @@ a departure from it: a drawing client is expected to still establish the tab's o
 once (the decision's own words, "a newly split pane has the ratio size until the drawing client
 declares its own," presuppose a ratio basis exists to fall back to) - what this task does not do
 is invent behaviour for the case nothing has, since neither the decision above nor doc-15 says
-what a size means before any whole exists to divide. Named here, for the owner to correct before
+what a size means before any whole exists to divide. Not load-bearing for this capability's own
+first consumer: task 04's own added paragraph keeps its existing `tab.declare-size` call
+alongside the new per-pane ones precisely so this case is never actually reached by the app - a
+script or another client that calls `pane.declare-size` with no `tab.declare-size` ever made for
+that tab first is the only way to reach it. Named here anyway, for the owner to correct before
 merging if a different answer is wanted.
 
 **`crates/server/src/connection.rs`: dispatch.** `"pane.declare-size"` joins the intercepted list
@@ -234,13 +238,13 @@ and the tab's ratio share otherwise (decided by the orchestrator on 2026-12-22, 
   local checks (`just check`, both `asdlc` checks) are the merge gate, CI is not waited on, and
   the tree is never edited while a run of this task's own is going.
 
-## Proof, through a real server (new file, `crates/server/tests/pane_declare_size.rs`, the shape
-`pane_send.rs`'s own module doc describes: its own small, self-contained handshake/call/attach
-helpers, a real pty, no double)
+## Proof
 
-Each of the six behaviours below has its own test and its own negative control that can fail -
-posted on the pull request as a failing run (the behaviour's own guard removed or inverted as a
-scratch edit) then a passing one, never only described:
+Through a real server, in a new file, `crates/server/tests/pane_declare_size.rs` - the shape
+`pane_send.rs`'s own module doc describes: its own small, self-contained handshake/call/attach
+helpers, a real pty, no double. Each of the six behaviours below has its own test and its own
+negative control that can fail - posted on the pull request as a failing run (the behaviour's own
+guard removed or inverted as a scratch edit) then a passing one, never only described:
 
 1. **Two panes, two sizes, two real resizes.** A tab split once (two panes); the declaring client
    calls `pane.declare-size` for each with a different size; `pane.show`/`pane.list` on each
@@ -281,10 +285,12 @@ scratch edit) then a passing one, never only described:
    This is the additive guarantee (`.claude/rules/sdk.md`) proven directly, not assumed: the same
    assertions an existing `tree.rs` unit test already makes for `declare_size` (`leaf_sizes_sum_
    exactly_to_the_total_on_an_uneven_ratio`-style, cited for precedent) reproduced here through
-   the real server. Control: a per-pane declaration from a *different* client left in the tree
-   from an earlier step in the same test, read by this client - shown to leak across clients,
-   proving the "whose declaration" resolution this test depends on is really being checked, not
-   assumed from the tab-only call never reaching the per-pane path at all.
+   the real server. Control: `size_changed`'s own per-pane fallback (`declared_pane_size(pane_id)
+   .unwrap_or(ratio_size)`) changed to fall back to a sentinel instead
+   (`.unwrap_or(Size::new(1, 1))`) - this old, tab-only client's own reported sizes are wrong too,
+   not only a per-pane-declaring one's, proving this test really exercises the fallback path every
+   client, old or new, depends on whenever it has not itself declared a given pane's own size -
+   not merely that the new code is never reached for a client that never calls the new method.
 
 ## Done when
 

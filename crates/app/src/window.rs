@@ -125,6 +125,17 @@ struct Attachment {
     current_pane: steg_sdk::PaneId,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
+    /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
+    /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
+    /// recorded here, unread by anything in this file yet, for the reconciliation task
+    /// (11) to decide what the window shows when it is `false` (the server refused the
+    /// subscription, or its reply did not decode - `startup::Attached::watching`'s own
+    /// doc has the two cases). This task carries no behaviour keyed on it at all.
+    #[expect(
+        dead_code,
+        reason = "task 11 is what reads this; nothing does yet, anywhere in this crate"
+    )]
+    watching: bool,
     /// The tab-wide size last actually declared (`a-window-to-work-in` task 04) - this
     /// attachment's own half of the resize coalescer [`size::declare_if_changed`] runs,
     /// parallel to each pane's own `AttachedState::declared_size`. The tab-wide call is
@@ -393,6 +404,7 @@ impl AppWindow {
             attached.shutdown_handle,
             events.clone(),
             pending_pages.clone(),
+            attached.pending_tree_events,
         );
 
         // The writer: a second, encode-only `Connection`, seeded the same way the reader's
@@ -594,6 +606,7 @@ impl AppWindow {
             current_pane: attached.current_pane,
             streams,
             panes,
+            watching: attached.watching,
             declared_tab_size: Cell::new(tab_wide_size),
         }));
         cx.notify();
@@ -721,6 +734,9 @@ impl AppWindow {
             // changed, so an immediate re-drive would recompute and reissue the identical
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
+            // Task 10's own groundwork: decoding only, nothing acted on yet. Task 11
+            // replaces this arm with the reconciliation this event exists to drive.
+            ClientEvent::Tree(_) => false,
             ClientEvent::Page { stream, result } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
@@ -3256,6 +3272,7 @@ mod end_attachment_tests {
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            Vec::new(),
         );
         let writer = Writer::new(app_side, writer_connection, events, pages);
         (server_side, app_client, writer)

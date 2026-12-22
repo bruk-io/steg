@@ -62,8 +62,14 @@ class Crate:
 
 
 def is_global(path: str) -> bool:
-    """Say whether a changed file can affect every crate."""
-    return path in GLOBAL_FILES or path.startswith(GLOBAL_FOLDERS)
+    """Say whether a changed file can affect every crate.
+
+    A workspace member's own manifest (`crates/kernel/Cargo.toml`, say), not only the root
+    one, falls back to "all" here: it is exactly the shape of change `check-packages`'s
+    per-package isolation build exists to catch (doc-16 R105/R110) - a member turning a
+    feature on that changes what a `--workspace --all-features` build unifies elsewhere.
+    """
+    return path in GLOBAL_FILES or path.startswith(GLOBAL_FOLDERS) or PurePosixPath(path).name == "Cargo.toml"
 
 
 def owner(path: str, crates: tuple[Crate, ...]) -> str | None:
@@ -89,11 +95,16 @@ def with_dependents(changed: frozenset[str], crates: tuple[Crate, ...]) -> froze
     return frozenset(affected)
 
 
+def touched_crates(changed_files: tuple[str, ...], crates: tuple[Crate, ...]) -> frozenset[str]:
+    """Name the crates a set of changed files belongs to directly, with no dependents added."""
+    return frozenset(name for path in changed_files if (name := owner(path, crates)) is not None)
+
+
 def selection(changed_files: tuple[str, ...], crates: tuple[Crate, ...]) -> str:
     """Decide what to test for a set of changed files."""
     if any(is_global(path) for path in changed_files):
         return "all"
-    touched = frozenset(name for path in changed_files if (name := owner(path, crates)) is not None)
+    touched = touched_crates(changed_files, crates)
     if not touched:
         return "none"
     return " ".join(f"-p {name}" for name in sorted(with_dependents(touched, crates)))

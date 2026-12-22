@@ -101,7 +101,7 @@ test-one package filter: zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
-    {{quiet}} "test ({{package}}, {{filter}})" -- cargo test -p {{package}} {{filter}}
+    {{quiet}} "test ({{package}}, {{filter}})" -- cargo test -p "{{package}}" "{{filter}}"
 
 # the tests for the tools in tools/
 test-tools:

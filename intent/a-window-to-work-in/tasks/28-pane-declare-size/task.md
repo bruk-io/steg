@@ -261,12 +261,15 @@ guard removed or inverted as a scratch edit) then a passing one, never only desc
    value) and show the assertion that it was never declared (e.g. that `Client::declared_panes`
    or the server's own reported source was never touched for it) now fails, proving the test
    really distinguishes "never declared" from "declared, and happens to equal the ratio."
-3. **A tab-wide re-declaration does not clobber a pane's own.** The tab's own size is declared
-   again (a `tab.declare-size` call, a window resize in miniature) after one pane already has its
-   own declared size; that pane's own reported size is unchanged, while a sibling with no
-   declaration of its own re-derives by ratio from the new tab total. Control: the per-pane
-   lookup in `size_changed` removed (falling straight through to `leaf_sizes` always) - shown to
-   make the declared pane's own size change with the tab's, which the real assertion catches.
+3. **A tab-wide re-declaration does not clobber a pane's own, in either order.** The tab's own
+   size is declared again (a `tab.declare-size` call, a window resize in miniature), once with
+   each ordering relative to the pane's own re-declaration (tab-wide then per-pane, and per-pane
+   then tab-wide - the first is `a-window-to-work-in` task 04's own stated order, the second
+   proves the guarantee does not secretly depend on it): the pane's own reported size is the
+   pane's own declared value either way, and a sibling with no declaration of its own re-derives
+   by ratio from the new tab total either way. Control: the per-pane lookup in `size_changed`
+   removed (falling straight through to `leaf_sizes` always) - shown to make the declared pane's
+   own size change with the tab's, which the real assertion catches, in both orderings.
 4. **Detaching drops the declaration; the ratio size returns.** A client with its own per-pane
    declaration detaches (`pane.detach`) from that pane (while the tab itself, and the pane, keep
    existing - a sibling or another client still views it); the next read of that pane's own size

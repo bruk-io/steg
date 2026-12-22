@@ -65,14 +65,80 @@ fn target_str(request: &Request) -> Option<&str> {
     param_str(request, "target")
 }
 
+/// The one session to act on when a request gives no target at all and
+/// this connection's own context has none either
+/// (`a-command-line-a-person-can-read` R8): (1) if the tree holds exactly
+/// one session, that one; else (2) if exactly one connected client is
+/// [`steg_sdk::ClientKind::App`] and that client's own [`Tree::
+/// sessions_viewed`] answers exactly one session (sound in M1
+/// specifically: doc-15 R87's own "the app views exactly the session each
+/// window shows"), that session; else `None` - never a guess among two or
+/// more candidates at either step (C1, C2).
+///
+/// `sessions_viewed`'s own `Result` is treated as `None` on `Err`
+/// (`Error::ClientNotFound`): unreachable in practice, since `client` is
+/// always an id this function just read out of `tree.clients()` itself,
+/// but there is no case here worth a guess over - the conservative answer
+/// ("no default") is always safe to fall back to.
+fn default_session(tree: &Tree) -> Option<SessionId> {
+    if let [only] = tree.sessions() {
+        return Some(only.id());
+    }
+
+    let mut app_clients = tree
+        .clients()
+        .iter()
+        .filter(|client| client.kind() == steg_sdk::ClientKind::App);
+    let client = app_clients.next()?;
+    if app_clients.next().is_some() {
+        return None;
+    }
+
+    match tree.sessions_viewed(client.id()) {
+        Ok(sessions) if sessions.len() == 1 => Some(sessions[0]),
+        _ => None,
+    }
+}
+
+/// One candidate per session on the server, for a refusal that could not
+/// work out a default (`a-command-line-a-person-can-read` R8/R9's own
+/// item 3): its full identifier, and a typed form - its label if it has
+/// one, its one-based position otherwise (doc-15 R10's own position
+/// order, the same `tree.sessions()` order [`tab_position`] already reads
+/// at the tab level). Built here, by hand, from [`Tree::sessions`]
+/// directly: unlike [`steg_kernel::Candidate`], nothing was looked up in
+/// the kernel to fail, so there is no kernel-side candidate list to carry
+/// forward through [`map_kernel_error`].
+fn session_candidates(tree: &Tree) -> Vec<String> {
+    tree.sessions()
+        .iter()
+        .enumerate()
+        .map(|(index, session)| {
+            let typed = session
+                .label()
+                .map(str::to_string)
+                .unwrap_or_else(|| (index + 1).to_string());
+            format!("{} ({typed})", session.id())
+        })
+        .collect()
+}
+
 /// Refused when a request gives no `target` at all, or a partial one that
 /// omits a part this connection has no default for (TASK-1.45 §1): bad
 /// usage (doc-2 section 6's status 2), not "matched nothing" - nothing was
 /// even looked up, since there was no id to look up with.
-fn missing_context(kind: &str) -> ApiError {
-    bad_request(format!(
+///
+/// Carries [`session_candidates`] (`a-command-line-a-person-can-read`
+/// R8/R9): every call site below reaches this only after [`default_session`]
+/// has already been tried and failed, so the server's own sessions are
+/// always the relevant thing to show, whichever of `"session"`/`"tab"`/
+/// `"pane"` `kind` names.
+fn missing_context(tree: &Tree, kind: &str) -> ApiError {
+    let mut error = bad_request(format!(
         "no target given, and this connection has no {kind} context to fall back on"
-    ))
+    ));
+    error.candidates = session_candidates(tree);
+    error
 }
 
 /// Refused when a request's `target` was given, but is too short for this
@@ -92,7 +158,9 @@ fn incomplete_target(part: &str, kind: &str) -> ApiError {
 }
 
 /// Resolves `request`'s `target` as a session, falling back to
-/// `context.default_session` when it is left out.
+/// `context.default_session` when it is left out - and, when that is also
+/// `None`, to [`default_session`] (`a-command-line-a-person-can-read` R8)
+/// before finally refusing.
 pub(crate) fn target_session(
     tree: &Tree,
     context: &Context,
@@ -102,12 +170,17 @@ pub(crate) fn target_session(
         Some(part) => resolve_session_str(tree, part),
         None => context
             .default_session
-            .ok_or_else(|| missing_context("session")),
+            .or_else(|| default_session(tree))
+            .ok_or_else(|| missing_context(tree, "session")),
     }
 }
 
 /// Resolves `request`'s `target` as a tab, falling back to
-/// `context.default_tab` when it is left out.
+/// `context.default_tab` when it is left out - and, when that is also
+/// `None`, to [`default_session`]'s own current tab
+/// (`a-command-line-a-person-can-read` R8: once a session is found this
+/// way, its current tab is never ambiguous, doc-15 R85, so there is no
+/// second "exactly one" attempt at this level) before finally refusing.
 pub(crate) fn target_tab(
     tree: &Tree,
     context: &Context,
@@ -115,12 +188,26 @@ pub(crate) fn target_tab(
 ) -> Result<TabId, ApiError> {
     match target_str(request) {
         Some(part) => resolve_tab_str(tree, context, part),
-        None => context.default_tab.ok_or_else(|| missing_context("tab")),
+        None => match context.default_tab {
+            Some(tab) => Ok(tab),
+            None => match default_session(tree) {
+                Some(session_id) => {
+                    let session = tree.session(session_id).expect(
+                        "default_session only ever answers a session id that exists in this tree",
+                    );
+                    Ok(session.current_tab())
+                }
+                None => Err(missing_context(tree, "tab")),
+            },
+        },
     }
 }
 
 /// Resolves `request`'s `target` as a pane, falling back to
-/// `context.default_pane` when it is left out.
+/// `context.default_pane` when it is left out - and, when that is also
+/// `None`, to [`default_session`]'s own current tab's current pane (same
+/// reason as [`target_tab`]: doc-15 R85 makes both infallible once a
+/// session is found) before finally refusing.
 pub(crate) fn target_pane(
     tree: &Tree,
     context: &Context,
@@ -128,7 +215,21 @@ pub(crate) fn target_pane(
 ) -> Result<PaneId, ApiError> {
     match target_str(request) {
         Some(part) => resolve_pane_str(tree, context, part),
-        None => context.default_pane.ok_or_else(|| missing_context("pane")),
+        None => match context.default_pane {
+            Some(pane) => Ok(pane),
+            None => match default_session(tree) {
+                Some(session_id) => {
+                    let session = tree.session(session_id).expect(
+                        "default_session only ever answers a session id that exists in this tree",
+                    );
+                    let tab = session
+                        .tab(session.current_tab())
+                        .expect("doc-15 R85: a session's own current tab always exists within it");
+                    Ok(tab.current())
+                }
+                None => Err(missing_context(tree, "pane")),
+            },
+        },
     }
 }
 
@@ -426,11 +527,14 @@ mod tests {
 
     // --- Context::none() and the missing-context refusal (TASK-1.45 §1) --
 
-    use super::{resolve_pane_str, resolve_tab_str, target_pane, target_session, target_tab};
+    use super::{
+        default_session, missing_context, resolve_pane_str, resolve_tab_str, session_candidates,
+        target_pane, target_session, target_tab,
+    };
     use crate::dispatch::Context;
     use serde_json::{Map, json};
     use steg_kernel::Tree;
-    use steg_sdk::Request;
+    use steg_sdk::{ClientKind, Request};
 
     /// A tree with one real session, tab and pane - `Tree::new`'s own
     /// deterministic ids - so a test can tell "the real one" apart from
@@ -459,9 +563,18 @@ mod tests {
         }
     }
 
+    /// Two sessions, not [`tree_with_one_of_each`]'s own one -
+    /// `a-command-line-a-person-can-read` R8 (`default_session`) now
+    /// works out a default for a target-less, no-context request against
+    /// a tree with exactly one session, so this test (about the refusal
+    /// that still happens with *no* default at all, the case R8 does not
+    /// change) needs a tree R8's own first rule does not already answer,
+    /// to still prove what it names: two sessions and no connected app
+    /// client is `default_session`'s own `None` case (C1, C2).
     #[test]
     fn a_target_less_request_from_context_none_is_bad_request_for_every_part() {
-        let (tree, _session, _tab, _pane) = tree_with_one_of_each();
+        let (mut tree, _session, _tab, _pane) = tree_with_one_of_each();
+        let _second_session = tree.new_session(None).unwrap();
         let context = Context::none();
         let request = request_with_no_target();
 
@@ -496,6 +609,145 @@ mod tests {
         assert_eq!(target_session(&tree, &context, &request), Ok(session));
         assert_eq!(target_tab(&tree, &context, &request), Ok(tab));
         assert_eq!(target_pane(&tree, &context, &request), Ok(pane));
+    }
+
+    // --- `default_session` (`a-command-line-a-person-can-read` R8) ------
+
+    /// Two sessions, each with one app client viewing exactly one pane of
+    /// it - the shared fixture every `default_session` test below starts
+    /// from, since every case but the "exactly one session" one needs at
+    /// least two to tell the two-step rule's own branches apart.
+    fn tree_with_two_sessions() -> (Tree, super::SessionId, super::PaneId, super::PaneId) {
+        let mut tree = Tree::new();
+        let first = tree.new_session(None).unwrap();
+        let first_pane = tree.session(first).unwrap().tabs()[0].panes()[0].id();
+        let second = tree.new_session(None).unwrap();
+        let second_pane = tree.session(second).unwrap().tabs()[0].panes()[0].id();
+        (tree, first, first_pane, second_pane)
+    }
+
+    #[test]
+    fn default_session_answers_the_one_session_when_the_tree_holds_exactly_one() {
+        let (tree, session, _tab, _pane) = tree_with_one_of_each();
+
+        assert_eq!(default_session(&tree), Some(session));
+    }
+
+    #[test]
+    fn default_session_answers_none_with_two_sessions_and_no_connected_app_client() {
+        let (tree, ..) = tree_with_two_sessions();
+
+        assert_eq!(default_session(&tree), None);
+    }
+
+    #[test]
+    fn default_session_answers_none_with_two_sessions_and_a_connected_client_that_is_not_an_app() {
+        let (mut tree, ..) = tree_with_two_sessions();
+        tree.connect_client(ClientKind::Cli, None);
+
+        assert_eq!(default_session(&tree), None);
+    }
+
+    #[test]
+    fn default_session_answers_the_one_session_the_one_app_client_views() {
+        let (mut tree, first, first_pane, _second_pane) = tree_with_two_sessions();
+        let client = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(client, first_pane).unwrap();
+
+        assert_eq!(default_session(&tree), Some(first));
+    }
+
+    #[test]
+    fn default_session_answers_none_when_the_one_app_client_views_zero_sessions() {
+        let (mut tree, ..) = tree_with_two_sessions();
+        tree.connect_client(ClientKind::App, None);
+
+        assert_eq!(default_session(&tree), None);
+    }
+
+    /// C2: `sessions_viewed` can answer more than one session for a
+    /// single client (doc-15 R86 sets no limit) - falls through to "no
+    /// default," never a guess at which of the two is meant.
+    #[test]
+    fn default_session_answers_none_when_the_one_app_client_views_two_sessions() {
+        let (mut tree, _first, first_pane, second_pane) = tree_with_two_sessions();
+        let client = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(client, first_pane).unwrap();
+        tree.view_pane(client, second_pane).unwrap();
+
+        assert_eq!(default_session(&tree), None);
+    }
+
+    /// C1: with two or more connected app clients, there is no second-
+    /// level default at all - never a guess at which app client's window
+    /// is the one that matters, even if both happen to view the same
+    /// single session.
+    #[test]
+    fn default_session_answers_none_when_two_app_clients_are_connected() {
+        let (mut tree, _first, first_pane, _second_pane) = tree_with_two_sessions();
+        let first_client = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(first_client, first_pane).unwrap();
+        let second_client = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(second_client, first_pane).unwrap();
+
+        assert_eq!(default_session(&tree), None);
+    }
+
+    // --- `target_session`/`target_tab`/`target_pane` reading the default
+    // end to end, not only through `default_session` itself -------------
+
+    #[test]
+    fn target_session_tab_and_pane_all_read_the_one_session_default_end_to_end() {
+        let (tree, session, tab, pane) = tree_with_one_of_each();
+        let context = Context::none();
+        let request = request_with_no_target();
+
+        assert_eq!(target_session(&tree, &context, &request), Ok(session));
+        assert_eq!(target_tab(&tree, &context, &request), Ok(tab));
+        assert_eq!(target_pane(&tree, &context, &request), Ok(pane));
+    }
+
+    #[test]
+    fn target_session_tab_and_pane_all_read_the_one_app_clients_session_end_to_end() {
+        let (mut tree, first, first_pane, _second_pane) = tree_with_two_sessions();
+        let client = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(client, first_pane).unwrap();
+        let tab = tree.session(first).unwrap().current_tab();
+        let pane = tree.session(first).unwrap().tab(tab).unwrap().current();
+        let context = Context::none();
+        let request = request_with_no_target();
+
+        assert_eq!(target_session(&tree, &context, &request), Ok(first));
+        assert_eq!(target_tab(&tree, &context, &request), Ok(tab));
+        assert_eq!(target_pane(&tree, &context, &request), Ok(pane));
+    }
+
+    // --- `missing_context`'s own candidates ------------------------------
+
+    #[test]
+    fn session_candidates_names_each_sessions_id_and_label_or_position() {
+        let mut tree = Tree::new();
+        let labelled = tree.new_session(Some("work".to_string())).unwrap();
+        let unlabelled = tree.new_session(None).unwrap();
+
+        let candidates = session_candidates(&tree);
+
+        assert_eq!(
+            candidates,
+            vec![format!("{labelled} (work)"), format!("{unlabelled} (2)"),]
+        );
+    }
+
+    #[test]
+    fn missing_context_carries_session_candidates() {
+        let mut tree = Tree::new();
+        tree.new_session(Some("work".to_string())).unwrap();
+
+        let error = missing_context(&tree, "session");
+
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(!error.candidates.is_empty());
+        assert_eq!(error.candidates, session_candidates(&tree));
     }
 
     #[test]

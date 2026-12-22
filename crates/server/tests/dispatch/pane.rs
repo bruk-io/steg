@@ -1077,3 +1077,77 @@ fn pane_show_with_a_malformed_target_and_no_context_is_the_kernels_own_invalid_t
     assert_eq!(error.code, ErrorCode::BadRequest);
     assert_eq!(error.message, "\"a::b\" is not a valid target path");
 }
+
+// --- `a-command-line-a-person-can-read` R8: a worked-out default when
+// no target is given at all, before refusing -------------------------
+
+/// The intent's own reported scenario: `steg pane list`/`steg pane show`,
+/// no target, outside any pane, against a server with exactly one
+/// session - refused today with no attempt to work one out
+/// (`missing_context`); succeeds once R8's `default_session` is wired
+/// into `target_tab`/`target_pane`, through the real `pane.list`/
+/// `pane.show` dispatch, not only through the lower-level helper.
+#[test]
+fn pane_list_with_no_target_and_no_context_succeeds_against_a_single_session_server() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+    let pane = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.list", vec![]),
+        moment(0),
+    ));
+
+    let panes = value.as_array().expect("pane.list returns an array");
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0]["id"], json!(pane.to_string()));
+}
+
+#[test]
+fn pane_show_with_no_target_and_no_context_succeeds_against_a_single_session_server() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+    let pane = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+
+    let value = ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![]),
+        moment(0),
+    ));
+
+    assert_eq!(value["id"], json!(pane.to_string()));
+}
+
+/// The matching negative case: with two sessions and no connected app
+/// client, `default_session` answers `None` too, so the same no-target
+/// request is still refused, now carrying the server's own sessions as
+/// candidates (R9's own item 3).
+#[test]
+fn pane_show_with_no_target_and_no_context_still_refuses_with_two_sessions() {
+    let (mut tree, context, api) = tree_with_no_context();
+    tree.new_session(Some("work".to_string())).unwrap();
+    tree.new_session(None).unwrap();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![]),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        "no target given, and this connection has no pane context to fall back on"
+    );
+    assert!(!error.candidates.is_empty());
+}

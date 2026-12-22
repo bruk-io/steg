@@ -46,32 +46,23 @@ the same way task 03 waited for task 26.
 This task's own deliverable is unchanged (R5, the same "Done when" lines above): once task 28 has
 merged, `window.rs` calls `pane.declare-size` per pane, naming that pane's own target, **alongside
 the existing `tab.declare-size` call this document's own "What to build" originally named, not in
-place of it** - task 28's own kernel-side rule refuses a per-pane declaration for a tab with no
-size of its own yet to divide (`Error::TabHasNoSize`), so the tab-wide call stays the one thing
-that keeps a ratio basis in force for any leaf this window has not (yet) declared a size for on
-its own - a pane newly split by another client, say, before reconciliation (tasks 10/11, not built
-yet) has caught up to it. The tab-wide call's own size is the window's whole content area in
-cells (`content`'s own `grid_size`, inset by the content padding alone, the same computation this
-document's own "What to build" already had before per-pane rectangles existed) - not any one
-pane's own rectangle, and never recomputed from one. `size.rs`'s `grid_size`/`declare_if_changed`
-and the per-pane rectangle computation are unaffected; this task gains one additional wire call
-per attach/resize (the existing tab-wide one, kept) rather than losing it.
+place of it** - a pane's own call succeeds whether or not the tab has a declared size of its own
+(task 28's own decision), but the tab-wide call is still the fallback basis for any leaf this
+window has not (yet) declared a size for on its own - a pane newly split by another client, say,
+before reconciliation (tasks 10/11, not built yet) has caught up to it. The tab-wide call's own
+size is the window's whole content area in cells (`content`'s own `grid_size`, inset by the
+content padding alone, the same computation this document's own "What to build" already had
+before per-pane rectangles existed) - not any one pane's own rectangle, and never recomputed from
+one. `size.rs`'s `grid_size`/`declare_if_changed` and the per-pane rectangle computation are
+unaffected; this task gains one additional wire call per attach/resize (the existing tab-wide one,
+kept) rather than losing it.
 
-**Order, stated so the builder never has to reason it out mid-build: the tab-wide call is sent
-first, then each pane's own, on every attach and every resize.** On attach this is load-bearing,
-not only tidy: the tab has no declared size at all yet (a freshly created session's tab, or one
-this window has not attached to before), and task 28's own `Error::TabHasNoSize` refuses a
-per-pane declaration against a tab with no basis to divide - sending any pane's own call first
-would have every one of them refused, storing nothing, on every attach. The tab-wide call must
-land first so a basis exists for the per-pane calls that follow it to succeed against at all.
-
-On an ordinary resize (the tab already has a declared size from the attach above), the order
-stops being load-bearing but stays worth keeping fixed: both calls make this same client the
-tab's latest regardless of order (declaring is activity either way, task 28's own rule), but
-`apply_size_changed_locked` (task 28's own citation) resizes every pane's own pty on *each*
-`SizeChanged` it is given, not only the last one of a batch - the same order avoids every pane
-being (harmlessly) resized to its ratio share for one instant before its own, correct call
-corrects it a moment later, rather than the reverse flicker. Keeping one order for both cases,
-rather than a different one for attach versus resize, is simpler to build and to reason about -
-stated plainly rather than left for the builder to work out from first principles, or to get
-wrong on the one case (attach) where getting it wrong means nothing is stored at all.
+**Order: the tab-wide call is sent first, then each pane's own, on every attach and every resize.**
+Not load-bearing either way now - a per-pane call never fails or stores nothing for lack of a
+tab-wide one, task 28's own point in removing that dependency - but still worth keeping fixed for
+the one reason that remains: `apply_size_changed_locked` (task 28's own citation) resizes every
+pane's own pty on *each* `SizeChanged` it is given, not only the last one of a batch, so sending
+the tab-wide call first means every pane is (harmlessly) resized to its ratio share for one
+instant before its own, correct call corrects it a moment later - never the reverse flicker, where
+a pane's own correct size is briefly overwritten by a ratio-derived one the very next call sends
+for every leaf at once.

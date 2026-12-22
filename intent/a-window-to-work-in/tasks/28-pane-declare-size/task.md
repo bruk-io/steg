@@ -44,12 +44,17 @@ can make every leaf come out right. The API gains `pane.declare-size`: the same 
 `tab.declare-size` (same parameters for the size, same per-client semantics, same validation and
 floor), with a pane as its target. In the kernel a leaf's effective size is its own declared size
 when a client has declared one, and otherwise what it is today: its share of the tab's declared
-size by ratio. `tab.declare-size` is unchanged and remains the fallback (a client that does not
-draw panes itself, such as a script, keeps working exactly as now; a newly split pane has the
-ratio size until the drawing client declares its own). A pane's declaration lives as long as the
-tab's does for that client (cleared when that client detaches or disconnects, and when the pane
-closes), and where several clients have declared, it is resolved by whatever rule the tab's sizes
-already use. It is additive: nothing shipped changes shape (`.claude/rules/sdk.md`).
+size by ratio, if the tab has one, or no size at all if it does not - exactly as every leaf
+behaves today, before any declaration. `tab.declare-size` is unchanged and remains the fallback (a
+client that does not draw panes itself, such as a script, keeps working exactly as now; a newly
+split pane has the ratio size until the drawing client declares its own). A pane's own size needs
+no whole to exist first: it is that pane's size, full stop, whether or not the tab has one of its
+own - a rule that made the order of two calls load-bearing would be a trap for every future client
+(a per-pane call that fails, or silently stores nothing, because another call has not landed yet),
+and nothing in the kernel needs the whole to honour a part. A pane's declaration lives as long as
+the tab's does for that client (cleared when that client detaches or disconnects, and when the
+pane closes), and where several clients have declared, it is resolved by whatever rule the tab's
+sizes already use. It is additive: nothing shipped changes shape (`.claude/rules/sdk.md`).
 
 **Three things checked against their sources before this was cut, as the decision asked, none of
 which collided:**
@@ -116,34 +121,117 @@ calls `client_mut.forget_pane(pane)` alongside the existing `client_mut.stop_vie
 `close_pane` "regardless of whether it cascades") calls `client.forget_pane(pane)` alongside the
 existing `client.stop_viewing(pane)`, for every client - "cleared... when the pane closes."
 
-**`crates/kernel/src/tree.rs`: the effective-size rule itself, in `size_changed`.** Today
-(`:565-573`):
+**`crates/kernel/src/tree.rs`: `SizeChanged` itself, and the effective-size rule, in
+`size_changed`.** `SizeChanged` (`:106-118`) carries a leaf's size as a bare `Size` today, which
+assumed a tab total always exists to divide - it does not, once a pane's own declaration needs
+none. Both size-carrying fields become optional: `pub size: Option<Size>` (the tab's own declared
+size, if it has one) and `pub panes: Vec<(PaneId, Option<Size>)>` (each leaf's own effective size,
+if it has one at all). `crates/server/src/runtime/input.rs::apply_size_changed_locked`'s own loop
+(`:446-452`) skips a leaf whose effective size is `None` - nothing to resize it to - instead of
+resizing every named pane unconditionally:
 
 ```rust
-fn size_changed(&self, tab: TabId, size: Size) -> SizeChanged {
-    let tab_ref = self.tab_by_id(tab).expect("caller just set this tab's size, so it exists");
+pub(super) fn apply_size_changed_locked(state: &mut State, change: &SizeChanged) {
+    for &(pane, size) in &change.panes {
+        if let (Some(handle), Some(size)) = (state.panes.get(&pane), size) {
+            let _ = handle.resize(size.columns(), size.rows());
+        }
+    }
+}
+```
+
+`size_changed` itself (today, `:565-573`) takes a `size: Size` parameter and divides it for every
+leaf unconditionally - it changes to read `Tab::size()` itself, as `Option<Size>`, and resolve
+each leaf independently:
+
+```rust
+fn size_changed(&self, tab: TabId) -> SizeChanged {
+    let tab_ref = self.tab_by_id(tab).expect("caller already confirmed this tab exists");
+    let tab_size = tab_ref.size();
+    let ratio_sizes: Vec<(PaneId, Size)> = tab_size
+        .map(|size| tab_ref.layout().leaf_sizes(size))
+        .unwrap_or_default();
+    let session = self.session_id_owning_tab(tab).expect("tab exists, so its own session does");
+    let latest = self.latest_client(session).ok().flatten();
+    let panes = tab_ref
+        .layout()
+        .leaves()
+        .into_iter()
+        .map(|pane_id| {
+            let declared = latest
+                .and_then(|client| self.client(client))
+                .and_then(|client| client.declared_pane_size(pane_id));
+            let ratio = ratio_sizes
+                .iter()
+                .find(|(id, _)| *id == pane_id)
+                .map(|(_, size)| *size);
+            (pane_id, declared.or(ratio))
+        })
+        .collect();
     SizeChanged {
         tab,
-        size,
-        panes: tab_ref.layout().leaf_sizes(size),
+        size: tab_size,
+        panes,
         viewers: self.viewers_of_tab(tab_ref),
     }
 }
 ```
 
-`panes` changes from the bare ratio division to: for each `(pane_id, ratio_size)` `leaf_sizes`
-already computes, the effective size is `latest_client`'s own `declared_pane_size(pane_id)` if the
-tab's session has a latest client and that client has declared one for this pane, otherwise
-`ratio_size` unchanged - exactly "its own declared size when a client has declared one, and
-otherwise... its share of the tab's declared size by ratio," the decision's own words. `latest`
-is found once per call (`self.session_id_owning_tab(tab)` then `self.latest_client(session)`,
-both already used elsewhere in this file for the identical purpose, `reapply_latest`'s own body)
-and reused for every leaf, not re-looked-up per pane. `tab_sizes_now` (`:587-591`) is unaffected -
-it calls `size_changed` too, so it gains the same per-pane resolution for free, with no change to
-its own body.
+Each leaf resolves on its own, exactly the decision's own words: its own declaration, else its
+ratio share if the tab has a declared size, else no size at all. `latest` is found once per call
+and reused for every leaf, not re-looked-up per pane. Every existing caller of the old two-argument
+`size_changed(tab, size)` drops the now-unused `size` it would have passed: `Tree::declare_size`'s
+own last line (`:1573-1594`, `Ok(self.size_changed(tab, size))`, the `size` it just applied via
+`set_tab_size` two lines above) becomes `Ok(self.size_changed(tab))` - the tab's own size is read
+back inside the new `size_changed` itself, not threaded through by the caller any more.
+`tab_sizes_now` (`:587-591`, `self.tab_by_id(tab)?.size()?` then `self.size_changed(tab, size)`)
+loses the parameter it no longer passes and its own early `?` on "no declared size yet" - a tab can
+now be reported on (every leaf resolving to its own declaration or `None`) even with no tab-wide
+size of its own, so `tab_sizes_now` becomes `pub fn tab_sizes_now(&self, tab: TabId) ->
+Option<SizeChanged> { self.tab_by_id(tab).map(|_| self.size_changed(tab)) }` - `None` now means
+only "no such tab," never "no declared size yet."
+
+**`crates/kernel/src/tree.rs`: `reapply_latest` resolves every viewed tab afresh, not only one
+with a tab-wide declaration of its own.** Today (`:618-656`), a tab is skipped outright
+(`let Some(size) = ... client.declared_size(tab) else { continue; }`) unless the new latest client
+has itself declared a *tab-wide* size for it - wrong now, since that same client's own *per-pane*
+declarations can still become effective the moment it becomes latest, with no tab-wide change at
+all. The tab-wide reapply stays (`set_tab_size` only when the new latest has its own tab-wide
+declaration and it differs from the tab's current one), but every viewed tab is now reported,
+unconditionally, through `self.size_changed(tab)` - its own per-leaf resolution picks up the new
+latest client's per-pane declarations regardless of whether its tab-wide one changed, or exists at
+all:
+
+```rust
+fn reapply_latest(&mut self, session: SessionId) -> Vec<SizeChanged> {
+    let Ok(Some(latest)) = self.latest_client(session) else {
+        return Vec::new();
+    };
+    let viewed_tabs: Vec<TabId> = { /* unchanged */ };
+    let mut changes = Vec::new();
+    for tab in viewed_tabs {
+        if let Some(size) = self.client(latest).and_then(|client| client.declared_size(tab)) {
+            let current = self.tab_by_id(tab).and_then(Tab::size);
+            if current != Some(size) {
+                self.set_tab_size(tab, size).expect("tab just found via this client's own viewing list exists");
+            }
+        }
+        changes.push(self.size_changed(tab));
+    }
+    changes
+}
+```
+
+Reporting every viewed tab, not only one whose tab-wide size actually changed, is a deliberate
+widening, not an oversight: a tab where nothing at all changed now reports the exact same
+`SizeChanged` it would have anyway, and `apply_size_changed_locked`'s own `handle.resize(...)`
+calls are idempotent against an unchanged size - simpler to reason about than tracking, per leaf,
+whether *this specific* recompute actually differs from the last one reported, which nothing
+before this task needed to do and this task does not need to add.
 
 **`crates/kernel/src/tree.rs`: `Tree::declare_pane_size`, the mirror of `Tree::declare_size`
-(`:1573-1594`).** A new public method:
+(`:1573-1594`), succeeding whether or not the tab has a declared size of its own.** A new public
+method:
 
 ```rust
 pub fn declare_pane_size(
@@ -161,49 +249,31 @@ pub fn declare_pane_size(
     if !viewed.contains(&session) {
         return Err(Error::ClientNotViewingPane { client, pane });
     }
-    let tab_size = self
-        .tab_by_id(tab)
-        .and_then(Tab::size)
-        .ok_or(Error::TabHasNoSize { tab })?;
 
     let tick = self.tick();
     let client_mut = self.client_mut(client).expect("checked above");
     client_mut.declare_pane_size(pane, size);
     client_mut.record_activity(session, tick);
 
-    Ok(self.size_changed(tab, tab_size))
+    Ok(self.size_changed(tab))
 }
 ```
 
-No floor check, ever, the same unconditional rule `Tree::declare_size` already follows (R100's
-last clause) - `connection.rs`'s own existing `1..=u16::MAX` range check (below) is this method's
-only bound, exactly as it is `tab.declare-size`'s today. Declaring is itself activity (R91,
-decision-6), the same as declaring a tab's size, so this client becomes the new latest in the
-session unconditionally - stated directly in the test list below, not left implicit.
+No check on the tab's own size at all - this pane's own declaration is recorded and this client
+becomes latest regardless, the same way `Tree::declare_size` already applies a tab-wide size with
+no floor check, ever (R100's last clause). No new `Error` variant is needed: every refusal this
+method can give already exists (`ClientNotFound`, `PaneNotFound`, `ClientNotViewingPane`).
+Declaring is itself activity (R91, decision-6), the same as declaring a tab's size, so this client
+becomes the new latest in the session unconditionally - stated directly in the test list below,
+not left implicit.
 
-**A decision this task settles, not left open: a pane's own size can only be declared once its
-tab already has one.** `Tree::size_changed`'s own ratio division needs a whole-tab total to divide
-at all (`Layout::leaf_sizes(total: Size)`); with none declared yet (`Tab::size()` is `None`,
-`tab_sizes_now`'s own existing doc: "true of every tab until a client declares one"), there is no
-sensible basis for any *other* leaf's own size, so this method refuses outright rather than
-declare one pane's size against an undefined whole. A new error variant,
-`Error::TabHasNoSize { tab: TabId }` (`crates/kernel/src/error.rs`, alongside
-`ClientNotViewingTab`), `Display`s as `"tab {tab} has no declared size yet - declare the tab's \
-size at least once before declaring one of its panes"`, and maps to `ErrorCode::BadRequest` in
-`crates/server/src/dispatch/kernel_error.rs::map_kernel_error` - the same bucket
-`ClientNotViewingPane`/`ClientNotViewingTab` already use, for the identical reason stated there
-("no dedicated code exists for a client acting on a pane or tab it is not attached to" - this is
-the same shape, "acting on a tab with no basis yet"). This is a reading of the decision above, not
-a departure from it: a drawing client is expected to still establish the tab's own total at least
-once (the decision's own words, "a newly split pane has the ratio size until the drawing client
-declares its own," presuppose a ratio basis exists to fall back to) - what this task does not do
-is invent behaviour for the case nothing has, since neither the decision above nor doc-15 says
-what a size means before any whole exists to divide. Not load-bearing for this capability's own
-first consumer: task 04's own added paragraph keeps its existing `tab.declare-size` call
-alongside the new per-pane ones precisely so this case is never actually reached by the app - a
-script or another client that calls `pane.declare-size` with no `tab.declare-size` ever made for
-that tab first is the only way to reach it. Named here anyway, for the owner to correct before
-merging if a different answer is wanted.
+**`crates/kernel/src/tab.rs`: `Tab::size`'s own doc comment is stale the moment this lands, and
+is corrected in the same change.** Today (`:181-195`) it reads as *the* size, in whole cells, that
+"any client has" declared; once a leaf can have its own effective size with no tab-wide one at
+all, `Tab::size` is only the ratio basis every leaf without its own declaration falls back to -
+its doc comment says so, in those words, rather than leaving a reader to find out from
+`size_changed`'s own body that "the tab's size" and "a pane's own effective size" are no longer
+the same claim.
 
 **`crates/server/src/connection.rs`: dispatch.** `"pane.declare-size"` joins the intercepted list
 next to `"tab.declare-size"` (`:805-844` is the model; this needs the same `ClientId`, for the
@@ -242,7 +312,7 @@ and the tab's ratio share otherwise (decided by the orchestrator on 2026-12-22, 
 
 Through a real server, in a new file, `crates/server/tests/pane_declare_size.rs` - the shape
 `pane_send.rs`'s own module doc describes: its own small, self-contained handshake/call/attach
-helpers, a real pty, no double. Each of the six behaviours below has its own test and its own
+helpers, a real pty, no double. Each of the seven behaviours below has its own test and its own
 negative control that can fail - posted on the pull request as a failing run (the behaviour's own
 guard removed or inverted as a scratch edit) then a passing one, never only described:
 
@@ -261,37 +331,49 @@ guard removed or inverted as a scratch edit) then a passing one, never only desc
    value) and show the assertion that it was never declared (e.g. that `Client::declared_panes`
    or the server's own reported source was never touched for it) now fails, proving the test
    really distinguishes "never declared" from "declared, and happens to equal the ratio."
-3. **A tab-wide re-declaration does not clobber a pane's own, in either order.** The tab's own
-   size is declared again (a `tab.declare-size` call, a window resize in miniature), once with
-   each ordering relative to the pane's own re-declaration (tab-wide then per-pane, and per-pane
-   then tab-wide - the first is `a-window-to-work-in` task 04's own stated order, the second
-   proves the guarantee does not secretly depend on it): the pane's own reported size is the
-   pane's own declared value either way, and a sibling with no declaration of its own re-derives
-   by ratio from the new tab total either way. Control: the per-pane lookup in `size_changed`
-   removed (falling straight through to `leaf_sizes` always) - shown to make the declared pane's
-   own size change with the tab's, which the real assertion catches, in both orderings.
-4. **Detaching drops the declaration; the ratio size returns.** A client with its own per-pane
+3. **A pane's own size needs no tab-wide size to exist.** A fresh tab, split once (two panes),
+   with no `tab.declare-size` ever called for it; the declaring client calls `pane.declare-size`
+   for one of the two panes only. That pane's own `pane.show`/`pane.list` reports its own declared
+   size, and its own real program is resized to it (the same proof shape as test 1); its
+   undeclared sibling reports no size at all - never a ratio share (there is no tab-wide size to
+   divide), never an error. Control: `Tree::declare_pane_size` scratch-edited to refuse when
+   `Tab::size()` is `None` (the refusal this task's own first draft proposed and the owner
+   overruled, restored only as this one control) - shown to make the `pane.declare-size` call
+   itself fail, storing nothing and resizing nothing, for a tab with no declared size, which the
+   real test's own assertion (the declaring pane's program *is* resized, with no tab-wide size
+   ever declared) catches directly.
+4. **A tab-wide re-declaration does not clobber a pane's own, in either order.** The tab's own
+   size is declared (a `tab.declare-size` call, a window resize in miniature) once a pane already
+   has its own declared size, in both orders relative to that pane's own declaration (tab-wide
+   then per-pane, and per-pane then tab-wide - the first is `a-window-to-work-in` task 04's own
+   stated order, the second proves the guarantee does not secretly depend on it, now that neither
+   call can refuse for lack of the other): the pane's own reported size is the pane's own declared
+   value either way, and a sibling with no declaration of its own re-derives by ratio from the new
+   tab total either way. Control: the per-pane lookup in `size_changed` removed (falling straight
+   through to the ratio share, or to nothing when the tab has none) - shown to make the declared
+   pane's own size change with the tab's, which the real assertion catches, in both orderings.
+5. **Detaching drops the declaration; the ratio size returns.** A client with its own per-pane
    declaration detaches (`pane.detach`) from that pane (while the tab itself, and the pane, keep
    existing - a sibling or another client still views it); the next read of that pane's own size
    is the ratio share again, not the stale declared one. Control: `forget_pane` not called from
    `stop_viewing` - shown to leave the stale declared size in effect after detach.
-5. **A closed pane refuses cleanly; nothing is written.** `pane.declare-size` against a pane id
+6. **A closed pane refuses cleanly; nothing is written.** `pane.declare-size` against a pane id
    that has since closed returns `NoSuchTarget` (`Error::PaneNotFound`, mapped the same way every
    other vanished target already is), and the calling client's own `declared_panes` gains no entry
    for it - checked directly, not inferred from the error alone. Control: the pane-existence check
    moved to after the client's own record is written - shown to leave a dangling entry the real
    assertion catches.
-6. **An old client, declaring only the tab, behaves byte for byte as before.** A client that never
+7. **An old client, declaring only the tab, behaves byte for byte as before.** A client that never
    calls `pane.declare-size` at all - only `tab.declare-size`, the existing call every client
    before this task already makes - sees every leaf's size exactly as `leaf_sizes`' own ratio
    division already reports today, for a tab no other client has declared a per-pane size in.
    This is the additive guarantee (`.claude/rules/sdk.md`) proven directly, not assumed: the same
    assertions an existing `tree.rs` unit test already makes for `declare_size` (`leaf_sizes_sum_
    exactly_to_the_total_on_an_uneven_ratio`-style, cited for precedent) reproduced here through
-   the real server. Control: `size_changed`'s own per-pane fallback (`declared_pane_size(pane_id)
-   .unwrap_or(ratio_size)`) changed to fall back to a sentinel instead
-   (`.unwrap_or(Size::new(1, 1))`) - this old, tab-only client's own reported sizes are wrong too,
-   not only a per-pane-declaring one's, proving this test really exercises the fallback path every
+   the real server. Control: `size_changed`'s own `declared.or(ratio)` changed to
+   `declared.or(ratio).or(Some(Size::new(1, 1)))` (a sentinel standing in for "nothing declared,
+   nothing to fall back to") - this old, tab-only client's own reported sizes are wrong too, not
+   only an undeclared sibling's, proving this test really exercises the ratio-fallback path every
    client, old or new, depends on whenever it has not itself declared a given pane's own size -
    not merely that the new code is never reached for a client that never calls the new method.
 
@@ -304,21 +386,32 @@ guard removed or inverted as a scratch edit) then a passing one, never only desc
 - `Client` carries each client's own per-pane declared sizes, mirroring its per-tab ones exactly
   (`declared_pane_size`/`declare_pane_size`/`forget_pane`), cleared on detach from that pane, on
   that pane's own close, and (for free, already true) on the client's disconnect.
-- `Tree::size_changed`'s own `panes` reads each leaf's effective size as the tab's own latest
-  client's per-pane declaration when one exists, and the ratio share otherwise - `tab_sizes_now`
-  needs no change of its own to pick this up.
-- `Tree::declare_pane_size` records a client's own size for one pane, makes that client the tab's
-  latest (the same activity rule `declare_size` already follows), and refuses
-  (`Error::TabHasNoSize`) when the tab has no declared size of its own yet to divide.
+- `SizeChanged.size` and `SizeChanged.panes`'s own element become `Option<Size>`; each leaf
+  resolves independently in `Tree::size_changed` - its own declaration, else its ratio share if
+  the tab has a declared size, else `None` - with no dependency on whether the tab itself has one.
+  `apply_size_changed_locked` skips a leaf whose resolved size is `None`. `tab_sizes_now` reports
+  a tab that exists regardless of whether it has a declared size of its own.
+- `Tree::reapply_latest` reports every tab the new latest client views, not only one whose
+  tab-wide declaration changed - a per-pane declaration from that same client can become
+  effective with no tab-wide change at all.
+- `Tree::declare_pane_size` records a client's own size for one pane and makes that client the
+  tab's latest (the same activity rule `declare_size` already follows), succeeding whether or not
+  the tab has a declared size of its own - no new `Error` variant, no refusal tied to the tab's
+  own size.
 - `pane.declare-size` is dispatched the same way `tab.declare-size` is (intercepted before
   `dispatch`, for the same `ClientId` reason), resolving its target as a pane
   (`dispatch::target_pane`), with the same `1..=u16::MAX` range check on `columns`/`rows`.
 - `docs/spec/doc-2 - Spec-CLI.md` names `pane declare-size` in both of `tab declare-size`'s own
   tables, citing this task's own decision.
-- Every one of the six behaviours above has its own test through a real server and its own
+- Every one of the seven behaviours above has its own test through a real server and its own
   negative control, posted on the pull request as a failing run then a passing one.
-- `tab.declare-size`'s own existing kernel unit tests (`tree.rs`) pass unchanged - no existing
-  assertion is edited to make this task's own change pass.
+- `tab.declare-size`'s own existing kernel unit tests (`tree.rs`) keep checking exactly the same
+  values they check today (the same sizes, the same ratio splits, the same floor behaviour) -
+  `SizeChanged.panes`'s own element type changing from `(PaneId, Size)` to `(PaneId, Option<Size>)`
+  forces every one of them to wrap its own expected value in `Some(...)`, mechanically, the same
+  edit at every call site a type change always needs; this is not "editing a test to make it pass"
+  in the sense `.claude/rules/testing.md` forbids (changing what is checked to dodge a real
+  failure) - nothing any existing test verifies is weakened, loosened or removed.
 - `just test` passes (it selects the affected crates itself; this change must select at least
   `steg-sdk`, `steg-kernel` and `steg-server`), posted on the pull request.
 - Both `asdlc` checks pass at the final commit.

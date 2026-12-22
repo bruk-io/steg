@@ -19,6 +19,7 @@ import sys
 
 from steg_tools import design_pages, workspace
 from steg_tools.affected import (
+    BaseUnresolved,
     Crate,
     changed_files,
     crates_from_metadata,
@@ -83,7 +84,11 @@ def main() -> int:
         print("UI=yes")
         print("ARCHITECTURE=yes")
         return 0
-    changed = changed_files(base)
+    try:
+        changed = changed_files(base)
+    except BaseUnresolved as error:
+        print(f"steg-check-affected: {error}", file=sys.stderr)
+        return 1
     crates = crates_from_metadata(metadata, root)
     print(crates_line(selection(changed, crates)))
     print(f"UI={'yes' if ui_runs(changed, crates) else 'no'}")

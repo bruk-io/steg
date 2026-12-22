@@ -144,11 +144,39 @@ def crates_from_metadata(metadata: dict[str, object], root: Path) -> tuple[Crate
     return tuple(found)
 
 
+class BaseUnresolved(Exception):
+    """`base` could not be resolved against `HEAD`, or the diff since the merge base could not
+    be computed - never silently read as "no merge base, so nothing changed since it": a
+    builder's own fix is almost always `git fetch origin` (or the right ref), not trusting a
+    wrong answer because a right one couldn't be found.
+    """
+
+
 def changed_files(base: str) -> tuple[str, ...]:
-    """List files changed on this branch since the base, plus uncommitted and untracked ones."""
-    merge_base = workspace.git("merge-base", base, "HEAD")
-    since = workspace.git("diff", "--name-only", f"{merge_base[0]}...HEAD") if merge_base else []
-    uncommitted = workspace.git("diff", "--name-only", "HEAD")
+    """List files changed on this branch since the base, plus uncommitted and untracked ones.
+
+    When no commit has ever been made (this repository's very first commit hasn't happened
+    yet), there is no base to diff against at all - handled explicitly, not read as "nothing
+    changed": every file already in the index (which would become that first commit) counts
+    as changed, the same as `--others` already does for a file git doesn't know about yet.
+
+    Raises:
+        BaseUnresolved: `base` doesn't resolve against `HEAD`, or the diff since the merge
+            base it found could not be computed.
+    """
+    if workspace.head_exists():
+        try:
+            merge_base = workspace.git_strict("merge-base", base, "HEAD")
+        except workspace.GitCommandFailed as error:
+            raise BaseUnresolved(f"{base!r} could not be resolved against HEAD ({error}) - try `git fetch origin`") from error
+        try:
+            since = workspace.git_strict("diff", "--name-only", f"{merge_base[0]}...HEAD")
+        except workspace.GitCommandFailed as error:
+            raise BaseUnresolved(f"the diff since the merge base with {base!r} ({merge_base[0]}) could not be computed ({error})") from error
+        uncommitted = workspace.git("diff", "--name-only", "HEAD")
+    else:
+        since = ()
+        uncommitted = workspace.git("ls-files")
     untracked = workspace.git("ls-files", "--others", "--exclude-standard")
     return tuple(sorted({PurePosixPath(p).as_posix() for p in (*since, *uncommitted, *untracked)}))
 
@@ -168,6 +196,11 @@ def main() -> int:
         print("steg-affected: cargo metadata failed, so every test runs", file=sys.stderr)
         print("all")
         return 0
-    print(selection(changed_files(base), crates_from_metadata(metadata, root)))
+    try:
+        changed = changed_files(base)
+    except BaseUnresolved as error:
+        print(f"steg-affected: {error}", file=sys.stderr)
+        return 1
+    print(selection(changed, crates_from_metadata(metadata, root)))
     return 0
 

@@ -1,9 +1,11 @@
 //! `names-for-panes-nobody-named`, step 5's own task document: the new
-//! tmux-style grammar, proven through the real `steg` binary - a
-//! CLI-level old-form regression, a handful of new-grammar rows, and the
-//! shell-safety check the task itself asks for (the spec's own Design
-//! section ran the same check by hand and recorded it as a transcript;
-//! this proves it again, through an automated test, for bash and zsh).
+//! tmux-style grammar, proven through the real `steg` binary - the
+//! CLI-level old-form refusal (task 07, R1: a `/`-joined target, once a
+//! regression this file proved still resolved, is now refused outright),
+//! a handful of new-grammar rows, and the shell-safety check the task
+//! itself asks for (the spec's own Design section ran the same check by
+//! hand and recorded it as a transcript; this proves it again, through
+//! an automated test, for bash and zsh).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -63,12 +65,13 @@ impl Drop for ServerAtSocket {
     }
 }
 
-/// A daily-driver script typed before this intent still works unchanged
-/// during the whole transition window this task opens: a `/`-joined
-/// target, built by hand from real ids the way a person's own script
-/// would, still resolves through the real binary and a real server.
+/// `names-for-panes-nobody-named` task 07 (R1): a `/`-joined target - a
+/// daily-driver script typed before this intent would have worked
+/// unchanged during the migration task's own transition window - is now
+/// refused outright, through the real binary and a real server, with
+/// the message naming what to type instead.
 #[test]
-fn an_old_slash_shaped_target_still_resolves_through_the_real_cli() {
+fn an_old_slash_shaped_target_is_now_refused_through_the_real_cli() {
     let (_socket_dir, socket) = scoped_socket_path("target-grammar-old.sock");
     let _server_guard = ServerAtSocket(socket.clone());
 
@@ -88,21 +91,20 @@ fn an_old_slash_shaped_target_still_resolves_through_the_real_cli() {
         .to_owned();
     let tab_target = format!("{session_id}/{tab_id}");
 
-    let panes = run_steg(&["pane", "list", &tab_target, "--json"], &socket);
-    let pane_id = json_array(&panes)[0]["id"]
-        .as_str()
-        .expect("the first pane has an id")
-        .to_owned();
-    let pane_target = format!("{tab_target}/{pane_id}");
-
-    let shown = run_steg(&["pane", "show", &pane_target, "--json"], &socket);
+    let attempt = run_steg(&["tab", "show", &tab_target, "--json"], &socket);
     assert_eq!(
-        shown.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&shown.stderr)
+        attempt.status.code(),
+        Some(2),
+        "a slash-joined target should be refused as bad usage; stderr: {}",
+        String::from_utf8_lossy(&attempt.stderr)
     );
-    assert_eq!(json_field(&shown, "id").as_deref(), Some(pane_id.as_str()));
+    assert_eq!(
+        String::from_utf8_lossy(&attempt.stderr),
+        format!(
+            "steg: {tab_target:?} is not a valid target: use ':' between a session and what \
+             follows it, '.' between a tab and a pane, never '/'\n"
+        )
+    );
 }
 
 /// A handful of rows of the new grammar's own partial-target table,

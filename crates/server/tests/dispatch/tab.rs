@@ -680,25 +680,33 @@ fn tab_show_resolves_a_sigil_marked_tab_behind_a_correct_explicit_session() {
     assert_eq!(value["id"], json!(logs.to_string()));
 }
 
-/// The old-form regression, at the dispatch level (the kernel's own
-/// version is in `crates/kernel/src/target.rs`).
+/// The old-form removal (`names-for-panes-nobody-named` task 07, R1),
+/// at the dispatch level (the kernel's own version is in `crates/
+/// kernel/src/target.rs`): a `/`-shaped target is now refused outright.
 #[test]
-fn tab_show_still_resolves_the_old_slash_shaped_target() {
+fn tab_show_now_refuses_the_old_slash_shaped_target() {
     let (mut tree, context, api) = fresh();
     let session = context.default_session.unwrap();
     let tab = context.default_tab.unwrap();
     let target = format!("{session}/{tab}");
 
-    let value = ok(dispatch(
+    let error = err(dispatch(
         &mut tree,
         &mut Settings::new(),
         &api,
         &context,
-        &request("tab.show", vec![("target", json!(target))]),
+        &request("tab.show", vec![("target", json!(target.clone()))]),
         moment(0),
     ));
 
-    assert_eq!(value["id"], json!(tab.to_string()));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        format!(
+            "{target:?} is not a valid target: use ':' between a session and what follows \
+             it, '.' between a tab and a pane, never '/'"
+        )
+    );
 }
 
 /// Review of `names-for-panes-nobody-named/12-target-errors-that-say-

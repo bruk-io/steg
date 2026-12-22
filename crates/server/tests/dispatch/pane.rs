@@ -928,28 +928,37 @@ fn pane_show_resolves_a_bare_pane_name_anywhere_on_the_server() {
     assert_eq!(value["id"], json!(other_pane.to_string()));
 }
 
-/// The old-form regression, at the dispatch level this time (the
-/// kernel's own version of this test is in `crates/kernel/src/
-/// target.rs`): a daily-driver script's `/`-shaped target still works
-/// unchanged during the whole transition window this task opens.
+/// The old-form removal (`names-for-panes-nobody-named` task 07, R1),
+/// at the dispatch level this time (the kernel's own version of this
+/// test is in `crates/kernel/src/target.rs`): a daily-driver script's
+/// `/`-shaped target, which used to resolve unchanged during the
+/// transition window the migration task opened, is now refused
+/// outright, with the message naming what to type instead.
 #[test]
-fn pane_show_still_resolves_the_old_slash_shaped_target() {
+fn pane_show_now_refuses_the_old_slash_shaped_target() {
     let (mut tree, context, api) = fresh();
     let session = context.default_session.unwrap();
     let tab = context.default_tab.unwrap();
     let pane = context.default_pane.unwrap();
     let target = format!("{session}/{tab}/{pane}");
 
-    let value = ok(dispatch(
+    let error = err(dispatch(
         &mut tree,
         &mut Settings::new(),
         &api,
         &context,
-        &request("pane.show", vec![("target", json!(target))]),
+        &request("pane.show", vec![("target", json!(target.clone()))]),
         moment(0),
     ));
 
-    assert_eq!(value["id"], json!(pane.to_string()));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        format!(
+            "{target:?} is not a valid target: use ':' between a session and what follows \
+             it, '.' between a tab and a pane, never '/'"
+        )
+    );
 }
 
 // --- a connection with no context at all (review of this task's own

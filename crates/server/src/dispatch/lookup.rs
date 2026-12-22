@@ -6,10 +6,7 @@
 //! `use super::{...}` import is unchanged.
 
 use serde_json::Value;
-use steg_kernel::{
-    Pane, Session, Tab, Tree, is_old_grammar, looks_like_a_full_identifier, looks_like_a_position,
-    old_grammar_has_exactly, strip_local_scheme,
-};
+use steg_kernel::{Pane, Session, Tab, Tree, looks_like_a_full_identifier, looks_like_a_position};
 use steg_sdk::{ApiError, PaneId, Request, SessionId, TabId};
 
 use super::{Context, bad_request, map_kernel_error};
@@ -292,11 +289,7 @@ fn incomplete_target(tree: &Tree, part: &str, kind: &str) -> ApiError {
         // has at least one tab and every tab at least one pane, so a
         // position typed by the caller always exists under whatever
         // prefix `live_prefix` picks, regardless of which real session
-        // or tab that happens to be. [`steg_kernel::looks_like_a_
-        // position`] only ever answers `true` for a string of nothing
-        // but ASCII digits, which can never contain `/` - an
-        // old-grammar part never takes this branch, so there is no
-        // separate check needed to keep the two grammars from mixing.
+        // or tab that happens to be.
         match live_prefix(tree, kind) {
             Some(prefix) => {
                 let full = match kind {
@@ -308,7 +301,8 @@ fn incomplete_target(tree: &Tree, part: &str, kind: &str) -> ApiError {
             None => GENERIC_SUGGESTION.to_string(),
         }
     } else {
-        // A name, or an old-grammar path (`contains('/')`): neither is
+        // A name (never a `/`-containing part: the kernel refuses that
+        // outright, R1, before this function is ever reached) is not
         // guaranteed to exist under a prefix built from some other part
         // of the tree - `live_prefix` only ever picks the *first*
         // session/tab, which need not be the one the caller's own typed
@@ -610,78 +604,33 @@ fn map_new_grammar_error(tree: &Tree, error: steg_kernel::Error) -> ApiError {
     }
 }
 
-/// Resolves a tab from a target path given as a bare string: the old
-/// `/`-path grammar's own shape for a target [`is_old_grammar`] says is
-/// one ([`old_grammar_has_exactly`]), or the new grammar's own
-/// otherwise - [`Tree::resolve_tab_path_new`] is given the connection's
+/// Resolves a tab from a target path given as a bare string, through
+/// the kernel's one parser (`names-for-panes-nobody-named` R1, R2;
+/// task 07 deleted the old, `/`-path grammar's own branch here
+/// outright). [`Tree::resolve_tab_path_new`] is given the connection's
 /// own `default_session` exactly as it is (`None` when the connection
-/// has none), and decides for itself whether it is needed.
-///
-/// `is_old_grammar`/`old_grammar_has_exactly`, never this function's own
-/// `contains('/')` or a segment count of its own on `part` (review of
-/// task 10's own pull request, both rounds): the kernel strips a
-/// `steg://local/` wrapper (R8) before deciding either question, so a
-/// wrapped target - three literal `/` characters, the scheme itself -
-/// is correctly read as whichever grammar its own, unwrapped payload
-/// actually is, and counted by that same payload's own segments, not
-/// the wrapper's. The old grammar is still live (doc-2 section 4's form
-/// has no retirement date yet), so a wrapped old-grammar target is a
-/// real case, not a hypothetical one. `incomplete_target` is given the
-/// stripped text too (`strip_local_scheme`), so its own message reads
-/// identically whether the connection sent the bare form or the wrapped
-/// one.
+/// has none), and decides for itself whether it is needed, and whether
+/// `part` is even well-formed at all (a `/`-containing part is refused
+/// there, not checked here - the kernel is the only place that knows a
+/// target's grammar).
 pub(crate) fn resolve_tab_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<TabId, ApiError> {
-    if is_old_grammar(part) {
-        let default_session = if old_grammar_has_exactly(part, 1) {
-            context
-                .default_session
-                .ok_or_else(|| incomplete_target(tree, strip_local_scheme(part), "session"))?
-        } else {
-            context.default_session.unwrap_or(SessionId::from_raw(0))
-        };
-        tree.resolve_tab_path(part, default_session)
-            .map_err(map_kernel_error)
-    } else {
-        tree.resolve_tab_path_new(part, context.default_session)
-            .map_err(|error| map_new_grammar_error(tree, error))
-    }
+    tree.resolve_tab_path_new(part, context.default_session)
+        .map_err(|error| map_new_grammar_error(tree, error))
 }
 
 /// Resolves a pane from a target path given as a bare string - the pane
-/// equivalent of [`resolve_tab_str`], same reasons for
-/// [`is_old_grammar`], [`old_grammar_has_exactly`] and
-/// `incomplete_target`'s own stripped text.
+/// equivalent of [`resolve_tab_str`], same reasons.
 pub(crate) fn resolve_pane_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<PaneId, ApiError> {
-    if is_old_grammar(part) {
-        let default_session =
-            if old_grammar_has_exactly(part, 1) || old_grammar_has_exactly(part, 2) {
-                context
-                    .default_session
-                    .ok_or_else(|| incomplete_target(tree, strip_local_scheme(part), "session"))?
-            } else {
-                context.default_session.unwrap_or(SessionId::from_raw(0))
-            };
-        let default_tab = if old_grammar_has_exactly(part, 1) {
-            context
-                .default_tab
-                .ok_or_else(|| incomplete_target(tree, strip_local_scheme(part), "tab"))?
-        } else {
-            context.default_tab.unwrap_or(TabId::from_raw(0))
-        };
-        tree.resolve_pane_path(part, default_session, default_tab)
-            .map_err(map_kernel_error)
-    } else {
-        tree.resolve_pane_path_new(part, context.default_session, context.default_tab)
-            .map_err(|error| map_new_grammar_error(tree, error))
-    }
+    tree.resolve_pane_path_new(part, context.default_session, context.default_tab)
+        .map_err(|error| map_new_grammar_error(tree, error))
 }
 
 /// The session that holds this tab, found by searching every session's
@@ -1414,13 +1363,16 @@ mod tests {
         assert_eq!(param_u64(&request, "offset"), Some(42));
     }
 
-    // --- the new grammar's own old-vs-new split (decision 5(b)) ---------
+    // --- the new grammar's own partial and fully explicit targets,
+    // through `resolve_tab_str`/`resolve_pane_str` (decision 5(b); the
+    // old grammar this section once also covered a branch for was
+    // removed outright by `names-for-panes-nobody-named` task 07, R1) ---
 
     /// A new-grammar partial tab target (a bare tab id, no `:` at all)
-    /// from a connection with no session context: refused the same way
-    /// as the old grammar's own equivalent above - `tab_target_supplies_
-    /// session` answers `false` for a bare part, so `incomplete_target`
-    /// fires, never `missing_context`'s "no target at all" text.
+    /// from a connection with no session context is refused:
+    /// `tab_target_supplies_session` answers `false` for a bare part, so
+    /// `incomplete_target` fires, never `missing_context`'s "no target
+    /// at all" text.
     #[test]
     fn a_partial_new_grammar_tab_target_omitting_the_session_part_is_bad_request() {
         let (tree, _session, tab, _pane) = tree_with_one_of_each();
@@ -1438,9 +1390,8 @@ mod tests {
 
     /// A fully explicit new-grammar pane target (`session:tab.pane`, with
     /// `:`/`.` rather than `/`) resolves from a `Context::none()`
-    /// connection just as the old grammar's own fully explicit path does
-    /// above - confirming `resolve_pane_str`'s new-grammar branch reaches
-    /// the kernel's new parser at all, not only the old one.
+    /// connection - confirming `resolve_pane_str` reaches the kernel's
+    /// parser at all, through this function's own entry point.
     #[test]
     fn a_fully_explicit_new_grammar_pane_target_resolves_from_context_none() {
         let (tree, session, tab, pane) = tree_with_one_of_each();

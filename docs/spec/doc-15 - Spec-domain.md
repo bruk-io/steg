@@ -51,9 +51,11 @@ server
   and vertical splits.
 - R9 (M1). Panes can be split, closed, focused by direction, resized, swapped, moved to
   another tab, and zoomed to fill the tab and back.
-- R10 (M1). Sessions, tabs, and panes can carry labels. Each is addressable by full ID,
-  label, position, or an ID suffix of four or more characters. An ambiguous target is an
-  error, never a guess.
+- R10 (M1). Sessions, tabs, and panes can carry labels. Each is addressable by full ID
+  (optionally marked with a leading `@`, which resolves it without regard to scope), by a
+  label or a pane's generated name, or by position - position only when the whole part is
+  ASCII digits and fewer than eight characters long. An ambiguous target is an error, never
+  a guess.
 - R128 (M1). A pane with no person-given label carries a generated name instead: two
   lowercase words, minted once when the pane is created. It is never reminted for that
   pane's life, and it is unique, at the moment it is minted, among every pane's label and

@@ -1,22 +1,30 @@
-//! Reproduces the defect the orchestrator found reviewing task
+//! Reproduced the defect the orchestrator found reviewing task
 //! `names-for-panes-nobody-named/10-steg-local-scheme`'s own pull
 //! request: `crates/server/src/dispatch/lookup.rs`'s `resolve_tab_str`
-//! and `resolve_pane_str` decide a target's grammar by looking for `/`
-//! in the *raw*, unstripped string - so a `steg://local/`-wrapped target
-//! (three literal `/` characters, the scheme itself) always takes their
-//! old-grammar arm, which synthesises a default session/tab from
-//! `.unwrap_or(SessionId::from_raw(0))`/`.unwrap_or(TabId::from_raw(0))`
-//! instead of passing the connection's real, possibly-`None` context
-//! through to the kernel. R8's own words ("accepted ... wherever a
-//! target is") mean a wrapped target must behave exactly as its bare
-//! equivalent does - this file proves it does not, for a connection
-//! with no session/tab context at all, where the divergence is
-//! reachable (every *scoped* or *sigil-marked* form is unaffected: an
-//! explicit part, or a scope-free sigil, never consults the default at
-//! all, so the bug never has anything to bite).
+//! and `resolve_pane_str` used to decide a target's grammar by looking
+//! for `/` in the *raw*, unstripped string - so a `steg://local/`-
+//! wrapped target (three literal `/` characters, the scheme itself)
+//! always took their old-grammar arm, which synthesised a default
+//! session/tab from `.unwrap_or(SessionId::from_raw(0))`/
+//! `.unwrap_or(TabId::from_raw(0))` instead of passing the connection's
+//! real, possibly-`None` context through to the kernel. R8's own words
+//! ("accepted ... wherever a target is") mean a wrapped target must
+//! behave exactly as its bare equivalent does - this file proved it did
+//! not, for a connection with no session/tab context at all, where the
+//! divergence was reachable (every *scoped* or *sigil-marked* form was
+//! unaffected: an explicit part, or a scope-free sigil, never consulted
+//! the default at all, so the bug never had anything to bite).
+//!
+//! `names-for-panes-nobody-named` task 07 removed the old grammar and
+//! both functions' own branch choice outright (R1): `resolve_tab_str`/
+//! `resolve_pane_str` now only ever call the kernel's one new-grammar
+//! parser, so there is no longer a second arm for a wrapped target to
+//! mistakenly take - the tests below now prove a wrapped target behaves
+//! exactly as its bare equivalent does for the cases this file always
+//! covered, with no branch left to diverge.
 //!
 //! `connection.rs::parse_target_pane_id`'s own fifth entry point (the
-//! `pane.detach` cleanup fallback) has the same root cause but needs a
+//! `pane.detach` cleanup fallback) has the same history but needs a
 //! real connection's own `pane_streams`, which this binary's lightweight
 //! `dispatch()` harness does not model - that one is
 //! `pane_detach_steg_scheme_target.rs`, a real-socket test beside
@@ -34,11 +42,13 @@ use crate::fixtures::{err, moment, ok, request};
 /// `new_session` call mints its own id, its first tab's, and that tab's
 /// first pane's, in one call), so the *real* session and tab under test
 /// below are never `SessionId::from_raw(0)` or `TabId::from_raw(0)` -
-/// the exact ids `resolve_tab_str`/`resolve_pane_str`'s own buggy
-/// default synthesises. Without the decoy, the real session here would
+/// the exact ids the now-removed old-grammar arm's own buggy default
+/// used to synthesise. Without the decoy, the real session here would
 /// itself mint as id `0` (`Tree::new`'s first call ever), which would
-/// make the bug's wrong synthesised default *accidentally* resolve to
-/// the right session and mask this file's own divergence.
+/// have made the bug's wrong synthesised default *accidentally* resolve
+/// to the right session and mask this file's own divergence - kept even
+/// though the arm it was built to defeat is gone, since it costs
+/// nothing and these tests still exercise the same cases.
 fn tree_with_no_context_and_a_non_zero_session_and_tab() -> (
     Tree,
     Context,
@@ -232,25 +242,22 @@ fn tab_show_refuses_a_wrapped_bare_position_with_no_context_the_same_as_unwrappe
     assert_eq!(wrapped.message, bare.message);
 }
 
-// --- a wrapped *old-grammar* target (second round of review on this
-// same task's pull request: the old, `/`-joined grammar is still live -
-// doc-2 section 4's form has no retirement date yet - so a caller can
-// still wrap one in `steg://local/`, and it must behave exactly as its
-// bare equivalent does, the same guarantee the tests above already
-// prove for a wrapped *new*-grammar target) -----------------------
+// --- a wrapped target that still contains `/` (second round of review
+// on this task's own pull request, for the old, `/`-joined grammar that
+// still existed then: a wrapped one had to behave exactly as its bare
+// equivalent did, the same guarantee the tests above already prove for
+// a wrapped *new*-grammar target - `names-for-panes-nobody-named` task
+// 07 removed that grammar outright (R1), so the guarantee below is now
+// that a wrapped `/`-containing target is refused exactly as its bare
+// equivalent is, not rescued by the scheme) -----------------------
 
-/// `resolve_pane_str`'s own `segments_exactly` (now `steg_kernel::
-/// old_grammar_has_exactly`) used to count a wrapped target's three
-/// literal `/` characters along with its own payload's: `steg://
-/// local/logs/quirky-hopper` (tab `logs`, pane `quirky-hopper`, old
-/// grammar, session omitted - exactly two segments) was misread as
-/// having far more than two, so the "is a default needed" check came
-/// back false and a synthesised session (`SessionId::from_raw(0)`) was
-/// used instead of correctly refusing - exactly the shape of defect
-/// `is_old_grammar` already fixed for the branch choice itself, one
-/// level deeper, inside the branch it chooses.
+/// `strip_local_scheme` strips the wrapper, then the unwrapped payload -
+/// still `/`-containing - is refused the ordinary way (R1,
+/// `names-for-panes-nobody-named` task 07): a wrapped `/`-containing
+/// target must be refused exactly the same way its bare equivalent is,
+/// not rescued by the scheme.
 #[test]
-fn pane_show_refuses_a_wrapped_old_grammar_target_with_no_context_the_same_as_unwrapped() {
+fn pane_show_refuses_a_wrapped_slash_containing_target_the_same_as_unwrapped() {
     let (mut tree, context, api, session, tab, pane) =
         tree_with_no_context_and_a_non_zero_session_and_tab();
     tree.session_mut(session)
@@ -283,20 +290,15 @@ fn pane_show_refuses_a_wrapped_old_grammar_target_with_no_context_the_same_as_un
     ));
 
     assert_eq!(bare.code, ErrorCode::BadRequest);
-    // No specific example: an old-grammar part (`contains('/')`) never
-    // gets a new-grammar-prefixed completion - the two grammars would
-    // mix into a string neither parses correctly - so the message stays
-    // generic.
     assert_eq!(
         bare.message,
-        "target `logs/quirky-hopper` has no session, and this connection has no session \
-         context to fall back on: give an explicit session:tab prefix, or run this from \
-         inside a tab"
+        "\"logs/quirky-hopper\" is not a valid target: use ':' between a session and what \
+         follows it, '.' between a tab and a pane, never '/'"
     );
     assert_eq!(
         wrapped.code, bare.code,
-        "a steg://local/-wrapped *old-grammar* target must be refused exactly as its bare \
-         equivalent is"
+        "a steg://local/-wrapped slash-containing target must be refused exactly as its \
+         bare equivalent is"
     );
     assert_eq!(wrapped.message, bare.message);
 }

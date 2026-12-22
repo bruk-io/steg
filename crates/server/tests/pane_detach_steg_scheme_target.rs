@@ -1,4 +1,4 @@
-//! Reproduces the defect the orchestrator found reviewing task
+//! Reproduced the defect the orchestrator found reviewing task
 //! `names-for-panes-nobody-named/10-steg-local-scheme`'s own pull
 //! request, in its own file per the testing skill's bug procedure
 //! (`.claude/skills/testing/SKILL.md`, "Bugs"), not folded into
@@ -8,18 +8,17 @@
 //! `crates/server/src/connection.rs::parse_target_pane_id` is
 //! `pane.detach`'s own fallback for a pane that has already closed (see
 //! `pane_detach_new_grammar_target.rs`'s own doc comment for the full
-//! shape of why it exists). It decides which grammar to read the raw
-//! target string as by checking that string's own, *unstripped*
-//! characters for `/` - so a `steg://local/`-wrapped target (three
-//! literal `/` characters, the scheme itself) is always read as the
-//! *old* grammar there, taking its `target.rsplit('/').next()` branch
-//! instead of `steg_kernel::pane_part_new`. For a fully-scoped
-//! `steg://local/<session>:<tab>.<pane>` target, that yields the whole
-//! `<session>:<tab>.<pane>` string (there is no `/` inside the scheme's
-//! own payload to split on), which is not a bare hex `PaneId`, so the
-//! fallback finds nothing and the original tree error (the pane no
-//! longer exists) reaches the client instead: this connection's own
-//! `pane_streams` bookkeeping for that stream is never released.
+//! shape of why it exists). The defect was in how it used to decide
+//! which grammar to read the raw target string as, by checking that
+//! string's own, *unstripped* characters for `/` - so a `steg://local/`-
+//! wrapped target (three literal `/` characters, the scheme itself) was
+//! always read as the old, `/`-joined grammar there, instead of
+//! `steg_kernel::pane_part_new`, and so never actually resolved a
+//! wrapped target correctly. `names-for-panes-nobody-named` task 07
+//! removed that old grammar and its branch here outright (R1): this
+//! function now only ever calls `pane_part_new`, which strips the
+//! `steg://local/` wrapper itself (R8), so this file now proves the
+//! fix holds with that one path, not a choice between two.
 //!
 //! This file is otherwise `pane_detach_new_grammar_target.rs` unchanged
 //! (same server, same real socket, same real program) - the one

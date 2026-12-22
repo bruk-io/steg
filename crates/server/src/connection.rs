@@ -559,21 +559,16 @@ struct ConnectionState<'a> {
 /// changes, and this connection's own `pane_streams` is keyed by that
 /// same id regardless of whether the tree still agrees the pane exists.
 ///
-/// Picks between the two grammars by calling [`steg_kernel::
-/// is_old_grammar`] (review of task 10's own pull request - was
-/// `target.contains('/')` here directly, which read a `steg://local/`-
-/// wrapped target, three literal `/` characters, as always the old
-/// grammar, so this fallback never worked for one) rather than
-/// hand-rolling a second check here: the old grammar's own one-line
-/// split for a `/`-joined target, or [`steg_kernel::pane_part_new`] for
-/// a `:`/`.`-joined one - [`pane_part_new`] strips a `steg://local/`
-/// wrapper itself (R8), so the caller strips nothing. This is also what
-/// `names-for-panes-nobody-named` task 13 fixed, for the `:`/`.`-joined
-/// case itself: the old split found nothing at all on a target with no
-/// `/` in it, so this fallback never actually worked for any new-grammar
-/// target before that task - an unmarked chain, a marked id, or a bare
-/// name. Either way, one leading `@` is stripped from the resulting
-/// pane part if present.
+/// Reads the pane part off `target` with [`steg_kernel::pane_part_new`]
+/// (`names-for-panes-nobody-named` task 07 removed the old, `/`-joined
+/// grammar's own branch here - the kernel is the only place that knows
+/// a target's grammar, so this never hand-rolls a second check of its
+/// own on the raw text). [`pane_part_new`] strips a `steg://local/`
+/// wrapper itself (R8), so the caller strips nothing, and refuses a
+/// `/`-containing target the same way the tree itself now does (R1) -
+/// this fallback is never reached for one that the tree would not also
+/// have refused. One leading `@` is stripped from the resulting pane
+/// part if present.
 ///
 /// The stripped `@` itself, or [`steg_kernel::looks_like_a_full_identifier`]
 /// on what is left otherwise, gates the final parse (review of task 13):
@@ -606,11 +601,7 @@ struct ConnectionState<'a> {
 fn parse_target_pane_id(context: &Context, request: &Request) -> Option<PaneId> {
     match param_str(request, "target") {
         Some(target) => {
-            let pane_part = if steg_kernel::is_old_grammar(target) {
-                target.rsplit('/').next()?
-            } else {
-                steg_kernel::pane_part_new(target).ok()?
-            };
+            let pane_part = steg_kernel::pane_part_new(target).ok()?;
             let marked = pane_part.starts_with('@');
             let bare = pane_part.strip_prefix('@').unwrap_or(pane_part);
             if !marked && !steg_kernel::looks_like_a_full_identifier(bare) {

@@ -54,120 +54,21 @@ enum Resolution<Id> {
     Ambiguous(Vec<Candidate>),
 }
 
-/// Matches one part of a target against a list of candidates, in the
-/// order doc-15 R10 fixes: a full identifier, then a label (ignoring
-/// case), then a one-based position, then an identifier suffix of four or
-/// more characters — stopping at the first kind that matches.
-///
-/// "Stopping at the first kind that matches" means the first kind that
-/// yields one *or more* candidates, not the first kind that yields
-/// exactly one: R10 also says "An ambiguous target is an error, never a
-/// guess", so a kind with more than one match stops the search as
-/// ambiguous rather than falling through to a later kind in search of a
-/// single answer.
-///
-/// Identifiers are matched case-sensitively, both as a full identifier and
-/// as a suffix: the spec grants case-insensitivity only to labels (R10;
-/// doc-2 section 4). A label is folded through [`crate::label::
-/// eq_ignoring_case`], the one comparison `Tree::set_pane_label`'s own
-/// uniqueness check (R7) also calls, so the two cannot drift apart.
-///
-/// `_old`: this is the `/`-path grammar's own matcher (doc-2 section 4 as
-/// it reads before `names-for-panes-nobody-named`), kept textually intact
-/// so a target containing `/` keeps resolving exactly as it does today
-/// while the new, `:`/`.`-separated grammar (`resolve_new`, below) is
-/// built beside it. Deleted outright, not edited, once nothing in the
-/// repository emits `/` any more (a later task in that same intent).
-fn resolve_old<'a, T: 'a, Id>(
-    part: &str,
-    items: impl IntoIterator<Item = &'a T>,
-    id_of: impl Fn(&T) -> Id,
-    label_of: impl Fn(&T) -> Option<&str>,
-) -> Resolution<Id>
-where
-    Id: std::fmt::Display,
-{
-    let items: Vec<&T> = items.into_iter().collect();
-    // `matched` is a slice of `&T`, so `.iter()` yields `&&T`; `id_of` and
-    // `label_of` both take `&T`, so each call derefs once.
-    let candidates_of = |matched: &[&T]| -> Vec<Candidate> {
-        matched
-            .iter()
-            .map(|item| Candidate {
-                id: id_of(*item).to_string(),
-                label: label_of(*item).map(str::to_string),
-            })
-            .collect()
-    };
-
-    // Kind 1: a full identifier.
-    let by_id: Vec<&T> = items
-        .iter()
-        .copied()
-        .filter(|item| id_of(item).to_string() == part)
-        .collect();
-    match by_id.len() {
-        0 => {}
-        1 => return Resolution::Found(id_of(by_id[0])),
-        _ => return Resolution::Ambiguous(candidates_of(&by_id)),
-    }
-
-    // Kind 2: a label, ignoring case.
-    let by_label: Vec<&T> = items
-        .iter()
-        .copied()
-        .filter(|item| {
-            label_of(item).is_some_and(|label| crate::label::eq_ignoring_case(label, part))
-        })
-        .collect();
-    match by_label.len() {
-        0 => {}
-        1 => return Resolution::Found(id_of(by_label[0])),
-        _ => return Resolution::Ambiguous(candidates_of(&by_label)),
-    }
-
-    // Kind 3: a one-based position, in `items`' own order. For a session
-    // this is `Tree::sessions()`'s order and for a tab `Session::tabs()`'s
-    // (both already ordered, R8); for a pane this is `Tab::panes()`'s
-    // order, which R112 fixes as the layout tree's leaves left to right, a
-    // split's first child before its second.
-    if let Ok(position) = part.parse::<usize>()
-        && position >= 1
-        && let Some(item) = items.get(position - 1)
-    {
-        return Resolution::Found(id_of(item));
-    }
-
-    // Kind 4: an identifier suffix of four or more characters.
-    if part.len() >= 4 {
-        let by_suffix: Vec<&T> = items
-            .iter()
-            .copied()
-            .filter(|item| id_of(item).to_string().ends_with(part))
-            .collect();
-        match by_suffix.len() {
-            0 => {}
-            1 => return Resolution::Found(id_of(by_suffix[0])),
-            _ => return Resolution::Ambiguous(candidates_of(&by_suffix)),
-        }
-    }
-
-    Resolution::NotFound(candidates_of(&items))
-}
-
 /// Matches one part of a target against a list of candidates, the
 /// tmux-style grammar's own order (`names-for-panes-nobody-named` R2):
 /// a full identifier, then a name (a label, or - wherever the candidates
-/// are panes - a pane's generated name, through `name_of` rather than
-/// [`resolve_old`]'s own `label_of`) ignoring case, then a one-based
+/// are panes - a pane's generated name) ignoring case, then a one-based
 /// position - tried only when the whole part is ASCII digits *and* fewer
 /// than eight characters long. There is no fourth kind: an identifier
 /// suffix is not tried at all.
 ///
-/// Built fresh, not copied from [`resolve_old`] - kind 1 and kind 2 keep
-/// the same matching logic (so an id or a name that resolves today still
-/// does), but kind 3's guard is new and kind 4 is simply absent rather
-/// than removed after the fact. The guard is this requirement's own
+/// Built fresh, not copied from the old `/`-path grammar's own matcher
+/// (`names-for-panes-nobody-named` task 07 deleted that one outright) -
+/// kind 1 and kind 2 keep the same matching logic (so an id or a name
+/// that resolves today still does), but kind 3's guard is new and kind
+/// 4 (that grammar's own identifier-suffix kind) is simply absent
+/// rather than removed after the fact. The guard is this requirement's
+/// own
 /// point: `steg_sdk::ids`'s `format_raw` pads every identifier to at
 /// least eight hex digits, so a fresh server's first ten things mint as
 /// `"00000000"` through `"00000009"` - eight characters, every one a
@@ -230,7 +131,8 @@ where
     // whole part is under eight characters (R2's own guard, built in from
     // the start). `usize::from_str` already refuses anything that is not
     // plain ASCII digits (no sign, no whitespace), so the length check
-    // alone is the only addition this kind needs over `resolve_old`'s own.
+    // alone is the only addition this kind needs over an ordinary
+    // position match.
     if part.len() < 8
         && let Ok(position) = part.parse::<usize>()
         && position >= 1
@@ -257,24 +159,6 @@ fn to_result<Id>(part: &str, resolution: Resolution<Id>) -> Result<Id, Error> {
     }
 }
 
-/// Splits a target path on `/`, rejecting anything that cannot be a valid
-/// path of up to `max` parts: more than `max`, or an empty part (`"a//b"`,
-/// `"/a"`, `"a/"`, `""`) — bad usage (doc-2 section 6's status 2), never
-/// "matched nothing" (status 3), because an empty part can never come
-/// from a real id, label, position or suffix. `str::split` always yields
-/// at least one part, even on `""` (which splits to `[""]`), so there is
-/// no "no parts at all" case to check separately from the empty-part one.
-///
-/// `_old`: the `/`-path grammar's own splitting, kept beside
-/// [`resolve_old`] for the same reason.
-fn split_path_old(path: &str, max: usize) -> Result<Vec<&str>, Error> {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() > max || parts.iter().any(|part| part.is_empty()) {
-        return Err(Error::InvalidTargetPath(path.to_string()));
-    }
-    Ok(parts)
-}
-
 /// Strips a `steg://local/` scheme wrapper from a whole target string, if
 /// present (`names-for-panes-nobody-named` R8) - called first, before
 /// anything else, in each of the four public entry points below that a
@@ -283,62 +167,54 @@ fn split_path_old(path: &str, max: usize) -> Result<Vec<&str>, Error> {
 /// [`Tree::resolve_tab_path`], [`Tree::resolve_pane_path`]), so
 /// `steg://local/@1a2b` and `@1a2b` are the same input past this point.
 ///
-/// Placed ahead of each entry point's own old-vs-new-grammar dispatch
-/// (the `contains('/')` check), not inside the new-grammar side of it: the
-/// scheme's own text is three `/` characters wide, so a wrapped target
-/// would otherwise be misread as the old, `/`-joined grammar before ever
-/// reaching the dispatch that is supposed to tell the two apart. This is
-/// still correctly described as acting only on the new-grammar branch (R8's
-/// own words: a `steg://`-wrapped target is never old-grammar) in effect,
-/// not in placement: no real old-grammar target can start with this exact,
-/// reserved prefix (`split_path_old` refuses an empty segment, and
-/// `label::validate` bans `:` in a label, so nothing a label-bearing old
-/// target could legitimately be starts with `steg:`), so stripping it
-/// unconditionally, first, is a true no-op for every existing target and
-/// changes nothing about how any of them resolve.
+/// Placed ahead of each entry point's own `/`-refusal (`names-for-panes-
+/// nobody-named` task 07, R1), not after it: the scheme's own text is
+/// three `/` characters wide, so a wrapped target would otherwise be
+/// refused as containing `/` before ever reaching the grammar it
+/// actually wraps - R8's own words are explicit that the scheme is not
+/// the slash form ("a `steg://`-wrapped target is never [the slash
+/// form's own grammar]"), so stripping it unconditionally, first, is
+/// what makes that true in code, not merely in the spec's own words.
 ///
 /// A target with no such prefix is returned unchanged. A malformed scheme
 /// (`steg://other-host/...`, `steg:/local/...`) does not match this exact,
-/// literal prefix and is left as the literal text it is, read by whichever
-/// grammar it then falls into - almost always `NotFound`, never a
-/// dedicated rejection: R8's own words reserve only the one host, `local`.
+/// literal prefix and is left as the literal text it is, read as the
+/// tmux-style grammar from here on - almost always refused (the `/`
+/// still in it, same as any other `/`-containing text), never a
+/// dedicated rejection of the scheme itself: R8's own words reserve only
+/// the one host, `local`.
 ///
 /// `pub`, re-exported from the crate root, the same narrow way
-/// [`is_old_grammar`] and [`old_grammar_has_exactly`] already cross the
-/// kernel/server boundary (review of task 10's own pull request, second
-/// round): `crates/server/src/dispatch/lookup.rs`'s `resolve_tab_str`/
-/// `resolve_pane_str` call this to build an `IncompleteTarget` refusal's
-/// own message from the same text the kernel itself would have resolved
-/// against - the target's own part, not the wrapper around it - so that
-/// message reads identically whether the connection sent the bare form or
-/// the wrapped one.
+/// [`looks_like_a_full_identifier`] and [`looks_like_a_position`] already
+/// cross the kernel/server boundary: `crates/server/src/dispatch/
+/// lookup.rs`'s `resolve_tab_str`/`resolve_pane_str` call this to build an
+/// `IncompleteTarget` refusal's own message from the same text the kernel
+/// itself would have resolved against - the target's own part, not the
+/// wrapper around it - so that message reads identically whether the
+/// connection sent the bare form or the wrapped one.
 pub fn strip_local_scheme(s: &str) -> &str {
     s.strip_prefix("steg://local/").unwrap_or(s)
 }
 
 impl Tree {
-    /// Resolves a session from its own part of a target: the `/`-path
-    /// grammar's doc-15 R10 for a part containing `/`, the tmux-style
-    /// grammar's R2 otherwise (`names-for-panes-nobody-named`) - a session
-    /// target is never split into more than one part, under either
-    /// grammar, so the whole given string is always "the session's own
-    /// part." A `steg://local/` wrapper (R8) is stripped first, by
-    /// [`strip_local_scheme`], before either grammar ever sees `part`.
+    /// Resolves a session from its own part of a target (doc-15 R10; the
+    /// tmux-style grammar, `names-for-panes-nobody-named` R2) - a session
+    /// target is never split into more than one part, so the whole given
+    /// string is always "the session's own part." A `steg://local/`
+    /// wrapper (R8) is stripped first, by [`strip_local_scheme`], before
+    /// anything below ever sees `part`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidTargetPath`] (new grammar only) if `part`
-    /// contains `:` or `.` - the table's own "a lone `.2` on a session
-    /// command is bad usage." Returns [`Error::TargetNotFound`] if `part`
-    /// matches no session, or [`Error::TargetAmbiguous`] if it matches
-    /// more than one.
+    /// Returns [`Error::InvalidTargetPath`] if `part` contains `/` (R1:
+    /// the slash form no longer exists) or `:` or `.` - the table's own
+    /// "a lone `.2` on a session command is bad usage." Returns
+    /// [`Error::TargetNotFound`] if `part` matches no session, or
+    /// [`Error::TargetAmbiguous`] if it matches more than one.
     pub fn resolve_session(&self, part: &str) -> Result<SessionId, Error> {
         let part = strip_local_scheme(part);
         if part.contains('/') {
-            return to_result(
-                part,
-                resolve_old(part, self.sessions(), Session::id, Session::label),
-            );
+            return Err(Error::InvalidTargetPath(part.to_string()));
         }
         if let Some(hex) = part.strip_prefix('@') {
             return self.resolve_session_by_id(hex);
@@ -382,23 +258,20 @@ impl Tree {
     /// own), over [`Tree::clients`] instead of [`Tree::sessions`]. A
     /// client target is never path-shaped either way (an id, a label and
     /// a position never contain `/`), so every client resolution goes
-    /// through the new matcher from this task onward - this is the whole
-    /// of what delivers R11, with no code of its own. A `steg://local/`
-    /// wrapper (R8) is stripped first, by [`strip_local_scheme`].
+    /// through the new matcher - this is the whole of what delivers R11,
+    /// with no code of its own. A `steg://local/` wrapper (R8) is
+    /// stripped first, by [`strip_local_scheme`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidTargetPath`] (new grammar only) if `part`
-    /// contains `:` or `.`. Returns [`Error::TargetNotFound`] if `part`
-    /// matches no client, or [`Error::TargetAmbiguous`] if it matches more
-    /// than one.
+    /// Returns [`Error::InvalidTargetPath`] if `part` contains `/` (R1)
+    /// or `:` or `.`. Returns [`Error::TargetNotFound`] if `part` matches
+    /// no client, or [`Error::TargetAmbiguous`] if it matches more than
+    /// one.
     pub fn resolve_client(&self, part: &str) -> Result<ClientId, Error> {
         let part = strip_local_scheme(part);
         if part.contains('/') {
-            return to_result(
-                part,
-                resolve_old(part, self.clients(), Client::id, Client::label),
-            );
+            return Err(Error::InvalidTargetPath(part.to_string()));
         }
         if let Some(hex) = part.strip_prefix('@') {
             return self.resolve_client_by_id(hex);
@@ -430,41 +303,36 @@ impl Tree {
             .ok_or_else(|| sigil_not_found(hex))
     }
 
-    /// Resolves a tab from a target path: the old `/`-path grammar
-    /// (doc-2 section 4) for a path containing `/`, the tmux-style
-    /// grammar (`names-for-panes-nobody-named` R1, R2) otherwise - the
-    /// `/`-check runs first and is the whole of how the two are told
-    /// apart (the earlier label-rules task's own widened bans already
-    /// mean no real label's text can take either path by accident).
+    /// Resolves a tab from a target path (`names-for-panes-nobody-named`
+    /// R1, R2): `[session:]tab`, through [`Tree::resolve_tab_path_new`] -
     /// `default_session` is used when the session part is left out. A
     /// `steg://local/` wrapper (R8) is stripped first, by
-    /// [`strip_local_scheme`], ahead of the `/`-check above - its own
-    /// three slashes would otherwise be misread as the old grammar.
+    /// [`strip_local_scheme`], before [`split_tab_new`] (reached through
+    /// [`Tree::resolve_tab_path_new`]) ever sees the result - that
+    /// function's own `/`-refusal (R1) is what actually fires for a
+    /// `/`-containing `path`, checked there once rather than here too
+    /// (its own doc comment says why).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidTargetPath`] if `path` is malformed under
-    /// whichever grammar it is read as; [`Error::SessionNotFound`] if an
+    /// Returns [`Error::InvalidTargetPath`] if `path` contains `/` (R1)
+    /// or is otherwise malformed; [`Error::SessionNotFound`] if an
     /// explicit session part, or `default_session`, names no session in
     /// the tree; or whatever the tab part's own match returns.
     pub fn resolve_tab_path(&self, path: &str, default_session: SessionId) -> Result<TabId, Error> {
-        let path = strip_local_scheme(path);
-        if path.contains('/') {
-            self.resolve_tab_path_old(path, default_session)
-        } else {
-            self.resolve_tab_path_new(path, Some(default_session))
-        }
+        self.resolve_tab_path_new(path, Some(default_session))
     }
 
     /// Resolves a pane from a target path - the pane equivalent of
-    /// [`Tree::resolve_tab_path`], same disambiguation, same `steg://local/`
-    /// stripping (R8) ahead of it. `default_session` and `default_tab` are
-    /// used for parts left out.
+    /// [`Tree::resolve_tab_path`], same `steg://local/` stripping (R8)
+    /// and the same `/`-refusal (R1), checked once inside
+    /// [`split_pane_new`] rather than here too. `default_session` and
+    /// `default_tab` are used for parts left out.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidTargetPath`] if `path` is malformed under
-    /// whichever grammar it is read as; [`Error::SessionNotFound`] or
+    /// Returns [`Error::InvalidTargetPath`] if `path` contains `/` (R1)
+    /// or is otherwise malformed; [`Error::SessionNotFound`] or
     /// [`Error::TabNotFound`] if an explicit part, or a default, names
     /// nothing in the tree; or whatever the pane part's own match returns.
     pub fn resolve_pane_path(
@@ -473,89 +341,7 @@ impl Tree {
         default_session: SessionId,
         default_tab: TabId,
     ) -> Result<PaneId, Error> {
-        let path = strip_local_scheme(path);
-        if path.contains('/') {
-            self.resolve_pane_path_old(path, default_session, default_tab)
-        } else {
-            self.resolve_pane_path_new(path, Some(default_session), Some(default_tab))
-        }
-    }
-
-    /// The `/`-path grammar's own `resolve_tab_path` (doc-2 section 4, as
-    /// it reads before `names-for-panes-nobody-named`), copied aside
-    /// unchanged - `pub(crate)`, called only by [`Tree::resolve_tab_path`]
-    /// above once `path` is known to contain `/`. Deleted outright, not
-    /// edited, once nothing in the repository emits `/` any more.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidTargetPath`] if `path` has no parts, more
-    /// than two, or an empty one; [`Error::SessionNotFound`] if an
-    /// explicit session part, or `default_session`, names no session in
-    /// the tree; or whatever [`Session::resolve_tab`] returns for the tab
-    /// part.
-    pub(crate) fn resolve_tab_path_old(
-        &self,
-        path: &str,
-        default_session: SessionId,
-    ) -> Result<TabId, Error> {
-        let parts = split_path_old(path, 2)?;
-        let (session_part, tab_part) = match parts.as_slice() {
-            [tab] => (None, *tab),
-            [session, tab] => (Some(*session), *tab),
-            _ => unreachable!("split_path_old(path, 2) returns one or two parts"),
-        };
-
-        let session_id = match session_part {
-            Some(part) => self.resolve_session(part)?,
-            None => default_session,
-        };
-        let session = self
-            .session(session_id)
-            .ok_or(Error::SessionNotFound(session_id))?;
-
-        session.resolve_tab(tab_part)
-    }
-
-    /// The `/`-path grammar's own `resolve_pane_path`, copied aside
-    /// unchanged - the pane equivalent of [`Tree::resolve_tab_path_old`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidTargetPath`] if `path` has no parts, more
-    /// than three, or an empty one; [`Error::SessionNotFound`] or
-    /// [`Error::TabNotFound`] if an explicit part, or a default, names
-    /// nothing in the tree; or whatever [`Tab::resolve_pane`] returns for
-    /// the pane part.
-    pub(crate) fn resolve_pane_path_old(
-        &self,
-        path: &str,
-        default_session: SessionId,
-        default_tab: TabId,
-    ) -> Result<PaneId, Error> {
-        let parts = split_path_old(path, 3)?;
-        let (session_part, tab_part, pane_part) = match parts.as_slice() {
-            [pane] => (None, None, *pane),
-            [tab, pane] => (None, Some(*tab), *pane),
-            [session, tab, pane] => (Some(*session), Some(*tab), *pane),
-            _ => unreachable!("split_path_old(path, 3) returns one to three parts"),
-        };
-
-        let session_id = match session_part {
-            Some(part) => self.resolve_session(part)?,
-            None => default_session,
-        };
-        let session = self
-            .session(session_id)
-            .ok_or(Error::SessionNotFound(session_id))?;
-
-        let tab_id = match tab_part {
-            Some(part) => session.resolve_tab(part)?,
-            None => default_tab,
-        };
-        let tab = session.tab(tab_id).ok_or(Error::TabNotFound(tab_id))?;
-
-        tab.resolve_pane(pane_part)
+        self.resolve_pane_path_new(path, Some(default_session), Some(default_tab))
     }
 
     /// The tmux-style grammar's own `resolve_tab_path`
@@ -806,11 +592,11 @@ impl Tree {
             .collect();
         match matches.len() {
             // Task 12, item 2: every other `NotFound` in this module
-            // reports the candidates it actually searched (`resolve_new`/
-            // `resolve_old`'s own `NotFound(candidates_of(&items))`), not
-            // a count true only of the matches found - this search is no
-            // different, so its own "0" stops meaning "nothing exists"
-            // when the truth is "many panes exist, none had this name."
+            // reports the candidates it actually searched (`resolve_new`'s
+            // own `NotFound(candidates_of(&items))`), not a count true
+            // only of the matches found - this search is no different,
+            // so its own "0" stops meaning "nothing exists" when the
+            // truth is "many panes exist, none had this name."
             0 => Err(Error::TargetNotFound {
                 part: part.to_string(),
                 candidates: self
@@ -845,9 +631,17 @@ impl Tree {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidTargetPath`] if the tab part (whatever remains
+/// Returns [`Error::InvalidTargetPath`] if `part` contains `/` at all
+/// (`names-for-panes-nobody-named` R1: the slash form no longer exists -
+/// checked here, the one place this splitting happens, rather than by
+/// every caller of [`Tree::resolve_tab_path_new`] separately, so the
+/// rule cannot drift between them - the kernel is the only place that
+/// knows a target's grammar), or if the tab part (whatever remains
 /// after any session part is removed) is empty, or contains `:` or `.`.
 fn split_tab_new(part: &str) -> Result<(Option<&str>, &str), Error> {
+    if part.contains('/') {
+        return Err(Error::InvalidTargetPath(part.to_string()));
+    }
     let (session, tab) = match part.split_once(':') {
         Some((before, after)) => (
             if before.is_empty() {
@@ -877,11 +671,18 @@ fn split_tab_new(part: &str) -> Result<(Option<&str>, &str), Error> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidTargetPath`] if the pane part is empty, or
-/// contains `:` or `.`; or if an explicit tab part itself still contains
-/// a `:` (two colons before the first dot - `"work:2:3.1"`; it can never
-/// contain a `.`, since it is itself the text *before* the first `.`).
+/// Returns [`Error::InvalidTargetPath`] if `part` contains `/` at all
+/// (`names-for-panes-nobody-named` R1: the slash form no longer exists -
+/// checked here, the one place this splitting happens, the same reason
+/// [`split_tab_new`] checks it too, not by every caller separately); or
+/// if the pane part is empty, or contains `:` or `.`; or if an explicit
+/// tab part itself still contains a `:` (two colons before the first
+/// dot - `"work:2:3.1"`; it can never contain a `.`, since it is itself
+/// the text *before* the first `.`).
 fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Error> {
+    if part.contains('/') {
+        return Err(Error::InvalidTargetPath(part.to_string()));
+    }
     let (session, rest) = match part.split_once(':') {
         Some((before, after)) => (
             if before.is_empty() {
@@ -928,10 +729,12 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
 /// entry point a whole target string first arrives at - so the caller
 /// strips nothing itself (review of task 10's own pull request: before
 /// this, `parse_target_pane_id` read its own raw target text to decide
-/// old-vs-new grammar, so a wrapped target's own three literal `/`
-/// characters sent it down the old-grammar path instead of ever
-/// reaching here at all; [`is_old_grammar`] is that fix, this function's
-/// own stripping is the other half of it).
+/// between the old and new grammars, so a wrapped target's own three
+/// literal `/` characters sent it down the old-grammar path instead of
+/// ever reaching here at all. `names-for-panes-nobody-named` task 07
+/// removed that choice outright, along with the old grammar itself
+/// (R1): this function's own stripping is now the only thing standing
+/// between a wrapped target and [`split_pane_new`]).
 ///
 /// # Errors
 ///
@@ -940,52 +743,6 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
 pub fn pane_part_new(path: &str) -> Result<&str, Error> {
     let path = strip_local_scheme(path);
     split_pane_new(path).map(|(_session, _tab, pane)| pane)
-}
-
-/// Whether `target` is read by the old, `/`-joined grammar (doc-2
-/// section 4 as it reads before `names-for-panes-nobody-named`) rather
-/// than the tmux-style one - after stripping a `steg://local/` wrapper
-/// first (R8), so a wrapped target, whose own scheme is three literal
-/// `/` characters, is never mistaken for the old grammar merely because
-/// of them.
-///
-/// `pub`, re-exported from the crate root, the same narrow way
-/// [`pane_part_new`] and [`crate::label::looks_like_a_full_identifier`]
-/// already cross the kernel/server boundary (review of task 10's own
-/// pull request): the kernel is the only place that knows a target's
-/// grammar, so `crates/server/src/dispatch/lookup.rs`'s
-/// `resolve_tab_str`/`resolve_pane_str` and `crates/server/src/
-/// connection.rs::parse_target_pane_id` each call this in place of their
-/// own `contains('/')` check on the target's raw text, rather than keep
-/// a second copy of the rule.
-#[must_use]
-pub fn is_old_grammar(target: &str) -> bool {
-    strip_local_scheme(target).contains('/')
-}
-
-/// Whether `target`, after stripping a `steg://local/` wrapper first (R8,
-/// the same as [`is_old_grammar`]), has exactly `n` `/`-separated
-/// segments, none of them empty - the old, `/`-path grammar's own
-/// structural shape (doc-2 section 4 as it reads before
-/// `names-for-panes-nobody-named`).
-///
-/// `pub`, re-exported from the crate root, beside [`is_old_grammar`]
-/// (review of task 10's own pull request, second round): `crates/
-/// server/src/dispatch/lookup.rs`'s `resolve_tab_str`/`resolve_pane_str`
-/// call this, once they are already inside the old-grammar branch
-/// [`is_old_grammar`] sent them to, to decide whether a default session
-/// or tab this connection might lack would actually be read - the exact
-/// question a private `segments_exactly` used to answer there, on the
-/// target's own raw, unstripped text. That was the same shape of defect
-/// [`is_old_grammar`] itself fixes for the branch choice: the old-grammar
-/// form is still live (doc-2 section 4's own form has no retirement date
-/// yet), so a caller can still wrap one in `steg://local/`, and a wrapped
-/// one must count the same number of segments its bare equivalent does,
-/// not the wrapper's own three slashes plus that number.
-#[must_use]
-pub fn old_grammar_has_exactly(target: &str, n: usize) -> bool {
-    let parts: Vec<&str> = strip_local_scheme(target).split('/').collect();
-    parts.len() == n && parts.iter().all(|segment| !segment.is_empty())
 }
 
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no
@@ -1143,38 +900,9 @@ fn incomplete_pane_target(path: &str, tab_part: Option<&str>) -> Error {
     }
 }
 
-impl Session {
-    /// Resolves a tab from its own part of a target, among this
-    /// session's tabs (doc-15 R10).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::TargetNotFound`] if `part` matches no tab in this
-    /// session, or [`Error::TargetAmbiguous`] if it matches more than one.
-    pub fn resolve_tab(&self, part: &str) -> Result<TabId, Error> {
-        to_result(part, resolve_old(part, self.tabs(), Tab::id, Tab::label))
-    }
-}
-
-impl Tab {
-    /// Resolves a pane from its own part of a target, among this tab's
-    /// panes (doc-15 R10; position is R112's leaf order).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::TargetNotFound`] if `part` matches no pane in this
-    /// tab, or [`Error::TargetAmbiguous`] if it matches more than one.
-    pub fn resolve_pane(&self, part: &str) -> Result<PaneId, Error> {
-        to_result(part, resolve_old(part, self.panes(), Pane::id, Pane::label))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        Resolution, is_old_grammar, old_grammar_has_exactly, resolve_new, resolve_old,
-        split_path_old, strip_local_scheme,
-    };
+    use super::{Resolution, resolve_new, strip_local_scheme};
     use crate::error::Error;
     use crate::tree::Tree;
     use std::fmt;
@@ -1217,224 +945,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolve_matches_a_full_identifier_before_any_other_kind() {
-        let items = [
-            Item {
-                id: "00000001",
-                label: Some("00000001"), // same text as another item's id
-            },
-            Item {
-                id: "00000002",
-                label: None,
-            },
-        ];
-
-        let id = found(resolve_old("00000002", &items, id_of, label_of));
-
-        assert_eq!(id.0, "00000002");
-    }
-
-    #[test]
-    fn resolve_matches_a_label_case_insensitively_when_no_identifier_matches() {
-        let items = [
-            Item {
-                id: "00000001",
-                label: Some("Logs"),
-            },
-            Item {
-                id: "00000002",
-                label: Some("errors"),
-            },
-        ];
-
-        let id = found(resolve_old("logs", &items, id_of, label_of));
-
-        assert_eq!(id.0, "00000001");
-    }
-
-    #[test]
-    fn resolve_matches_by_one_based_position_when_no_identifier_or_label_matches() {
-        let items = [
-            Item {
-                id: "00000001",
-                label: None,
-            },
-            Item {
-                id: "00000002",
-                label: None,
-            },
-        ];
-
-        let id = found(resolve_old("2", &items, id_of, label_of));
-
-        assert_eq!(id.0, "00000002");
-    }
-
-    #[test]
-    fn resolve_matches_an_identifier_suffix_of_four_or_more_characters() {
-        let items = [
-            Item {
-                id: "0000abcd",
-                label: None,
-            },
-            Item {
-                id: "00001234",
-                label: None,
-            },
-        ];
-
-        let id = found(resolve_old("abcd", &items, id_of, label_of));
-
-        assert_eq!(id.0, "0000abcd");
-    }
-
-    #[test]
-    fn resolve_reports_ambiguous_when_the_suffix_kind_matches_more_than_one() {
-        let items = [
-            Item {
-                id: "10001234",
-                label: None,
-            },
-            Item {
-                id: "20001234",
-                label: None,
-            },
-            Item {
-                id: "00005678",
-                label: None,
-            },
-        ];
-
-        // Both of the first two ids end in "1234"; the third does not, so
-        // it must not be in the result (nothing "later" is tried past an
-        // ambiguous match, but the third item is a distractor at the same
-        // kind, and must still be left out).
-        match resolve_old("1234", &items, id_of, label_of) {
-            Resolution::Ambiguous(candidates) => {
-                assert_eq!(candidates.len(), 2);
-                assert!(candidates.iter().any(|c| c.id == "10001234"));
-                assert!(candidates.iter().any(|c| c.id == "20001234"));
-            }
-            other @ (Resolution::Found(_) | Resolution::NotFound(_)) => {
-                panic!("expected Ambiguous, got a different resolution: {other:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_never_tries_a_suffix_shorter_than_four_characters() {
-        let items = [Item {
-            id: "0000abc",
-            label: None,
-        }];
-
-        // "abc" is a three-character suffix of the only item's id, but is
-        // too short to try as a suffix (kind four needs four or more) and
-        // does not parse as a position either, so it is not found.
-        match resolve_old("abc", &items, id_of, label_of) {
-            Resolution::NotFound(candidates) => assert_eq!(candidates.len(), 1),
-            other @ (Resolution::Found(_) | Resolution::Ambiguous(_)) => {
-                panic!("expected NotFound, got a different resolution: {other:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_stops_at_label_even_when_an_ambiguous_label_match_would_also_match_by_suffix() {
-        // Two items share the label "work", which is itself a valid
-        // four-character suffix of a third item's id. If kind four (the
-        // suffix) were ever reached, "work" would also match that third
-        // item uniquely — but R10's label kind has already found two
-        // matches by then, and stops the search as ambiguous rather than
-        // falling through looking for the single suffix match.
-        let items = [
-            Item {
-                id: "00000001",
-                label: Some("work"),
-            },
-            Item {
-                id: "00000002",
-                label: Some("work"),
-            },
-            Item {
-                id: "0000work",
-                label: None,
-            },
-        ];
-
-        match resolve_old("work", &items, id_of, label_of) {
-            Resolution::Ambiguous(candidates) => assert_eq!(candidates.len(), 2),
-            other @ (Resolution::Found(_) | Resolution::NotFound(_)) => {
-                panic!("expected Ambiguous, got a different resolution: {other:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_reports_not_found_with_every_candidate_when_nothing_matches() {
-        let items = [
-            Item {
-                id: "00000001",
-                label: Some("logs"),
-            },
-            Item {
-                id: "00000002",
-                label: None,
-            },
-        ];
-
-        match resolve_old("nonsense", &items, id_of, label_of) {
-            Resolution::NotFound(candidates) => {
-                assert_eq!(candidates.len(), 2);
-                assert!(candidates.iter().any(|c| c.id == "00000001"));
-                assert!(candidates.iter().any(|c| c.id == "00000002"));
-            }
-            other @ (Resolution::Found(_) | Resolution::Ambiguous(_)) => {
-                panic!("expected NotFound, got a different resolution: {other:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_reports_ambiguous_with_only_the_matched_candidates_when_more_than_one_matches() {
-        let items = [
-            Item {
-                id: "00000001",
-                label: Some("logs"),
-            },
-            Item {
-                id: "00000002",
-                label: Some("logs"),
-            },
-            Item {
-                id: "00000003",
-                label: Some("errors"),
-            },
-        ];
-
-        match resolve_old("logs", &items, id_of, label_of) {
-            Resolution::Ambiguous(candidates) => {
-                assert_eq!(candidates.len(), 2);
-                assert!(
-                    candidates
-                        .iter()
-                        .all(|c| c.label == Some("logs".to_string()))
-                );
-            }
-            other @ (Resolution::Found(_) | Resolution::NotFound(_)) => {
-                panic!("expected Ambiguous, got a different resolution: {other:?}")
-            }
-        }
-    }
-
     // --- resolve_new (names-for-panes-nobody-named R2) -------------------
     //
-    // Built fresh, not called through `Tree` yet (that is the next step in
-    // this task) - these tests drive the per-part matcher directly, the
-    // same `Item`/`ItemId`/`id_of`/`label_of` fixture `resolve_old`'s own
-    // tests above already use, so kind 1 and kind 2's unchanged logic
-    // needs no new fixture.
+    // These tests drive the per-part matcher directly, using the same
+    // `Item`/`ItemId`/`id_of`/`label_of`/`found` fixture above (built for
+    // the old `/`-path grammar's own matcher, deleted outright by
+    // `names-for-panes-nobody-named` task 07 along with every test that
+    // called it directly - kind 1 and kind 2's matching logic is
+    // unchanged from that matcher, so this fixture needs no rework to
+    // keep proving them).
 
     #[test]
     fn resolve_new_matches_a_full_identifier_before_any_other_kind() {
@@ -1585,40 +1104,6 @@ mod tests {
     }
 
     #[test]
-    fn split_path_rejects_a_path_with_more_parts_than_the_maximum() {
-        assert_eq!(
-            split_path_old("a/b/c/d", 3),
-            Err(Error::InvalidTargetPath("a/b/c/d".to_string()))
-        );
-    }
-
-    #[test]
-    fn split_path_rejects_an_empty_segment() {
-        assert_eq!(
-            split_path_old("a//b", 3),
-            Err(Error::InvalidTargetPath("a//b".to_string()))
-        );
-        assert_eq!(
-            split_path_old("/a", 3),
-            Err(Error::InvalidTargetPath("/a".to_string()))
-        );
-        assert_eq!(
-            split_path_old("a/", 3),
-            Err(Error::InvalidTargetPath("a/".to_string()))
-        );
-        assert_eq!(
-            split_path_old("", 3),
-            Err(Error::InvalidTargetPath(String::new()))
-        );
-    }
-
-    #[test]
-    fn split_path_accepts_up_to_the_maximum_number_of_parts() {
-        assert_eq!(split_path_old("a/b/c", 3), Ok(vec!["a", "b", "c"]));
-        assert_eq!(split_path_old("pane", 3), Ok(vec!["pane"]));
-    }
-
-    #[test]
     fn tree_resolve_session_resolves_by_label_and_errors_when_ambiguous() {
         let mut tree = Tree::new();
         let first = tree.new_session(Some("work".to_string())).unwrap();
@@ -1746,21 +1231,6 @@ mod tests {
     }
 
     #[test]
-    fn session_resolve_tab_and_tab_resolve_pane_use_the_same_order() {
-        let mut tree = Tree::new();
-        let session_id = tree.new_session(None).unwrap();
-        let second_tab = tree.new_tab(session_id, Some("logs".to_string())).unwrap();
-        let session = tree.session(session_id).unwrap();
-
-        assert_eq!(session.resolve_tab("logs").unwrap(), second_tab);
-        assert_eq!(session.resolve_tab("2").unwrap(), second_tab);
-
-        let tab = session.tab(second_tab).unwrap();
-        let pane_id = tab.panes()[0].id();
-        assert_eq!(tab.resolve_pane("1").unwrap(), pane_id);
-    }
-
-    #[test]
     fn resolve_tab_path_falls_back_to_the_default_session_when_the_session_part_is_left_out() {
         let mut tree = Tree::new();
         let session_id = tree.new_session(None).unwrap();
@@ -1769,16 +1239,22 @@ mod tests {
         assert_eq!(tree.resolve_tab_path("logs", session_id).unwrap(), tab_id);
     }
 
+    /// `resolve_tab_path_new`'s own equivalent (elsewhere in this module)
+    /// already proves an explicit session part wins over the default for
+    /// the live grammar; `work/logs` itself is refused outright now
+    /// (R1, `names-for-panes-nobody-named` task 07) regardless of which
+    /// session the default names - the `/` is refused before either
+    /// part is ever read, so the default is never even reached.
     #[test]
-    fn resolve_tab_path_uses_an_explicit_session_part_over_the_default() {
+    fn resolve_tab_path_refuses_a_slash_joined_target_before_reading_either_part() {
         let mut tree = Tree::new();
         let other_session = tree.new_session(Some("other".to_string())).unwrap();
         let session_id = tree.new_session(Some("work".to_string())).unwrap();
-        let tab_id = tree.new_tab(session_id, Some("logs".to_string())).unwrap();
+        tree.new_tab(session_id, Some("logs".to_string())).unwrap();
 
         assert_eq!(
-            tree.resolve_tab_path("work/logs", other_session).unwrap(),
-            tab_id
+            tree.resolve_tab_path("work/logs", other_session),
+            Err(Error::InvalidTargetPath("work/logs".to_string()))
         );
     }
 
@@ -1817,9 +1293,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pane_path_rejects_a_path_with_the_wrong_number_of_segments() {
-        // `split_path` rejects the path before any id is looked up, so
-        // the default session and tab given here need not exist.
+    fn resolve_pane_path_rejects_a_slash_joined_path_before_any_id_is_looked_up() {
+        // Refused for containing `/` (R1, `names-for-panes-nobody-named`
+        // task 07) before any id is looked up, so the default session
+        // and tab given here need not exist.
         let tree = Tree::new();
         let dummy_session = steg_sdk::SessionId::from_raw(0);
         let dummy_tab = steg_sdk::TabId::from_raw(0);
@@ -1830,58 +1307,100 @@ mod tests {
         );
     }
 
-    // --- the old-vs-new split itself (this task's own regression) -------
+    // --- the old grammar's own removal (`names-for-panes-nobody-named`
+    // task 07, R1) -------------------------------------------------------
 
     #[test]
-    fn every_existing_slash_shaped_target_still_resolves_exactly_as_today() {
-        // The task's own required regression test: with the old path
-        // copied aside, untouched, every `/`-shaped target that resolved
-        // before this task must still resolve to the same thing, through
-        // the public entry points (not `_old` directly - this is what
-        // actually proves the dispatching wrapper routes a
-        // `/`-containing string to the old path, not merely that the
-        // renamed function still works alone).
+    fn every_previously_slash_shaped_target_is_now_refused() {
+        // `names-for-panes-nobody-named` task 05's own required
+        // regression test (`every_existing_slash_shaped_target_still_
+        // resolves_exactly_as_today`) proved the opposite of this at the
+        // time: every `/`-shaped target that resolved before that task
+        // still had to resolve the same way, through the public entry
+        // points, with the old grammar copied aside untouched. Task 07
+        // deletes that old grammar outright and refuses `/` wherever a
+        // target is read instead (R1) - this is that same test, rewritten
+        // into the refusal R1 asks for, over the same cases, through the
+        // same public entry points: this is what actually proves the
+        // refusal is wired into each of them, not merely that a helper
+        // function refuses alone.
         let mut tree = Tree::new();
         let work = tree.new_session(Some("work".to_string())).unwrap();
         let logs = tree.new_tab(work, Some("logs".to_string())).unwrap();
-        let pane = tree.session(work).unwrap().tab(logs).unwrap().panes()[0].id();
 
-        assert_eq!(tree.resolve_session("work").unwrap(), work);
-        assert_eq!(tree.resolve_tab_path("work/logs", work).unwrap(), logs);
+        assert_eq!(tree.resolve_session("work").unwrap(), work); // unaffected: no `/` in it
         assert_eq!(
-            tree.resolve_pane_path("work/logs/1", work, logs).unwrap(),
-            pane
+            tree.resolve_tab_path("work/logs", work),
+            Err(Error::InvalidTargetPath("work/logs".to_string()))
+        );
+        assert_eq!(
+            tree.resolve_pane_path("work/logs/1", work, logs),
+            Err(Error::InvalidTargetPath("work/logs/1".to_string()))
         );
 
         // A client's own full id - never path-shaped either way (see this
         // module's own doc comment), unaffected by anything this task
-        // adds, included here for completeness.
+        // removes, included here for completeness, the same as before.
         use steg_sdk::ClientKind;
         let client = tree.connect_client(ClientKind::App, None);
         assert_eq!(tree.resolve_client(&client.to_string()).unwrap(), client);
     }
 
+    /// The task's own prescribed message, verbatim, through each of the
+    /// four public entry points a whole target string first arrives at,
+    /// not just the error variant (the test above) - the exact text a
+    /// person sees.
     #[test]
-    fn a_target_containing_both_a_slash_and_a_colon_is_read_as_old_grammar() {
-        // `work/2:1`: the `/`-check runs first, so this is read as one
-        // `/`-separated path whose "tab" segment happens to be the
-        // literal text "2:1" - today's own, unchanged `Session::
-        // resolve_tab` simply fails to match anything named that
-        // (`TargetNotFound`), never `InvalidTargetPath`, which only the
-        // *new* grammar's own tab-part check could raise for an embedded
-        // `:`. Nobody types this; nothing in the repository ever will
-        // (the migration task's own job) - this proves it falls out of
-        // the unchanged old path with no new case to handle, exactly as
-        // this task's plan says.
+    fn a_slash_containing_target_is_refused_with_the_tasks_own_exact_message() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let logs = tree.new_tab(work, None).unwrap();
+
+        let expected = |part: &str| {
+            format!(
+                "{part:?} is not a valid target: use ':' between a session and what follows \
+                 it, '.' between a tab and a pane, never '/'"
+            )
+        };
+
+        assert_eq!(
+            tree.resolve_session("work/logs").unwrap_err().to_string(),
+            expected("work/logs")
+        );
+        assert_eq!(
+            tree.resolve_client("a/b").unwrap_err().to_string(),
+            expected("a/b")
+        );
+        assert_eq!(
+            tree.resolve_tab_path("work/logs", work)
+                .unwrap_err()
+                .to_string(),
+            expected("work/logs")
+        );
+        assert_eq!(
+            tree.resolve_pane_path("work/logs/1", work, logs)
+                .unwrap_err()
+                .to_string(),
+            expected("work/logs/1")
+        );
+    }
+
+    /// `work/2:1` contains both separators at once - before
+    /// `names-for-panes-nobody-named` task 07, the `/`-check ran first,
+    /// so this old-grammar-vs-new-grammar precedence question had its
+    /// own answer (the task that built it once proved so directly).
+    /// Now there is only the one grammar: `/` is refused outright (R1)
+    /// before either separator's own meaning is ever considered, so the
+    /// embedded `:` never gets a chance to matter either way.
+    #[test]
+    fn a_target_containing_both_a_slash_and_a_colon_is_refused_for_the_slash() {
         let mut tree = Tree::new();
         let work = tree.new_session(Some("work".to_string())).unwrap();
 
-        match tree.resolve_tab_path("work/2:1", work) {
-            Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, "2:1"),
-            other => panic!(
-                "expected TargetNotFound for the old grammar's own tab segment, got {other:?}"
-            ),
-        }
+        assert_eq!(
+            tree.resolve_tab_path("work/2:1", work),
+            Err(Error::InvalidTargetPath("work/2:1".to_string()))
+        );
     }
 
     // --- the `@` sigil (names-for-panes-nobody-named R3) -----------------
@@ -2395,6 +1914,153 @@ mod tests {
                 assert_eq!(candidates[0].id, pane.to_string());
             }
             other => panic!("expected TargetNotFound, got {other:?}"),
+        }
+    }
+
+    // --- Ambiguous carries only the matches, not the whole pool (review
+    // of this task's own pull request: `resolve_new`'s own doc comment
+    // already says so - "Carries only the candidates that matched" - but
+    // every surviving test that reaches an `Ambiguous` arm happens to
+    // have a pool the same size as its matches, so none would fail if
+    // that filtering broke. These three build a pool where some, not
+    // all, of the candidates match, for a session, a tab and a pane
+    // target, and assert the candidates are exactly the matches - not
+    // the whole pool - each with its own negative control, posted on the
+    // pull request.) ----------------------------------------------------
+
+    #[test]
+    fn tree_resolve_session_ambiguous_candidates_are_only_the_matches_not_the_whole_pool() {
+        let mut tree = Tree::new();
+        let first = tree.new_session(Some("work".to_string())).unwrap();
+        let second = tree.new_session(Some("work".to_string())).unwrap();
+        let _third = tree.new_session(Some("play".to_string())).unwrap();
+
+        match tree.resolve_session("work") {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "work");
+                assert_eq!(
+                    candidates,
+                    vec![
+                        super::Candidate {
+                            id: first.to_string(),
+                            label: Some("work".to_string()),
+                        },
+                        super::Candidate {
+                            id: second.to_string(),
+                            label: Some("work".to_string()),
+                        },
+                    ],
+                    "the third, non-matching session (\"play\") must not appear"
+                );
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_resolve_tab_path_ambiguous_candidates_are_only_the_matches_not_the_whole_pool() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let home_tab = tree.session(work).unwrap().tabs()[0].id();
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(home_tab)
+            .unwrap()
+            .set_label(Some("logs".to_string()))
+            .unwrap();
+        let second_tab = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let _third_tab = tree.new_tab(work, Some("home".to_string())).unwrap();
+
+        match tree.resolve_tab_path("logs", work) {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "logs");
+                assert_eq!(
+                    candidates,
+                    vec![
+                        super::Candidate {
+                            id: home_tab.to_string(),
+                            label: Some("logs".to_string()),
+                        },
+                        super::Candidate {
+                            id: second_tab.to_string(),
+                            label: Some("logs".to_string()),
+                        },
+                    ],
+                    "the third, non-matching tab (\"home\") must not appear"
+                );
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_resolve_pane_path_ambiguous_candidates_are_only_the_matches_not_the_whole_pool() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let tab = tree.session(work).unwrap().tabs()[0].id();
+        let first = tree.session(work).unwrap().tab(tab).unwrap().panes()[0].id();
+        let second = tree
+            .split_pane(
+                first,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let third = tree
+            .split_pane(
+                second,
+                steg_sdk::Direction::Down,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        // `set_pane_label`/`Pane::set_label` enforce R4's own uniqueness
+        // guarantee (no two panes share a current name) and would refuse
+        // this outright - bypassed via `set_generated_name` directly, the
+        // same way `resolve_pane_by_name_anywhere_answers_ambiguous_if_
+        // the_uniqueness_guarantee_is_ever_broken` (below) forces its own
+        // collision, since this test needs the collision to exist, not
+        // to be refused.
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(tab)
+            .unwrap()
+            .pane_mut(first)
+            .unwrap()
+            .set_generated_name("dup".to_string());
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(tab)
+            .unwrap()
+            .pane_mut(second)
+            .unwrap()
+            .set_generated_name("dup".to_string());
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(tab)
+            .unwrap()
+            .pane_mut(third)
+            .unwrap()
+            .set_generated_name("solo".to_string());
+
+        match tree.resolve_pane_path("dup", work, tab) {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "dup");
+                assert_eq!(
+                    candidates,
+                    vec![
+                        super::Candidate {
+                            id: first.to_string(),
+                            label: Some("dup".to_string()),
+                        },
+                        super::Candidate {
+                            id: second.to_string(),
+                            label: Some("dup".to_string()),
+                        },
+                    ],
+                    "the third, non-matching pane (\"solo\") must not appear"
+                );
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
         }
     }
 
@@ -3125,78 +2791,41 @@ mod tests {
 
     /// A malformed scheme - the wrong host, or one slash short of
     /// `steg://` - is read as literal target text, not specially
-    /// rejected: R8's own words reserve only the one host, `local`, and
-    /// name no dedicated error for anything else. Tried through [`Tree::
-    /// resolve_session`]; the same literal-prefix check gates all four
-    /// entry points identically, so one is enough to prove the shape.
+    /// rejected for being a scheme at all: R8's own words reserve only
+    /// the one host, `local`, and name no dedicated error for anything
+    /// else. Both of these happen to still contain `/` once read as
+    /// literal text, so `names-for-panes-nobody-named` task 07's own
+    /// refusal (R1) is what actually answers them now, not
+    /// `TargetNotFound` - the same generic reason any other
+    /// `/`-containing text is refused, not a dedicated rejection of an
+    /// unrecognised scheme. Tried through [`Tree::resolve_session`]; the
+    /// same literal-prefix check gates all four entry points
+    /// identically, so one is enough to prove the shape.
     #[test]
     fn a_malformed_scheme_is_read_as_literal_target_text_not_specially_rejected() {
         let (tree, ..) = tree_for_the_partial_target_table();
 
         for malformed in ["steg://other-host/work", "steg:/local/work"] {
-            match tree.resolve_session(malformed) {
-                Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, malformed),
-                other => panic!(
-                    "expected a malformed scheme to be read as literal text and fail \
-                     NotFound, got {other:?}"
-                ),
-            }
+            assert_eq!(
+                tree.resolve_session(malformed),
+                Err(Error::InvalidTargetPath(malformed.to_string())),
+                "a malformed scheme should be refused the same generic way as any other \
+                 `/`-containing text, not given a dedicated rejection: {malformed:?}"
+            );
         }
     }
 
-    /// [`is_old_grammar`] (`crates/server/src/dispatch/lookup.rs`'s
-    /// `resolve_tab_str`/`resolve_pane_str`, and `crates/server/src/
-    /// connection.rs::parse_target_pane_id`, each call this in place of
-    /// their own `contains('/')` check, review of task 10's own pull
-    /// request): old-grammar unwrapped; new-grammar unwrapped; the same
-    /// new-grammar target wrapped (the whole point - the scheme's own
-    /// three `/` characters must not flip this); and a wrapped payload
-    /// that itself contains `/`, read as old grammar too.
-    ///
-    /// That last case is always either malformed, or a genuine old-
-    /// grammar target someone wrapped anyway: R8's own words wrap "the
-    /// same tmux-style string R1 through R3 define", which never
-    /// contains `/`, but the old, `/`-joined grammar (doc-2 section 4)
-    /// is still live, so nothing stops a caller from wrapping one of
-    /// *those* instead. **Correction, review of this task's own pull
-    /// request, second round**: an earlier version of this comment said
-    /// nothing downstream treated this differently because of it -
-    /// false. `resolve_tab_str`/`resolve_pane_str`'s own `segments_
-    /// exactly` counted the wrapper's three slashes along with the
-    /// payload's own, so a wrapped old-grammar target (e.g.
-    /// `steg://local/logs/quirky-hopper`) was misread as having far
-    /// more segments than its bare equivalent, and resolved with a
-    /// synthesised default instead of correctly requiring one. Fixed by
-    /// [`old_grammar_has_exactly`], which strips first, the same as
-    /// this function does.
+    /// A `steg://local/`-wrapped target whose own payload contains `/`
+    /// is refused the same way any other `/`-containing target is
+    /// (`names-for-panes-nobody-named` task 07, R1) - the scheme's own
+    /// stripping (above) does not rescue a genuine old-form payload
+    /// wrapped inside it; there is no old form left for it to be read
+    /// as.
     #[test]
-    fn is_old_grammar_strips_the_scheme_before_checking_for_a_slash() {
-        assert!(is_old_grammar("work/logs"));
-        assert!(!is_old_grammar("work:logs.pane"));
-        assert!(!is_old_grammar("steg://local/work:logs.pane"));
-        assert!(is_old_grammar("steg://local/a/b"));
-    }
-
-    /// [`old_grammar_has_exactly`]: the wrapped and bare forms of the
-    /// same old-grammar target count the same number of segments - the
-    /// defect this function itself fixes (review of task 10's own pull
-    /// request, second round): a wrapped target's three literal `/`
-    /// characters must not be counted alongside its own payload's.
-    #[test]
-    fn old_grammar_has_exactly_strips_the_scheme_before_counting_segments() {
-        assert!(old_grammar_has_exactly("logs/quirky-hopper", 2));
-        assert!(old_grammar_has_exactly(
-            "steg://local/logs/quirky-hopper",
-            2
-        ));
-        assert!(!old_grammar_has_exactly(
-            "steg://local/logs/quirky-hopper",
-            1
-        ));
-        assert!(!old_grammar_has_exactly("work/logs/quirky-hopper", 2));
-        // "/b" is two `/`-split parts (`["", "b"]`), the right count but
-        // with an empty one - never a real target, refused the same way
-        // `segments_exactly` always did.
-        assert!(!old_grammar_has_exactly("/b", 2));
+    fn a_wrapped_target_whose_payload_contains_a_slash_is_refused_the_same_as_unwrapped() {
+        assert_eq!(
+            Tree::new().resolve_session("steg://local/work/logs"),
+            Err(Error::InvalidTargetPath("work/logs".to_string()))
+        );
     }
 }

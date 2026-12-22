@@ -102,9 +102,10 @@ pub struct Attached {
     /// through directly - the same socket, a second handle (TASK-1.117's plan §1: "two
     /// `Connection` instances... writing directly over its own cloned handle").
     pub write_handle: UnixStream,
-    /// `{session}/{tab}` - `tab.declare-size`'s own target (TASK-1.114 §2: declaring a
+    /// `{session}:{tab}` - `tab.declare-size`'s own target (TASK-1.114 §2: declaring a
     /// size targets a tab, not any one pane in it), shared by every pane this attachment
-    /// covers.
+    /// covers. `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07: the
+    /// slash form no longer exists at all).
     pub tab_target: String,
     /// The tab's own `current_pane` as of this attach (doc-14's tab row: `tab
     /// current_pane`) - `a-window-to-work-in` task 03's own "known interim state": which
@@ -135,13 +136,14 @@ pub struct PaneAttachment {
     /// (TASK-1.121 plan §3, widened to one-per-pane by task 26).
     pub stream_id: u32,
     pub snapshot: steg_sdk::Screen,
-    /// `{session}/{tab}/{pane}` - this pane's own target, and `pane.page`'s own
+    /// `{session}:{tab}.{pane}` - this pane's own target, and `pane.page`'s own
     /// (TASK-1.115's own app-side half): unlike `tab.declare-size`, `pane.page` has no
     /// per-connection default to fall back on here (`Context::from_hello` only ever
     /// fills one in for a client whose own hello carried `STEG_SESSION`/`TAB`/`PANE`,
     /// which this app's own hello never does, `Connection::send_hello`'s own call
     /// above). The target has to be named explicitly, carried forward from the same
-    /// string this function already built to call `pane.attach` itself.
+    /// string this function already built to call `pane.attach` itself. `:`/`.`-joined,
+    /// not `/` (`names-for-panes-nobody-named` R1, task 07).
     pub pane_target: String,
 }
 
@@ -323,7 +325,9 @@ fn attach_over(
     let tab_id = first_id(&tabs, "tab.list")?;
 
     let (tab_id, tab_record) = resolve_tab(&mut stream, &mut connection, &session_id, tab_id)?;
-    let tab_target = format!("{session_id}/{tab_id}");
+    // `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07:
+    // the slash form no longer exists at all).
+    let tab_target = format!("{session_id}:{tab_id}");
     let current_pane = tab_record.current_pane;
     let layout = tab_record.layout;
 
@@ -334,7 +338,7 @@ fn attach_over(
     // here safe at all.
     let mut panes = Vec::new();
     for pane_id in layout.leaves() {
-        let attach_target = format!("{tab_target}/{pane_id}");
+        let attach_target = format!("{tab_target}.{pane_id}");
         let (id, bytes) = connection
             .attach(Some(&attach_target))
             .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;
@@ -500,7 +504,8 @@ fn resolve_tab(
     session_id: &str,
     tab_id: String,
 ) -> Result<(String, TabRecord), StartupError> {
-    let tab_target = format!("{session_id}/{tab_id}");
+    // `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07).
+    let tab_target = format!("{session_id}:{tab_id}");
     let panes = ok_value(call(
         stream,
         connection,
@@ -543,7 +548,7 @@ fn resolve_tab(
         stream,
         connection,
         "tab.show",
-        params(&[("target", json!(format!("{session_id}/{tab_id}")))]),
+        params(&[("target", json!(format!("{session_id}:{tab_id}")))]),
     )?)?;
     let tab_record: TabRecord = serde_json::from_value(tab_record_value)
         .map_err(|err| StartupError::Protocol(format!("tab.show: {err}")))?;

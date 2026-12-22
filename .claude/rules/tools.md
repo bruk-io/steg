@@ -22,3 +22,8 @@ in tools/.
 - The tools use only the standard library, and each keeps its decision in a function that
   takes plain data, such as `selection` in `tools/src/steg_tools/affected.py`. Reading git and
   `cargo metadata` goes through `tools/src/steg_tools/workspace.py`.
+- A full run's own failure at a step a scoped run on the same diff had skipped is a defect in
+  the selector (`tools/src/steg_tools/affected.py`), not a cost of scoping or a reason to
+  retry - fixed by adding the missed diff shape as a new case to its test tables
+  (`tools/tests/unit/test_affected.py`, `tools/tests/adapter/test_affected_real_workspace.py`)
+  before the scoped mode is trusted again for that kind of change.

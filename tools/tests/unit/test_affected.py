@@ -32,6 +32,9 @@ CRATES = (
         ((".cargo/config.toml",), "all"),
         (("tools/src/steg_tools/quiet.py",), "all"),
         (("justfile",), "all"),
+        # A workspace member's own manifest, not only the root one, is global (R4): the same
+        # shape of change `check-packages`'s per-package isolation build exists to catch.
+        (("crates/kernel/Cargo.toml",), "all"),
     ],
 )
 def test_selection(changed: tuple[str, ...], expected: str) -> None:

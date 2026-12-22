@@ -41,7 +41,8 @@ use std::io::{Read, Write as _};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use steg_sdk::{Connection, Incoming, ScreenUpdate};
+use serde_json::{Map, Value};
+use steg_sdk::{Connection, Incoming, Response, ScreenUpdate};
 
 /// A stuck wait fails the scenario loudly within this bound (R3), rather than hanging -
 /// generous enough for a real attach, a real pane and a real server on a loaded machine
@@ -165,6 +166,83 @@ pub fn send_pane_input(
     stream
         .write_all(&frame)
         .expect("send pane input over the harness's own second connection");
+}
+
+/// Sends one API call over the harness's own second connection and blocks (bounded,
+/// [`WAIT_BOUND`]) for its own matching reply - `a-window-to-work-in` task 09's own addition,
+/// for a mid-scenario `Step::Call`/`Step::ExpectPaneCount`. The same shape `main.rs`'s own
+/// `call()` helper is for the control connection, with one real difference this function
+/// exists to make: every `StreamControl` frame for `wanted_stream` seen while waiting for the
+/// reply is folded into `last_seq` here (exactly as [`drain_pending`] already does), never
+/// silently dropped the way `main.rs`'s own `block_until` drops everything its own `want`
+/// closure does not recognise. Found while building this task, not assumed: a mid-scenario
+/// mutation (which produces no pane output of its own) can still be followed by a step that
+/// *does* wait on one (a key, `pane_input`, ...) - dropping a real frame here would leave
+/// `last_seq` stale, so that next wait would block for a `seq` already past, silently timing
+/// out at its own bound for a frame that had already arrived.
+///
+/// # Panics
+/// If no reply arrives within [`WAIT_BOUND`], or the connection closes first.
+pub fn call(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    wanted_stream: u32,
+    last_seq: &mut u64,
+    method: &str,
+    params: Map<String, Value>,
+) -> Response {
+    let (id, bytes) = connection
+        .call(method, params)
+        .unwrap_or_else(|error| panic!("{method}: {error:?}"));
+    stream
+        .write_all(&bytes)
+        .unwrap_or_else(|error| panic!("sending {method}: {error}"));
+    let deadline = Instant::now() + WAIT_BOUND;
+    loop {
+        match connection.poll() {
+            Some(Incoming::Reply {
+                id: reply_id,
+                response,
+            }) if reply_id == id => return response,
+            Some(Incoming::StreamControl {
+                stream: frame_stream,
+                payload,
+            }) if frame_stream == wanted_stream => {
+                let update: ScreenUpdate = serde_json::from_slice(&payload)
+                    .expect("a screen update always deserialises (decision-2 section 3)");
+                if let Some(seq) = seq_of(&update) {
+                    *last_seq = seq;
+                }
+            }
+            Some(_) => {} // some other frame - fine, keep waiting for this call's own reply
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "{method}: no reply arrived within {WAIT_BOUND:?} (R3, R6)"
+                );
+                stream
+                    .set_read_timeout(Some(remaining.min(Duration::from_millis(500))))
+                    .expect("set a read timeout");
+                let mut buf = [0_u8; 65536];
+                match stream.read(&mut buf) {
+                    Ok(0) => panic!(
+                        "{method}: the server closed this run's own harness connection while \
+                         waiting for a reply"
+                    ),
+                    Ok(n) => connection.receive(&buf[..n]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) => {
+                        panic!("{method}: reading from the server while waiting for a reply: {error}")
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Blocks until a real, *new* frame for `wanted_stream` is decoded off `stream` - one whose

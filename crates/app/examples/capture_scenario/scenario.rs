@@ -25,22 +25,24 @@ pub struct Scenario {
     /// `a-window-to-work-in/27-capture-scenario-setup-calls`) - generalising the driver's
     /// own one-time setup calls (`session.new`/`tab.list`, already hardcoded in `main.rs`)
     /// into something a scenario can add to, with no new wire capability and no new step
-    /// kind. Empty for every scenario before this task, which is why none of them needed a
-    /// `[[setup]]` table at all. Not spec `R11`'s own, separate, mid-scenario mutation step
-    /// (not yet built, task 09): that one runs after the window and the timeline have
+    /// kind. Empty for every scenario before that task, which is why none of them needed a
+    /// `[[setup]]` table at all. `Step::Call` (`a-window-to-work-in` task 09) is the separate,
+    /// mid-scenario counterpart: that one runs after the window and the timeline have
     /// started, over the harness's own second "wait" connection; this one only ever runs
-    /// before either exists, over the tool's first, control connection.
-    pub setup: Vec<SetupCall>,
+    /// before either exists, over the tool's first, control connection. Both share
+    /// [`ApiCall`] as their own parsed shape - one value, one validation, never two.
+    pub setup: Vec<ApiCall>,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
 }
 
-/// One `[[setup]]` table: an API method name and its own flat parameters, the same shape
-/// `main.rs`'s own `call()` helper already takes for `session.new`/`tab.list` - any API
-/// method through that helper, with no allow-list of its own: the server, not this tool, is
-/// the one authority on whether a given method and its parameters are valid.
-#[derive(Debug)]
-pub struct SetupCall {
+/// An API method name and its own parameters - the shape both a `[[setup]]` table (task 27)
+/// and a mid-scenario `Step::Call` (`a-window-to-work-in` task 09) parse to, the same shape
+/// `main.rs`'s own `call()` helper already takes for `session.new`/`tab.list`: any API method,
+/// with no allow-list of its own - the server, not this tool, is the one authority on whether
+/// a given method and its parameters are valid.
+#[derive(Debug, Clone)]
+pub struct ApiCall {
     pub method: String,
     pub params: serde_json::Map<String, serde_json::Value>,
 }
@@ -48,6 +50,7 @@ pub struct SetupCall {
 /// How a scenario's own author says a [`Step::Key`]'s effect is to be confirmed before the
 /// sampler captures it (this task's own pull request) - named explicitly, by the scenario itself, never
 /// guessed by the tool from the key's own name.
+#[derive(Debug)]
 pub enum Confirm {
     /// The common case (an echoed arrow, a key that moves the cursor): the sampler waits,
     /// bounded (R6), for the harness's own second connection to see the server send a new
@@ -71,6 +74,7 @@ pub enum Confirm {
 }
 
 /// One step of a scenario's scripted timeline.
+#[derive(Debug)]
 pub enum Step {
     /// A keystroke, in [`gpui::Keystroke::parse_with_os`]'s own syntax (e.g. `"left"`,
     /// `"backspace"`) - dispatched through `Window::dispatch_keystroke`, gpui's own public,
@@ -179,6 +183,38 @@ pub enum Step {
         shift: bool,
         confirm: Confirm,
     },
+    /// `a-window-to-work-in` task 09's own addition (R11): an arbitrary API call, issued
+    /// against the running server mid-timeline, over the harness's own second "wait"
+    /// connection - the one place `scenario::ApiCall`'s own doc names as the mid-scenario
+    /// counterpart to a `[[setup]]` table. `target`/`direction`/every other parameter a
+    /// method takes is this call's own `params`, substituted (`"$tab"`/`"$last_pane"`) the
+    /// same way a setup call's own `target` already is - the same substitution state
+    /// (`main.rs`'s own `last_pane_id`) is carried from setup into the scripted timeline for
+    /// this reason, rather than reset at the timeline's own start.
+    ///
+    /// This step's own confirmation is the call's own reply arriving - never
+    /// `Confirm::SeqAdvances`/`NoOutput`, neither of which applies: a server mutation such as
+    /// `pane.split` writes nothing to the attached pane's own output stream at all, so there
+    /// is no pane-wide `seq` for it to advance (R11's own "Checked by" text, read against
+    /// `a-window-to-work-in` R10 - not yet built - found, on this task's own pull request, to
+    /// assume the window's drawn state already reflects a mid-scenario mutation; it does not,
+    /// until R10's own reconciliation lands, so this step's own proof is the server's tree,
+    /// through [`Step::ExpectPaneCount`], never the window's pixels). No bounded poll is
+    /// needed for the call itself either: the kernel is synchronous (`.claude/rules/
+    /// kernel.md`), so the mutation is already applied by the time this call's own reply is
+    /// in hand - the same reasoning that makes a bounded `Step::ExpectPaneCount` right after
+    /// one still correct rather than racing it.
+    Call(ApiCall),
+    /// `a-window-to-work-in` task 09's own addition: a declarative, server-side assertion - the
+    /// scenario author's own literal expected pane count for the one tab this harness ever
+    /// runs, checked by a fresh `pane.list` over the wait connection (never inferred from how
+    /// many `[[setup]]`/`Step::Call` entries ran, the harness's own earlier, broken
+    /// assumption named on this task's own pull request as departure 4 against pull request
+    /// 266's own finding). Bounded (R6, R3), the same shape every other wait in this crate
+    /// already is, even though the kernel's own synchronous reply ordering means this should
+    /// always resolve on its first pass - a condition genuinely checked, never merely assumed
+    /// to already hold.
+    ExpectPaneCount(usize),
 }
 
 /// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
@@ -219,11 +255,13 @@ struct RawFile {
 }
 
 /// One `[[setup]]` table's own raw shape: `call = "pane.split"` plus that method's own
-/// parameters, flattened alongside it - the same `call = "..."` naming convention R11's
-/// own (not-yet-built) mid-scenario mutation step is expected to use, named here first.
-/// `deny_unknown_fields` is not available here (`RawStep`'s own doc on the same point):
-/// serde does not support it together with `#[serde(flatten)]`, and `params` is a flatten
-/// field by design, since a call's own parameters are open-ended, not a fixed, named set.
+/// parameters, flattened alongside it - `deny_unknown_fields` is not available here
+/// (`RawStep`'s own doc on the same point): serde does not support it together with
+/// `#[serde(flatten)]`, and `params` is a flatten field by design, since a call's own
+/// parameters are open-ended, not a fixed, named set. A `[[setup]]` table stands alone, never
+/// inside `RawStep`'s own `deny_unknown_fields`-guarded enum, so this flat shape is safe here.
+/// `RawStep::Call`'s own doc explains why a mid-scenario `Step::Call` could not use the
+/// identical flat shape and uses a nested `[step.params]` table instead.
 #[derive(Deserialize)]
 struct RawSetupCall {
     call: String,
@@ -233,11 +271,13 @@ struct RawSetupCall {
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
 /// `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`
-/// (optionally with `report = true`), `pane_input = "..."`, or `mouse = "down"`/`"up"`/
-/// `"move"` with `column`/`row` and optionally `button`/`shift`/`confirm` - exactly one of
-/// the eight, never more than one and never none - `untagged` picks the matching shape by
-/// which field is present, so a scenario author's mistake (two, or neither) is a parse
-/// error naming the step, not a silently wrong one.
+/// (optionally with `report = true`), `pane_input = "..."`, `mouse = "down"`/`"up"`/
+/// `"move"` with `column`/`row` and optionally `button`/`shift`/`confirm`, `call = "..."`
+/// with an optional `[step.params]` table (`a-window-to-work-in` task 09's own addition), or
+/// `expect_pane_count = N` (that same task's own second addition) - exactly one of the ten,
+/// never more than one and never none - `untagged` picks the matching shape by which field is
+/// present, so a scenario author's mistake (two, or neither) is a parse error naming the step,
+/// not a silently wrong one.
 ///
 /// `deny_unknown_fields` on the enum itself (task 09's own addition, confirmed directly
 /// against this crate's own `toml`/`serde` versions before relying on it, not assumed from
@@ -294,6 +334,26 @@ enum RawStep {
         #[serde(default)]
         confirm: RawConfirm,
     },
+    /// `a-window-to-work-in` task 09's own addition ([`Step::Call`]'s own doc): `params` is a
+    /// named, nested table (`[step.params]`), never flattened alongside `call` the way a
+    /// `[[setup]]` table's own `RawSetupCall` is - confirmed directly, not assumed, against
+    /// this crate's own `toml`/`serde` versions (this task's own pull request has the probe):
+    /// `#[serde(flatten)]` on one variant of an enum carrying `#[serde(untagged,
+    /// deny_unknown_fields)]` does not merely lose the `deny_unknown_fields` guard for that
+    /// variant, it makes every value naming `call` fail to parse at all ("data did not match
+    /// any variant"), since the flattened keys are no longer told apart from genuinely
+    /// unknown ones once any variant uses `deny_unknown_fields`. A nested table carries no
+    /// such restriction and keeps every other variant's own `deny_unknown_fields` protection
+    /// intact.
+    Call {
+        call: String,
+        #[serde(default)]
+        params: toml::Table,
+    },
+    /// `a-window-to-work-in` task 09's own addition ([`Step::ExpectPaneCount`]'s own doc): a
+    /// bare integer, the same "almost every step is one field" shape `wait_ms`/`scroll`
+    /// already have.
+    ExpectPaneCount { expect_pane_count: usize },
 }
 
 /// `confirm`'s own two spellings in the TOML ([`Confirm`]'s own doc) - almost every key
@@ -341,13 +401,20 @@ fn confirm_from_raw(raw: RawConfirm) -> Confirm {
     }
 }
 
-/// Converts one parsed `[[step]]` into its [`Step`] value - a pure, infallible mapping with
-/// no file or path involved, pulled out of [`Scenario::load`] so it has its own unit tests
-/// independent of reading a scenario file at all (`load`'s own path-carrying checks, such as
-/// an empty `text` step, stay in `load` itself, over the converted [`Step`]s, so their panic
-/// messages can still name the scenario's own path).
-fn step_from_raw(raw: RawStep) -> Step {
-    match raw {
+/// Converts one parsed `[[step]]` into its [`Step`] value - pulled out of [`Scenario::load`]
+/// so it has its own unit tests independent of reading a scenario file at all (`load`'s own
+/// path-carrying checks, such as an empty `text` step, stay in `load` itself, over the
+/// converted [`Step`]s, so their panic messages can still name the scenario's own path).
+///
+/// Fallible since `a-window-to-work-in` task 09's own addition of `RawStep::Call`: every other
+/// variant still converts infallibly, but this function's own signature is for the one
+/// [`Step`] as a whole, not per-variant.
+///
+/// # Errors
+/// Only `RawStep::Call` can fail, and only the way [`api_call_from_raw`] can
+/// ([`find_value_this_format_cannot_send`]'s own doc).
+fn step_from_raw(raw: RawStep) -> Result<Step, String> {
+    Ok(match raw {
         RawStep::Key { key, confirm } => Step::Key {
             key,
             confirm: confirm_from_raw(confirm),
@@ -388,7 +455,11 @@ fn step_from_raw(raw: RawStep) -> Step {
             shift,
             confirm: confirm_from_raw(confirm),
         },
-    }
+        RawStep::Call { call, params } => Step::Call(api_call_from_raw(call, params)?),
+        RawStep::ExpectPaneCount { expect_pane_count } => {
+            Step::ExpectPaneCount(expect_pane_count)
+        }
+    })
 }
 
 /// Finds a value, anywhere under `value` (including nested inside a table or an array), that
@@ -434,18 +505,20 @@ fn find_value_this_format_cannot_send(value: &toml::Value, path: &str) -> Option
     }
 }
 
-/// Converts one parsed `[[setup]]` table into its [`SetupCall`] - a pure mapping with no
-/// file or path involved, pulled out of [`Scenario::load`] the same way [`step_from_raw`] is,
-/// so it has its own unit tests independent of reading a scenario file at all (`load`'s own
-/// path- and method-carrying panic message stays in `load` itself).
+/// Converts a raw `method` name plus its own raw `params` table into an [`ApiCall`] - the one
+/// place this conversion happens, shared by a `[[setup]]` table (`setup_call_from_raw`) and a
+/// mid-scenario `Step::Call` (`step_from_raw`, through this same function) - `a-window-to-
+/// work-in` task 09's own departure 5: the same refusal of a value this format cannot send
+/// faithfully, by the same code, never a second copy for the step's own, differently-shaped
+/// raw table.
 ///
 /// # Errors
-/// If any of `raw.params`, at any depth, is a non-finite float or a TOML datetime
+/// If any of `params`, at any depth, is a non-finite float or a TOML datetime
 /// ([`find_value_this_format_cannot_send`]'s own doc) - the path and kind of the offending
 /// value, never the scenario's own path or the call's own method (the caller already knows
 /// both and adds them).
-fn setup_call_from_raw(raw: RawSetupCall) -> Result<SetupCall, String> {
-    for (key, value) in &raw.params {
+fn api_call_from_raw(method: String, params: toml::Table) -> Result<ApiCall, String> {
+    for (key, value) in &params {
         if let Some(reason) = find_value_this_format_cannot_send(value, key) {
             return Err(reason);
         }
@@ -454,18 +527,29 @@ fn setup_call_from_raw(raw: RawSetupCall) -> Result<SetupCall, String> {
     // any of these) converts to JSON unchanged - `serde_json::to_value` has no error path
     // for any of them - which is why this `.expect()`s rather than matching the `Result` a
     // second time the way `main.rs`'s own `call()` helper would for a real I/O boundary.
-    let mut params = Map::new();
-    for (key, value) in raw.params {
+    let mut json_params = Map::new();
+    for (key, value) in params {
         let json_value = serde_json::to_value(value).expect(
             "every TOML value that is not a non-finite float or a datetime converts to JSON \
              unchanged - just confirmed by find_value_this_format_cannot_send above",
         );
-        params.insert(key, json_value);
+        json_params.insert(key, json_value);
     }
-    Ok(SetupCall {
-        method: raw.call,
-        params,
+    Ok(ApiCall {
+        method,
+        params: json_params,
     })
+}
+
+/// Converts one parsed `[[setup]]` table into its [`ApiCall`] - a pure mapping with no
+/// file or path involved, pulled out of [`Scenario::load`] the same way [`step_from_raw`] is,
+/// so it has its own unit tests independent of reading a scenario file at all (`load`'s own
+/// path- and method-carrying panic message stays in `load` itself).
+///
+/// # Errors
+/// [`api_call_from_raw`]'s own doc.
+fn setup_call_from_raw(raw: RawSetupCall) -> Result<ApiCall, String> {
+    api_call_from_raw(raw.call, raw.params)
 }
 
 impl Scenario {
@@ -474,11 +558,12 @@ impl Scenario {
     ///
     /// # Panics
     /// If the file cannot be read, does not parse as a scenario, names an empty `program`,
-    /// or names a `[[setup]]` call whose own parameters, at any depth, hold a non-finite
-    /// float or a TOML datetime ([`find_value_this_format_cannot_send`]'s own doc) - this is
-    /// a capture tool a worker runs by hand (R3's own "nobody at it" never claims quiet
-    /// failure), so failing loudly with the real reason is the honest behaviour, not a
-    /// `Result` an exit path has to decide how to print.
+    /// or names a `[[setup]]` call or a mid-scenario `Step::Call` whose own parameters, at any
+    /// depth, hold a non-finite float or a TOML datetime ([`find_value_this_format_cannot_
+    /// send`]'s own doc, shared by both through [`api_call_from_raw`]) - this is a capture
+    /// tool a worker runs by hand (R3's own "nobody at it" never claims quiet failure), so
+    /// failing loudly with the real reason is the honest behaviour, not a `Result` an exit
+    /// path has to decide how to print.
     #[must_use]
     pub fn load(root: &Path, name: &str) -> Self {
         let path = root
@@ -502,7 +587,7 @@ impl Scenario {
             !raw.step.is_empty(),
             "scenario {path:?} names no steps at all"
         );
-        let setup: Vec<SetupCall> = raw
+        let setup: Vec<ApiCall> = raw
             .setup
             .into_iter()
             .map(|raw_call| {
@@ -515,7 +600,19 @@ impl Scenario {
                 })
             })
             .collect();
-        let steps: Vec<Step> = raw.step.into_iter().map(step_from_raw).collect();
+        let steps: Vec<Step> = raw
+            .step
+            .into_iter()
+            .enumerate()
+            .map(|(index, raw_step)| {
+                step_from_raw(raw_step).unwrap_or_else(|reason| {
+                    panic!(
+                        "scenario {path:?}: step {index} names a parameter this format cannot \
+                         send unchanged: {reason}"
+                    )
+                })
+            })
+            .collect();
         for (index, step) in steps.iter().enumerate() {
             if let Step::Type(text) = step {
                 assert!(
@@ -571,12 +668,12 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Confirm, MouseAction, MouseButton, RawSetupCall, RawStep, Step, setup_call_from_raw,
-        step_from_raw,
+        Confirm, MouseAction, MouseButton, RawSetupCall, RawStep, Step, api_call_from_raw,
+        setup_call_from_raw, step_from_raw,
     };
 
     /// A `[[setup]]` table naming `call` plus its own flat parameters parses, through
-    /// [`RawSetupCall`] and [`setup_call_from_raw`], to the right [`super::SetupCall`] -
+    /// [`RawSetupCall`] and [`setup_call_from_raw`], to the right [`super::ApiCall`] -
     /// `method` from `call`, every other key carried into `params` unchanged, and `call`
     /// itself never leaking into `params` (`#[serde(flatten)]`'s own contract: the field it
     /// decorates excludes the struct's other, named fields).
@@ -697,7 +794,7 @@ mod tests {
     #[test]
     fn focus_true_parses_to_the_right_step() {
         let raw: RawStep = toml::from_str("focus = true").expect("a bare `focus = true` step");
-        assert!(matches!(step_from_raw(raw), Step::Focus(true)));
+        assert!(matches!(step_from_raw(raw).unwrap(), Step::Focus(true)));
     }
 
     /// The other direction of the same pair (R6's own "a branch... has its own test",
@@ -706,7 +803,7 @@ mod tests {
     #[test]
     fn focus_false_parses_to_the_right_step() {
         let raw: RawStep = toml::from_str("focus = false").expect("a bare `focus = false` step");
-        assert!(matches!(step_from_raw(raw), Step::Focus(false)));
+        assert!(matches!(step_from_raw(raw).unwrap(), Step::Focus(false)));
     }
 
     /// A step naming one variant's own field *and* its own optional field (`key` together
@@ -758,7 +855,7 @@ mod tests {
     fn scroll_positive_parses_to_the_right_step() {
         let raw: RawStep = toml::from_str("scroll = 5").expect("a bare `scroll = 5` step");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: 5,
                 report: false,
@@ -774,7 +871,7 @@ mod tests {
     fn scroll_negative_parses_to_the_right_step() {
         let raw: RawStep = toml::from_str("scroll = -3").expect("a bare `scroll = -3` step");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: -3,
                 report: false,
@@ -791,7 +888,7 @@ mod tests {
         let raw: RawStep =
             toml::from_str("scroll = 2\nreport = true\n").expect("scroll with report = true");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: 2,
                 report: true,
@@ -807,7 +904,7 @@ mod tests {
         let raw: RawStep =
             toml::from_str("scroll = 2\nshift = true\n").expect("scroll with shift = true");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: 2,
                 report: false,
@@ -835,7 +932,7 @@ mod tests {
     fn pane_input_parses_to_the_right_step() {
         let raw: RawStep =
             toml::from_str("pane_input = \"hi\"\n").expect("a bare `pane_input` step");
-        assert!(matches!(step_from_raw(raw), Step::PaneInput(text) if text == "hi"));
+        assert!(matches!(step_from_raw(raw).unwrap(), Step::PaneInput(text) if text == "hi"));
     }
 
     /// A `[[step]]` naming `pane_input` alongside another variant's own field is refused -
@@ -860,7 +957,7 @@ mod tests {
         let raw: RawStep = toml::from_str("mouse = \"down\"\ncolumn = 5\nrow = 3\n")
             .expect("a bare mouse-down step with column/row");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Mouse {
                 action: MouseAction::Down,
                 column: 5,
@@ -879,7 +976,7 @@ mod tests {
         let raw: RawStep = toml::from_str("mouse = \"up\"\ncolumn = 1\nrow = 1\n")
             .expect("a bare mouse-up step with column/row");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Mouse {
                 action: MouseAction::Up,
                 ..
@@ -894,7 +991,7 @@ mod tests {
         let raw: RawStep = toml::from_str("mouse = \"move\"\ncolumn = 1\nrow = 1\n")
             .expect("a bare mouse-move step with column/row");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Mouse {
                 action: MouseAction::Move,
                 ..
@@ -913,7 +1010,7 @@ mod tests {
         )
         .expect("a mouse step naming every optional field");
         assert!(matches!(
-            step_from_raw(raw),
+            step_from_raw(raw).unwrap(),
             Step::Mouse {
                 action: MouseAction::Down,
                 column: 7,
@@ -936,6 +1033,122 @@ mod tests {
             result.is_err(),
             "a step naming mouse alongside another variant's own field should be refused, \
              not silently parsed as one of them with the other field ignored"
+        );
+    }
+
+    // --- `a-window-to-work-in` task 09's own addition: `Step::Call`/`Step::ExpectPaneCount` -----
+
+    /// `call = "pane.split"` with a nested `[params]` table parses, through [`RawStep`] and
+    /// [`step_from_raw`], to the right [`Step::Call`] - the nested-table shape
+    /// [`RawStep`]'s own doc on `Call` explains (never the flat shape a `[[setup]]` table
+    /// uses, which this exact enum's own `deny_unknown_fields` cannot carry - this task's own
+    /// pull request has the probe that found this empirically, not assumed).
+    #[test]
+    fn call_with_a_nested_params_table_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str(
+            "call = \"pane.split\"\n[params]\ntarget = \"$last_pane\"\ndirection = \"right\"\n",
+        )
+        .expect("a call step naming `call` plus a nested `[params]` table");
+        let step = step_from_raw(raw).expect("ordinary string parameters should convert");
+        let Step::Call(call) = step else {
+            panic!("expected Step::Call, got something else");
+        };
+        assert_eq!(call.method, "pane.split");
+        assert_eq!(call.params.get("target"), Some(&json!("$last_pane")));
+        assert_eq!(call.params.get("direction"), Some(&json!("right")));
+    }
+
+    /// `call = "..."` with no `[params]` table at all still parses - a method taking no
+    /// parameters (or none a scenario needs to name) is not forced to write an empty table.
+    #[test]
+    fn call_with_no_params_table_still_parses() {
+        let raw: RawStep =
+            toml::from_str("call = \"tab.new\"\n").expect("a call step naming no params at all");
+        let step = step_from_raw(raw).expect("no params at all should still convert");
+        let Step::Call(call) = step else {
+            panic!("expected Step::Call, got something else");
+        };
+        assert_eq!(call.method, "tab.new");
+        assert!(call.params.is_empty());
+    }
+
+    /// A non-finite float in a mid-scenario call's own `[params]` table is refused the same
+    /// way a `[[setup]]` call's own is (`a-window-to-work-in` task 09's own departure 5: the
+    /// same refusal, by the same code, never a copy) - confirmed directly against
+    /// [`step_from_raw`]'s own error path, not only against [`setup_call_from_raw`]'s.
+    #[test]
+    fn call_param_with_a_non_finite_float_is_refused() {
+        let raw: RawStep = toml::from_str("call = \"pane.split\"\n[params]\nvalue = nan\n")
+            .expect("parses - the refusal happens in step_from_raw, not here");
+        let error = step_from_raw(raw).expect_err("a non-finite float should be refused");
+        assert!(
+            error.contains("non-finite float"),
+            "expected the refusal to name the value as a non-finite float, got: {error}"
+        );
+        assert!(
+            error.contains("value"),
+            "expected the refusal to name the parameter's own key, got: {error}"
+        );
+    }
+
+    /// The other kind of value this format cannot send unchanged - a TOML datetime - is
+    /// refused through `Step::Call`'s own path too, naming the value's own key and kind -
+    /// `api_call_from_raw` is the one function both paths share, exercised here directly
+    /// rather than only through `step_from_raw`, to show the sharing itself, not only its
+    /// effect.
+    #[test]
+    fn call_param_with_a_datetime_is_refused_through_the_shared_function() {
+        let mut params = toml::Table::new();
+        params.insert(
+            "when".to_string(),
+            toml::Value::Datetime("2020-01-01T00:00:00Z".parse().expect("a valid datetime")),
+        );
+        let error = api_call_from_raw("pane.split".to_string(), params)
+            .expect_err("a datetime should be refused");
+        assert!(
+            error.contains("datetime"),
+            "expected the refusal to name the value as a datetime, got: {error}"
+        );
+        assert!(
+            error.contains("when"),
+            "expected the refusal to name the parameter's own key, got: {error}"
+        );
+    }
+
+    /// A `[[step]]` naming `call` alongside another variant's own field is refused -
+    /// confirmed directly for this specific new variant, the same as every other one above.
+    #[test]
+    fn step_naming_call_and_another_field_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("call = \"pane.split\"\nfocus = true\n");
+        assert!(
+            result.is_err(),
+            "a step naming call alongside another variant's own field should be refused, not \
+             silently parsed as one of them with the other field ignored"
+        );
+    }
+
+    /// `expect_pane_count = 2` parses to the right [`Step::ExpectPaneCount`] value - the same
+    /// bare-field shape `wait_ms`/`scroll` already have.
+    #[test]
+    fn expect_pane_count_parses_to_the_right_step() {
+        let raw: RawStep =
+            toml::from_str("expect_pane_count = 2\n").expect("a bare `expect_pane_count` step");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::ExpectPaneCount(2)
+        ));
+    }
+
+    /// A `[[step]]` naming `expect_pane_count` alongside another variant's own field is
+    /// refused - confirmed directly for this specific new variant, the same as every other
+    /// one above.
+    #[test]
+    fn step_naming_expect_pane_count_and_another_field_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("expect_pane_count = 2\nfocus = true\n");
+        assert!(
+            result.is_err(),
+            "a step naming expect_pane_count alongside another variant's own field should be \
+             refused, not silently parsed as one of them with the other field ignored"
         );
     }
 }

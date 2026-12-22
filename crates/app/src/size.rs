@@ -94,6 +94,52 @@ pub(crate) fn declare_if_changed(declared: GridSize, computed: GridSize) -> Opti
     }
 }
 
+/// doc-15 R100's own floor, 20 columns by 4 rows - duplicated here, not imported, because
+/// the kernel's own matching constants (`MIN_COLUMNS`/`MIN_ROWS`, `crates/kernel/src/
+/// tab.rs`) are private, and `.claude/rules/architecture.md` forbids this crate depending
+/// on the kernel at all even if they were not. Keep this pair equal to the kernel's own by
+/// hand; this task's own design artifact states a related but distinct pixel floor for a
+/// split (200 by 110px, the Layout page's own Split card) - a different quantity, in
+/// different units, for a different moment (split time, enforced in the kernel already);
+/// these two cells are the one this function enforces, for the one case this task's own
+/// requirement (R5) adds: a whole-window shrink, never a split or a border drag (both
+/// already the kernel's own job, unaffected by this file).
+pub(crate) const MIN_COLUMNS: u16 = 20;
+pub(crate) const MIN_ROWS: u16 = 4;
+
+/// The per-pane half of the resize coalescer (`a-window-to-work-in` task 04) - the same
+/// decision [`declare_if_changed`] makes, with two cases checked first, both decided here
+/// rather than at the call site so a test can drive them with no `gpui::Window` at all
+/// (`.claude/rules/testing.md`): `ended` (a pane nothing will ever read a declaration for
+/// again, TASK-1.129 - `window.rs`'s own `on_resize` also skips the computation that would
+/// lead to one, as a cheap skip, but this is the one place that actually decides it), then
+/// the floor - once a pane's own rectangle would compute a grid narrower than
+/// [`MIN_COLUMNS`] or shorter than [`MIN_ROWS`], this returns `None` and `declared` is
+/// never replaced, however much smaller `computed` has become since - doc-15 R100, read
+/// literally ("cropped"), not a new mechanism: the render path
+/// (`metrics::CellMetrics::visible_rows`/`visible_columns`, driven by the pane's own
+/// current, real rectangle, never by what was last declared) already draws only the
+/// portion of a grid bigger than its own bounds that fits - exactly what happens here once
+/// a redeclaration is skipped and the model stays at its last, floor-or-above size while
+/// the rectangle keeps shrinking underneath it.
+///
+/// Applies only to a pane's own declaration, never the tab-wide one: the tab-wide size is
+/// the window's whole content area, never any one pane's rectangle
+/// (`window.rs`'s own module doc on why it is computed once, not per pane), so
+/// [`grid_size`]'s own 1x1 floor is the only limit it ever needs - an ended pane still
+/// skips the tab-wide call too, but by `window.rs`'s own key choice (a live pane's stream),
+/// not by anything in this file.
+pub(crate) fn declare_pane_size_if_due(
+    ended: bool,
+    declared: GridSize,
+    computed: GridSize,
+) -> Option<GridSize> {
+    if ended || computed.columns < MIN_COLUMNS || computed.rows < MIN_ROWS {
+        return None;
+    }
+    declare_if_changed(declared, computed)
+}
+
 /// Runs the coalescer over a whole sequence of computed sizes, starting from `initial` (the
 /// size already declared before this sequence began), returning the sizes it would actually
 /// send, in order. A pure simulation of the real resize-driven loop (`AppWindow::on_resize`,
@@ -195,6 +241,60 @@ mod tests {
         assert_eq!(
             declare_if_changed(size(80, 24), size(81, 24)),
             Some(size(81, 24))
+        );
+    }
+
+    // --- declare_pane_size_if_due (a-window-to-work-in task 04, doc-15 R100) -----------
+
+    #[test]
+    fn a_computed_size_at_or_above_the_floor_behaves_exactly_like_declare_if_changed() {
+        assert_eq!(
+            declare_pane_size_if_due(false, size(80, 24), size(MIN_COLUMNS, MIN_ROWS)),
+            Some(size(MIN_COLUMNS, MIN_ROWS)),
+            "exactly at the floor in both dimensions is still declared"
+        );
+        assert_eq!(
+            declare_pane_size_if_due(false, size(80, 24), size(80, 24)),
+            None,
+            "unchanged, above the floor: still deduplicated the same as declare_if_changed"
+        );
+    }
+
+    #[test]
+    fn a_computed_size_narrower_than_the_floor_keeps_the_last_declared_size() {
+        assert_eq!(
+            declare_pane_size_if_due(false, size(80, 24), size(MIN_COLUMNS - 1, 24)),
+            None,
+            "one column under the floor - no smaller size is declared"
+        );
+    }
+
+    #[test]
+    fn a_computed_size_shorter_than_the_floor_keeps_the_last_declared_size() {
+        assert_eq!(
+            declare_pane_size_if_due(false, size(80, 24), size(80, MIN_ROWS - 1)),
+            None,
+            "one row under the floor - no smaller size is declared"
+        );
+    }
+
+    #[test]
+    fn below_the_floor_in_both_dimensions_at_once_still_keeps_the_last_declared_size() {
+        assert_eq!(
+            declare_pane_size_if_due(false, size(80, 24), size(1, 1)),
+            None,
+            "a rectangle that has nearly vanished is held at the last floor-or-above size, \
+             not declared at its own degenerate 1x1 floor"
+        );
+    }
+
+    #[test]
+    fn an_ended_pane_is_never_sent_a_declaration_even_above_the_floor() {
+        assert_eq!(
+            declare_pane_size_if_due(true, size(80, 24), size(100, 30)),
+            None,
+            "ended wins over every other case - a real, above-the-floor, genuinely changed \
+             size is still refused"
         );
     }
 

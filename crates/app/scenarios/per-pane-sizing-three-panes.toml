@@ -1,0 +1,42 @@
+# `a-window-to-work-in` task 04's own proof (R5, "Done when"): the owner's own "three-pane
+# scenario" - `split-three-panes.toml`'s own exact layout (the same two chained, same-axis
+# `right` splits, the same reasoning for why that shape, not an uneven ratio, is what
+# actually exercises a genuinely fractional split boundary today), but each pane prints its
+# own real size (`stty size`'s own two numbers, rows then columns) instead of a fixed name,
+# so the still shows each pane's own real size on its own screen - the three must not all
+# agree, and each must match `layout::pane_rectangles`' own prediction for that pane's own
+# rectangle, composed with the content padding and the real cell metrics this run's own
+# font measures. `split-three-panes.toml`'s own comment already works out the *pixel*
+# geometry (corrected here - an earlier version of this comment wrongly called 441px "pane
+# B's own width"; it is not): pane A, the first split's own left child, is 444px wide (half
+# of the content's own 888px, even, no fraction). Its own right-hand sibling - *not yet*
+# pane B or C - is 441px wide (894, the content's own right edge, minus 453, that sibling's
+# own left edge): an *odd* extent, split again 1:1 into B and C, each roughly half of 441,
+# not of 444 - the genuinely fractional boundary this scenario (like `split-three-panes.
+# toml`) exercises, and why B and C's own columns differ from A's by more than simple
+# halving would suggest, and from each other by rounding.
+#
+# Every pane program here is fixed and explicit (R4), never `$SHELL`, and prints nothing
+# from its environment or working directory, the same convention `echoed-keys.toml`'s own
+# comment states. Each polls its own `stty size` (up to 2s, in 0.1s steps) until it differs
+# from its own first reading, then prints whatever it currently reads - found necessary
+# while building this scenario (`per-pane-sizing-two-across.toml`'s own comment explains
+# why: a setup call's own program starts well before the headless window ever attaches and
+# declares anything, so a plain one-shot `stty size` would print the pty's own untouched
+# startup size instead).
+program = ["sh", "-c", "v0=$(stty size); v=$v0; i=0; while [ $i -lt 20 ]; do sleep 0.1; v=$(stty size); if [ \"$v\" != \"$v0\" ]; then break; fi; i=$((i + 1)); done; printf '%s' \"$v\"; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "v0=$(stty size); v=$v0; i=0; while [ $i -lt 20 ]; do sleep 0.1; v=$(stty size); if [ \"$v\" != \"$v0\" ]; then break; fi; i=$((i + 1)); done; printf '%s' \"$v\"; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "v0=$(stty size); v=$v0; i=0; while [ $i -lt 20 ]; do sleep 0.1; v=$(stty size); if [ \"$v\" != \"$v0\" ]; then break; fi; i=$((i + 1)); done; printf '%s' \"$v\"; exec sleep 1000"]
+
+[[step]]
+wait_ms = 2500

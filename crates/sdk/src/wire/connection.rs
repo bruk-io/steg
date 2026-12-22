@@ -422,6 +422,33 @@ impl Connection {
         self.call("tab.declare-size", params)
     }
 
+    /// Declares the caller's own size for a pane (`pane.declare-size`,
+    /// `a-window-to-work-in` task 28): the same shape as [`Connection::
+    /// declare_size`], a pane as the target rather than a tab. Independent
+    /// of any size declared for the pane's own tab, and of its siblings -
+    /// needs no tab-wide size to exist first (task 28's own design: "a
+    /// pane's own declared size does not need a whole to exist").
+    ///
+    /// # Errors
+    /// The same as [`Connection::call`].
+    ///
+    /// # Panics
+    /// Never in practice, the same as [`Connection::call`].
+    pub fn declare_pane_size(
+        &mut self,
+        pane: Option<&str>,
+        columns: u16,
+        rows: u16,
+    ) -> Result<(u64, Vec<u8>), ApiError> {
+        let mut params = Map::new();
+        if let Some(pane) = pane {
+            params.insert("target".to_owned(), Value::String(pane.to_owned()));
+        }
+        params.insert("columns".to_owned(), Value::Number(columns.into()));
+        params.insert("rows".to_owned(), Value::Number(rows.into()));
+        self.call("pane.declare-size", params)
+    }
+
     // --- server-side output ---------------------------------------------
 
     /// Reads the client's first frame and answers it: `Accept` with the

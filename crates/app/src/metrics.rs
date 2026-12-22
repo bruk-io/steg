@@ -502,6 +502,49 @@ mod tests {
         );
     }
 
+    // --- a-window-to-work-in task 04, doc-15 R100: a pane held at the floor is drawn
+    // --- cropped, through the same bounds-driven mechanism the test above already
+    // --- proves - no new mechanism, the task's own words, confirmed directly for this
+    // --- exact scenario: `size::declare_pane_size_if_due` stops redeclaring once a
+    // --- pane's own rectangle would go under the 20x4 floor, so the model stays at its
+    // --- last, floor-or-above size (20 columns, 4 rows here) while the pane's own real
+    // --- rectangle keeps shrinking underneath it - `visible_rows`/`visible_columns`
+    // --- read that real, current rectangle directly, never what was last declared,
+    // --- so they report fewer than the model's own 20x4 the moment the rectangle is
+    // --- smaller than that, with no further code of this task's own needed. -----------
+
+    #[test]
+    fn a_pane_held_at_the_floor_is_drawn_cropped_once_its_own_rectangle_shrinks_further() {
+        let metrics = CellMetrics {
+            cell_width: px(8.0),
+            line_height: px(10.0),
+            family: "test".into(),
+        };
+        let model_row_count = 4; // the held-at-the-floor model: MIN_ROWS rows exactly.
+        let model_column_count = 20; // MIN_COLUMNS, the other half of the same floor.
+
+        // The pane's own rectangle has shrunk well under what either dimension of the
+        // floor needs in pixels (20 columns * 8px = 160px, 4 rows * 10px = 40px) - exactly
+        // the state `declare_pane_size_if_due` would now refuse to redeclare for.
+        let shrunk_rect = Bounds::new(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(56.0), px(25.0)),
+        );
+
+        let visible_rows = metrics.visible_rows(shrunk_rect, model_row_count);
+        let visible_columns = metrics.visible_columns(shrunk_rect);
+
+        assert!(
+            visible_rows < model_row_count,
+            "fewer rows must fit than the floor-held model has: got {visible_rows}"
+        );
+        assert!(
+            visible_columns < model_column_count,
+            "fewer columns must fit than the floor-held model has: got {visible_columns}"
+        );
+        assert_eq!((visible_columns, visible_rows), (7, 2));
+    }
+
     // --- terminal_font_features (R4): operator ligatures off by default ----------------
 
     #[test]

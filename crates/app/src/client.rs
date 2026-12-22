@@ -163,6 +163,18 @@ enum WriterCommand {
         columns: u16,
         rows: u16,
     },
+    /// `pane.declare-size` (`a-window-to-work-in` task 04/28): the per-pane mirror of
+    /// `DeclareSize` above, sent for a pane's own rectangle rather than the tab's whole
+    /// content area - `stream` is this call's own target pane's own attachment (unlike
+    /// `DeclareSize`, where `stream` is carried only as `disarm`'s own key and is not the
+    /// call's target), so it serves both roles here: the `disarm` key and `pane_target`
+    /// together name the same pane.
+    DeclarePaneSize {
+        stream: u32,
+        pane_target: String,
+        columns: u16,
+        rows: u16,
+    },
     /// A `pane.page` request (TASK-1.115's own app-side half): `stream` names which pane's
     /// own attachment made it, `pane_target` is this call's own target (no longer one fixed
     /// value `Writer::new` was given), `first` names the starting row by its own absolute
@@ -295,6 +307,26 @@ impl Writer {
         });
     }
 
+    /// Hands `columns`/`rows` to the writer thread to declare for `pane_target`
+    /// (`a-window-to-work-in` task 04/28) - the per-pane mirror of [`Writer::declare_size`]
+    /// above, through the same non-blocking enqueue. `stream` is this pane's own
+    /// attachment, both the call's real target and `Writer::disarm`'s own per-stream key
+    /// (the same value, unlike `declare_size`'s own `stream`/`tab_target` pair).
+    pub(crate) fn declare_pane_size(
+        &mut self,
+        stream: u32,
+        pane_target: String,
+        columns: u16,
+        rows: u16,
+    ) {
+        self.try_send(WriterCommand::DeclarePaneSize {
+            stream,
+            pane_target,
+            columns,
+            rows,
+        });
+    }
+
     /// Hands a `pane.page` request to the writer thread (TASK-1.115's own app-side half,
     /// widened to a per-call target by a-window-to-work-in/26): the same non-blocking
     /// enqueue `send_input`/`declare_size` use, through the same single queue, so a page
@@ -419,6 +451,7 @@ fn write_loop(
         let stream = match &command {
             WriterCommand::Input { stream, .. }
             | WriterCommand::DeclareSize { stream, .. }
+            | WriterCommand::DeclarePaneSize { stream, .. }
             | WriterCommand::Page { stream, .. } => *stream,
         };
         // a-window-to-work-in/26: `Writer::disarm`'s own per-stream check - a disarmed
@@ -442,6 +475,15 @@ fn write_loop(
                 ..
             } => connection
                 .declare_size(Some(&tab_target), columns, rows)
+                .ok()
+                .map(|(_id, frame)| frame),
+            WriterCommand::DeclarePaneSize {
+                pane_target,
+                columns,
+                rows,
+                ..
+            } => connection
+                .declare_pane_size(Some(&pane_target), columns, rows)
                 .ok()
                 .map(|(_id, frame)| frame),
             WriterCommand::Page {

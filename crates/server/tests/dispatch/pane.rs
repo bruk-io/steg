@@ -1028,7 +1028,12 @@ fn pane_show_with_a_bare_position_and_no_context_at_all_names_the_missing_tab() 
 /// A bare name that matches no pane anywhere on the server reports
 /// `NoSuchTarget` (R6's own fallback genuinely ran and found nothing),
 /// never the missing-context message - even with no context at all to
-/// have refused it with instead.
+/// have refused it with instead. Task 12, item 2: the candidate count
+/// must be honest about what was actually searched - one real pane
+/// exists on this server (this session's own default pane), so the
+/// message says "1 candidate(s)", never "0" the way it did before the
+/// search's own `resolve_pane_by_name_anywhere` stopped hardcoding an
+/// empty list regardless of how many panes it actually walked.
 #[test]
 fn pane_show_with_a_bare_name_matching_nothing_and_no_context_is_not_found_not_incomplete() {
     let (mut tree, context, api) = tree_with_no_context();
@@ -1046,7 +1051,7 @@ fn pane_show_with_a_bare_name_matching_nothing_and_no_context_is_not_found_not_i
     assert_eq!(error.code, ErrorCode::NoSuchTarget);
     assert_eq!(
         error.message,
-        "\"nonsense\" matches nothing among 0 candidate(s)"
+        "\"nonsense\" matches nothing among 1 candidate(s)"
     );
 }
 

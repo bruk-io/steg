@@ -93,6 +93,16 @@ test-all: zig-deps-seeded
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
     {{quiet}} "tests (every crate)" -- cargo test --workspace
 
+# run one named test, or one test file, in one crate (`cargo test -p <package> <filter>`),
+# the same invocation shape `test`/`check-packages` already use - so it takes a
+# STEG_CHECK_SLOTS slot and the STEG_QUIET_TIMEOUT_S bound the way theirs do, with no new
+# code: steg_tools.quiet's own _HEAVY_CARGO_SUBCOMMANDS already lists `cargo test`
+test-one package filter: zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "test ({{package}}, {{filter}})" -- cargo test -p {{package}} {{filter}}
+
 # the tests for the tools in tools/
 test-tools:
     @{{quiet}} "tool tests" -- uv run --quiet --project tools pytest -q tools/tests

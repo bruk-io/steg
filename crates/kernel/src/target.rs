@@ -1917,6 +1917,153 @@ mod tests {
         }
     }
 
+    // --- Ambiguous carries only the matches, not the whole pool (review
+    // of this task's own pull request: `resolve_new`'s own doc comment
+    // already says so - "Carries only the candidates that matched" - but
+    // every surviving test that reaches an `Ambiguous` arm happens to
+    // have a pool the same size as its matches, so none would fail if
+    // that filtering broke. These three build a pool where some, not
+    // all, of the candidates match, for a session, a tab and a pane
+    // target, and assert the candidates are exactly the matches - not
+    // the whole pool - each with its own negative control, posted on the
+    // pull request.) ----------------------------------------------------
+
+    #[test]
+    fn tree_resolve_session_ambiguous_candidates_are_only_the_matches_not_the_whole_pool() {
+        let mut tree = Tree::new();
+        let first = tree.new_session(Some("work".to_string())).unwrap();
+        let second = tree.new_session(Some("work".to_string())).unwrap();
+        let _third = tree.new_session(Some("play".to_string())).unwrap();
+
+        match tree.resolve_session("work") {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "work");
+                assert_eq!(
+                    candidates,
+                    vec![
+                        super::Candidate {
+                            id: first.to_string(),
+                            label: Some("work".to_string()),
+                        },
+                        super::Candidate {
+                            id: second.to_string(),
+                            label: Some("work".to_string()),
+                        },
+                    ],
+                    "the third, non-matching session (\"play\") must not appear"
+                );
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_resolve_tab_path_ambiguous_candidates_are_only_the_matches_not_the_whole_pool() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let home_tab = tree.session(work).unwrap().tabs()[0].id();
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(home_tab)
+            .unwrap()
+            .set_label(Some("logs".to_string()))
+            .unwrap();
+        let second_tab = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let _third_tab = tree.new_tab(work, Some("home".to_string())).unwrap();
+
+        match tree.resolve_tab_path("logs", work) {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "logs");
+                assert_eq!(
+                    candidates,
+                    vec![
+                        super::Candidate {
+                            id: home_tab.to_string(),
+                            label: Some("logs".to_string()),
+                        },
+                        super::Candidate {
+                            id: second_tab.to_string(),
+                            label: Some("logs".to_string()),
+                        },
+                    ],
+                    "the third, non-matching tab (\"home\") must not appear"
+                );
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_resolve_pane_path_ambiguous_candidates_are_only_the_matches_not_the_whole_pool() {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let tab = tree.session(work).unwrap().tabs()[0].id();
+        let first = tree.session(work).unwrap().tab(tab).unwrap().panes()[0].id();
+        let second = tree
+            .split_pane(
+                first,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let third = tree
+            .split_pane(
+                second,
+                steg_sdk::Direction::Down,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        // `set_pane_label`/`Pane::set_label` enforce R4's own uniqueness
+        // guarantee (no two panes share a current name) and would refuse
+        // this outright - bypassed via `set_generated_name` directly, the
+        // same way `resolve_pane_by_name_anywhere_answers_ambiguous_if_
+        // the_uniqueness_guarantee_is_ever_broken` (below) forces its own
+        // collision, since this test needs the collision to exist, not
+        // to be refused.
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(tab)
+            .unwrap()
+            .pane_mut(first)
+            .unwrap()
+            .set_generated_name("dup".to_string());
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(tab)
+            .unwrap()
+            .pane_mut(second)
+            .unwrap()
+            .set_generated_name("dup".to_string());
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(tab)
+            .unwrap()
+            .pane_mut(third)
+            .unwrap()
+            .set_generated_name("solo".to_string());
+
+        match tree.resolve_pane_path("dup", work, tab) {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, "dup");
+                assert_eq!(
+                    candidates,
+                    vec![
+                        super::Candidate {
+                            id: first.to_string(),
+                            label: Some("dup".to_string()),
+                        },
+                        super::Candidate {
+                            id: second.to_string(),
+                            label: Some("dup".to_string()),
+                        },
+                    ],
+                    "the third, non-matching pane (\"solo\") must not appear"
+                );
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
+    }
+
     // --- resolve_pane_by_name_anywhere's own Ambiguous branch (review of
     // this task's own pull request) --------------------------------------
 

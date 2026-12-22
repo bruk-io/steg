@@ -442,10 +442,13 @@ impl Runtime {
 }
 
 /// The core of [`Runtime::apply_size_changed`] (§4), taking an already-
-/// locked `State`.
+/// locked `State`. `a-window-to-work-in` task 28: a leaf's own effective
+/// size is `None` when it has no declaration of its own and the tab has
+/// no declared size either to divide for it - nothing to resize it to, so
+/// it is skipped rather than resized unconditionally.
 pub(super) fn apply_size_changed_locked(state: &mut State, change: &SizeChanged) {
     for &(pane, size) in &change.panes {
-        if let Some(handle) = state.panes.get(&pane) {
+        if let (Some(handle), Some(size)) = (state.panes.get(&pane), size) {
             let _ = handle.resize(size.columns(), size.rows());
         }
     }
@@ -681,8 +684,8 @@ mod tests {
 
         let change = steg_kernel::SizeChanged {
             tab: state.tree.sessions()[0].tabs()[0].id(),
-            size: Size::new(40, 10),
-            panes: vec![(pane, Size::new(40, 10))],
+            size: Some(Size::new(40, 10)),
+            panes: vec![(pane, Some(Size::new(40, 10)))],
             viewers: Vec::new(),
         };
         super::apply_size_changed_locked(&mut state, &change);
@@ -806,6 +809,12 @@ mod tests {
                 .expect("this test always declares a size before checking")
                 .panes
                 .into_iter()
+                .map(|(pane, size)| {
+                    (
+                        pane,
+                        size.expect("this test always declares a size before checking"),
+                    )
+                })
                 .collect()
         }
 
@@ -1031,7 +1040,7 @@ mod tests {
             .tree
             .declare_size(client, tab_id, Size::new(5, 1))
             .unwrap();
-        assert_eq!(change.panes, vec![(pane, Size::new(5, 1))]);
+        assert_eq!(change.panes, vec![(pane, Some(Size::new(5, 1)))]);
 
         super::apply_size_changed_locked(&mut state, &change);
 

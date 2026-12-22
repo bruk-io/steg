@@ -106,12 +106,19 @@ pub struct MovedPane {
 pub struct SizeChanged {
     /// The tab whose size changed.
     pub tab: TabId,
-    /// Its new size, in whole cells.
-    pub size: Size,
+    /// Its new size, in whole cells. SCRATCH-MECHANICAL STATE
+    /// (`a-window-to-work-in` task 28, commit 1 of 2): `Option`-typed ahead
+    /// of the next commit's own per-leaf resolution, which can leave a
+    /// pane - and, once built, a tab - with no size at all; always `Some`
+    /// until then, since every caller still requires an explicit size to
+    /// run at all.
+    pub size: Option<Size>,
     /// Every pane's absolute size at the new total
     /// (`Layout::leaf_sizes(size)`) — what the server resizes each pane's
-    /// `Terminal` to (TASK-1.40's `PaneHandle::resize`).
-    pub panes: Vec<(PaneId, Size)>,
+    /// `Terminal` to (TASK-1.40's `PaneHandle::resize`). SCRATCH-MECHANICAL
+    /// STATE: `Option`-typed ahead of the next commit the same way `size`
+    /// above is; always `Some` until then.
+    pub panes: Vec<(PaneId, Option<Size>)>,
     /// Every client currently viewing this tab (R91: "every other client
     /// draws the terminal at that size") — who to tell.
     pub viewers: Vec<ClientId>,
@@ -561,15 +568,27 @@ impl Tree {
 
     /// Builds the "what happened" struct for a tab whose size just changed
     /// to `size` — assumes the caller already applied it via
-    /// `set_tab_size` and that `tab` is known to exist.
+    /// `set_tab_size` and that `tab` is known to exist. SCRATCH-MECHANICAL
+    /// STATE (`a-window-to-work-in` task 28, commit 1 of 2): `SizeChanged`'s
+    /// own fields are already `Option`-typed, but this function's own
+    /// logic is not yet restructured - it still requires an explicit
+    /// `size` and wraps the same ratio-only computation `leaf_sizes`
+    /// already gave, unconditionally `Some`, with no per-pane declaration
+    /// read at all yet. The real, per-leaf-independent version lands in
+    /// the next commit.
     fn size_changed(&self, tab: TabId, size: Size) -> SizeChanged {
         let tab_ref = self
             .tab_by_id(tab)
             .expect("caller just set this tab's size, so it exists");
         SizeChanged {
             tab,
-            size,
-            panes: tab_ref.layout().leaf_sizes(size),
+            size: Some(size),
+            panes: tab_ref
+                .layout()
+                .leaf_sizes(size)
+                .into_iter()
+                .map(|(pane, size)| (pane, Some(size)))
+                .collect(),
             viewers: self.viewers_of_tab(tab_ref),
         }
     }
@@ -3802,14 +3821,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(changed.tab, tab_id);
-        assert_eq!(changed.size, steg_sdk::Size::new(40, 10));
-        let expected_panes = tree
+        assert_eq!(changed.size, Some(steg_sdk::Size::new(40, 10)));
+        let expected_panes: Vec<(steg_sdk::PaneId, Option<steg_sdk::Size>)> = tree
             .session(session_id)
             .unwrap()
             .tab(tab_id)
             .unwrap()
             .layout()
-            .leaf_sizes(steg_sdk::Size::new(40, 10));
+            .leaf_sizes(steg_sdk::Size::new(40, 10))
+            .into_iter()
+            .map(|(pane, size)| (pane, Some(size)))
+            .collect();
         assert_eq!(changed.panes, expected_panes);
         assert_eq!(changed.panes.len(), 2);
         let mut viewers = changed.viewers;
@@ -3935,7 +3957,7 @@ mod tests {
             .declare_size(client, tab_id, steg_sdk::Size::new(5, 1))
             .unwrap();
 
-        assert_eq!(changed.size, steg_sdk::Size::new(5, 1));
+        assert_eq!(changed.size, Some(steg_sdk::Size::new(5, 1)));
         assert_eq!(
             tree.session(session_id)
                 .unwrap()
@@ -3980,7 +4002,7 @@ mod tests {
         let changed = tree.note_input(a, pane).unwrap().unwrap();
 
         assert_eq!(changed.tab, tab_id);
-        assert_eq!(changed.size, steg_sdk::Size::new(80, 24));
+        assert_eq!(changed.size, Some(steg_sdk::Size::new(80, 24)));
         assert_eq!(
             tree.session(session_id)
                 .unwrap()

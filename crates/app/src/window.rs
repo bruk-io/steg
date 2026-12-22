@@ -125,6 +125,14 @@ struct Attachment {
     current_pane: steg_sdk::PaneId,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
+    /// The tab-wide size last actually declared (`a-window-to-work-in` task 04) - this
+    /// attachment's own half of the resize coalescer [`size::declare_if_changed`] runs,
+    /// parallel to each pane's own `AttachedState::declared_size`. The tab-wide call is
+    /// the window's whole content area in cells, never any one pane's own rectangle
+    /// (this task's own "Added 2026-12-22" paragraph): it stays the fallback basis for a
+    /// leaf this window has not yet declared its own size for, so it still needs
+    /// declaring on its own schedule, deduplicated the same way, not on every pane's.
+    declared_tab_size: Cell<GridSize>,
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` wraps one
@@ -423,6 +431,47 @@ impl AppWindow {
                 .into_iter()
                 .collect();
 
+        // `a-window-to-work-in` task 04's own "Added 2026-12-22" paragraph: the tab-wide
+        // call's own size is the window's whole content area, inset by the content
+        // padding *alone* - never `rect`, any one pane's own rectangle, and never
+        // recomputed from one. Sent once here, before any pane's own call below (the same
+        // order `on_resize` keeps, and for the same reason: every pane is briefly,
+        // harmlessly resized to its ratio share of this the instant it lands, never the
+        // reverse). Keyed by the current pane's own stream for `Writer::disarm` - not this
+        // call's wire target, which is the tab's - the same role `stream` already plays on
+        // every per-pane `DeclareSize`/`DeclarePaneSize` command.
+        let tab_wide_padded = size::padded_bounds(
+            content,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        let tab_wide_size = size::grid_size(
+            f32::from(tab_wide_padded.size.width),
+            f32::from(tab_wide_padded.size.height),
+            f32::from(metrics.cell_width),
+            f32::from(metrics.line_height),
+        );
+        let current_pane_stream = attached
+            .panes
+            .iter()
+            .find(|pane_attachment| pane_attachment.pane_id == attached.current_pane)
+            .map_or_else(
+                || {
+                    attached
+                        .panes
+                        .first()
+                        .expect("an attachment always has at least one pane")
+                        .stream_id
+                },
+                |pane_attachment| pane_attachment.stream_id,
+            );
+        writer.declare_size(
+            current_pane_stream,
+            attached.tab_target.clone(),
+            tab_wide_size.columns,
+            tab_wide_size.rows,
+        );
+
         let resize_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             this.on_resize(window);
         });
@@ -441,13 +490,9 @@ impl AppWindow {
                 .unwrap_or(content);
 
             // Declared once per pane on open (TASK-1.121 plan §4), from that pane's own
-            // rectangle - the known interim state this task's own pull request states
-            // plainly: `tab.declare-size`'s own target is the *tab*, not the pane
-            // (`crate::client::Writer::declare_size`'s own doc), so several panes each
-            // declaring their own, different, cropped size for the one tab in a loop is
-            // not yet corrected to mean anything coherent for a split tab until task 04
-            // lands - a single, unsplit pane (today's only real use) is unaffected, since
-            // its one rectangle already equals the whole content area.
+            // rectangle, through `pane.declare-size` naming that pane's own target
+            // (`a-window-to-work-in` task 04/28 - the tab-wide call above is the fallback
+            // basis, kept, never this pane's own source of truth once this call lands).
             let padded = size::padded_bounds(
                 rect,
                 terminal_element::CONTENT_PADDING_HORIZONTAL,
@@ -459,9 +504,9 @@ impl AppWindow {
                 f32::from(metrics.cell_width),
                 f32::from(metrics.line_height),
             );
-            writer.declare_size(
+            writer.declare_pane_size(
                 pane_attachment.stream_id,
-                attached.tab_target.clone(),
+                pane_attachment.pane_target.clone(),
                 declared_size.columns,
                 declared_size.rows,
             );
@@ -532,6 +577,7 @@ impl AppWindow {
             current_pane: attached.current_pane,
             streams,
             panes,
+            declared_tab_size: Cell::new(tab_wide_size),
         }));
         cx.notify();
     }
@@ -830,6 +876,39 @@ impl AppWindow {
         // content padding alone.
         let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
         let rects = layout::pane_rectangles(&attachment.layout, content);
+
+        // The tab-wide call (`a-window-to-work-in` task 04's own "Added 2026-12-22"
+        // paragraph), sent first - the window's whole content area, never any one pane's
+        // own rectangle, deduplicated against its own last-declared size
+        // (`Attachment::declared_tab_size`), not any one pane's. Keyed by the current
+        // pane's own stream the same way `apply_startup_result`'s own tab-wide call is;
+        // every pane shares one font, so its metrics answer this too.
+        if let Some(current_pane_state) = attachment.panes.get(&attachment.current_pane) {
+            let current_pane_stream = current_pane_state.stream;
+            let tab_wide_padded = size::padded_bounds(
+                content,
+                terminal_element::CONTENT_PADDING_HORIZONTAL,
+                terminal_element::CONTENT_PADDING_VERTICAL,
+            );
+            let tab_wide_computed = size::grid_size(
+                f32::from(tab_wide_padded.size.width),
+                f32::from(tab_wide_padded.size.height),
+                f32::from(current_pane_state.metrics.cell_width),
+                f32::from(current_pane_state.metrics.line_height),
+            );
+            if let Some(next) =
+                size::declare_if_changed(attachment.declared_tab_size.get(), tab_wide_computed)
+            {
+                attachment.declared_tab_size.set(next);
+                attachment.writer.declare_size(
+                    current_pane_stream,
+                    tab_target,
+                    next.columns,
+                    next.rows,
+                );
+            }
+        }
+
         // Disjoint field borrows through the one `&mut Attachment` above - `panes` and
         // `writer` are different fields of the same struct, so looking one up mutably and
         // sending through the other in the same loop iteration borrow-checks exactly the
@@ -859,11 +938,23 @@ impl AppWindow {
                 f32::from(state.metrics.cell_width),
                 f32::from(state.metrics.line_height),
             );
-            let Some(next) = size::declare_if_changed(state.declared_size.get(), computed) else {
+            // doc-15 R100, read literally ("cropped"): below the 20x4 floor,
+            // `declare_pane_size_if_due` returns `None` and keeps the last, floor-or-above
+            // size declared - the render path draws only the portion of it that fits this
+            // pane's own, now-smaller rectangle, through the unchanged, bounds-driven crop
+            // mechanism (`metrics::CellMetrics::visible_rows`/`visible_columns`), no
+            // further code of this task's own needed for that half.
+            let Some(next) = size::declare_pane_size_if_due(state.declared_size.get(), computed)
+            else {
                 continue;
             };
             state.declared_size.set(next);
-            writer.declare_size(state.stream, tab_target.clone(), next.columns, next.rows);
+            writer.declare_pane_size(
+                state.stream,
+                state.pane_target.clone(),
+                next.columns,
+                next.rows,
+            );
             // This task's own rework, replacing reviewer decision 2's unconditional
             // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
             // pull request): whether a declared size change is actually a column-count

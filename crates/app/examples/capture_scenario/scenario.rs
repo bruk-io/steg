@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Map;
 
 /// A parsed scenario.
 pub struct Scenario {
@@ -19,8 +20,29 @@ pub struct Scenario {
     pub program: Vec<String>,
     /// How often the sampler takes a frame, on the scenario's own clock (R5).
     pub interval: Duration,
+    /// Calls `main.rs` makes, in order, after the session and its first pane exist but
+    /// before the scripted timeline (and the window) ever starts (task
+    /// `a-window-to-work-in/27-capture-scenario-setup-calls`) - generalising the driver's
+    /// own one-time setup calls (`session.new`/`tab.list`, already hardcoded in `main.rs`)
+    /// into something a scenario can add to, with no new wire capability and no new step
+    /// kind. Empty for every scenario before this task, which is why none of them needed a
+    /// `[[setup]]` table at all. Not spec `R11`'s own, separate, mid-scenario mutation step
+    /// (not yet built, task 09): that one runs after the window and the timeline have
+    /// started, over the harness's own second "wait" connection; this one only ever runs
+    /// before either exists, over the tool's first, control connection.
+    pub setup: Vec<SetupCall>,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
+}
+
+/// One `[[setup]]` table: an API method name and its own flat parameters, the same shape
+/// `main.rs`'s own `call()` helper already takes for `session.new`/`tab.list` - any API
+/// method through that helper, with no allow-list of its own: the server, not this tool, is
+/// the one authority on whether a given method and its parameters are valid.
+#[derive(Debug)]
+pub struct SetupCall {
+    pub method: String,
+    pub params: serde_json::Map<String, serde_json::Value>,
 }
 
 /// How a scenario's own author says a [`Step::Key`]'s effect is to be confirmed before the
@@ -191,7 +213,22 @@ struct RawFile {
     #[serde(default)]
     interval_ms: Option<u64>,
     #[serde(default)]
+    setup: Vec<RawSetupCall>,
+    #[serde(default)]
     step: Vec<RawStep>,
+}
+
+/// One `[[setup]]` table's own raw shape: `call = "pane.split"` plus that method's own
+/// parameters, flattened alongside it - the same `call = "..."` naming convention R11's
+/// own (not-yet-built) mid-scenario mutation step is expected to use, named here first.
+/// `deny_unknown_fields` is not available here (`RawStep`'s own doc on the same point):
+/// serde does not support it together with `#[serde(flatten)]`, and `params` is a flatten
+/// field by design, since a call's own parameters are open-ended, not a fixed, named set.
+#[derive(Deserialize)]
+struct RawSetupCall {
+    call: String,
+    #[serde(flatten)]
+    params: toml::Table,
 }
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
@@ -354,15 +391,94 @@ fn step_from_raw(raw: RawStep) -> Step {
     }
 }
 
+/// Finds a value, anywhere under `value` (including nested inside a table or an array), that
+/// this format cannot send to the server unchanged - a non-finite float or a TOML datetime -
+/// and names its own path (`a.b[2]`) and kind if found.
+///
+/// TOML has two kinds of value with no faithful JSON form, and `serde_json::to_value` does
+/// not refuse either: it silently substitutes something else instead. Confirmed directly
+/// (`a-window-to-work-in` task 27's own pull request has the probe), not assumed:
+/// - A non-finite float (`nan`, `inf`, `-inf`) serialises as JSON `null` - `serde_json`'s own
+///   number type has no representation for one, and its `Serializer` maps every non-finite
+///   `f64` to `Value::Null` rather than returning an error.
+/// - A TOML datetime serialises as a JSON object wrapping the `toml` crate's own private
+///   marker key (`$__toml_private_datetime`) and the date as a plain string - the wire shape
+///   `toml`'s own `Serializer` recognises to round-trip a datetime through *its* format,
+///   meaningless to any other one, including the server's.
+///
+/// Either substitution would send the server something other than what the scenario's own
+/// file said, with nothing to tell the difference from a parameter genuinely meant to be
+/// `null` or to be that literal object - so this walks every parameter before any of them
+/// reach [`serde_json::to_value`], rather than trusting that call's own `Result`.
+fn find_value_this_format_cannot_send(value: &toml::Value, path: &str) -> Option<String> {
+    match value {
+        toml::Value::Float(float) if !float.is_finite() => Some(format!(
+            "{path} is a non-finite float ({float}), which this tool's own JSON encoder \
+             would silently turn into `null`"
+        )),
+        toml::Value::Datetime(datetime) => Some(format!(
+            "{path} is a TOML datetime ({datetime}), which has no JSON form and which this \
+             tool's own JSON encoder would silently turn into an object carrying the `toml` \
+             crate's own private marker key"
+        )),
+        toml::Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
+            find_value_this_format_cannot_send(item, &format!("{path}[{index}]"))
+        }),
+        toml::Value::Table(table) => table.iter().find_map(|(key, item)| {
+            find_value_this_format_cannot_send(item, &format!("{path}.{key}"))
+        }),
+        toml::Value::String(_)
+        | toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_) => None,
+    }
+}
+
+/// Converts one parsed `[[setup]]` table into its [`SetupCall`] - a pure mapping with no
+/// file or path involved, pulled out of [`Scenario::load`] the same way [`step_from_raw`] is,
+/// so it has its own unit tests independent of reading a scenario file at all (`load`'s own
+/// path- and method-carrying panic message stays in `load` itself).
+///
+/// # Errors
+/// If any of `raw.params`, at any depth, is a non-finite float or a TOML datetime
+/// ([`find_value_this_format_cannot_send`]'s own doc) - the path and kind of the offending
+/// value, never the scenario's own path or the call's own method (the caller already knows
+/// both and adds them).
+fn setup_call_from_raw(raw: RawSetupCall) -> Result<SetupCall, String> {
+    for (key, value) in &raw.params {
+        if let Some(reason) = find_value_this_format_cannot_send(value, key) {
+            return Err(reason);
+        }
+    }
+    // Every remaining TOML value (string, integer, finite float, boolean, array, table of
+    // any of these) converts to JSON unchanged - `serde_json::to_value` has no error path
+    // for any of them - which is why this `.expect()`s rather than matching the `Result` a
+    // second time the way `main.rs`'s own `call()` helper would for a real I/O boundary.
+    let mut params = Map::new();
+    for (key, value) in raw.params {
+        let json_value = serde_json::to_value(value).expect(
+            "every TOML value that is not a non-finite float or a datetime converts to JSON \
+             unchanged - just confirmed by find_value_this_format_cannot_send above",
+        );
+        params.insert(key, json_value);
+    }
+    Ok(SetupCall {
+        method: raw.call,
+        params,
+    })
+}
+
 impl Scenario {
     /// Reads and parses `name`'s own `.toml` file under `crates/app/scenarios/`, relative to
     /// the workspace root (`root`, resolved by the caller from `CARGO_MANIFEST_DIR`).
     ///
     /// # Panics
-    /// If the file cannot be read, does not parse as a scenario, or names an empty
-    /// `program` - this is a capture tool a worker runs by hand (R3's own "nobody at it"
-    /// never claims quiet failure), so failing loudly with the real reason is the honest
-    /// behaviour, not a `Result` an exit path has to decide how to print.
+    /// If the file cannot be read, does not parse as a scenario, names an empty `program`,
+    /// or names a `[[setup]]` call whose own parameters, at any depth, hold a non-finite
+    /// float or a TOML datetime ([`find_value_this_format_cannot_send`]'s own doc) - this is
+    /// a capture tool a worker runs by hand (R3's own "nobody at it" never claims quiet
+    /// failure), so failing loudly with the real reason is the honest behaviour, not a
+    /// `Result` an exit path has to decide how to print.
     #[must_use]
     pub fn load(root: &Path, name: &str) -> Self {
         let path = root
@@ -386,6 +502,19 @@ impl Scenario {
             !raw.step.is_empty(),
             "scenario {path:?} names no steps at all"
         );
+        let setup: Vec<SetupCall> = raw
+            .setup
+            .into_iter()
+            .map(|raw_call| {
+                let method = raw_call.call.clone();
+                setup_call_from_raw(raw_call).unwrap_or_else(|reason| {
+                    panic!(
+                        "scenario {path:?}: setup call {method:?} names a parameter this \
+                         format cannot send unchanged: {reason}"
+                    )
+                })
+            })
+            .collect();
         let steps: Vec<Step> = raw.step.into_iter().map(step_from_raw).collect();
         for (index, step) in steps.iter().enumerate() {
             if let Step::Type(text) = step {
@@ -431,6 +560,7 @@ impl Scenario {
         Self {
             program: raw.program,
             interval: Duration::from_millis(interval_ms),
+            setup,
             steps,
         }
     }
@@ -438,7 +568,129 @@ impl Scenario {
 
 #[cfg(test)]
 mod tests {
-    use super::{Confirm, MouseAction, MouseButton, RawStep, Step, step_from_raw};
+    use serde_json::json;
+
+    use super::{
+        Confirm, MouseAction, MouseButton, RawSetupCall, RawStep, Step, setup_call_from_raw,
+        step_from_raw,
+    };
+
+    /// A `[[setup]]` table naming `call` plus its own flat parameters parses, through
+    /// [`RawSetupCall`] and [`setup_call_from_raw`], to the right [`super::SetupCall`] -
+    /// `method` from `call`, every other key carried into `params` unchanged, and `call`
+    /// itself never leaking into `params` (`#[serde(flatten)]`'s own contract: the field it
+    /// decorates excludes the struct's other, named fields).
+    #[test]
+    fn a_valid_setup_call_parses_to_the_right_setup_call() {
+        let raw: RawSetupCall = toml::from_str(
+            "call = \"pane.split\"\ntarget = \"$last_pane\"\ndirection = \"right\"\n",
+        )
+        .expect("a setup call naming `call` plus flat parameters");
+        let call = setup_call_from_raw(raw).expect("ordinary string parameters should convert");
+        assert_eq!(call.method, "pane.split");
+        assert_eq!(call.params.get("target"), Some(&json!("$last_pane")));
+        assert_eq!(call.params.get("direction"), Some(&json!("right")));
+        assert!(
+            !call.params.contains_key("call"),
+            "`call` names this table's own method, not one of the method's own parameters, \
+             so it must not leak into `params`"
+        );
+    }
+
+    /// A `[[setup]]` table naming no `call` key at all is refused at parse time, not
+    /// silently accepted as a no-op or as a call to an empty method name.
+    #[test]
+    fn setup_call_naming_no_call_key_is_refused() {
+        let result: Result<RawSetupCall, _> = toml::from_str("target = \"$tab\"\n");
+        assert!(
+            result.is_err(),
+            "a [[setup]] table naming no `call` key should be refused at load time, not \
+             parsed to some default"
+        );
+    }
+
+    /// A non-finite float anywhere in a setup call's own parameters is refused, naming the
+    /// value's own key and kind - `serde_json::to_value` would otherwise silently turn it
+    /// into `null`, never what the scenario's own file said
+    /// (`find_value_this_format_cannot_send`'s own doc).
+    #[test]
+    fn setup_call_param_with_a_non_finite_float_is_refused() {
+        let raw: RawSetupCall = toml::from_str("call = \"pane.split\"\nvalue = nan\n")
+            .expect("parses - the refusal happens in setup_call_from_raw, not here");
+        let error = setup_call_from_raw(raw).expect_err("a non-finite float should be refused");
+        assert!(
+            error.contains("non-finite float"),
+            "expected the refusal to name the value as a non-finite float, got: {error}"
+        );
+        assert!(
+            error.contains("value"),
+            "expected the refusal to name the parameter's own key, got: {error}"
+        );
+    }
+
+    /// The other kind of value this format cannot send unchanged - a TOML datetime - is
+    /// refused the same way, naming the value's own key and kind.
+    #[test]
+    fn setup_call_param_with_a_datetime_is_refused() {
+        let raw: RawSetupCall =
+            toml::from_str("call = \"pane.split\"\nwhen = 2020-01-01T00:00:00Z\n")
+                .expect("parses - the refusal happens in setup_call_from_raw, not here");
+        let error = setup_call_from_raw(raw).expect_err("a datetime should be refused");
+        assert!(
+            error.contains("datetime"),
+            "expected the refusal to name the value as a datetime, got: {error}"
+        );
+        assert!(
+            error.contains("when"),
+            "expected the refusal to name the parameter's own key, got: {error}"
+        );
+    }
+
+    /// The walk reaches a non-finite float nested inside an array inside a table, not only
+    /// one named directly at a call's own top level - and names its own path, not just
+    /// "somewhere".
+    #[test]
+    fn setup_call_param_with_an_infinity_nested_in_an_array_in_a_table_is_refused() {
+        let raw: RawSetupCall =
+            toml::from_str("call = \"pane.split\"\n[outer]\nvalues = [1, inf]\n")
+                .expect("parses - the refusal happens in setup_call_from_raw, not here");
+        let error = setup_call_from_raw(raw).expect_err("a nested infinity should be refused");
+        assert!(
+            error.contains("outer.values[1]"),
+            "expected the refusal to name the value's own path, got: {error}"
+        );
+    }
+
+    /// Every ordinary TOML value - a string, an integer, a finite float, a boolean, an array
+    /// of strings, a nested table - arrives in `params` as the equivalent JSON value,
+    /// unchanged, never refused.
+    #[test]
+    fn setup_call_with_ordinary_params_arrives_at_the_call_helper_unchanged() {
+        let raw: RawSetupCall = toml::from_str(
+            "call = \"pane.split\"\n\
+             name = \"right\"\n\
+             count = 2\n\
+             ratio = 0.5\n\
+             enabled = true\n\
+             names = [\"a\", \"b\"]\n\
+             [nested]\n\
+             x = 1\n",
+        )
+        .expect("an ordinary setup call");
+        let call = setup_call_from_raw(raw).expect("ordinary values should convert");
+        assert_eq!(call.params.get("name"), Some(&json!("right")));
+        assert_eq!(call.params.get("count"), Some(&json!(2)));
+        assert_eq!(call.params.get("ratio"), Some(&json!(0.5)));
+        assert_eq!(call.params.get("enabled"), Some(&json!(true)));
+        assert_eq!(call.params.get("names"), Some(&json!(["a", "b"])));
+        assert_eq!(call.params.get("nested"), Some(&json!({"x": 1})));
+    }
+
+    // What a 64-bit TOML integer at its own signed boundary (`i64::MIN`, `i64::MAX`) does is
+    // stated in the task's own text and confirmed on this task's own pull request (pull
+    // request 246's amendment, point 2), not tested here: `serde_json::to_value` carries any
+    // `i64` through as the same integer with no loss, so neither extreme is refused - this
+    // has no refusal to prove, so it gets no negative control either.
 
     /// `focus = true` parses, through [`RawStep`] and [`step_from_raw`], to the right
     /// [`Step::Focus`] value - no file involved (task 09's own "Done when").

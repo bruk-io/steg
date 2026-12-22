@@ -48,6 +48,16 @@ pub(super) fn fresh() -> (Tree, Context, Description) {
     )
 }
 
+/// An empty tree - no session, no tab, no pane - paired with
+/// `Context::none()` instead of a context defaulted to anything, for a
+/// no-context test to build its own tree onto (review of task 06's own
+/// pull request, both rounds: moved here from `pane.rs`'s own private
+/// copy once `tab.rs`/`session.rs` needed the identical fixture too).
+pub(super) fn tree_with_no_context() -> (Tree, Context, Description) {
+    let tree = Tree::new();
+    (tree, Context::none(), description())
+}
+
 pub(super) fn ok(response: Response) -> Value {
     match response {
         Response::Ok(value) => value,

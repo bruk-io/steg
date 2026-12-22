@@ -392,6 +392,31 @@ fn next_update(
     }
 }
 
+/// Waits (bounded) for `ScreenUpdate::Ended` on `wanted_stream` - the
+/// program behind the attached pane has really exited, not merely
+/// printed something that looks like it has.
+fn wait_for_ended(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    wanted_stream: u32,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "never saw the program end within {timeout:?}"
+        );
+        if matches!(
+            next_update(stream, connection, wanted_stream, remaining),
+            ScreenUpdate::Ended { .. }
+        ) {
+            return;
+        }
+    }
+}
+
 /// A program that prints `stty size`'s own two numbers (rows, then
 /// columns) in a loop, one line per read - resized, it reports the pty's
 /// *current* size each time around, which is what every real-resize proof
@@ -744,6 +769,67 @@ fn declare_size_against_a_closed_pane_refuses_cleanly() {
     assert_eq!(
         before, after,
         "the refused call leaves the rest of the tab exactly as it was"
+    );
+
+    stop_server(&stop, handle);
+}
+
+// --- An ended pane (its program has exited, but the pane itself has not
+// --- been closed) --------------------------------------------------------
+
+#[test]
+fn declare_size_against_an_ended_pane_succeeds_and_resizes_nothing() {
+    // Distinct from "closed" (above): `pane.close` removes the pane from
+    // the tree itself, so `pane.declare-size` refuses before it ever
+    // reaches a real pty handle. A program merely *ending* leaves the
+    // pane's own record in the tree exactly as it was (still listed,
+    // still targetable, `program_status: "ended"`) - only the pane's own
+    // OS-level pty handle is gone. `pane.declare-size` has no reason to
+    // refuse a target the tree still holds, so this call must succeed;
+    // the real question is only whether the size change it reports is
+    // ever written anywhere real once there is no live handle left to
+    // write it to.
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let (tab, first) =
+        new_session_with_pane(&mut stream, &mut connection, vec!["sh", "-c", "exit 0"]);
+    let second = split_pane(&mut stream, &mut connection, &first, stty_size_program());
+    declare_tab_size(&mut stream, &mut connection, &tab, 100, 30);
+
+    let (mut obs_stream, mut obs_connection) = connect_and_handshake(&socket_path);
+    let attached = attach(&mut obs_stream, &mut obs_connection, &first);
+    wait_for_ended(
+        &mut obs_stream,
+        &mut obs_connection,
+        attached.stream,
+        Duration::from_secs(10),
+    );
+
+    let response = declare_pane_size(&mut stream, &mut connection, &first, 40, 10);
+    assert!(
+        matches!(response, Response::Ok(Value::Null)),
+        "pane.declare-size against an ended pane must succeed (the tree still holds it): \
+         {response:?}"
+    );
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &first),
+        Some((40, 10)),
+        "the kernel's own bookkeeping still takes the declaration - this pane may yet be \
+         read back before it is ever closed"
+    );
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &second),
+        Some((50, 30)),
+        "the sibling, a live pane, is unaffected by a declaration against its ended neighbour"
+    );
+
+    // No crash and no stuck state is the other half of "resizes nothing
+    // real": the server is still answering ordinary calls after this.
+    let response = declare_pane_size(&mut stream, &mut connection, &second, 20, 8);
+    assert!(
+        matches!(response, Response::Ok(Value::Null)),
+        "the server must still be healthy after declaring a size against an ended pane: \
+         {response:?}"
     );
 
     stop_server(&stop, handle);

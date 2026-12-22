@@ -1,0 +1,44 @@
+# `a-window-to-work-in` task 05's own proof (R6), the owner's own addition: the state the
+# design distinguishes and the code has never had before a window can hold more than one
+# pane - the window itself losing OS-level activation while several panes exist. Three
+# panes, the same chained `right` splits `split-three-panes.toml` already proves the
+# mechanism with, each printing its own fixed name (not its size - this scenario is about
+# the fill and the cursor, not the sizing `per-pane-sizing-three-panes.toml` already
+# covers).
+#
+# Each `pane.split` moves current_pane to the pane it just made (`split-three-panes.toml`'s
+# own comment: "focus moves to B"; the second split moves it again, to C) - so pane C, the
+# last one made, is the tab's own current pane throughout this scenario, never A.
+#
+# The first step-boundary still (after the initial wait) shows the ordinary, focused-window
+# state: pane C has the lighter fill and a cursor that is not hollow; A and B have the plain
+# fill and a hollow cursor each. The second (after `focus = false`) is the state this task's
+# own code has never had to draw before: `terminal_element::pane_background` reads
+# `pane_focused` alone, never `window_active` (`project/Tokens.dc.html`'s own "Rules:
+# surfaces" names no dependency on window focus for which surface a pane shows), so pane C
+# keeps its own lighter fill even though the window is no longer active - while every
+# cursor, C's included, goes hollow (`paint_cursor`'s own `window_active && pane_focused`
+# gate, unchanged by this task): the fill and the cursor disagree about "focused" for the
+# first time, on purpose, each answering a different question.
+program = ["sh", "-c", "printf PANE-A; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf PANE-B; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf PANE-C; exec sleep 1000"]
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+focus = false
+
+[[step]]
+wait_ms = 300

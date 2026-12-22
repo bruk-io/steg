@@ -1,0 +1,43 @@
+# `a-window-to-work-in` task 05's own proof (R6): the base case the task's original proof asked
+# for - three panes, the active one visibly different - built so the same scenario also answers
+# the next bullet in that same list: "the same scenario with a different pane made current
+# before the window opens... showing the fill follows it." Both in the one scenario, because the
+# harness's own setup loop (`crates/app/examples/capture_scenario/main.rs`) counts exactly one
+# new pane per `[[setup]]` call (`expected_pane_count = 1 + scenario.setup.len()`, read directly)
+# - a separate `pane.focus` setup call creates no new pane and would break that count. `pane.
+# split`'s own `focus` parameter (`crates/sdk/src/description/methods/pane.rs`: "Move keyboard
+# focus to the new pane. It does by default" / off: "Leave keyboard focus where it is") moves
+# which pane is current without a second call and without disturbing the harness's own
+# pane-counting assumption.
+#
+# Pane A (`program`, below) is split right into B, `focus = false` - focus stays on A, never
+# moving to B the way an ordinary split (`split-three-panes.toml`'s own default) would. B is
+# then split right into C, `focus = false` again - focus still never leaves A. A is therefore
+# the tab's own current pane throughout this scenario: the *first*-created pane, not the *last*
+# - proving the fill follows `current_pane` itself (`window.rs`'s `current_pane_for_display`),
+# not an assumption such as "whichever pane was split most recently" or "the first pane a fresh
+# tab ever had" (true here only because it also happens to be current, not because it is first).
+#
+# The one still: pane A has the lighter fill (`theme.bg`) and a cursor that is not hollow; B and
+# C have the plain fill (`theme.bg_inactive`) and a hollow cursor each. The window stays active
+# throughout (no `focus = false` *step* here - that is `pane-focus-fill-window-inactive.toml`'s
+# own distinct proof, for the window-level state), so every cursor's `window_active` half of the
+# gate is satisfied; only `pane_focused` tells A apart from B and C.
+program = ["sh", "-c", "printf PANE-A; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf PANE-B; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf PANE-C; exec sleep 1000"]
+
+[[step]]
+wait_ms = 2000

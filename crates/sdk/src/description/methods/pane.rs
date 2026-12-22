@@ -44,7 +44,10 @@ pub(super) fn pane_fields() -> Vec<Field> {
         field(
             "size",
             ValueKind::Text,
-            "Its terminal's size in whole cells, if a client has declared one for its tab",
+            "Its terminal's size in whole cells, if it has one: its own declared size \
+             (`pane.declare-size`) if a client has declared one directly, else its share of \
+             its tab's declared size (`tab.declare-size`) by ratio if the tab has one, else \
+             none at all",
         ),
         field(
             "name",
@@ -257,6 +260,44 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
                 ErrorCode::NoSplitInDirection,
+            ],
+            follows: Follows::Nothing,
+            since: VERSION,
+        },
+        Method {
+            name: method("pane", "declare-size"),
+            summary: "Declare the caller's own size for a pane".into(),
+            details: "The size is the calling client's for the target pane, independent of \
+                      its siblings and of any size declared for its tab. A pane's effective \
+                      size is its own declared size once a client has declared one directly; \
+                      otherwise it is the tab's own declared size (`tab.declare-size`) divided \
+                      among its leaves by ratio, if the tab has one, or no size at all \
+                      otherwise - the same rule doc-15 R91/decision-6 already state for a \
+                      tab, applied per pane (decided by the orchestrator on 2026-12-22, task \
+                      a-window-to-work-in/28-pane-declare-size: a client that draws several \
+                      panes itself is the authority on each one's own real size, which the \
+                      server's ratio arithmetic cannot know)."
+                .into(),
+            params: vec![
+                target("The pane to declare a size for. Defaults to the current pane"),
+                flag(
+                    "columns",
+                    ValueKind::Integer,
+                    true,
+                    "The declared width, in whole cells. Must be at least 1",
+                ),
+                flag(
+                    "rows",
+                    ValueKind::Integer,
+                    true,
+                    "The declared height, in whole cells. Must be at least 1",
+                ),
+            ],
+            returns: Returns::Nothing,
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
             since: VERSION,

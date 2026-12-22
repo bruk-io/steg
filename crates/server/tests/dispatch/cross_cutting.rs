@@ -323,6 +323,9 @@ fn every_nothing_or_identifier_returning_method_matches_its_declared_shape() {
         "pane.resize",
         "pane.detach",
         "tab.declare-size",
+        // `a-window-to-work-in` task 28: the exact same reason, one pane
+        // at a time - intercepted in `connection.rs` too.
+        "pane.declare-size",
         // `server.start` is a real `dispatch` arm now (TASK-1.88) - not
         // here any more; see its own `"server.start" => vec![]` case
         // below. `server.stop` stays: still `NotImplementedYet` through

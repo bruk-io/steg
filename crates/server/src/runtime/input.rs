@@ -439,6 +439,42 @@ impl Runtime {
         apply_size_changed_locked(&mut state, &change);
         Ok(())
     }
+
+    /// `pane.declare-size` (`a-window-to-work-in` task 28), the mirror of
+    /// [`Runtime::declare_size`] above, one pane at a time: `client`
+    /// declares its own size for `pane`, in whole cells, independent of
+    /// its siblings and of any size declared for its tab.
+    /// `columns`/`rows` are already range-checked by `connection.rs` (both
+    /// `1..=u16::MAX`) before this is ever called - the kernel's own
+    /// `Tree::declare_pane_size` applies whatever size it is given with no
+    /// floor of its own, the same reason `declare_size` needs the same
+    /// check first.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `validate`/`dispatch::target_pane`/`Tree::declare_pane_size`
+    /// refuse with (`BadRequest`, `NoSuchTarget`, `AmbiguousTarget`, or -
+    /// `Tree::declare_pane_size`'s own `ClientNotViewingPane` - `BadRequest`,
+    /// via [`dispatch::map_kernel_error`]).
+    pub(crate) fn declare_pane_size(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+        client: ClientId,
+        columns: u16,
+        rows: u16,
+    ) -> Result<(), ApiError> {
+        validate(description, request)?;
+        let mut state = self.lock();
+        let pane = dispatch::target_pane(&state.tree, context, request)?;
+        let change = state
+            .tree
+            .declare_pane_size(client, pane, Size::new(columns, rows))
+            .map_err(dispatch::map_kernel_error)?;
+        apply_size_changed_locked(&mut state, &change);
+        Ok(())
+    }
 }
 
 /// The core of [`Runtime::apply_size_changed`] (§4), taking an already-

@@ -58,14 +58,20 @@ and the per-pane rectangle computation are unaffected; this task gains one addit
 per attach/resize (the existing tab-wide one, kept) rather than losing it.
 
 **Order, stated so the builder never has to reason it out mid-build: the tab-wide call is sent
-first, then each pane's own, on every attach and every resize.** Both calls make this same client
-the tab's latest (declaring is activity either way, task 28's own rule), so which runs first never
-changes *who* ends up latest - but `apply_size_changed_locked` (task 28's own citation) resizes
-every pane's own pty on *each* `SizeChanged` it is given, not only the last one of a batch, so the
-tab-wide call going first means every pane is (harmlessly) resized to its ratio share for one
-instant before its own, correct call follows immediately after - never the other way around,
-where a pane's own correct size would be briefly overwritten by a ratio-derived one the very next
-call sends for every leaf at once. The final state is the same either order (task 28's own
-`size_changed` is stateless, reading whatever is currently declared at the moment each call is
-made) - this fixes only the transient, not a correctness risk - but stated plainly rather than
-left for the builder to work out from first principles.
+first, then each pane's own, on every attach and every resize.** On attach this is load-bearing,
+not only tidy: the tab has no declared size at all yet (a freshly created session's tab, or one
+this window has not attached to before), and task 28's own `Error::TabHasNoSize` refuses a
+per-pane declaration against a tab with no basis to divide - sending any pane's own call first
+would have every one of them refused, storing nothing, on every attach. The tab-wide call must
+land first so a basis exists for the per-pane calls that follow it to succeed against at all.
+
+On an ordinary resize (the tab already has a declared size from the attach above), the order
+stops being load-bearing but stays worth keeping fixed: both calls make this same client the
+tab's latest regardless of order (declaring is activity either way, task 28's own rule), but
+`apply_size_changed_locked` (task 28's own citation) resizes every pane's own pty on *each*
+`SizeChanged` it is given, not only the last one of a batch - the same order avoids every pane
+being (harmlessly) resized to its ratio share for one instant before its own, correct call
+corrects it a moment later, rather than the reverse flicker. Keeping one order for both cases,
+rather than a different one for attach versus resize, is simpler to build and to reason about -
+stated plainly rather than left for the builder to work out from first principles, or to get
+wrong on the one case (attach) where getting it wrong means nothing is stored at all.

@@ -106,19 +106,22 @@ pub(super) fn record_for(
     }
 }
 
-/// A pane's terminal size in whole cells, if its tab has one (R91):
-/// `Tab::size()` combined with `Tree::tab_layout`'s own `Layout::leaf_sizes`,
-/// found by this pane's id - `None` whenever the tab's size is unknown,
-/// never a guess.
+/// A pane's own effective terminal size in whole cells
+/// (`a-window-to-work-in` task 28): its own declared size
+/// (`Tree::declare_pane_size`) when a client has declared one directly,
+/// else its ratio share of its tab's own declared size when that exists,
+/// else `None` - reads `Tree::tab_sizes_now`'s own per-leaf resolution
+/// directly, rather than re-deriving the ratio-only half of it here a
+/// second time (this function's own pre-task-28 shape, which bypassed a
+/// pane's own declaration entirely - found and fixed while building this
+/// task, since `pane.show`/`pane.list` are exactly how a client reads
+/// back the size it just declared).
 fn pane_size(tree: &Tree, tab_id: steg_sdk::TabId, pane_id: steg_sdk::PaneId) -> Option<Size> {
-    let tab = find_tab(tree, tab_id)?;
-    let total = tab.size()?;
-    let layout = tree.tab_layout(tab_id).ok()?;
-    layout
-        .leaf_sizes(total)
+    tree.tab_sizes_now(tab_id)?
+        .panes
         .into_iter()
         .find(|(id, _)| *id == pane_id)
-        .map(|(_, size)| size)
+        .and_then(|(_, size)| size)
 }
 
 /// `pane.show` (AC #2): one pane, in full, through [`record_for`].

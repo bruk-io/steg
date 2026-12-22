@@ -179,6 +179,13 @@ impl Tab {
     /// This tab's current size in whole cells, if a client has ever
     /// declared one for it (`Tree::declare_size`, TASK-1.42). `None` before
     /// any client has.
+    ///
+    /// **Not a leaf's own effective size** (`a-window-to-work-in` task 28):
+    /// since a pane can have its own declared size independent of this one
+    /// (`Tree::declare_pane_size`), this is only the *ratio basis* every
+    /// leaf with no declaration of its own falls back to - `Tree::
+    /// size_changed`'s own per-leaf resolution, not this field alone, is
+    /// what a client is actually told a pane's size is.
     #[must_use]
     pub const fn size(&self) -> Option<Size> {
         self.size

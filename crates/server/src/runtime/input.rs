@@ -439,13 +439,52 @@ impl Runtime {
         apply_size_changed_locked(&mut state, &change);
         Ok(())
     }
+
+    /// `pane.declare-size` (`a-window-to-work-in` task 28), the mirror of
+    /// [`Runtime::declare_size`] above, one pane at a time: `client`
+    /// declares its own size for `pane`, in whole cells, independent of
+    /// its siblings and of any size declared for its tab.
+    /// `columns`/`rows` are already range-checked by `connection.rs` (both
+    /// `1..=u16::MAX`) before this is ever called - the kernel's own
+    /// `Tree::declare_pane_size` applies whatever size it is given with no
+    /// floor of its own, the same reason `declare_size` needs the same
+    /// check first.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `validate`/`dispatch::target_pane`/`Tree::declare_pane_size`
+    /// refuse with (`BadRequest`, `NoSuchTarget`, `AmbiguousTarget`, or -
+    /// `Tree::declare_pane_size`'s own `ClientNotViewingPane` - `BadRequest`,
+    /// via [`dispatch::map_kernel_error`]).
+    pub(crate) fn declare_pane_size(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+        client: ClientId,
+        columns: u16,
+        rows: u16,
+    ) -> Result<(), ApiError> {
+        validate(description, request)?;
+        let mut state = self.lock();
+        let pane = dispatch::target_pane(&state.tree, context, request)?;
+        let change = state
+            .tree
+            .declare_pane_size(client, pane, Size::new(columns, rows))
+            .map_err(dispatch::map_kernel_error)?;
+        apply_size_changed_locked(&mut state, &change);
+        Ok(())
+    }
 }
 
 /// The core of [`Runtime::apply_size_changed`] (§4), taking an already-
-/// locked `State`.
+/// locked `State`. `a-window-to-work-in` task 28: a leaf's own effective
+/// size is `None` when it has no declaration of its own and the tab has
+/// no declared size either to divide for it - nothing to resize it to, so
+/// it is skipped rather than resized unconditionally.
 pub(super) fn apply_size_changed_locked(state: &mut State, change: &SizeChanged) {
     for &(pane, size) in &change.panes {
-        if let Some(handle) = state.panes.get(&pane) {
+        if let (Some(handle), Some(size)) = (state.panes.get(&pane), size) {
             let _ = handle.resize(size.columns(), size.rows());
         }
     }
@@ -681,8 +720,8 @@ mod tests {
 
         let change = steg_kernel::SizeChanged {
             tab: state.tree.sessions()[0].tabs()[0].id(),
-            size: Size::new(40, 10),
-            panes: vec![(pane, Size::new(40, 10))],
+            size: Some(Size::new(40, 10)),
+            panes: vec![(pane, Some(Size::new(40, 10)))],
             viewers: Vec::new(),
         };
         super::apply_size_changed_locked(&mut state, &change);
@@ -806,6 +845,12 @@ mod tests {
                 .expect("this test always declares a size before checking")
                 .panes
                 .into_iter()
+                .map(|(pane, size)| {
+                    (
+                        pane,
+                        size.expect("this test always declares a size before checking"),
+                    )
+                })
                 .collect()
         }
 
@@ -1031,7 +1076,7 @@ mod tests {
             .tree
             .declare_size(client, tab_id, Size::new(5, 1))
             .unwrap();
-        assert_eq!(change.panes, vec![(pane, Size::new(5, 1))]);
+        assert_eq!(change.panes, vec![(pane, Some(Size::new(5, 1)))]);
 
         super::apply_size_changed_locked(&mut state, &change);
 

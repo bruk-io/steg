@@ -114,6 +114,7 @@ A label, a colour and a zoomed state are properties, so they are `set` and `unse
 | `pane resize` | Move the border of the target pane | Nothing |
 | `pane swap` | Exchange the target with the pane given by `--with` | Nothing |
 | `tab declare-size` | Declare the caller's own size for the target tab, in columns and rows | Nothing |
+| `pane declare-size` | Declare the caller's own size for the target pane, in columns and rows | Nothing |
 | `pane send` | Send text or keys to the program in the target | Nothing |
 | `pane capture` | Print the target's screen, and scrollback when asked | The text |
 | `pane attach` | Open a stream to the target pane's screen | The stream's identifier and the opening snapshot, as JSON |
@@ -297,6 +298,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `tab set`, `tab unset` | tab | `--label` |
 | `tab focus` | tab | Makes it the current tab of its session |
 | `tab declare-size` | tab | `--columns`, `--rows`, both required and above zero. The size is the calling client's for that tab; the terminal's size follows the rule of doc-15 R91, and each attached client is told the size in force (decided by Bruk on 2026-11-16 with TASK-1.114's plan) |
+| `pane declare-size` | pane | `--columns`, `--rows`, both required and above zero. The size is the calling client's for that pane, independent of its siblings and of any size declared for its tab; a pane's effective size is its own declared size once declared, and its tab's own ratio share otherwise (decided by the orchestrator on 2026-12-22, task `a-window-to-work-in/28-pane-declare-size`: the client that draws several panes itself is the authority on each one's own real size, which the server's ratio arithmetic cannot know) |
 | `pane list` | tab | The panes of that tab |
 | `pane show` | pane | Kind, size, working directory, title, running program, and its exit code once it has ended |
 | `pane split` | pane | `--direction`, `--cwd`, `--label`, `--focus`, and a program after `--` |

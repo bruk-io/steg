@@ -670,16 +670,18 @@ fn finish_attach(
 /// Handles one decoded request, replying on `state.outbound` - `false`
 /// means the connection should end (the reply queue is closed or full),
 /// `true` to keep reading. `pane.attach`/`pane.detach` (TASK-1.47),
-/// `tab.declare-size` (TASK-1.114) and `pane.wait` (TASK-1.140) are
+/// `tab.declare-size` (TASK-1.114), `pane.declare-size`
+/// (`a-window-to-work-in` task 28) and `pane.wait` (TASK-1.140) are
 /// intercepted here, *before* falling through to `runtime.handle`'s own,
 /// unchanged generic path, for the same structural reason TASK-1.46
 /// intercepts `event.watch` the same way: neither `dispatch::dispatch` nor
 /// `Runtime::handle` can reach a connection's own `Arc<Outbound>`/
 /// attachment bookkeeping (`pane.attach`/`pane.detach`'s own reason), a
-/// `ClientId` at all (`tab.declare-size`'s - `Context` carries no client
-/// identity, only session/tab/pane defaults), or the server's pending-wait
-/// state (`pane.wait`'s own reason, alongside the same `Arc<Outbound>`) -
-/// all only ever available here, after the handshake.
+/// `ClientId` at all (`tab.declare-size`'s and `pane.declare-size`'s -
+/// `Context` carries no client identity, only session/tab/pane defaults),
+/// or the server's pending-wait state (`pane.wait`'s own reason, alongside
+/// the same `Arc<Outbound>`) - all only ever available here, after the
+/// handshake.
 ///
 /// A client reaching either method *through* `api.call` is still routed
 /// here, resolved first - the same cheap, harmless second resolution
@@ -829,6 +831,44 @@ fn handle_request(
                         reason = "just bounded to 1..=u16::MAX above"
                     )]
                     match runtime.declare_size(
+                        description,
+                        context,
+                        &resolved,
+                        client_id,
+                        columns as u16,
+                        rows as u16,
+                    ) {
+                        Ok(()) => Response::Ok(serde_json::Value::Null),
+                        Err(error) => Response::Error(error),
+                    }
+                }
+                _ => Response::Error(bad_request(
+                    "columns and rows must each be an integer between 1 and 65535",
+                )),
+            };
+            let bytes = Connection::reply(id, response);
+            outbound.enqueue_control(bytes).is_ok()
+        }
+        "pane.declare-size" => {
+            // `a-window-to-work-in` task 28: the exact mirror of
+            // `tab.declare-size` above, one pane at a time - the same
+            // range check, for the same reason (R100's own "no floor
+            // check, ever" is a different, deliberately allowed case;
+            // `0` is a narrower, degenerate one nothing is verified to
+            // handle).
+            let response = match (
+                param_i64(&resolved, "columns"),
+                param_i64(&resolved, "rows"),
+            ) {
+                (Some(columns), Some(rows))
+                    if (1..=i64::from(u16::MAX)).contains(&columns)
+                        && (1..=i64::from(u16::MAX)).contains(&rows) =>
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "just bounded to 1..=u16::MAX above"
+                    )]
+                    match runtime.declare_pane_size(
                         description,
                         context,
                         &resolved,

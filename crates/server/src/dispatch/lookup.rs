@@ -359,6 +359,7 @@ pub(crate) const DEFAULTABLE_METHODS: &[(&str, bool)] = &[
     ("tab.unset", false),
     ("tab.focus", false),
     ("tab.declare-size", false),
+    ("pane.declare-size", false),
     ("pane.list", true),
     ("pane.show", true),
     ("pane.split", false),

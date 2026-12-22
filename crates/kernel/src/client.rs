@@ -23,6 +23,10 @@ pub struct Client {
     label: Option<String>,
     viewing: Vec<PaneId>,
     declared: Vec<(TabId, Size)>,
+    /// `a-window-to-work-in` task 28's own addition: this client's own
+    /// declared size for one pane, independent of its siblings - the exact
+    /// mirror of `declared` above, but keyed by `PaneId` instead of `TabId`.
+    declared_panes: Vec<(PaneId, Size)>,
     activity: Vec<(SessionId, u64)>,
 }
 
@@ -35,6 +39,7 @@ impl Client {
             label,
             viewing: Vec::new(),
             declared: Vec::new(),
+            declared_panes: Vec::new(),
             activity: Vec::new(),
         }
     }
@@ -141,6 +146,42 @@ impl Client {
             .retain(|(declared_tab, _)| *declared_tab != tab);
     }
 
+    /// The size this client last declared for `pane`, if any - the exact
+    /// mirror of [`Client::declared_size`], keyed by pane instead of tab
+    /// (`a-window-to-work-in` task 28).
+    #[must_use]
+    pub(crate) fn declared_pane_size(&self, pane: PaneId) -> Option<Size> {
+        self.declared_panes
+            .iter()
+            .find(|(declared_pane, _)| *declared_pane == pane)
+            .map(|(_, size)| *size)
+    }
+
+    /// Records the size this client declares for `pane`, replacing any
+    /// previous declaration for it - the exact mirror of
+    /// [`Client::declare_size`].
+    pub(crate) fn declare_pane_size(&mut self, pane: PaneId, size: Size) {
+        if let Some(entry) = self
+            .declared_panes
+            .iter_mut()
+            .find(|(declared_pane, _)| *declared_pane == pane)
+        {
+            entry.1 = size;
+        } else {
+            self.declared_panes.push((pane, size));
+        }
+    }
+
+    /// Drops this client's declared size for `pane`, if it has one -
+    /// called wherever this client stops viewing it, whether because it
+    /// detached or because the pane itself closed (`Tree::stop_viewing`,
+    /// `Tree::forget_pane_everywhere`): either way, a pane this client no
+    /// longer views has nothing left for this declaration to mean.
+    pub(crate) fn forget_pane(&mut self, pane: PaneId) {
+        self.declared_panes
+            .retain(|(declared_pane, _)| *declared_pane != pane);
+    }
+
     /// Drops this client's activity record for `session`, if it has one
     /// (`Tree::close_session`: a closed session's activity is
     /// meaningless).
@@ -228,6 +269,33 @@ mod tests {
 
         assert_eq!(client.declared_size(closed), None);
         assert_eq!(client.declared_size(other), Some(Size::new(100, 30)));
+    }
+
+    #[test]
+    fn declared_pane_size_is_none_until_declared_and_then_tracks_the_latest_call() {
+        let mut client = client();
+        let pane = PaneId::from_raw(1);
+        assert_eq!(client.declared_pane_size(pane), None);
+
+        client.declare_pane_size(pane, Size::new(40, 10));
+        assert_eq!(client.declared_pane_size(pane), Some(Size::new(40, 10)));
+
+        client.declare_pane_size(pane, Size::new(50, 12));
+        assert_eq!(client.declared_pane_size(pane), Some(Size::new(50, 12)));
+    }
+
+    #[test]
+    fn forget_pane_drops_the_declared_size_for_that_pane_only() {
+        let mut client = client();
+        let closed = PaneId::from_raw(1);
+        let other = PaneId::from_raw(2);
+        client.declare_pane_size(closed, Size::new(40, 10));
+        client.declare_pane_size(other, Size::new(50, 12));
+
+        client.forget_pane(closed);
+
+        assert_eq!(client.declared_pane_size(closed), None);
+        assert_eq!(client.declared_pane_size(other), Some(Size::new(50, 12)));
     }
 
     #[test]

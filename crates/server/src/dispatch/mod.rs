@@ -138,16 +138,17 @@ fn handled() -> Vec<(&'static str, &'static str)> {
 /// -size` (TASK-1.114) needs only a `ClientId` - `Context` carries session/
 /// tab/pane defaults and nothing else, so `Tree::declare_size`/`Tree::
 /// note_input` are just as unreachable from here, one step further back.
-/// The same structural reason `event.watch` is expected to leave
-/// [`NOT_YET_NOUNS`] for this list too, once its own server-side task
-/// lands. `server.stop` (TASK-1.88) joins this list for the identical
-/// reason: it needs the connection's own `Arc<Outbound>` (to flush its
-/// reply before anything closes) and the server's `Stopper` (to actually
-/// end the accept loop), neither reachable from `dispatch`'s plain
-/// `(&mut Tree, ...)` signature. `pane.wait` (TASK-1.140) joins it for the
-/// same reason, needing the connection's own `Arc<Outbound>` and the
-/// server's pending-wait state instead. Test-only, for the same reason as
-/// [`handled`].
+/// `pane.declare-size` (`a-window-to-work-in` task 28) joins it for the
+/// identical reason, one pane at a time. The same structural reason
+/// `event.watch` is expected to leave [`NOT_YET_NOUNS`] for this list too,
+/// once its own server-side task lands. `server.stop` (TASK-1.88) joins
+/// this list for the identical reason: it needs the connection's own
+/// `Arc<Outbound>` (to flush its reply before anything closes) and the
+/// server's `Stopper` (to actually end the accept loop), neither reachable
+/// from `dispatch`'s plain `(&mut Tree, ...)` signature. `pane.wait`
+/// (TASK-1.140) joins it for the same reason, needing the connection's own
+/// `Arc<Outbound>` and the server's pending-wait state instead. Test-only,
+/// for the same reason as [`handled`].
 #[cfg(test)]
 const INTERCEPTED_BEFORE_DISPATCH: &[(&str, &str)] = &[
     ("pane", "attach"),
@@ -159,6 +160,9 @@ const INTERCEPTED_BEFORE_DISPATCH: &[(&str, &str)] = &[
     // needed a connection's own `Arc<Outbound>`; this needs neither, only
     // the `ClientId` itself).
     ("tab", "declare-size"),
+    // `a-window-to-work-in` task 28: the exact same reason, one pane at a
+    // time, via `Tree::declare_pane_size` instead.
+    ("pane", "declare-size"),
     ("server", "stop"),
     // `pane.wait` (TASK-1.140) joins this list for the identical reason:
     // answering it needs a connection's own `Arc<Outbound>` and the
@@ -321,6 +325,11 @@ pub(crate) fn dispatch_raw(
             "connection.rs's own interception (TASK-1.114) - a described method, fully built, \
              but never reached through dispatch in the real system: answering it needs a \
              ClientId, which this function's own signature has no way to carry at all",
+        )),
+        ("pane", "declare-size") => Err(not_implemented_yet(
+            "connection.rs's own interception (a-window-to-work-in task 28) - the exact same \
+             reason tab.declare-size is on this list: answering it needs a ClientId, which \
+             this function's own signature has no way to carry at all",
         )),
         ("pane", "wait") => Err(not_implemented_yet(
             "connection.rs's own interception (TASK-1.140) - a described method, fully built, \

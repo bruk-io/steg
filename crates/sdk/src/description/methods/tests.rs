@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use super::description;
 use crate::description::shapes::Role;
 
-/// doc-2 section 8's table, as `(noun, verb)` pairs, plus `pane.page`
+/// doc-2 section 8's table, as `(noun, verb)` pairs - 45 methods plus
+/// `pane.declare-size` (`a-window-to-work-in` task 28, added to doc-2's
+/// own table in this same task) - plus `pane.page`
 /// (TASK-1.115: the description gains it ahead of the spec document - see
 /// this task's own pull request) - the list this module is checked
 /// against. `version` and `completion` are not API methods (doc-2 section
@@ -36,6 +38,7 @@ fn doc_2_section_8_plus_pane_page() -> Vec<(&'static str, &'static str)> {
         ("pane", "unset"),
         ("pane", "focus"),
         ("pane", "resize"),
+        ("pane", "declare-size"),
         ("pane", "swap"),
         ("pane", "send"),
         ("pane", "capture"),
@@ -59,20 +62,22 @@ fn doc_2_section_8_plus_pane_page() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// doc-2 section 8 itself still lists 45 methods; TASK-1.115 adds
-/// `pane.page` to the description as a 46th, ahead of the spec document
-/// (see this task's own pull request) - so this checks the description
-/// against `doc_2_section_8_plus_pane_page()`, not against doc-2's own 45,
-/// and is named for what it actually asserts rather than for doc-2 alone.
+/// doc-2 section 8 now lists 46 methods (its own original 45, plus
+/// `pane.declare-size`, added to its own table by `a-window-to-work-in`
+/// task 28); TASK-1.115 adds `pane.page` to the description as a 47th,
+/// ahead of the spec document (see that task's own pull request) - so
+/// this checks the description against `doc_2_section_8_plus_pane_page()`,
+/// not against doc-2's own count alone, and is named for what it actually
+/// asserts rather than for doc-2 alone.
 #[test]
-fn the_method_set_is_exactly_doc_2_section_8s_45_pairs_plus_pane_page() {
+fn the_method_set_is_exactly_doc_2_section_8s_46_pairs_plus_pane_page() {
     let api = description();
     assert_eq!(
         api.methods.len(),
-        46,
-        "doc-2 section 8 lists 45 methods; TASK-1.115 adds pane.page to the description as a \
-         46th (doc-2's own spec document is not updated by this task - see its own pull \
-         request)"
+        47,
+        "doc-2 section 8 lists 46 methods (45 plus a-window-to-work-in task 28's own \
+         pane.declare-size); TASK-1.115 adds pane.page to the description as a 47th \
+         (doc-2's own spec document is not updated by that task - see its own pull request)"
     );
 
     let described: HashSet<(String, String)> = api

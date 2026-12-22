@@ -135,9 +135,9 @@ A target names one session, tab or pane, written tmux-style, most specific last:
 session                      for a session
 ```
 
-A target containing `/` still resolves exactly as it did before this grammar landed, for a
-script typed before then. Not yet built: task `07-remove-the-slash-form` (which refuses `/`
-outright, with a message naming what to type instead).
+A target containing `/` is refused outright, status 2, with a message naming what to type
+instead: use `:` between a session and what follows it, `.` between a tab and a pane, never
+`/`.
 
 - Each part, unless marked `@` (below), is tried in this order, stopping at the first kind that matches: a full identifier, exact string match; a name - a person's own label or a pane's generated name (every pane with no label has one, decision-12) - matched without regard to case; a one-based position (1, 2, ...), only when the whole part is nothing but ASCII digits and fewer than eight characters long. A part of eight or more characters is tried only as a full identifier or a name, never as a position: an identifier is always printed at least eight hexadecimal digits wide, so the length guard is what keeps the two from ever being misread as each other.
 - A part written `@<hex>` - any width, leading zeros dropped - means exactly the identifier with that raw value. Given with no prefix at all, it is found anywhere on the server, ignoring the caller's own context entirely: `@1a2b` finds that identifier wherever it is. Given behind an explicit session or tab part, it resolves only inside what that part itself resolved to, never merely alongside it: `work:2.@1a2b` finds pane `1a2b` only if it really is in tab `2` of session `work`, and fails - `NotFound` - if that same pane is really in a different tab, even though the bare sigil with no prefix at all would have found it there. (A session's or a client's own target is never preceded by anything, so its sigil is always server-wide.) It never falls through to a name or a position match, and it never reports more than one match: two things cannot share a raw id.

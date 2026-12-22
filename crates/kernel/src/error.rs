@@ -181,7 +181,21 @@ impl fmt::Display for Error {
                 write!(f, "{label:?} is already pane {holder}'s current name")
             }
             Error::InvalidTargetPath(path) => {
-                write!(f, "{path:?} is not a valid target path")
+                // `names-for-panes-nobody-named` task 07 (R1): a part
+                // containing `/` - the removed grammar's own separator -
+                // gets the task's own prescribed wording, naming what to
+                // type instead; every other cause of this same variant
+                // (an empty part, an embedded `:` where none belongs, and
+                // so on) keeps the generic text, unchanged.
+                if path.contains('/') {
+                    write!(
+                        f,
+                        "{path:?} is not a valid target: use ':' between a session and what \
+                         follows it, '.' between a tab and a pane, never '/'"
+                    )
+                } else {
+                    write!(f, "{path:?} is not a valid target path")
+                }
             }
             Error::TargetNotFound { part, candidates } => {
                 // Task 12, item 1: a sigil lookup (`target::sigil_not_

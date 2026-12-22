@@ -835,6 +835,55 @@ fn declare_size_against_an_ended_pane_succeeds_and_resizes_nothing() {
     stop_server(&stop, handle);
 }
 
+// --- `writes-need-a-real-target` R1: a worked-out default is for reads
+// --- only - `pane.declare-size` resizes a program, so it may not use one,
+// --- even against a one-session server where the guess would have been
+// --- unambiguous -----------------------------------------------------------
+
+#[test]
+fn declare_size_with_no_target_and_no_context_is_refused_and_resizes_nothing() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let (tab, first) = new_session_with_pane(&mut stream, &mut connection, stty_size_program());
+    declare_tab_size(&mut stream, &mut connection, &tab, 100, 30);
+    let before = shown_size(&mut stream, &mut connection, &first);
+
+    // A second connection, with no session, tab or pane of its own kind
+    // in its own `Context` - never attached, never split anything - is
+    // the "connection with no context" R1 names: the only session that
+    // exists belongs to the first connection above, so a worked-out
+    // default would (before R1) have picked it unambiguously.
+    let (mut other_stream, mut other_connection) = connect_and_handshake(&socket_path);
+    let mut params = Map::new();
+    params.insert("columns".to_string(), json!(40));
+    params.insert("rows".to_string(), json!(10));
+    let response = call_and_read_reply(
+        &mut other_stream,
+        &mut other_connection,
+        "pane.declare-size",
+        params,
+    );
+    let Response::Error(error) = response else {
+        panic!(
+            "expected pane.declare-size with no target and no context to refuse, got {response:?}"
+        )
+    };
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert!(
+        !error.candidates.is_empty(),
+        "R1's own refusal names the server's sessions as candidates (R9)"
+    );
+
+    assert_eq!(
+        shown_size(&mut stream, &mut connection, &first),
+        before,
+        "the refused call must not have resized the one pane a worked-out default would \
+         have picked"
+    );
+
+    stop_server(&stop, handle);
+}
+
 // --- 7. An old client, declaring only the tab, behaves byte for byte as
 // --- before ----------------------------------------------------------------
 

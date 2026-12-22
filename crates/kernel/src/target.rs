@@ -790,21 +790,36 @@ impl Tree {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TargetNotFound`] (empty candidates) if no pane's
-    /// current name matches `part`, ignoring case. Returns
-    /// [`Error::TargetAmbiguous`] if more than one does - which the
-    /// uniqueness guarantee above should make unreachable in practice;
-    /// answered correctly rather than guessed if it is ever actually
-    /// broken.
+    /// Returns [`Error::TargetNotFound`] if no pane's current name
+    /// matches `part`, ignoring case - carrying every pane actually
+    /// searched as its own candidates (task 12,
+    /// `names-for-panes-nobody-named`: honest about what a whole-server
+    /// search really walked, not a hardcoded empty list regardless of
+    /// how many panes exist). Returns [`Error::TargetAmbiguous`] if more
+    /// than one does - which the uniqueness guarantee above should make
+    /// unreachable in practice; answered correctly rather than guessed
+    /// if it is ever actually broken.
     pub(crate) fn resolve_pane_by_name_anywhere(&self, part: &str) -> Result<PaneId, Error> {
         let matches: Vec<&Pane> = self
             .all_panes()
             .filter(|pane| crate::label::eq_ignoring_case(pane.name(), part))
             .collect();
         match matches.len() {
+            // Task 12, item 2: every other `NotFound` in this module
+            // reports the candidates it actually searched (`resolve_new`/
+            // `resolve_old`'s own `NotFound(candidates_of(&items))`), not
+            // a count true only of the matches found - this search is no
+            // different, so its own "0" stops meaning "nothing exists"
+            // when the truth is "many panes exist, none had this name."
             0 => Err(Error::TargetNotFound {
                 part: part.to_string(),
-                candidates: Vec::new(),
+                candidates: self
+                    .all_panes()
+                    .map(|pane| Candidate {
+                        id: pane.id().to_string(),
+                        label: Some(pane.name().to_string()),
+                    })
+                    .collect(),
             }),
             1 => Ok(matches[0].id()),
             _ => Err(Error::TargetAmbiguous {
@@ -1084,7 +1099,7 @@ fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, 
             });
     }
 
-    if part.len() < 8 && part.chars().all(|c| c.is_ascii_digit()) {
+    if crate::label::looks_like_a_position(part) {
         return Err(Error::IncompleteTarget {
             part: part.to_string(),
             needs: "tab",
@@ -1947,6 +1962,45 @@ mod tests {
                 other => panic!("expected NotFound for {part:?} (as a pane), got {other:?}"),
             }
         }
+    }
+
+    /// Task 12, item 1: `@zz` (not valid hex), a bare `@` (nothing after
+    /// the sigil) and `@-1` (a sign is never a hex digit) all fail to
+    /// parse at all - the message says so, not the ordinary "matches
+    /// nothing among 0 candidate(s)" a real, failed *search* gives (the
+    /// sibling test right below proves that text is still exactly right
+    /// for a sigil that *does* parse).
+    #[test]
+    fn a_malformed_sigil_says_the_identifier_could_not_be_read_not_merely_that_nothing_matched() {
+        let mut tree = Tree::new();
+        tree.new_session(Some("work".to_string())).unwrap();
+
+        for part in ["@zz", "@", "@-1"] {
+            let error = tree.resolve_session(part).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the text after '@' in `{part}` is not hexadecimal, so it cannot be read \
+                     as an identifier"
+                )
+            );
+        }
+    }
+
+    /// The negative control, read the other way: a sigil whose own hex
+    /// *does* parse, but names no session on the server, still gets the
+    /// ordinary "matches nothing" text - the distinction is about whether
+    /// parsing failed, not about the sigil form in general.
+    #[test]
+    fn a_sigil_of_valid_hex_that_matches_nothing_still_reports_the_ordinary_not_found_text() {
+        let mut tree = Tree::new();
+        tree.new_session(Some("work".to_string())).unwrap();
+
+        let error = tree.resolve_session("@00000099").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "\"@00000099\" matches nothing among 0 candidate(s)"
+        );
     }
 
     // --- a sigil behind an explicit prefix (decision 1, 2026-12-21) ------

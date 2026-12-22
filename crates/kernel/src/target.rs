@@ -2770,12 +2770,8 @@ mod tests {
     /// (a pane position in the *current* tab) that needs a second pane at
     /// position 2 of a tab the other fixture has no spare slot for
     /// without disturbing the ids every other row's assertions depend on.
-    fn tree_with_a_second_pane_at_position_two() -> (
-        Tree,
-        steg_sdk::SessionId,
-        steg_sdk::TabId,
-        steg_sdk::PaneId,
-    ) {
+    fn tree_with_a_second_pane_at_position_two()
+    -> (Tree, steg_sdk::SessionId, steg_sdk::TabId, steg_sdk::PaneId) {
         let mut tree = Tree::new();
         let work = tree.new_session(Some("work".to_string())).unwrap();
         let home_tab = tree.session(work).unwrap().tabs()[0].id();
@@ -2865,7 +2861,10 @@ mod tests {
         let (tree, work, home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
         let wrapped = "steg://local/quirky-hopper";
 
-        assert_eq!(tree.resolve_pane_path(wrapped, work, home_tab).unwrap(), pane);
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, work, home_tab).unwrap(),
+            pane
+        );
         assert_eq!(
             tree.resolve_pane_path(wrapped, work, home_tab).unwrap(),
             tree.resolve_pane_path("quirky-hopper", work, home_tab)
@@ -2919,7 +2918,8 @@ mod tests {
     /// consulted and need not exist.
     #[test]
     fn steg_scheme_round_trips_a_fully_explicit_pane_target_by_position() {
-        let (tree, _work, _home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
+        let (tree, _work, _home_tab, _logs_tab, pane, _client) =
+            tree_for_the_partial_target_table();
         let never_consulted_session = steg_sdk::SessionId::from_raw(999);
         let never_consulted_tab = steg_sdk::TabId::from_raw(999);
         let wrapped = "steg://local/1:2.1";
@@ -2942,7 +2942,8 @@ mod tests {
     /// Both defaults given are never consulted and need not exist.
     #[test]
     fn steg_scheme_round_trips_a_fully_explicit_pane_target_by_name() {
-        let (tree, _work, _home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
+        let (tree, _work, _home_tab, _logs_tab, pane, _client) =
+            tree_for_the_partial_target_table();
         let never_consulted_session = steg_sdk::SessionId::from_raw(999);
         let never_consulted_tab = steg_sdk::TabId::from_raw(999);
         let wrapped = "steg://local/work:logs.quirky-hopper";

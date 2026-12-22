@@ -275,13 +275,45 @@ fn split_path_old(path: &str, max: usize) -> Result<Vec<&str>, Error> {
     Ok(parts)
 }
 
+/// Strips a `steg://local/` scheme wrapper from a whole target string, if
+/// present (`names-for-panes-nobody-named` R8) - called first, before
+/// anything else, in each of the four public entry points below that a
+/// whole target string first arrives at
+/// ([`Tree::resolve_session`], [`Tree::resolve_client`],
+/// [`Tree::resolve_tab_path`], [`Tree::resolve_pane_path`]), so
+/// `steg://local/@1a2b` and `@1a2b` are the same input past this point.
+///
+/// Placed ahead of each entry point's own old-vs-new-grammar dispatch
+/// (the `contains('/')` check), not inside the new-grammar side of it: the
+/// scheme's own text is three `/` characters wide, so a wrapped target
+/// would otherwise be misread as the old, `/`-joined grammar before ever
+/// reaching the dispatch that is supposed to tell the two apart. This is
+/// still correctly described as acting only on the new-grammar branch (R8's
+/// own words: a `steg://`-wrapped target is never old-grammar) in effect,
+/// not in placement: no real old-grammar target can start with this exact,
+/// reserved prefix (`split_path_old` refuses an empty segment, and
+/// `label::validate` bans `:` in a label, so nothing a label-bearing old
+/// target could legitimately be starts with `steg:`), so stripping it
+/// unconditionally, first, is a true no-op for every existing target and
+/// changes nothing about how any of them resolve.
+///
+/// A target with no such prefix is returned unchanged. A malformed scheme
+/// (`steg://other-host/...`, `steg:/local/...`) does not match this exact,
+/// literal prefix and is left as the literal text it is, read by whichever
+/// grammar it then falls into - almost always `NotFound`, never a
+/// dedicated rejection: R8's own words reserve only the one host, `local`.
+fn strip_local_scheme(s: &str) -> &str {
+    s.strip_prefix("steg://local/").unwrap_or(s)
+}
+
 impl Tree {
     /// Resolves a session from its own part of a target: the `/`-path
     /// grammar's doc-15 R10 for a part containing `/`, the tmux-style
     /// grammar's R2 otherwise (`names-for-panes-nobody-named`) - a session
     /// target is never split into more than one part, under either
     /// grammar, so the whole given string is always "the session's own
-    /// part."
+    /// part." A `steg://local/` wrapper (R8) is stripped first, by
+    /// [`strip_local_scheme`], before either grammar ever sees `part`.
     ///
     /// # Errors
     ///
@@ -291,6 +323,7 @@ impl Tree {
     /// matches no session, or [`Error::TargetAmbiguous`] if it matches
     /// more than one.
     pub fn resolve_session(&self, part: &str) -> Result<SessionId, Error> {
+        let part = strip_local_scheme(part);
         if part.contains('/') {
             return to_result(
                 part,
@@ -340,7 +373,8 @@ impl Tree {
     /// client target is never path-shaped either way (an id, a label and
     /// a position never contain `/`), so every client resolution goes
     /// through the new matcher from this task onward - this is the whole
-    /// of what delivers R11, with no code of its own.
+    /// of what delivers R11, with no code of its own. A `steg://local/`
+    /// wrapper (R8) is stripped first, by [`strip_local_scheme`].
     ///
     /// # Errors
     ///
@@ -349,6 +383,7 @@ impl Tree {
     /// matches no client, or [`Error::TargetAmbiguous`] if it matches more
     /// than one.
     pub fn resolve_client(&self, part: &str) -> Result<ClientId, Error> {
+        let part = strip_local_scheme(part);
         if part.contains('/') {
             return to_result(
                 part,
@@ -391,7 +426,10 @@ impl Tree {
     /// `/`-check runs first and is the whole of how the two are told
     /// apart (the earlier label-rules task's own widened bans already
     /// mean no real label's text can take either path by accident).
-    /// `default_session` is used when the session part is left out.
+    /// `default_session` is used when the session part is left out. A
+    /// `steg://local/` wrapper (R8) is stripped first, by
+    /// [`strip_local_scheme`], ahead of the `/`-check above - its own
+    /// three slashes would otherwise be misread as the old grammar.
     ///
     /// # Errors
     ///
@@ -400,6 +438,7 @@ impl Tree {
     /// explicit session part, or `default_session`, names no session in
     /// the tree; or whatever the tab part's own match returns.
     pub fn resolve_tab_path(&self, path: &str, default_session: SessionId) -> Result<TabId, Error> {
+        let path = strip_local_scheme(path);
         if path.contains('/') {
             self.resolve_tab_path_old(path, default_session)
         } else {
@@ -408,8 +447,9 @@ impl Tree {
     }
 
     /// Resolves a pane from a target path - the pane equivalent of
-    /// [`Tree::resolve_tab_path`], same disambiguation. `default_session`
-    /// and `default_tab` are used for parts left out.
+    /// [`Tree::resolve_tab_path`], same disambiguation, same `steg://local/`
+    /// stripping (R8) ahead of it. `default_session` and `default_tab` are
+    /// used for parts left out.
     ///
     /// # Errors
     ///
@@ -423,6 +463,7 @@ impl Tree {
         default_session: SessionId,
         default_tab: TabId,
     ) -> Result<PaneId, Error> {
+        let path = strip_local_scheme(path);
         if path.contains('/') {
             self.resolve_pane_path_old(path, default_session, default_tab)
         } else {
@@ -1047,7 +1088,7 @@ impl Tab {
 
 #[cfg(test)]
 mod tests {
-    use super::{Resolution, resolve_new, resolve_old, split_path_old};
+    use super::{Resolution, resolve_new, resolve_old, split_path_old, strip_local_scheme};
     use crate::error::Error;
     use crate::tree::Tree;
     use std::fmt;
@@ -2682,6 +2723,298 @@ mod tests {
                 assert_eq!(needs, "tab");
             }
             other => panic!("expected IncompleteTarget naming \"tab\", got {other:?}"),
+        }
+    }
+
+    // --- R8: `steg://local/` (`names-for-panes-nobody-named` task 10) ---
+
+    /// One tree exercising every row of the partial-target table (Q11,
+    /// `intent/names-for-panes-nobody-named/spec.md`): session `work` (the
+    /// only session, so also session position 1); its first tab left
+    /// unlabelled (tab position 1 of `work`); a second tab `logs` (tab
+    /// position 2); `logs`'s own first pane labelled `quirky-hopper` (pane
+    /// position 1 of `logs`) - the one pane five of the nine rows below
+    /// each reach a different way, by label, never by whatever name
+    /// `DefaultRandom` would otherwise have minted it (`name.rs`'s own
+    /// word lists have no "hopper" noun at all, so this label can never
+    /// collide with a generated one here). A client labelled `primary`
+    /// stands in for the tenth, non-table round trip this task's own
+    /// "through each of the four entry points at least once" still needs,
+    /// since no row of the table is a client target.
+    fn tree_for_the_partial_target_table() -> (
+        Tree,
+        steg_sdk::SessionId,
+        steg_sdk::TabId,
+        steg_sdk::TabId,
+        steg_sdk::PaneId,
+        steg_sdk::ClientId,
+    ) {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let home_tab = tree.session(work).unwrap().tabs()[0].id();
+        let logs_tab = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let pane = tree.session(work).unwrap().tab(logs_tab).unwrap().panes()[0].id();
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(logs_tab)
+            .unwrap()
+            .pane_mut(pane)
+            .unwrap()
+            .set_label(Some("quirky-hopper".to_string()))
+            .unwrap();
+        let client = tree.connect_client(steg_sdk::ClientKind::Cli, Some("primary".to_string()));
+        (tree, work, home_tab, logs_tab, pane, client)
+    }
+
+    /// A second tree, kept separate from the one above, for the one row
+    /// (a pane position in the *current* tab) that needs a second pane at
+    /// position 2 of a tab the other fixture has no spare slot for
+    /// without disturbing the ids every other row's assertions depend on.
+    fn tree_with_a_second_pane_at_position_two() -> (
+        Tree,
+        steg_sdk::SessionId,
+        steg_sdk::TabId,
+        steg_sdk::PaneId,
+    ) {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let home_tab = tree.session(work).unwrap().tabs()[0].id();
+        let first_pane = tree.session(work).unwrap().tab(home_tab).unwrap().panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        (tree, work, home_tab, second_pane)
+    }
+
+    /// Row 1: `work`, a session, full stop - through [`Tree::
+    /// resolve_session`].
+    #[test]
+    fn steg_scheme_round_trips_a_session_target() {
+        let (tree, work, ..) = tree_for_the_partial_target_table();
+
+        assert_eq!(tree.resolve_session("steg://local/work").unwrap(), work);
+        assert_eq!(
+            tree.resolve_session("steg://local/work").unwrap(),
+            tree.resolve_session("work").unwrap()
+        );
+    }
+
+    /// Row 2: `logs` or `2`, the tab, in the current session (context) -
+    /// through [`Tree::resolve_tab_path`].
+    #[test]
+    fn steg_scheme_round_trips_a_tab_target_by_name_or_position() {
+        let (tree, work, _home_tab, logs_tab, ..) = tree_for_the_partial_target_table();
+
+        for bare in ["logs", "2"] {
+            let wrapped = format!("steg://local/{bare}");
+            assert_eq!(tree.resolve_tab_path(&wrapped, work).unwrap(), logs_tab);
+            assert_eq!(
+                tree.resolve_tab_path(&wrapped, work).unwrap(),
+                tree.resolve_tab_path(bare, work).unwrap()
+            );
+        }
+    }
+
+    /// Row 3: `:2`, the same as `2` - through [`Tree::resolve_tab_path`].
+    #[test]
+    fn steg_scheme_round_trips_a_tab_target_with_an_empty_leading_separator() {
+        let (tree, work, _home_tab, logs_tab, ..) = tree_for_the_partial_target_table();
+        let wrapped = "steg://local/:2";
+
+        assert_eq!(tree.resolve_tab_path(wrapped, work).unwrap(), logs_tab);
+        assert_eq!(
+            tree.resolve_tab_path(wrapped, work).unwrap(),
+            tree.resolve_tab_path(":2", work).unwrap()
+        );
+    }
+
+    /// Row 4: `work:logs`, session `work`, tab `logs`, both explicit -
+    /// through [`Tree::resolve_tab_path`]. The default given is never
+    /// consulted (an explicit session part is given), so it need not even
+    /// exist - the same reasoning `resolve_pane_path_rejects_a_path_with_
+    /// the_wrong_number_of_segments`, above, already relies on.
+    #[test]
+    fn steg_scheme_round_trips_a_fully_explicit_tab_target() {
+        let (tree, _work, _home_tab, logs_tab, ..) = tree_for_the_partial_target_table();
+        let never_consulted = steg_sdk::SessionId::from_raw(999);
+        let wrapped = "steg://local/work:logs";
+
+        assert_eq!(
+            tree.resolve_tab_path(wrapped, never_consulted).unwrap(),
+            logs_tab
+        );
+        assert_eq!(
+            tree.resolve_tab_path(wrapped, never_consulted).unwrap(),
+            tree.resolve_tab_path("work:logs", never_consulted).unwrap()
+        );
+    }
+
+    /// Row 5: `quirky-hopper`, the pane named that, anywhere on the server
+    /// (R6) - through [`Tree::resolve_pane_path`]. The given defaults are
+    /// real (`work`/`home_tab`), not dummies: the ordinary, scoped attempt
+    /// against them is still tried first and fails honestly, which is what
+    /// lets the fallback this row actually proves run at all - a default
+    /// that does not exist would fail with `SessionNotFound` before ever
+    /// reaching it.
+    #[test]
+    fn steg_scheme_round_trips_a_bare_pane_name_anywhere_on_the_server() {
+        let (tree, work, home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
+        let wrapped = "steg://local/quirky-hopper";
+
+        assert_eq!(tree.resolve_pane_path(wrapped, work, home_tab).unwrap(), pane);
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, work, home_tab).unwrap(),
+            tree.resolve_pane_path("quirky-hopper", work, home_tab)
+                .unwrap()
+        );
+    }
+
+    /// Row 6: `2` or `.2`, pane position 2 in the current tab (context) -
+    /// through [`Tree::resolve_pane_path`].
+    #[test]
+    fn steg_scheme_round_trips_a_pane_position_in_the_current_tab() {
+        let (tree, work, home_tab, second_pane) = tree_with_a_second_pane_at_position_two();
+
+        for bare in ["2", ".2"] {
+            let wrapped = format!("steg://local/{bare}");
+            assert_eq!(
+                tree.resolve_pane_path(&wrapped, work, home_tab).unwrap(),
+                second_pane
+            );
+            assert_eq!(
+                tree.resolve_pane_path(&wrapped, work, home_tab).unwrap(),
+                tree.resolve_pane_path(bare, work, home_tab).unwrap()
+            );
+        }
+    }
+
+    /// Row 7: `2.1`, tab 2 (current session, context), pane 1 of it -
+    /// through [`Tree::resolve_pane_path`]. The tab part is explicit, so
+    /// the default tab given is never consulted and need not exist.
+    #[test]
+    fn steg_scheme_round_trips_a_tab_and_pane_position_pair() {
+        let (tree, work, _home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
+        let never_consulted = steg_sdk::TabId::from_raw(999);
+        let wrapped = "steg://local/2.1";
+
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, work, never_consulted)
+                .unwrap(),
+            pane
+        );
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, work, never_consulted)
+                .unwrap(),
+            tree.resolve_pane_path("2.1", work, never_consulted)
+                .unwrap()
+        );
+    }
+
+    /// Row 8: `1:2.1`, session 1, tab 2, pane 1, fully explicit - through
+    /// [`Tree::resolve_pane_path`]. Both defaults given are never
+    /// consulted and need not exist.
+    #[test]
+    fn steg_scheme_round_trips_a_fully_explicit_pane_target_by_position() {
+        let (tree, _work, _home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
+        let never_consulted_session = steg_sdk::SessionId::from_raw(999);
+        let never_consulted_tab = steg_sdk::TabId::from_raw(999);
+        let wrapped = "steg://local/1:2.1";
+
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, never_consulted_session, never_consulted_tab)
+                .unwrap(),
+            pane
+        );
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, never_consulted_session, never_consulted_tab)
+                .unwrap(),
+            tree.resolve_pane_path("1:2.1", never_consulted_session, never_consulted_tab)
+                .unwrap()
+        );
+    }
+
+    /// Row 9: `work:logs.quirky-hopper`, session `work`, tab `logs`, the
+    /// pane named that *within* it - through [`Tree::resolve_pane_path`].
+    /// Both defaults given are never consulted and need not exist.
+    #[test]
+    fn steg_scheme_round_trips_a_fully_explicit_pane_target_by_name() {
+        let (tree, _work, _home_tab, _logs_tab, pane, _client) = tree_for_the_partial_target_table();
+        let never_consulted_session = steg_sdk::SessionId::from_raw(999);
+        let never_consulted_tab = steg_sdk::TabId::from_raw(999);
+        let wrapped = "steg://local/work:logs.quirky-hopper";
+
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, never_consulted_session, never_consulted_tab)
+                .unwrap(),
+            pane
+        );
+        assert_eq!(
+            tree.resolve_pane_path(wrapped, never_consulted_session, never_consulted_tab)
+                .unwrap(),
+            tree.resolve_pane_path(
+                "work:logs.quirky-hopper",
+                never_consulted_session,
+                never_consulted_tab
+            )
+            .unwrap()
+        );
+    }
+
+    /// Not one of the table's own nine rows - a client target, through
+    /// [`Tree::resolve_client`], the fourth entry point the table itself
+    /// never reaches (R11: a client is named like anything else, with no
+    /// generated name of its own).
+    #[test]
+    fn steg_scheme_round_trips_a_client_target() {
+        let (tree, .., client) = tree_for_the_partial_target_table();
+        let wrapped = "steg://local/primary";
+
+        assert_eq!(tree.resolve_client(wrapped).unwrap(), client);
+        assert_eq!(
+            tree.resolve_client(wrapped).unwrap(),
+            tree.resolve_client("primary").unwrap()
+        );
+    }
+
+    /// A target with no `steg://local/` prefix at all is completely
+    /// unaffected: the strip is a no-op, for a target under either
+    /// grammar, an already-sigil-marked one, and the empty string.
+    #[test]
+    fn strip_local_scheme_is_a_no_op_with_no_prefix() {
+        for s in [
+            "work",
+            "work:logs.quirky-hopper",
+            "1:2.1",
+            "@1a2b",
+            "work/logs",
+            "",
+        ] {
+            assert_eq!(strip_local_scheme(s), s);
+        }
+    }
+
+    /// A malformed scheme - the wrong host, or one slash short of
+    /// `steg://` - is read as literal target text, not specially
+    /// rejected: R8's own words reserve only the one host, `local`, and
+    /// name no dedicated error for anything else. Tried through [`Tree::
+    /// resolve_session`]; the same literal-prefix check gates all four
+    /// entry points identically, so one is enough to prove the shape.
+    #[test]
+    fn a_malformed_scheme_is_read_as_literal_target_text_not_specially_rejected() {
+        let (tree, ..) = tree_for_the_partial_target_table();
+
+        for malformed in ["steg://other-host/work", "steg:/local/work"] {
+            match tree.resolve_session(malformed) {
+                Err(Error::TargetNotFound { part, .. }) => assert_eq!(part, malformed),
+                other => panic!(
+                    "expected a malformed scheme to be read as literal text and fail \
+                     NotFound, got {other:?}"
+                ),
+            }
         }
     }
 }

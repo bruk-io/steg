@@ -15,6 +15,7 @@ dependencies = ["ast-grep-py>=0.51,<0.52"]
 
 [project.scripts]
 steg-affected = "steg_tools.affected:main"
+steg-check-affected = "steg_tools.check_affected:main"
 steg-boundaries = "steg_tools.boundaries:main"
 steg-design-check = "steg_tools.design_pages:main"
 steg-gallery-check = "steg_tools.gallery:main"

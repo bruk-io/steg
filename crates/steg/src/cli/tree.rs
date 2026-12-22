@@ -172,8 +172,17 @@ fn add_param(command: Command, param: &Param) -> Command {
 /// by this grammar), so it keeps its summary unchanged.
 fn help_text(param: &Param) -> String {
     if param.value == ValueKind::Target {
+        // Review of task 09's own pull request: none of the roughly
+        // thirty summaries this sentence is appended to end in a full
+        // stop, so appending straight onto `param.summary` with no
+        // punctuation between them read as a run-on ("Defaults to the
+        // current session A target may be..."), and a short-help render
+        // put the whole thing on one unwrapped line well past 80
+        // characters, with no break clap's own wrapping could use. A
+        // period first fixes both: it reads as its own sentence, and
+        // gives clap a natural point to wrap on.
         format!(
-            "{} A target may be a full identifier, an `@`-marked and shortened one, a name, a \
+            "{}. A target may be a full identifier, an `@`-marked and shortened one, a name, a \
              position, or `steg://local/...`.",
             param.summary
         )

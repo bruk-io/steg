@@ -50,8 +50,10 @@ use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
-    TabRecord, WireRole, connect, description, parse_server_hello,
+    TabRecord, TreeEvent, WireRole, connect, description, parse_server_hello,
 };
+
+use crate::client::ClientEvent;
 
 /// The label every session this app makes or finds carries (TASK-1.117's plan §"For the
 /// engineer" point 5): plain, and distinguishable from anything a person or script makes
@@ -123,6 +125,24 @@ pub struct Attached {
     /// order (doc-15 R112) - never empty (doc-15 R94: a tab always has at least one
     /// pane).
     pub panes: Vec<PaneAttachment>,
+    /// Whether `event.watch`'s own subscription is actually live on this connection
+    /// (review finding 1 on this task's own pull request): `true` once a `Response::Ok`
+    /// reply decoded as a `TreeSnapshot`, `false` if the server refused the subscription
+    /// or its reply did not decode - either way best-effort, never fatal to the whole
+    /// attach (this field is what records the outcome for the next task to read, since
+    /// this one acts on no event regardless of which it is). A transport failure making
+    /// the subscription itself is a different thing entirely and stays fatal, the same
+    /// as every other call here - this field is only ever read once that already
+    /// succeeded.
+    pub watching: bool,
+    /// Every tree event this connection actually received while `attach_over`'s own
+    /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
+    /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
+    /// same rule `client.rs`'s own `drain` uses, in arrival order, never discarded -
+    /// `Client::start` drains this, in order, before the reader thread's own first send,
+    /// so nothing broadcast in this window is lost between subscribing and the reader
+    /// taking over.
+    pub pending_tree_events: Vec<ClientEvent>,
 }
 
 /// One leaf's own `pane.attach` result, typed from the start: `pane_id` is read directly
@@ -290,39 +310,65 @@ fn attach_over(
         ));
     }
     let mut stream = stream;
+    // Review finding 2 on this task's own pull request: every tree event this connection
+    // actually receives while the synchronous calls below are still running, collected
+    // here in arrival order and handed to `Client::start` once this function returns
+    // (`Attached::pending_tree_events`'s own doc) - threaded through every `block_until`/
+    // `call` from here on, including the ones before any subscription exists (`hello`,
+    // `session.list`, `find_or_make_session`), which can never actually push anything
+    // into it, so the same signature is uniform across every call site in this function
+    // rather than two different ones split at the one call that happens to subscribe.
+    let mut pending_tree_events: Vec<ClientEvent> = Vec::new();
 
     let hello = Connection::send_hello("steg-app", ClientKind::App, None);
     write_all(&mut stream, &hello)?;
     let mut connection = Connection::new(WireRole::Client, description());
-    let hello_reply = block_until(&mut stream, &mut connection, |incoming| match incoming {
-        Incoming::Hello(payload) => Some(payload),
-        Incoming::Request { .. }
-        | Incoming::Reply { .. }
-        | Incoming::Event { .. }
-        | Incoming::UnknownEvent { .. }
-        | Incoming::StreamControl { .. }
-        | Incoming::Data { .. }
-        | Incoming::UnknownStream { .. }
-        | Incoming::Malformed(_) => None,
-    })?;
+    let hello_reply = block_until(
+        &mut stream,
+        &mut connection,
+        &mut pending_tree_events,
+        |incoming| match incoming {
+            Incoming::Hello(payload) => Some(payload),
+            Incoming::Request { .. }
+            | Incoming::Reply { .. }
+            | Incoming::Event { .. }
+            | Incoming::UnknownEvent { .. }
+            | Incoming::StreamControl { .. }
+            | Incoming::Data { .. }
+            | Incoming::UnknownStream { .. }
+            | Incoming::Malformed(_) => None,
+        },
+    )?;
     parse_server_hello(&hello_reply)
         .map_err(|err| StartupError::Protocol(format!("hello: {err}")))?;
 
     let sessions = ok_value(call(
         &mut stream,
         &mut connection,
+        &mut pending_tree_events,
         "session.list",
         Map::new(),
     )?)?;
-    let session_id = find_or_make_session(&mut stream, &mut connection, &sessions, program)?;
+    let session_id = find_or_make_session(
+        &mut stream,
+        &mut connection,
+        &mut pending_tree_events,
+        &sessions,
+        program,
+    )?;
 
     // `a-window-to-work-in` task 10: the one subscription this app ever opens, alongside
     // the other control requests above and below, before this connection is ever handed
-    // to `Client`/`Writer` (`client.rs`'s own doc) - the same shape one level up as
-    // `decision-2`'s own "queue the attach result first, register the attachment's queue
-    // second" ordering: everything this sequence does on this connection finishes before
-    // the reader and writer threads ever touch it, so no reply or event of this
-    // subscription's own can race either thread's own start.
+    // to `Client`/`Writer` (`client.rs`'s own doc). Request ids still discriminate this
+    // subscription's own reply from every other call's exactly (each mints its own id,
+    // `call`/`block_until` match on it precisely) - but, corrected after review finding 2
+    // on this task's own pull request, an earlier version of this comment overstated that
+    // as "no event of this subscription's own can race either thread's own start": a tree
+    // event broadcast while any call below is still running is not lost either way, not
+    // because nothing can arrive here, but because `pending_tree_events` (this function's
+    // own local, threaded through every `block_until`/`call` from here on) buffers
+    // whatever does, in arrival order, for `Client::start` to drain before the reader
+    // thread's own first send.
     //
     // **Departure from the task's own literal text, recorded on the pull request:**
     // subscribing with `--for` cannot narrow to the six event names task 11 will act on.
@@ -336,45 +382,69 @@ fn attach_over(
     // is `None`), a superset of the six, including `setting.changed` (broadcast to every
     // subscriber regardless of session, `event.watch`'s own doc) - `client.rs`'s own
     // `ClientEvent::Tree` doc has the consequences of that.
+    //
+    // **Best-effort, per review finding 1 on this task's own pull request:** before this
+    // task the app never called `event.watch` at all, so a server too old for it, or any
+    // reply shape this build's own `TreeSnapshot` cannot parse, could never have affected
+    // startup. Failing the whole attach over either now - for a reply this function
+    // immediately discards, and that nothing yet reads - would turn a session that used
+    // to work into one that doesn't. Decided here: a refused subscription or an
+    // undecodable reply leaves `watching` `false` and this function carries on exactly as
+    // it would have attached before this task existed, without events; building the
+    // request and writing it over the wire stay fatal on failure, same as every other
+    // call here - a transport failure (the connection itself gone) is not what this
+    // decision is about.
     let (watch_id, watch_bytes) = connection
         .watch(Some(&session_id), None, false)
         .map_err(|err| StartupError::Protocol(format!("event.watch: {err:?}")))?;
     write_all(&mut stream, &watch_bytes)?;
-    let watch_response = block_until(&mut stream, &mut connection, |incoming| match incoming {
-        Incoming::Reply {
-            id: reply_id,
-            response,
-        } if reply_id == watch_id => Some(response),
-        Incoming::Reply { .. }
-        | Incoming::Hello(_)
-        | Incoming::Request { .. }
-        | Incoming::Event { .. }
-        | Incoming::UnknownEvent { .. }
-        | Incoming::StreamControl { .. }
-        | Incoming::Data { .. }
-        | Incoming::UnknownStream { .. }
-        | Incoming::Malformed(_) => None,
-    })?;
-    // Decoded, then discarded - this task's own "What to build": "nothing yet acts on
-    // it". Task 11 reconciles through `tab.show`, not this snapshot. Decoding it here
-    // anyway, rather than leaving `ok_value`'s own bare `Value` untouched, is what makes
-    // this task genuinely the first thing in `crates/app` that ever decodes a
-    // `TreeSnapshot` (this task's own "Amended 2026-12-21" paragraph), and what gives the
-    // version-skew tolerance this task also proves (`PaneRecord::name`'s own
-    // `#[serde(default)]`, already on `main`) a real decode call in this crate to hold
-    // against, not only the sdk's own.
-    let _snapshot: steg_sdk::TreeSnapshot = serde_json::from_value(ok_value(watch_response)?)
-        .map_err(|err| StartupError::Protocol(format!("event.watch: {err}")))?;
+    let watch_response = block_until(
+        &mut stream,
+        &mut connection,
+        &mut pending_tree_events,
+        |incoming| match incoming {
+            Incoming::Reply {
+                id: reply_id,
+                response,
+            } if reply_id == watch_id => Some(response),
+            Incoming::Reply { .. }
+            | Incoming::Hello(_)
+            | Incoming::Request { .. }
+            | Incoming::Event { .. }
+            | Incoming::UnknownEvent { .. }
+            | Incoming::StreamControl { .. }
+            | Incoming::Data { .. }
+            | Incoming::UnknownStream { .. }
+            | Incoming::Malformed(_) => None,
+        },
+    )?;
+    let watching = match watch_response {
+        // Refused (an old server, or any future error): best-effort, not fatal.
+        Response::Error(_) => false,
+        // Decoded, then discarded either way - this task's own "What to build": "nothing
+        // yet acts on it". Task 11 reconciles through `tab.show`, not this snapshot. A
+        // decode failure here (a reply shape this build's own `TreeSnapshot` cannot
+        // parse, not covered by `PaneRecord::name`'s own `#[serde(default)]` alone) is
+        // the same best-effort outcome as a refusal, never a reason to fail the attach.
+        Response::Ok(value) => serde_json::from_value::<steg_sdk::TreeSnapshot>(value).is_ok(),
+    };
 
     let tabs = ok_value(call(
         &mut stream,
         &mut connection,
+        &mut pending_tree_events,
         "tab.list",
         params(&[("target", json!(session_id))]),
     )?)?;
     let tab_id = first_id(&tabs, "tab.list")?;
 
-    let (tab_id, tab_record) = resolve_tab(&mut stream, &mut connection, &session_id, tab_id)?;
+    let (tab_id, tab_record) = resolve_tab(
+        &mut stream,
+        &mut connection,
+        &mut pending_tree_events,
+        &session_id,
+        tab_id,
+    )?;
     // `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07:
     // the slash form no longer exists at all).
     let tab_target = format!("{session_id}:{tab_id}");
@@ -393,21 +463,26 @@ fn attach_over(
             .attach(Some(&attach_target))
             .map_err(|err| StartupError::Protocol(format!("pane.attach: {err:?}")))?;
         write_all(&mut stream, &bytes)?;
-        let response = block_until(&mut stream, &mut connection, |incoming| match incoming {
-            Incoming::Reply {
-                id: reply_id,
-                response,
-            } if reply_id == id => Some(response),
-            Incoming::Reply { .. }
-            | Incoming::Hello(_)
-            | Incoming::Request { .. }
-            | Incoming::Event { .. }
-            | Incoming::UnknownEvent { .. }
-            | Incoming::StreamControl { .. }
-            | Incoming::Data { .. }
-            | Incoming::UnknownStream { .. }
-            | Incoming::Malformed(_) => None,
-        })?;
+        let response = block_until(
+            &mut stream,
+            &mut connection,
+            &mut pending_tree_events,
+            |incoming| match incoming {
+                Incoming::Reply {
+                    id: reply_id,
+                    response,
+                } if reply_id == id => Some(response),
+                Incoming::Reply { .. }
+                | Incoming::Hello(_)
+                | Incoming::Request { .. }
+                | Incoming::Event { .. }
+                | Incoming::UnknownEvent { .. }
+                | Incoming::StreamControl { .. }
+                | Incoming::Data { .. }
+                | Incoming::UnknownStream { .. }
+                | Incoming::Malformed(_) => None,
+            },
+        )?;
         let attached_value = ok_value(response)?;
         let attached: PaneAttached = serde_json::from_value(attached_value)
             .map_err(|err| StartupError::Protocol(format!("pane.attach: {err}")))?;
@@ -470,6 +545,8 @@ fn attach_over(
         current_pane,
         layout,
         panes,
+        watching,
+        pending_tree_events,
     })
 }
 
@@ -483,6 +560,7 @@ fn attach_over(
 fn find_or_make_session(
     stream: &mut UnixStream,
     connection: &mut Connection,
+    pending_tree_events: &mut Vec<ClientEvent>,
     sessions: &Value,
     program: &[String],
 ) -> Result<String, StartupError> {
@@ -503,7 +581,13 @@ fn find_or_make_session(
     if !program.is_empty() {
         new_session_params.insert("program".to_owned(), json!(program));
     }
-    let created = ok_value(call(stream, connection, "session.new", new_session_params)?)?;
+    let created = ok_value(call(
+        stream,
+        connection,
+        pending_tree_events,
+        "session.new",
+        new_session_params,
+    )?)?;
     created
         .get("id")
         .and_then(Value::as_str)
@@ -551,6 +635,7 @@ fn find_or_make_session(
 fn resolve_tab(
     stream: &mut UnixStream,
     connection: &mut Connection,
+    pending_tree_events: &mut Vec<ClientEvent>,
     session_id: &str,
     tab_id: String,
 ) -> Result<(String, TabRecord), StartupError> {
@@ -559,6 +644,7 @@ fn resolve_tab(
     let panes = ok_value(call(
         stream,
         connection,
+        pending_tree_events,
         "pane.list",
         params(&[("target", json!(tab_target))]),
     )?)?;
@@ -585,6 +671,7 @@ fn resolve_tab(
         let new_tab = ok_value(call(
             stream,
             connection,
+            pending_tree_events,
             "tab.new",
             params(&[("target", json!(session_id))]),
         )?)?;
@@ -597,6 +684,7 @@ fn resolve_tab(
     let tab_record_value = ok_value(call(
         stream,
         connection,
+        pending_tree_events,
         "tab.show",
         params(&[("target", json!(format!("{session_id}:{tab_id}")))]),
     )?)?;
@@ -647,6 +735,7 @@ fn write_all(stream: &mut UnixStream, bytes: &[u8]) -> Result<(), StartupError> 
 fn call(
     stream: &mut UnixStream,
     connection: &mut Connection,
+    pending_tree_events: &mut Vec<ClientEvent>,
     method: &str,
     params: Map<String, Value>,
 ) -> Result<Response, StartupError> {
@@ -654,29 +743,45 @@ fn call(
         .call(method, params)
         .map_err(|err| StartupError::Protocol(format!("{method}: {err:?}")))?;
     write_all(stream, &bytes)?;
-    block_until(stream, connection, |incoming| match incoming {
-        Incoming::Reply {
-            id: reply_id,
-            response,
-        } if reply_id == id => Some(response),
-        Incoming::Reply { .. }
-        | Incoming::Hello(_)
-        | Incoming::Request { .. }
-        | Incoming::Event { .. }
-        | Incoming::UnknownEvent { .. }
-        | Incoming::StreamControl { .. }
-        | Incoming::Data { .. }
-        | Incoming::UnknownStream { .. }
-        | Incoming::Malformed(_) => None,
-    })
+    block_until(
+        stream,
+        connection,
+        pending_tree_events,
+        |incoming| match incoming {
+            Incoming::Reply {
+                id: reply_id,
+                response,
+            } if reply_id == id => Some(response),
+            Incoming::Reply { .. }
+            | Incoming::Hello(_)
+            | Incoming::Request { .. }
+            | Incoming::Event { .. }
+            | Incoming::UnknownEvent { .. }
+            | Incoming::StreamControl { .. }
+            | Incoming::Data { .. }
+            | Incoming::UnknownStream { .. }
+            | Incoming::Malformed(_) => None,
+        },
+    )
 }
 
 /// Reads from `stream` and polls `connection` until `want` recognises something, ignoring
 /// everything else it decodes along the way (this bare startup sequence makes one call at
-/// a time and waits for its own reply, same as every call site above).
+/// a time and waits for its own reply, same as every call site above) - with one
+/// exception, review finding 2 on `a-window-to-work-in` task 10's own pull request: a
+/// tree event (`Incoming::Event`/`Incoming::UnknownEvent`) is never handed to `want` at
+/// all, intercepted here first and either decoded into `pending_tree_events` (the same
+/// decode-or-skip rule `client.rs`'s own `drain` applies to the exact same two variants,
+/// kept in step with it by hand, not by sharing code: this module has no dependency on
+/// `client`'s own `drain` and shouldn't gain one just to reuse four lines) or skipped,
+/// before the loop continues - so every `want` closure above still lists both variants in
+/// its own exhaustive match (needed for the type, `Incoming` being what it is) but neither
+/// is ever actually reachable there any more than `Malformed` already was before this
+/// task, which this same function already intercepted first.
 fn block_until<T>(
     stream: &mut UnixStream,
     connection: &mut Connection,
+    pending_tree_events: &mut Vec<ClientEvent>,
     mut want: impl FnMut(Incoming) -> Option<T>,
 ) -> Result<T, StartupError> {
     loop {
@@ -685,6 +790,15 @@ fn block_until<T>(
                 return Err(StartupError::Protocol(format!(
                     "malformed frame: {message}"
                 )));
+            }
+            if let Incoming::Event { name, body } = &incoming {
+                if let Ok(event) = TreeEvent::parse(name, body.clone()) {
+                    pending_tree_events.push(ClientEvent::Tree(event));
+                }
+                continue;
+            }
+            if matches!(incoming, Incoming::UnknownEvent { .. }) {
+                continue;
             }
             if let Some(value) = want(incoming) {
                 return Ok(value);
@@ -821,7 +935,13 @@ mod tests {
         let result = bounded(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            find_or_make_session(&mut stream, &mut connection, &sessions, &[])
+            find_or_make_session(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                &sessions,
+                &[],
+            )
         });
         // `_server_side` was never written to or read from - the only way this bound is
         // met at all is if this path never made a call (dropped alongside `client_side`'s
@@ -836,7 +956,13 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            find_or_make_session(&mut stream, &mut connection, &sessions, &[])
+            find_or_make_session(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                &sessions,
+                &[],
+            )
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_one(
@@ -891,7 +1017,13 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            find_or_make_session(&mut stream, &mut connection, &sessions, &program)
+            find_or_make_session(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                &sessions,
+                &program,
+            )
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         let (id, params) =
@@ -921,7 +1053,13 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            find_or_make_session(&mut stream, &mut connection, &sessions, &[])
+            find_or_make_session(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                &sessions,
+                &[],
+            )
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         let (id, params) =
@@ -1052,7 +1190,13 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            resolve_tab(&mut stream, &mut connection, "sess", "1".to_owned())
+            resolve_tab(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                "sess",
+                "1".to_owned(),
+            )
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_one(
@@ -1100,7 +1244,13 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            resolve_tab(&mut stream, &mut connection, "sess", "1".to_owned())
+            resolve_tab(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                "sess",
+                "1".to_owned(),
+            )
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_one(
@@ -1166,7 +1316,13 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut stream = client_side;
             let mut connection = Connection::new(WireRole::Client, description());
-            resolve_tab(&mut stream, &mut connection, "sess", "1".to_owned())
+            resolve_tab(
+                &mut stream,
+                &mut connection,
+                &mut Vec::new(),
+                "sess",
+                "1".to_owned(),
+            )
         });
         let mut server_connection = Connection::new(WireRole::Server, description());
         answer_one(
@@ -1318,13 +1474,15 @@ mod tests {
         let _ = bounded_join(worker);
     }
 
-    /// Consistent with every other call `attach_over` already makes: a `Response::Error`
-    /// to `event.watch` fails startup the same way, rather than being treated as "no
-    /// subscription, carry on anyway" - the task's text is silent on this, so this is the
-    /// one answer consistent with `ok_value`'s own blanket rule, already proven for every
-    /// other call in this file.
-    #[test]
-    fn attach_over_fails_when_event_watch_is_refused() {
+    /// Drives `attach_over` through a full, successful attach after answering
+    /// `event.watch`'s own reply - shared by every test below that cares about
+    /// `watching` rather than the attach sequence itself, so each one only has to say how
+    /// `event.watch` was answered. Mirrors `a_successful_attach_survives_interrupt_
+    /// called_right_after`'s own sequence exactly, parameterised on the one call that
+    /// differs between this group's own tests.
+    fn attach_fully_with_event_watch_answered_by(
+        answer_event_watch: impl FnOnce(&mut UnixStream, &mut Connection, u64),
+    ) -> Result<Attached, StartupError> {
         let (client_side, mut server_side) = bounded_pair();
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
@@ -1342,33 +1500,210 @@ mod tests {
         );
         let (id, _params) =
             read_one_request(&mut server_side, &mut server_connection, "event.watch");
-        let bytes = Connection::reply(
-            id,
-            Response::Error(steg_sdk::ApiError {
-                code: steg_sdk::ErrorCode::NoSuchTarget,
-                message: "no such session".to_owned(),
-                candidates: Vec::new(),
-            }),
+        answer_event_watch(&mut server_side, &mut server_connection, id);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.list",
+            json!([{"id": "tab-1"}]),
         );
-        server_side
-            .write_all(&bytes)
-            .expect("write the error reply");
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.list",
+            json!([{"id": "00000001", "program_status": "running"}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(1), steg_sdk::Layout::Pane(pane(1))),
+        );
+        let attached_value =
+            serde_json::to_value(sample_pane_attached()).expect("PaneAttached serialises");
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.attach",
+            attached_value,
+        );
+        bounded_join(worker)
+    }
 
-        let result = bounded_join(worker);
+    fn assert_attached_with_watching(result: Result<Attached, StartupError>, expected: bool) {
         // `Attached` carries a `Connection`, which has no `Debug` impl (`crates/sdk`'s own
         // file, not this task's) - matched explicitly, rather than `assert!(matches!(...),
         // "...{result:?}")`, so the `Ok` branch is never formatted at all.
         match result {
-            Err(StartupError::Protocol(_)) => {}
-            Err(other) => panic!(
-                "a refused event.watch must fail startup with StartupError::Protocol, got \
-                 a different StartupError variant: {other}"
+            Ok(attached) => assert_eq!(
+                attached.watching, expected,
+                "attached, but watching did not read as expected"
             ),
-            Ok(_) => panic!(
-                "a refused event.watch must fail startup, the same as any other refused \
-                 call, got Ok instead"
+            Err(err) => panic!(
+                "review finding 1 (a-window-to-work-in task 10's own pull request): a \
+                 refused or undecodable event.watch reply must still let the window \
+                 attach, not fail the whole sequence - got {err}"
             ),
         }
+    }
+
+    /// Review finding 1, first half: a server that refuses `event.watch` outright (an old
+    /// server, or any future error) must not stop the window from attaching - best-effort,
+    /// `watching` left `false`, exactly as if this app had never called `event.watch` at
+    /// all.
+    ///
+    /// Negative control (posted on the pull request): a scratch edit restoring the old
+    /// `ok_value(watch_response)?` (propagating `Response::Error` as a fatal
+    /// `StartupError`) makes this test fail.
+    #[test]
+    fn a_refused_event_watch_still_attaches_with_watching_false() {
+        let result = attach_fully_with_event_watch_answered_by(|server_side, _connection, id| {
+            let bytes = Connection::reply(
+                id,
+                Response::Error(steg_sdk::ApiError {
+                    code: steg_sdk::ErrorCode::NoSuchTarget,
+                    message: "no such session".to_owned(),
+                    candidates: Vec::new(),
+                }),
+            );
+            server_side
+                .write_all(&bytes)
+                .expect("write the error reply");
+        });
+        assert_attached_with_watching(result, false);
+    }
+
+    /// Review finding 1, second half: a `Response::Ok` reply that does not decode as a
+    /// `TreeSnapshot` at all (a shape mismatch the `#[serde(default)]` fix does not
+    /// cover, not only a missing `name`) must not stop the window from attaching either -
+    /// the same best-effort outcome as a refusal, `watching` left `false`.
+    ///
+    /// Negative control (posted on the pull request): the same scratch edit as the
+    /// refusal test's own (`serde_json::from_value::<TreeSnapshot>(...)?` instead of
+    /// `.is_ok()`) makes this test fail too.
+    #[test]
+    fn an_undecodable_event_watch_reply_still_attaches_with_watching_false() {
+        let result = attach_fully_with_event_watch_answered_by(|server_side, _connection, id| {
+            // Valid JSON, a valid `Response::Ok`, simply not a `TreeSnapshot` - a string
+            // where the type expects `{"sessions": [...]}`.
+            let bytes = Connection::reply(id, Response::Ok(json!("not a tree snapshot")));
+            server_side.write_all(&bytes).expect("write the reply");
+        });
+        assert_attached_with_watching(result, false);
+    }
+
+    /// Review finding 1's own third case, the ordinary one: a subscription that actually
+    /// succeeds leaves `watching` `true`.
+    #[test]
+    fn a_successful_event_watch_leaves_watching_true() {
+        let result = attach_fully_with_event_watch_answered_by(|server_side, _connection, id| {
+            let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
+            server_side.write_all(&bytes).expect("write the reply");
+        });
+        assert_attached_with_watching(result, true);
+    }
+
+    /// Review finding 2: a tree event broadcast while `attach_over`'s own remaining calls
+    /// are still running is buffered, in arrival order, decoded or skipped by the same
+    /// rule `client.rs`'s own `drain` applies to the reader's own events - never lost.
+    /// Three frames are interleaved with the ordinary attach sequence's own replies: a
+    /// known event between `event.watch`'s reply and `tab.list`'s, an unrecognised one
+    /// between `tab.list`'s and `pane.list`'s, and a second known event between
+    /// `pane.list`'s and `tab.show`'s - proving order survives across more than one call
+    /// (not grouped by which call happened to be waiting), and that the unrecognised one
+    /// is skipped without disturbing the other two or their own order.
+    ///
+    /// Negative control (posted on the pull request): a scratch edit reverting
+    /// `block_until`'s own interception of `Incoming::Event`/`Incoming::UnknownEvent`
+    /// (letting them fall through to `want`, as before this task's own fix) makes this
+    /// test fail - `pending_tree_events` comes back empty, the frames discarded with
+    /// nowhere to go, exactly today's own bug.
+    #[test]
+    fn tree_events_broadcast_during_the_remaining_calls_are_buffered_in_order() {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let slot_for_worker = Arc::clone(&slot);
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
+
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut server_connection);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "session.list",
+            json!([{"id": "sess", "label": SESSION_LABEL}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "event.watch",
+            sample_tree_snapshot_value(),
+        );
+
+        let first_event = TreeEvent::PaneBell { pane: pane(1) };
+        let (name, body) = first_event.to_wire();
+        server_side
+            .write_all(&Connection::emit_event(&name, body))
+            .expect("write the first event, between event.watch's reply and tab.list's");
+
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.list",
+            json!([{"id": "tab-1"}]),
+        );
+
+        server_side
+            .write_all(&Connection::emit_event("made.up", json!({})))
+            .expect("write an unrecognised event, between tab.list's reply and pane.list's");
+
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.list",
+            json!([{"id": "00000001", "program_status": "running"}]),
+        );
+
+        let second_event = TreeEvent::PaneClosed { id: pane(2) };
+        let (name, body) = second_event.to_wire();
+        server_side
+            .write_all(&Connection::emit_event(&name, body))
+            .expect("write the second event, between pane.list's reply and tab.show's");
+
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.show",
+            sample_tab_record(pane(1), steg_sdk::Layout::Pane(pane(1))),
+        );
+        let attached_value =
+            serde_json::to_value(sample_pane_attached()).expect("PaneAttached serialises");
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "pane.attach",
+            attached_value,
+        );
+
+        let attached = bounded_join(worker).expect("attach_over succeeds");
+        assert_eq!(
+            attached.pending_tree_events.len(),
+            2,
+            "expected exactly the two known events, the unrecognised one skipped: {:?}",
+            attached.pending_tree_events
+        );
+        assert!(
+            matches!(&attached.pending_tree_events[0], ClientEvent::Tree(event) if *event == first_event),
+            "expected the first known event first, in the order it actually arrived: {:?}",
+            attached.pending_tree_events
+        );
+        assert!(
+            matches!(&attached.pending_tree_events[1], ClientEvent::Tree(event) if *event == second_event),
+            "expected the second known event second: {:?}",
+            attached.pending_tree_events
+        );
     }
 
     /// The version-skew finding (this task's own "Amended 2026-12-21" paragraph), proven
@@ -1430,14 +1765,19 @@ mod tests {
 
         let result = bounded_join(worker);
         // `Attached` carries a `Connection`, which has no `Debug` impl (`crates/sdk`'s own
-        // file, not this task's), so the failure branch alone is formatted - `Result`'s
-        // own blanket `Debug` impl needs both sides, which `assert!(result.is_ok(), ...)`
-        // would otherwise reach for.
-        if let Err(err) = result {
-            panic!(
+        // file, not this task's), matched explicitly rather than `assert!(result.is_ok(),
+        // ...)`, which would reach for `Result`'s own blanket `Debug` impl on both sides.
+        match result {
+            Ok(attached) => assert!(
+                attached.watching,
+                "a pane record missing its own `name` key still decodes, via \
+                 #[serde(default)] - the snapshot as a whole should decode too, so the \
+                 subscription should be live, not merely non-fatal"
+            ),
+            Err(err) => panic!(
                 "a pane record missing its own name key must still decode, via \
                  #[serde(default)], not fail the whole startup sequence: {err}"
-            );
+            ),
         }
     }
 
@@ -1542,26 +1882,28 @@ mod tests {
             "server.show",
             json!({"version": "test", "uptime": 0, "sessions": 0, "clients": 0}),
         );
-        let response =
-            bounded(move || {
-                block_until(&mut attached.stream, &mut attached.connection, |incoming| {
-                    match incoming {
-                        Incoming::Reply {
-                            id: reply_id,
-                            response,
-                        } if reply_id == id => Some(response),
-                        Incoming::Reply { .. }
-                        | Incoming::Hello(_)
-                        | Incoming::Request { .. }
-                        | Incoming::Event { .. }
-                        | Incoming::UnknownEvent { .. }
-                        | Incoming::StreamControl { .. }
-                        | Incoming::Data { .. }
-                        | Incoming::UnknownStream { .. }
-                        | Incoming::Malformed(_) => None,
-                    }
-                })
-            });
+        let response = bounded(move || {
+            block_until(
+                &mut attached.stream,
+                &mut attached.connection,
+                &mut Vec::new(),
+                |incoming| match incoming {
+                    Incoming::Reply {
+                        id: reply_id,
+                        response,
+                    } if reply_id == id => Some(response),
+                    Incoming::Reply { .. }
+                    | Incoming::Hello(_)
+                    | Incoming::Request { .. }
+                    | Incoming::Event { .. }
+                    | Incoming::UnknownEvent { .. }
+                    | Incoming::StreamControl { .. }
+                    | Incoming::Data { .. }
+                    | Incoming::UnknownStream { .. }
+                    | Incoming::Malformed(_) => None,
+                },
+            )
+        });
         assert!(
             matches!(response, Ok(Response::Ok(_))),
             "the connection a successful attach_over returns must still be usable"

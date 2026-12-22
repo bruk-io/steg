@@ -130,13 +130,26 @@ impl Client {
     /// kept only so [`Client::stop`] can unblock the reader's own `read()`. `events` is
     /// the shared sender [`Writer::new`] also holds a clone of; `pending_pages` is the
     /// shared [`PendingPages`] [`Writer::new`] also holds a clone of (its own doc).
+    /// `buffered_events` is `startup::Attached::pending_tree_events` (review finding 2 on
+    /// `a-window-to-work-in` task 10's own pull request): whatever `attach_over`'s own
+    /// synchronous calls already saw on the wire before handing this connection over,
+    /// enqueued onto `events` here, on the caller's own thread, strictly before the
+    /// reader thread below is even spawned - so every one of these sends is already
+    /// queued ahead of anything the reader thread could ever send, the same FIFO
+    /// ordering a single channel already guarantees, not a second mechanism. Empty for
+    /// every caller that was never an `attach_over`'s own `Attached` to begin with (every
+    /// test in this file bar none).
     pub fn start(
         stream: UnixStream,
         connection: Connection,
         shutdown_handle: UnixStream,
         events: UnboundedSender<ClientEvent>,
         pending_pages: PendingPages,
+        buffered_events: Vec<ClientEvent>,
     ) -> Self {
+        for event in buffered_events {
+            let _ = events.unbounded_send(event);
+        }
         let reader = thread::spawn(move || read_loop(stream, connection, &events, &pending_pages));
         Self {
             shutdown_handle,
@@ -801,6 +814,7 @@ mod tests {
             shutdown_handle,
             events,
             pending_pages(),
+            Vec::new(),
         );
         (server_side, client, receiver)
     }
@@ -877,6 +891,7 @@ mod tests {
             shutdown_handle,
             events,
             pending_pages(),
+            Vec::new(),
         );
         (server_side, client, receiver)
     }
@@ -970,6 +985,59 @@ mod tests {
             matches!(received, Some(ClientEvent::Tree(ref got)) if *got == event),
             "a known event's own malformed body must be skipped, not fatal - expected the \
              known event that followed it, got {received:?}"
+        );
+    }
+
+    /// Review finding 2 on this task's own pull request (`startup.rs`'s own doc on
+    /// `Client::start`'s `buffered_events` parameter): whatever `attach_over` already
+    /// saw on the wire before handing the connection over is delivered first, in order,
+    /// before anything the reader thread itself ever sends - proven here by starting the
+    /// client with one buffered event already queued, then writing a second, distinct
+    /// event onto the real socket only after `Client::start` has already returned, so
+    /// the reader thread's own first send (if it raced ahead at all) could only ever come
+    /// after the buffer was already enqueued.
+    #[test]
+    fn buffered_events_from_startup_arrive_before_anything_the_reader_sends() {
+        let (mut server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        let shutdown_handle = app_side.try_clone().expect("clone the socket");
+        let connection = Connection::new(WireRole::Client, steg_sdk::description());
+        let (events, mut receiver) = futures::channel::mpsc::unbounded();
+        let buffered = TreeEvent::PaneBell {
+            pane: steg_sdk::PaneId::from_raw(1),
+        };
+        let _client = Client::start(
+            app_side,
+            connection,
+            shutdown_handle,
+            events,
+            pending_pages(),
+            vec![ClientEvent::Tree(buffered.clone())],
+        );
+
+        let live = TreeEvent::PaneClosed {
+            id: steg_sdk::PaneId::from_raw(2),
+        };
+        let (name, body) = live.to_wire();
+        server_side
+            .write_all(&encode_event(&name, body))
+            .expect("write the live event, after Client::start already returned");
+
+        let received = bounded(move || {
+            futures::executor::block_on(async {
+                let first = futures::StreamExt::next(&mut receiver).await;
+                let second = futures::StreamExt::next(&mut receiver).await;
+                (first, second)
+            })
+        });
+        assert!(
+            matches!(&received.0, Some(ClientEvent::Tree(event)) if *event == buffered),
+            "expected the buffered event first, got {:?}",
+            received.0
+        );
+        assert!(
+            matches!(&received.1, Some(ClientEvent::Tree(event)) if *event == live),
+            "expected the live event second, got {:?}",
+            received.1
         );
     }
 
@@ -1479,6 +1547,7 @@ mod tests {
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            Vec::new(),
         );
         let writer = Writer::new(app_side, writer_connection, events, pages);
 
@@ -1735,6 +1804,7 @@ mod tests {
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            Vec::new(),
         );
         let writer = Writer::new(app_side, writer_connection, events, pages);
 

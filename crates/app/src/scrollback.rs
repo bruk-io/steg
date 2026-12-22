@@ -927,6 +927,7 @@ mod tests {
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            Vec::new(),
         );
         let writer = Writer::new(app_side, writer_connection, events, pages);
 

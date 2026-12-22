@@ -29,3 +29,40 @@ Read doc-15 R100 precisely, not as one floor: a split below 20 columns by 4 rows
 - A capture-scenario with two side-by-side panes, each running a program that reports its own size (`stty size`, echoed into the pane's own screen), shows the two sizes differ and each matches `pane_rectangles`' own prediction for that rectangle. Posted on the pull request.
 - A unit test shrinking one pane's rectangle below the 20-by-4-cell floor asserts no smaller size is declared, and that the render path draws a cropped view of the still-declared, floor-sized grid. Negative control: remove the floor check and confirm this test fails (a smaller size is declared below the floor).
 - `just test` passes (it selects the affected crates itself; this change must select `steg-app`), posted on the pull request.
+
+## Added 2026-12-22 - declares through `pane.declare-size`, not `tab.declare-size`
+
+This task's own builder was started, read this document and the code as it stands on `main`, and
+correctly stopped before writing any code: `tab.declare-size` has no way to record one pane's own
+size independent of its siblings - the kernel divides one whole-tab size by ratio for every leaf,
+with no gap subtracted, which cannot match what this task's own "Done when" already asks for
+(each pane's reported size matching `pane_rectangles`' own prediction). Settled by the
+orchestrator, standing in for the owner, as an architecture decision: the API gains
+`pane.declare-size`, cut as its own task (`28-pane-declare-size`, no requirement of its own,
+depends on nothing) because a capability the app needs is added to the API first - the same
+reason tasks 25 to 27 were cut from task 03 before it. It merges first; this task waits for it,
+the same way task 03 waited for task 26.
+
+This task's own deliverable is unchanged (R5, the same "Done when" lines above): once task 28 has
+merged, `window.rs` calls `pane.declare-size` per pane, naming that pane's own target, **alongside
+the existing `tab.declare-size` call this document's own "What to build" originally named, not in
+place of it** - a pane's own call succeeds whether or not the tab has a declared size of its own
+(task 28's own decision), but the tab-wide call is still the fallback basis for any leaf this
+window has not (yet) declared a size for on its own - a pane newly split by another client, say,
+before reconciliation (tasks 10/11, not built yet) has caught up to it. The tab-wide call's own
+size is the window's whole content area in cells (`content`'s own `grid_size`, inset by the
+content padding alone, the same computation this document's own "What to build" already had
+before per-pane rectangles existed) - not any one pane's own rectangle, and never recomputed from
+one. `size.rs`'s `grid_size`/`declare_if_changed` and the per-pane rectangle computation are
+unaffected; this task gains one additional wire call per attach/resize (the existing tab-wide one,
+kept) rather than losing it.
+
+**Order: the tab-wide call is sent first, then each pane's own, on every attach and every resize.**
+Not load-bearing either way now - a per-pane call never fails or stores nothing for lack of a
+tab-wide one, task 28's own point in removing that dependency - but still worth keeping fixed for
+the one reason that remains: `apply_size_changed_locked` (task 28's own citation) resizes every
+pane's own pty on *each* `SizeChanged` it is given, not only the last one of a batch, so sending
+the tab-wide call first means every pane is (harmlessly) resized to its ratio share for one
+instant before its own, correct call corrects it a moment later - never the reverse flicker, where
+a pane's own correct size is briefly overwritten by a ratio-derived one the very next call sends
+for every leaf at once.

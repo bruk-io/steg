@@ -130,9 +130,13 @@ fn pane_show_refuses_a_wrapped_bare_position_with_no_context_the_same_as_unwrapp
     ));
 
     assert_eq!(bare.code, ErrorCode::BadRequest);
+    // The decoy session is the tree's own first (position `1`), so
+    // `incomplete_target`'s own live-tree suggestion (task 12, items 1
+    // and 5 of R9) is built from it.
     assert_eq!(
         bare.message,
-        "target `2` has no tab, and this connection has no tab context to fall back on"
+        "target `2` has no tab, and this connection has no tab context to fall back on: give \
+         an explicit session:tab prefix, such as `1:1.2`"
     );
     assert_eq!(
         wrapped.code, bare.code,
@@ -175,9 +179,16 @@ fn tab_show_refuses_a_wrapped_bare_name_with_no_context_the_same_as_unwrapped() 
     ));
 
     assert_eq!(bare.code, ErrorCode::BadRequest);
+    // No specific example: `logs` is a name, and the tree's own first
+    // session (the decoy, position `1`) is not the one it actually
+    // lives in - completing it onto that prefix would name something
+    // that does not exist, so the message stays generic (checked
+    // directly against this exact fixture, not assumed).
     assert_eq!(
         bare.message,
-        "target `logs` has no session, and this connection has no session context to fall back on"
+        "target `logs` has no session, and this connection has no session context to fall \
+         back on: give an explicit session:tab prefix, or run this from a connection that \
+         already has one"
     );
     assert_eq!(
         wrapped.code, bare.code,
@@ -209,9 +220,11 @@ fn tab_show_refuses_a_wrapped_bare_position_with_no_context_the_same_as_unwrappe
     ));
 
     assert_eq!(bare.code, ErrorCode::BadRequest);
+    // The decoy session is the tree's own first (position `1`).
     assert_eq!(
         bare.message,
-        "target `1` has no session, and this connection has no session context to fall back on"
+        "target `1` has no session, and this connection has no session context to fall back \
+         on: give an explicit session:tab prefix, such as `1:1`"
     );
     assert_eq!(
         wrapped.code, bare.code,
@@ -271,10 +284,15 @@ fn pane_show_refuses_a_wrapped_old_grammar_target_with_no_context_the_same_as_un
     ));
 
     assert_eq!(bare.code, ErrorCode::BadRequest);
+    // No specific example: an old-grammar part (`contains('/')`) never
+    // gets a new-grammar-prefixed completion - the two grammars would
+    // mix into a string neither parses correctly - so the message stays
+    // generic.
     assert_eq!(
         bare.message,
         "target `logs/quirky-hopper` has no session, and this connection has no session \
-         context to fall back on"
+         context to fall back on: give an explicit session:tab prefix, or run this from a \
+         connection that already has one"
     );
     assert_eq!(
         wrapped.code, bare.code,

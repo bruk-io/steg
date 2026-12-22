@@ -878,6 +878,33 @@ fn pane_show_resolves_a_sigil_marked_pane_anywhere_on_the_server() {
     assert_eq!(value["id"], json!(other_pane.to_string()));
 }
 
+/// Task 12, item 1: a sigil whose own text after `@` cannot even be read
+/// as a hexadecimal identifier - through a real dispatch call, naming
+/// that directly, not the ordinary "matches nothing among 0
+/// candidate(s)" a real, failed search gives (`crates/kernel/src/
+/// target.rs`'s own unit tests already prove this at the `Display`
+/// level; this is the same claim through `pane.show`'s real dispatch
+/// arm, end to end).
+#[test]
+fn pane_show_with_a_malformed_sigil_says_the_identifier_could_not_be_read() {
+    let (mut tree, context, api) = fresh();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!("@zz"))]),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::NoSuchTarget);
+    assert_eq!(
+        error.message,
+        "\"@zz\" could not be read as an identifier: the text after '@' must be hexadecimal"
+    );
+}
+
 /// R6: a bare pane name is found anywhere on the server, through a real
 /// dispatch call.
 #[test]
@@ -997,17 +1024,48 @@ fn tab_show_resolves_a_bare_marked_tab_id_with_no_context_at_all() {
     assert_eq!(value["id"], json!(tab.to_string()));
 }
 
+/// Task 12, item 4: a bare, *unmarked* full identifier with no tab in
+/// scope is still refused needing `"tab"` (R2/R3's own decision: an
+/// unmarked identifier-shaped part stays scoped, unlike the marked `@`
+/// form above) - but the message now points at the one concrete
+/// alternative that already exists for exactly this part: retype it
+/// with a leading `@`, through a real dispatch call.
+#[test]
+fn pane_show_with_a_bare_unmarked_identifier_and_no_tab_in_scope_points_at_the_sigil_form() {
+    let (mut tree, context, api) = tree_with_no_context();
+    let session = tree.new_session(None).unwrap();
+    let tab = tree.session(session).unwrap().tabs()[0].id();
+    let pane = tree.session(session).unwrap().tab(tab).unwrap().panes()[0].id();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.show", vec![("target", json!(pane.to_string()))]),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        error.message,
+        format!(
+            "target `{pane}` has no tab, and this connection has no tab context to fall back \
+             on: try `@{pane}` instead, which resolves from anywhere with no tab needed"
+        )
+    );
+}
+
 /// A bare *position* has no whole-server fallback (R6 is never tried for
 /// an all-digit part) - unlike a name or a marked id above, this
 /// genuinely has nothing left to try once there is no tab to scope it
-/// to, so it still fails - naming `"tab"`, the message the review asked
-/// to confirm: `` `2` needs a tab, and this connection has no tab
-/// context to fall back on`` (`incomplete_target`'s own, pre-existing
-/// wording, unchanged by this task).
+/// to, so it still fails - naming `"tab"`, and (task 12, item 5: a
+/// position has no `@`-equivalent shortcut at all) completing what was
+/// typed into one real, typeable example built from the live tree.
 #[test]
 fn pane_show_with_a_bare_position_and_no_context_at_all_names_the_missing_tab() {
     let (mut tree, context, api) = tree_with_no_context();
-    let _session = tree.new_session(None).unwrap();
+    tree.new_session(None).unwrap();
 
     let error = err(dispatch(
         &mut tree,
@@ -1019,9 +1077,13 @@ fn pane_show_with_a_bare_position_and_no_context_at_all_names_the_missing_tab() 
     ));
 
     assert_eq!(error.code, ErrorCode::BadRequest);
+    // Both the session and the tab are unlabelled, each the tree's own
+    // first and only one - named by position (`1`), the same typed form
+    // `session_candidates` already uses, not by raw id.
     assert_eq!(
         error.message,
-        "target `2` has no tab, and this connection has no tab context to fall back on"
+        "target `2` has no tab, and this connection has no tab context to fall back on: give \
+         an explicit session:tab prefix, such as `1:1.2`"
     );
 }
 
@@ -1130,8 +1192,11 @@ fn pane_show_with_no_target_and_no_context_succeeds_against_a_single_session_ser
 #[test]
 fn pane_show_with_no_target_and_no_context_still_refuses_with_two_sessions() {
     let (mut tree, context, api) = tree_with_no_context();
-    tree.new_session(Some("work".to_string())).unwrap();
+    let first = tree.new_session(Some("work".to_string())).unwrap();
     tree.new_session(None).unwrap();
+    let pane_name = tree.session(first).unwrap().tabs()[0].panes()[0]
+        .name()
+        .to_string();
 
     let error = err(dispatch(
         &mut tree,
@@ -1143,9 +1208,16 @@ fn pane_show_with_no_target_and_no_context_still_refuses_with_two_sessions() {
     ));
 
     assert_eq!(error.code, ErrorCode::BadRequest);
+    // Task 12, item 1 of R9: ends in a real, typeable example built from
+    // the live tree - the first session (`work`, this tree's own insertion
+    // order), its own unlabelled first tab by position (`1`), and that
+    // tab's own pane, by name.
     assert_eq!(
         error.message,
-        "no target given, and this connection has no pane context to fall back on"
+        format!(
+            "no target given, and this connection has no pane context to fall back on - try \
+             `work:1.{pane_name}`"
+        )
     );
     assert!(!error.candidates.is_empty());
 }
@@ -1166,6 +1238,9 @@ fn pane_close_with_no_target_and_no_context_is_refused_and_the_pane_is_still_the
     let session = tree.new_session(None).unwrap();
     let tab = tree.session(session).unwrap().tabs()[0].id();
     let pane = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+    let pane_name = tree.session(session).unwrap().tabs()[0].panes()[0]
+        .name()
+        .to_string();
 
     let error = err(dispatch(
         &mut tree,
@@ -1176,9 +1251,16 @@ fn pane_close_with_no_target_and_no_context_is_refused_and_the_pane_is_still_the
         moment(0),
     ));
     assert_eq!(error.code, ErrorCode::BadRequest);
+    // `writes-need-a-real-target.R1`: `pane.close` changes something, so
+    // the message says why in plain words, not only "no context to fall
+    // back on" - and still ends in a real, typeable example (task 12,
+    // item 1 of R9).
     assert_eq!(
         error.message,
-        "no target given, and this connection has no pane context to fall back on"
+        format!(
+            "no target given, and `pane.close` changes something, so it needs a target you \
+             typed or a connection with its own pane context - try `1:1.{pane_name}`"
+        )
     );
     assert!(!error.candidates.is_empty());
 
@@ -1224,6 +1306,9 @@ fn pane_send_with_no_target_and_no_context_is_refused_and_the_pane_has_received_
         },
     )
     .unwrap();
+    let pane_name = tree.session(session).unwrap().tabs()[0].panes()[0]
+        .name()
+        .to_string();
 
     let error = err(dispatch(
         &mut tree,
@@ -1234,9 +1319,15 @@ fn pane_send_with_no_target_and_no_context_is_refused_and_the_pane_has_received_
         moment(0),
     ));
     assert_eq!(error.code, ErrorCode::BadRequest);
+    // `writes-need-a-real-target.R1`: `pane.send` sends input, so the
+    // message says why in plain words, as `pane.close`'s own test above
+    // does, and ends in a real, typeable example.
     assert_eq!(
         error.message,
-        "no target given, and this connection has no pane context to fall back on"
+        format!(
+            "no target given, and `pane.send` changes something, so it needs a target you \
+             typed or a connection with its own pane context - try `1:1.{pane_name}`"
+        )
     );
     assert!(!error.candidates.is_empty());
 

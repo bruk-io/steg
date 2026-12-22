@@ -243,6 +243,13 @@ fn a_switchs_off_help_describes_what_turning_it_off_does() {
 /// it by coincidence.
 const TARGET_HELP_FRAGMENT: &str = "steg://local/";
 
+/// Review of task 09's own pull request: the appended sentence needs a
+/// period of its own before it, not run on straight after `param.
+/// summary` with no punctuation between them - this is the fragment
+/// that proves one is there, checked against a real, generated command
+/// below rather than against `help_text` in isolation.
+const TARGET_HELP_SENTENCE_START: &str = ". A target may be";
+
 /// R9: every `ValueKind::Target` parameter's generated `--help` carries
 /// the one added sentence naming the forms a target can take, whichever
 /// `Role` puts it on the command line (the main positional, `Role::
@@ -292,6 +299,14 @@ fn every_target_shaped_parameter_help_names_the_forms_a_target_can_take() {
                     help.contains(TARGET_HELP_FRAGMENT),
                     "{}.{}'s {} is ValueKind::Target; its help should name the forms a target \
                      can take, including `steg://local/...`, but was {help:?}",
+                    method.name.noun,
+                    method.name.verb,
+                    param.name
+                );
+                assert!(
+                    help.contains(TARGET_HELP_SENTENCE_START),
+                    "{}.{}'s {} appends the target sentence with no period before it, reading \
+                     as a run-on: {help:?}",
                     method.name.noun,
                     method.name.verb,
                     param.name

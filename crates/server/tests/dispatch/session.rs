@@ -282,9 +282,14 @@ fn session_close_with_no_target_and_no_context_is_refused_and_the_session_is_sti
         moment(0),
     ));
     assert_eq!(error.code, ErrorCode::BadRequest);
+    // `writes-need-a-real-target.R1`: `session.close` changes something,
+    // so the message says why in plain words, and still ends in a real,
+    // typeable example (task 12, item 1 of R9) - this session is
+    // unlabelled, the tree's own only one, named by position (`1`).
     assert_eq!(
         error.message,
-        "no target given, and this connection has no session context to fall back on"
+        "no target given, and `session.close` changes something, so it needs a target you \
+         typed or a connection with its own session context - try `1`"
     );
     assert!(!error.candidates.is_empty());
 

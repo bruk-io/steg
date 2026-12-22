@@ -184,11 +184,38 @@ impl fmt::Display for Error {
                 write!(f, "{path:?} is not a valid target path")
             }
             Error::TargetNotFound { part, candidates } => {
-                write!(
-                    f,
-                    "{part:?} matches nothing among {} candidate(s)",
-                    candidates.len()
-                )
+                // Task 12, item 1: a sigil lookup (`target::sigil_not_
+                // found`) reaches this same variant - same `ErrorCode`,
+                // `NoSuchTarget`, not changed by this - both when the
+                // text after `@` fails to parse as hexadecimal at all
+                // (`@zz`, a bare `@`) and when it parses fine but
+                // matches no id. The two are different problems: the
+                // first never ran a search at all, so "matches nothing
+                // among 0 candidate(s)" - true, but reads as though a
+                // search ran and found nothing, hiding the more useful
+                // fact that the text itself could not even be read as
+                // an id. Told apart here, from `part` alone (no new
+                // field, no new variant - every other arm's own shape is
+                // unchanged): `part` is the only thing that is ever
+                // `@`-prefixed and reaches `TargetNotFound` at all
+                // (`sigil_not_found`'s own doc), so re-trying the same
+                // hex parse the sigil lookup itself just failed is exact,
+                // not a guess.
+                if let Some(hex) = part.strip_prefix('@')
+                    && u64::from_str_radix(hex, 16).is_err()
+                {
+                    write!(
+                        f,
+                        "{part:?} could not be read as an identifier: the text after '@' must \
+                         be hexadecimal"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{part:?} matches nothing among {} candidate(s)",
+                        candidates.len()
+                    )
+                }
             }
             Error::TargetAmbiguous { part, candidates } => {
                 write!(

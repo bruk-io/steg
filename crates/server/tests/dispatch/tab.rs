@@ -722,9 +722,15 @@ fn tab_close_with_no_target_and_no_context_is_refused_and_the_tab_is_still_there
         moment(0),
     ));
     assert_eq!(error.code, ErrorCode::BadRequest);
+    // `writes-need-a-real-target.R1`: `tab.close` changes something, so
+    // the message says why in plain words, and still ends in a real,
+    // typeable example (task 12, item 1 of R9) - both the session and
+    // this tab are unlabelled, the tree's own only ones, each named by
+    // position (`1`).
     assert_eq!(
         error.message,
-        "no target given, and this connection has no tab context to fall back on"
+        "no target given, and `tab.close` changes something, so it needs a target you typed \
+         or a connection with its own tab context - try `1:1`"
     );
     assert!(!error.candidates.is_empty());
 

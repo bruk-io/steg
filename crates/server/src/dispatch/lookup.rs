@@ -6,7 +6,9 @@
 //! `use super::{...}` import is unchanged.
 
 use serde_json::Value;
-use steg_kernel::{Pane, Session, Tab, Tree, is_old_grammar};
+use steg_kernel::{
+    Pane, Session, Tab, Tree, is_old_grammar, old_grammar_has_exactly, strip_local_scheme,
+};
 use steg_sdk::{ApiError, PaneId, Request, SessionId, TabId};
 
 use super::{Context, bad_request, map_kernel_error};
@@ -209,24 +211,6 @@ fn resolve_session_str(tree: &Tree, part: &str) -> Result<SessionId, ApiError> {
     tree.resolve_session(part).map_err(map_kernel_error)
 }
 
-/// Whether `part` splits (on `/`) into exactly `n` segments, none of them
-/// empty - the old `/`-path grammar's own target shape (doc-2 section 4
-/// as it reads before `names-for-panes-nobody-named`), structural only
-/// (never which *kind* of match a segment is, which stays entirely the
-/// kernel's own job). Used only on a `part` containing `/`, to decide,
-/// before any kernel call, whether a default this connection might lack
-/// would actually be read - sound for the old grammar specifically,
-/// since every one of its omitted-segment shapes always reads the
-/// default it stands for, with no scope-free or fallback alternative
-/// that could succeed without it (unlike the new grammar, below) - left
-/// untouched, not given the new grammar's own treatment (decision 5(a),
-/// 2026-12-21), so it stays deletable wholesale, unedited, once the old
-/// grammar is removed outright.
-fn segments_exactly(part: &str, n: usize) -> bool {
-    let parts: Vec<&str> = part.split('/').collect();
-    parts.len() == n && parts.iter().all(|segment| !segment.is_empty())
-}
-
 /// Maps the one new-grammar-specific kernel error
 /// (`Error::IncompleteTarget`) to this file's own, already-established
 /// "no target given" wording (`incomplete_target`, same text the old
@@ -265,27 +249,34 @@ fn map_new_grammar_error(error: steg_kernel::Error) -> ApiError {
 
 /// Resolves a tab from a target path given as a bare string: the old
 /// `/`-path grammar's own shape for a target [`is_old_grammar`] says is
-/// one (`segments_exactly`, unchanged), or the new grammar's own
+/// one ([`old_grammar_has_exactly`]), or the new grammar's own
 /// otherwise - [`Tree::resolve_tab_path_new`] is given the connection's
 /// own `default_session` exactly as it is (`None` when the connection
 /// has none), and decides for itself whether it is needed.
 ///
-/// `is_old_grammar`, not this function's own `contains('/')` check on
-/// `part` (review of task 10's own pull request): the kernel strips a
-/// `steg://local/` wrapper (R8) before deciding, so a wrapped target -
-/// three literal `/` characters, the scheme itself - is correctly read
-/// as whichever grammar its own, unwrapped payload actually is, rather
-/// than always the old one merely because of the scheme's own slashes.
+/// `is_old_grammar`/`old_grammar_has_exactly`, never this function's own
+/// `contains('/')` or a segment count of its own on `part` (review of
+/// task 10's own pull request, both rounds): the kernel strips a
+/// `steg://local/` wrapper (R8) before deciding either question, so a
+/// wrapped target - three literal `/` characters, the scheme itself -
+/// is correctly read as whichever grammar its own, unwrapped payload
+/// actually is, and counted by that same payload's own segments, not
+/// the wrapper's. The old grammar is still live (doc-2 section 4's form
+/// has no retirement date yet), so a wrapped old-grammar target is a
+/// real case, not a hypothetical one. `incomplete_target` is given the
+/// stripped text too (`strip_local_scheme`), so its own message reads
+/// identically whether the connection sent the bare form or the wrapped
+/// one.
 pub(crate) fn resolve_tab_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<TabId, ApiError> {
     if is_old_grammar(part) {
-        let default_session = if segments_exactly(part, 1) {
+        let default_session = if old_grammar_has_exactly(part, 1) {
             context
                 .default_session
-                .ok_or_else(|| incomplete_target(part, "session"))?
+                .ok_or_else(|| incomplete_target(strip_local_scheme(part), "session"))?
         } else {
             context.default_session.unwrap_or(SessionId::from_raw(0))
         };
@@ -298,25 +289,27 @@ pub(crate) fn resolve_tab_str(
 }
 
 /// Resolves a pane from a target path given as a bare string - the pane
-/// equivalent of [`resolve_tab_str`], same reason for calling
-/// [`is_old_grammar`] rather than its own `contains('/')` check.
+/// equivalent of [`resolve_tab_str`], same reasons for
+/// [`is_old_grammar`], [`old_grammar_has_exactly`] and
+/// `incomplete_target`'s own stripped text.
 pub(crate) fn resolve_pane_str(
     tree: &Tree,
     context: &Context,
     part: &str,
 ) -> Result<PaneId, ApiError> {
     if is_old_grammar(part) {
-        let default_session = if segments_exactly(part, 1) || segments_exactly(part, 2) {
-            context
-                .default_session
-                .ok_or_else(|| incomplete_target(part, "session"))?
-        } else {
-            context.default_session.unwrap_or(SessionId::from_raw(0))
-        };
-        let default_tab = if segments_exactly(part, 1) {
+        let default_session =
+            if old_grammar_has_exactly(part, 1) || old_grammar_has_exactly(part, 2) {
+                context
+                    .default_session
+                    .ok_or_else(|| incomplete_target(strip_local_scheme(part), "session"))?
+            } else {
+                context.default_session.unwrap_or(SessionId::from_raw(0))
+            };
+        let default_tab = if old_grammar_has_exactly(part, 1) {
             context
                 .default_tab
-                .ok_or_else(|| incomplete_target(part, "tab"))?
+                .ok_or_else(|| incomplete_target(strip_local_scheme(part), "tab"))?
         } else {
             context.default_tab.unwrap_or(TabId::from_raw(0))
         };

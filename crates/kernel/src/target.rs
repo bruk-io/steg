@@ -302,7 +302,17 @@ fn split_path_old(path: &str, max: usize) -> Result<Vec<&str>, Error> {
 /// literal prefix and is left as the literal text it is, read by whichever
 /// grammar it then falls into - almost always `NotFound`, never a
 /// dedicated rejection: R8's own words reserve only the one host, `local`.
-fn strip_local_scheme(s: &str) -> &str {
+///
+/// `pub`, re-exported from the crate root, the same narrow way
+/// [`is_old_grammar`] and [`old_grammar_has_exactly`] already cross the
+/// kernel/server boundary (review of task 10's own pull request, second
+/// round): `crates/server/src/dispatch/lookup.rs`'s `resolve_tab_str`/
+/// `resolve_pane_str` call this to build an `IncompleteTarget` refusal's
+/// own message from the same text the kernel itself would have resolved
+/// against - the target's own part, not the wrapper around it - so that
+/// message reads identically whether the connection sent the bare form or
+/// the wrapped one.
+pub fn strip_local_scheme(s: &str) -> &str {
     s.strip_prefix("steg://local/").unwrap_or(s)
 }
 
@@ -938,6 +948,31 @@ pub fn is_old_grammar(target: &str) -> bool {
     strip_local_scheme(target).contains('/')
 }
 
+/// Whether `target`, after stripping a `steg://local/` wrapper first (R8,
+/// the same as [`is_old_grammar`]), has exactly `n` `/`-separated
+/// segments, none of them empty - the old, `/`-path grammar's own
+/// structural shape (doc-2 section 4 as it reads before
+/// `names-for-panes-nobody-named`).
+///
+/// `pub`, re-exported from the crate root, beside [`is_old_grammar`]
+/// (review of task 10's own pull request, second round): `crates/
+/// server/src/dispatch/lookup.rs`'s `resolve_tab_str`/`resolve_pane_str`
+/// call this, once they are already inside the old-grammar branch
+/// [`is_old_grammar`] sent them to, to decide whether a default session
+/// or tab this connection might lack would actually be read - the exact
+/// question a private `segments_exactly` used to answer there, on the
+/// target's own raw, unstripped text. That was the same shape of defect
+/// [`is_old_grammar`] itself fixes for the branch choice: the old-grammar
+/// form is still live (doc-2 section 4's own form has no retirement date
+/// yet), so a caller can still wrap one in `steg://local/`, and a wrapped
+/// one must count the same number of segments its bare equivalent does,
+/// not the wrapper's own three slashes plus that number.
+#[must_use]
+pub fn old_grammar_has_exactly(target: &str, n: usize) -> bool {
+    let parts: Vec<&str> = strip_local_scheme(target).split('/').collect();
+    parts.len() == n && parts.iter().all(|segment| !segment.is_empty())
+}
+
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no
 /// match: `NotFound`, never `InvalidTargetPath` (a bad hex string after
 /// `@`, or an id nothing on the server has, is "no such id," not
@@ -1122,7 +1157,8 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use super::{
-        Resolution, is_old_grammar, resolve_new, resolve_old, split_path_old, strip_local_scheme,
+        Resolution, is_old_grammar, old_grammar_has_exactly, resolve_new, resolve_old,
+        split_path_old, strip_local_scheme,
     };
     use crate::error::Error;
     use crate::tree::Tree;
@@ -3060,19 +3096,53 @@ mod tests {
     /// their own `contains('/')` check, review of task 10's own pull
     /// request): old-grammar unwrapped; new-grammar unwrapped; the same
     /// new-grammar target wrapped (the whole point - the scheme's own
-    /// three `/` characters must not flip this); and the one case left
-    /// deliberately unhandled - a wrapped payload that itself contains
-    /// `/`, which is already outside R8 (a tmux-style string never
-    /// contains one, so a real `steg://local/` wrapper's own payload
-    /// never does either), so there is nothing in R8's own words this
-    /// reads as a lie: `segments_exactly` still sees the unstripped
-    /// text for this one malformed case, and nothing downstream
-    /// synthesises a default differently because of it.
+    /// three `/` characters must not flip this); and a wrapped payload
+    /// that itself contains `/`, read as old grammar too.
+    ///
+    /// That last case is always either malformed, or a genuine old-
+    /// grammar target someone wrapped anyway: R8's own words wrap "the
+    /// same tmux-style string R1 through R3 define", which never
+    /// contains `/`, but the old, `/`-joined grammar (doc-2 section 4)
+    /// is still live, so nothing stops a caller from wrapping one of
+    /// *those* instead. **Correction, review of this task's own pull
+    /// request, second round**: an earlier version of this comment said
+    /// nothing downstream treated this differently because of it -
+    /// false. `resolve_tab_str`/`resolve_pane_str`'s own `segments_
+    /// exactly` counted the wrapper's three slashes along with the
+    /// payload's own, so a wrapped old-grammar target (e.g.
+    /// `steg://local/logs/quirky-hopper`) was misread as having far
+    /// more segments than its bare equivalent, and resolved with a
+    /// synthesised default instead of correctly requiring one. Fixed by
+    /// [`old_grammar_has_exactly`], which strips first, the same as
+    /// this function does.
     #[test]
     fn is_old_grammar_strips_the_scheme_before_checking_for_a_slash() {
         assert!(is_old_grammar("work/logs"));
         assert!(!is_old_grammar("work:logs.pane"));
         assert!(!is_old_grammar("steg://local/work:logs.pane"));
         assert!(is_old_grammar("steg://local/a/b"));
+    }
+
+    /// [`old_grammar_has_exactly`]: the wrapped and bare forms of the
+    /// same old-grammar target count the same number of segments - the
+    /// defect this function itself fixes (review of task 10's own pull
+    /// request, second round): a wrapped target's three literal `/`
+    /// characters must not be counted alongside its own payload's.
+    #[test]
+    fn old_grammar_has_exactly_strips_the_scheme_before_counting_segments() {
+        assert!(old_grammar_has_exactly("logs/quirky-hopper", 2));
+        assert!(old_grammar_has_exactly(
+            "steg://local/logs/quirky-hopper",
+            2
+        ));
+        assert!(!old_grammar_has_exactly(
+            "steg://local/logs/quirky-hopper",
+            1
+        ));
+        assert!(!old_grammar_has_exactly("work/logs/quirky-hopper", 2));
+        // "/b" is two `/`-split parts (`["", "b"]`), the right count but
+        // with an empty one - never a real target, refused the same way
+        // `segments_exactly` always did.
+        assert!(!old_grammar_has_exactly("/b", 2));
     }
 }

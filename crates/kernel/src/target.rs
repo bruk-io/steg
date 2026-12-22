@@ -307,9 +307,11 @@ impl Tree {
     /// R1, R2): `[session:]tab`, through [`Tree::resolve_tab_path_new`] -
     /// `default_session` is used when the session part is left out. A
     /// `steg://local/` wrapper (R8) is stripped first, by
-    /// [`strip_local_scheme`] - its own three slashes would otherwise be
-    /// refused as containing `/` (R1) before ever reaching the grammar
-    /// it wraps.
+    /// [`strip_local_scheme`], before [`split_tab_new`] (reached through
+    /// [`Tree::resolve_tab_path_new`]) ever sees the result - that
+    /// function's own `/`-refusal (R1) is what actually fires for a
+    /// `/`-containing `path`, checked there once rather than here too
+    /// (its own doc comment says why).
     ///
     /// # Errors
     ///
@@ -318,16 +320,13 @@ impl Tree {
     /// explicit session part, or `default_session`, names no session in
     /// the tree; or whatever the tab part's own match returns.
     pub fn resolve_tab_path(&self, path: &str, default_session: SessionId) -> Result<TabId, Error> {
-        let path = strip_local_scheme(path);
-        if path.contains('/') {
-            return Err(Error::InvalidTargetPath(path.to_string()));
-        }
         self.resolve_tab_path_new(path, Some(default_session))
     }
 
     /// Resolves a pane from a target path - the pane equivalent of
     /// [`Tree::resolve_tab_path`], same `steg://local/` stripping (R8)
-    /// and the same `/`-refusal (R1). `default_session` and
+    /// and the same `/`-refusal (R1), checked once inside
+    /// [`split_pane_new`] rather than here too. `default_session` and
     /// `default_tab` are used for parts left out.
     ///
     /// # Errors
@@ -342,10 +341,6 @@ impl Tree {
         default_session: SessionId,
         default_tab: TabId,
     ) -> Result<PaneId, Error> {
-        let path = strip_local_scheme(path);
-        if path.contains('/') {
-            return Err(Error::InvalidTargetPath(path.to_string()));
-        }
         self.resolve_pane_path_new(path, Some(default_session), Some(default_tab))
     }
 

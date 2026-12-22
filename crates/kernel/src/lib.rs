@@ -42,7 +42,9 @@ pub use pane::{CommandEnded, CommandOutputStarted, Pane};
 pub use session::{Session, TabClosed};
 pub use setting::Settings;
 pub use tab::{DirectionalFocus, PaneClosed, Tab};
-pub use target::{Candidate, pane_part_new};
+pub use target::{
+    Candidate, is_old_grammar, old_grammar_has_exactly, pane_part_new, strip_local_scheme,
+};
 pub use terminal::{CommandMark, Terminal};
 pub use tree::{ClosedPane, ExitOutcome, FocusMove, Focused, MovedPane, SizeChanged, Tree};
 

@@ -145,7 +145,7 @@ outright, with a message naming what to type instead).
 - With no target at all, the command acts on where it was run: the current pane, tab or session.
 - A target that matches nothing, or more than one thing, fails with status 3; nothing is done. The message also lists the candidates themselves on stderr, not only how many there were. Not yet built: task `09-cli-discoverability`.
 - A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; may not be eight or more characters of nothing but hexadecimal digits; and may not equal any pane's label or generated name - including a generated name currently shadowed by that same pane's own label, not only whichever one is its current name - without regard to case; so a path always reads one way, a label can never be misread as a full identifier, and two names that would otherwise fold to one and the same text are refused when the second is set, rather than left to be reported ambiguous later.
-- A target may also be written `steg://local/<target>`, where `<target>` is the same tmux-style string and `local` is a reserved word naming this host - accepted and printed wherever a target is. Not yet built: task `10-steg-local-scheme`.
+- A target may also be written `steg://local/<target>`, where `<target>` is the same tmux-style string and `local` is a reserved word naming this host - accepted and printed wherever a target is.
 
 For `new`, the target is the parent the new thing is created in. `steg tab new work` creates a tab in the session labelled work.
 

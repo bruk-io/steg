@@ -1,0 +1,24 @@
+# `a-window-to-work-in` task 04's own proof (R5, "Done when"), the second scenario the
+# owner's own review asked for: a vertical split, then a nested split of mixed axis - A
+# split `down` (making B below it), then B split `right` (making C beside B) - a genuinely
+# different shape from `split-three-panes.toml`'s own all-`right` chain and from this
+# task's own `per-pane-sizing-two-across.toml` (one split, one axis). Each pane runs the
+# same fixed, polling program as that file (its own comment explains why a one-shot
+# `stty size` is not enough: a setup call's own program starts well before the headless
+# window ever attaches and declares anything).
+program = ["sh", "-c", "v0=$(stty size); v=$v0; i=0; while [ $i -lt 20 ]; do sleep 0.1; v=$(stty size); if [ \"$v\" != \"$v0\" ]; then break; fi; i=$((i + 1)); done; printf '%s' \"$v\"; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "down"
+program = ["sh", "-c", "v0=$(stty size); v=$v0; i=0; while [ $i -lt 20 ]; do sleep 0.1; v=$(stty size); if [ \"$v\" != \"$v0\" ]; then break; fi; i=$((i + 1)); done; printf '%s' \"$v\"; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "v0=$(stty size); v=$v0; i=0; while [ $i -lt 20 ]; do sleep 0.1; v=$(stty size); if [ \"$v\" != \"$v0\" ]; then break; fi; i=$((i + 1)); done; printf '%s' \"$v\"; exec sleep 1000"]
+
+[[step]]
+wait_ms = 2500

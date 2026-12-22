@@ -901,7 +901,7 @@ fn pane_show_with_a_malformed_sigil_says_the_identifier_could_not_be_read() {
     assert_eq!(error.code, ErrorCode::NoSuchTarget);
     assert_eq!(
         error.message,
-        "\"@zz\" could not be read as an identifier: the text after '@' must be hexadecimal"
+        "the text after '@' in `@zz` is not hexadecimal, so it cannot be read as an identifier"
     );
 }
 
@@ -1258,8 +1258,8 @@ fn pane_close_with_no_target_and_no_context_is_refused_and_the_pane_is_still_the
     assert_eq!(
         error.message,
         format!(
-            "no target given, and `pane.close` changes something, so it needs a target you \
-             typed or a connection with its own pane context - try `1:1.{pane_name}`"
+            "no target given, and `pane.close` changes something: give a target, such as \
+             `1:1.{pane_name}`, or run this from inside a pane"
         )
     );
     assert!(!error.candidates.is_empty());
@@ -1325,8 +1325,8 @@ fn pane_send_with_no_target_and_no_context_is_refused_and_the_pane_has_received_
     assert_eq!(
         error.message,
         format!(
-            "no target given, and `pane.send` changes something, so it needs a target you \
-             typed or a connection with its own pane context - try `1:1.{pane_name}`"
+            "no target given, and `pane.send` changes something: give a target, such as \
+             `1:1.{pane_name}`, or run this from inside a pane"
         )
     );
     assert!(!error.candidates.is_empty());

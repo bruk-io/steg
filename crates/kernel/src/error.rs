@@ -201,13 +201,23 @@ impl fmt::Display for Error {
                 // (`sigil_not_found`'s own doc), so re-trying the same
                 // hex parse the sigil lookup itself just failed is exact,
                 // not a guess.
+                // Quoted with backticks, not `{part:?}`'s own double
+                // quotes, to match `crates/server/src/dispatch/
+                // lookup.rs`'s own new messages (review of this task's
+                // own pull request, third nit: one style for the same
+                // situation - chosen here since the review's own three
+                // rewordings all use it, and it is what `incomplete_
+                // target`'s pre-existing text already used). Carries the
+                // same pre-existing exposure that text already had:
+                // unlike `{:?}`, a backtick does not escape a literal
+                // backtick in `part` itself.
                 if let Some(hex) = part.strip_prefix('@')
                     && u64::from_str_radix(hex, 16).is_err()
                 {
                     write!(
                         f,
-                        "{part:?} could not be read as an identifier: the text after '@' must \
-                         be hexadecimal"
+                        "the text after '@' in `{part}` is not hexadecimal, so it cannot be \
+                         read as an identifier"
                     )
                 } else {
                     write!(

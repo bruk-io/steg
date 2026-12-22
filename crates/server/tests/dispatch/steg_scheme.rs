@@ -187,8 +187,7 @@ fn tab_show_refuses_a_wrapped_bare_name_with_no_context_the_same_as_unwrapped() 
     assert_eq!(
         bare.message,
         "target `logs` has no session, and this connection has no session context to fall \
-         back on: give an explicit session:tab prefix, or run this from a connection that \
-         already has one"
+         back on: give an explicit session:tab prefix, or run this from inside a tab"
     );
     assert_eq!(
         wrapped.code, bare.code,
@@ -291,8 +290,8 @@ fn pane_show_refuses_a_wrapped_old_grammar_target_with_no_context_the_same_as_un
     assert_eq!(
         bare.message,
         "target `logs/quirky-hopper` has no session, and this connection has no session \
-         context to fall back on: give an explicit session:tab prefix, or run this from a \
-         connection that already has one"
+         context to fall back on: give an explicit session:tab prefix, or run this from \
+         inside a tab"
     );
     assert_eq!(
         wrapped.code, bare.code,

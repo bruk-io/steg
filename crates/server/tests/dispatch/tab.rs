@@ -729,8 +729,8 @@ fn tab_close_with_no_target_and_no_context_is_refused_and_the_tab_is_still_there
     // position (`1`).
     assert_eq!(
         error.message,
-        "no target given, and `tab.close` changes something, so it needs a target you typed \
-         or a connection with its own tab context - try `1:1`"
+        "no target given, and `tab.close` changes something: give a target, such as `1:1`, \
+         or run this from inside a pane"
     );
     assert!(!error.candidates.is_empty());
 

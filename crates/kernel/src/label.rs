@@ -57,6 +57,28 @@ pub fn looks_like_a_full_identifier(s: &str) -> bool {
     s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Whether `s` has the shape of a position (doc-15 R10's third kind,
+/// `names-for-panes-nobody-named.R2`'s own length guard): not empty,
+/// under eight characters, every one an ASCII digit. [`validate`]'s own
+/// `is_all_digits` check is this same test, inlined, for a label instead
+/// of a target part; [`looks_like_a_full_identifier`] above is its
+/// mirror at the other end of R2's own boundary (eight or more
+/// characters, every one hexadecimal) - together the two shapes neither
+/// a label nor a name can ever be.
+///
+/// `pub`, re-exported from the crate root, the same narrow way
+/// [`looks_like_a_full_identifier`] already crosses the kernel/server
+/// boundary (review of task 12, `names-for-panes-nobody-named`):
+/// `crates/server/src/dispatch/lookup.rs::incomplete_target` needs this
+/// exact rule to decide whether a part it cannot otherwise resolve has a
+/// scope-free form at all - a second, hand-rolled copy of the same test
+/// would only need to match this one by coincidence, not by
+/// construction.
+#[must_use]
+pub fn looks_like_a_position(s: &str) -> bool {
+    !s.is_empty() && s.len() < 8 && s.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Validates a label before it is stored, passing `None` through unchanged.
 ///
 /// # Errors

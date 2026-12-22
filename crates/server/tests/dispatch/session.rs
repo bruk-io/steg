@@ -288,8 +288,8 @@ fn session_close_with_no_target_and_no_context_is_refused_and_the_session_is_sti
     // unlabelled, the tree's own only one, named by position (`1`).
     assert_eq!(
         error.message,
-        "no target given, and `session.close` changes something, so it needs a target you \
-         typed or a connection with its own session context - try `1`"
+        "no target given, and `session.close` changes something: give a target, such as `1`, \
+         or run this from inside a pane"
     );
     assert!(!error.candidates.is_empty());
 

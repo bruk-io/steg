@@ -790,12 +790,15 @@ impl Tree {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TargetNotFound`] (empty candidates) if no pane's
-    /// current name matches `part`, ignoring case. Returns
-    /// [`Error::TargetAmbiguous`] if more than one does - which the
-    /// uniqueness guarantee above should make unreachable in practice;
-    /// answered correctly rather than guessed if it is ever actually
-    /// broken.
+    /// Returns [`Error::TargetNotFound`] if no pane's current name
+    /// matches `part`, ignoring case - carrying every pane actually
+    /// searched as its own candidates (task 12,
+    /// `names-for-panes-nobody-named`: honest about what a whole-server
+    /// search really walked, not a hardcoded empty list regardless of
+    /// how many panes exist). Returns [`Error::TargetAmbiguous`] if more
+    /// than one does - which the uniqueness guarantee above should make
+    /// unreachable in practice; answered correctly rather than guessed
+    /// if it is ever actually broken.
     pub(crate) fn resolve_pane_by_name_anywhere(&self, part: &str) -> Result<PaneId, Error> {
         let matches: Vec<&Pane> = self
             .all_panes()
@@ -1096,7 +1099,7 @@ fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, 
             });
     }
 
-    if part.len() < 8 && part.chars().all(|c| c.is_ascii_digit()) {
+    if crate::label::looks_like_a_position(part) {
         return Err(Error::IncompleteTarget {
             part: part.to_string(),
             needs: "tab",
@@ -1977,8 +1980,8 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "{part:?} could not be read as an identifier: the text after '@' must be \
-                     hexadecimal"
+                    "the text after '@' in `{part}` is not hexadecimal, so it cannot be read \
+                     as an identifier"
                 )
             );
         }

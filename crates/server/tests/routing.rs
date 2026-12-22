@@ -404,8 +404,13 @@ fn a_target_less_request_over_a_real_socket_is_bad_request_for_a_session_a_tab_a
         match response {
             Response::Error(error) => {
                 assert_eq!(error.code, ErrorCode::BadRequest, "{method}: {error:?}");
+                // "context" itself is no longer in every one of these
+                // messages (task 12, `writes-need-a-real-target.R1`'s
+                // own departure: `tab.focus` changes something, so its
+                // own refusal says why instead - no "context" at all);
+                // "no target given" opens both forms, read or change.
                 assert!(
-                    error.message.contains("context"),
+                    error.message.contains("no target given"),
                     "{method}: expected a missing-context message, got {}",
                     error.message
                 );

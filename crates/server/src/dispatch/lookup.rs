@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 use steg_kernel::{
-    Pane, Session, Tab, Tree, is_old_grammar, looks_like_a_full_identifier,
+    Pane, Session, Tab, Tree, is_old_grammar, looks_like_a_full_identifier, looks_like_a_position,
     old_grammar_has_exactly, strip_local_scheme,
 };
 use steg_sdk::{ApiError, PaneId, Request, SessionId, TabId};
@@ -208,22 +208,34 @@ fn live_prefix(tree: &Tree, kind: &str) -> Option<String> {
 ///   rather than being refused outright. Decided by the orchestrator,
 ///   2026-12-21: this is a departure from this task's own written text
 ///   (which predates `writes-need-a-real-target`), recorded on the pull
-///   request under its own heading, not silently added.
+///   request under its own heading, not silently added. Worded per the
+///   review's own first nit, second round: one clause naming what was
+///   wrong, one naming what to do - "give a target ... or run this from
+///   inside a pane," not three facts run together.
 /// - Either way, when the tree holds enough to build one, the message
 ///   ends with a real example ([`live_example`]) - a session alone, a
 ///   session and a tab, or all three, depending on `kind`.
 fn missing_context(tree: &Tree, kind: &str, method: &str) -> ApiError {
-    let mut message = if may_default_target(method) {
-        format!("no target given, and this connection has no {kind} context to fall back on")
+    let example = live_example(tree, kind);
+    let message = if may_default_target(method) {
+        let mut message =
+            format!("no target given, and this connection has no {kind} context to fall back on");
+        if let Some(example) = &example {
+            message.push_str(&format!(" - try `{example}`"));
+        }
+        message
     } else {
-        format!(
-            "no target given, and `{method}` changes something, so it needs a target you \
-             typed or a connection with its own {kind} context"
-        )
+        match &example {
+            Some(example) => format!(
+                "no target given, and `{method}` changes something: give a target, such as \
+                 `{example}`, or run this from inside a pane"
+            ),
+            None => format!(
+                "no target given, and `{method}` changes something: give a target, or run this \
+                 from inside a pane"
+            ),
+        }
     };
-    if let Some(example) = live_example(tree, kind) {
-        message.push_str(&format!(" - try `{example}`"));
-    }
     let mut error = bad_request(message);
     error.candidates = session_candidates(tree);
     error
@@ -264,14 +276,15 @@ fn missing_context(tree: &Tree, kind: &str, method: &str) -> ApiError {
 /// boundary) - each simply gives the one suggestion that already follows
 /// from which shape `part` actually is.
 fn incomplete_target(tree: &Tree, part: &str, kind: &str) -> ApiError {
-    const GENERIC_SUGGESTION: &str =
-        "give an explicit session:tab prefix, or run this from a connection that already has one";
-
-    let is_position = part.len() < 8 && part.chars().all(|c| c.is_ascii_digit());
+    // Review of this task's own pull request, second nit: shorter, and
+    // names where the caller would actually be running from (a tab's
+    // own context comes from a pane inside it, same as a session's).
+    const GENERIC_SUGGESTION: &str = "give an explicit session:tab prefix, or run this from \
+                                       inside a tab";
 
     let suggestion = if looks_like_a_full_identifier(part) {
         format!("try `@{part}` instead, which resolves from anywhere with no {kind} needed")
-    } else if is_position && !part.contains('/') {
+    } else if looks_like_a_position(part) {
         // A position is the only other shape [`looks_like_a_full_
         // identifier`] excludes that still has no scope-free form at all
         // (item 5) - but it is also the *only* shape a fresh example can
@@ -279,11 +292,11 @@ fn incomplete_target(tree: &Tree, part: &str, kind: &str) -> ApiError {
         // has at least one tab and every tab at least one pane, so a
         // position typed by the caller always exists under whatever
         // prefix `live_prefix` picks, regardless of which real session
-        // or tab that happens to be. `!part.contains('/')` excludes an
-        // old-grammar part (always multi-segment; never reaches here
-        // all-digit anyway, but kept explicit) from this branch, since
-        // prefixing a new-grammar `session:` or `.` onto one would mix
-        // the two grammars into a string neither parses correctly.
+        // or tab that happens to be. [`steg_kernel::looks_like_a_
+        // position`] only ever answers `true` for a string of nothing
+        // but ASCII digits, which can never contain `/` - an
+        // old-grammar part never takes this branch, so there is no
+        // separate check needed to keep the two grammars from mixing.
         match live_prefix(tree, kind) {
             Some(prefix) => {
                 let full = match kind {

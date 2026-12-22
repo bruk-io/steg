@@ -606,10 +606,10 @@ fn map_new_grammar_error(tree: &Tree, error: steg_kernel::Error) -> ApiError {
 
 /// Resolves a tab from a target path given as a bare string, through
 /// the kernel's one parser (`names-for-panes-nobody-named` R1, R2;
-/// task 07 deleted the old, `/`-path grammar's own branch here outright)
-/// - [`Tree::resolve_tab_path_new`] is given the connection's own
-/// `default_session` exactly as it is (`None` when the connection has
-/// none), and decides for itself whether it is needed, and whether
+/// task 07 deleted the old, `/`-path grammar's own branch here
+/// outright). [`Tree::resolve_tab_path_new`] is given the connection's
+/// own `default_session` exactly as it is (`None` when the connection
+/// has none), and decides for itself whether it is needed, and whether
 /// `part` is even well-formed at all (a `/`-containing part is refused
 /// there, not checked here - the kernel is the only place that knows a
 /// target's grammar).

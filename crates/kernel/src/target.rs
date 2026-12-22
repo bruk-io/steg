@@ -1347,8 +1347,8 @@ mod tests {
     }
 
     /// The task's own prescribed message, verbatim, through each of the
-    /// four public entry points a whole target string first arrives at
-    /// - not just the error variant (the test above), the exact text a
+    /// four public entry points a whole target string first arrives at,
+    /// not just the error variant (the test above) - the exact text a
     /// person sees.
     #[test]
     fn a_slash_containing_target_is_refused_with_the_tasks_own_exact_message() {

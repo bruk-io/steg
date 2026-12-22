@@ -31,6 +31,18 @@ from steg_tools.affected import (
 ARCHITECTURE_PREFIXES = frozenset({"architecture/"})
 
 
+def crates_line(crates: str) -> str:
+    """Format the `CRATES=` line `main()` prints, safe for `justfile`'s `eval "$(...)"` to read back.
+
+    Quoted: unlike `all`/`none`, a `-p a -p b` selection contains spaces, and `eval` parses an
+    unquoted `CRATES=-p a -p b` as the assignment `CRATES=-p` followed by a separate command
+    `a -p b` - found while building this task, where an unquoted `CRATES=-p steg -p steg-kernel
+    -p steg-server` evaluated as `CRATES=-p` followed by running `steg -p steg-kernel -p
+    steg-server` as a command, failing with "steg: command not found".
+    """
+    return f'CRATES="{crates}"'
+
+
 def ui_runs(changed: tuple[str, ...], crates: tuple[Crate, ...]) -> bool:
     """Say whether the UI family (design/foundations/foundations-public-surface/ui-levels/ui-colours) should run.
 
@@ -52,13 +64,13 @@ def main() -> int:
     metadata = workspace.cargo_metadata(root)
     if metadata is None:
         print("steg-check-affected: cargo metadata failed, so every step runs", file=sys.stderr)
-        print("CRATES=all")
+        print(crates_line("all"))
         print("UI=yes")
         print("ARCHITECTURE=yes")
         return 0
     changed = changed_files(base)
     crates = crates_from_metadata(metadata, root)
-    print(f"CRATES={selection(changed, crates)}")
+    print(crates_line(selection(changed, crates)))
     print(f"UI={'yes' if ui_runs(changed, crates) else 'no'}")
     architecture = runs_for_prefixes(changed, ARCHITECTURE_PREFIXES, crates)
     print(f"ARCHITECTURE={'yes' if architecture else 'no'}")

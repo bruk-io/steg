@@ -3,7 +3,7 @@
 import pytest
 
 from steg_tools.affected import Crate, runs_for_prefixes
-from steg_tools.check_affected import ui_runs
+from steg_tools.check_affected import crates_line, ui_runs
 
 # steg-app depends on steg-ui, one-directionally, the same shape the real workspace has
 # (tools/tests/adapter/test_affected_real_workspace.py): nothing depends on steg-app, and
@@ -49,3 +49,18 @@ def test_a_document_only_change_runs_neither_the_ui_family_nor_architecture() ->
     changed = ("intent/full-check-every-change/spec.md",)
     assert ui_runs(changed, CRATES) is False
     assert runs_for_prefixes(changed, ARCHITECTURE, CRATES) is False
+
+
+@pytest.mark.parametrize(
+    "crates",
+    [
+        "all",
+        "none",
+        "-p steg",
+        # The case that broke `eval` before `crates_line` quoted its value (found while
+        # building this task): a multi-crate selection contains spaces.
+        "-p steg -p steg-kernel -p steg-server",
+    ],
+)
+def test_crates_line_quotes_its_value(crates: str) -> None:
+    assert crates_line(crates) == f'CRATES="{crates}"'

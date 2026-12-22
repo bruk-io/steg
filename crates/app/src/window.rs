@@ -272,6 +272,29 @@ fn panes_in_layout_order<'a, V>(
         .collect()
 }
 
+/// Which pane is current, for painting (`a-window-to-work-in` task 05, R6's own
+/// provisional form, R1's spec text: "with no third source") - reads `Attachment::
+/// current_pane` directly, as it stood at the last attach or reconciliation.
+///
+/// **The one place to change**, not a second helper to add beside it: once `event.watch`
+/// is decoded (task 10, building now) and this window keeps a live `TabTree`/the app's own
+/// unanswered focus request (task 11), R1's full rule - that field first, this one
+/// otherwise - lands by changing this function's own input type and body, never by adding
+/// a second "which pane is current" source elsewhere; every caller already goes through
+/// this one function.
+fn current_pane_for_display(attachment: &Attachment) -> steg_sdk::PaneId {
+    attachment.current_pane
+}
+
+/// Whether `pane_id` is the one `current_pane_for_display` names (`a-window-to-work-in`
+/// task 05, R6) - the one place this decision is made, `pub(crate)` so
+/// `terminal_element`'s own window-less test can assert against the exact function
+/// `render`'s per-pane loop calls, not a second, separately-worded copy of the same `==`
+/// that could silently drift from it.
+pub(crate) fn pane_is_current(pane_id: steg_sdk::PaneId, current_pane: steg_sdk::PaneId) -> bool {
+    pane_id == current_pane
+}
+
 pub struct AppWindow {
     phase: Phase,
     focus_handle: FocusHandle,
@@ -2053,9 +2076,16 @@ impl Render for AppWindow {
                 container
                     .interactivity()
                     .on_any_mouse_down(cx.listener(Self::on_mouse_down));
-                for (_, rect, state) in
+                let current_pane = current_pane_for_display(attachment);
+                for (pane_id, rect, state) in
                     panes_in_layout_order(&attachment.layout, content, &attachment.panes)
                 {
+                    // `a-window-to-work-in` task 05 (R6): whether this pane is the one
+                    // `current_pane_for_display` names - the fill (`terminal_element::
+                    // terminal`'s own `pane_focused` parameter) and the cursor (through
+                    // `paint_cursor`'s own, the same value) both read this, never a second,
+                    // separately-computed flag.
+                    let pane_focused = pane_is_current(pane_id, current_pane);
                     // Each pane's own rectangle, absolutely positioned inside the one
                     // window-level container above - never a second gap or inset applied
                     // here: `rect` already has `PANE_GAP.resting` consumed by `pane_
@@ -2092,6 +2122,7 @@ impl Render for AppWindow {
                                 Rc::clone(&state.last_bounds),
                                 Rc::clone(&state.cursor_fade),
                                 state.ended.is_some(),
+                                pane_focused,
                             )))
                             .child(
                                 div()
@@ -2113,6 +2144,7 @@ impl Render for AppWindow {
                             Rc::clone(&state.last_bounds),
                             Rc::clone(&state.cursor_fade),
                             state.ended.is_some(),
+                            pane_focused,
                         ))
                     };
                     container = container.child(pane_element);

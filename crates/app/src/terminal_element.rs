@@ -169,6 +169,23 @@ impl RowCache {
 /// has left it, so no capture is needed for that either. The press itself stays an
 /// ordinary element-level listener on the outer container (`window.rs::render`'s own
 /// doc) - it must still land on this element's own grid to mean anything at all.
+/// The terminal element's own fill (`a-window-to-work-in` task 05, R6) - the design's own
+/// three-step surface rule, read directly (`project/Tokens.dc.html`, "Rules: surfaces":
+/// "the window, a pane, the active pane"): the pane R6 marks as current takes `theme.bg`
+/// (`surface_raised`, the top step), every other drawn pane `theme.bg_inactive`
+/// (`surface_pane`, the middle one) - `pane_focused` alone decides it, never `window_active`
+/// (`terminal`'s own doc on why). A pure function, not inlined into the one real `.bg(...)`
+/// call that uses it, so a window-less test can assert the same decision `terminal` paints
+/// without needing a window to paint it in.
+#[must_use]
+fn pane_background(pane_focused: bool, theme: &TerminalTheme) -> Hsla {
+    if pane_focused {
+        theme.bg
+    } else {
+        theme.bg_inactive
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct, named input the grid, the input handler and the \
@@ -187,102 +204,117 @@ pub fn terminal(
     last_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     cursor_fade: Rc<RefCell<CursorFadeState>>,
     ended: bool,
+    // `a-window-to-work-in` task 05 (R6): is this the tab's own current pane, computed by
+    // the caller's own per-pane loop (`window.rs`'s `current_pane_for_display`) - never
+    // read from `focus_handle` here, which answers a different question (see its own use
+    // a few lines below, and `paint_cursor`'s own doc on the one that used to stand in for
+    // this before this task).
+    pane_focused: bool,
 ) -> impl IntoElement {
-    div().size_full().bg(theme.bg).child(
-        canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds, (), window, cx| {
-                // Composes `pane.gap` with this axis's own content padding (module-level
-                // doc on `CONTENT_PADDING_HORIZONTAL`/`VERTICAL`;
-                // `padding-the-design-draws.R1`/`.R2`), through the one function every
-                // caller that needs the padded rectangle builds it through (`size.rs`'s
-                // own doc) - shadowed here, before this closure's own first read of
-                // `bounds`, so every later read (`window.handle_input`, `last_bounds.set`,
-                // `metrics.visible_rows`, `paint_grid`, `paint_cursor`) sees the padded
-                // rectangle with no further change, including the IME's own hit region
-                // (`last_bounds` is what `AppWindow::bounds_for_range` reads) and every
-                // pixel-to-cell conversion already merged from task 10, which reads
-                // `last_bounds` the same way.
-                // `a-window-to-work-in` task 03: `bounds` is now this pane's own
-                // rectangle (`crate::layout::pane_rectangles`), already inset by `pane.
-                // gap` both at the window's own edge and at every split boundary (that
-                // module's own doc) - composing `PANE_GAP.resting` here too would double
-                // it for every pane, so this composes the content padding alone.
-                let bounds = size::padded_bounds(
-                    bounds,
-                    CONTENT_PADDING_HORIZONTAL,
-                    CONTENT_PADDING_VERTICAL,
-                );
-                window.handle_input(
-                    &focus_handle,
-                    ElementInputHandler::new(bounds, entity.clone()),
-                    cx,
-                );
-                // Window-level, re-registered every paint (this function's own doc) - the
-                // drag and the release a captured pointer used to exist for, now reached
-                // regardless of any hitbox at all.
-                window.on_mouse_event({
-                    let entity = entity.clone();
-                    move |event: &MouseMoveEvent, phase, _window, cx| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        entity.update(cx, |view, _cx| view.on_mouse_move(event));
-                    }
-                });
-                window.on_mouse_event({
-                    let entity = entity.clone();
-                    move |event: &MouseUpEvent, phase, _window, cx| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        entity.update(cx, |view, _cx| view.on_mouse_up(event));
-                    }
-                });
-                last_bounds.set(Some(bounds));
-                let model_ref = model.borrow();
-                let scrollback_ref = scrollback.borrow();
-                // The viewport's own row budget, read fresh from this exact frame's
-                // `bounds` rather than a previous frame's approximation - `u16::MAX` as
-                // `max_rows` since this call wants the raw fit, not `model.row_count()`'s
-                // own cap (`rows_to_draw` crops to whatever it actually has regardless).
-                let viewport_rows = metrics.visible_rows(bounds, u16::MAX);
-                let rows = scrollback_ref.rows_to_draw(
-                    model_ref.top_row(),
-                    model_ref.rows(),
-                    viewport_rows,
-                );
-                paint_grid(&rows, &metrics, &theme, &row_cache, bounds, window, cx);
-                // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
-                // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
-                // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
-                // doc), nowhere near the per-frame row-cloning item 7 exists to avoid, so
-                // this keeps the two calls independent and simple rather than threading a
-                // shared result through for one saved lookup.
-                if !scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows) {
-                    paint_cursor(
-                        &model_ref,
-                        &metrics,
-                        &theme,
-                        unfocused_outline_colour,
+    // The design's own three-step surface rule (`project/Tokens.dc.html`, "Rules:
+    // surfaces": "the window, a pane, the active pane") - this pane's own fill reads
+    // `pane_focused` alone, never `window_active`: the design names no dependency on the
+    // window's own OS focus for which surface a pane shows, only on which pane is active,
+    // so a pane does not lose its own lighter fill merely because the window itself is not
+    // the active one at the OS level - only its cursor does (`paint_cursor`'s own doc).
+    div()
+        .size_full()
+        .bg(pane_background(pane_focused, &theme))
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, (), window, cx| {
+                    // Composes `pane.gap` with this axis's own content padding (module-level
+                    // doc on `CONTENT_PADDING_HORIZONTAL`/`VERTICAL`;
+                    // `padding-the-design-draws.R1`/`.R2`), through the one function every
+                    // caller that needs the padded rectangle builds it through (`size.rs`'s
+                    // own doc) - shadowed here, before this closure's own first read of
+                    // `bounds`, so every later read (`window.handle_input`, `last_bounds.set`,
+                    // `metrics.visible_rows`, `paint_grid`, `paint_cursor`) sees the padded
+                    // rectangle with no further change, including the IME's own hit region
+                    // (`last_bounds` is what `AppWindow::bounds_for_range` reads) and every
+                    // pixel-to-cell conversion already merged from task 10, which reads
+                    // `last_bounds` the same way.
+                    // `a-window-to-work-in` task 03: `bounds` is now this pane's own
+                    // rectangle (`crate::layout::pane_rectangles`), already inset by `pane.
+                    // gap` both at the window's own edge and at every split boundary (that
+                    // module's own doc) - composing `PANE_GAP.resting` here too would double
+                    // it for every pane, so this composes the content padding alone.
+                    let bounds = size::padded_bounds(
                         bounds,
-                        window,
-                        cx,
-                        &row_cache,
-                        &cursor_fade,
-                        &focus_handle,
-                        ended,
-                        &entity,
+                        CONTENT_PADDING_HORIZONTAL,
+                        CONTENT_PADDING_VERTICAL,
                     );
-                }
-            },
+                    window.handle_input(
+                        &focus_handle,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
+                    // Window-level, re-registered every paint (this function's own doc) - the
+                    // drag and the release a captured pointer used to exist for, now reached
+                    // regardless of any hitbox at all.
+                    window.on_mouse_event({
+                        let entity = entity.clone();
+                        move |event: &MouseMoveEvent, phase, _window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            entity.update(cx, |view, _cx| view.on_mouse_move(event));
+                        }
+                    });
+                    window.on_mouse_event({
+                        let entity = entity.clone();
+                        move |event: &MouseUpEvent, phase, _window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            entity.update(cx, |view, _cx| view.on_mouse_up(event));
+                        }
+                    });
+                    last_bounds.set(Some(bounds));
+                    let model_ref = model.borrow();
+                    let scrollback_ref = scrollback.borrow();
+                    // The viewport's own row budget, read fresh from this exact frame's
+                    // `bounds` rather than a previous frame's approximation - `u16::MAX` as
+                    // `max_rows` since this call wants the raw fit, not `model.row_count()`'s
+                    // own cap (`rows_to_draw` crops to whatever it actually has regardless).
+                    let viewport_rows = metrics.visible_rows(bounds, u16::MAX);
+                    let rows = scrollback_ref.rows_to_draw(
+                        model_ref.top_row(),
+                        model_ref.rows(),
+                        viewport_rows,
+                    );
+                    paint_grid(&rows, &metrics, &theme, &row_cache, bounds, window, cx);
+                    // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
+                    // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
+                    // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
+                    // doc), nowhere near the per-frame row-cloning item 7 exists to avoid, so
+                    // this keeps the two calls independent and simple rather than threading a
+                    // shared result through for one saved lookup.
+                    if !scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows) {
+                        paint_cursor(
+                            &model_ref,
+                            &metrics,
+                            &theme,
+                            unfocused_outline_colour,
+                            bounds,
+                            window,
+                            cx,
+                            &row_cache,
+                            &cursor_fade,
+                            ended,
+                            pane_focused,
+                            &entity,
+                        );
+                    }
+                },
+            )
+            // `Canvas` carries its own `StyleRefinement`, empty by default (confirmed from
+            // gpui's own `elements/canvas.rs`) - the wrapping div's own `size_full` does not
+            // propagate to it. Found by running the real app: the canvas's own bounds came
+            // back `0px` tall until this was added, which is why nothing painted at all.
+            .size_full(),
         )
-        // `Canvas` carries its own `StyleRefinement`, empty by default (confirmed from
-        // gpui's own `elements/canvas.rs`) - the wrapping div's own `size_full` does not
-        // propagate to it. Found by running the real app: the canvas's own bounds came
-        // back `0px` tall until this was added, which is why nothing painted at all.
-        .size_full(),
-    )
 }
 
 /// A fresh, empty cache - one per window, created once (TASK-1.117's plan's own file list:
@@ -1148,8 +1180,14 @@ fn paint_cursor(
     cx: &mut App,
     row_cache: &Rc<RefCell<RowCache>>,
     fade: &Rc<RefCell<CursorFadeState>>,
-    focus_handle: &FocusHandle,
     ended: bool,
+    // `a-window-to-work-in` task 05 (R6): is this the tab's own current pane - passed in
+    // by `terminal`'s own caller (`window.rs`'s per-pane loop), never read from a
+    // `FocusHandle` here any more (review found: the one `FocusHandle` this window ever
+    // creates is shared, identically, by every pane's own call - it could never have told
+    // panes apart, only ever answered "does the window have GPUI focus", the same
+    // question `window_active` below already answers).
+    pane_focused: bool,
     entity: &Entity<AppWindow>,
 ) {
     let cursor = model.cursor();
@@ -1160,8 +1198,13 @@ fn paint_cursor(
     // skip the intended refocus-restarts-the-cycle behaviour. Read fresh and applied
     // here, before any early return, so every paint updates it regardless of whether
     // the cursor is visible this frame.
+    //
+    // `window_active`: does the window, at the OS level, currently have input focus -
+    // unaffected by this task, still read straight from `Window::is_window_active()`,
+    // never from the pane-level `FocusHandle` the task above found was never actually
+    // telling panes apart. `pane_focused`: is *this* pane the tab's own current one
+    // (`a-window-to-work-in` task 05, R6) - the new, genuinely per-pane half of the pair.
     let window_active = window.is_window_active();
-    let pane_focused = focus_handle.is_focused(window);
     let now_in_focus = window_active && pane_focused;
     update_focus_tracking(fade, now_in_focus);
 
@@ -1464,6 +1507,71 @@ fn schedule_fade_wake(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    // --- pane_background / cursor_paint_plan together (`a-window-to-work-in` task 05,
+    // --- R6): the per-pane paint-plan logic, with no window at all - the one place
+    // --- `pane_focused` is decided (`pane_id == current pane`) and the one place it is
+    // --- spent, both real functions this file's own real call sites use, never a second,
+    // --- test-only formula re-deriving the same answer. ---------------------------------
+
+    /// Negative control (task 05's own "Done when"): hardcoding `pane_focused: true` for
+    /// every pane (the scratch edit, run against this exact test, recorded on the pull
+    /// request rather than kept here) makes every pane's own fill agree with the current
+    /// one's `theme.bg` and every cursor stop being hollow - caught by this test's own
+    /// `else` branch assertions above, which no longer have anything to assert against.
+    #[test]
+    fn only_the_current_pane_gets_the_focused_fill_and_a_moving_cursor() {
+        let theme = steg_ui::foundations::steg_dark(Hsla {
+            h: 0.6,
+            s: 0.6,
+            l: 0.6,
+            a: 1.0,
+        });
+        let current_pane = steg_sdk::PaneId::from_raw(2);
+        let every_pane = [
+            steg_sdk::PaneId::from_raw(1),
+            current_pane,
+            steg_sdk::PaneId::from_raw(3),
+        ];
+
+        for pane_id in every_pane {
+            // The exact function `render`'s own per-pane loop calls
+            // (`window::pane_is_current`) - not a second, differently-worded `==` that
+            // could silently drift from it.
+            let pane_focused = crate::window::pane_is_current(pane_id, current_pane);
+            let background = pane_background(pane_focused, &theme);
+            let plan = cursor_paint_plan(
+                CursorShape::Block,
+                true,
+                true,
+                pane_focused,
+                false,
+                false,
+                false,
+            );
+            if pane_id == current_pane {
+                assert_eq!(
+                    background, theme.bg,
+                    "the current pane's own fill must be the active surface"
+                );
+                assert_ne!(
+                    plan,
+                    CursorPaint::Hollow,
+                    "the current pane's own cursor must not be hollow"
+                );
+            } else {
+                assert_eq!(
+                    background, theme.bg_inactive,
+                    "every other pane's own fill must be the inactive surface"
+                );
+                assert_eq!(
+                    plan,
+                    CursorPaint::Hollow,
+                    "every other pane's own cursor must be hollow"
+                );
+            }
+        }
+    }
 
     // --- cell_origin (AC#3): the placement function, with no window at all -------------
 

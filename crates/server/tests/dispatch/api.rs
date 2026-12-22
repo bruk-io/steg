@@ -639,6 +639,20 @@ fn extra_params_for(
                 ("by", json!(1)),
             ]
         }
+        "pane.declare-size" => {
+            let other_pane = tree
+                .split_pane(
+                    context.default_pane.unwrap(),
+                    Direction::Right,
+                    PaneKind::Terminal,
+                )
+                .unwrap();
+            vec![
+                ("target", json!(other_pane.to_string())),
+                ("columns", json!(40)),
+                ("rows", json!(10)),
+            ]
+        }
         "pane.swap" => {
             let other_pane = tree
                 .split_pane(

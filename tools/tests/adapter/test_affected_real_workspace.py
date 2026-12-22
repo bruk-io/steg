@@ -60,3 +60,7 @@ def test_selection_against_the_real_crates() -> None:
     # is a change every package must retest - the real-world case `with_dependents` exists for.
     # steg-ui is the one exception (it depends on nothing of steg's), so it stays out.
     assert selection(("crates/sdk/src/lib.rs",), crates) == "-p steg -p steg-app -p steg-kernel -p steg-sdk -p steg-server"
+    # A workspace member's own manifest, not only the root one, is global (R4): the same
+    # shape of change `check-packages`'s per-package isolation build exists to catch -
+    # steg-app has no dependents of its own, so without the fix this would be "-p steg-app".
+    assert selection(("crates/app/Cargo.toml",), crates) == "all"

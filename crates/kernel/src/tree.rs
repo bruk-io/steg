@@ -106,12 +106,18 @@ pub struct MovedPane {
 pub struct SizeChanged {
     /// The tab whose size changed.
     pub tab: TabId,
-    /// Its new size, in whole cells.
-    pub size: Size,
-    /// Every pane's absolute size at the new total
-    /// (`Layout::leaf_sizes(size)`) — what the server resizes each pane's
-    /// `Terminal` to (TASK-1.40's `PaneHandle::resize`).
-    pub panes: Vec<(PaneId, Size)>,
+    /// Its new size, in whole cells, if it has one - the ratio basis every
+    /// leaf with no declared size of its own falls back to
+    /// (`a-window-to-work-in` task 28). `None` when no client has ever
+    /// declared a tab-wide size for it (a pane in it may still have its own).
+    pub size: Option<Size>,
+    /// Every leaf's own effective size, if it has one: its own declared
+    /// size (`Tree::declare_pane_size`) when a client has declared one,
+    /// else its ratio share of `size` above when that exists, else `None`
+    /// (`a-window-to-work-in` task 28) — what the server resizes each
+    /// pane's `Terminal` to (TASK-1.40's `PaneHandle::resize`), skipping a
+    /// leaf resolving to `None`.
+    pub panes: Vec<(PaneId, Option<Size>)>,
     /// Every client currently viewing this tab (R91: "every other client
     /// draws the terminal at that size") — who to tell.
     pub viewers: Vec<ClientId>,
@@ -559,37 +565,63 @@ impl Tree {
             .collect()
     }
 
-    /// Builds the "what happened" struct for a tab whose size just changed
-    /// to `size` — assumes the caller already applied it via
-    /// `set_tab_size` and that `tab` is known to exist.
-    fn size_changed(&self, tab: TabId, size: Size) -> SizeChanged {
+    /// Builds the "what happened" struct for `tab`, resolving every leaf's
+    /// own effective size independently (`a-window-to-work-in` task 28):
+    /// its own declared size (`Tree::declare_pane_size`) when the tab's own
+    /// latest client has declared one, else its ratio share of the tab's
+    /// own declared size when that exists (`Layout::leaf_sizes`), else no
+    /// size at all - never a tab-wide total required to run at all.
+    /// Assumes `tab` is known to exist.
+    fn size_changed(&self, tab: TabId) -> SizeChanged {
         let tab_ref = self
             .tab_by_id(tab)
-            .expect("caller just set this tab's size, so it exists");
+            .expect("caller already confirmed this tab exists");
+        let tab_size = tab_ref.size();
+        let ratio_sizes: Vec<(PaneId, Size)> = tab_size
+            .map(|size| tab_ref.layout().leaf_sizes(size))
+            .unwrap_or_default();
+        let session = self
+            .session_id_owning_tab(tab)
+            .expect("tab exists, so its own session does");
+        let latest = self.latest_client(session).ok().flatten();
+        let panes = tab_ref
+            .layout()
+            .leaves()
+            .into_iter()
+            .map(|pane_id| {
+                let declared = latest
+                    .and_then(|client| self.client(client))
+                    .and_then(|client| client.declared_pane_size(pane_id));
+                let ratio = ratio_sizes
+                    .iter()
+                    .find(|(id, _)| *id == pane_id)
+                    .map(|(_, size)| *size);
+                (pane_id, declared.or(ratio))
+            })
+            .collect();
         SizeChanged {
             tab,
-            size,
-            panes: tab_ref.layout().leaf_sizes(size),
+            size: tab_size,
+            panes,
             viewers: self.viewers_of_tab(tab_ref),
         }
     }
 
-    /// What `tab`'s panes' sizes are *right now*, at whatever size the tab
-    /// already has declared — the same shape [`Tree::size_changed`] builds
-    /// after a fresh declaration, but callable at any time, for anything
-    /// that may have changed a tab's layout without itself declaring a new
-    /// size (TASK-1.76: a split, a close, a swap, a move between tabs — the
-    /// server reapplies this after any of them, for every currently-sized
-    /// tab, so a client's own size keeps reaching every pane regardless of
-    /// which verb moved them).
+    /// What `tab`'s panes' sizes are *right now*, at whatever each leaf
+    /// currently resolves to — the same shape [`Tree::size_changed`]
+    /// builds after a fresh declaration, but callable at any time, for
+    /// anything that may have changed a tab's layout without itself
+    /// declaring a new size (TASK-1.76: a split, a close, a swap, a move
+    /// between tabs — the server reapplies this after any of them, for
+    /// every currently-sized tab, so a client's own size keeps reaching
+    /// every pane regardless of which verb moved them).
     ///
-    /// Returns `None` when `tab` has no declared size yet (true of every
-    /// tab until a client declares one — no `client` dispatch method exists
-    /// yet to do that) or does not exist.
+    /// Returns `None` only when `tab` does not exist
+    /// (`a-window-to-work-in` task 28: a tab with no declared size of its
+    /// own is still reported on — a pane in it may have its own).
     #[must_use]
     pub fn tab_sizes_now(&self, tab: TabId) -> Option<SizeChanged> {
-        let size = self.tab_by_id(tab)?.size()?;
-        Some(self.size_changed(tab, size))
+        self.tab_by_id(tab).map(|_| self.size_changed(tab))
     }
 
     /// Every tab, anywhere in the tree, that currently has a declared size
@@ -638,31 +670,40 @@ impl Tree {
             tabs
         };
 
+        // `a-window-to-work-in` task 28: every viewed tab is reported,
+        // not only one whose tab-wide declaration actually changed - the
+        // new latest client's own per-pane declarations can become
+        // effective with no tab-wide change at all, and `size_changed`'s
+        // own per-leaf resolution is what picks those up. The tab-wide
+        // reapply itself still only touches `Tab::size` when the new
+        // latest client has its own tab-wide declaration and it differs
+        // from what is already there.
         let mut changes = Vec::new();
         for tab in viewed_tabs {
-            let Some(size) = self
+            if let Some(size) = self
                 .client(latest)
                 .and_then(|client| client.declared_size(tab))
-            else {
-                continue;
-            };
-            let current = self.tab_by_id(tab).and_then(Tab::size);
-            if current == Some(size) {
-                continue;
+            {
+                let current = self.tab_by_id(tab).and_then(Tab::size);
+                if current != Some(size) {
+                    self.set_tab_size(tab, size)
+                        .expect("tab just found via this client's own viewing list exists");
+                }
             }
-            self.set_tab_size(tab, size)
-                .expect("tab just found via this client's own viewing list exists");
-            changes.push(self.size_changed(tab, size));
+            changes.push(self.size_changed(tab));
         }
         changes
     }
 
-    /// Drops `pane` from every client's viewing list (TASK-1.42: a closed
-    /// pane cannot stay attached to anything - `close_pane` calls this
-    /// before returning, regardless of whether it cascades).
+    /// Drops `pane` from every client's viewing list and declared-size
+    /// records (TASK-1.42, extended by `a-window-to-work-in` task 28: a
+    /// closed pane cannot stay attached to anything, and a declared size
+    /// for a pane that no longer exists is meaningless - `close_pane`
+    /// calls this before returning, regardless of whether it cascades).
     fn forget_pane_everywhere(&mut self, pane: PaneId) {
         for client in &mut self.clients {
             client.stop_viewing(pane);
+            client.forget_pane(pane);
         }
     }
 
@@ -1543,6 +1584,11 @@ impl Tree {
         if !client_mut.stop_viewing(pane) {
             return Err(Error::ClientNotViewingPane { client, pane });
         }
+        // `a-window-to-work-in` task 28: a client detaching from `pane`
+        // no longer has anything for its own declared size for it to
+        // mean - the per-pane mirror of `forget_pane_everywhere`'s own
+        // reason, for the narrower case of one client, one pane.
+        client_mut.forget_pane(pane);
         Ok(self.reapply_latest(session))
     }
 
@@ -1594,7 +1640,61 @@ impl Tree {
 
         self.set_tab_size(tab, size)
             .expect("tab existence already checked above");
-        Ok(self.size_changed(tab, size))
+        Ok(self.size_changed(tab))
+    }
+
+    /// A client declares one pane's own size, in cells - independent of
+    /// its siblings and of the tab's own declared size, if it has one
+    /// (`a-window-to-work-in` task 28, an architecture decision: "the
+    /// client that draws the panes is the authority on each pane's
+    /// size"). Needs no tab-wide size to exist first: this pane's own
+    /// declaration is recorded, and `client` becomes the new latest in
+    /// the session, regardless. Requires `client` to already view some
+    /// pane in `pane`'s own session (the per-pane mirror of
+    /// [`Tree::declare_size`]'s own requirement). Declaring is itself
+    /// activity (R91, decision-6), so `client` becomes the new latest in
+    /// that session unconditionally, and its size is applied with no
+    /// floor check, ever (R100's last clause) - the same rule
+    /// `Tree::declare_size` already follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ClientNotFound`] if `client` is unknown,
+    /// [`Error::PaneNotFound`] if `pane` is unknown, or
+    /// [`Error::ClientNotViewingPane`] if `client` views nothing in
+    /// `pane`'s own session.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `session` was just confirmed to own `tab`, and
+    /// `client` was just confirmed to exist, so neither `expect` below can
+    /// fail.
+    pub fn declare_pane_size(
+        &mut self,
+        client: ClientId,
+        pane: PaneId,
+        size: Size,
+    ) -> Result<SizeChanged, Error> {
+        if self.client(client).is_none() {
+            return Err(Error::ClientNotFound(client));
+        }
+        let tab = self
+            .tab_id_owning_pane(pane)
+            .ok_or(Error::PaneNotFound(pane))?;
+        let session = self
+            .session_id_owning_tab(tab)
+            .expect("tab existence just checked above");
+        let viewed = self.sessions_viewed(client).expect("checked above");
+        if !viewed.contains(&session) {
+            return Err(Error::ClientNotViewingPane { client, pane });
+        }
+
+        let tick = self.tick();
+        let client_mut = self.client_mut(client).expect("checked above");
+        client_mut.declare_pane_size(pane, size);
+        client_mut.record_activity(session, tick);
+
+        Ok(self.size_changed(tab))
     }
 
     /// A client sends input to `pane` (R91's other half of "latest": "the
@@ -1664,7 +1764,7 @@ impl Tree {
 
         self.set_tab_size(tab, size)
             .expect("tab existence already checked above");
-        Ok(Some(self.size_changed(tab, size)))
+        Ok(Some(self.size_changed(tab)))
     }
 
     /// Every session `client` views (doc-15 R86, doc-14: derived from its
@@ -3720,15 +3820,25 @@ mod tests {
         assert_eq!(tree.latest_client(session_id).unwrap(), Some(b));
 
         // `a` leaves; `reapply_latest` recomputes latest as `b` again (no
-        // change there) and tries to reapply `b`'s declared size - `b`
-        // has none, so the tab's size holds as it was, and no change is
-        // reported.
+        // change there) and tries to reapply `b`'s declared *tab-wide*
+        // size - `b` has none, so the tab's own size holds as it was.
+        // `a-window-to-work-in` task 28: every viewed tab is still
+        // reported, not skipped - `b` could have its own *per-pane*
+        // declaration even with no tab-wide one, and `size_changed`'s own
+        // resolution is what would pick that up; here `b` has neither, so
+        // the one reported change is exactly the tab's own size, unchanged.
         let changes = tree.disconnect_client(a).unwrap();
 
         assert_eq!(
             changes,
-            Vec::new(),
-            "b, the remaining latest, has no declared size to reapply"
+            vec![crate::tree::SizeChanged {
+                tab: tab_id,
+                size: Some(steg_sdk::Size::new(80, 24)),
+                panes: vec![(pane, Some(steg_sdk::Size::new(80, 24)))],
+                viewers: vec![b],
+            }],
+            "b, the remaining latest, has no declared size of its own, tab-wide or per-pane - \
+             the tab's own size is reported unchanged, not skipped"
         );
         assert_eq!(
             tree.session(session_id)
@@ -3802,14 +3912,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(changed.tab, tab_id);
-        assert_eq!(changed.size, steg_sdk::Size::new(40, 10));
-        let expected_panes = tree
+        assert_eq!(changed.size, Some(steg_sdk::Size::new(40, 10)));
+        let expected_panes: Vec<(steg_sdk::PaneId, Option<steg_sdk::Size>)> = tree
             .session(session_id)
             .unwrap()
             .tab(tab_id)
             .unwrap()
             .layout()
-            .leaf_sizes(steg_sdk::Size::new(40, 10));
+            .leaf_sizes(steg_sdk::Size::new(40, 10))
+            .into_iter()
+            .map(|(pane, size)| (pane, Some(size)))
+            .collect();
         assert_eq!(changed.panes, expected_panes);
         assert_eq!(changed.panes.len(), 2);
         let mut viewers = changed.viewers;
@@ -3821,13 +3934,27 @@ mod tests {
 
     // TASK-1.76: sizes reapplied generically, not only on start.
 
+    /// `a-window-to-work-in` task 28: `tab_sizes_now` used to return `None`
+    /// for a tab with no declared size at all - no longer true, since a
+    /// pane in it may still have its own declaration with no tab-wide one.
+    /// A tab that exists, with no declaration anywhere in it (tab-wide or
+    /// per-pane), is still `Some` - every leaf simply resolves to `None`.
     #[test]
-    fn tab_sizes_now_is_none_for_a_tab_with_no_declared_size() {
+    fn tab_sizes_now_is_some_with_every_leaf_unsized_for_a_tab_with_no_declared_size() {
         let mut tree = Tree::new();
         let session_id = tree.new_session(None).unwrap();
         let tab_id = tree.session(session_id).unwrap().tabs()[0].id();
+        let pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
 
-        assert_eq!(tree.tab_sizes_now(tab_id), None);
+        assert_eq!(
+            tree.tab_sizes_now(tab_id),
+            Some(crate::tree::SizeChanged {
+                tab: tab_id,
+                size: None,
+                panes: vec![(pane, None)],
+                viewers: Vec::new(),
+            })
+        );
     }
 
     #[test]
@@ -3935,7 +4062,7 @@ mod tests {
             .declare_size(client, tab_id, steg_sdk::Size::new(5, 1))
             .unwrap();
 
-        assert_eq!(changed.size, steg_sdk::Size::new(5, 1));
+        assert_eq!(changed.size, Some(steg_sdk::Size::new(5, 1)));
         assert_eq!(
             tree.session(session_id)
                 .unwrap()
@@ -3962,6 +4089,195 @@ mod tests {
         );
     }
 
+    // `a-window-to-work-in` task 28: a pane's own declared size, independent
+    // of the tab's ratio.
+
+    #[test]
+    fn declare_pane_size_needs_no_tab_wide_size_to_exist() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let tab_id = tree.session(session_id).unwrap().tabs()[0].id();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let client = tree.connect_client(steg_sdk::ClientKind::App, None);
+        tree.view_pane(client, first_pane).unwrap();
+
+        // No `tab.declare-size` call anywhere for this tab - `Tab::size()`
+        // is `None` throughout.
+        assert_eq!(
+            tree.session(session_id)
+                .unwrap()
+                .tab(tab_id)
+                .unwrap()
+                .size(),
+            None
+        );
+
+        let changed = tree
+            .declare_pane_size(client, first_pane, steg_sdk::Size::new(40, 10))
+            .unwrap();
+
+        assert_eq!(changed.tab, tab_id);
+        assert_eq!(changed.size, None, "no tab-wide size was ever declared");
+        let mut panes = changed.panes;
+        panes.sort_by_key(|(pane, _)| pane.into_raw());
+        let mut expected = vec![
+            (first_pane, Some(steg_sdk::Size::new(40, 10))),
+            (second_pane, None),
+        ];
+        expected.sort_by_key(|(pane, _)| pane.into_raw());
+        assert_eq!(
+            panes, expected,
+            "the declaring pane reports its own size; its undeclared sibling reports none \
+             at all - never a ratio share, since there is no tab-wide size to divide"
+        );
+    }
+
+    #[test]
+    fn a_tab_wide_redeclaration_does_not_clobber_a_panes_own_declared_size() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let tab_id = tree.session(session_id).unwrap().tabs()[0].id();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let client = tree.connect_client(steg_sdk::ClientKind::App, None);
+        tree.view_pane(client, first_pane).unwrap();
+
+        tree.declare_pane_size(client, first_pane, steg_sdk::Size::new(40, 10))
+            .unwrap();
+        let changed = tree
+            .declare_size(client, tab_id, steg_sdk::Size::new(100, 30))
+            .unwrap();
+
+        let first = changed
+            .panes
+            .iter()
+            .find(|(pane, _)| *pane == first_pane)
+            .unwrap()
+            .1;
+        let second = changed
+            .panes
+            .iter()
+            .find(|(pane, _)| *pane == second_pane)
+            .unwrap()
+            .1;
+        assert_eq!(
+            first,
+            Some(steg_sdk::Size::new(40, 10)),
+            "the pane's own declared size survives a later tab-wide re-declaration"
+        );
+        assert_eq!(
+            second,
+            Some(steg_sdk::Size::new(50, 30)),
+            "the undeclared sibling re-derives by ratio from the new tab-wide total"
+        );
+    }
+
+    #[test]
+    fn declare_pane_size_requires_viewing_a_pane_in_its_own_session() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let client = tree.connect_client(steg_sdk::ClientKind::App, None);
+
+        assert_eq!(
+            tree.declare_pane_size(client, pane, steg_sdk::Size::new(40, 10)),
+            Err(crate::error::Error::ClientNotViewingPane { client, pane })
+        );
+    }
+
+    #[test]
+    fn declare_pane_size_on_a_closed_pane_is_refused_and_writes_nothing() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        let second_pane = tree
+            .split_pane(
+                first_pane,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        let client = tree.connect_client(steg_sdk::ClientKind::App, None);
+        tree.view_pane(client, second_pane).unwrap();
+
+        tree.close_pane(first_pane).unwrap();
+
+        assert_eq!(
+            tree.declare_pane_size(client, first_pane, steg_sdk::Size::new(40, 10)),
+            Err(crate::error::Error::PaneNotFound(first_pane))
+        );
+        assert_eq!(
+            tree.client(client).unwrap().declared_pane_size(first_pane),
+            None,
+            "a refused declare writes nothing to the client's own record"
+        );
+    }
+
+    #[test]
+    fn stop_viewing_drops_the_panes_own_declared_size_and_the_ratio_share_returns() {
+        let mut tree = Tree::new();
+        let session_id = tree.new_session(None).unwrap();
+        let tab_id = tree.session(session_id).unwrap().tabs()[0].id();
+        let first_pane = tree.session(session_id).unwrap().tabs()[0].panes()[0].id();
+        tree.split_pane(
+            first_pane,
+            steg_sdk::Direction::Right,
+            steg_sdk::PaneKind::Terminal,
+        )
+        .unwrap();
+        let declarer = tree.connect_client(steg_sdk::ClientKind::App, None);
+        let staying = tree.connect_client(steg_sdk::ClientKind::Cli, None);
+        tree.view_pane(declarer, first_pane).unwrap();
+        tree.view_pane(staying, first_pane).unwrap();
+        tree.declare_size(declarer, tab_id, steg_sdk::Size::new(100, 30))
+            .unwrap();
+        tree.declare_pane_size(declarer, first_pane, steg_sdk::Size::new(40, 10))
+            .unwrap();
+        assert_eq!(
+            tree.tab_sizes_now(tab_id)
+                .unwrap()
+                .panes
+                .iter()
+                .find(|(pane, _)| *pane == first_pane)
+                .unwrap()
+                .1,
+            Some(steg_sdk::Size::new(40, 10))
+        );
+
+        tree.stop_viewing(declarer, first_pane).unwrap();
+
+        assert_eq!(
+            tree.client(declarer)
+                .unwrap()
+                .declared_pane_size(first_pane),
+            None
+        );
+        assert_eq!(
+            tree.tab_sizes_now(tab_id)
+                .unwrap()
+                .panes
+                .iter()
+                .find(|(pane, _)| *pane == first_pane)
+                .unwrap()
+                .1,
+            Some(steg_sdk::Size::new(50, 30)),
+            "the ratio share returns once the declaration is dropped"
+        );
+    }
+
     #[test]
     fn note_input_reapplies_the_now_latest_clients_last_declared_size() {
         let mut tree = Tree::new();
@@ -3980,7 +4296,7 @@ mod tests {
         let changed = tree.note_input(a, pane).unwrap().unwrap();
 
         assert_eq!(changed.tab, tab_id);
-        assert_eq!(changed.size, steg_sdk::Size::new(80, 24));
+        assert_eq!(changed.size, Some(steg_sdk::Size::new(80, 24)));
         assert_eq!(
             tree.session(session_id)
                 .unwrap()

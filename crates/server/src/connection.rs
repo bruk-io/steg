@@ -559,16 +559,21 @@ struct ConnectionState<'a> {
 /// changes, and this connection's own `pane_streams` is keyed by that
 /// same id regardless of whether the tree still agrees the pane exists.
 ///
-/// Picks between the two grammars the same way [`steg_kernel::Tree`]'s
-/// own `resolve_pane_path` does - `target.contains('/')` - rather than
-/// hand-rolling a second splitter here: the old grammar's own one-line
+/// Picks between the two grammars by calling [`steg_kernel::
+/// is_old_grammar`] (review of task 10's own pull request - was
+/// `target.contains('/')` here directly, which read a `steg://local/`-
+/// wrapped target, three literal `/` characters, as always the old
+/// grammar, so this fallback never worked for one) rather than
+/// hand-rolling a second check here: the old grammar's own one-line
 /// split for a `/`-joined target, or [`steg_kernel::pane_part_new`] for
-/// a `:`/`.`-joined one (`names-for-panes-nobody-named` task 13, fixing
-/// the gap task 06's own migration found - the old split found nothing
-/// at all on a target with no `/` in it, so this fallback never actually
-/// worked for any new-grammar target: an unmarked chain, a marked id, or
-/// a bare name). Either way, one leading `@` is stripped from the
-/// resulting pane part if present.
+/// a `:`/`.`-joined one - [`pane_part_new`] strips a `steg://local/`
+/// wrapper itself (R8), so the caller strips nothing. This is also what
+/// `names-for-panes-nobody-named` task 13 fixed, for the `:`/`.`-joined
+/// case itself: the old split found nothing at all on a target with no
+/// `/` in it, so this fallback never actually worked for any new-grammar
+/// target before that task - an unmarked chain, a marked id, or a bare
+/// name. Either way, one leading `@` is stripped from the resulting
+/// pane part if present.
 ///
 /// The stripped `@` itself, or [`steg_kernel::looks_like_a_full_identifier`]
 /// on what is left otherwise, gates the final parse (review of task 13):
@@ -601,7 +606,7 @@ struct ConnectionState<'a> {
 fn parse_target_pane_id(context: &Context, request: &Request) -> Option<PaneId> {
     match param_str(request, "target") {
         Some(target) => {
-            let pane_part = if target.contains('/') {
+            let pane_part = if steg_kernel::is_old_grammar(target) {
                 target.rsplit('/').next()?
             } else {
                 steg_kernel::pane_part_new(target).ok()?
@@ -665,16 +670,18 @@ fn finish_attach(
 /// Handles one decoded request, replying on `state.outbound` - `false`
 /// means the connection should end (the reply queue is closed or full),
 /// `true` to keep reading. `pane.attach`/`pane.detach` (TASK-1.47),
-/// `tab.declare-size` (TASK-1.114) and `pane.wait` (TASK-1.140) are
+/// `tab.declare-size` (TASK-1.114), `pane.declare-size`
+/// (`a-window-to-work-in` task 28) and `pane.wait` (TASK-1.140) are
 /// intercepted here, *before* falling through to `runtime.handle`'s own,
 /// unchanged generic path, for the same structural reason TASK-1.46
 /// intercepts `event.watch` the same way: neither `dispatch::dispatch` nor
 /// `Runtime::handle` can reach a connection's own `Arc<Outbound>`/
 /// attachment bookkeeping (`pane.attach`/`pane.detach`'s own reason), a
-/// `ClientId` at all (`tab.declare-size`'s - `Context` carries no client
-/// identity, only session/tab/pane defaults), or the server's pending-wait
-/// state (`pane.wait`'s own reason, alongside the same `Arc<Outbound>`) -
-/// all only ever available here, after the handshake.
+/// `ClientId` at all (`tab.declare-size`'s and `pane.declare-size`'s -
+/// `Context` carries no client identity, only session/tab/pane defaults),
+/// or the server's pending-wait state (`pane.wait`'s own reason, alongside
+/// the same `Arc<Outbound>`) - all only ever available here, after the
+/// handshake.
 ///
 /// A client reaching either method *through* `api.call` is still routed
 /// here, resolved first - the same cheap, harmless second resolution
@@ -824,6 +831,44 @@ fn handle_request(
                         reason = "just bounded to 1..=u16::MAX above"
                     )]
                     match runtime.declare_size(
+                        description,
+                        context,
+                        &resolved,
+                        client_id,
+                        columns as u16,
+                        rows as u16,
+                    ) {
+                        Ok(()) => Response::Ok(serde_json::Value::Null),
+                        Err(error) => Response::Error(error),
+                    }
+                }
+                _ => Response::Error(bad_request(
+                    "columns and rows must each be an integer between 1 and 65535",
+                )),
+            };
+            let bytes = Connection::reply(id, response);
+            outbound.enqueue_control(bytes).is_ok()
+        }
+        "pane.declare-size" => {
+            // `a-window-to-work-in` task 28: the exact mirror of
+            // `tab.declare-size` above, one pane at a time - the same
+            // range check, for the same reason (R100's own "no floor
+            // check, ever" is a different, deliberately allowed case;
+            // `0` is a narrower, degenerate one nothing is verified to
+            // handle).
+            let response = match (
+                param_i64(&resolved, "columns"),
+                param_i64(&resolved, "rows"),
+            ) {
+                (Some(columns), Some(rows))
+                    if (1..=i64::from(u16::MAX)).contains(&columns)
+                        && (1..=i64::from(u16::MAX)).contains(&rows) =>
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "just bounded to 1..=u16::MAX above"
+                    )]
+                    match runtime.declare_pane_size(
                         description,
                         context,
                         &resolved,

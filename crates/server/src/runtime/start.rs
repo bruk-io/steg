@@ -123,7 +123,8 @@ impl super::Runtime {
                     .panes
                     .iter()
                     .find(|(pane, _)| *pane == new_pane)
-                    .map(|&(_, size)| (size.columns(), size.rows()))
+                    .and_then(|&(_, size)| size)
+                    .map(|size| (size.columns(), size.rows()))
             })
             .unwrap_or(DEFAULT_PANE_SIZE);
 

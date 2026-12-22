@@ -114,6 +114,7 @@ A label, a colour and a zoomed state are properties, so they are `set` and `unse
 | `pane resize` | Move the border of the target pane | Nothing |
 | `pane swap` | Exchange the target with the pane given by `--with` | Nothing |
 | `tab declare-size` | Declare the caller's own size for the target tab, in columns and rows | Nothing |
+| `pane declare-size` | Declare the caller's own size for the target pane, in columns and rows | Nothing |
 | `pane send` | Send text or keys to the program in the target | Nothing |
 | `pane capture` | Print the target's screen, and scrollback when asked | The text |
 | `pane attach` | Open a stream to the target pane's screen | The stream's identifier and the opening snapshot, as JSON |
@@ -145,7 +146,7 @@ outright, with a message naming what to type instead).
 - With no target at all, the command acts on where it was run: the current pane, tab or session.
 - A target that matches nothing, or more than one thing, fails with status 3; nothing is done. The message also lists the candidates themselves on stderr, not only how many there were. Not yet built: task `09-cli-discoverability`.
 - A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; may not be eight or more characters of nothing but hexadecimal digits; and may not equal any pane's label or generated name - including a generated name currently shadowed by that same pane's own label, not only whichever one is its current name - without regard to case; so a path always reads one way, a label can never be misread as a full identifier, and two names that would otherwise fold to one and the same text are refused when the second is set, rather than left to be reported ambiguous later.
-- A target may also be written `steg://local/<target>`, where `<target>` is the same tmux-style string and `local` is a reserved word naming this host - accepted and printed wherever a target is. Not yet built: task `10-steg-local-scheme`.
+- A target may also be written `steg://local/<target>`, where `<target>` is the same tmux-style string and `local` is a reserved word naming this host - accepted and printed wherever a target is.
 
 For `new`, the target is the parent the new thing is created in. `steg tab new work` creates a tab in the session labelled work.
 
@@ -189,7 +190,7 @@ Inside a steg terminal the server sets these, and the CLI reads them. They carry
 
 The server also puts that directory at the front of `PATH` in every terminal it opens, so the `steg` a program finds is the one that matches its server.
 
-Outside a steg terminal there is no context, so a command that needs a target and is given none fails with status 2 and says so.
+Outside a steg terminal there is no context, but a command that needs a target and is given none still works one out before failing: the server's own one session, if it holds exactly one; otherwise the one session the single connected app window is showing, if there is exactly one app window and it shows exactly one session. With neither, the command fails with status 2, naming every session on the server as a candidate.
 
 ## 5. Flags
 
@@ -297,6 +298,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `tab set`, `tab unset` | tab | `--label` |
 | `tab focus` | tab | Makes it the current tab of its session |
 | `tab declare-size` | tab | `--columns`, `--rows`, both required and above zero. The size is the calling client's for that tab; the terminal's size follows the rule of doc-15 R91, and each attached client is told the size in force (decided by Bruk on 2026-11-16 with TASK-1.114's plan) |
+| `pane declare-size` | pane | `--columns`, `--rows`, both required and above zero. The size is the calling client's for that pane, independent of its siblings and of any size declared for its tab; a pane's effective size is its own declared size once declared, and its tab's own ratio share otherwise (decided by the orchestrator on 2026-12-22, task `a-window-to-work-in/28-pane-declare-size`: the client that draws several panes itself is the authority on each one's own real size, which the server's ratio arithmetic cannot know) |
 | `pane list` | tab | The panes of that tab |
 | `pane show` | pane | Kind, size, working directory, title, running program, and its exit code once it has ended |
 | `pane split` | pane | `--direction`, `--cwd`, `--label`, `--focus`, and a program after `--` |

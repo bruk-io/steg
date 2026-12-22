@@ -267,7 +267,7 @@ mod tests {
                 ("rows", json!(10)),
                 ("focus", json!(true)),
                 ("cwd", json!("/tmp")),
-                ("to", json!("work/2/logs")),
+                ("to", json!("work:2.logs")),
                 ("args", json!(["htop", "-d", "5"])),
             ],
         );

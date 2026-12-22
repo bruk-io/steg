@@ -38,7 +38,7 @@ mod testing;
 mod tree;
 mod wait;
 
-use events::{apply_event_locked, broadcast, emit_focus_event};
+use events::{apply_event_locked, broadcast, emit_focus_event, emit_setting_changed_event};
 use input::{apply_size_changed_locked, reapply_every_sized_tab};
 
 pub(crate) use attach::Attaching;
@@ -331,6 +331,7 @@ impl Runtime {
                 if matches!(response, Response::Ok(_)) {
                     reapply_every_sized_tab(state);
                     emit_focus_event(state, context, &resolved);
+                    emit_setting_changed_event(state, &resolved);
                 }
                 response
             }

@@ -1,0 +1,39 @@
+# `a-window-to-work-in` task 27's own fixture: exercises the `[[setup]]` mechanism itself -
+# two `pane.split` calls, chained through `"$last_pane"`, run against the server before the
+# scripted timeline (and the headless window) ever start. `main.rs`'s own pane-count
+# assertion, run immediately after the setup loop and before `pane.attach`, is what actually
+# proves these ran: a fresh session's one tab starts with one pane, and must have three once
+# both splits have run.
+#
+# The pane this tool attaches to and draws is still the tab's *first* leaf (R112's own
+# left-to-right order) - the pane named by `program` below, never one of the two split off
+# it - which is why `verify_pane_running_the_scenario`'s own check (unchanged by this task)
+# still finds the right program: splitting a pane keeps it in place and gives the new pane
+# the other side, confirmed directly against the real server while building this task.
+#
+# Every pane program here is fixed and explicit (R4), never `$SHELL`, and prints nothing
+# from its environment or working directory, the same convention `echoed-keys.toml`'s own
+# comment states.
+program = ["sh", "-c", "printf MAIN; exec sleep 1000"]
+
+# The first split: target `"$last_pane"` resolves to the tab's one original pane (nothing
+# has run yet), so this splits *that* pane, right, into a second one.
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf PANE-B; exec sleep 1000"]
+
+# The second split: target `"$last_pane"` now resolves to the pane the call above just made
+# (`main.rs`'s own loop updates it from that call's own reply) - proving the chain, not only
+# a single substitution: this splits *that* pane, not the original one again.
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "down"
+program = ["sh", "-c", "printf PANE-C; exec sleep 1000"]
+
+# One step is required (`Scenario::load` refuses a scenario naming none) - a quiet wait is
+# enough; this fixture's own point is the setup mechanism above, not the timeline.
+[[step]]
+wait_ms = 200

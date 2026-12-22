@@ -4,7 +4,7 @@
 //! as a method's own case.
 
 use clap::{Arg, ArgAction, Command};
-use steg_sdk::{Description, Method, Param, Role};
+use steg_sdk::{Description, Method, Param, Role, ValueKind};
 
 use super::values::value_parser_for;
 
@@ -129,20 +129,21 @@ fn verb_command(method: &Method) -> Command {
 /// `Role` says where the CLI puts a parameter (doc-2 sections 2, 4, 5
 /// and 9); this is the whole of that mapping.
 fn add_param(command: Command, param: &Param) -> Command {
+    let help = help_text(param);
     match param.role {
         Role::Target => command.arg(
             Arg::new(param.name.clone())
                 .value_name(param.name.to_uppercase())
                 .required(param.required)
                 .value_parser(value_parser_for(&param.value))
-                .help(param.summary.clone()),
+                .help(help),
         ),
         Role::Flag => command.arg(
             Arg::new(param.name.clone())
                 .long(param.flag())
                 .required(param.required)
                 .value_parser(value_parser_for(&param.value))
-                .help(param.summary.clone()),
+                .help(help),
         ),
         Role::Switch => add_switch(command, param),
         // "A program to run is given after `--`" (doc-2 section 9),
@@ -154,8 +155,30 @@ fn add_param(command: Command, param: &Param) -> Command {
                 .num_args(0..)
                 .last(true)
                 .value_parser(value_parser_for(&param.value))
-                .help(param.summary.clone()),
+                .help(help),
         ),
+    }
+}
+
+/// `names-for-panes-nobody-named` R9: every `ValueKind::Target` parameter's
+/// generated `--help` names the forms a target can take, appended to its
+/// own `summary` here, once, so every one of the roughly thirty call sites
+/// across the generated tree carries it with no change of its own -
+/// whether it is the main positional (`Role::Target`) or a target-shaped
+/// flag (`Role::Flag`, such as `pane move --to`). Keyed on `param.value`,
+/// not `param.role`: `setting.show`/`setting.set --value`/`api.show`/
+/// `api.call`'s own target-shaped parameter is `Role::Target` but declared
+/// `ValueKind::Text` (a method or a setting's own name is never resolved
+/// by this grammar), so it keeps its summary unchanged.
+fn help_text(param: &Param) -> String {
+    if param.value == ValueKind::Target {
+        format!(
+            "{} A target may be a full identifier, an `@`-marked and shortened one, a name, a \
+             position, or `steg://local/...`.",
+            param.summary
+        )
+    } else {
+        param.summary.clone()
     }
 }
 

@@ -71,12 +71,15 @@ public methods already do - confirmed against `boundaries.toml` by `just check`)
 same way `Tree::resolve_pane_path` already picks between the two (`path.contains('/')`, today's
 line 426) - rather than hand-rolling a second, independent splitter here. Whichever grammar
 matches, take the resulting pane part, strip one leading `@` if present (kind 1, marked or not
-- an exact id match needs no tree), and parse what is left as the raw hex id, exactly as today.
+- an exact id match needs no tree), and parse what is left as the raw hex id - but only when
+the part is certainly an identifier (Amended 2026-12-21, point 1): see below for exactly which
+parts that excludes, in both grammars alike.
 
-A bare name (kind 2) or a position (kind 3) genuinely cannot be resolved here: both need the
-tree to say what they mean, and the tree no longer has this pane to ask. This is a real,
-stated limitation, not something this task fixes - name it on the pull request, alongside the
-cases that now work (a full id, marked or not, in old or new grammar).
+A bare name (kind 2), a position (kind 3), or a short, unmarked, hex-looking part (Amended
+2026-12-21, point 3) genuinely cannot be resolved here: none can be told apart from each other
+without the tree, and the tree no longer has this pane to ask. This is a real, stated
+limitation, not something this task fixes - name it on the pull request, alongside the cases
+that now work (a marked id of any length, or an unmarked full id, in old or new grammar).
 
 **Then migrate the one fixture left slash-shaped for this reason:**
 `crates/server/tests/attach.rs`'s `new_pane_path` and the `tab_path_of` that consumes it move
@@ -108,6 +111,85 @@ changed behind a new, narrow kernel-boundary wrapper; one bug reproduced, fixed 
 negative-controlled; one test fixture migrated. No new type, no cross-crate design, no product
 decision left open (the name/position limitation is stated, not designed around).
 
+## Amended 2026-12-21 (orchestrator, before this task is built)
+
+**(1) The fallback's guard is narrower than "parse what is left as the raw hex id."** Review of
+pull request 240 found that an unmarked pane part which merely happened to parse as hex was
+accepted outright, with no check that it was actually marked or long enough to be a genuine
+identifier. `steg_kernel::Ids` (`crates/kernel/src/ids.rs`) mints every session, tab, pane and
+client id from one shared, sequential counter starting at 0 (`next_raw`), so a short hex-looking
+part such as `"c"` collides with a real, low-valued, currently-attached pane's raw id almost
+immediately in ordinary use - accepting it releases that unrelated pane's attachment instead of
+failing.
+
+Fix: once a pane part is in hand, from either grammar, yield a `PaneId` only when it is
+certainly an identifier - marked (the `@` just stripped; any length of hex after it, leading
+zeros optional, same as today - `FromStr`'s own parse already rejects anything non-hex or
+empty) or, unmarked, a full identifier by the kernel's own rule,
+`crate::label::looks_like_a_full_identifier` (eight or more hex digits) - the same test
+`target.rs`'s own R6 eligibility check and `label::validate` already use for this exact shape.
+Anything else, a short unmarked part included, yields nothing, without attempting the parse at
+all. Apply this once, after the pane part is taken from whichever grammar matched: the old
+form's own `rsplit('/')` last segment is covered exactly like the new form's, so this also
+closes the identical, pre-existing collision `rsplit('/')`-only code on `origin/main` already
+has today for a short unmarked trailing segment of a `/`-joined target - not only the new,
+cross-session shape this task's own diff widened.
+
+`looks_like_a_full_identifier` is `pub(crate)` in `crates/kernel/src/label.rs`, not reachable
+from the server crate as it stands. Give it a thin `pub` wrapper, the same way `target.rs::
+pane_part_new` already crosses this exact boundary - mirror that function's own doc comment
+(crossing the kernel/server boundary the way `Tree`'s own public resolvers do, rather than
+making the private rule itself part of the kernel's public surface) - re-exported from `lib.rs`
+beside it. The server calls the wrapper; it holds no copy of the rule.
+
+Checked: no test in `crates/server/tests` sends a short unmarked part to `pane.detach`'s
+fallback relying on it being accepted. Every target this directory builds for `pane.detach`
+(`attach.rs`, `pane_detach_new_grammar_target.rs`) is a real id the server itself returned, and
+every id's own `Display` (`crates/sdk/src/ids.rs::format_raw`, `{raw:08x}`) is always at least
+eight hex digits wide - a full identifier, never a short one. The only short literal targets in
+that directory (`"1"`, `"2"` and similar, in `runtime.rs`/`dispatch/pane.rs`) - themselves valid
+hex, so this is not a "positions never reach it" argument - are sent to `pane.show`,
+`pane.close` or `pane.focus`, never `pane.detach`; `parse_target_pane_id` is only ever reached
+from `connection.rs`'s own `"pane.detach"` arm, and only after `resolve_pane_target` has already
+failed, so none of those call sites can reach this fallback at all.
+
+**(2) Bug procedure, for two shapes, not one.** Per the testing skill's "Bugs" procedure
+(`.claude/skills/testing/SKILL.md`): reproduce as a failing test in a new file before changing
+any code, confirm it fails for the right reason, commit it alone, then fix without editing that
+test or any other existing one. Reproduce both shapes the review found, in one new file (not
+`pane_detach_new_grammar_target.rs`, the previous bug's own reproducing file, confirmed
+byte-identical and left alone; not `attach.rs`), committed together on their own commit:
+
+- The fully scoped case: a target naming a different, live session and tab, with a short
+  unmarked trailing pane part that collides with some other, unrelated live pane's raw id (the
+  review's own `othersession:othertab.c` shape) - wrongly detaches that unrelated pane.
+- The unscoped case: a bare short unmarked part naming nothing (no label, not all-digit) that
+  collides with a live pane's raw id the same way - wrongly detaches it.
+
+Fix `parse_target_pane_id` (and the old grammar's own one-line split, wherever the guard above
+actually lands) without editing either new test, `detaching_a_pane_that_already_closed_still_
+releases_the_stream`, or `pane_detach_new_grammar_target.rs`'s own test. Add tests proving the
+shapes that must keep working still do: a marked short id (`"@c"`) and an unmarked full id, in
+whichever grammar does not already cover each. Negative control as usual: both new reproducing
+tests fail against a scratch revert of the fix, then pass once the worktree is restored clean -
+both runs posted.
+
+**(3) The limitation now has a third member, with its cost.** "A bare name or a position cannot
+be resolved here" (above) gains a third case: a short, unmarked, hex-looking part, which used
+to resolve by coincidence and now correctly does not. Restate the limitation once, naming all
+three. Once unresolvable, the fallback yields `None`, the original tree error reaches the
+client, and this connection's own `pane_streams` entry for the already-closed pane is never
+removed - the same cost the bare-name/position cases already pay, not a new one. The review's
+own assessment, checked against the code: "memory-only and bounded by the connection's own
+lifetime (`forget_attachment` runs for every still-held entry, leaked or not, when the
+connection finally closes); stream numbers are never reused regardless" - confirmed by
+`ConnectionCleanup::drop` (`crates/server/src/connection.rs`), which sweeps every entry still in
+`pane_streams` unconditionally when the connection ends. Closing this properly means the
+connection remembering, per stream, the original target it was attached with (neither
+`pane_streams` nor `stream_panes` keeps anything but the resolved `PaneId` today), so a later
+detach never has to parse anything at all - a real design change, not this size-3 task's scope.
+Recorded here as a follow-up for the orchestrator, not built in this task.
+
 ## Standing limits
 
 - Do not launch the app, inject keyboard or mouse input, capture the screen or touch the
@@ -117,22 +199,35 @@ decision left open (the name/position limitation is stated, not designed around)
 
 ## Done when
 
-- The reproducing test (step 1 above) is committed on its own, and its failing run - before any
-  fix - is posted on the pull request, per the testing skill's "Recording the evidence".
-- `parse_target_pane_id` is fixed without editing that test or
-  `detaching_a_pane_that_already_closed_still_releases_the_stream`; both pass at the final
-  commit, posted on the pull request.
-- A negative control is posted at the final commit: the reproducing test fails against a scratch
-  edit that reverts the fix, then passes once the worktree is restored clean - both runs posted,
-  per the testing skill.
+- The two reproducing tests (Amended 2026-12-21, point 2: the fully scoped and the unscoped
+  short-unmarked-part shapes) are committed together, on their own, in one new test file, and
+  their failing runs - before any fix - are posted on the pull request, per the testing skill's
+  "Recording the evidence".
+- `parse_target_pane_id` is fixed without editing those two tests,
+  `detaching_a_pane_that_already_closed_still_releases_the_stream`, or
+  `pane_detach_new_grammar_target.rs`'s own test; all pass at the final commit, posted on the
+  pull request. Tests confirm a marked short id and an unmarked full id still release correctly
+  (Amended 2026-12-21, point 2).
+- A negative control is posted at the final commit: both new reproducing tests fail against a
+  scratch edit that reverts the fix, then pass once the worktree is restored clean - both runs
+  posted, per the testing skill.
+- The fallback yields a pane id only from a part that is certainly an identifier - marked, or
+  unmarked and a full identifier by the kernel's own rule, exposed by a thin `pub` wrapper the
+  same narrow way `pane_part_new` is, so the server holds no copy of the rule - applied
+  identically to both grammars' pane part, the old form's last segment included (Amended
+  2026-12-21, point 1); confirmed by reading the diff, not assumed. No existing test in
+  `crates/server/tests` relies on a short unmarked part being accepted (checked; same point).
 - `crates/kernel/src/target.rs::split_pane_new` has a `pub` wrapper the server calls;
   `parse_target_pane_id` calls it (new grammar) and the old form's own one-line split (old
   grammar) instead of hand-rolling a second splitter - confirmed by reading the diff, not
   assumed. `connection.rs`'s own `new_pane_path` test helper is untouched (named exception,
   above): it derives an id from a target this same test already built, not a second parse of
   anything a caller sent in.
-- The bare-name and position limitation is stated on the pull request, with the reason (no tree
-  to resolve either against, once the pane is already gone).
+- The bare-name, position, and short-unmarked-hex-looking-part limitation (Amended 2026-12-21,
+  point 3) is stated on the pull request, with the reason (no tree to resolve any of them
+  against, once the pane is already gone), the review's cost assessment for the leak the last
+  one now causes, and the per-stream-original-target follow-up recorded for the orchestrator,
+  not built here.
 - `crates/server/tests/attach.rs`'s `new_pane_path`/`tab_path_of` are migrated to `:`/`.`, and
   `detaching_a_pane_that_already_closed_still_releases_the_stream` still passes, unedited.
 - No image owed: nothing drawn changes.

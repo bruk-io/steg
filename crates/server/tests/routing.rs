@@ -466,7 +466,7 @@ fn tab_list_tab_show_and_pane_list_answer_over_a_real_socket() {
     let mut tab_show_params = Map::new();
     tab_show_params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let (_, response) =
         call_and_read_reply(&mut stream, &mut connection, "tab.show", tab_show_params);
@@ -480,7 +480,7 @@ fn tab_list_tab_show_and_pane_list_answer_over_a_real_socket() {
     let mut pane_list_params = Map::new();
     pane_list_params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let (_, response) =
         call_and_read_reply(&mut stream, &mut connection, "pane.list", pane_list_params);

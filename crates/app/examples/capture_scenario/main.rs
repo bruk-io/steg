@@ -184,75 +184,87 @@ fn main() {
         .expect("a fresh session has one tab")
         .to_string();
 
-    let tab_target = format!("{session_id}/{tab_id}");
+    let tab_target = format!("{session_id}:{tab_id}");
 
-    // `a-window-to-work-in` task 03's own addition (`scenario::SetupCall`'s own doc): every
+    // `a-window-to-work-in` task 27's own addition (`scenario::SetupCall`'s own doc): every
     // `[[setup]]` call the scenario names, in order, over this same control connection -
-    // before the window ever opens, so `AppWindow::new` (below) attaches to whatever shape
-    // these calls left the tab in, exactly as if a person had typed them at the command line
-    // first. A fresh scenario with no `[[setup]]` table (every one before this task) makes
-    // this loop a no-op, unchanged from before.
-    //
-    // Two substitutions, resolved fresh for each call (`main.rs`'s own, not `scenario::
-    // SetupCall`'s - a setup call for a method still on the *old* slash grammar, if one is
-    // ever added, would need a different substitution entirely, which is why this is
-    // spelled out here, at the one place that actually knows which methods this task's own
-    // scenario calls): `"$tab"` is this run's own tab, in the *new*, colon-separated
-    // `[session:]tab` grammar (`crates/kernel/src/target.rs::resolve_tab_path_new`'s own
-    // doc) - found empirically, not assumed, that `pane.split`/`pane.resize` refuse the old
-    // slash form `tab_target` already uses for `pane.list`/`tab.show`/`pane.attach` above
-    // (`Error::IncompleteTarget`, "needs session" - the new parser never splits on `/` at
-    // all, so the whole slash string reads as one opaque tab part with no `:` in it), and
-    // refuse no target at all just as loudly (this CLI-kind connection, `ClientKind::Cli`
-    // above, carries no context of its own to fall back on either way). `"$last_pane"` is
-    // the pane the most recent setup call resolved or created, in that same grammar's own
-    // `[session:][tab.]pane` form (`Tree::resolve_pane_path_new`'s own doc) - `pane.split`'s
-    // own target names the pane to split, never a bare tab (found the same way: "has no
-    // tab, and this connection has no tab context to fall back on" is `pane.split`'s own
-    // refusal of a tab-only target with no pane part at all), seeded from the tab's one
-    // pane before any split (an ordinary `pane.list`, the same old-grammar `tab_target` call
-    // `verify_pane_running_the_scenario` makes further down, just made once here, earlier,
-    // for this purpose) and updated from whichever pane id a `Returns::Identifier` call
-    // (`pane.split`'s own reply) hands back - exactly the chain this scenario's own comment
-    // describes: each split lands on the pane the previous one just made.
-    let tab_target_new_grammar = format!("{session_id}:{tab_id}");
-    let mut initial_pane_params = Map::new();
-    initial_pane_params.insert("target".to_string(), json!(tab_target));
+    // before `verify_pane_running_the_scenario`/the single `pane.attach` call that follows,
+    // and before the headless window (`HeadlessAppContext::open_window`, below) is ever
+    // created, so `AppWindow::new` attaches to whatever shape these calls left the tab in,
+    // exactly as if a person had typed them at the command line first. A fresh scenario with
+    // no `[[setup]]` table (every one before this task) makes this loop a no-op, unchanged
+    // from before this task.
+    let mut last_pane_params = Map::new();
+    last_pane_params.insert("target".to_string(), json!(tab_target));
     let initial_panes = ok_value(call(
         &mut stream,
         &mut connection,
         "pane.list",
-        initial_pane_params,
+        last_pane_params,
     ));
     let mut last_pane_id = initial_panes
         .as_array()
         .and_then(|panes| panes.first())
         .and_then(|pane| pane.get("id"))
         .and_then(Value::as_str)
-        .expect("a freshly created session's one tab has one pane")
+        .expect("a freshly created session's one tab has one pane, before any setup call has run")
         .to_string();
-    for setup_call in &scenario.setup {
+    for (index, setup_call) in scenario.setup.iter().enumerate() {
         let mut params = setup_call.params.clone();
         if let Some(Value::String(target)) = params.get_mut("target") {
-            *target = match target.as_str() {
-                "$tab" => tab_target_new_grammar.clone(),
-                "$last_pane" => format!("{tab_target_new_grammar}.{last_pane_id}"),
-                other => other.to_string(),
-            };
+            *target = substitute_target(target, &tab_target, &last_pane_id);
         }
-        let result = ok_value(call(
-            &mut stream,
-            &mut connection,
-            &setup_call.method,
-            params,
-        ));
-        // `pane.split`'s own reply, read directly (found while building this scenario, not
-        // assumed from `tab.new`'s own bare-string shape above): `Returns::Identifier`'s
-        // wire form for this method is `{"id": "<hex>"}`, an object, never a bare string.
+        let response = call(&mut stream, &mut connection, &setup_call.method, params);
+        let result = match response {
+            Response::Ok(value) => value,
+            // This task's own wrapper, not the bare `ok_value` every other call in this file
+            // still uses unchanged: `ok_value`'s own panic message names neither the method
+            // nor which call in the scenario's own order failed, which a scenario author
+            // chasing a refused `[[setup]]` call needs to find it quickly.
+            Response::Error(error) => panic!(
+                "scenario {name:?}: setup call {index} ({method:?}) was refused by the \
+                 server: {error:?}",
+                method = setup_call.method,
+            ),
+        };
+        // `pane.split`'s own reply, read directly (confirmed against the real server while
+        // building this task, never assumed): `Returns::Identifier`'s wire form for this
+        // method is `{"id": "<hex>"}`, an object, never a bare string.
         if let Some(new_pane_id) = result.get("id").and_then(Value::as_str) {
             last_pane_id = new_pane_id.to_string();
         }
     }
+
+    // Proves the setup loop above actually ran, in order, before the window or the first
+    // frame exist - not merely before the first *sampled* frame (`a-window-to-work-in`
+    // task 27's own "Execution tests owed"): every `[[setup]]` call in this tool's own
+    // fixtures is a `pane.split`, so the tab must now hold exactly one pane per setup call
+    // plus the one it started with. A scenario with no `[[setup]]` table (every one before
+    // this task) still runs this check, harmlessly - it asserts the tab's one original pane
+    // is still the only one, the same thing `verify_pane_running_the_scenario` below is
+    // about to read anyway.
+    let mut panes_after_setup_params = Map::new();
+    panes_after_setup_params.insert("target".to_string(), json!(tab_target));
+    let panes_after_setup = ok_value(call(
+        &mut stream,
+        &mut connection,
+        "pane.list",
+        panes_after_setup_params,
+    ));
+    let pane_count_after_setup = panes_after_setup
+        .as_array()
+        .expect("pane.list returns an array")
+        .len();
+    let expected_pane_count = 1 + scenario.setup.len();
+    assert_eq!(
+        pane_count_after_setup,
+        expected_pane_count,
+        "scenario {name:?}: expected {expected_pane_count} pane(s) after {} setup call(s) \
+         (the tab's one original pane plus one per setup call, each a `pane.split` in this \
+         tool's own fixtures) but the server reports {pane_count_after_setup} - the setup \
+         calls did not run as expected, before the window was ever created",
+        scenario.setup.len(),
+    );
 
     let pane_id = verify_pane_running_the_scenario(
         &mut stream,
@@ -260,7 +272,19 @@ fn main() {
         &tab_target,
         &scenario.program,
     );
-    let pane_target = format!("{tab_target}/{pane_id}");
+    // Left `/`-shaped deliberately, alongside `startup.rs`'s own
+    // `attach_target` (that file's own comment has the full reason):
+    // `AppWindow::new`, below, runs `startup::run` internally and builds
+    // its own `attach_target` independently of this variable, so
+    // migrating this one would not even remove the crash - it would
+    // only make this file's own exception less visible next to it. Built
+    // fresh from `session_id`/`tab_id`, not by appending to `tab_target`
+    // above (which is itself colon-joined, migrated): concatenating
+    // `/{pane_id}` onto a colon-joined string would mix separators into
+    // one string neither grammar accepts as the three-part path it
+    // means, found the same way the rest of this exception was - by
+    // running the real capture and reading what the server refused.
+    let pane_target = format!("{session_id}/{tab_id}/{pane_id}");
 
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane_target));
@@ -453,6 +477,25 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Substitutes a `[[setup]]` call's own `target` parameter, resolved fresh for each call
+/// (kept here, in `main.rs`, rather than on `scenario::SetupCall` itself - a setup call for
+/// a method still on the server's old, slash-separated target grammar, if one is ever added,
+/// would need a different substitution entirely, which is why this stays at the one place
+/// that actually knows which methods this task's own scenarios call): `"$tab"` is this run's
+/// own tab (`tab_target`, already the new, colon-separated grammar `pane.split`'s own target
+/// needs); `"$last_pane"` is the pane the most recent setup call resolved or created, or the
+/// tab's one original pane before any setup call has run (`last_pane_id`), in that same
+/// grammar's own `[session:]tab.pane` form. Any other string passes through unchanged - a
+/// setup call naming a real id directly, not a substitution, is not this function's concern
+/// to validate; the server is.
+fn substitute_target(target: &str, tab_target: &str, last_pane_id: &str) -> String {
+    match target {
+        "$tab" => tab_target.to_string(),
+        "$last_pane" => format!("{tab_target}.{last_pane_id}"),
+        other => other.to_string(),
+    }
+}
+
 fn ok_value(response: Response) -> Value {
     match response {
         Response::Ok(value) => value,
@@ -529,5 +572,40 @@ fn block_until<T>(
                 ) => {}
             Err(error) => panic!("reading from the server: {error}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::substitute_target;
+
+    /// `"$tab"` substitutes to this run's own tab target, not the pane one.
+    #[test]
+    fn dollar_tab_substitutes_to_the_tab_target() {
+        assert_eq!(
+            substitute_target("$tab", "session:tab", "pane"),
+            "session:tab"
+        );
+    }
+
+    /// The other half of the same pair (R6's own "a branch... has its own test"):
+    /// `"$last_pane"` substitutes to the tab target joined with the last pane's own id, not
+    /// the bare tab target `"$tab"` already proves above.
+    #[test]
+    fn dollar_last_pane_substitutes_to_the_tab_target_joined_with_the_last_pane_id() {
+        assert_eq!(
+            substitute_target("$last_pane", "session:tab", "pane"),
+            "session:tab.pane"
+        );
+    }
+
+    /// Any other string - a scenario naming a real id directly, not one of the two
+    /// substitution forms - passes through unchanged, not silently replaced.
+    #[test]
+    fn any_other_target_passes_through_unchanged() {
+        assert_eq!(
+            substitute_target("session:tab.some-real-pane-id", "session:tab", "pane"),
+            "session:tab.some-real-pane-id"
+        );
     }
 }

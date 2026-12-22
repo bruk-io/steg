@@ -44,8 +44,16 @@ pub(crate) fn eq_ignoring_case(a: &str, b: &str) -> bool {
 /// round) - no label or generated name can ever have this shape either,
 /// so a bare part shaped like one is never a name worth searching for,
 /// the same reasoning that already excludes an all-digit part.
+///
+/// `pub`, re-exported from the crate root (review of task 13,
+/// `names-for-panes-nobody-named`), the same narrow way
+/// [`crate::target::pane_part_new`] crosses the kernel/server boundary:
+/// `crates/server/src/connection.rs::parse_target_pane_id` needs this
+/// exact rule - an unmarked part short enough to fail it is never
+/// certainly an id, just a short hex-looking coincidence - and must call
+/// the kernel's own, rather than keep a second copy of R7's shape test.
 #[must_use]
-pub(crate) fn looks_like_a_full_identifier(s: &str) -> bool {
+pub fn looks_like_a_full_identifier(s: &str) -> bool {
     s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 

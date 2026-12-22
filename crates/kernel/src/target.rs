@@ -654,6 +654,20 @@ impl Tree {
             && !pane_part.chars().all(|c| c.is_ascii_digit())
             && !crate::label::looks_like_a_full_identifier(pane_part);
 
+        // R2 (a-marked-id-stays-within-its-own-prefix): a session part was given
+        // explicitly and the tab part was not - the caller's own context
+        // (`default_tab`) is never consulted; the named session itself is the
+        // whole of the scope.
+        if let Some(part) = session_part
+            && tab_part.is_none()
+        {
+            let session_id = self.resolve_session(part)?;
+            let session = self
+                .session(session_id)
+                .ok_or(Error::SessionNotFound(session_id))?;
+            return resolve_pane_within_session(session, pane_part);
+        }
+
         // Resolve as much of a scope as an explicit part, or the
         // connection's own context, actually gives - `None` below means
         // "nothing to scope with," not "refused"; an explicit part that
@@ -831,6 +845,25 @@ fn split_pane_new(part: &str) -> Result<(Option<&str>, Option<&str>, &str), Erro
     Ok((session, tab, pane))
 }
 
+/// [`split_pane_new`]'s own pane part, alone - the one piece of a new-
+/// grammar target `crates/server/src/connection.rs::parse_target_pane_id`
+/// needs (`names-for-panes-nobody-named` task 13): that fallback, used
+/// only once a pane has already closed and the tree can no longer
+/// resolve it, has no session or tab to look anything up against either
+/// way, so it has no use for the session/tab parts `split_pane_new`
+/// itself also splits out. A thin `pub` wrapper, crossing the
+/// kernel/server boundary the same way [`Tree`]'s own public resolver
+/// methods already do, rather than making the private splitter itself
+/// part of the kernel's public surface.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidTargetPath`] exactly when [`split_pane_new`]
+/// does, for the same reasons.
+pub fn pane_part_new(path: &str) -> Result<&str, Error> {
+    split_pane_new(path).map(|(_session, _tab, pane)| pane)
+}
+
 /// The refusal every sigil lookup (R3) gives on a parse failure or on no
 /// match: `NotFound`, never `InvalidTargetPath` (a bad hex string after
 /// `@`, or an id nothing on the server has, is "no such id," not
@@ -904,6 +937,71 @@ fn resolve_tab_within(session: &Session, part: &str) -> Result<TabId, Error> {
         return tab_by_id(session.tabs(), hex);
     }
     to_result(part, resolve_new(part, session.tabs(), Tab::id, Tab::label))
+}
+
+/// Resolves a pane part against one session's own tabs, flattened
+/// together - the session-only-prefix shape R2 adds
+/// (`a-marked-id-stays-within-its-own-prefix`): `session_part` was given
+/// explicitly and `tab_part` was not, so the caller's own context is
+/// never consulted and the named session itself is the whole of the
+/// scope. Checked in the same order every other pane part already is -
+/// identifier-shaped before the all-ASCII-digit position guard, so the
+/// two can never overlap (`names-for-panes-nobody-named.R2`'s own length
+/// guard, unchanged).
+///
+/// # Errors
+///
+/// Returns [`Error::TargetNotFound`] (empty candidates) if a sigil's hex
+/// does not parse, or names no pane of this session, or an unmarked
+/// identifier-shaped part names no pane of it, or no pane of it has the
+/// given name; [`Error::TargetAmbiguous`] if more than one pane of it
+/// shares the given name; or [`Error::IncompleteTarget`] (naming `"tab"`)
+/// if the part is a position - a session-only prefix never supplies the
+/// one tab a position needs to be counted within.
+fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, Error> {
+    let panes = || session.tabs().iter().flat_map(Tab::panes);
+
+    if let Some(hex) = part.strip_prefix('@') {
+        return pane_by_id(panes(), hex);
+    }
+
+    if crate::label::looks_like_a_full_identifier(part) {
+        return panes()
+            .find(|pane| pane.id().to_string() == part)
+            .map(Pane::id)
+            .ok_or_else(|| Error::TargetNotFound {
+                part: part.to_string(),
+                candidates: Vec::new(),
+            });
+    }
+
+    if part.len() < 8 && part.chars().all(|c| c.is_ascii_digit()) {
+        return Err(Error::IncompleteTarget {
+            part: part.to_string(),
+            needs: "tab",
+        });
+    }
+
+    let matches: Vec<&Pane> = panes()
+        .filter(|pane| crate::label::eq_ignoring_case(pane.name(), part))
+        .collect();
+    match matches.len() {
+        0 => Err(Error::TargetNotFound {
+            part: part.to_string(),
+            candidates: Vec::new(),
+        }),
+        1 => Ok(matches[0].id()),
+        _ => Err(Error::TargetAmbiguous {
+            part: part.to_string(),
+            candidates: matches
+                .iter()
+                .map(|pane| Candidate {
+                    id: pane.id().to_string(),
+                    label: Some(pane.name().to_string()),
+                })
+                .collect(),
+        }),
+    }
 }
 
 /// Builds [`Error::IncompleteTarget`] for [`Tree::resolve_pane_path_new`]'s
@@ -2378,5 +2476,212 @@ mod tests {
         assert!(crate::label::looks_like_a_full_identifier("deadbeef")); // 8
         assert!(crate::label::looks_like_a_full_identifier("deadbeef0")); // 9
         assert!(!crate::label::looks_like_a_full_identifier("0000000g")); // not hex
+    }
+
+    // --- R2 (a-marked-id-stays-within-its-own-prefix): a session-only
+    // prefix on a pane target never consults the caller's own context,
+    // for any kind of pane part it can hold -----------------------------
+
+    /// A session `work` with two tabs - `home` (its own first, default
+    /// tab, one plain pane) and `logs` (a second tab holding the pane
+    /// every test below tracks, called `target`, left unlabelled so
+    /// `Pane::name` is its own generated name) - beside a sibling session
+    /// `other`, with one tab of its own. Returns `(tree, work, home_tab,
+    /// logs_tab, target, other, other_tab)`.
+    fn tree_with_a_session_only_prefix_target() -> (
+        Tree,
+        steg_sdk::SessionId,
+        steg_sdk::TabId,
+        steg_sdk::TabId,
+        steg_sdk::PaneId,
+        steg_sdk::SessionId,
+        steg_sdk::TabId,
+    ) {
+        let mut tree = Tree::new();
+        let work = tree.new_session(Some("work".to_string())).unwrap();
+        let home_tab = tree.session(work).unwrap().tabs()[0].id();
+        let logs_tab = tree.new_tab(work, Some("logs".to_string())).unwrap();
+        let target = tree.session(work).unwrap().tab(logs_tab).unwrap().panes()[0].id();
+        let other = tree.new_session(Some("other".to_string())).unwrap();
+        let other_tab = tree.session(other).unwrap().tabs()[0].id();
+        (tree, work, home_tab, logs_tab, target, other, other_tab)
+    }
+
+    /// The four pane-part kinds a session-only prefix can carry - a
+    /// marked identifier, `target`'s own generated name, its full id
+    /// string unmarked, and a position - the same four kinds R2's own
+    /// table names, in order.
+    fn four_pane_part_kinds(
+        tree: &Tree,
+        work: steg_sdk::SessionId,
+        logs_tab: steg_sdk::TabId,
+        target: steg_sdk::PaneId,
+    ) -> [String; 4] {
+        let name = tree
+            .session(work)
+            .unwrap()
+            .tab(logs_tab)
+            .unwrap()
+            .pane(target)
+            .unwrap()
+            .name()
+            .to_string();
+        [
+            format!("@{:x}", target.into_raw()),
+            name,
+            target.to_string(),
+            "1".to_string(),
+        ]
+    }
+
+    /// Asserts all four pane-part kinds against `work:<part>`, under one
+    /// context shape: the first three `Found(target)`, the fourth
+    /// `Error::IncompleteTarget` naming `"tab"` - independently, per
+    /// kind, so one kind's failure does not hide another's.
+    fn assert_a_session_only_prefix_ignores_context(
+        tree: &Tree,
+        work: steg_sdk::SessionId,
+        logs_tab: steg_sdk::TabId,
+        target: steg_sdk::PaneId,
+        default_session: Option<steg_sdk::SessionId>,
+        default_tab: Option<steg_sdk::TabId>,
+    ) {
+        for part in four_pane_part_kinds(tree, work, logs_tab, target) {
+            let path = format!("work:{part}");
+            let result = tree.resolve_pane_path_new(&path, default_session, default_tab);
+            if part == "1" {
+                match result {
+                    Err(Error::IncompleteTarget { part: got, needs }) => {
+                        assert_eq!(got, part);
+                        assert_eq!(needs, "tab");
+                    }
+                    other => panic!(
+                        "expected IncompleteTarget naming \"tab\" for {path:?}, got {other:?}"
+                    ),
+                }
+            } else {
+                assert_eq!(result.unwrap(), target, "path {path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_only_prefix_ignores_context_when_the_context_tab_holds_the_pane() {
+        let (tree, work, _home_tab, logs_tab, target, _other, _other_tab) =
+            tree_with_a_session_only_prefix_target();
+        assert_a_session_only_prefix_ignores_context(
+            &tree,
+            work,
+            logs_tab,
+            target,
+            Some(work),
+            Some(logs_tab),
+        );
+    }
+
+    #[test]
+    fn a_session_only_prefix_ignores_context_when_the_context_tab_is_a_different_one() {
+        let (tree, work, home_tab, logs_tab, target, _other, _other_tab) =
+            tree_with_a_session_only_prefix_target();
+        assert_a_session_only_prefix_ignores_context(
+            &tree,
+            work,
+            logs_tab,
+            target,
+            Some(work),
+            Some(home_tab),
+        );
+    }
+
+    #[test]
+    fn a_session_only_prefix_ignores_context_when_the_context_tab_belongs_to_another_session() {
+        let (tree, work, _home_tab, logs_tab, target, other, other_tab) =
+            tree_with_a_session_only_prefix_target();
+        assert_a_session_only_prefix_ignores_context(
+            &tree,
+            work,
+            logs_tab,
+            target,
+            Some(other),
+            Some(other_tab),
+        );
+    }
+
+    #[test]
+    fn a_session_only_prefix_ignores_context_when_there_is_no_context_at_all() {
+        let (tree, work, _home_tab, logs_tab, target, _other, _other_tab) =
+            tree_with_a_session_only_prefix_target();
+        assert_a_session_only_prefix_ignores_context(&tree, work, logs_tab, target, None, None);
+    }
+
+    #[test]
+    fn a_session_only_prefix_name_and_identifier_searches_report_honest_not_found_and_ambiguous() {
+        let (mut tree, work, home_tab, logs_tab, target, _other, _other_tab) =
+            tree_with_a_session_only_prefix_target();
+
+        match tree.resolve_pane_path_new("work:nonsense", Some(work), Some(logs_tab)) {
+            Err(Error::TargetNotFound { part, candidates }) => {
+                assert_eq!(part, "nonsense");
+                assert_eq!(candidates, Vec::new());
+            }
+            other => panic!("expected TargetNotFound, got {other:?}"),
+        }
+
+        // Forced directly, bypassing both the mint and the label-collision
+        // check (neither of which `resolve_pane_within_session` itself
+        // enforces) - the same way
+        // `resolve_pane_by_name_anywhere_answers_ambiguous_if_the_
+        // uniqueness_guarantee_is_ever_broken` already forces its own
+        // collision, above.
+        let target_name = tree
+            .session(work)
+            .unwrap()
+            .tab(logs_tab)
+            .unwrap()
+            .pane(target)
+            .unwrap()
+            .name()
+            .to_string();
+        let home_pane = tree.session(work).unwrap().tab(home_tab).unwrap().panes()[0].id();
+        tree.session_mut(work)
+            .unwrap()
+            .tab_mut(home_tab)
+            .unwrap()
+            .pane_mut(home_pane)
+            .unwrap()
+            .set_generated_name(target_name.clone());
+
+        let ambiguous_target = format!("work:{target_name}");
+        match tree.resolve_pane_path_new(&ambiguous_target, Some(work), Some(logs_tab)) {
+            Err(Error::TargetAmbiguous { part, candidates }) => {
+                assert_eq!(part, target_name);
+                assert_eq!(candidates.len(), 2);
+            }
+            other => panic!("expected TargetAmbiguous, got {other:?}"),
+        }
+
+        // "0000000a" (raw 10): identifier-shaped, and named by nothing -
+        // the fixture above mints only raw ids 0 through 7.
+        match tree.resolve_pane_path_new("work:0000000a", Some(work), Some(logs_tab)) {
+            Err(Error::TargetNotFound { part, candidates }) => {
+                assert_eq!(part, "0000000a");
+                assert_eq!(candidates, Vec::new());
+            }
+            other => panic!("expected TargetNotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_only_prefix_with_an_empty_leading_tab_separator_reads_the_same_as_no_separator() {
+        let (tree, work, _home_tab, logs_tab, _target, _other, _other_tab) =
+            tree_with_a_session_only_prefix_target();
+
+        match tree.resolve_pane_path_new("work:.1", Some(work), Some(logs_tab)) {
+            Err(Error::IncompleteTarget { part, needs }) => {
+                assert_eq!(part, "1");
+                assert_eq!(needs, "tab");
+            }
+            other => panic!("expected IncompleteTarget naming \"tab\", got {other:?}"),
+        }
     }
 }

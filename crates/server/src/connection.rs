@@ -552,20 +552,67 @@ struct ConnectionState<'a> {
 }
 
 /// `request`'s own `target`, as a bare `PaneId` (or `context.default_pane`
-/// when it gave none) - parsed directly from the last path segment, never
-/// through the kernel's tree (TASK-1.47 review's own nit): a pane that
-/// has already closed is gone from the tree by the time `pane.detach`
-/// runs, but the exact `PaneId` it closed under never changes, and this
-/// connection's own `pane_streams` is keyed by that same id regardless of
-/// whether the tree still agrees the pane exists. `None` on anything that
-/// does not parse as a bare id at all (a malformed target, or one naming
-/// a session/tab with no trailing pane) - the caller only treats this as
-/// a match if the id it finds is also one `pane_streams` already holds,
-/// so a target that happens to parse but names something unrelated is
-/// never silently accepted here.
+/// when it gave none) - parsed directly from the target's own pane
+/// segment, never through the kernel's tree (TASK-1.47 review's own nit):
+/// a pane that has already closed is gone from the tree by the time
+/// `pane.detach` runs, but the exact `PaneId` it closed under never
+/// changes, and this connection's own `pane_streams` is keyed by that
+/// same id regardless of whether the tree still agrees the pane exists.
+///
+/// Picks between the two grammars the same way [`steg_kernel::Tree`]'s
+/// own `resolve_pane_path` does - `target.contains('/')` - rather than
+/// hand-rolling a second splitter here: the old grammar's own one-line
+/// split for a `/`-joined target, or [`steg_kernel::pane_part_new`] for
+/// a `:`/`.`-joined one (`names-for-panes-nobody-named` task 13, fixing
+/// the gap task 06's own migration found - the old split found nothing
+/// at all on a target with no `/` in it, so this fallback never actually
+/// worked for any new-grammar target: an unmarked chain, a marked id, or
+/// a bare name). Either way, one leading `@` is stripped from the
+/// resulting pane part if present.
+///
+/// The stripped `@` itself, or [`steg_kernel::looks_like_a_full_identifier`]
+/// on what is left otherwise, gates the final parse (review of task 13):
+/// ids all come from one small, shared, sequential counter, so an
+/// unmarked part short enough to fail that check is never *certainly* an
+/// id - it is a coincidence away from colliding with some other, real
+/// pane's own raw id, in either grammar, scoped or not (the review's own
+/// finding: a fully scoped target naming a different session and tab,
+/// ending in such a part, wrongly released an unrelated live pane this
+/// connection held, because the part alone still happened to parse as
+/// that pane's own raw hex id). A *marked* short part needs no such
+/// gate: nothing else could coincidentally be `@` followed by this
+/// exact pane's own digits, short or not, which is why only the bare
+/// case is gated here. This is the same shape the length check already
+/// guards elsewhere ([`steg_kernel::Tree::resolve_pane_path_new`]'s own
+/// kind-1 match compares against the full, zero-padded id string, so it
+/// can never be fooled by a short prefix the way a raw numeric parse
+/// can) - applied here because this fallback, unlike the tree, never
+/// compares against a real pane's own full id string at all, only
+/// parses the text on its own.
+///
+/// A bare name or a position genuinely cannot be resolved here - both
+/// need the tree to say what they mean, and the tree no longer has this
+/// pane to ask. `None` on anything that does not resolve to a bare id
+/// this way (a malformed target, a name, a position, a short unmarked
+/// coincidence, or one naming a session/tab with no trailing pane) - the
+/// caller only treats this as a match if the id it finds is also one
+/// `pane_streams` already holds, so a target that happens to parse but
+/// names something unrelated is never silently accepted here.
 fn parse_target_pane_id(context: &Context, request: &Request) -> Option<PaneId> {
     match param_str(request, "target") {
-        Some(target) => target.rsplit('/').next()?.parse().ok(),
+        Some(target) => {
+            let pane_part = if target.contains('/') {
+                target.rsplit('/').next()?
+            } else {
+                steg_kernel::pane_part_new(target).ok()?
+            };
+            let marked = pane_part.starts_with('@');
+            let bare = pane_part.strip_prefix('@').unwrap_or(pane_part);
+            if !marked && !steg_kernel::looks_like_a_full_identifier(bare) {
+                return None;
+            }
+            bare.parse().ok()
+        }
         None => context.default_pane,
     }
 }
@@ -1121,7 +1168,7 @@ mod tests {
             context,
             &Request {
                 method: "pane.list".to_string(),
-                params: serde_json::json!({"target": format!("{session_id}/{tab_id}")})
+                params: serde_json::json!({"target": format!("{session_id}:{tab_id}")})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -1135,7 +1182,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        format!("{session_id}/{tab_id}/{pane_id}")
+        format!("{session_id}:{tab_id}.{pane_id}")
     }
 
     /// Bounded, polling the one fact that is true exactly once the
@@ -1678,7 +1725,7 @@ mod tests {
         let description = steg_sdk::description();
         let context = Context::none();
         let path = new_pane_path(&runtime, &description, &context);
-        let pane: steg_sdk::PaneId = path.rsplit('/').next().unwrap().parse().unwrap();
+        let pane: steg_sdk::PaneId = path.rsplit('.').next().unwrap().parse().unwrap();
 
         let (client_writer, _server_reader) = UnixStream::pair().unwrap();
         let outbound = Arc::new(Outbound::new());

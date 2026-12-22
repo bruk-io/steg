@@ -235,7 +235,7 @@ fn new_pane_running(
     let mut params = Map::new();
     params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call_and_read_reply(stream, connection, "pane.list", params);
     let Response::Ok(panes) = response else {
@@ -250,7 +250,7 @@ fn new_pane_running(
         .and_then(Value::as_str)
         .expect("each pane record has an id");
 
-    format!("{session_id}/{tab_id}/{pane_id}")
+    format!("{session_id}:{tab_id}.{pane_id}")
 }
 
 /// Calls `pane.attach`, decodes the reply as `PaneAttached`, and opens
@@ -270,13 +270,13 @@ fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> P
 }
 
 /// The tab a `new_pane_running`/`attach` pane path names, as its own
-/// target string (`session/tab`, the pane's own last segment dropped) -
+/// target string (`session:tab`, the pane's own last segment dropped) -
 /// `tab.declare-size`'s own target - the same shape `attach.rs`'s own
 /// `tab_path_of` already has.
 fn tab_path_of(pane_path: &str) -> String {
     let (tab_path, _pane) = pane_path
-        .rsplit_once('/')
-        .expect("a pane path is always session/tab/pane");
+        .rsplit_once('.')
+        .expect("a pane path is always session:tab.pane");
     tab_path.to_string()
 }
 

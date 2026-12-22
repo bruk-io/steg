@@ -238,7 +238,7 @@ fn new_pane_running(
     let mut params = Map::new();
     params.insert(
         "target".to_string(),
-        json!(format!("{session_id}/{tab_id}")),
+        json!(format!("{session_id}:{tab_id}")),
     );
     let response = call_and_read_reply(stream, connection, "pane.list", params);
     let Response::Ok(panes) = response else {
@@ -256,7 +256,24 @@ fn new_pane_running(
     // A bare pane id needs this connection's own session/tab context to
     // resolve too, same reasoning as the tab id above - the full path is
     // what this file's own `attach`/`detach` targets with.
-    format!("{session_id}/{tab_id}/{pane_id}")
+    //
+    // Migrated to `:`/`.` here (names-for-panes-nobody-named task 13,
+    // 2026-12-21), now safe: task 06's own migration left this one
+    // producer `/`-shaped because this exact string also reaches
+    // `pane.detach` after the pane has already closed
+    // (`detaching_a_pane_that_already_closed_still_releases_the_stream`,
+    // below), which falls back to `crates/server/src/connection.rs::
+    // parse_target_pane_id` once the tree no longer has the pane to
+    // resolve normally - that function used to only read the last
+    // `/`-separated segment (a task 05 gap, found by task 06, fixed by
+    // task 13: see that task's own pull request), so a `:`/`.`-joined
+    // target would have made that fallback misread the whole string as
+    // one opaque segment and fail to parse as a bare id. Now that the
+    // fallback reads the new grammar too, this producer takes the same
+    // mechanical edit every other site in this file already has.
+    // `tab_path_of`, further below in this file, moves the same way: it
+    // only ever consumes this function's own return value.
+    format!("{session_id}:{tab_id}.{pane_id}")
 }
 
 /// Calls `pane.attach`, decodes the reply as `PaneAttached`, and opens the
@@ -329,13 +346,13 @@ fn detach(
 }
 
 /// The tab a `new_pane_running`/`attach` pane path names, as its own
-/// target string (`session/tab`, the pane's own last segment dropped) -
+/// target string (`session:tab`, the pane's own last segment dropped) -
 /// `tab.declare-size`'s own target (TASK-1.114: a client declares a
 /// *tab's* size, which `Layout::leaf_sizes` splits across its panes).
 fn tab_path_of(pane_path: &str) -> String {
     let (tab_path, _pane) = pane_path
-        .rsplit_once('/')
-        .expect("a pane path is always session/tab/pane");
+        .rsplit_once('.')
+        .expect("a pane path is always session:tab.pane");
     tab_path.to_string()
 }
 

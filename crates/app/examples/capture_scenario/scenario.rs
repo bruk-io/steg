@@ -298,14 +298,14 @@ struct RawSetupCall {
 }
 
 /// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`), `key = "..."`
-/// with `expect_tab = { panes = N, current = N }`, `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`
-/// (optionally with `report = true`), `pane_input = "..."`, `mouse = "down"`/`"up"`/
-/// `"move"` with `column`/`row` and optionally `button`/`shift`/`confirm`, `call = "..."`
-/// with an optional `[step.params]` table (`a-window-to-work-in` task 09's own addition), or
-/// `expect_pane_count = N` (that same task's own second addition) - exactly one of the eleven,
-/// never more than one and never none - `untagged` picks the matching shape by which field is
-/// present, so a scenario author's mistake (two, or neither) is a parse error naming the step,
-/// not a silently wrong one.
+/// with `expect_tab = { panes = N, current = N }`, `wait_ms = ...`, `text = "..."`, `focus =
+/// true`/`focus = false`, `scroll = N` (optionally with `report = true`), `pane_input = "..."`,
+/// `mouse = "down"`/`"up"`/`"move"` with `column`/`row` and optionally
+/// `button`/`shift`/`confirm`, `call = "..."` with an optional `[step.params]` table
+/// (`a-window-to-work-in` task 09's own addition), or `expect_pane_count = N` (that same task's
+/// own second addition) - exactly one of the eleven, never more than one and never none -
+/// `untagged` picks the matching shape by which field is present, so a scenario author's
+/// mistake (two, or neither) is a parse error naming the step, not a silently wrong one.
 ///
 /// `deny_unknown_fields` on the enum itself (task 09's own addition, confirmed directly
 /// against this crate's own `toml`/`serde` versions before relying on it, not assumed from

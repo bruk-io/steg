@@ -350,25 +350,26 @@ impl Phase {
         }
     }
 
-    /// A mouse button going down anywhere in the window. `a-window-to-work-in` task 06 (R7):
-    /// hit-tests `event.position` against *every* pane's own rectangle
-    /// (`layout::pane_rectangles`, recomputed fresh against `Attachment::layout`/`content` - never `AttachedState::last_bounds`, which
-    /// is the *content-padded* rectangle `terminal_element`'s own canvas closure stores,
-    /// not the gap-separated outer one R7 means by "a pane's own rectangle"; composing the
-    /// gap at the window's own edge and every split boundary is `pane_rectangles`'s own
-    /// job already, confirmed directly: a point in the gap or the window's own padding
-    /// falls inside no rectangle, so `pane_at_point` answering `None` there needs nothing
-    /// further from this method). `mouse::mouse_down_outcome` then decides, against
-    /// `current_pane_for_display`'s own belief (never `Attachment::current_pane` raw, so a
-    /// second click on a pane whose own `pane.focus` is still outstanding is itself
-    /// ordinary): a hit on a different pane sends `pane.focus` through the general call
-    /// path (task 29) and is swallowed entirely - no mouse report, no selection, no
-    /// `pointer_capture` press, for either pane - task.md's own "two distinct results of
-    /// one call, never both for one mouse-down"; a hit on the already-current pane is
-    /// exactly today's own handling, unchanged, now keyed to that pane's own state instead
-    /// of `current_pane_and_writer_mut`'s own stale-during-the-gap resolution. A hit on a
-    /// pane that has already ended changes nothing either way - never expected to be
-    /// clicked, but never assumed away - except that a left press clears its selection.
+    /// A mouse button going down anywhere in the window. `a-window-to-work-in` task 06
+    /// (R7): hit-tests `event.position` against *every* pane's own rectangle
+    /// (`layout::pane_rectangles`, recomputed fresh against `Attachment::layout`/`content`,
+    /// never `AttachedState::last_bounds`, which is the *content-padded* rectangle
+    /// `terminal_element`'s own canvas closure stores, not the gap-separated outer one R7
+    /// means by "a pane's own rectangle"; composing the gap at the window's own edge and
+    /// every split boundary is `pane_rectangles`'s own job already, confirmed directly: a
+    /// point in the gap or the window's own padding falls inside no rectangle, so
+    /// `pane_at_point` answering `None` there needs nothing further from this method).
+    /// `mouse::mouse_down_outcome` then decides, against `current_pane_for_display`'s own
+    /// belief (never `Attachment::current_pane` raw, so a second click on a pane whose own
+    /// `pane.focus` is still outstanding is itself ordinary): a hit on a different pane
+    /// sends `pane.focus` through the general call path (task 29) and is swallowed entirely:
+    /// no mouse report, no selection, no `pointer_capture` press, for either pane,
+    /// task.md's own "two distinct results of one call, never both for one mouse-down"; a
+    /// hit on the already-current pane is exactly today's own handling, unchanged, now
+    /// keyed to that pane's own state instead of `current_pane_and_writer_mut`'s own
+    /// stale-during-the-gap resolution. A hit on a pane that has already ended changes
+    /// nothing either way - never expected to be clicked, but never assumed away - except
+    /// that a left press clears its selection.
     fn press(&mut self, event: &MouseDownEvent) -> Pressed {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
@@ -2069,8 +2070,7 @@ impl AppWindow {
     /// captured, and would have gone stale after one repaint regardless. Dropped outright,
     /// not fixed - gpui gives no way to capture a *different* element's hitbox than the
     /// one inserted in the same prepaint, so there was no correct id for this call to
-    /// capture with).
-    /// The press itself, and which pane it is for, is [`Phase::press`].
+    /// capture with). The press itself, and which pane it is for, is [`Phase::press`].
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,

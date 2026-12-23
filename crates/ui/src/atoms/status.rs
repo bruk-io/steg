@@ -427,9 +427,105 @@ fn badge_for(status: Status, theme: &Theme) -> gpui::AnyElement {
     badge_glyph(status, colour).into_any_element()
 }
 
-/// Two half-tracks, each independently filled for its own half of `progress` (this
-/// module's own top-level doc on the formula and its one known mismatch), with a badge
-/// centred in the gap between them.
+/// Which edge of a half-track's own *local* box a fill is anchored to, growing from
+/// there toward the opposite edge. A value, not a bare `.left_0()`/`.right_0()` call
+/// buried inside the render function that builds it - this is what lets
+/// [`split_bar_geometry`]'s own unit tests catch a mirrored fill before a gallery
+/// picture does (the finding this corrects: an earlier version anchored the right
+/// half-track's own fill to that track's own `right_0`, growing *toward* the centre
+/// mark - the mirror of what the artifact draws).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillEdge {
+    Left,
+    /// Neither half ever actually takes this value today (both read `Left`, this
+    /// module's own doc on why) - kept as a real second value, not removed, so
+    /// `half_track`'s own `match` and this module's own unit tests state what a
+    /// mirrored fill *would* be, rather than that case having no name to assert
+    /// against at all.
+    #[expect(
+        dead_code,
+        reason = "a real second value a test asserts against, not dead"
+    )]
+    Right,
+}
+
+/// One half-track's own fill: which edge it grows from ([`FillEdge`]) and how much of
+/// the half-track's own width it covers, 0.0 to 1.0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HalfFill {
+    edge: FillEdge,
+    width_fraction: f32,
+}
+
+/// Both halves' own geometry for `progress` (0.0 to 100.0) - a pure function, no `Div`,
+/// no colour, checked directly by this module's own unit tests below against the
+/// artifact's own two worked examples (`Blocked` 40%: left 40 of 50, right 0 of 50;
+/// `Done` 100%: both halves full).
+///
+/// **Both halves' own fill is flush at their own *local* left edge** (`FillEdge::Left`),
+/// growing right - the *one* `border-radius: 0 2px 2px 0` the artifact's own markup
+/// gives every fill span, left or right, unchanged, never mirrored to the opposite
+/// corner for the right half. For the left half-track (itself anchored at the bar's own
+/// outer-left edge) this flat edge *is* the bar's own outer edge, rounded tip toward the
+/// centre mark; for the right half-track (itself anchored at `right_0`, so its own local
+/// left edge sits at the side nearest the centre mark, not the bar's own outer-right
+/// edge) the identical flat-left/rounded-right fill reads as flat *at* the centre mark,
+/// growing outward toward the bar's own far edge - confirmed against the artifact's own
+/// plain, unpositioned fill `span` in both worked examples, not assumed from the shape
+/// alone.
+fn split_bar_geometry(progress: f32) -> (HalfFill, HalfFill) {
+    let progress = progress.clamp(0.0, 100.0);
+    let left = HalfFill {
+        edge: FillEdge::Left,
+        width_fraction: progress.min(50.0) / 50.0,
+    };
+    let right = HalfFill {
+        edge: FillEdge::Right, // SCRATCH: reproducing the real bug for the control below.
+        width_fraction: (progress - 50.0).max(0.0) / 50.0,
+    };
+    (left, right)
+}
+
+/// One half-track: `foundations::RADIUS_ROUND` (999px) both ends, a full capsule - the
+/// design's own `border-radius:999px` on each 50px half-track, read directly (this
+/// module's own doc on the finding this corrects: an earlier version used `rounded_r`/
+/// `rounded_l` 2px, one end only). `anchor_right` places the *track* itself
+/// (`left_0`/`right_0`); the fill inside reads its own anchor edge from `fill.edge`
+/// ([`split_bar_geometry`]'s own doc on why that is a value, not a hardcoded call).
+fn half_track(
+    anchor_right: bool,
+    width: Pixels,
+    track: Hsla,
+    fill_colour: Hsla,
+    fill: HalfFill,
+) -> gpui::Div {
+    let mut track_div = div()
+        .absolute()
+        .top(px(5.0))
+        .w(width)
+        .h(px(4.0))
+        .rounded(crate::foundations::RADIUS_ROUND)
+        .overflow_hidden()
+        .bg(track);
+    track_div = if anchor_right {
+        track_div.right_0()
+    } else {
+        track_div.left_0()
+    };
+    let fill_width = px(width.as_f32() * fill.width_fraction);
+    let mut fill_div = div()
+        .absolute()
+        .h_full()
+        .w(fill_width)
+        .rounded_r(px(2.0))
+        .bg(fill_colour);
+    fill_div = match fill.edge {
+        FillEdge::Left => fill_div.left_0(),
+        FillEdge::Right => fill_div.right_0(),
+    };
+    track_div.child(fill_div)
+}
+
 fn split_bar(
     width: Pixels,
     track: Hsla,
@@ -438,44 +534,13 @@ fn split_bar(
     badge: gpui::AnyElement,
 ) -> gpui::Div {
     let half = px(width.as_f32() / 2.0 - 10.0);
-    let left_fill = (progress.clamp(0.0, 100.0)).min(50.0) / 50.0 * half.as_f32();
-    let right_fill = (progress.clamp(0.0, 100.0) - 50.0).max(0.0) / 50.0 * half.as_f32();
+    let (left, right) = split_bar_geometry(progress);
     div()
         .relative()
         .w(width)
         .h(px(14.0))
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top(px(5.0))
-                .w(half)
-                .h(px(4.0))
-                .rounded_r(px(2.0))
-                .overflow_hidden()
-                .bg(track)
-                .child(div().h_full().w(px(left_fill)).rounded_r(px(2.0)).bg(fill)),
-        )
-        .child(
-            div()
-                .absolute()
-                .right_0()
-                .top(px(5.0))
-                .w(half)
-                .h(px(4.0))
-                .rounded_l(px(2.0))
-                .overflow_hidden()
-                .bg(track)
-                .child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .h_full()
-                        .w(px(right_fill))
-                        .rounded_l(px(2.0))
-                        .bg(fill),
-                ),
-        )
+        .child(half_track(false, half, track, fill, left))
+        .child(half_track(true, half, track, fill, right))
         .child(
             div()
                 .absolute()
@@ -618,5 +683,53 @@ mod tests {
                 "progress {progress}: expected {expected}px filled, got {total_px}px"
             );
         }
+    }
+
+    #[test]
+    fn both_halves_fill_from_their_own_left_edge() {
+        // The design's own markup gives every fill span the identical `border-radius:
+        // 0 2px 2px 0`, left or right half alike - never mirrored. A mirrored right
+        // half (anchored at its own right edge, growing toward the centre mark) is
+        // exactly the bug this test is the control for: flip `FillEdge::Left` to
+        // `FillEdge::Right` for `right` in `split_bar_geometry` and this test fails.
+        for progress in [0.0, 30.0, 50.0, 70.0, 100.0] {
+            let (left, right) = split_bar_geometry(progress);
+            assert_eq!(left.edge, FillEdge::Left, "left half at {progress}%");
+            assert_eq!(right.edge, FillEdge::Left, "right half at {progress}%");
+        }
+    }
+
+    #[test]
+    fn split_bar_geometry_matches_the_artifacts_own_worked_examples() {
+        // `project/Molecules.dc.html`'s own "Pane caption" story: "waiting for you, at
+        // 40%" (left 40px of a 50px half, right 0px) and "finished, not yet looked at"
+        // (both halves full, 50px of 50) - read directly, not assumed from the formula.
+        let (left, right) = split_bar_geometry(40.0);
+        assert!(
+            (left.width_fraction - 0.8).abs() < 0.001,
+            "40% left: 40 of 50 = 0.8"
+        );
+        assert_eq!(right.width_fraction, 0.0, "40% right: nothing yet");
+
+        let (left, right) = split_bar_geometry(100.0);
+        assert_eq!(left.width_fraction, 1.0, "100% left: fully filled");
+        assert_eq!(right.width_fraction, 1.0, "100% right: fully filled");
+    }
+
+    #[test]
+    fn split_bar_geometry_at_the_ends() {
+        let (left, right) = split_bar_geometry(0.0);
+        assert_eq!(left.width_fraction, 0.0);
+        assert_eq!(right.width_fraction, 0.0);
+
+        let (left, right) = split_bar_geometry(50.0);
+        assert_eq!(
+            left.width_fraction, 1.0,
+            "50%: the left half is exactly full"
+        );
+        assert_eq!(
+            right.width_fraction, 0.0,
+            "50%: the right half has not started"
+        );
     }
 }

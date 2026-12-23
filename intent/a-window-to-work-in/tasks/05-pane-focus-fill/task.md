@@ -13,6 +13,16 @@ Plan step 5. **Before writing any `terminal_element.rs` code, check whether `the
 
 Add a helper, `current_pane_for_display(tab: &steg_sdk::TabTree) -> steg_sdk::PaneId`, reading `TabTree.current_pane` directly - the provisional form of "which pane is current"; task 06 upgrades this same helper, it is not rebuilt there.
 
+**Corrected 2026-12-22, by the orchestrator standing in for the owner, from a pre-check task 11's
+own builder ran:** built instead as `fn current_pane_for_display(attachment: &Attachment) ->
+steg_sdk::PaneId { attachment.current_pane }` - no `TabTree` is kept anywhere in `window.rs`, at
+construction or later; `Attachment::current_pane` (already built by task 03) is what this helper
+reads, and what task 11's own reconciliation keeps fresh once it exists. Confirmed by reading
+`crates/app/src/window.rs` as this task actually built it, not assumed. The helper's own doc
+comment still names it "the one place to change" for whoever upgrades it next (now task 06,
+amended 2026-12-22 to follow task 11 rather than precede it) - that part is unaffected by this
+correction.
+
 In `crates/app/src/terminal_element.rs`: the terminal element's own wrapper, `div().size_full().bg(theme.bg)` (`:179`), becomes `.bg(if pane_focused { theme.bg } else { theme.bg_inactive })`. Confirm directly in `crates/ui/src/foundations/generated.rs` that both fields are already generated and numerically identical to `surface_raised`/`surface_pane` respectively, and that `bg_inactive` is read nowhere in the app today (it should not appear in a `grep` of `crates/app/src` before this change). `pane_focused`, for each drawn pane, becomes `pane_id == current_pane_for_display(&tab)` wherever it is passed into `cursor_paint_plan` (via `paint_cursor`'s own call, near `:1130-1132`) - no longer hardcoded `true`. Do not touch `cursor_paint_plan`'s own gate logic; this task changes only the *value* fed into its existing `pane_focused` parameter.
 
 ## Design artifact

@@ -128,12 +128,16 @@ This step's own pull request carries two stills: one showing the focus mark (Ste
 
 Proof: a window-less unit test of `pane_at_point` over a small set of rectangles, including the gap and the window's own padding (returns `None`); a window-less unit test asserting a click's own `Focus` outcome never also produces mouse-report bytes for the clicked pane, even when that pane has mouse reporting on; a capture-scenario clicking a second, unfocused, mouse-reporting pane and asserting no report bytes reach it for that click; the two stills above. `just test -p steg-app`.
 
+**Regrouped 2026-12-23:** the click half of this step is built (task 06, pull request 273). The wheel half is Step 18.
+
 ### Step 7: Keys reach only the pane the app itself most recently asked to focus
 - delivers: R8
 
 Builds directly on Step 6's own unanswered-focus-request field - the smallest step in this plan, since the field and its upgrade to `current_pane_for_display` already exist. `on_key_down` resolves bytes against whichever pane that helper names, read fresh on every keystroke, never a value cached at the start of the frame. The field is cleared the moment its own `pane.focus` reply arrives (Step 8's reconciliation also clears it, for any other reason a reconciliation runs, since by then the `TabTree` it would fall back to is current again) - stated fully here, built completely once Step 8 exists; until Step 8 lands, the only way the field is ever cleared is its own reply, which is enough to prove this step's own race-freedom on its own.
 
 Proof: a window-less unit test dispatching a click event immediately followed by a key event, with no simulated server round trip between them, asserting the key's own bytes go to the newly-clicked pane's writer, never the one focused before the click; a capture-scenario `key` step immediately after a `mouse` step with no `wait_ms` between them, confirmed by the newly-focused pane's own program echoing the key. `just test -p steg-app`.
+
+**Regrouped 2026-12-23:** the routing itself was built with the click (pull request 273). What is left is its proof, which Step 11 carries.
 
 ### Step 8: The headless capture tool gains a step that runs a server-side mutation mid-scenario
 - delivers: R11
@@ -159,7 +163,15 @@ This step's own pull request carries two stills, using Step 8's own new capabili
 
 Proof: a window-less unit test asserting `current_pane_for_display`'s full form (Step 6's upgrade) is cleared on a reconciliation run for any reason, not only its own reply; a capture-scenario using Step 8's own step kind to split or close a pane partway through the timeline, with the two stills above; `just test -p steg-app -p steg-sdk`.
 
+**Regrouped 2026-12-23:** splits, closes and focus changes within the shown tab are built (task 11). Following the session's current tab, and the stills for both, are Step 12.
+
 ## The first slice ends here (R1-R11). What follows is independently plannable, per requirement, around the dependencies each step states.
+
+### How the rest is cut: one step is one thing a person can do
+
+**Regrouped 2026-12-23, on the owner's instruction: "we need tasks to be grouped by end to end functionality."** The steps that followed used to be cut by layer (draw the tab bar, click a tab, a key for a tab), so several had to land before anything could be used. Each step from here is one thing a person can do in the window that the command line can already do, with its component, its request, its key and its proof together, and one task. They are built one at a time in the order written, each merged and in the owner's installed app before the next starts. No requirement changes. Steps 10 and 13 are the exceptions: each was already built or part built on an open pull request when this was written, so both keep their number and their task.
+
+Every step's proof includes a still or a readback from the headless capture tool. Every step re-reads `window.rs` on `main` and the design artifact's named passage before any code, and says on its pull request what the artifact draws or that it is silent.
 
 ### Step 10: The `steg-ui` molecules and organism(s) a caption and a tab bar need
 - delivers: R12
@@ -170,97 +182,95 @@ Proof: a window-less unit test asserting `current_pane_for_display`'s full form 
 
 Proof: `just check-ui-levels`/`check-ui-colours` (already refuse a misplaced import or a colour literal outside foundations); the gallery (`just run-gallery`) showing both molecules in every state, light and dark, captured via `just capture-gallery` for the pull request's own image, per `crates/ui/CLAUDE.md`'s own recipe. `just test -p steg-ui`.
 
-### Step 11: Each drawn pane's caption shows its title, directory and status, without its control buttons
-- delivers: R13
+### Step 11: Split a pane, close it, and move between panes, from the keyboard
+- delivers: R8, R17, R20
 
-Depends on Step 10 (the molecule) and Step 3/Step 4 (a pane's own rectangle and declared size, since the caption's 30px comes out of the rectangle, shrinking the grid). Independent of Steps 12 and onward otherwise.
+New `crates/app/src/actions.rs`, the app's first key-binding layer: a pure function from a keystroke to an action, consulted in `on_key_down` before `keys::key_to_bytes`, so it is tested without a window. Every key holds Cmd (Q2), so none is taken from a program. The keys, chosen here as Q2 leaves to the plan, are the ones iTerm2 uses:
 
-`window.rs`'s `Render::render` draws `pane_caption::render(title, directory, status, active)` above each pane's own terminal element, inside that pane's rectangle - `steg_ui::foundations::PANE_CAPTION` (already generated, `px(30.0)`) tall, read, not re-derived. The pane's own grid (Step 4) shrinks by that height the moment a caption is drawn, and is redeclared the same way any other layout change already is. A pure mapping function, `caption_props(record: &steg_sdk::PaneRecord, active: bool) -> CaptionProps`, reads `title`/`cwd`/`status` straight off the record - no I/O. No buttons: the caption's own four are left undrawn until Step 17 both draws and wires them (R13's own text: "no control is drawn before it works").
+| Key | Sends |
+|---|---|
+| Cmd-D | `pane.split`, the new pane to the right |
+| Cmd-Shift-D | `pane.split`, the new pane below |
+| Cmd-W | `pane.close`, with no `--force` |
+| Cmd-Option-arrow | `pane.focus --direction`, wrapping at the edge |
 
-**The design artifact, read directly:** `project/Molecules.dc.html`, the Pane caption story's own states ("zsh" / "~/src/steg"; "not active, quiet"; "running, 62%"), and its own breakpoint table (full at 360px or wider: "title, directory, status bar, four buttons"; regular under 360px: drops the directory; narrow under 260px: drops the status bar too; compact under 200px: "title and close" - "dropped first: the directory, then the status bar, then split and fill. Never the title or close."). This step draws the breakpoints that do not need a button (full down to regular); narrow and compact, which drop to "and four buttons"/"and close" respectively, are proven once Step 17 draws those buttons, not here - this step's own capture scenario holds panes wide enough to show full or regular only, named so a narrower still is not expected yet.
+Each acts on the pane `current_pane_for_display` names. The window redraws through Step 9's reconciliation. A refused close (a program is running) leaves the pane there, as at the command line. R20's third key, for a new tab, is Step 14's. This step no longer waits for the caption's buttons: Step 16 calls the request-sending code built here.
 
-**What this step cannot predict, stated rather than guessed: whether `echoed-keys.toml`'s own still (one pane, never split) moves once this lands depends on whether a never-split pane gets a caption at all** - this plan does not assume either way. The task built from this step re-runs every existing capture scenario and discloses whichever stills changed, per `.claude/skills/testing/SKILL.md`, rather than predicting one outcome in advance.
+It also carries what is left of R8: proof that a key typed straight after a click goes to the clicked pane.
 
-Proof: a unit test of `caption_props`; a capture-scenario still (new, `caption-shown.toml`, panes wide enough for the full breakpoint) with captions visible, title/directory/status each matching the pane's own program; every existing scenario re-run with whichever stills changed disclosed. `just test -p steg-app -p steg-ui`.
+Proof: a unit test of the keystroke-to-action function, including that each unlisted Cmd key still does nothing and that no action is taken without Cmd; a capture-scenario with three panes, one `key` step per direction with the edge and wrap cases; one per split and close key with a `tab.show` readback, and a close refused while a program runs; for R8, a test that a click followed by a key with no reply in between reaches the clicked pane, failing if keys follow the last fetched tree.
 
-### Step 12: The tabs of the current session are shown in the bar
-- delivers: R14
+### Step 12: See the session's tabs, and switch between them by click or key
+- delivers: R1, R10, R14, R16, R18
 
-Depends on Step 10 (the Tab molecule) and the existing `SessionTree.tabs` data (no new sdk work). Independent of Step 11 and everything after it.
+Needs Step 10's Tab component, and Step 13 for the picture of a click. Four parts of one feature:
 
-`window.rs`'s `Render::render` draws one `tab::render(...)` per tab in `SessionTree.tabs`'s own order, above the pane grid. The selected tab (`SessionRecord`'s own current tab) reads `surface_raised` (the same fill Step 5 gives a focused pane), full-strength bold text, no status ring; every other tab reads a transparent or hover fill, dimmer text, and its own status ring in one fixed right-end slot.
+1. **The window follows the session's current tab.** Attach every pane of the new tab, then replace everything drawn and every target in one step, then detach the old tab's panes. A switch that fails leaves the old tab exactly as it was. The task carries the full rule from the task it replaces.
+2. **The tabs are drawn** above the panes, one per tab in the session's own order. From the artifact (`project/Tokens.dc.html`, "Rules: sessions and tabs"): "The right end of every tab is one fixed slot. At rest it shows the status ring, or nothing; under the pointer or with keyboard focus it shows the close button in the same place, so nothing moves sideways. The selected tab shows no ring, because its panes are in view and their headers carry the status." The selected tab reads `surface_raised` with full-strength bold text. No close button is drawn until Step 14 makes it work.
+3. **A click on a tab** sends `tab.focus`.
+4. **Keys:** Cmd-1 to Cmd-9 for a tab by position; Cmd-Shift-[ and Cmd-Shift-] for the previous and next.
 
-**The design artifact, read directly:** `project/Tokens.dc.html`, "Rules: sessions and tabs" - "The right end of every tab is one fixed slot. At rest it shows the status ring, or nothing; under the pointer or with keyboard focus it shows the close button in the same place, so nothing moves sideways. The selected tab shows no ring, because its panes are in view and their headers carry the status." `project/Molecules.dc.html`'s own "Tab" story markup, `role="tab"`.
-
-Proof: a capture-scenario still (new, `tab-bar-shown.toml`, setup creates two or more tabs) showing the selected tab's own fill/text/no-ring and the others' dimmer text and ring. `just test -p steg-app`.
+Proof: window-less tests of the switch (a different tab replaces wholesale, the same tab reconciles as before, the old tab stays drawn until the new one has attached, a failed switch changes nothing); capture-scenarios for the bar at rest, a tab clicked, a tab switched by key, a tab switched from the command line, and a pane split from the command line, with no restart between each pair of stills.
 
 ### Step 13: The headless capture tool gains a step that presses or drags at an arbitrary pixel point
 - delivers: R15
 
-Placed here, before Step 14 (the first app-side step whose proof needs it), the same ordering rule Step 8 followed for R11. Touches only the capture tool's own example code.
+Needed for the pictures in Steps 12, 14, 16 and 17: a click or a drag outside the terminal grid. Touches only the capture tool's own example code.
 
 `scenario.rs`'s `mouse` step kind gains an alternative form addressed by a raw `x`/`y` pixel point instead of a `column`/`row` grid cell (or a new, sibling step kind - whichever keeps the existing grid-cell form's own callers unchanged, decided when this is built), dispatched through the same real `Window::dispatch_event`/`on_mouse_down`/`on_mouse_up`/`on_mouse_move` path. Sampling resumes only once the dispatched event, and any input handling it triggers inside the app, have finished - the same obligation Step 8 states for a server mutation, kept here for a synthetic input event.
 
 Proof: a new scenario fixture pressing at a named pixel point outside any pane's grid (for example, once Step 12 lands, a tab's own rectangle) and asserting the dispatched event reached it, run twice and diffed byte-identical. `just test -p steg-app`.
 
-### Step 14: A person can switch tabs by clicking one
-- delivers: R16
+### Step 14: Open and close a tab from the window
+- delivers: R19, R20
 
-Depends on Step 12 (tabs drawn) and Step 13 (the click itself, for this step's own proof - the real click handler this step adds does not need Step 13 to exist for an ordinary mouse event dispatched by a real pointer, only the scenario proving it does). A click on an unselected tab's own rectangle sends `tab.focus` for it; the reconciliation Step 9 already built redraws the newly current tab's own panes.
+Needs Step 12. Cmd-T sends `tab.new` and the window follows it there. A click on the "+" does the same: the artifact draws it on the session's own row (`project/Molecules.dc.html`, `.lv-srow.on .lv-plus`), which this window does not have, so the task reads the artifact for where a new-tab control belongs in the bar and, if it is silent, ships the key alone and says so rather than invent a place. Hovering a tab shows the close button in the ring's own slot (Step 12's quoted rule), sending `tab.close`, refused as the command line refuses it.
 
-Proof: a capture-scenario (new, `tab-click-switch.toml`) using Step 13's own step kind to click an unselected tab, a still showing that tab's own panes drawn afterward. `just test -p steg-app`.
+Proof: capture-scenarios for the key, the click and the close button, each with a `session.show` readback matching the equivalent command.
 
-### Step 15: A key moves keyboard focus to the pane in a given direction, and the app's first action-dispatch layer
-- delivers: R17
+### Step 15: See what each pane is running, where, and whether its last command finished or failed
+- delivers: R13, R22
 
-New `crates/app/src/actions.rs`: the app's first key-binding registration - nothing to extend, confirmed by this plan's own grep (zero hits for `KeyBinding`/`actions!`/`register_action`/`dispatch_action` anywhere in `crates/app/src` as of this writing). Four bindings, each a Cmd-held key (the spec's own Q2 answer) sending `pane.focus --direction <left/right/up/down> [--wrap]` - the same request `Tree::focus_direction` (already built) already resolves end to end, so this step adds no kernel, server or sdk code, only the binding and the one request each sends.
+Needs Step 10's caption component. One caption, with its status from the start, so no version of it is drawn that says less than it knows.
 
-This is the larger of the two remaining key-binding steps because it is also where the action-dispatch mechanism itself is built; Steps 16 and 18 each add to it rather than building their own.
+`window.rs`'s `Render::render` draws `pane_caption::render(title, directory, status, active)` above each pane's own terminal element, inside that pane's rectangle - `steg_ui::foundations::PANE_CAPTION` (already generated, `px(30.0)`) tall, read, not re-derived. The pane's own grid (Step 4) shrinks by that height the moment a caption is drawn, and is redeclared the same way any other layout change already is. A pure mapping function, `caption_props(record: &steg_sdk::PaneRecord, active: bool) -> CaptionProps`, reads `title`/`cwd`/`status` straight off the record - no I/O. No buttons: the caption's own four are left undrawn until Step 16 both draws and wires them (R13's own text: "no control is drawn before it works").
 
-Proof: a capture-scenario (new, `focus-direction-key.toml`, three or more panes) `key` step per direction, asserting the neighbour in that direction now carries the focus mark (Step 5), including the edge and wrap cases. `just test -p steg-app`.
+**The design artifact, read directly:** `project/Molecules.dc.html`, the Pane caption story's own states ("zsh" / "~/src/steg"; "not active, quiet"; "running, 62%"), and its own breakpoint table (full at 360px or wider: "title, directory, status bar, four buttons"; regular under 360px: drops the directory; narrow under 260px: drops the status bar too; compact under 200px: "title and close" - "dropped first: the directory, then the status bar, then split and fill. Never the title or close."). This step draws the breakpoints that do not need a button (full down to regular); narrow and compact, which drop to "and four buttons"/"and close" respectively, are proven once Step 16 draws those buttons, not here - this step's own capture scenario holds panes wide enough to show full or regular only, named so a narrower still is not expected yet.
 
-### Step 16: A key switches to another tab of the current session
-- delivers: R18
+**What this step cannot predict, stated rather than guessed: whether `echoed-keys.toml`'s own still (one pane, never split) moves once this lands depends on whether a never-split pane gets a caption at all** - this plan does not assume either way. The task built from this step re-runs every existing capture scenario and discloses whichever stills changed, per `.claude/skills/testing/SKILL.md`, rather than predicting one outcome in advance.
 
-Depends on Step 15's action-dispatch layer only - not on Step 14's own click handler, since both send the same, already-built `tab.focus` request independently. One more binding, sending the request for the tab in a given position or direction among `SessionTree.tabs`.
+Proof: a unit test of `caption_props`; a capture-scenario still (new, `caption-shown.toml`, panes wide enough for the full breakpoint) with captions visible, title/directory/status each matching the pane's own program; every existing scenario re-run with whichever stills changed disclosed. `just test -p steg-app -p steg-ui`.
 
-Proof: a capture-scenario (new, `tab-switch-key.toml`, two or more tabs) `key` step, the same still-based assertion Step 14's own proof makes. `just test -p steg-app`.
-
-### Step 17: Splitting, closing and creating a tab can be done from the window, drawing and wiring the caption's own control buttons
-- delivers: R19
-
-Depends on Step 11 (the caption, to draw the buttons in) and Step 12 (the session row, for the "+" affordance). Step 13 is a proof dependency only, the same way it is for Step 14: the real button each click handler adds responds to an ordinary mouse event exactly as the pane rectangle's own click handling already does, needing nothing from Step 13 to exist as a mechanism - only this step's own capture-scenario proof needs Step 13's step kind to reach a point outside the terminal grid. **The exact icons are not predicted here - re-read `project/Organisms.dc.html`'s own Pane story directly when this is built (spec's own C-buttons), confirming at minimum a split and a close are among the caption's own "four buttons" (Step 11's own breakpoint table citation) before assuming the other two.** A close sends `pane.close` with no `--force`, refused exactly as `closing-an-idle-pane.R1`/`.R2` (built) already refuse the same request from the CLI - this step does not add a force option of its own. Creating a tab is a click on the "+" affordance the artifact draws on a session's own row only when it is selected (`project/Molecules.dc.html`'s `.lv-srow.on .lv-plus` rule), sending `tab.new`.
-
-**Candidate for splitting when tasks are cut, named rather than decided here:** the split button, the close button, and the new-tab "+" affordance are three independent send-a-request-on-click pieces, each needing Step 13's own click but none needing the others - a clean three-way cut exists if this step's own size warrants it.
-
-Proof: a capture-scenario (new, `pane-buttons.toml`) clicking the caption's own split or close button, and the session row's own "+", each followed by a `tab.show` readback matching the equivalent CLI command's own effect; a capture-scenario clicking close on a pane with a foreground job, asserting it is still there, the same refusal `closing-an-idle-pane.R2`'s own test already proves at the CLI. `just test -p steg-app`.
-
-### Step 18: Each of splitting, closing and creating a tab done from the window has its own default key binding
-- delivers: R20
-
-Depends on Step 15's action-dispatch layer and Step 17's own request-sending code (reused, not rebuilt: "these three requests are exactly the ones R19's own buttons send"). Three more bindings.
-
-Proof: the same mechanism as Steps 15/16, one `key` step per bound action, asserting the same tree change Step 17's own click proves. `just test -p steg-app`.
-
-### Step 19: Dragging a split handle resizes the two panes it separates
-- delivers: R21
-
-Step 13 is a proof dependency only, the same way it is for Steps 14 and 17: the handle's own real press/move/release handling needs nothing from Step 13 to exist, only this step's own capture-scenario proof needs Step 13's step kind to reach the handle's own rectangle, outside every pane's grid. A pure function, `ratio_from_drag(start: Ratio, delta_px: f32, total_px: f32) -> Ratio`, computes the new ratio from the drag's own pixel delta against the split's total extent, clamped the same way `Tree::resize_pane` (already built) clamps at R100's floor - sent as a `pane.resize` request once the drag ends (or continuously, mirroring back the server's own clamped ratio each time, if that proves smoother when this is built - not decided here).
-
-**The design artifact, read directly:** `project/Molecules.dc.html`, "Split handle" - drawn 6px wide at rest, identical to the plain inter-pane gap (`background: transparent`); on hover or keyboard focus, a short neutral "pill" (`background: var(--outline)`); while actively held, the accent/session colour (`:active{background:var(--acc)}`); `cursor: col-resize`; a double-click sets the two sides equal; `role="separator"` `tabindex="0"` `aria-label="Resize"`.
-
-Proof: a unit test of `ratio_from_drag`, including the floor; a capture-scenario (new, `split-handle-drag.toml`) using Step 13's own step kind to press, move and release at the handle, a `tab.show` readback before and after showing the ratio changed by the drag's own delta. `just test -p steg-app`.
-
-### Step 20: A command typed at a shell prompt shows finished or failed in the window
-- delivers: R22
-
-Depends on Step 11 (the caption, to show the indicator in) and Step 9's own event subscription, which gains one more handling arm here: `pane.status_changed` updates only that one pane's own cached `status`, never a full `tab.show` re-fetch the way Step 9's own structural events do - this is new to this step, not something Step 9 already covered (its own list of reconciling events names `pane.created`/`closed`/`tab.created`/`closed`/`pane.focused`/`tab.focused`, not status).
+**The status in the caption.** Step 9's own event subscription gains one more handling arm here: `pane.status_changed` updates only that one pane's own cached `status`, never a full `tab.show` re-fetch the way Step 9's own structural events do - this is new to this step, not something Step 9 already covered (its own list of reconciling events names `pane.created`/`closed`/`tab.created`/`closed`/`pane.focused`/`tab.focused`, not status).
 
 **Re-read the artifact for the caption's own status form specifically, not quoted in the spec:** `project/Status.dc.html` - "Finished: The ring closes and turns green. A tick in the middle." / "Failed: The arc stops where it was and turns red, with an exclamation mark. It shakes once." doc-10's own table scopes "their motion" into M1 for exactly these two states (known from the exit status alone, R82), so the tick and the shake are both in scope here, not only the static colour. This atom is drawn at two sizes - a compact ring (the tab's own, Step 12) and a wider bar form the caption has room for (`project/Molecules.dc.html`'s own "not active, quiet"/"running, 62%" story states, read when this step is built to confirm the bar form's own exact layout, since the spec itself cited only the scope table, not this page).
 
 Proof: a capture-scenario (new, `pane-status.toml`) running a command that exits non-zero, a still after it showing the failed indicator (red arc, exclamation, the shake if the capture tool's own sampling catches a frame mid-motion - a still before and after the shake if not), and one ending in exit code 0 showing finished (green ring, tick); a unit test of the pure status-to-indicator mapping. `just test -p steg-app`.
 
-### Step 21: A session is still there after quitting and reopening the app, proven end to end
+### Step 16: Split and close a pane with the mouse, from its caption
+- delivers: R19
+
+Needs Step 15's caption, Step 11's request-sending code, and Step 13 for its picture. **The exact icons are not predicted here: read `project/Organisms.dc.html`'s Pane story when this is built (C-buttons), confirming at least a split and a close are among the caption's "four buttons".** A button whose action does not exist is not drawn. A close sends no `--force` and is refused as the command line refuses it (`closing-an-idle-pane.R1`/`.R2`, built). The narrow and compact caption widths are proven here.
+
+Proof: a capture-scenario clicking split and close with a `tab.show` readback after each; one clicking close on a pane with a program running, which is still there afterwards; stills at the two narrow widths.
+
+### Step 17: Drag the divider between two panes to resize them
+- delivers: R21
+
+Step 13 is a proof dependency only, the same way it is for Steps 12 and 16: the handle's own real press/move/release handling needs nothing from Step 13 to exist, only this step's own capture-scenario proof needs Step 13's step kind to reach the handle's own rectangle, outside every pane's grid. A pure function, `ratio_from_drag(start: Ratio, delta_px: f32, total_px: f32) -> Ratio`, computes the new ratio from the drag's own pixel delta against the split's total extent, clamped the same way `Tree::resize_pane` (already built) clamps at R100's floor - sent as a `pane.resize` request once the drag ends (or continuously, mirroring back the server's own clamped ratio each time, if that proves smoother when this is built - not decided here).
+
+**The design artifact, read directly:** `project/Molecules.dc.html`, "Split handle" - drawn 6px wide at rest, identical to the plain inter-pane gap (`background: transparent`); on hover or keyboard focus, a short neutral "pill" (`background: var(--outline)`); while actively held, the accent/session colour (`:active{background:var(--acc)}`); `cursor: col-resize`; a double-click sets the two sides equal; `role="separator"` `tabindex="0"` `aria-label="Resize"`.
+
+Proof: a unit test of `ratio_from_drag`, including the floor; a capture-scenario (new, `split-handle-drag.toml`) using Step 13's own step kind to press, move and release at the handle, a `tab.show` readback before and after showing the ratio changed by the drag's own delta. `just test -p steg-app`.
+
+### Step 18: Scroll the pane under the pointer without focusing it
+- delivers: R9
+
+The wheel half of Step 6, unchanged: `pane_at_point` against the pointer's position on every scroll event picks which pane's state `mouse::decide` is called against. It never moves focus. The artifact is silent on scrolling across panes; this is the spec's own R9.
+
+Proof: a unit test that the pane chosen is the one under the pointer and not the current one, and none in the gap; a capture-scenario still of an unfocused pane scrolled while the focused one is unchanged.
+
+### Step 19: A session is still there after quitting and reopening the app, proven end to end
 - delivers: R23
 
 **Fully independent of every step above - needs nothing from this plan at all.** `startup.rs`'s `find_or_make_session` already does the whole mechanism; this step is only the test that was missing (the old board's TASK-1.65). Could be built first, last, or any time in between with no re-planning.
@@ -269,13 +279,9 @@ A functional test with no window (`crates/app/CLAUDE.md`'s own rule): against on
 
 Proof: the test above, with its own negative control (change `find_or_make_session` to always mint a fresh session and confirm the test fails). `just test -p steg-app`.
 
-## Which of R12-R23 can be handed out independently
+## Which of the remaining steps depend on which
 
-**No dependency on the first slice (R1-R11) at all:** Step 10 (R12, the `steg-ui` molecules) and Step 21 (R23, the session test) - both could start today, in parallel with Step 1.
-
-**Depend on the first slice's own foundation (a pane's rectangle, size, or the event subscription) but not on each other:** Step 11 (R13, captions) and Step 12 (R14, the bar) - either can be handed out once Steps 1-10 (or 1-9 and 10) are done, with no ordering between them.
-
-**A small, self-contained group with its own internal order already stated, handed out as one unit once Steps 11-12 exist:** Steps 14 (R16), 15-16 (R17, R18), 17-18 (R19, R20), 19 (R21), 20 (R22). Step 13 (R15, the tool capability) is only ever a *proof* dependency for Steps 14, 17 and 19 - each one's own real click or drag handling needs nothing from Step 13 to exist, only its capture-scenario proof does - so this whole group's own mechanism can be built without waiting on Step 13 at all, and proven once it lands; Step 15's action-dispatch layer must come before Steps 16 and 18 for real, and Step 17 before Step 18's reuse of its request-sending code, for real. Within those constraints, this whole group could go to a second task or a second person once the first slice and Steps 10-12 are on `main`, with Step 13 landing whenever is convenient before any of its own three dependents is ready to show its proof - no part of this plan needing to be rewritten either way.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. Steps 11, 17, 18 and 19 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -284,32 +290,32 @@ Proof: the test above, with its own negative control (change `find_or_make_sessi
 - **`the-cursor-animates-by-default` task 04 and Step 5 touch different parameters of the same `cursor_paint_plan` call, almost certainly at the same call site.** Named there as an ordering *preference*, not a hard wait - task 04 sits behind that intent's own tasks 02 and 03, so this step is free to go first if task 04 is not ready, with its own pull request saying so and naming the signature (`terminal_element.rs:498-506`) it leaves behind for task 04 to rebase onto.
 - **Steps 3 and 4 must be built back to back, with nothing else merged into `crates/app` in between, and the owner's installed app not rebuilt from `main` in that gap.** Between the two, a split tab's own panes are drawn cropped against their own rectangles (Step 3's own stated interim state) - acceptable to merge and review, not acceptable to actually run day to day. This is a real scheduling constraint on whoever builds these two, not only a note in Step 3's own text.
 - **C-focus-event (the spec's own area of concern): `pane.split` emits no focus event.** Step 9's own reconciliation already never trusts an event's payload for focus, so this costs an extra round trip, never a wrong answer - named here only so it is not mistaken for something Step 9 failed to handle.
-- **Step 17's own three buttons, and the exact icons they draw, depend on a direct artifact read at the time that step is built (C-buttons).** If what is found there does not match "a split and a close are among them," the task built from Step 17 says so and this plan's own assumption is wrong, not silently worked around.
+- **Step 16's own buttons, and the exact icons they draw, depend on a direct artifact read at the time that step is built (C-buttons).** If what is found there does not match "a split and a close are among them," the task built from Step 16 says so and this plan's own assumption is wrong, not silently worked around.
 - **C-click's two orchestrator-made decisions (the focusing click is swallowed; the wheel follows the pointer) are Bruk's to overturn.** Steps 6 and the wheel half of it are built to those decisions; if either is overturned after this plan is accepted, only that one step's own hit-test outcome needs to change, not the rectangle or attachment machinery around it.
-- **C-sequencing and C-selection (the spec's own concerns): Steps 1-9 cannot be parallelised, and `a-terminal-to-use-every-day`'s own selection task (not yet built) lands after this whole plan, on top of several panes from the start.** Named here as a heads-up for that task's own plan, not something this one has to solve.
+- **C-sequencing and C-selection (the spec's own concerns; overtaken: Steps 1-9's built parts are on `main`, and selection is now built before Step 11): Steps 1-9 cannot be parallelised, and `a-terminal-to-use-every-day`'s own selection task (not yet built) lands after this whole plan, on top of several panes from the start.** Named here as a heads-up for that task's own plan, not something this one has to solve.
 
 ## Proof
 
-- **R1**: Step 9's window-less unit test of the full "which pane is current" rule, and its capture-scenario stills.
+- **R1**: Step 9's window-less unit test of the full "which pane is current" rule, and Step 12's tests of the switch and its stills.
 - **R2**: Step 3's capture-scenario still (two or more panes, each attached, in their own rectangles) and Step 1's own unit tests of `pane_rectangles`.
 - **R3**: Step 3's same still, for the gap and no-drawn-line claim; the composition with `padding-the-design-draws`'s own call-site change, confirmed by the existing `padded_bounds` tests continuing to pass with per-pane arguments.
 - **R4**: Step 3's still, showing two different live programs at once; a unit/functional test asserting `Connection::open_stream` is called once per attached pane with its own `PaneAttached` reply's own stream id.
 - **R5**: Step 4's `stty size` capture-scenario and its window-less floor/crop unit test.
 - **R6**: Step 5's unit test of the per-pane fill function and its capture-scenario still.
 - **R7**: Step 6's window-less hit-test unit tests and its capture-scenario still/mouse-report assertion.
-- **R8**: Step 7's window-less interleaving unit test and its capture-scenario `key`-immediately-after-`mouse` assertion.
-- **R9**: Step 6's wheel-over-an-unfocused-pane capture-scenario still.
-- **R10**: Step 9's capture-scenario using Step 8's own mid-scenario-mutation step, before/after stills.
+- **R8**: Step 11's test of a click followed at once by a key.
+- **R9**: Step 18's unit test and still.
+- **R10**: Step 9's window-less tests, and Step 12's before/after stills using Step 8's own mid-scenario-mutation step.
 - **R11**: Step 8's own fixture, run twice and diffed byte-identical.
 - **R12**: Step 10's `just check-ui-levels`/`check-ui-colours` and gallery capture.
-- **R13**: Step 11's `caption_props` unit test and its capture-scenario still, plus the disclosed set of stills any existing scenario changed.
+- **R13**: Step 15's `caption_props` unit test and its capture-scenario still, plus the disclosed set of stills any existing scenario changed.
 - **R14**: Step 12's capture-scenario still.
 - **R15**: Step 13's own fixture, run twice and diffed byte-identical.
-- **R16**: Step 14's capture-scenario still, using Step 13's own step.
-- **R17**: Step 15's capture-scenario, one `key` step per direction including edge/wrap.
-- **R18**: Step 16's capture-scenario.
-- **R19**: Step 17's capture-scenario, including the close-refusal case.
-- **R20**: Step 18's capture-scenario, one `key` step per bound action.
-- **R21**: Step 19's `ratio_from_drag` unit test and its capture-scenario drag.
-- **R22**: Step 20's capture-scenario (finished and failed) and its status-to-indicator unit test.
-- **R23**: Step 21's window-less functional test, with its own negative control.
+- **R16**: Step 12's capture-scenario still, using Step 13's own step.
+- **R17**: Step 11's capture-scenario, one `key` step per direction including edge/wrap.
+- **R18**: Step 12's capture-scenario.
+- **R19**: Step 14's capture-scenario for a tab, and Step 16's for a pane, including the close-refusal case.
+- **R20**: Step 11's capture-scenario for splitting and closing, and Step 14's for a new tab.
+- **R21**: Step 17's `ratio_from_drag` unit test and its capture-scenario drag.
+- **R22**: Step 15's capture-scenario (finished and failed) and its status-to-indicator unit test.
+- **R23**: Step 19's window-less functional test, with its own negative control.

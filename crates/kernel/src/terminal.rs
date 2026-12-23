@@ -1204,6 +1204,7 @@ impl Terminal {
     /// an arbitrary absolute row).
     fn build_page_row(&self, y: u32, cols: u16, palette: &[EngineRgb; 256]) -> Result<Row, Error> {
         let mut runs: Row = Vec::new();
+        let mut blanks = Vec::new();
         for x in 0..cols {
             let grid_ref = self
                 .engine
@@ -1222,16 +1223,9 @@ impl Terminal {
             let has_hyperlink = raw.has_hyperlink().map_err(Error::Engine)?;
             let resolved = resolved_cell_style(style, wide, has_hyperlink, palette);
             let text = graphemes_at(&grid_ref)?;
-
-            match runs.last_mut() {
-                Some(last) if last.style == resolved => last.text.push_str(&text),
-                _ => runs.push(Run {
-                    text,
-                    style: resolved,
-                }),
-            }
+            push_cell(&mut runs, &mut blanks, &text, resolved);
         }
-        Ok(runs)
+        Ok(finish_row(runs, blanks))
     }
 
     /// The address of the hyperlink at the given viewport cell, or `None`
@@ -1687,6 +1681,7 @@ fn build_row(
 ) -> Result<Row, Error> {
     let mut iteration = cells.update(row).map_err(Error::Engine)?;
     let mut runs: Row = Vec::new();
+    let mut blanks = Vec::new();
     while let Some(cell) = iteration.next() {
         let raw = cell.raw_cell().map_err(Error::Engine)?;
         let wide = wide_from(raw.wide().map_err(Error::Engine)?);
@@ -1702,16 +1697,51 @@ fn build_row(
         let resolved = resolved_cell_style(style, wide, has_hyperlink, palette);
         let mut text = String::new();
         cell.graphemes_utf8(&mut text).map_err(Error::Engine)?;
-
-        match runs.last_mut() {
-            Some(last) if last.style == resolved => last.text.push_str(&text),
-            _ => runs.push(Run {
-                text,
-                style: resolved,
-            }),
-        }
+        push_cell(&mut runs, &mut blanks, &text, resolved);
     }
-    Ok(runs)
+    Ok(finish_row(runs, blanks))
+}
+
+/// Adds one cell. A cell with no text waits in `blanks` and becomes a space, in its own
+/// style, only if text follows it, so trailing blanks stay unsent.
+///
+/// Without the space, a reader counting columns by characters places
+/// everything after the gap too far left.
+fn push_cell(runs: &mut Row, blanks: &mut Vec<CellStyle>, text: &str, style: CellStyle) {
+    if text.is_empty() {
+        blanks.push(style);
+        return;
+    }
+    for blank in blanks.drain(..) {
+        push_text(runs, " ", blank);
+    }
+    push_text(runs, text, style);
+}
+
+/// Extends the last run when it has the same style, or starts a new one.
+fn push_text(runs: &mut Row, text: &str, style: CellStyle) {
+    match runs.last_mut() {
+        Some(last) if last.style == style => last.text.push_str(text),
+        _ => runs.push(Run {
+            text: text.to_owned(),
+            style,
+        }),
+    }
+}
+
+/// Ends a row, dropping the blanks still waiting. A row with no text at all
+/// is one empty run in its first cell's style, never no runs, so its first
+/// run can always be read.
+fn finish_row(mut runs: Row, blanks: Vec<CellStyle>) -> Row {
+    if runs.is_empty()
+        && let Some(style) = blanks.into_iter().next()
+    {
+        runs.push(Run {
+            text: String::new(),
+            style,
+        });
+    }
+    runs
 }
 
 /// Resolves one cell's drawable style from its raw style and flags.

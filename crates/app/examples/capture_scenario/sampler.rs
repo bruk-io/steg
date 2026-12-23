@@ -41,8 +41,21 @@ use image::{Delay, Frame, RgbaImage};
 use steg_app::AppWindow;
 use steg_sdk::Connection;
 
+use crate::calls;
 use crate::scenario::{Confirm, MouseAction, Scenario, Step};
 use crate::wait;
+
+/// How long [`wait_for_pane_count`] waits, in total, before failing the run loudly (R3, R6) -
+/// the same generous order of magnitude [`MODEL_CONFIRM_BOUND`] gives, even though the
+/// kernel's own synchronous reply ordering (`.claude/rules/kernel.md`) means a mid-scenario
+/// `Step::Call`'s own mutation is already applied by the time its own reply is in hand, so this
+/// should always resolve on its very first pass - a condition genuinely checked, never merely
+/// assumed to already hold (`Step::ExpectPaneCount`'s own doc).
+const PANE_COUNT_CONFIRM_BOUND: Duration = Duration::from_secs(20);
+
+/// How often [`wait_for_pane_count`] re-queries the server between passes, if its first query
+/// does not already match - the same cadence [`MODEL_POLL_INTERVAL`] gives a comparable wait.
+const PANE_COUNT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A scenario-only clock (R8): a plain [`Cell<Instant>`], advanced one fixed tick at a time
 /// by this module's own [`run`] - never the wall clock.
@@ -482,6 +495,54 @@ fn wait_for_scrollback(
     }
 }
 
+/// `Step::ExpectPaneCount`'s own proof (`a-window-to-work-in` task 09): queries `pane.list`
+/// for `tab_target` fresh, over the harness's own second connection ([`calls::call`] via
+/// [`wait::call`]'s own underlying mechanism - the same shared call-and-wait helper a mid-
+/// scenario `Step::Call` uses), bounded ([`PANE_COUNT_CONFIRM_BOUND`]) rather than trusted on
+/// its first answer - even though the kernel's own synchronous reply ordering means a
+/// `Step::Call` immediately before this should already have applied its own mutation by the
+/// time this queries, this is a genuinely checked condition, not an assumed one, the same
+/// discipline every other wait in this module already holds to.
+///
+/// # Panics
+/// If the server's own count for `tab_target` never matches `expected` within
+/// [`PANE_COUNT_CONFIRM_BOUND`], or the connection closes first - names `step`, `expected` and
+/// whatever the server last reported.
+fn wait_for_pane_count(
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    tab_target: &str,
+    expected: usize,
+    step: &str,
+) {
+    let deadline = Instant::now() + PANE_COUNT_CONFIRM_BOUND;
+    let mut params = serde_json::Map::new();
+    params.insert("target".to_string(), serde_json::json!(tab_target));
+    loop {
+        let response = wait::call(
+            wait_stream,
+            wait_connection,
+            wait_attachment,
+            last_seq,
+            "pane.list",
+            params.clone(),
+        );
+        let panes = calls::ok_or_panic(response, step, "pane.list");
+        let actual = panes.as_array().expect("pane.list returns an array").len();
+        if actual == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{step}: expected {expected} pane(s) on {tab_target} but the server still reports \
+             {actual} after {PANE_COUNT_CONFIRM_BOUND:?} (R3, R6)"
+        );
+        std::thread::sleep(PANE_COUNT_POLL_INTERVAL);
+    }
+}
+
 /// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
 /// [`Keystroke::parse_with_os`] expects.
 ///
@@ -510,8 +571,20 @@ fn keystroke_for_char(ch: char) -> String {
 /// it is [`wait_for_model_seq`]'s own job, not this connection's. `last_seq` is the same
 /// cell [`wait_for_attach`] already seeded - carried in across the call so this run's own
 /// first key compares against the `seq` the attach wait last saw, never `0` again as if
-/// nothing had happened yet (`wait.rs`'s own doc). Returns the number of frames in the
+/// nothing had happened yet (`wait.rs`'s own doc). `tab_target`/`last_pane_id`
+/// (`a-window-to-work-in` task 09's own addition) are `main.rs`'s own, carried into the
+/// scripted timeline exactly as they stood at the end of `[[setup]]` - a mid-scenario
+/// `Step::Call`'s own `"$tab"`/`"$last_pane"` substitution is the identical mechanism a
+/// `[[setup]]` call already uses ([`calls::substitute_target`]'s own doc), continuing from
+/// wherever setup left off rather than starting over. Returns the number of frames in the
 /// recording, for the caller's own report.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "every parameter is a distinct piece of harness state main.rs already threads \
+              through this one call site; grouping them into a struct would only move the \
+              same count onto that struct's own fields, per this crate's own existing \
+              precedent on terminal_element::terminal"
+)]
 pub fn run(
     drawing: &mut Drawing<'_>,
     wait_stream: &mut UnixStream,
@@ -520,6 +593,8 @@ pub fn run(
     last_seq: &mut u64,
     scenario: &Scenario,
     out_dir: &Path,
+    tab_target: &str,
+    last_pane_id: &mut String,
 ) -> usize {
     std::fs::create_dir_all(out_dir).expect("create the scenario's own output directory");
     let mut frames: Vec<RgbaImage> = Vec::new();
@@ -834,6 +909,50 @@ pub fn run(
                 let frame = tick(drawing, scenario.interval, &mut frames);
                 pending_no_output_check = Some((index, baseline));
                 frame
+            }
+            Step::Call(api_call) => {
+                // `a-window-to-work-in` task 09's own addition ([`Step::Call`]'s own doc): a
+                // server-side mutation that writes nothing to the attached pane's own output
+                // stream, so there is no `seq` to wait for here, unlike every arm above -
+                // `wait::call` still folds any `StreamControl` frame it happens to see while
+                // blocking for this call's own reply into `last_seq`, so a later, seq-
+                // dependent step (a key, `pane_input`, ...) never waits on a `seq` this call
+                // already consumed. `target` is substituted exactly as a `[[setup]]` call's
+                // own already is (`calls::substitute_target`'s own doc), and `last_pane_id` is
+                // updated from this call's own reply the same way too, so a later step's own
+                // `"$last_pane"` keeps meaning the most recent pane any call resolved or
+                // created, setup or mid-scenario alike.
+                let mut params = api_call.params.clone();
+                if let Some(serde_json::Value::String(target)) = params.get_mut("target") {
+                    *target = calls::substitute_target(target, tab_target, last_pane_id);
+                }
+                let response = wait::call(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    &api_call.method,
+                    params,
+                );
+                let result =
+                    calls::ok_or_panic(response, &format!("step {index}"), &api_call.method);
+                calls::update_last_pane_id_from_reply(&result, last_pane_id);
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::ExpectPaneCount(expected) => {
+                // `a-window-to-work-in` task 09's own addition ([`Step::ExpectPaneCount`]'s
+                // own doc): the scenario author's own literal, checked fresh against the
+                // server - never inferred from how many calls ran before this step.
+                wait_for_pane_count(
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    tab_target,
+                    *expected,
+                    &format!("step {index} (expect_pane_count {expected})"),
+                );
+                tick(drawing, scenario.interval, &mut frames)
             }
         };
         write_png(out_dir, index, &boundary);

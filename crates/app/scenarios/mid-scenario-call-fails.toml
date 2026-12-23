@@ -1,0 +1,15 @@
+# `a-window-to-work-in` task 09's own fixture, the mid-scenario counterpart to
+# `setup-call-fails.toml` (`a-window-to-work-in` task 27): a `Step::Call` the server is certain
+# to refuse - `pane.split` against a target naming a pane that does not exist. Running this
+# fixture must fail loudly, naming the step's own index, its method and the server's own
+# error, never a hang and never a silent continue (`calls::ok_or_panic`, shared with the
+# `[[setup]]` loop's own identical refusal, never a second, differently-worded copy -
+# departure 4's own second half).
+program = ["sh", "-c", "printf MAIN; exec sleep 1000"]
+
+[[step]]
+call = "pane.split"
+[step.params]
+target = "this-pane-id-does-not-exist"
+direction = "right"
+program = ["sh", "-c", "printf NEVER; exec sleep 1000"]

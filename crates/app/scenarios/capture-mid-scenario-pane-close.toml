@@ -1,0 +1,43 @@
+# `a-window-to-work-in` task 09's own second proof: a pane *closed* from outside, mid-timeline
+# - the other direction `pane-focus-fill-three-panes.toml` (`a-window-to-work-in` task 05)
+# already established for `pane.split`'s own `focus` switch, exercised here against this task's
+# own new mechanism instead.
+#
+# Built with `[[setup]]`, not a mid-scenario `Step::Call`, for the split half: pane A is split
+# right into B with `focus = false` (the same technique `pane-focus-fill-three-panes.toml`
+# uses), so A - the pane this harness attaches to and draws - stays current and its own
+# program keeps running throughout; B is the one this scenario closes.
+#
+# This is also the proof `a-window-to-work-in` task 09's own departure 4 names: the harness's
+# old `expected_pane_count = 1 + setup.len()` assumption (every `[[setup]]` call is a
+# `pane.split`) could never have let a `[[setup]]` table close a pane again afterward - two
+# setup calls (one split, one close) would have predicted 3 panes, never the 1 this scenario
+# actually ends setup with. This scenario's `[[setup]]` only splits (one `pane.split`, matching
+# every existing `[[setup]]`-using scenario), but the fix that removed the formula is what
+# makes the *mid-scenario* close below possible to check correctly: `Step::ExpectPaneCount`
+# counts fresh from the server, never predicted, so it reads the right number on both sides of
+# a count that goes up, not only one that does.
+#
+# `force = true`: B's own program (`exec sleep 1000`) never exits on its own, and `pane.close`
+# refuses a still-running program by default - the same thing a person closing a live pane by
+# hand would be refused too, read directly (`crates/sdk/src/description/methods/pane.rs`).
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf TWO; exec sleep 1000"]
+
+[[step]]
+expect_pane_count = 2
+
+[[step]]
+call = "pane.close"
+[step.params]
+target = "$last_pane"
+force = true
+
+[[step]]
+expect_pane_count = 1

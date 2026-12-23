@@ -768,6 +768,13 @@ impl AppWindow {
             // placeholders only, the same reason and the same shape as `ClientEvent::Tree`
             // just above. Task 11 and the task following it are what call them and replace
             // these three arms with the reconciliation each one drives.
+            //
+            // Whichever task replaces `ClientEvent::Detached`'s own arm: an `Err` there
+            // must call `attachment.writer.rearm(stream)` (`client.rs`'s own doc on both
+            // `Writer::rearm` and `ClientEvent::Detached` has the full reasoning, task 29
+            // review round 2) - but only when `stream` is still in `attachment.streams`;
+            // if `resolve_ended_stream` has already removed it (a natural `Ended` raced
+            // the refusal), leave it disarmed, the same as every other ended stream.
             ClientEvent::CallReply { .. }
             | ClientEvent::Attached { .. }
             | ClientEvent::Detached { .. } => false,

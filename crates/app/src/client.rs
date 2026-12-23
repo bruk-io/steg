@@ -116,8 +116,24 @@ pub enum ClientEvent {
     /// all: [`Writer::detach`] itself disarms the stream the moment it is called, before
     /// this reply can possibly arrive - this event is only the reader's own, later half,
     /// plus the signal to deregister the stream on the writer's own connection too
-    /// ([`Writer::deregister_stream`]). `Err` leaves the stream exactly as it was: never
-    /// closed on a refusal this crate cannot itself resolve.
+    /// ([`Writer::deregister_stream`]).
+    ///
+    /// `Err` leaves the *reader's* side exactly as it was - never closed on a refusal this
+    /// crate cannot itself resolve, the server may still be sending updates for a pane
+    /// that never actually detached. The *writer's* side does not go back to normal on its
+    /// own: it stays disarmed (review round 2's own finding - left unfixed, a refused
+    /// detach would silence a pane forever, able to draw but never to be typed into
+    /// again). The caller is the one who re-arms it, with [`Writer::rearm`], once it has
+    /// seen this `Err` - unless this same stream has ended in the meantime (an
+    /// `a-window-to-work-in` task 26/29-owned decision, not this crate's own to make:
+    /// whoever calls `rearm` must first check whether [`ClientEvent::Ended`] already fired
+    /// for this `stream`, and skip the call if it did, since an ended stream stays
+    /// disarmed forever regardless of what any later, racing detach reply says). Nothing
+    /// queued for `stream` between the request and this `Err` is replayed once re-armed:
+    /// disarming at request time (above) already dropped it silently, and that is the
+    /// price of never writing to a stream the server may already have forgotten - a caller
+    /// that needs the dropped state restored must redeclare it itself (a size, an input
+    /// byte already typed), never assume this crate remembers what it silently discarded.
     #[cfg_attr(
         not(test),
         expect(
@@ -691,6 +707,29 @@ impl Writer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(stream);
+    }
+
+    /// The one way back from [`Writer::disarm`] (`a-window-to-work-in` task 29, review
+    /// round 2's own finding) - for exactly one case today: a [`Writer::detach`] the
+    /// server refused. `Writer::detach` disarms `stream` the moment it is called, before
+    /// the reply is known; a refusal means the server never actually forgot the stream, so
+    /// the writer should not go on acting as though it had. The caller is the one who
+    /// decides to call this, once it has seen [`ClientEvent::Detached`]'s own `Err` for
+    /// `stream` - never this method itself, which has no way to tell "refused" apart from
+    /// "ended since" on its own (both already left `stream` in `self.ended`): calling this
+    /// on a stream that has genuinely ended, because the caller did not check first, would
+    /// wrongly resume writing to a pane that is actually gone. See [`ClientEvent::
+    /// Detached`]'s own doc for the caller's full obligation, including what happened to
+    /// anything already queued for `stream` while it was disarmed (dropped, not replayed).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the task following task 11 is what calls this")
+    )]
+    pub(crate) fn rearm(&mut self, stream: u32) {
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&stream);
     }
 
     fn try_send(&mut self, command: WriterCommand) {
@@ -3057,5 +3096,211 @@ mod tests {
                 "expected a plain timeout, got {err:?}"
             ),
         }
+    }
+
+    /// Review round 2's own finding on this task's pull request: a refused detach must not
+    /// leave the two sides of the connection disagreeing forever. The reader's own side
+    /// stays open (already correct, proven by the `Update` still decoding below); this is
+    /// the writer's own half - [`Writer::rearm`] is the way back once the caller (not this
+    /// crate) has seen the refusal and decided the stream is still live.
+    #[test]
+    fn a_detach_refused_with_an_error_lets_the_caller_rearm_the_writer_and_resume() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.detach(42, 7, "sess:1.7".to_owned());
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.detach");
+
+        let refusal = ApiError::new(ErrorCode::BadRequest, "the pane is still attached");
+        let reply_bytes = Connection::reply(id, Response::Error(refusal.clone()));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the refusal");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Detached {
+            tag,
+            stream: 7,
+            result: Err(error),
+        } = event
+        else {
+            panic!("expected a refused Detached event on stream 7, got {event:?}");
+        };
+        assert_eq!(tag, 42);
+        assert_eq!(error, refusal);
+
+        // The reader's own side: unchanged by the refusal, exactly as `ClientEvent::
+        // Detached`'s own doc says - an ordinary `Update` on stream 7 still decodes as one,
+        // never `UnknownStream`.
+        server_side
+            .write_all(&encode_update(7, &sample_update()))
+            .expect("write an update on the still-attached stream");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Update { stream: 7, .. }),
+            "the reader's own side must still be open after a refused detach, got {event:?}"
+        );
+
+        // Control: before `rearm`, the writer is still disarmed from the original
+        // request - input for stream 7 must not reach the wire yet.
+        writer.send_input(7, b"before rearm".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "the writer must still be disarmed before rearm is called"
+        );
+
+        // The writer's own half: once the caller calls `rearm` (simulating what the
+        // window does on seeing this `Err`), the same stream's own input reaches the wire
+        // again.
+        writer.rearm(7);
+        writer.send_input(7, b"after rearm".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let mut buf = [0_u8; 65536];
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                assert!(
+                    matches!(&incoming, Incoming::Data { stream: 7, bytes } if bytes == b"after rearm"),
+                    "expected the rearmed stream's own input, got {incoming:?}"
+                );
+                break;
+            }
+            let n = server_side.read(&mut buf).expect("read the input");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// The other half of the same finding: a stream that has genuinely ended must stay
+    /// disarmed even if a detach for it is refused afterwards - the caller's own
+    /// obligation ([`ClientEvent::Detached`]'s own doc), proven here by never calling
+    /// `rearm` at all once `Ended` has already fired, the same choice a correct caller
+    /// makes.
+    #[test]
+    fn a_detach_refused_after_the_stream_has_ended_stays_disarmed() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.detach(77, 7, "sess:1.7".to_owned());
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.detach");
+
+        // The stream ends for real while the detach is still outstanding - the race this
+        // test is named for. A correct caller (window.rs) would disarm reactively on this
+        // event the same way it already does for any other `Ended` (`a-window-to-work-in`
+        // task 26); simulated directly here, since this test has no window.
+        server_side
+            .write_all(&encode_update(7, &sample_ended(EndReason::Closed)))
+            .expect("write the ended frame on stream 7");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Ended { stream: 7, .. }),
+            "expected Ended on stream 7, got {event:?}"
+        );
+        writer.disarm(7);
+
+        // The detach's own refusal now arrives, racing behind the natural end.
+        let reply_bytes = Connection::reply(
+            id,
+            Response::Error(ApiError::new(ErrorCode::BadRequest, "already gone")),
+        );
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the refusal");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(
+                event,
+                ClientEvent::Detached {
+                    stream: 7,
+                    result: Err(_),
+                    ..
+                }
+            ),
+            "expected a refused Detached event on stream 7, got {event:?}"
+        );
+
+        // A correct caller never calls `rearm` here - `stream` is no longer live, the
+        // same fact an attachment's own book-keeping (`resolve_ended_stream` having
+        // already removed it) would have told it. Nothing reaches the wire for stream 7,
+        // ended or not refused or not.
+        writer.send_input(7, b"never sent".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "an ended stream must stay disarmed regardless of a later detach refusal"
+        );
+    }
+
+    /// Review round 2's own other finding: the attach refusal path was untested. Nothing
+    /// opens on either side, the window is told - the symmetric case to the stream-never-
+    /// attached negative control above, proven here directly from a refusal rather than
+    /// from no attach at all.
+    #[test]
+    fn a_pane_attach_refused_opens_nothing_on_either_side() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.attach(9, "sess:1.9".to_owned());
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.attach");
+
+        let refusal = ApiError::new(ErrorCode::NoSuchTarget, "no such pane");
+        let reply_bytes = Connection::reply(id, Response::Error(refusal.clone()));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the refusal");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Attached {
+            tag,
+            result: Err(error),
+        } = event
+        else {
+            panic!("expected a refused Attached event, got {event:?}");
+        };
+        assert_eq!(tag, 9);
+        assert_eq!(error, refusal);
+
+        // Neither side ever opened anything for this attach - an arbitrary stream id this
+        // attach would have been free to pick, never opened, still decodes as
+        // `UnknownStream`/`Disconnected` on the reader's own side.
+        server_side
+            .write_all(&encode_update(50, &sample_update()))
+            .expect("write an update on a stream this attach never opened");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Disconnected),
+            "a refused attach must open nothing on the reader's own side, got {event:?}"
+        );
     }
 }

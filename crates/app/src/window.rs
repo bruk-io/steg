@@ -3007,6 +3007,7 @@ impl Render for AppWindow {
                             .child(div().flex_1().child(terminal_element::terminal(
                                 Rc::clone(&state.model),
                                 Rc::clone(&state.scrollback),
+                                Rc::clone(&state.selection),
                                 state.metrics.clone(),
                                 terminal_theme,
                                 unfocused_outline_colour,
@@ -3029,6 +3030,7 @@ impl Render for AppWindow {
                         positioned.child(terminal_element::terminal(
                             Rc::clone(&state.model),
                             Rc::clone(&state.scrollback),
+                            Rc::clone(&state.selection),
                             state.metrics.clone(),
                             terminal_theme,
                             unfocused_outline_colour,

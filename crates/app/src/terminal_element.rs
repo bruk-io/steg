@@ -42,6 +42,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -51,7 +52,7 @@ use gpui::{
     ParentElement as _, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Styled as _,
     Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
 };
-use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline};
+use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, RowId, Run, Underline};
 use steg_ui::foundations::TerminalTheme;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -61,6 +62,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::metrics::{CellMetrics, terminal_font_features};
 use crate::model::{Model, columns_per_grapheme, run_columns};
 use crate::scrollback::Scrollback;
+use crate::selection::Selection;
 use crate::size;
 
 fn rgb_to_hsla(rgb: Rgb) -> Hsla {
@@ -192,9 +194,10 @@ fn pane_background(pane_focused: bool, theme: &TerminalTheme) -> Hsla {
               cursor fade each need; bundling them would not make any of them optional or \
               grouped by a real relationship between them"
 )]
-pub fn terminal(
+pub(crate) fn terminal(
     model: Rc<RefCell<Model>>,
     scrollback: Rc<RefCell<Scrollback>>,
+    selection: Rc<RefCell<Option<Selection>>>,
     metrics: CellMetrics,
     theme: TerminalTheme,
     unfocused_outline_colour: Hsla,
@@ -284,7 +287,16 @@ pub fn terminal(
                         model_ref.rows(),
                         viewport_rows,
                     );
-                    paint_grid(&rows, &metrics, &theme, &row_cache, bounds, window, cx);
+                    // By absolute row, not by screen position, so the highlight stays on its
+                    // text whether the view follows the live screen or is scrolled back.
+                    let selected = selected_columns(
+                        selection.borrow().as_ref(),
+                        scrollback_ref.view_top(model_ref.top_row(), viewport_rows),
+                        rows.len(),
+                    );
+                    paint_grid(
+                        &rows, &selected, &metrics, &theme, &row_cache, bounds, window, cx,
+                    );
                     // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
                     // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
                     // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
@@ -356,8 +368,18 @@ pub fn cursor_fade_state(clock: Rc<dyn Clock>) -> Rc<RefCell<CursorFadeState>> {
 /// `Writer` in sight, which is what R3's own acceptance test actually asks for ("the app's
 /// model, given rows behind the live screen, draws them in place of the current screen
 /// with no call to the writer").
+///
+/// Painted in three passes over the whole grid: run backgrounds, then the highlight over
+/// `selected` (each row's selected columns), then glyphs. `theme.selection` is opaque, so it
+/// must cover a cell's own background and must not cover its text.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the grid, what is selected on it and the window's own paint handles are \
+              separate inputs with no relationship a struct would name"
+)]
 fn paint_grid(
     rows: &[&Row],
+    selected: &[Option<Range<u16>>],
     metrics: &CellMetrics,
     theme: &TerminalTheme,
     row_cache: &Rc<RefCell<RowCache>>,
@@ -372,6 +394,7 @@ fn paint_grid(
     let row_count = rows.len() as u16;
     let visible_rows = metrics.visible_rows(bounds, row_count);
     let visible_columns = metrics.visible_columns(bounds);
+    let mut runs: Vec<(CachedRun, RunPlacement)> = Vec::new();
 
     for (index, row) in rows.iter().enumerate().take(usize::from(visible_rows)) {
         #[expect(
@@ -404,15 +427,64 @@ fn paint_grid(
                     columns_per_grapheme: per_grapheme_width,
                     row: row_index,
                 };
-                if let Err(error) =
-                    paint_cached_run(&cached, &placement, bounds.origin, metrics, window, cx)
-                {
-                    eprintln!("painting a run failed: {error}");
-                }
+                paint_cached_run(
+                    &cached,
+                    &placement,
+                    bounds.origin,
+                    metrics,
+                    |line, origin| {
+                        paint_background(line, origin, metrics.line_height, window, cx);
+                    },
+                );
+                runs.push((cached, placement));
             }
             column = column.saturating_add(width);
         }
     }
+
+    for (row, columns) in (0..visible_rows).zip(selected) {
+        if let Some(span) = columns
+            .clone()
+            .and_then(|columns| visible_span(columns, visible_columns))
+        {
+            let origin = cell_origin(
+                bounds.origin,
+                metrics.cell_width,
+                metrics.line_height,
+                span.start,
+                row,
+            );
+            let size = gpui::size(
+                metrics.cell_width * f32::from(span.end - span.start),
+                metrics.line_height,
+            );
+            window.paint_quad(fill(Bounds::new(origin, size), theme.selection));
+        }
+    }
+
+    for (cached, placement) in &runs {
+        paint_cached_run(cached, placement, bounds.origin, metrics, |line, origin| {
+            paint_glyphs(line, origin, metrics.line_height, window, cx);
+        });
+    }
+}
+
+/// The selected columns of each of the `row_count` rows drawn from `view_top` down.
+fn selected_columns(
+    selection: Option<&Selection>,
+    view_top: RowId,
+    row_count: usize,
+) -> Vec<Option<Range<u16>>> {
+    (view_top.offset..)
+        .take(row_count)
+        .map(|offset| selection?.columns_on(RowId { offset, ..view_top }))
+        .collect()
+}
+
+/// `columns` cropped to the columns the pane shows. `None` if none of them are shown.
+fn visible_span(columns: Range<u16>, visible_columns: u16) -> Option<Range<u16>> {
+    let end = columns.end.min(visible_columns);
+    (columns.start < end).then_some(columns.start..end)
 }
 
 /// The pixel origin of the cell at (`column`, `row`) - the one place that arithmetic is
@@ -859,10 +931,6 @@ fn every_glyph_position_is_safe(
     true
 }
 
-/// Paints whichever path `cached` took: the single shaped line at its own run-start
-/// origin, or one tiny shaped line per grapheme, each at its own column's explicit origin
-/// (module doc) - a glyph belonging to one grapheme can never move where the next
-/// grapheme's own shaped line is painted, since each is its own call with its own origin.
 /// Where one run sits on the grid - bundled so [`paint_cached_run`] takes one placement
 /// argument rather than three separate column/row numbers.
 struct RunPlacement {
@@ -871,25 +939,28 @@ struct RunPlacement {
     row: u16,
 }
 
+/// Calls `paint` for whichever path `cached` took: the single shaped line at its own run-start
+/// origin, or one tiny shaped line per grapheme, each at its own column's explicit origin
+/// (module doc) - a glyph belonging to one grapheme can never move where the next
+/// grapheme's own shaped line is painted, since each is its own call with its own origin.
 fn paint_cached_run(
     cached: &CachedRun,
     placement: &RunPlacement,
     bounds_origin: Point<Pixels>,
     metrics: &CellMetrics,
-    window: &mut Window,
-    cx: &mut App,
-) -> Result<(), String> {
+    mut paint: impl FnMut(&ShapedLine, Point<Pixels>),
+) {
+    let origin_of = |column| {
+        cell_origin(
+            bounds_origin,
+            metrics.cell_width,
+            metrics.line_height,
+            column,
+            placement.row,
+        )
+    };
     match cached {
-        CachedRun::Whole(shaped) => {
-            let origin = cell_origin(
-                bounds_origin,
-                metrics.cell_width,
-                metrics.line_height,
-                placement.start_column,
-                placement.row,
-            );
-            paint_shaped_line(shaped, origin, metrics.line_height, window, cx)
-        }
+        CachedRun::Whole(shaped) => paint(shaped, origin_of(placement.start_column)),
         CachedRun::PerGrapheme(lines) => {
             for (index, shaped) in lines.iter().enumerate() {
                 #[expect(
@@ -899,35 +970,41 @@ fn paint_cached_run(
                 let grapheme_rank = index as u16;
                 let column =
                     placement.start_column + grapheme_rank * placement.columns_per_grapheme;
-                let origin = cell_origin(
-                    bounds_origin,
-                    metrics.cell_width,
-                    metrics.line_height,
-                    column,
-                    placement.row,
-                );
-                paint_shaped_line(shaped, origin, metrics.line_height, window, cx)?;
+                paint(shaped, origin_of(column));
             }
-            Ok(())
         }
     }
 }
 
-fn paint_shaped_line(
+/// One shaped line's cell backgrounds, without its text.
+fn paint_background(
     shaped: &ShapedLine,
     origin: Point<Pixels>,
     line_height: Pixels,
     window: &mut Window,
     cx: &mut App,
-) -> Result<(), String> {
+) {
     // Alignment is a no-op with `align_width: None` (gpui's `paint_line`), which preserves
     // how this painted before.
-    shaped
-        .paint_background(origin, line_height, TextAlign::default(), None, window, cx)
-        .map_err(|error| format!("background: {error}"))?;
-    shaped
-        .paint(origin, line_height, TextAlign::default(), None, window, cx)
-        .map_err(|error| format!("text: {error}"))
+    if let Err(error) =
+        shaped.paint_background(origin, line_height, TextAlign::default(), None, window, cx)
+    {
+        eprintln!("painting a run's background failed: {error}");
+    }
+}
+
+/// One shaped line's text, with its underline and strikethrough. Same no-op alignment as
+/// [`paint_background`].
+fn paint_glyphs(
+    shaped: &ShapedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Err(error) = shaped.paint(origin, line_height, TextAlign::default(), None, window, cx) {
+        eprintln!("painting a run's text failed: {error}");
+    }
 }
 
 fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
@@ -1442,7 +1519,7 @@ fn paint_cursor_glyph_reveal(
             bounds: piece_bounds[index],
         };
         window.with_content_mask(Some(mask), |window| {
-            // Same no-op alignment as `paint_shaped_line` above: the mask already confines
+            // Same no-op alignment as `paint_background` above: the mask already confines
             // this piece, so there is no wider box for `TextAlign` to align within.
             let _ = shaped.paint(
                 origin,
@@ -1497,6 +1574,8 @@ fn schedule_fade_wake(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    use crate::selection::{CellPoint, Granularity, ScreenRows};
 
     // --- pane_background / cursor_paint_plan together (`a-window-to-work-in` task 05,
     // --- R6): the per-pane paint-plan logic, with no window at all - the one place
@@ -2511,5 +2590,49 @@ mod tests {
         fake.0.set(an_hour_later);
         update_focus_tracking(&fade, true);
         assert_eq!(fade.borrow().cycle_started_at, an_hour_later);
+    }
+
+    // --- The highlight -------------------------------------------------------------------
+
+    #[test]
+    fn a_highlight_is_cropped_to_the_columns_the_pane_shows() {
+        assert_eq!(visible_span(3..u16::MAX, 80), Some(3..80));
+        assert_eq!(visible_span(3..5, 80), Some(3..5));
+        assert_eq!(visible_span(80..90, 80), None, "past the edge");
+        assert_eq!(visible_span(3..3, 80), None, "empty");
+    }
+
+    #[test]
+    fn each_drawn_row_gets_the_columns_selected_on_it_wherever_the_view_starts() {
+        let row = |offset| RowId { epoch: 0, offset };
+        let live = vec![Row::new(), Row::new(), Row::new()];
+        let mut held = Scrollback::new();
+        held.observe_screen(row(10), row(0), false);
+        let screen = ScreenRows {
+            top_row: row(10),
+            oldest_row: row(0),
+            alternate_screen: false,
+            live: &live,
+            held: &held,
+        };
+        let at = |offset, column| CellPoint {
+            row: row(offset),
+            column,
+        };
+        let mut selection =
+            Selection::begin(at(10, 4), Granularity::Cell, &screen).expect("row 10 is live");
+        selection.extend(at(11, 2), &screen);
+
+        let (first, last) = (Some(4..u16::MAX), Some(0..3));
+        assert_eq!(
+            selected_columns(Some(&selection), row(10), 3),
+            [first.clone(), last.clone(), None]
+        );
+        assert_eq!(
+            selected_columns(Some(&selection), row(8), 4),
+            [None, None, first, last],
+            "scrolled back by two"
+        );
+        assert_eq!(selected_columns(None, row(10), 2), [None, None]);
     }
 }

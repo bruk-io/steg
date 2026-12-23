@@ -301,8 +301,24 @@ impl Phase {
     fn current_pane_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
         match self {
             Self::Attached(attachment) => {
-                let current = attachment.current_pane;
+                let current = current_pane_for_display(attachment);
                 Some((attachment.panes.get_mut(&current)?, &mut attachment.writer))
+            }
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// The pane holding a pressed button, and the shared writer - where a release or a drag
+    /// goes (R7: a gesture "keeps going to the pane that captured it until release"), even
+    /// if the current pane has changed since the press.
+    fn capturing_pane_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
+        match self {
+            Self::Attached(attachment) => {
+                let capturing = capturing_pane(&attachment.panes)?;
+                Some((
+                    attachment.panes.get_mut(&capturing)?,
+                    &mut attachment.writer,
+                ))
             }
             Self::Connecting | Self::Disconnected(_) => None,
         }
@@ -313,7 +329,9 @@ impl Phase {
     /// check, `bounds_for_range`).
     fn current_pane(&self) -> Option<&AttachedState> {
         match self {
-            Self::Attached(attachment) => attachment.panes.get(&attachment.current_pane),
+            Self::Attached(attachment) => {
+                attachment.panes.get(&current_pane_for_display(attachment))
+            }
             Self::Connecting | Self::Disconnected(_) => None,
         }
     }
@@ -618,21 +636,28 @@ fn resolve_current_pane(
     unanswered_focus_request.map_or(current_pane, |(_, pane_id)| pane_id)
 }
 
-/// `handle_focus_reply`'s own decision, extracted the same way and for the same reason
-/// `resolve_current_pane` is: `unanswered_focus_request` cleared to `None` if `tag` is the
-/// one it is waiting on, unchanged otherwise (not this call's own reply, or already
-/// cleared some other way). Takes no `Result` at all - the coordinator's own holding point
-/// ("the reply clears the field; a refusal clears it too") is true *because* this
-/// decision never looks at which one arrived, never because it inspects both and answers
-/// the same either way.
+/// Which pane is current once the reply tagged `tag` has arrived, or `None` if that reply
+/// does not answer the outstanding focus request (so nothing changes). A granted focus is
+/// itself the server's word that the clicked pane is now current: falling back to
+/// `current_pane` instead would name the *previous* pane until the next reconciliation, and
+/// the fill and the keys would jump back to it in between. A refusal does fall back.
 fn resolve_focus_reply(
     unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    current_pane: steg_sdk::PaneId,
     tag: CallTag,
-) -> Option<(CallTag, steg_sdk::PaneId)> {
-    match unanswered_focus_request {
-        Some((awaiting, _)) if awaiting == tag => None,
-        other => other,
-    }
+    granted: bool,
+) -> Option<steg_sdk::PaneId> {
+    let (awaiting, requested) = unanswered_focus_request?;
+    (awaiting == tag).then_some(if granted { requested } else { current_pane })
+}
+
+/// The pane holding a pressed button, if any - at most one, since one pointer presses one
+/// pane at a time.
+fn capturing_pane(panes: &HashMap<steg_sdk::PaneId, AttachedState>) -> Option<steg_sdk::PaneId> {
+    panes
+        .iter()
+        .find(|(_, state)| state.pointer_capture.is_held())
+        .map(|(pane_id, _)| *pane_id)
 }
 
 /// Whether `pane_id` is the one `current_pane_for_display` names (`a-window-to-work-in`
@@ -1145,14 +1170,14 @@ impl AppWindow {
             // `tab.show`'s own reply (`a-window-to-work-in` task 11) or a click's own
             // `pane.focus` reply (task 06) - both travel the one general call path task 29
             // built, told apart only by which `CallTag` each is waiting on, never by a
-            // second kind of event. `result` is cloned once: each of the two handlers
+            // second kind of event. Each of the two handlers
             // checks its own tag first and returns at once if this reply is not its own
             // (at most one of them ever does anything with a given `tag` - this crate
             // mints every tag itself, from the one counter `Attachment::next_call_tag`
             // is, so two outstanding calls are never given the same one).
             ClientEvent::CallReply { tag, result } => {
-                self.handle_show_reply(tag, result.clone(), cx);
-                self.handle_focus_reply(tag, result, cx);
+                self.handle_focus_reply(tag, &result, cx);
+                self.handle_show_reply(tag, result, cx);
                 false
             }
             // A run-time `pane.attach`'s own reply - a reconciliation cycle's own second
@@ -1276,35 +1301,32 @@ impl AppWindow {
         };
     }
 
-    /// A click's own `pane.focus` reply (`a-window-to-work-in` task 06, R1's own one
-    /// exception) - ignored outright if `tag` does not match `Attachment::unanswered_
-    /// focus_request`'s own (not this click's own call, or a stale reply: the field
-    /// already cleared some other way - `commit_reconciliation`'s own unconditional clear,
-    /// or an earlier reply for the same tag already handled once). `Ok` and `Err` are
-    /// treated exactly alike: a refusal clears the field the same way a success does
-    /// (coordinator's own holding point: "a refusal clears it too and the window falls
-    /// back to the server's truth") - this method's whole job is closing the one gap the
-    /// field exists for, never deciding what the refusal *means* (nothing here retries or
-    /// reports it; the next reconciliation cycle, triggered by whatever `pane.focused`
-    /// event a *successful* `pane.focus` made elsewhere would still cause, is what the
-    /// server's own truth catches up through, the same path every other change does).
+    /// A click's own `pane.focus` reply - ignored if it does not answer the outstanding
+    /// request (a later click superseded it, or a reconciliation already discarded the
+    /// belief). Granted or refused, the belief ends here (R1); `resolve_focus_reply` has
+    /// what each leaves current.
     fn handle_focus_reply(
         &mut self,
         tag: CallTag,
-        result: Result<Value, steg_sdk::ApiError>,
+        result: &Result<Value, steg_sdk::ApiError>,
         cx: &mut Context<Self>,
     ) {
-        let _ = result;
         let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
-        let next = resolve_focus_reply(attachment.unanswered_focus_request, tag);
-        if next == attachment.unanswered_focus_request {
-            // Either nothing was outstanding, or this reply answers some other, already-
-            // resolved tag - no change, so no repaint to trigger either.
+        let Some(current) = resolve_focus_reply(
+            attachment.unanswered_focus_request,
+            attachment.current_pane,
+            tag,
+            result.is_ok(),
+        ) else {
             return;
+        };
+        attachment.unanswered_focus_request = None;
+        // The clicked pane can have been removed while the request was out.
+        if attachment.panes.contains_key(&current) {
+            attachment.current_pane = current;
         }
-        attachment.unanswered_focus_request = next;
         cx.notify();
     }
 
@@ -2007,7 +2029,7 @@ impl AppWindow {
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
     pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
+        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() {
@@ -2054,7 +2076,7 @@ impl AppWindow {
     /// where the press itself landed. Never stops propagation, the same reason
     /// `on_mouse_up` does not.
     pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
+        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
         if state.ended.is_some() || !state.pointer_capture.is_held() {
@@ -4442,30 +4464,36 @@ mod focus_request_tests {
         assert_eq!(resolve_current_pane(None, pane(1)), pane(1));
     }
 
-    /// A reply naming the outstanding tag clears the belief - the coordinator's own
-    /// holding point: "the reply clears the field." This same input shape is also what a
-    /// *refusal's* own tag match looks like (`handle_focus_reply`'s own doc: the decision
-    /// never inspects `Ok`/`Err` at all) - "a refusal clears it too" is this same case,
-    /// not a second one to test separately.
+    /// A granted focus leaves the clicked pane current, though the last fetched tree still
+    /// names the old one - or the fill and the keys would jump back until the next fetch.
     #[test]
-    fn a_reply_matching_the_outstanding_tag_clears_the_belief() {
-        assert_eq!(resolve_focus_reply(Some((7, pane(2))), 7), None);
-    }
-
-    /// A reply for some other tag - not this click's own outstanding request - changes
-    /// nothing: never the stale-reply confusion a wrong tag match would risk.
-    #[test]
-    fn a_reply_for_a_different_tag_leaves_the_belief_untouched() {
+    fn a_granted_focus_leaves_the_clicked_pane_current() {
         assert_eq!(
-            resolve_focus_reply(Some((7, pane(2))), 8),
-            Some((7, pane(2)))
+            resolve_focus_reply(Some((7, pane(2))), pane(1), 7, true),
+            Some(pane(2))
         );
     }
 
-    /// Nothing outstanding at all - any reply, however tagged, changes nothing.
+    #[test]
+    fn a_refused_focus_falls_back_to_the_last_fetched_current_pane() {
+        assert_eq!(
+            resolve_focus_reply(Some((7, pane(2))), pane(1), 7, false),
+            Some(pane(1))
+        );
+    }
+
+    /// Two quick clicks: the first one's reply must not end the second one's belief.
+    #[test]
+    fn a_reply_to_an_earlier_click_changes_nothing() {
+        assert_eq!(
+            resolve_focus_reply(Some((8, pane(3))), pane(1), 7, true),
+            None
+        );
+    }
+
     #[test]
     fn a_reply_with_nothing_outstanding_changes_nothing() {
-        assert_eq!(resolve_focus_reply(None, 7), None);
+        assert_eq!(resolve_focus_reply(None, pane(1), 7, true), None);
     }
 }
 
@@ -4816,7 +4844,7 @@ mod reconciliation_cycle_tests {
     };
 
     use super::{
-        AttachedState, decide_fresh_layout_removals, decide_new_leaves_to_attach,
+        AttachedState, capturing_pane, decide_fresh_layout_removals, decide_new_leaves_to_attach,
         declare_sizes_for_layout, resolve_current_pane, resolve_focus_reply,
     };
     use crate::client::{self, CallTag, Client, ClientEvent, Writer};
@@ -5943,8 +5971,10 @@ mod reconciliation_cycle_tests {
             panic!("expected a CallReply for pane.focus, got {event:?}");
         };
         assert_eq!(got_tag, tag);
-        let unanswered_focus_request = resolve_focus_reply(Some((tag, pane_id)), got_tag);
-        assert_eq!(unanswered_focus_request, None);
+        assert_eq!(
+            resolve_focus_reply(Some((tag, pane_id)), pane(1), got_tag, true),
+            Some(pane(2))
+        );
     }
 
     /// The coordinator's own holding point: a refusal clears the field too, and the
@@ -5977,15 +6007,27 @@ mod reconciliation_cycle_tests {
         };
         assert_eq!(got_tag, tag);
 
-        let unanswered_focus_request = resolve_focus_reply(Some((tag, pane(2))), got_tag);
         assert_eq!(
-            unanswered_focus_request, None,
-            "a refusal must clear the field, the same as a success"
+            resolve_focus_reply(Some((tag, pane(2))), pane(1), got_tag, false),
+            Some(pane(1)),
+            "a refusal must fall back to the server's own current pane"
         );
-        assert_eq!(
-            resolve_current_pane(unanswered_focus_request, pane(1)),
-            pane(1),
-            "with the belief cleared, the server's own current_pane stands again"
-        );
+    }
+
+    /// A release or a drag goes to the pane that took the press, whichever pane is current
+    /// by then - otherwise that pane's program sees a press that is never released.
+    #[test]
+    fn a_gesture_belongs_to_the_pane_that_took_the_press() {
+        let mut panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        assert_eq!(capturing_pane(&panes), None);
+        panes
+            .get_mut(&pane(2))
+            .expect("pane 2")
+            .pointer_capture
+            .press(mouse::Button::Left, (1, 1), None);
+        assert_eq!(capturing_pane(&panes), Some(pane(2)));
     }
 }

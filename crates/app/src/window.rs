@@ -576,10 +576,8 @@ fn declare_sizes_for_layout(
 /// share it - task 25's own `end_every_attachment`, built against a map of independent
 /// pairs under the belief each pane would get its own connection, is simplified to this
 /// single-pair shape now that belief is settled otherwise). A plain function over the
-/// connection objects themselves, not over [`Attachment`] (which owns a `Task<()>` and a
-/// `Subscription`, neither constructible outside a real window - `crates/app/CLAUDE.md`'s
-/// own rule: what can be decided without a window is a plain function tested without
-/// one), so the window-less test below exercises exactly this and nothing else. `Client::
+/// connection objects themselves, not over [`Attachment`], because it needs nothing else of
+/// one, so the window-less test below exercises exactly this and nothing else. `Client::
 /// stop`/`Writer::stop` each shut their own socket down and join their own thread
 /// (`client.rs`'s own doc on both); calling both is everything `teardown` itself used to
 /// do for the one pair it now always has.
@@ -622,9 +620,8 @@ fn panes_in_layout_order<'a, V>(
 ///
 /// **The one place to change**, not a second helper to add beside it - every caller
 /// already goes through this one function. The decision itself is `resolve_current_pane`,
-/// below, a thin extraction for testability alone (`Attachment` cannot be built in any
-/// test - `Task<()>`/`Subscription`, `crates/app/CLAUDE.md`'s own rule) - never a second,
-/// competing "which pane is current" source: this is the only caller of it.
+/// below, which takes only the two values it reads - never a second, competing "which pane is
+/// current" source: this is the only caller of it.
 fn current_pane_for_display(attachment: &Attachment) -> steg_sdk::PaneId {
     resolve_current_pane(attachment.unanswered_focus_request, attachment.current_pane)
 }
@@ -5583,8 +5580,8 @@ mod declare_sizes_for_layout_tests {
 /// driven exactly the sequence `begin_reconciliation_cycle`/`handle_show_reply`/
 /// `handle_pane_attach_reply`/`commit_reconciliation` perform, over a real `Client`/
 /// `Writer` pair and a real fake server - but on plain local state instead of
-/// `Attachment`, which cannot be built in a test (`Task<()>`/`Subscription`, neither
-/// constructible outside a real window, `crates/app/CLAUDE.md`'s own rule). This is the
+/// `Attachment`, because those four are `AppWindow` methods that need a real window's
+/// `Context`. (An `Attachment` alone can be built in a test: `attachment_tests`.) This is the
 /// "window-state test with a fake server whose frames are real" the orchestrator asked
 /// for, for each of four scenarios; the sequence itself is the same code reviewed here,
 /// not a second copy of the glue's own logic.
@@ -5631,7 +5628,7 @@ mod reconciliation_cycle_tests {
     /// reading these events for real (`handle_show_reply`/`handle_pane_attach_reply`'s
     /// own job in production) is the entire point here, so this module keeps its own
     /// copy rather than widen that one.
-    fn start_full_pair(
+    pub(super) fn start_full_pair(
         streams: &[u32],
     ) -> (UnixStream, Client, Writer, UnboundedReceiver<ClientEvent>) {
         let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
@@ -5699,7 +5696,7 @@ mod reconciliation_cycle_tests {
         }
     }
 
-    fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
+    pub(super) fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
         let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
             rows: Vec::new(),
             cursor: Cursor {
@@ -6792,5 +6789,94 @@ mod reconciliation_cycle_tests {
             .pointer_capture
             .press(mouse::Button::Left, (1, 1), None);
         assert_eq!(capturing_pane(&panes), Some(pane(2)));
+    }
+}
+
+/// Tests over a whole, real [`Attachment`]: what the window holds once connected, with a fake
+/// server on the other end of a socket pair and no window.
+#[cfg(test)]
+mod attachment_tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    use gpui::{Bounds, Subscription, Task, point, px};
+    use steg_sdk::{Layout, Orientation, PaneId, Ratio, TabId};
+
+    use super::reconciliation_cycle_tests::{start_full_pair, test_pane};
+    use super::{AttachedState, Attachment, Reconciliation, current_pane_for_display};
+    use crate::client::{Client, Writer};
+    use crate::size::{self, GridSize};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn split(orientation: Orientation, first: Layout, second: Layout) -> Layout {
+        Layout::Split {
+            orientation,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn test_attachment(
+        client: Client,
+        writer: Writer,
+        layout: Layout,
+        panes: HashMap<PaneId, AttachedState>,
+        current_pane: PaneId,
+    ) -> Attachment {
+        Attachment {
+            client,
+            writer,
+            _receive_task: Task::ready(()),
+            _resize_subscription: Subscription::new(|| {}),
+            tab_target: "sess:tab".to_owned(),
+            layout,
+            current_pane,
+            streams: panes
+                .iter()
+                .map(|(id, state)| (state.stream, *id))
+                .collect(),
+            panes,
+            watching: true,
+            declared_tab_size: Cell::new(GridSize {
+                columns: size::MIN_COLUMNS,
+                rows: size::MIN_ROWS,
+            }),
+            tab_id: TabId::from_raw(1),
+            content: Cell::new(Bounds::new(
+                point(px(0.0), px(0.0)),
+                gpui::size(px(600.0), px(400.0)),
+            )),
+            reconciliation: Reconciliation::Idle,
+            reconciliation_pending: false,
+            next_call_tag: Cell::new(1),
+            consecutive_uncommitted_cycles: 0,
+            unanswered_focus_request: None,
+        }
+    }
+
+    #[test]
+    fn the_pane_asked_for_is_current_until_the_server_answers() {
+        let (_server_side, client, writer, _events) = start_full_pair(&[7, 8]);
+        let mut attachment = test_attachment(
+            client,
+            writer,
+            split(
+                Orientation::Horizontal,
+                Layout::Pane(pane(1)),
+                Layout::Pane(pane(2)),
+            ),
+            HashMap::from([
+                (pane(1), test_pane(7, "sess:tab.1")),
+                (pane(2), test_pane(8, "sess:tab.2")),
+            ]),
+            pane(1),
+        );
+        assert_eq!(current_pane_for_display(&attachment), pane(1));
+        attachment.unanswered_focus_request = Some((1, pane(2)));
+        assert_eq!(current_pane_for_display(&attachment), pane(2));
     }
 }

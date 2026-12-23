@@ -228,7 +228,7 @@ impl Scrollback {
 
     /// Folds in what the live screen most recently reported - `window.rs`'s own call site
     /// is every `ClientEvent::Update` (`Model::top_row`/`Model::oldest_row`/`Model::
-    /// alternate_screen`, read right after `Model::apply`), plus once at attach. Four
+    /// alternate_screen`, read right after `Model::apply`), plus once at attach. Five
     /// decisions, in order:
     ///
     /// - **The alternate screen** (item 9): while it is active, there is no scrollback view
@@ -257,6 +257,8 @@ impl Scrollback {
     ///   close. Instead it is shifted up to the new floor and shrunk to match (`shift_
     ///   continuation_to_floor`), and dropped only once the whole owed range is behind the
     ///   floor - genuinely gone, not merely relocated.
+    /// - **An anchor at or after `top_row`**: the row the view started at is live again, so
+    ///   the view follows the live screen, as [`Scrollback::scroll_by`] would have it.
     pub(crate) fn observe_screen(
         &mut self,
         top_row: RowId,
@@ -288,6 +290,13 @@ impl Scrollback {
             {
                 self.anchor = Anchor::At(oldest_row);
             }
+        }
+        // Last, so it sees the clamp above. An anchor kept on a live row would take the view
+        // back there once output scrolled that row off.
+        if let Anchor::At(id) = self.anchor
+            && id.offset >= top_row.offset
+        {
+            self.anchor = Anchor::Live;
         }
     }
 

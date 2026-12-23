@@ -2061,7 +2061,7 @@ fn press_in_pane(state: &mut AttachedState, event: &MouseDownEvent) -> bool {
     let reported = mode.filter(|_| decision == Decision::Report);
     let selects = is_left && decision == Decision::Select;
     let cell = if selects {
-        Some(cell_for_captured_event(state, event.position))
+        Some(nearest_cell(state, event.position, drawn_rows(state)))
     } else {
         metrics::cell_at_point(
             event.position,
@@ -2092,6 +2092,11 @@ fn press_in_pane(state: &mut AttachedState, event: &MouseDownEvent) -> bool {
 /// program was told about never turns into one.
 fn drag_in_pane(state: &mut AttachedState, event: &MouseMoveEvent) -> GestureEffect {
     let Some(button) = event.pressed_button else {
+        // The release never arrived. Without this the wheel would go on moving the selection.
+        if state.pointer_capture.selecting_cell().is_some() {
+            state.pointer_capture.clear();
+            reconcile_selection(state);
+        }
         return GestureEffect::default();
     };
     let cell = cell_for_captured_event(state, event.position);
@@ -2137,23 +2142,23 @@ fn release_in_pane(state: &mut AttachedState, event: &MouseUpEvent) -> GestureEf
     // The clamped cell (`cell_for_captured_event`'s own doc): a release reached through the
     // window-level listener can land anywhere on screen, even outside this window entirely.
     let cell = cell_for_captured_event(state, event.position);
-    let ends_a_selection =
-        button == mouse::Button::Left && state.pointer_capture.selecting_cell().is_some();
-    let repaint =
-        ends_a_selection && state.pointer_capture.moved(cell) && extend_selection(state, cell);
-    let Some((_, cell, reported)) = state.pointer_capture.release(button, cell) else {
+    let selecting = state.pointer_capture.selecting_cell();
+    // The held button from here on: the one that came up may be named differently.
+    let Some((button, cell, reported)) = state.pointer_capture.release(button, cell) else {
         return GestureEffect::default();
     };
-    if ends_a_selection {
+    let repaint = selecting.is_some_and(|last| last != cell) && extend_selection(state, cell);
+    if selecting.is_some() {
         reconcile_selection(state);
     }
     GestureEffect {
         report: reported.and_then(|mode| {
-            mouse_report_bytes_for_cell(
+            mouse::mouse_report_bytes(
                 mouse::Action::Release,
-                event.button,
+                Some(button),
                 event.modifiers,
-                cell,
+                cell.0.saturating_add(1),
+                cell.1.saturating_add(1),
                 mode,
             )
         }),
@@ -2168,6 +2173,15 @@ fn viewport_rows(state: &AttachedState) -> u16 {
         || state.model.borrow().row_count(),
         |bounds| state.metrics.visible_rows(bounds, u16::MAX),
     )
+}
+
+/// How many rows of text are drawn right now. A scrolled-back view fills the pane, so this can
+/// be more than the grid has, when another client declared a smaller size.
+fn drawn_rows(state: &AttachedState) -> u16 {
+    let viewport = viewport_rows(state);
+    let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    let rows = scrollback.rows_to_draw(model.top_row(), model.rows(), viewport);
+    u16::try_from(rows.len()).map_or(viewport, |drawn| drawn.min(viewport))
 }
 
 /// The row drawn at the top of the pane right now.
@@ -2219,13 +2233,17 @@ fn reconcile_selection(state: &AttachedState) {
 
 /// Takes a dragged selection to the text now under a still pointer, if the view has moved
 /// since it started at `before`. Never called for output: that would add lines to a
-/// selection nobody moved.
+/// selection nobody moved. The new view may draw fewer rows, and an end left below them would
+/// take in the next lines of output.
 fn follow_view(state: &AttachedState, before: steg_sdk::RowId) -> bool {
     view_top(state) != before
         && state
             .pointer_capture
             .selecting_cell()
-            .is_some_and(|cell| extend_selection(state, cell))
+            .is_some_and(|(column, row)| {
+                let last = drawn_rows(state).saturating_sub(1);
+                extend_selection(state, (column, row.min(last)))
+            })
 }
 
 /// Folds one screen update into everything that reads the screen. The model goes first,
@@ -2551,7 +2569,8 @@ fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
 /// doc) instead of refused the way a press is (`metrics::cell_at_point`) - this task's own
 /// decision: once a button is held, a move or a release can report a real position
 /// anywhere on screen, even outside this window entirely, and xterm's own convention is
-/// to clamp such a gesture to the nearest edge cell, never to drop it. Clamps to
+/// to clamp such a gesture to the nearest edge cell, never to drop it. A selection reaches
+/// every row drawn ([`drawn_rows`]); a gesture the program is told about clamps to
 /// `visible_rows_for(state)` - the viewport's own visible rows, the same bound the
 /// painted grid itself crops to and the ordinary press path's own `bounds.contains`
 /// implicitly caps to - never `Model::row_count()` directly (review nit, task 10's third
@@ -2562,18 +2581,27 @@ fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
 /// called about before the press that started it, which always requires `last_bounds` to
 /// already be `Some`), kept as an honest fallback rather than a panic.
 fn cell_for_captured_event(state: &AttachedState, position: Point<Pixels>) -> (u16, u16) {
+    let rows = if state.pointer_capture.selecting_cell().is_some() {
+        drawn_rows(state)
+    } else {
+        visible_rows_for(state)
+    };
+    nearest_cell(state, position, rows)
+}
+
+/// The cell of the pane's first `rows` rows that is nearest to `position`.
+fn nearest_cell(state: &AttachedState, position: Point<Pixels>, rows: u16) -> (u16, u16) {
     let Some(bounds) = state.last_bounds.get() else {
         return (0, 0);
     };
     let max_columns = state.metrics.visible_columns(bounds);
-    let max_rows = visible_rows_for(state);
     metrics::cell_at_point_clamped(
         position,
         bounds,
         state.metrics.cell_width,
         state.metrics.line_height,
         max_columns,
-        max_rows,
+        rows,
     )
 }
 

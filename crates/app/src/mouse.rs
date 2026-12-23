@@ -256,13 +256,18 @@ impl PointerCapture {
     /// the held one (xterm's own single-tracked-button convention, struct doc: an
     /// unrelated button's own release while a different one is held is not this struct's
     /// to clear - this and "release with nothing held" answer the same way, on purpose).
+    ///
+    /// One mismatch is a real release: gpui turns a left button let go with Ctrl held into a
+    /// right one, so a right release ends a held left press. A right button really pressed in
+    /// this pane would have replaced the left one already.
     pub(crate) fn release(
         &mut self,
         button: Button,
         cell: (u16, u16),
     ) -> Option<(Button, (u16, u16), Option<MouseMode>)> {
         let held = self.held?;
-        if held.button != button {
+        let left_with_ctrl = held.button == Button::Left && button == Button::Right;
+        if held.button != button && !left_with_ctrl {
             return None;
         }
         self.held = None;

@@ -8,13 +8,6 @@
 //! It keeps its own copy of the rows it covers. A view following the live screen never
 //! fetches scrollback, so a selected row that scrolls off could not be read again. The
 //! highlight and the copied text both come from that copy, so they cannot disagree.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the window starts using this module later in the same task"
-    )
-)]
 
 use std::collections::BTreeMap;
 use std::ops::Range;

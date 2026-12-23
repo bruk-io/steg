@@ -14,8 +14,8 @@ use std::thread::JoinHandle;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    App, AsyncWindowContext, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task,
     TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
@@ -1749,6 +1749,15 @@ impl AppWindow {
             cx.stop_propagation();
             return;
         }
+        if is_copy_keystroke(keystroke) {
+            // Consumed even with nothing to copy, like paste. The view and the selection stay
+            // as they are, and an ended pane's text can still be copied.
+            if let Some(text) = self.phase.current_pane().and_then(text_to_copy) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+            return;
+        }
         let bytes = if let Some(state) = self.phase.current_pane() {
             key_bytes_for_model(
                 &state.model.borrow(),
@@ -2672,15 +2681,29 @@ fn send_pasted_text_for_model(
     send_pasted_text(writer, stream, clipboard_text, model.bracketed_paste());
 }
 
-/// A plain Cmd-V: the command key and nothing else besides the key itself (not Cmd-Shift-V,
-/// not Cmd-Option-V) - the exact gesture the approved plan names, no more.
+/// A plain Cmd-V: the exact gesture the approved plan names, no more.
 fn is_paste_keystroke(keystroke: &gpui::Keystroke) -> bool {
-    keystroke.key == "v"
+    is_plain_command_key(keystroke, "v")
+}
+
+/// A plain Cmd-C. Ctrl-C is not one: that is the program's interrupt.
+fn is_copy_keystroke(keystroke: &gpui::Keystroke) -> bool {
+    is_plain_command_key(keystroke, "c")
+}
+
+/// `key` with the command key and nothing else (not Cmd-Shift, not Cmd-Option).
+fn is_plain_command_key(keystroke: &gpui::Keystroke, key: &str) -> bool {
+    keystroke.key == key
         && keystroke.modifiers.platform
         && !keystroke.modifiers.control
         && !keystroke.modifiers.shift
         && !keystroke.modifiers.alt
         && !keystroke.modifiers.function
+}
+
+/// The text Cmd-C hands to the clipboard, or `None` to leave the clipboard as it is.
+fn text_to_copy(state: &AttachedState) -> Option<String> {
+    state.selection.borrow().as_ref()?.text()
 }
 
 /// The standard bracketed-paste end marker (`CSI 201 ~`, DEC private mode 2004) -
@@ -3390,6 +3413,42 @@ mod paste_keystroke_tests {
         ] {
             assert!(!is_paste_keystroke(&keystroke("v", modifiers)));
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_keystroke_tests {
+    use gpui::Modifiers;
+
+    use super::is_copy_keystroke;
+
+    fn is_copy(key: &str, modifiers: Modifiers) -> bool {
+        is_copy_keystroke(&gpui::Keystroke {
+            modifiers,
+            key: key.to_owned(),
+            key_char: None,
+        })
+    }
+
+    #[test]
+    fn only_a_plain_cmd_c_is_the_copy_keystroke() {
+        let command = Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        };
+        assert!(is_copy("c", command));
+        assert!(!is_copy("v", command));
+        assert!(!is_copy("c", Modifiers::default()));
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert!(!is_copy("c", control), "Ctrl-C belongs to the program");
+        let shifted = Modifiers {
+            shift: true,
+            ..command
+        };
+        assert!(!is_copy("c", shifted));
     }
 }
 
@@ -4147,7 +4206,7 @@ mod selection_gesture_tests {
     use super::force_release_every_pane_tests::test_attached_state;
     use super::{
         AttachedState, GestureEffect, apply_page_reply, apply_update, drag_in_pane, follow_view,
-        press_in_pane, release_in_pane, view_top,
+        press_in_pane, release_in_pane, text_to_copy, view_top,
     };
 
     /// Where the grid starts in the window, so that there is a margin to press in.
@@ -4291,15 +4350,11 @@ mod selection_gesture_tests {
         )
     }
 
-    fn selected(state: &AttachedState) -> Option<String> {
-        state.selection.borrow().as_ref()?.text()
-    }
-
     fn select_first_word(state: &mut AttachedState) {
         press(state, 0, 0);
         drag(state, 2, 0);
         release(state, 2, 0);
-        assert_eq!(selected(state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(state).as_deref(), Some("row"));
     }
 
     const NOTHING: GestureEffect = GestureEffect {
@@ -4318,7 +4373,7 @@ mod selection_gesture_tests {
         scrolled_to(&mut state, FIRST + 2);
         assert_eq!(drag(&mut state, 2, 2), REPAINT);
         release(&mut state, 2, 2);
-        assert_eq!(selected(&state).as_deref(), Some("103 end\nrow"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("103 end\nrow"));
     }
 
     #[test]
@@ -4329,7 +4384,7 @@ mod selection_gesture_tests {
         update(&mut state, screen(FIRST, rows, None));
         assert!(!state.pointer_capture.is_held());
         assert_eq!(drag(&mut state, 5, 1), NOTHING);
-        assert_eq!(selected(&state), None);
+        assert_eq!(text_to_copy(&state), None);
     }
 
     #[test]
@@ -4337,9 +4392,13 @@ mod selection_gesture_tests {
         for (clicks, expected) in [(1, None), (2, Some("101")), (3, Some("row 101 end"))] {
             let mut state = pane(None);
             press_in_pane(&mut state, &down(at(5, 1), clicks));
-            assert_eq!(selected(&state).as_deref(), expected, "{clicks} clicks");
+            assert_eq!(text_to_copy(&state).as_deref(), expected, "{clicks} clicks");
             release(&mut state, 5, 1);
-            assert_eq!(selected(&state).as_deref(), expected, "{clicks}, released");
+            assert_eq!(
+                text_to_copy(&state).as_deref(),
+                expected,
+                "{clicks}, released"
+            );
         }
     }
 
@@ -4348,15 +4407,15 @@ mod selection_gesture_tests {
         let mut state = pane(None);
         press_in_pane(&mut state, &down(point(px(LEFT - 5.0), px(TOP + 24.0)), 1));
         drag(&mut state, 2, 1);
-        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
 
         // The strip of half a row under the last one.
         let below = point(px(LEFT + 4.0), px(TOP + 5.25 * 16.0));
         press_in_pane(&mut state, &down(below, 1));
         drag(&mut state, 2, 4);
-        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
         drag(&mut state, 6, 4);
-        assert_eq!(selected(&state).as_deref(), Some("row 104"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 104"));
     }
 
     #[test]
@@ -4376,10 +4435,10 @@ mod selection_gesture_tests {
                 ..down(at(5, 1), 1)
             };
             assert!(!press_in_pane(&mut state, &other));
-            assert_eq!(selected(&state).as_deref(), Some("row"));
+            assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
         }
         assert!(press(&mut state, 5, 1));
-        assert_eq!(selected(&state), None);
+        assert_eq!(text_to_copy(&state), None);
     }
 
     #[test]
@@ -4389,7 +4448,7 @@ mod selection_gesture_tests {
         let rows = (FIRST..).take(ROWS).map(line).collect();
         let mode = Some(reporting(MouseTracking::Button));
         update(&mut state, screen(FIRST, rows, mode));
-        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
         assert!(press(&mut state, 5, 1));
         assert!(state.selection.borrow().is_none());
     }
@@ -4399,7 +4458,7 @@ mod selection_gesture_tests {
         let mut state = pane(None);
         select_first_word(&mut state);
         state.ended = Some(EndReason::Closed);
-        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
         assert!(press_in_pane(&mut state, &down(at(5, 1), 2)));
         assert!(state.selection.borrow().is_none());
         assert!(!state.pointer_capture.is_held());
@@ -4415,7 +4474,7 @@ mod selection_gesture_tests {
         press_in_pane(&mut state, &press);
         assert_eq!(drag(&mut state, 2, 0), REPAINT, "no bytes for the program");
         assert_eq!(release(&mut state, 2, 0), NOTHING);
-        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
     }
 
     #[test]
@@ -4457,7 +4516,7 @@ mod selection_gesture_tests {
         };
         assert_eq!(drag_in_pane(&mut state, &moved), NOTHING);
         assert_eq!(release(&mut state, 5, 4), NOTHING);
-        assert_eq!(selected(&state).as_deref(), Some("104"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("104"));
     }
 
     #[test]
@@ -4465,7 +4524,7 @@ mod selection_gesture_tests {
         let mut state = pane(None);
         press(&mut state, 0, 0);
         assert_eq!(release(&mut state, 2, 0), REPAINT);
-        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
     }
 
     /// Scrolls the view back by `rows`, as a wheel does.
@@ -4495,7 +4554,7 @@ mod selection_gesture_tests {
         drag(&mut state, 5, 3);
         release(&mut state, 5, 3);
         assert_eq!(
-            selected(&state).as_deref(),
+            text_to_copy(&state).as_deref(),
             Some("row 98 end\nrow 99 end\nrow 10"),
             "from a held row into the live screen"
         );
@@ -4510,7 +4569,7 @@ mod selection_gesture_tests {
         scroll_back(&state, 2);
         assert!(follow_view(&state, before));
         assert_eq!(
-            selected(&state).as_deref(),
+            text_to_copy(&state).as_deref(),
             Some("w 98 end\nrow 99 end\nrow")
         );
         assert!(!follow_view(&state, view_top(&state)), "the view is still");
@@ -4525,7 +4584,7 @@ mod selection_gesture_tests {
         assert!(!follow_view(&state, before), "nothing is held to draw yet");
         land_history(&mut state);
         assert_eq!(
-            selected(&state).as_deref(),
+            text_to_copy(&state).as_deref(),
             Some("w 98 end\nrow 99 end\nrow")
         );
     }
@@ -4537,12 +4596,38 @@ mod selection_gesture_tests {
         drag(&mut state, 6, 3);
         release(&mut state, 6, 3);
         scrolled_to(&mut state, FIRST + 2);
-        assert_eq!(selected(&state).as_deref(), Some("row 103"));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 103"));
 
         let mut rows: Vec<Row> = (FIRST + 2..).take(ROWS).map(line).collect();
         rows[1] = row("overwritten");
         update(&mut state, screen(FIRST + 2, rows, None));
         assert!(state.selection.borrow().is_none());
+    }
+
+    #[test]
+    fn there_is_nothing_to_copy_without_selected_text() {
+        let mut state = pane(None);
+        assert_eq!(text_to_copy(&state), None, "never selected");
+        press(&mut state, 0, 0);
+        release(&mut state, 0, 0);
+        assert_eq!(text_to_copy(&state), None, "a plain click");
+        press(&mut state, 12, 0);
+        drag(&mut state, 18, 1);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("\nrow 101 end"));
+        press(&mut state, 12, 0);
+        drag(&mut state, 18, 0);
+        assert_eq!(text_to_copy(&state), None, "only blanks");
+    }
+
+    #[test]
+    fn copying_works_once_the_rows_have_scrolled_off_and_the_pane_has_ended() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        drag(&mut state, 2, 1);
+        release(&mut state, 2, 1);
+        scrolled_to(&mut state, FIRST + 50);
+        state.ended = Some(EndReason::Closed);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 100 end\nrow"));
     }
 }
 

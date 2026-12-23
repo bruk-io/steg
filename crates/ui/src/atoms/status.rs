@@ -378,7 +378,23 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
                 })
         }
         Status::RunningUnknown | Status::Bell => {
-            let colour = theme.ramp_1_violet();
+            // `background: linear-gradient(90deg, {{r1}}, {{r2}}, {{r3}})` - three equal
+            // stops (0%, 50%, 100%, CSS's own default spacing for an unpositioned
+            // three-colour gradient), the same violet/pink/orange `Theme::ramp` already
+            // names, not a flat colour (review finding 3 on pull request 271). GPUI's
+            // own `Background` holds at most two colour stops (`pane_caption::render`'s
+            // own doc on the same limit), so this is two adjacent half-width two-stop
+            // gradients, the identical technique the pane caption's own active backdrop
+            // already uses.
+            let ramp = theme.ramp();
+            let segment_width = px(width.as_f32() * 0.22);
+            let half = |from: Hsla, to: Hsla| {
+                div().flex_grow(1.0).h_full().bg(gpui::linear_gradient(
+                    90.0,
+                    gpui::linear_color_stop(from, 0.0),
+                    gpui::linear_color_stop(to, 1.0),
+                ))
+            };
             div()
                 .relative()
                 .w(width)
@@ -392,8 +408,10 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
                         .left(px(width.as_f32() * 0.35))
                         .top_0()
                         .h_full()
-                        .w(px(width.as_f32() * 0.22))
-                        .bg(colour),
+                        .w(segment_width)
+                        .flex()
+                        .child(half(ramp.stops[0].1, ramp.stops[1].1))
+                        .child(half(ramp.stops[1].1, ramp.stops[2].1)),
                 )
                 .when(matches!(status, Status::Bell), |this| {
                     this.child(
@@ -480,7 +498,7 @@ fn split_bar_geometry(progress: f32) -> (HalfFill, HalfFill) {
         width_fraction: progress.min(50.0) / 50.0,
     };
     let right = HalfFill {
-        edge: FillEdge::Right, // SCRATCH: reproducing the real bug for the control below.
+        edge: FillEdge::Left,
         width_fraction: (progress - 50.0).max(0.0) / 50.0,
     };
     (left, right)

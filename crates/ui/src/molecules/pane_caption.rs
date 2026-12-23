@@ -196,6 +196,17 @@ pub fn render(
             &CONTROLS
         };
         for kind in shown {
+            // Every control's own icon is 16px *except* close, which the artifact draws
+            // at 14px inside the same 24px slot in every row this story shows it (the
+            // "Try it" demo, every "Stories" example, and every row of the Sizes table) -
+            // `tab.rs`'s own `slot_close` already reads this the same way for the
+            // identical glyph; this function's own earlier version wrongly drew all four
+            // at 16px.
+            let icon_size = if matches!(kind, IconKind::Close) {
+                px(14.0)
+            } else {
+                px(16.0)
+            };
             row = row.child(
                 div()
                     .w(px(24.0))
@@ -203,7 +214,7 @@ pub fn render(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon::render(*kind, px(16.0), theme.text_secondary())),
+                    .child(icon::render(*kind, icon_size, theme.text_secondary())),
             );
         }
     }

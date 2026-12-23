@@ -23,7 +23,7 @@ use gpui::{
 use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
 
-use crate::actions::{Action, action_for};
+use crate::actions::{Action, PaneAction, action_for};
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
@@ -201,11 +201,11 @@ struct Attachment {
     /// CYCLES`] before each immediate retry.
     consecutive_uncommitted_cycles: u8,
     /// R1's own one exception (`a-window-to-work-in` task 06): `Some((tag, pane_id))` for
-    /// the span between a focusing click's own `pane.focus` (tagged `tag`, through the
+    /// the span between a click's or a key's own `pane.focus` (tagged `tag`, through the
     /// general call path task 29 built) and that request's own reply - during which
     /// `current_pane_for_display` reads `pane_id` here instead of `Attachment::
     /// current_pane`, since the latest fetched tree is, for exactly that span, known to be
-    /// stale (the click that will change it has already gone out but not yet been
+    /// stale (the request that will change it has already gone out but not yet been
     /// answered). Cleared the instant that reply arrives, `Ok` or `Err` alike
     /// (`handle_focus_reply`), or the instant a reconciliation cycle commits for any other
     /// reason at all (`commit_reconciliation`, cleared unconditionally at its own top,
@@ -396,13 +396,7 @@ impl Phase {
         // leave the `Focus(_) => None` arm unreachable here, and the property unproven).
         let outcome = mouse::mouse_down_outcome(hit, current);
 
-        let Attachment {
-            panes,
-            writer,
-            next_call_tag,
-            unanswered_focus_request,
-            ..
-        } = &mut **attachment;
+        let Attachment { panes, writer, .. } = &mut **attachment;
         let state = panes
             .get_mut(&hit)
             .expect("every leaf of the committed layout has a panes entry");
@@ -437,13 +431,7 @@ impl Phase {
 
         let repaint = match outcome {
             MouseDownOutcome::Focus(pane_id) => {
-                let pane_target = state.pane_target.clone();
-                let tag = next_call_tag.get();
-                next_call_tag.set(tag + 1);
-                let mut params = Map::new();
-                params.insert("target".to_owned(), Value::String(pane_target));
-                writer.call(tag, "pane.focus".to_owned(), params);
-                *unanswered_focus_request = Some((tag, pane_id));
+                focus_pane(attachment, pane_id);
                 // R1's own text: the belief is set "synchronously inside the same click
                 // handler" - the fill mark (R6) must move this same frame, not wait for
                 // the reply.
@@ -482,6 +470,43 @@ impl Phase {
         true
     }
 
+    /// Does what a key asked of the current pane, which may have ended: an ended pane can still
+    /// be split, closed or left. `is_held` is a key repeating. Returns whether to repaint.
+    ///
+    /// A move names the pane it goes to, chosen from the layout on screen, rather than a
+    /// direction for the server to resolve against a layout that may already be newer: the
+    /// keys typed next must go where the server puts the focus.
+    fn act(&mut self, action: PaneAction, is_held: bool) -> bool {
+        if is_held && !action.repeats() {
+            return false;
+        }
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let current = current_pane_for_display(attachment);
+        match action {
+            PaneAction::Split(direction) => {
+                split_pane(attachment, current, direction);
+                false
+            }
+            PaneAction::Close => {
+                close_pane(attachment, current);
+                false
+            }
+            PaneAction::Focus(direction) => {
+                let layout = &attachment.layout;
+                let Some(next) = layout
+                    .neighbour(current, direction)
+                    .or_else(|| layout.far_edge_pane(current, direction))
+                else {
+                    return false;
+                };
+                focus_pane(attachment, next);
+                true
+            }
+        }
+    }
+
     /// Sends `bytes` as input, if attached - a no-op otherwise (there is no writer before
     /// `Phase::Attached`, and nowhere for a keystroke typed before then to go), and also
     /// a no-op once the pane has ended (TASK-1.129, AC #2's "sends no further input") -
@@ -500,6 +525,55 @@ impl Phase {
             state.scrollback.borrow_mut().reset();
             writer.send_input(state.stream, bytes);
         }
+    }
+}
+
+/// Calls `method` with this connection's next tag, which is returned to match the reply by.
+fn send_call(attachment: &mut Attachment, method: &str, params: Map<String, Value>) -> CallTag {
+    let tag = attachment.next_call_tag.get();
+    attachment.next_call_tag.set(tag + 1);
+    attachment.writer.call(tag, method.to_owned(), params);
+    tag
+}
+
+/// A call's parameters, starting with the pane it acts on. `None` once that pane is gone.
+fn params_for_pane(attachment: &Attachment, pane: steg_sdk::PaneId) -> Option<Map<String, Value>> {
+    let target = attachment.panes.get(&pane)?.pane_target.clone();
+    Some(Map::from_iter([(
+        "target".to_owned(),
+        Value::String(target),
+    )]))
+}
+
+/// Asks for a new pane on `direction`'s side of `pane`. The server makes it current, and the
+/// next reconciliation draws it.
+fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: steg_sdk::Direction) {
+    let Some(mut params) = params_for_pane(attachment, pane) else {
+        return;
+    };
+    let word = match direction {
+        steg_sdk::Direction::Left => "left",
+        steg_sdk::Direction::Right => "right",
+        steg_sdk::Direction::Up => "up",
+        steg_sdk::Direction::Down => "down",
+    };
+    params.insert("direction".to_owned(), Value::String(word.to_owned()));
+    send_call(attachment, "pane.split", params);
+}
+
+/// Asks for `pane` to be closed, never by force: the server refuses while a program is running
+/// in it, and the pane then stays as it was.
+fn close_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    if let Some(params) = params_for_pane(attachment, pane) {
+        send_call(attachment, "pane.close", params);
+    }
+}
+
+/// Asks for `pane` to be current, and treats it as current until the server answers (R1).
+fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    if let Some(params) = params_for_pane(attachment, pane) {
+        let tag = send_call(attachment, "pane.focus", params);
+        attachment.unanswered_focus_request = Some((tag, pane));
     }
 }
 
@@ -1438,8 +1512,8 @@ impl AppWindow {
         };
     }
 
-    /// A click's own `pane.focus` reply - ignored if it does not answer the outstanding
-    /// request (a later click superseded it, or a reconciliation already discarded the
+    /// A `pane.focus` reply, for a click or a key - ignored if it does not answer the outstanding
+    /// request (a later one superseded it, or a reconciliation already discarded the
     /// belief). Granted or refused, the belief ends here (R1); `resolve_focus_reply` has
     /// what each leaves current.
     fn handle_focus_reply(
@@ -1894,6 +1968,11 @@ impl AppWindow {
                             &state.model.borrow(),
                             clipboard_text.as_deref(),
                         );
+                    }
+                }
+                Action::Pane(action) => {
+                    if self.phase.act(action, event.is_held) {
+                        cx.notify();
                     }
                 }
             }
@@ -6717,12 +6796,16 @@ mod attachment_tests {
     use futures::channel::mpsc::UnboundedReceiver;
     use gpui::{Bounds, Keystroke, MouseButton, MouseDownEvent, Subscription, Task, point, px};
     use serde_json::{Map, Value, json};
-    use steg_sdk::{Connection, Incoming, Layout, Orientation, PaneId, Ratio, TabId, WireRole};
+    use steg_sdk::{
+        Connection, Direction, EndReason, Incoming, Layout, Orientation, PaneId, Ratio, TabId,
+        WireRole,
+    };
 
     use super::reconciliation_cycle_tests::{start_full_pair, test_pane};
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
     };
+    use crate::actions::PaneAction;
     use crate::client::{Client, ClientEvent, Writer};
     use crate::size::{self, GridSize};
 
@@ -6889,6 +6972,120 @@ mod attachment_tests {
         assert!(phase.type_key(&key("a")));
         assert_eq!(server.next(), call_on("pane.focus", 2));
         assert_eq!(server.next(), typed(8, b"a"));
+    }
+
+    #[test]
+    fn a_key_typed_straight_after_a_move_goes_to_the_pane_moved_to() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        assert!(phase.act(PaneAction::Focus(Direction::Right), false));
+        assert!(phase.type_key(&key("a")));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), typed(8, b"a"));
+    }
+
+    #[test]
+    fn a_second_move_starts_from_the_first_ones_pane_before_any_answer() {
+        let row = split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(1)),
+            split(
+                Orientation::Horizontal,
+                Layout::Pane(pane(2)),
+                Layout::Pane(pane(3)),
+            ),
+        );
+        let (mut phase, mut server) = attached(row, 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), call_on("pane.focus", 3));
+    }
+
+    /// Pane 1 beside pane 2 over pane 3, from every pane in every direction. A pane with none
+    /// that way, even round the far edge, sends nothing and stays current.
+    #[test]
+    fn a_move_goes_to_the_neighbour_or_round_to_the_far_edge() {
+        for (from, direction, to) in [
+            (1, Direction::Left, Some(2)),
+            (1, Direction::Right, Some(2)),
+            (1, Direction::Up, None),
+            (1, Direction::Down, None),
+            (2, Direction::Left, Some(1)),
+            (2, Direction::Right, Some(1)),
+            (2, Direction::Up, Some(3)),
+            (2, Direction::Down, Some(3)),
+            (3, Direction::Left, Some(1)),
+            (3, Direction::Right, Some(1)),
+            (3, Direction::Up, Some(2)),
+            (3, Direction::Down, Some(2)),
+        ] {
+            let layout = split(
+                Orientation::Horizontal,
+                Layout::Pane(pane(1)),
+                split(
+                    Orientation::Vertical,
+                    Layout::Pane(pane(2)),
+                    Layout::Pane(pane(3)),
+                ),
+            );
+            let (mut phase, mut server) = attached(layout, from);
+            let moved = phase.act(PaneAction::Focus(direction), false);
+            assert_eq!(moved, to.is_some(), "{direction:?} from {from}");
+            // What is typed next is the first thing to arrive when no call was sent.
+            phase.type_key(&key("a"));
+            if let Some(to) = to {
+                assert_eq!(server.next(), call_on("pane.focus", to));
+            }
+            let current = to.unwrap_or(from);
+            let stream = u32::try_from(current).expect("a small id") + 6;
+            assert_eq!(
+                server.next(),
+                typed(stream, b"a"),
+                "{direction:?} from {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_names_the_current_pane_and_the_side_the_new_one_goes() {
+        for (direction, word) in [(Direction::Right, "right"), (Direction::Down, "down")] {
+            let (mut phase, mut server) = attached(side_by_side(), 2);
+            assert!(!phase.act(PaneAction::Split(direction), false));
+            let mut params = Map::new();
+            params.insert("target".to_owned(), json!(format!("sess:tab.{}", pane(2))));
+            params.insert("direction".to_owned(), json!(word));
+            assert_eq!(server.next(), Sent::Call("pane.split".to_owned(), params));
+        }
+    }
+
+    /// The target is the only parameter: `force` is never sent, so a running program is safe.
+    #[test]
+    fn a_close_names_the_current_pane_and_never_forces() {
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        assert!(!phase.act(PaneAction::Close, false));
+        assert_eq!(server.next(), call_on("pane.close", 2));
+    }
+
+    #[test]
+    fn a_held_key_repeats_a_move_but_never_a_split_or_a_close() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.act(PaneAction::Split(Direction::Right), true);
+        phase.act(PaneAction::Split(Direction::Down), true);
+        phase.act(PaneAction::Close, true);
+        phase.act(PaneAction::Focus(Direction::Right), true);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+    }
+
+    #[test]
+    fn a_pane_whose_program_has_ended_can_still_be_closed() {
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        if let Phase::Attached(attachment) = &mut phase {
+            let ended = attachment.panes.get_mut(&pane(2)).expect("pane 2");
+            ended.ended = Some(EndReason::ProgramExited { exit_code: 0 });
+            attachment.writer.disarm(ended.stream);
+        }
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 2));
     }
 
     #[test]

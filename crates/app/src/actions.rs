@@ -2,12 +2,35 @@
 //! Every one holds Cmd, so none is taken from a program (`a-window-to-work-in` Q2).
 
 use gpui::{Keystroke, Modifiers};
+use steg_sdk::Direction;
 
 /// What a key asks the app to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Copy,
     Paste,
+    Pane(PaneAction),
+}
+
+/// What a key asks of the current pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneAction {
+    /// Open a pane on this side of it.
+    Split(Direction),
+    Close,
+    /// Move to the pane on this side of it, or round to the far edge when there is none.
+    Focus(Direction),
+}
+
+impl PaneAction {
+    /// Whether holding the key down does it again. Only a move does: a key held a moment too
+    /// long must not close several panes, or fill the tab with new ones.
+    pub(crate) fn repeats(self) -> bool {
+        match self {
+            Self::Focus(_) => true,
+            Self::Split(_) | Self::Close => false,
+        }
+    }
 }
 
 const COMMAND: Modifiers = Modifiers {
@@ -18,12 +41,29 @@ const COMMAND: Modifiers = Modifiers {
     function: false,
 };
 
+const COMMAND_SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..COMMAND
+};
+
+const COMMAND_OPTION: Modifiers = Modifiers {
+    alt: true,
+    ..COMMAND
+};
+
 /// The action `keystroke` is bound to, or `None` for a key that goes on to the program. The
 /// modifiers must match exactly: Cmd-Shift-V is not Cmd-V.
 pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
     match (keystroke.modifiers, keystroke.key.as_str()) {
         (COMMAND, "c") => Some(Action::Copy),
         (COMMAND, "v") => Some(Action::Paste),
+        (COMMAND, "d") => Some(Action::Pane(PaneAction::Split(Direction::Right))),
+        (COMMAND_SHIFT, "d") => Some(Action::Pane(PaneAction::Split(Direction::Down))),
+        (COMMAND, "w") => Some(Action::Pane(PaneAction::Close)),
+        (COMMAND_OPTION, "left") => Some(Action::Pane(PaneAction::Focus(Direction::Left))),
+        (COMMAND_OPTION, "right") => Some(Action::Pane(PaneAction::Focus(Direction::Right))),
+        (COMMAND_OPTION, "up") => Some(Action::Pane(PaneAction::Focus(Direction::Up))),
+        (COMMAND_OPTION, "down") => Some(Action::Pane(PaneAction::Focus(Direction::Down))),
         _ => None,
     }
 }
@@ -31,11 +71,45 @@ pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use gpui::{Keystroke, Modifiers};
+    use steg_sdk::Direction;
 
-    use super::{Action, COMMAND, action_for};
+    use super::{Action, COMMAND, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, action_for};
 
-    const BINDINGS: [(&str, Modifiers, Action); 2] =
-        [("c", COMMAND, Action::Copy), ("v", COMMAND, Action::Paste)];
+    const BINDINGS: [(&str, Modifiers, Action); 9] = [
+        ("c", COMMAND, Action::Copy),
+        ("v", COMMAND, Action::Paste),
+        (
+            "d",
+            COMMAND,
+            Action::Pane(PaneAction::Split(Direction::Right)),
+        ),
+        (
+            "d",
+            COMMAND_SHIFT,
+            Action::Pane(PaneAction::Split(Direction::Down)),
+        ),
+        ("w", COMMAND, Action::Pane(PaneAction::Close)),
+        (
+            "left",
+            COMMAND_OPTION,
+            Action::Pane(PaneAction::Focus(Direction::Left)),
+        ),
+        (
+            "right",
+            COMMAND_OPTION,
+            Action::Pane(PaneAction::Focus(Direction::Right)),
+        ),
+        (
+            "up",
+            COMMAND_OPTION,
+            Action::Pane(PaneAction::Focus(Direction::Up)),
+        ),
+        (
+            "down",
+            COMMAND_OPTION,
+            Action::Pane(PaneAction::Focus(Direction::Down)),
+        ),
+    ];
 
     fn pressed(key: &str, modifiers: Modifiers) -> Option<Action> {
         action_for(&Keystroke {
@@ -67,28 +141,36 @@ mod tests {
         }
     }
 
+    /// The one exception is Cmd-Shift-D, a binding of its own.
     #[test]
     fn a_binding_with_one_more_modifier_held_is_another_key() {
+        let split_down = Action::Pane(PaneAction::Split(Direction::Down));
         for (key, modifiers, _) in BINDINGS {
-            for extra in [
-                Modifiers {
-                    control: true,
-                    ..modifiers
-                },
-                Modifiers {
+            let held = |modifiers| pressed(key, modifiers);
+            let with_control = Modifiers {
+                control: true,
+                ..modifiers
+            };
+            assert_eq!(held(with_control), None, "{key} {with_control:?}");
+            let with_function = Modifiers {
+                function: true,
+                ..modifiers
+            };
+            assert_eq!(held(with_function), None, "{key} {with_function:?}");
+            if !modifiers.alt {
+                let with_option = Modifiers {
                     alt: true,
                     ..modifiers
-                },
-                Modifiers {
+                };
+                assert_eq!(held(with_option), None, "{key} {with_option:?}");
+            }
+            if !modifiers.shift {
+                let with_shift = Modifiers {
                     shift: true,
                     ..modifiers
-                },
-                Modifiers {
-                    function: true,
-                    ..modifiers
-                },
-            ] {
-                assert_eq!(pressed(key, extra), None, "{key} {extra:?}");
+                };
+                let expected = (key == "d").then_some(split_down);
+                assert_eq!(held(with_shift), expected, "{key} {with_shift:?}");
             }
         }
     }

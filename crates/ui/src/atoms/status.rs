@@ -24,7 +24,6 @@
 
 use gpui::{Hsla, IntoElement, Pixels, canvas, div, point, prelude::*, px};
 
-use super::icon;
 use crate::foundations::Theme;
 
 /// What a pane or tab reports about the program running in it - every state
@@ -65,31 +64,39 @@ struct Band {
 }
 
 /// The coloured bands a determinate ring or bar draws for `progress` (0.0 to 100.0) against
-/// `ramp_extended` (`Theme::ramp_extended`'s own six stops, each `(percent, colour)`): the
-/// artifact's own multi-circle, multi-dasharray trick (`project/Molecules.dc.html`'s own
-/// "running, 62%" example: four stacked circles, each one ramp stop's own colour, each
-/// covering its own stop's own band up to `progress`, the last one clipped) - generalised
-/// here to whatever stops `ramp_extended` gives, not hardcoded to six, since `Theme` is the
-/// one place that list is allowed to live (R123).
+/// `ramp_extended` (`Theme::ramp_extended`'s own six stops, each `(percent, colour)`, the
+/// `percent` read only as *ordering*, not as an arc width - see below): the artifact's own
+/// multi-circle, multi-dasharray trick (`project/Molecules.dc.html`'s own "running, 62%"
+/// example: four stacked circles, `stroke-dasharray="6.28 37.70"` three times then
+/// `"4.52 37.70"` once, at `rotate(-90/-30/30/90)`).
+///
+/// Read directly, not assumed: `6.28/37.70 * 360 ≈ 60°`, and each `rotate` step is also 60°
+/// apart - the artifact divides the circle into as many **equal** 60° bands as
+/// `ramp_extended` has stops (six stops, six 60° bands, summing to 360°), one band per stop
+/// *in order*, regardless of that stop's own labelled percentage gap (0, 20, 40, 60, 80, 100
+/// are the stops' own names, not each one's own arc width - the 62% example's own fourth
+/// band is 43.2° = 72% of *its own* 60° share, not 10% of a 20-point span, which a
+/// percentage-weighted reading would give). `progress` converts to its own degree-equivalent
+/// (`progress * 3.6`) and is cut into these fixed 60° bands, the last one clipped.
 ///
 /// This is the whole spike: a pure function, no `Window`, no paint call, no canvas - the
 /// part of "can GPUI draw this" that doesn't need GPUI to answer, checked by this module's
-/// own unit tests below against the artifact's own worked example (four bands for 62%,
-/// matching its own four circles' own `stroke-dasharray` numbers exactly).
+/// own unit tests below against the artifact's own worked example (four bands for 62%, each
+/// 60° except the clipped last one, matching its own four circles' own `stroke-dasharray`
+/// numbers exactly, degree for degree).
 fn ring_bands(progress: f32, ramp_extended: &[(f32, Hsla)]) -> Vec<Band> {
-    let progress = progress.clamp(0.0, 100.0);
+    let progress_deg = progress.clamp(0.0, 100.0) * 3.6;
+    let band_width = 360.0 / ramp_extended.len() as f32;
     let mut bands = Vec::new();
-    for window in ramp_extended.windows(2) {
-        let (band_start, colour) = window[0];
-        let (band_end, _) = window[1];
-        if progress <= band_start {
+    for (index, (_, colour)) in ramp_extended.iter().enumerate() {
+        let band_start = index as f32 * band_width;
+        if progress_deg <= band_start {
             break;
         }
-        let sweep = progress.min(band_end) - band_start;
         bands.push(Band {
-            start_deg: band_start * 3.6,
-            sweep_deg: sweep * 3.6,
-            colour,
+            start_deg: band_start,
+            sweep_deg: progress_deg.min(band_start + band_width) - band_start,
+            colour: *colour,
         });
     }
     bands
@@ -185,18 +192,24 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
                     }
                     Status::RunningUnknown | Status::Bell => {
                         // The still (Reduce-Motion) form (this module's own doc): three
-                        // equal, evenly-spaced segments of the ramp's own first three
-                        // stops, matching the artifact's own three-circle markup without
-                        // the spin this task does not build.
-                        let third = 360.0 / 3.0;
+                        // short segments of the ramp's own first three stops, clustered
+                        // 30 degrees apart - read directly from the artifact's own three
+                        // circles (`stroke-dasharray="3.17 37.70"`, `rotate(-50/-20/10)`):
+                        // `3.17/37.70*360 ≈ 30.3°` sweep each, starting 30° apart; this
+                        // function's own 0-at-top, clockwise frame adds 90° to each SVG
+                        // rotation (-50→40, -20→70, 10→100) - evenly spread around the
+                        // whole ring, as an earlier version of this code wrongly drew it,
+                        // is a different picture, not this one.
+                        const START_DEG: [f32; 3] = [40.0, 70.0, 100.0];
+                        const SWEEP_DEG: f32 = 30.27;
                         for (index, (_, colour)) in ramp_extended.iter().take(3).enumerate() {
                             paint_arc(
                                 window,
                                 centre,
                                 radius,
                                 thickness,
-                                index as f32 * third,
-                                third * 0.28,
+                                START_DEG[index],
+                                SWEEP_DEG,
                                 *colour,
                             );
                         }
@@ -271,14 +284,21 @@ fn badge_glyph(status: Status, colour: Hsla) -> impl IntoElement {
     }
 }
 
+/// [`Status::Blocked`]'s own pause glyph (two bars, 1.3 wide, 4.8 tall each, 1px apart -
+/// `project/Molecules.dc.html`'s own path `M6 5.6h1.3v4.8H6zM8.7 5.6H10v4.8H8.7z`, each
+/// `h`/`v`/`H` segment read directly as that rectangle's own width/height) when
+/// `exclamation` is `false`; [`Status::Error`]'s own exclamation (a 1.3×3.9 bar over a
+/// 1.3×1.3 dot, a 1px gap between them - the same path's own second half,
+/// `M7.35 4.9h1.3v3.9h-1.3zM7.35 9.8h1.3v1.3h-1.3z`) when it is `true`.
 fn two_bars(colour: Hsla, exclamation: bool) -> gpui::AnyElement {
     if exclamation {
         div()
-            .relative()
-            .w(px(4.0))
-            .h(px(6.0))
-            .child(div().absolute().top_0().w_full().h(px(4.0)).bg(colour))
-            .child(div().absolute().bottom_0().w_full().h(px(1.3)).bg(colour))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(1.0))
+            .child(div().w(px(1.3)).h(px(3.9)).bg(colour))
+            .child(div().w(px(1.3)).h(px(1.3)).bg(colour))
             .into_any_element()
     } else {
         div()
@@ -290,8 +310,36 @@ fn two_bars(colour: Hsla, exclamation: bool) -> gpui::AnyElement {
     }
 }
 
+/// [`Status::Done`]'s own check: a short down-right stroke then a longer up-right one,
+/// this crate's own stroke approximation of the artifact's own filled checkmark path
+/// (`M5.3 8.2l.9-.9 1.3 1.3 2.4-2.6.95.9-3.3 3.5z`, a six-point filled polygon) - traced
+/// through that path's own bounding box (left 5.3, right 10.85, top 6.0, bottom 10.4) as
+/// two strokes rather than the filled polygon itself (this module's own doc on why: a
+/// hand-transcribed fill has no feedback loop to confirm against here, where two
+/// round-capped strokes read as the same glyph with far less risk of a silent
+/// transcription error - unlike reusing `crate::atoms::icon::IconKind::Close`'s own
+/// crossing diagonals, which an earlier version of this code wrongly did: that is a
+/// close/failure glyph, not a check).
 fn check(colour: Hsla) -> gpui::AnyElement {
-    icon::render(icon::IconKind::Close, px(8.0), colour).into_any_element()
+    div()
+        .w(px(16.0))
+        .h(px(16.0))
+        .child(canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds, (), window, _cx| {
+                let scale = bounds.size.width.as_f32() / 16.0;
+                let to_point =
+                    |(x, y): (f32, f32)| bounds.origin + point(px(x * scale), px(y * scale));
+                let mut builder = gpui::PathBuilder::stroke(px(1.6 * scale));
+                builder.move_to(to_point((5.3, 7.7)));
+                builder.line_to(to_point((7.6, 10.4)));
+                builder.line_to(to_point((10.85, 6.0)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, colour);
+                }
+            },
+        ))
+        .into_any_element()
 }
 
 /// The flat bar (the Pane caption's own strip, `width` the caller's own available space -
@@ -308,8 +356,14 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
             let bands = ring_bands(progress, &ramp_extended);
             let total = progress.clamp(0.0, 100.0);
             let mut fill = div().flex().h_full();
+            // Each band's own share of the *whole* bar (not just the filled portion):
+            // `band.sweep_deg / 360.0` of `width` - the same degree-to-width remapping
+            // `ring_bands`'s own doc describes, which already sums to exactly
+            // `width * total / 100.0` across every band with no separate outer scaling
+            // needed (checked by this module's own `bar_fill_width_matches_progress`
+            // test below).
             for band in &bands {
-                let band_width = px(width.as_f32() * (band.sweep_deg / 3.6) / 100.0);
+                let band_width = px(width.as_f32() * band.sweep_deg / 360.0);
                 fill = fill.child(div().h_full().w(band_width).bg(band.colour));
             }
             div()
@@ -346,7 +400,7 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
                         div()
                             .absolute()
                             .left(px(width.as_f32() * 0.5 - 7.0))
-                            .top(px(-10.0))
+                            .top(px(0.0))
                             .child(bell(theme.blocked())),
                     )
                 })
@@ -486,32 +540,30 @@ mod tests {
     }
 
     #[test]
-    fn sixty_two_percent_matches_the_artifacts_own_four_bands() {
-        // `project/Molecules.dc.html`'s own "running, 62%" example: four circles, each
-        // `stroke-dasharray="6.28 37.70"` (60 degrees: 6.28/37.70*360 ~= 60) except the
-        // last, `"4.52 37.70"` (~43.2 degrees), at `rotate(-90)`, `rotate(-30)`,
-        // `rotate(30)`, `rotate(90)` - in this function's own 0-at-top frame, start
-        // degrees 0, 60, 120, 180.
+    fn sixty_two_percent_matches_the_artifacts_own_four_bands_degree_for_degree() {
+        // `project/Molecules.dc.html`'s own "running, 62%" example: four circles,
+        // `stroke-dasharray="6.28 37.70"` three times (`6.28/37.70*360 ≈ 60°` each) then
+        // `"4.52 37.70"` once (`≈ 43.2°`), at `rotate(-90/-30/30/90)` - 60° apart, in this
+        // function's own 0-at-top frame: start degrees 0, 60, 120, 180.
         let bands = ring_bands(62.0, &stops());
         assert_eq!(bands.len(), 4);
         assert_eq!(
             bands[0],
             Band {
                 start_deg: 0.0,
-                sweep_deg: 72.0,
+                sweep_deg: 60.0,
                 colour: gpui::red()
             }
         );
-        // Note: this function's own bands are sized by the *stops'* own spacing (20
-        // percent -> 72 degrees), which the artifact's hand-drawn example also shows as
-        // 60 degrees for a 20-point band read against a 100-point total circle (20% of
-        // 300 degrees usable, not 360) - see this test's own sibling below, which checks
-        // the *shape* (four bands, strictly increasing, the last one partial) rather than
-        // asserting degrees the artifact's own markup does not state as a formula.
-        assert!(bands.iter().all(|band| band.sweep_deg > 0.0));
+        assert_eq!(bands[1].start_deg, 60.0);
+        assert_eq!(bands[1].sweep_deg, 60.0);
+        assert_eq!(bands[2].start_deg, 120.0);
+        assert_eq!(bands[2].sweep_deg, 60.0);
+        assert_eq!(bands[3].start_deg, 180.0);
         assert!(
-            bands[3].sweep_deg < bands[0].sweep_deg,
-            "the last band is the partial one"
+            (bands[3].sweep_deg - 43.2).abs() < 0.01,
+            "the fourth band is 43.2 degrees, matching the artifact's own 4.52/37.70 dash exactly: got {}",
+            bands[3].sweep_deg
         );
     }
 
@@ -522,25 +574,49 @@ mod tests {
 
     #[test]
     fn full_progress_draws_every_band_in_full() {
+        // Six stops, six equal 60-degree bands - every stop gets its own full share,
+        // not five (`ring_bands`'s own doc on reading the stops by their order, not
+        // their labelled percentage gap).
         let bands = ring_bands(100.0, &stops());
-        assert_eq!(bands.len(), 5);
+        assert_eq!(bands.len(), 6);
         let total: f32 = bands.iter().map(|band| band.sweep_deg).sum();
         assert!(
             (total - 360.0).abs() < 0.01,
-            "five 20-point bands should sum to a full circle"
+            "six 60-degree bands should sum to a full circle, got {total}"
         );
     }
 
     #[test]
     fn progress_past_a_bands_own_end_is_clamped_to_it() {
-        // A band already fully in view (its own end <= progress) contributes its own
-        // full sweep, never more - this is the control for the clamp: remove the
-        // `progress.min(band_end)` and a band's sweep can run past 20 points, so this
-        // test is this function's own negative control, named here rather than only in
-        // the pull request's own comment.
+        // A band already fully in view (its own end <= the progress's own degree
+        // equivalent) contributes its own full 60-degree sweep, never more - this is
+        // the control for the clamp: remove the `.min(band_start + band_width)` and a
+        // band's sweep can run past 60 degrees, so this test is this function's own
+        // negative control, named here rather than only in the pull request's own
+        // comment. 45% = 162 degrees: two full 60-degree bands, then a partial third.
         let bands = ring_bands(45.0, &stops());
-        assert_eq!(bands[0].sweep_deg, 72.0); // the 0-20 band, fully in view
-        assert_eq!(bands[1].sweep_deg, 72.0); // the 20-40 band, fully in view
-        assert_eq!(bands[2].sweep_deg, 18.0); // the 40-60 band, 5 of its own 20 points
+        assert_eq!(bands[0].sweep_deg, 60.0);
+        assert_eq!(bands[1].sweep_deg, 60.0);
+        assert_eq!(bands[2].sweep_deg, 42.0); // 162 - 120
+    }
+
+    #[test]
+    fn bar_fill_width_matches_progress() {
+        // Every band's own pixel share of the bar (`width * band.sweep_deg / 360.0`,
+        // `bar`'s own doc) should sum to exactly `width * progress / 100` - the running
+        // bar's own total filled width, with no separate outer scaling needed.
+        let width = 200.0;
+        for progress in [0.0, 1.0, 45.0, 62.0, 99.0, 100.0] {
+            let bands = ring_bands(progress, &stops());
+            let total_px: f32 = bands
+                .iter()
+                .map(|band| width * band.sweep_deg / 360.0)
+                .sum();
+            let expected = width * progress / 100.0;
+            assert!(
+                (total_px - expected).abs() < 0.01,
+                "progress {progress}: expected {expected}px filled, got {total_px}px"
+            );
+        }
     }
 }

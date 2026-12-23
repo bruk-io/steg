@@ -1,9 +1,19 @@
 //! Pane caption (doc-10's own page table: "pane header"; `project/Molecules.dc.html`'s own
 //! "Pane caption" story: "The strip along the top of a pane."). Built from
 //! [`crate::atoms::icon`] and [`crate::atoms::status`], the same way [`crate::molecules::tab`]
-//! is, and following that module's own convention for passing state (`hovered`/`pressed` are
-//! this molecule's own explicit props, not GPUI's native pointer tracking - `tab`'s own doc
-//! on why).
+//! is, and following that module's own convention for passing state where the design
+//! actually draws one (`tab`'s own doc on why a caller-tracked `bool` prop, not GPUI's
+//! native pointer tracking, is this crate's own choice for that).
+//!
+//! # What this molecule does not take, stated rather than invented
+//!
+//! No `hovered` prop: the artifact's own "Pane caption" story draws no hover state for the
+//! caption at all (unlike the Tab, whose own "under the pointer" row is explicit) - adding
+//! one anyway, with a value this crate invented, is exactly what this repository's own
+//! `CLAUDE.md` warns against ("nothing visual is invented"). An earlier version of this
+//! file did add one (`opacity(0.9)` on hover); removed once that cost was named on this
+//! task's own pull request. If the design later draws a caption hover state, the prop
+//! belongs here then, built from what the design actually shows.
 //!
 //! # The one state the design does not draw
 //!
@@ -84,7 +94,6 @@ pub fn render(
     title: impl Into<SharedString>,
     directory: Option<SharedString>,
     active: bool,
-    hovered: bool,
     status: Option<Status>,
     show_controls: bool,
     width: Pixels,
@@ -147,7 +156,6 @@ pub fn render(
         .gap(px(8.0))
         .pl(px(left_pad))
         .pr(px(right_pad))
-        .when(hovered, |this| this.opacity(0.9))
         .child(backdrop)
         .child(
             div()

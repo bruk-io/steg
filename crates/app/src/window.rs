@@ -5756,7 +5756,7 @@ mod reconciliation_cycle_tests {
         }
     }
 
-    fn sample_attached(stream: u32) -> PaneAttached {
+    pub(super) fn sample_attached(stream: u32) -> PaneAttached {
         PaneAttached {
             stream,
             snapshot: Screen {
@@ -6808,23 +6808,26 @@ mod reconciliation_cycle_tests {
 mod attachment_tests {
     use std::cell::Cell;
     use std::collections::HashMap;
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     use futures::channel::mpsc::UnboundedReceiver;
     use gpui::{Bounds, Keystroke, MouseButton, MouseDownEvent, Subscription, Task, point, px};
     use serde_json::{Map, Value, json};
     use steg_sdk::{
-        Connection, Direction, EndReason, Incoming, Layout, Orientation, PaneId, Ratio, TabId,
-        WireRole,
+        ApiError, Connection, Direction, EndReason, ErrorCode, Incoming, Layout, Orientation,
+        PaneId, Ratio, Response, SessionId, TabId, TabRecord, TreeEvent, WireRole,
     };
 
-    use super::reconciliation_cycle_tests::{start_full_pair, test_pane};
+    use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
     };
     use crate::actions::PaneAction;
     use crate::client::{Client, ClientEvent, Writer};
+    use crate::clock::{Clock, SystemClock};
     use crate::size::{self, GridSize};
 
     fn pane(raw: u64) -> PaneId {
@@ -6878,12 +6881,13 @@ mod attachment_tests {
         }
     }
 
-    /// The server's end of the connection. It never answers, so whatever the window does next
-    /// it does with every request still outstanding.
-    struct SilentServer {
+    /// The server's end of the connection. It answers only when a test says so, so whatever the
+    /// window does before that it does with the request still outstanding.
+    struct FakeServer {
         socket: UnixStream,
         connection: Connection,
-        _events: UnboundedReceiver<ClientEvent>,
+        unanswered: Vec<(u64, String)>,
+        events: UnboundedReceiver<ClientEvent>,
     }
 
     /// One thing the window sent.
@@ -6893,12 +6897,13 @@ mod attachment_tests {
         Typed { stream: u32, bytes: Vec<u8> },
     }
 
-    impl SilentServer {
+    impl FakeServer {
         /// The next frame of any kind, so a test sees one it did not expect.
         fn next(&mut self) -> Sent {
             loop {
                 if let Some(incoming) = self.connection.poll() {
-                    if let Incoming::Request { request, .. } = incoming {
+                    if let Incoming::Request { id, request } = incoming {
+                        self.unanswered.push((id, request.method.clone()));
                         return Sent::Call(request.method, request.params);
                     }
                     if let Incoming::Data { stream, bytes } = incoming {
@@ -6912,11 +6917,117 @@ mod attachment_tests {
                 self.connection.receive(&buf[..n]);
             }
         }
+
+        /// The next thing typed, past any calls sent before it.
+        fn next_typed(&mut self) -> Sent {
+            loop {
+                let sent = self.next();
+                if matches!(sent, Sent::Typed { .. }) {
+                    return sent;
+                }
+            }
+        }
+
+        /// Answers the oldest call to `method` read so far, and lets the window act on it.
+        fn answer(&mut self, phase: &mut Phase, method: &str, response: Response) {
+            let index = self
+                .unanswered
+                .iter()
+                .position(|(_, waiting)| waiting == method)
+                .expect("a call to answer");
+            let (id, _) = self.unanswered.remove(index);
+            self.socket
+                .write_all(&Connection::reply(id, response))
+                .expect("write the answer");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let event = loop {
+                if let Ok(event) = self.events.try_recv() {
+                    break event;
+                }
+                assert!(Instant::now() < deadline, "the answer never arrived");
+                std::thread::yield_now();
+            };
+            match event {
+                ClientEvent::CallReply { tag, result } => {
+                    phase.handle_call_reply(tag, result);
+                }
+                ClientEvent::Attached { tag, result } => {
+                    let clock: Rc<dyn Clock> = Rc::new(SystemClock);
+                    phase.handle_pane_attach_reply(tag, result, &clock);
+                }
+                other => panic!("expected an answer, got {other:?}"),
+            }
+        }
+
+        /// Answers the oldest `tab.show`.
+        fn show(&mut self, phase: &mut Phase, layout: Layout, current: u64) {
+            let tab = TabRecord {
+                id: TabId::from_raw(1),
+                label: None,
+                title: None,
+                position: 1,
+                current_pane: pane(current),
+                layout,
+                shown_status: None,
+            };
+            let tab = serde_json::to_value(tab).expect("a tab serialises");
+            self.answer(phase, "tab.show", Response::Ok(tab));
+        }
+
+        /// Answers the oldest `pane.attach`, for pane `id`.
+        fn attach(&mut self, phase: &mut Phase, id: u64) {
+            let stream = u32::try_from(id).expect("a small id") + 6;
+            self.connection.open_stream(stream);
+            let pane = serde_json::to_value(sample_attached(stream)).expect("a pane serialises");
+            self.answer(phase, "pane.attach", Response::Ok(pane));
+        }
+    }
+
+    fn created(id: u64) -> TreeEvent {
+        TreeEvent::PaneCreated {
+            id: pane(id),
+            tab: TabId::from_raw(1),
+            label: None,
+        }
+    }
+
+    fn focused(id: u64) -> TreeEvent {
+        TreeEvent::PaneFocused {
+            session: SessionId::from_raw(1),
+            tab: TabId::from_raw(1),
+            pane: pane(id),
+        }
+    }
+
+    fn done() -> Response {
+        Response::Ok(Value::Null)
+    }
+
+    fn refused() -> Response {
+        Response::Error(ApiError::new(ErrorCode::BadRequest, "refused"))
+    }
+
+    fn show_tab() -> Sent {
+        let target = Map::from_iter([("target".to_owned(), json!("sess:tab"))]);
+        Sent::Call("tab.show".to_owned(), target)
+    }
+
+    /// Panes 1, 2 and 3, left to right.
+    fn row() -> Layout {
+        split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(1)),
+            split(
+                Orientation::Horizontal,
+                Layout::Pane(pane(2)),
+                Layout::Pane(pane(3)),
+            ),
+        )
     }
 
     /// A window's state attached to every pane of `layout`: pane `n` is on stream `n + 6`, so
     /// that a pane id can never pass for a stream.
-    fn attached(layout: Layout, current: u64) -> (Phase, SilentServer) {
+    fn attached(layout: Layout, current: u64) -> (Phase, FakeServer) {
         let leaves = layout.leaves();
         let stream = |id: PaneId| u32::try_from(id.into_raw()).expect("a small id") + 6;
         let streams: Vec<u32> = leaves.iter().map(|id| stream(*id)).collect();
@@ -6932,10 +7043,11 @@ mod attachment_tests {
         let attachment = test_attachment(client, writer, layout, panes, pane(current));
         (
             Phase::Attached(Box::new(attachment)),
-            SilentServer {
+            FakeServer {
                 socket,
                 connection,
-                _events: events,
+                unanswered: Vec::new(),
+                events,
             },
         )
     }
@@ -7003,20 +7115,141 @@ mod attachment_tests {
 
     #[test]
     fn a_second_move_starts_from_the_first_ones_pane_before_any_answer() {
-        let row = split(
-            Orientation::Horizontal,
-            Layout::Pane(pane(1)),
-            split(
-                Orientation::Horizontal,
-                Layout::Pane(pane(2)),
-                Layout::Pane(pane(3)),
-            ),
-        );
-        let (mut phase, mut server) = attached(row, 1);
+        let (mut phase, mut server) = attached(row(), 1);
         phase.act(PaneAction::Focus(Direction::Right), false);
         phase.act(PaneAction::Focus(Direction::Right), false);
         assert_eq!(server.next(), call_on("pane.focus", 2));
         assert_eq!(server.next(), call_on("pane.focus", 3));
+    }
+
+    /// R8: the tab was fetched for the first move, before the server had seen the second.
+    #[test]
+    fn a_tab_fetched_before_a_move_does_not_undo_it() {
+        let (mut phase, mut server) = attached(row(), 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        phase.handle_tree_event(&focused(2));
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 3));
+
+        server.answer(&mut phase, "pane.focus", done());
+        server.show(&mut phase, row(), 2);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(9, b"a"));
+
+        server.answer(&mut phase, "pane.focus", done());
+        phase.type_key(&key("b"));
+        assert_eq!(server.next_typed(), typed(9, b"b"));
+    }
+
+    /// The move is answered while the fetched tab waits for its new pane to attach.
+    #[test]
+    fn a_tab_fetched_before_a_move_does_not_undo_it_once_answered() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&created(3));
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.show(&mut phase, row(), 3);
+        assert_eq!(server.next(), call_on("pane.attach", 3));
+        server.answer(&mut phase, "pane.focus", done());
+        server.attach(&mut phase, 3);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(8, b"a"));
+    }
+
+    #[test]
+    fn a_refused_move_falls_back_to_the_tab_fetched_meanwhile() {
+        let (mut phase, mut server) = attached(row(), 1);
+        phase.handle_tree_event(&focused(3));
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.show(&mut phase, row(), 3);
+        server.answer(&mut phase, "pane.focus", refused());
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(9, b"a"));
+    }
+
+    #[test]
+    fn a_move_to_a_pane_the_fetched_tab_has_lost_is_dropped() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&TreeEvent::PaneClosed { id: pane(2) });
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(7, b"a"));
+    }
+
+    /// Another client's later change still wins over an answered move.
+    #[test]
+    fn a_tab_fetched_after_a_move_is_followed() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.answer(&mut phase, "pane.focus", done());
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_tab());
+        server.show(&mut phase, side_by_side(), 1);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(7, b"a"));
+    }
+
+    /// Cmd-D then Cmd-W must never close the pane that was split: the tab fetched here is
+    /// older than the split, so it does not end the wait either.
+    #[test]
+    fn a_close_or_a_split_waits_for_the_last_split_to_be_drawn() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        phase.handle_tree_event(&focused(1));
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.handle_tree_event(&created(2));
+        assert_eq!(server.next(), show_tab());
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
+        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        server.answer(&mut phase, "pane.split", done());
+        phase.act(PaneAction::Close, false);
+        phase.act(PaneAction::Split(Direction::Down), false);
+
+        while server.next() != show_tab() {}
+        server.show(&mut phase, side_by_side(), 2);
+        assert_eq!(server.next(), call_on("pane.attach", 2));
+        server.attach(&mut phase, 2);
+        phase.act(PaneAction::Close, false);
+        loop {
+            let Sent::Call(method, params) = server.next() else {
+                panic!("nothing was typed");
+            };
+            if method == "pane.close" {
+                assert_eq!(Sent::Call(method, params), call_on("pane.close", 2));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_split_leaves_its_pane_free_to_close() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.act(PaneAction::Split(Direction::Right), false);
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
+        server.answer(&mut phase, "pane.split", refused());
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 1));
+    }
+
+    /// With no events, no split is ever drawn: waiting for one would stop the keys for good.
+    #[test]
+    fn a_window_that_hears_of_no_changes_does_not_wait_for_its_split() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        if let Phase::Attached(attachment) = &mut phase {
+            attachment.watching = false;
+        }
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.act(PaneAction::Close, false);
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
+        assert_eq!(server.next(), call_on("pane.close", 1));
     }
 
     /// Pane 1 beside pane 2 over pane 3, from every pane in every direction. A pane with none

@@ -2782,6 +2782,88 @@ mod tests {
         assert_eq!(narrow_run.style.wide, Wide::Narrow);
     }
 
+    /// A cell no program wrote, with text after it, is a column the reader
+    /// must still count (task 18).
+    mod blank_cells {
+        use steg_sdk::{Rgb, Row, Wide};
+
+        use super::Terminal;
+
+        /// The rows a fresh ten-column terminal shows after `input`, read
+        /// through `screen` and through `page`: the two build rows
+        /// separately, so each test must hold for both.
+        fn rows_both_ways(input: &str) -> [(&'static str, Vec<Row>); 2] {
+            let mut term = Terminal::new(10, 2, 100).unwrap();
+            term.write(input.as_bytes());
+
+            let screen = term.screen().unwrap().rows;
+            let page = term.page(term.top_row().unwrap(), 2).unwrap().rows;
+            let page = page.into_iter().map(|(_, row)| row).collect();
+
+            [("screen", screen), ("page", page)]
+        }
+
+        fn texts(row: &Row) -> Vec<&str> {
+            row.iter().map(|run| run.text.as_str()).collect()
+        }
+
+        #[test]
+        fn a_gap_left_by_moving_the_cursor_reads_as_spaces() {
+            for (reader, rows) in rows_both_ways("a\x1b[3Cb") {
+                assert_eq!(texts(&rows[0]), ["a   b"], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_gap_before_the_first_text_on_a_row_reads_as_spaces() {
+            for (reader, rows) in rows_both_ways("\x1b[2;3Hx") {
+                assert_eq!(texts(&rows[1]), ["  x"], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_gap_after_a_wide_character_keeps_the_next_text_in_its_column() {
+            for (reader, rows) in rows_both_ways("好\x1b[2Cb") {
+                let row = &rows[0];
+                assert_eq!(texts(row), ["好", "  b"], "{reader}");
+
+                // The wide character is two columns, so the gap is columns
+                // 2 and 3, and `b` is in column 4.
+                assert_eq!(row[0].style.wide, Wide::Wide, "{reader}");
+                assert_eq!(row[1].style.wide, Wide::Narrow, "{reader}");
+            }
+        }
+
+        #[test]
+        fn blank_cells_after_the_last_text_are_not_sent() {
+            for (reader, rows) in rows_both_ways("hi") {
+                assert_eq!(texts(&rows[0]), ["hi"], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_gap_keeps_its_own_style_not_that_of_the_text_after_it() {
+            let palette_red = Rgb {
+                r: 204,
+                g: 102,
+                b: 102,
+            };
+            for (reader, rows) in rows_both_ways("ab\x1b[31m\x1b[3Ccd") {
+                let row = &rows[0];
+                assert_eq!(texts(row), ["ab   ", "cd"], "{reader}");
+                assert_eq!(row[0].style.fg, None, "{reader}");
+                assert_eq!(row[1].style.fg, Some(palette_red), "{reader}");
+            }
+        }
+
+        #[test]
+        fn an_untouched_row_is_exactly_one_empty_run() {
+            for (reader, rows) in rows_both_ways("hi") {
+                assert_eq!(texts(&rows[1]), [""], "{reader}");
+            }
+        }
+    }
+
     #[test]
     fn curly_underline_with_its_own_colour_round_trips() {
         let mut term = Terminal::new(10, 1, 100).unwrap();

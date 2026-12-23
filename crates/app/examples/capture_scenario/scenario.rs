@@ -151,7 +151,7 @@ pub enum Step {
     /// (`wait::send_pane_input`), never through the real window's own input path - this
     /// task's own addition, confirmed necessary while building `scrollback.toml`, not
     /// assumed: a `Step::Key`/`Step::Type` would also reset `Scrollback`'s own anchor
-    /// (`send_bytes`'s own doc), the one thing a "new output arrives while scrolled back,
+    /// (`send_typed`'s own doc), the one thing a "new output arrives while scrolled back,
     /// unmoved" step must not do, and there is no way for a pane's own program to produce
     /// new output entirely on its own that this harness could wait on deterministically
     /// otherwise (a real sleep inside the pane's own program, raced against this

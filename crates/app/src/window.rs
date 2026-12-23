@@ -80,7 +80,7 @@ struct AttachedState {
     /// at paint time, so a frame's own join (`Scrollback::rows_to_draw`) never clones the
     /// rows it draws (item 7). `handle_client_event`'s `Update` arm calls `Scrollback::
     /// observe_screen` on every update; `on_scroll` moves the anchor; a key press or a
-    /// paste resets it (`send_bytes`, `on_key_down`'s own paste branch). C3 (decided):
+    /// paste resets it (`Phase::send_typed`, `on_key_down`'s own paste branch). C3 (decided):
     /// this is the only place the anchor lives - nothing is added to the server.
     scrollback: Rc<RefCell<Scrollback>>,
     /// The fractional row this task's own wheel/trackpad accumulator (`accumulate_scroll_
@@ -290,6 +290,15 @@ enum Reconciliation {
     },
 }
 
+/// What a mouse button going down did: whether it landed in a live pane, which takes it, and
+/// whether to repaint.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pressed {
+    handled: bool,
+    repaint: bool,
+}
+
+/// Input lives here, not on `AppWindow`, so a test drives the real path without a window.
 impl Phase {
     /// The tab's own `current_pane` as of attach (task.md's "Amended 2026-12-21 - every
     /// call site," the "tab's own `current_pane`, renamed to say so" bullet) and the one
@@ -337,6 +346,158 @@ impl Phase {
                 attachment.panes.get(&current_pane_for_display(attachment))
             }
             Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// A mouse button going down anywhere in the window. `a-window-to-work-in` task 06 (R7):
+    /// hit-tests `event.position` against *every* pane's own rectangle
+    /// (`layout::pane_rectangles`, recomputed fresh against `Attachment::layout`/`content` - never `AttachedState::last_bounds`, which
+    /// is the *content-padded* rectangle `terminal_element`'s own canvas closure stores,
+    /// not the gap-separated outer one R7 means by "a pane's own rectangle"; composing the
+    /// gap at the window's own edge and every split boundary is `pane_rectangles`'s own
+    /// job already, confirmed directly: a point in the gap or the window's own padding
+    /// falls inside no rectangle, so `pane_at_point` answering `None` there needs nothing
+    /// further from this method). `mouse::mouse_down_outcome` then decides, against
+    /// `current_pane_for_display`'s own belief (never `Attachment::current_pane` raw, so a
+    /// second click on a pane whose own `pane.focus` is still outstanding is itself
+    /// ordinary): a hit on a different pane sends `pane.focus` through the general call
+    /// path (task 29) and is swallowed entirely - no mouse report, no selection, no
+    /// `pointer_capture` press, for either pane - task.md's own "two distinct results of
+    /// one call, never both for one mouse-down"; a hit on the already-current pane is
+    /// exactly today's own handling, unchanged, now keyed to that pane's own state instead
+    /// of `current_pane_and_writer_mut`'s own stale-during-the-gap resolution. A hit on a
+    /// pane that has already ended changes nothing either way - never expected to be
+    /// clicked, but never assumed away - except that a left press clears its selection.
+    fn press(&mut self, event: &MouseDownEvent) -> Pressed {
+        let Self::Attached(attachment) = self else {
+            return Pressed::default();
+        };
+        let content = attachment.content.get();
+        let rects = layout::pane_rectangles(&attachment.layout, content);
+        let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
+            return Pressed::default();
+        };
+        let Some(state) = attachment.panes.get_mut(&hit) else {
+            return Pressed::default();
+        };
+        if state.ended.is_some() {
+            return Pressed {
+                handled: false,
+                repaint: press_in_pane(state, event),
+            };
+        }
+        let current = current_pane_for_display(attachment);
+        // The real outcome, decided once and matched on below - `mouse_down_report_bytes`
+        // is called with this same value for *both* arms, so a `Focus` outcome's own
+        // "never reports" (task.md's own "two distinct results of one call, never both")
+        // is this handler's own live behaviour, not a claim about a function production
+        // calls only with an `Ordinary` literal built fresh for the call (which would
+        // leave the `Focus(_) => None` arm unreachable here, and the property unproven).
+        let outcome = mouse::mouse_down_outcome(hit, current);
+
+        let Attachment {
+            panes,
+            writer,
+            next_call_tag,
+            unanswered_focus_request,
+            ..
+        } = &mut **attachment;
+        let state = panes
+            .get_mut(&hit)
+            .expect("every leaf of the committed layout has a panes entry");
+        let mode = state.model.borrow().mouse();
+        let alternate_screen = state.model.borrow().alternate_screen();
+        // `None` when the clicked pane has never painted (no `last_bounds` yet) or the
+        // point lands outside its content area - feeds only the report path below, never
+        // gates the `Focus` arm's own `pane.focus` send: a pane with no bounds yet can
+        // still be focused, so this must never `return` the whole handler on a missing
+        // cell the way the pre-task-06 `Ordinary`-only body did.
+        let cell = state.last_bounds.get().and_then(|bounds| {
+            metrics::cell_at_point(
+                event.position,
+                bounds,
+                state.metrics.cell_width,
+                state.metrics.line_height,
+            )
+        });
+
+        if let Some(cell) = cell
+            && let Some(bytes) = mouse_down_report_bytes(
+                outcome,
+                mode,
+                alternate_screen,
+                event.button,
+                event.modifiers,
+                cell,
+            )
+        {
+            writer.send_input(state.stream, bytes);
+        }
+
+        let repaint = match outcome {
+            MouseDownOutcome::Focus(pane_id) => {
+                let pane_target = state.pane_target.clone();
+                let tag = next_call_tag.get();
+                next_call_tag.set(tag + 1);
+                let mut params = Map::new();
+                params.insert("target".to_owned(), Value::String(pane_target));
+                writer.call(tag, "pane.focus".to_owned(), params);
+                *unanswered_focus_request = Some((tag, pane_id));
+                // R1's own text: the belief is set "synchronously inside the same click
+                // handler" - the fill mark (R6) must move this same frame, not wait for
+                // the reply.
+                true
+            }
+            MouseDownOutcome::Ordinary(_) => press_in_pane(state, event),
+        };
+        Pressed {
+            handled: true,
+            repaint,
+        }
+    }
+
+    /// A key typed for the current pane's program. True if the key means any bytes at all, even
+    /// with no pane to send them to, so the caller keeps it from the input method.
+    fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        let bytes = if let Some(state) = self.current_pane() {
+            key_bytes_for_model(
+                &state.model.borrow(),
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+            )
+        } else {
+            keys::key_to_bytes(
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+                false,
+            )
+        };
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        self.send_typed(bytes);
+        true
+    }
+
+    /// Sends `bytes` as input, if attached - a no-op otherwise (there is no writer before
+    /// `Phase::Attached`, and nowhere for a keystroke typed before then to go), and also
+    /// a no-op once the pane has ended (TASK-1.129, AC #2's "sends no further input") -
+    /// covers both the raw key path (`type_key`) and the IME's committed-text path
+    /// (`replace_text_in_range`), the two callers that funnel through here. `Writer::
+    /// disarm` is what actually guarantees nothing reaches the wire either way; this is
+    /// for clarity, not load-bearing on its own.
+    fn send_typed(&mut self, bytes: Vec<u8>) {
+        if let Some((state, writer)) = self.current_pane_and_writer_mut()
+            && state.ended.is_none()
+        {
+            // R3: "typing a key ... returns the view to the live screen first" - every
+            // byte this app ever sends to the program goes through this one function
+            // (the IME's committed-text path included), so this is the one place that
+            // guarantee needs stating once.
+            state.scrollback.borrow_mut().reset();
+            writer.send_input(state.stream, bytes);
         }
     }
 }
@@ -1679,26 +1840,6 @@ impl AppWindow {
         );
     }
 
-    /// Sends `bytes` as input, if attached - a no-op otherwise (there is no writer before
-    /// `Phase::Attached`, and nowhere for a keystroke typed before then to go), and also
-    /// a no-op once the pane has ended (TASK-1.129, AC #2's "sends no further input") -
-    /// covers both `on_key_down`'s own raw key path and the IME's committed-text path
-    /// (`replace_text_in_range`), the two callers that funnel through here. `Writer::
-    /// disarm` is what actually guarantees nothing reaches the wire either way; this is
-    /// for clarity, not load-bearing on its own.
-    fn send_bytes(&mut self, bytes: Vec<u8>) {
-        if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
-            && state.ended.is_none()
-        {
-            // R3: "typing a key ... returns the view to the live screen first" - every
-            // byte this app ever sends to the program goes through this one function
-            // (the IME's committed-text path included), so this is the one place that
-            // guarantee needs stating once.
-            state.scrollback.borrow_mut().reset();
-            writer.send_input(state.stream, bytes);
-        }
-    }
-
     /// The raw key path (TASK-1.121 plan §1): `keys::key_to_bytes` over the keystroke's own
     /// three public fields, sent if it maps to anything. Stops propagation exactly when it
     /// does - the one invariant that guarantees a keystroke this maps never also reaches
@@ -1732,7 +1873,7 @@ impl AppWindow {
             {
                 // R3: "... or pasting returns the view to the live screen first" -
                 // `send_pasted_text` goes straight to `Writer::send_input`, never through
-                // `send_bytes`, so this needs its own call (`send_bytes`'s own doc on the
+                // `send_typed`, so this needs its own call (`send_typed`'s own doc on the
                 // other one).
                 state.scrollback.borrow_mut().reset();
                 let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
@@ -1755,23 +1896,7 @@ impl AppWindow {
             cx.stop_propagation();
             return;
         }
-        let bytes = if let Some(state) = self.phase.current_pane() {
-            key_bytes_for_model(
-                &state.model.borrow(),
-                &keystroke.key,
-                keystroke.key_char.as_deref(),
-                keystroke.modifiers,
-            )
-        } else {
-            keys::key_to_bytes(
-                &keystroke.key,
-                keystroke.key_char.as_deref(),
-                keystroke.modifiers,
-                false,
-            )
-        };
-        if let Some(bytes) = bytes {
-            self.send_bytes(bytes);
+        if self.phase.type_key(keystroke) {
             cx.stop_propagation();
         }
     }
@@ -1862,117 +1987,20 @@ impl AppWindow {
     /// not fixed - gpui gives no way to capture a *different* element's hitbox than the
     /// one inserted in the same prepaint, so there was no correct id for this call to
     /// capture with).
-    /// `a-window-to-work-in` task 06's own rewrite (R7): hit-tests `event.position`
-    /// against *every* pane's own rectangle (`layout::pane_rectangles`, recomputed fresh
-    /// against `Attachment::layout`/`content` - never `AttachedState::last_bounds`, which
-    /// is the *content-padded* rectangle `terminal_element`'s own canvas closure stores,
-    /// not the gap-separated outer one R7 means by "a pane's own rectangle"; composing the
-    /// gap at the window's own edge and every split boundary is `pane_rectangles`'s own
-    /// job already, confirmed directly: a point in the gap or the window's own padding
-    /// falls inside no rectangle, so `pane_at_point` answering `None` there needs nothing
-    /// further from this method). `mouse::mouse_down_outcome` then decides, against
-    /// `current_pane_for_display`'s own belief (never `Attachment::current_pane` raw, so a
-    /// second click on a pane whose own `pane.focus` is still outstanding is itself
-    /// ordinary): a hit on a different pane sends `pane.focus` through the general call
-    /// path (task 29) and is swallowed entirely - no mouse report, no selection, no
-    /// `pointer_capture` press, for either pane - task.md's own "two distinct results of
-    /// one call, never both for one mouse-down"; a hit on the already-current pane is
-    /// exactly today's own handling, unchanged, now keyed to that pane's own state instead
-    /// of `current_pane_and_writer_mut`'s own stale-during-the-gap resolution. A hit on a
-    /// pane that has already ended changes nothing either way - never expected to be
-    /// clicked, but never assumed away - except that a left press clears its selection.
+    /// The press itself, and which pane it is for, is [`Phase::press`].
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Phase::Attached(attachment) = &mut self.phase else {
-            return;
-        };
-        let content = attachment.content.get();
-        let rects = layout::pane_rectangles(&attachment.layout, content);
-        let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
-            return;
-        };
-        let Some(state) = attachment.panes.get_mut(&hit) else {
-            return;
-        };
-        if state.ended.is_some() {
-            if press_in_pane(state, event) {
-                cx.notify();
-            }
-            return;
+        let pressed = self.phase.press(event);
+        if pressed.handled {
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
         }
-        let current = current_pane_for_display(attachment);
-        window.focus(&self.focus_handle, cx);
-        cx.stop_propagation();
-        // The real outcome, decided once and matched on below - `mouse_down_report_bytes`
-        // is called with this same value for *both* arms, so a `Focus` outcome's own
-        // "never reports" (task.md's own "two distinct results of one call, never both")
-        // is this handler's own live behaviour, not a claim about a function production
-        // calls only with an `Ordinary` literal built fresh for the call (which would
-        // leave the `Focus(_) => None` arm unreachable here, and the property unproven).
-        let outcome = mouse::mouse_down_outcome(hit, current);
-
-        let Attachment {
-            panes,
-            writer,
-            next_call_tag,
-            unanswered_focus_request,
-            ..
-        } = &mut **attachment;
-        let state = panes
-            .get_mut(&hit)
-            .expect("every leaf of the committed layout has a panes entry");
-        let mode = state.model.borrow().mouse();
-        let alternate_screen = state.model.borrow().alternate_screen();
-        // `None` when the clicked pane has never painted (no `last_bounds` yet) or the
-        // point lands outside its content area - feeds only the report path below, never
-        // gates the `Focus` arm's own `pane.focus` send: a pane with no bounds yet can
-        // still be focused, so this must never `return` the whole handler on a missing
-        // cell the way the pre-task-06 `Ordinary`-only body did.
-        let cell = state.last_bounds.get().and_then(|bounds| {
-            metrics::cell_at_point(
-                event.position,
-                bounds,
-                state.metrics.cell_width,
-                state.metrics.line_height,
-            )
-        });
-
-        if let Some(cell) = cell
-            && let Some(bytes) = mouse_down_report_bytes(
-                outcome,
-                mode,
-                alternate_screen,
-                event.button,
-                event.modifiers,
-                cell,
-            )
-        {
-            writer.send_input(state.stream, bytes);
-        }
-
-        match outcome {
-            MouseDownOutcome::Focus(pane_id) => {
-                let pane_target = state.pane_target.clone();
-                let tag = next_call_tag.get();
-                next_call_tag.set(tag + 1);
-                let mut params = Map::new();
-                params.insert("target".to_owned(), Value::String(pane_target));
-                writer.call(tag, "pane.focus".to_owned(), params);
-                *unanswered_focus_request = Some((tag, pane_id));
-                // R1's own text: the belief is set "synchronously inside the same click
-                // handler" - the fill mark (R6) must move this same frame, not wait for
-                // the reply.
-                cx.notify();
-            }
-            MouseDownOutcome::Ordinary(_) => {
-                if press_in_pane(state, event) {
-                    cx.notify();
-                }
-            }
+        if pressed.repaint {
+            cx.notify();
         }
     }
 
@@ -2874,7 +2902,7 @@ impl EntityInputHandler for AppWindow {
         {
             state.cursor_fade.borrow_mut().show_whole();
         }
-        self.send_bytes(bytes);
+        self.phase.send_typed(bytes);
         cx.notify();
     }
 
@@ -6798,13 +6826,19 @@ mod reconciliation_cycle_tests {
 mod attachment_tests {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
 
-    use gpui::{Bounds, Subscription, Task, point, px};
-    use steg_sdk::{Layout, Orientation, PaneId, Ratio, TabId};
+    use futures::channel::mpsc::UnboundedReceiver;
+    use gpui::{Bounds, Keystroke, MouseButton, MouseDownEvent, Subscription, Task, point, px};
+    use serde_json::{Map, Value, json};
+    use steg_sdk::{Connection, Incoming, Layout, Orientation, PaneId, Ratio, TabId, WireRole};
 
     use super::reconciliation_cycle_tests::{start_full_pair, test_pane};
-    use super::{AttachedState, Attachment, Reconciliation, current_pane_for_display};
-    use crate::client::{Client, Writer};
+    use super::{
+        AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
+    };
+    use crate::client::{Client, ClientEvent, Writer};
     use crate::size::{self, GridSize};
 
     fn pane(raw: u64) -> PaneId {
@@ -6858,17 +6892,127 @@ mod attachment_tests {
         }
     }
 
+    /// The server's end of the connection. It never answers, so whatever the window does next
+    /// it does with every request still outstanding.
+    struct SilentServer {
+        socket: UnixStream,
+        connection: Connection,
+        _events: UnboundedReceiver<ClientEvent>,
+    }
+
+    /// One thing the window sent.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Call(String, Map<String, Value>),
+        Typed { stream: u32, bytes: Vec<u8> },
+    }
+
+    impl SilentServer {
+        /// The next frame of any kind, so a test sees one it did not expect.
+        fn next(&mut self) -> Sent {
+            loop {
+                if let Some(incoming) = self.connection.poll() {
+                    if let Incoming::Request { request, .. } = incoming {
+                        return Sent::Call(request.method, request.params);
+                    }
+                    if let Incoming::Data { stream, bytes } = incoming {
+                        return Sent::Typed { stream, bytes };
+                    }
+                    panic!("the window sent something that is neither a call nor input");
+                }
+                let mut buf = [0_u8; 65536];
+                let n = self.socket.read(&mut buf).expect("read what the app sent");
+                assert_ne!(n, 0, "the connection closed with nothing to read");
+                self.connection.receive(&buf[..n]);
+            }
+        }
+    }
+
+    /// A window's state attached to every pane of `layout`: pane `n` is on stream `n + 6`, so
+    /// that a pane id can never pass for a stream.
+    fn attached(layout: Layout, current: u64) -> (Phase, SilentServer) {
+        let leaves = layout.leaves();
+        let stream = |id: PaneId| u32::try_from(id.into_raw()).expect("a small id") + 6;
+        let streams: Vec<u32> = leaves.iter().map(|id| stream(*id)).collect();
+        let (socket, client, writer, events) = start_full_pair(&streams);
+        let mut connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for stream in streams {
+            connection.open_stream(stream);
+        }
+        let panes = leaves
+            .into_iter()
+            .map(|id| (id, test_pane(stream(id), &format!("sess:tab.{id}"))))
+            .collect();
+        let attachment = test_attachment(client, writer, layout, panes, pane(current));
+        (
+            Phase::Attached(Box::new(attachment)),
+            SilentServer {
+                socket,
+                connection,
+                _events: events,
+            },
+        )
+    }
+
+    fn side_by_side() -> Layout {
+        split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(1)),
+            Layout::Pane(pane(2)),
+        )
+    }
+
+    /// The only parameter most calls carry: the pane they act on.
+    fn call_on(method: &str, id: u64) -> Sent {
+        let target = json!(format!("sess:tab.{}", pane(id)));
+        Sent::Call(
+            method.to_owned(),
+            Map::from_iter([("target".to_owned(), target)]),
+        )
+    }
+
+    fn typed(stream: u32, bytes: &[u8]) -> Sent {
+        Sent::Typed {
+            stream,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn key(source: &'static str) -> Keystroke {
+        Keystroke::parse(source)
+            .expect("a valid key")
+            .with_simulated_ime()
+    }
+
+    /// R8: the click's own answer has not come, and the last fetched tree still names pane 1.
+    #[test]
+    fn a_key_typed_straight_after_a_click_goes_to_the_clicked_pane() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        let pressed = phase.press(&MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(450.0), px(200.0)),
+            click_count: 1,
+            ..MouseDownEvent::default()
+        });
+        assert_eq!(
+            pressed,
+            Pressed {
+                handled: true,
+                repaint: true
+            }
+        );
+        assert!(phase.type_key(&key("a")));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), typed(8, b"a"));
+    }
+
     #[test]
     fn the_pane_asked_for_is_current_until_the_server_answers() {
         let (_server_side, client, writer, _events) = start_full_pair(&[7, 8]);
         let mut attachment = test_attachment(
             client,
             writer,
-            split(
-                Orientation::Horizontal,
-                Layout::Pane(pane(1)),
-                Layout::Pane(pane(2)),
-            ),
+            side_by_side(),
             HashMap::from([
                 (pane(1), test_pane(7, "sess:tab.1")),
                 (pane(2), test_pane(8, "sess:tab.2")),

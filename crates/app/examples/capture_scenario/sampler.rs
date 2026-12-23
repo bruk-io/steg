@@ -347,19 +347,36 @@ fn cell_position(drawing: &mut Drawing<'_>, column: u16, row: u16) -> gpui::Poin
         })
 }
 
-/// Dispatches a mouse button press at grid cell `(column, row)` through gpui's own,
-/// always-public `Window::dispatch_event(PlatformInput::MouseDown(MouseDownEvent { .. }),
-/// cx)` - the same mechanism [`dispatch`]/[`dispatch_scroll`] are, never OS-level input
-/// injection (R1), so this reaches `AppWindow::on_mouse_down` exactly the way a real click
-/// would, never a back door straight into `mouse::decide`.
+/// Resolves a [`crate::scenario::MouseAt`] to a real pixel position - [`cell_position`] for
+/// the grid-cell form, unchanged; a raw point (`a-window-to-work-in` task 15's own
+/// addition, R15) dispatched exactly where named, with no pane, grid or window-metrics
+/// lookup involved at all - never routed back through `pixel_for_cell`, which only ever
+/// answers for a cell inside one named pane's own grid and could not address a point
+/// outside every pane's grid in the first place (`MouseAt::Point`'s own doc on why this
+/// form exists).
+fn mouse_position(
+    drawing: &mut Drawing<'_>,
+    at: crate::scenario::MouseAt,
+) -> gpui::Point<gpui::Pixels> {
+    match at {
+        crate::scenario::MouseAt::Cell { column, row } => cell_position(drawing, column, row),
+        crate::scenario::MouseAt::Point { x, y } => gpui::point(gpui::px(x), gpui::px(y)),
+    }
+}
+
+/// Dispatches a mouse button press at `position` through gpui's own, always-public
+/// `Window::dispatch_event(PlatformInput::MouseDown(MouseDownEvent { .. }), cx)` - the same
+/// mechanism [`dispatch`]/[`dispatch_scroll`] are, never OS-level input injection (R1), so
+/// this reaches `AppWindow::on_mouse_down` exactly the way a real click would, never a back
+/// door straight into `mouse::decide`. `position` is resolved by the caller
+/// ([`mouse_position`]'s own doc) - either form of [`crate::scenario::MouseAt`] ends up
+/// here as the identical, real `gpui::Point<Pixels>` a genuine pointer event would carry.
 fn dispatch_mouse_down(
     drawing: &mut Drawing<'_>,
-    column: u16,
-    row: u16,
+    position: gpui::Point<gpui::Pixels>,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
-    let position = cell_position(drawing, column, row);
     let event = MouseDownEvent {
         button: gpui_mouse_button(button),
         position,
@@ -381,12 +398,10 @@ fn dispatch_mouse_down(
 /// [`dispatch_mouse_down`]'s own sibling for a release.
 fn dispatch_mouse_up(
     drawing: &mut Drawing<'_>,
-    column: u16,
-    row: u16,
+    position: gpui::Point<gpui::Pixels>,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
-    let position = cell_position(drawing, column, row);
     let event = MouseUpEvent {
         button: gpui_mouse_button(button),
         position,
@@ -410,12 +425,10 @@ fn dispatch_mouse_up(
 /// Move`'s own doc on why this is the only move this harness simulates).
 fn dispatch_mouse_move(
     drawing: &mut Drawing<'_>,
-    column: u16,
-    row: u16,
+    position: gpui::Point<gpui::Pixels>,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
-    let position = cell_position(drawing, column, row);
     let event = MouseMoveEvent {
         position,
         pressed_button: Some(gpui_mouse_button(button)),
@@ -435,18 +448,22 @@ fn dispatch_mouse_move(
 /// Dispatches one [`crate::scenario::MouseAction`] through whichever of [`dispatch_mouse_
 /// down`]/[`dispatch_mouse_up`]/[`dispatch_mouse_move`] it names - the one place `Step::
 /// Mouse`'s own two confirm arms (`run`'s own match, below) share the dispatch itself.
+/// `at` is resolved to a real pixel position once, here, through [`mouse_position`], before
+/// either gesture is dispatched (`a-window-to-work-in` task 15's own addition, R15: the one
+/// change this task makes to this function's own shape, keeping every grid-cell caller's
+/// own behaviour unchanged).
 fn dispatch_mouse(
     drawing: &mut Drawing<'_>,
     action: MouseAction,
-    column: u16,
-    row: u16,
+    at: crate::scenario::MouseAt,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
+    let position = mouse_position(drawing, at);
     match action {
-        MouseAction::Down => dispatch_mouse_down(drawing, column, row, button, shift),
-        MouseAction::Up => dispatch_mouse_up(drawing, column, row, button, shift),
-        MouseAction::Move => dispatch_mouse_move(drawing, column, row, button, shift),
+        MouseAction::Down => dispatch_mouse_down(drawing, position, button, shift),
+        MouseAction::Up => dispatch_mouse_up(drawing, position, button, shift),
+        MouseAction::Move => dispatch_mouse_move(drawing, position, button, shift),
     }
 }
 
@@ -853,8 +870,7 @@ pub fn run(
             }
             Step::Mouse {
                 action,
-                column,
-                row,
+                at,
                 button,
                 shift,
                 confirm: Confirm::SeqAdvances,
@@ -866,7 +882,7 @@ pub fn run(
                 // stale, dispatch, wait for the server to have sent it, then for this
                 // window's own model to have applied it, then exactly one tick.
                 wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
-                dispatch_mouse(drawing, *action, *column, *row, *button, *shift);
+                dispatch_mouse(drawing, *action, *at, *button, *shift);
                 let target_seq = wait::wait_for_pane_output(
                     wait_stream,
                     wait_connection,
@@ -880,14 +896,13 @@ pub fn run(
                     wait_stream,
                     wait_connection,
                     target_seq,
-                    &format!("step {index} (mouse {action:?} at ({column}, {row}))"),
+                    &format!("step {index} (mouse {action:?} at {at:?})"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::Mouse {
                 action,
-                column,
-                row,
+                at,
                 button,
                 shift,
                 confirm: Confirm::NoOutput,
@@ -896,7 +911,11 @@ pub fn run(
                 // mirrors: task 11 is not built, so `mouse::decide`'s own "select" answer
                 // sends nothing at all yet - confirmed caught up first, then a baseline,
                 // then the dispatch, then the quiet wait this scenario's own `Step::Wait`
-                // checks the claim against.
+                // checks the claim against. A raw point outside every pane's grid
+                // (`a-window-to-work-in` task 15's own addition, R15) lands on this same
+                // arm too: `on_mouse_down`'s own margin refusal (`crates/app/src/window.rs`)
+                // means nothing is in flight to confirm either, the identical shape to a
+                // gesture `mouse::decide` answers "select" for.
                 wait_for_model_seq(
                     drawing,
                     wait_stream,
@@ -905,7 +924,7 @@ pub fn run(
                     &format!("step {index} (catching up before a no-output mouse gesture)"),
                 );
                 let baseline = model_seq(drawing);
-                dispatch_mouse(drawing, *action, *column, *row, *button, *shift);
+                dispatch_mouse(drawing, *action, *at, *button, *shift);
                 let frame = tick(drawing, scenario.interval, &mut frames);
                 pending_no_output_check = Some((index, baseline));
                 frame

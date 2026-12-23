@@ -856,7 +856,7 @@ mod tests {
     use steg_sdk::{CellStyle, Connection, Incoming, Response, Run, Underline, Wide, WireRole};
 
     use super::*;
-    use crate::client::{Client, ClientEvent, pending_pages};
+    use crate::client::{Client, ClientEvent, pending_pages, pending_requests};
 
     fn style() -> CellStyle {
         CellStyle {
@@ -921,15 +921,17 @@ mod tests {
 
         let (events, receiver) = futures::channel::mpsc::unbounded();
         let pages = pending_pages();
+        let requests = pending_requests();
         let client = Client::start(
             reader_handle,
             reader_connection,
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            requests.clone(),
             Vec::new(),
         );
-        let writer = Writer::new(app_side, writer_connection, events, pages);
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
 
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);

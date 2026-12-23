@@ -421,12 +421,14 @@ impl AppWindow {
         // reply sharing this same connection.
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
         let pending_pages = client::pending_pages();
+        let pending_requests = client::pending_requests();
         let client = Client::start(
             attached.stream,
             attached.connection,
             attached.shutdown_handle,
             events.clone(),
             pending_pages.clone(),
+            pending_requests.clone(),
             attached.pending_tree_events,
         );
 
@@ -453,6 +455,7 @@ impl AppWindow {
             writer_connection,
             events,
             pending_pages,
+            pending_requests,
         );
 
         // R2/R3: every pane's own rectangle inside the window's current content area -
@@ -760,6 +763,14 @@ impl AppWindow {
             // Task 10's own groundwork: decoding only, nothing acted on yet. Task 11
             // replaces this arm with the reconciliation this event exists to drive.
             ClientEvent::Tree(_) => false,
+            // Task 29's own groundwork: nothing in this file calls `Writer::call`/
+            // `attach`/`detach` yet, so none of these three ever actually arrives today -
+            // placeholders only, the same reason and the same shape as `ClientEvent::Tree`
+            // just above. Task 11 and the task following it are what call them and replace
+            // these three arms with the reconciliation each one drives.
+            ClientEvent::CallReply { .. }
+            | ClientEvent::Attached { .. }
+            | ClientEvent::Detached { .. } => false,
             ClientEvent::Page { stream, result } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
@@ -2643,6 +2654,7 @@ mod send_pasted_text_tests {
             writer_connection,
             events,
             crate::client::pending_pages(),
+            crate::client::pending_requests(),
         );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(7);
@@ -3298,15 +3310,17 @@ mod end_attachment_tests {
 
         let (events, _receiver) = futures::channel::mpsc::unbounded();
         let pages = client::pending_pages();
+        let requests = client::pending_requests();
         let app_client = Client::start(
             reader_handle,
             reader_connection,
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            requests.clone(),
             Vec::new(),
         );
-        let writer = Writer::new(app_side, writer_connection, events, pages);
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
         (server_side, app_client, writer)
     }
 

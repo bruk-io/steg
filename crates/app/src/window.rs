@@ -188,6 +188,32 @@ struct Attachment {
     /// map is keyed by the server's wire id, never by this value, so two different
     /// cycles' own tags are free to differ by any amount.
     next_call_tag: Cell<CallTag>,
+    /// How many reconciliation cycles in a row have ended without committing anything
+    /// (review round 2's own finding: a refused attach means the fetched record is stale,
+    /// so the right response is to fetch again at once, not to wait for a further event -
+    /// but a server that keeps refusing must not be hammered forever). Reset to `0` the
+    /// moment a cycle actually commits; checked against [`MAX_CONSECUTIVE_UNCOMMITTED_
+    /// CYCLES`] before each immediate retry.
+    consecutive_uncommitted_cycles: u8,
+}
+
+/// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
+/// 11, review round 2): one retry already covers the case the orchestrator's own finding
+/// named directly - the fetched record stale by exactly one further change; a second
+/// covers a tree still settling after a short burst of changes (several splits made in
+/// one breath, say); a third failing too means something is refusing persistently, not
+/// momentarily - retrying further would only spend more of the connection's own round
+/// trips for no gain, so the window stops here and waits for the next real event instead,
+/// which arrives the moment the tree moves again.
+const MAX_CONSECUTIVE_UNCOMMITTED_CYCLES: u8 = 3;
+
+/// Whether a cycle that just ended without committing (a refused attach - `handle_pane_
+/// attach_reply`'s own `any_refused`) should fetch again immediately, or stop and wait for
+/// the next real event instead ([`MAX_CONSECUTIVE_UNCOMMITTED_CYCLES`]'s own doc has the
+/// reasoning for the bound itself). Pure, so the bound's own edge - the last immediate
+/// retry, and the first refusal that is not retried - is testable with no socket.
+fn should_retry_immediately(consecutive_uncommitted_cycles: u8) -> bool {
+    consecutive_uncommitted_cycles < MAX_CONSECUTIVE_UNCOMMITTED_CYCLES
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` wraps one
@@ -232,10 +258,16 @@ enum Reconciliation {
     /// not yet answered - this cycle cannot reach `Idle` again until every one of them
     /// has answered, refused or not (task.md's own per-pane soft skip). Keyed by the
     /// `CallTag` minted for that one attach, since that is the only thing a matching
-    /// `ClientEvent::Attached` carries back.
+    /// `ClientEvent::Attached` carries back. `any_refused` (review round 2's own finding
+    /// on this task's pull request - a real bug, not a style nit) records whether any one
+    /// of them came back refused: once `true`, `fresh` is stale by definition (the server
+    /// has already moved the tree again) and `commit_reconciliation` must never be called
+    /// with it - see `handle_pane_attach_reply`'s own doc on the all-or-nothing rule this
+    /// exists to enforce.
     AwaitingAttaches {
         fresh: steg_sdk::TabRecord,
         outstanding: HashMap<CallTag, (steg_sdk::PaneId, String)>,
+        any_refused: bool,
     },
 }
 
@@ -900,6 +932,7 @@ impl AppWindow {
             reconciliation: Reconciliation::Idle,
             reconciliation_pending: false,
             next_call_tag: Cell::new(0),
+            consecutive_uncommitted_cycles: 0,
         }));
         cx.notify();
     }
@@ -1183,7 +1216,11 @@ impl AppWindow {
             attachment.writer.attach(attach_tag, pane_target.clone());
             outstanding.insert(attach_tag, (pane_id, pane_target));
         }
-        attachment.reconciliation = Reconciliation::AwaitingAttaches { fresh, outstanding };
+        attachment.reconciliation = Reconciliation::AwaitingAttaches {
+            fresh,
+            outstanding,
+            any_refused: false,
+        };
     }
 
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
@@ -1191,15 +1228,25 @@ impl AppWindow {
     /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
     /// `AttachedState` from the attach's own snapshot and registers the stream on the
     /// writer's own connection too (`Writer::register_stream`, `client.rs`'s own doc on
-    /// why this is a second, explicit step); `Err` is a soft, per-pane skip (task.md's own
-    /// words: "a pane named by an event but already gone by the time its own reply
-    /// arrives... never a fatal error") - simply dropped from `outstanding`, nothing else
-    /// built for it. `declared_size` is seeded with the floor, never computed here: this
-    /// pane's own rectangle does not exist against the *old* layout, only the fresh one
+    /// why this is a second, explicit step) - inserted into `panes`/`streams` right away,
+    /// whatever this cycle's own fate turns out to be below: its own stream is real and
+    /// already open on the reader's own connection (task 29's own synchronous-open
+    /// design), so it is never left dangling, only possibly *undrawn* until a layout that
+    /// names it is actually committed (this method's own "all or nothing" doc, below).
+    ///
+    /// `Err` is a soft, per-pane skip (task.md's own words: "a pane named by an event but
+    /// already gone by the time its own reply arrives... never a fatal error") - but
+    /// review round 2's own finding, a real bug in the first version of this task: a
+    /// refused attach means the fresh `TabRecord` this cycle fetched is already stale (the
+    /// server has moved the tree again since), so `any_refused` is set here, read by the
+    /// "all or nothing" decision below - never silently dropped as if nothing else about
+    /// this cycle's own fetch were affected by it.
+    ///
+    /// `declared_size` is seeded with the floor, never computed here: this pane's own
+    /// rectangle does not exist against the *old* layout, only the fresh one
     /// `commit_reconciliation` is about to install - that is where its real size is first
     /// declared, the same single call site every other pane's own resize already goes
     /// through, never a second, separately-worded copy of that computation here too.
-    /// Completes the cycle (`commit_reconciliation`) the moment `outstanding` empties.
     fn handle_pane_attach_reply(
         &mut self,
         tag: CallTag,
@@ -1209,13 +1256,20 @@ impl AppWindow {
         let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
-        let Reconciliation::AwaitingAttaches { outstanding, .. } = &mut attachment.reconciliation
+        let Reconciliation::AwaitingAttaches {
+            outstanding,
+            any_refused,
+            ..
+        } = &mut attachment.reconciliation
         else {
             return;
         };
         let Some((pane_id, pane_target)) = outstanding.remove(&tag) else {
             return;
         };
+        if result.is_err() {
+            *any_refused = true;
+        }
         if let Ok(attached) = result {
             // A tab always has at least one pane already attached while a reconciliation
             // cycle can even be running (doc-15 R94, and this cycle only starts from
@@ -1270,12 +1324,35 @@ impl AppWindow {
             &attachment.reconciliation,
             Reconciliation::AwaitingAttaches { outstanding, .. } if outstanding.is_empty()
         );
-        if done {
-            let Reconciliation::AwaitingAttaches { fresh, .. } =
-                std::mem::replace(&mut attachment.reconciliation, Reconciliation::Idle)
-            else {
-                unreachable!("just matched AwaitingAttaches above");
-            };
+        if !done {
+            return;
+        }
+        let Reconciliation::AwaitingAttaches {
+            fresh, any_refused, ..
+        } = std::mem::replace(&mut attachment.reconciliation, Reconciliation::Idle)
+        else {
+            unreachable!("just matched AwaitingAttaches above");
+        };
+        if any_refused {
+            // Review round 2's own "all or nothing" decision: a refused attach means
+            // `fresh` is stale by definition, so it is never committed - `layout`/
+            // `current_pane`/every removal stay exactly as the last successful commit
+            // left them. Every pane this cycle did successfully attach is already in
+            // `panes`/`streams` (above), just not named by any committed layout yet -
+            // the two invariants (every committed leaf has an entry; `current_pane` is
+            // one of them) hold trivially, since nothing committed changed at all.
+            attachment.consecutive_uncommitted_cycles =
+                attachment.consecutive_uncommitted_cycles.saturating_add(1);
+            if should_retry_immediately(attachment.consecutive_uncommitted_cycles) {
+                // The refusal is itself the evidence the tree moved again (task.md's
+                // own decision) - fetch once more without waiting for a further event,
+                // bounded above so a server that keeps refusing is never hammered.
+                self.begin_reconciliation_cycle();
+            } else {
+                self.maybe_start_pending_cycle();
+            }
+        } else {
+            attachment.consecutive_uncommitted_cycles = 0;
             self.commit_reconciliation(fresh, cx);
             self.maybe_start_pending_cycle();
         }
@@ -1283,16 +1360,18 @@ impl AppWindow {
 
     /// The one place a reconciliation cycle's own fresh `TabRecord` is actually applied
     /// (`a-window-to-work-in` task 11) - called only once every outstanding `pane.attach`
-    /// has answered, refused or not, so `layout`/`panes`/`streams`/`current_pane` are
-    /// always committed together, never mid-cycle (a fresh layout naming a leaf `panes`
-    /// has no entry for yet, however briefly, would make `panes_in_layout_order` silently
-    /// skip it - a split would draw as a gap, not a pane). Applies the two-fact removal
-    /// rule (`decide_fresh_layout_removals`), replaces `layout`, moves `current_pane` to
-    /// the fresh value only if it already names a pane in `panes` (the one race worth
-    /// guarding even though it cannot happen today: every leaf the fresh record names is
-    /// either already in `panes` or was just inserted above, assuming every outstanding
-    /// attach that could answer `Ok` already has by the time this runs) - and redeclares
-    /// every touched pane's own size, in task 04's own order
+    /// has answered **and none of them was refused** (`handle_pane_attach_reply`'s own
+    /// `any_refused`, review round 2's own "all or nothing" decision: a refused attach
+    /// means `fresh` is already stale, so this method is simply never called for that
+    /// cycle at all - nothing here needs to guard against it). `layout`/`panes`/`streams`/
+    /// `current_pane` are always committed together, never mid-cycle (a fresh layout
+    /// naming a leaf `panes` has no entry for yet, however briefly, would make `panes_in_
+    /// layout_order` silently skip it - a split would draw as a gap, not a pane). Applies
+    /// the two-fact removal rule (`decide_fresh_layout_removals`), replaces `layout`,
+    /// moves `current_pane` to the fresh value only if it already names a pane in `panes`
+    /// (true by construction now that this only runs when every leaf attached, but kept as
+    /// a guard rather than assumed - the same discipline that found the bug this doc now
+    /// describes) - and redeclares every touched pane's own size, in task 04's own order
     /// (`declare_sizes_for_layout`). The one place this cycle notifies the window: nothing
     /// drawn changes before this, whatever took to get here.
     fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord, cx: &mut Context<Self>) {
@@ -4117,6 +4196,36 @@ mod reconciliation_coalescing_tests {
 }
 
 #[cfg(test)]
+mod retry_bound_tests {
+    use super::{MAX_CONSECUTIVE_UNCOMMITTED_CYCLES, should_retry_immediately};
+
+    /// Review round 2's own retry bound: every count below the bound retries at once.
+    #[test]
+    fn every_count_below_the_bound_retries_immediately() {
+        for count in 0..MAX_CONSECUTIVE_UNCOMMITTED_CYCLES {
+            assert!(
+                should_retry_immediately(count),
+                "{count} consecutive uncommitted cycles must still retry at once"
+            );
+        }
+    }
+
+    /// The bound itself: once reached, the window stops retrying and waits for the next
+    /// real event instead - proven here, not merely asserted, for the exact value and
+    /// the one past it, so a change to the constant alone would not silently widen or
+    /// narrow what this test actually checks.
+    #[test]
+    fn the_bound_itself_and_beyond_do_not_retry() {
+        assert!(!should_retry_immediately(
+            MAX_CONSECUTIVE_UNCOMMITTED_CYCLES
+        ));
+        assert!(!should_retry_immediately(
+            MAX_CONSECUTIVE_UNCOMMITTED_CYCLES + 1
+        ));
+    }
+}
+
+#[cfg(test)]
 mod declare_sizes_for_layout_tests {
     use std::cell::{Cell, RefCell};
     use std::io::Read;
@@ -4385,7 +4494,7 @@ mod reconciliation_cycle_tests {
     use crate::model::Model;
     use crate::mouse::PointerCapture;
     use crate::scrollback::Scrollback;
-    use crate::size::GridSize;
+    use crate::size::{self, GridSize};
     use crate::terminal_element;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -4546,17 +4655,51 @@ mod reconciliation_cycle_tests {
         }
     }
 
+    /// The tab-wide size a real window would already have declared for `content`, before
+    /// any reconciliation cycle this test goes on to drive - the same computation
+    /// `declare_sizes_for_layout` itself makes (review round 2's own nit: seeding
+    /// `declared_tab_size` with an arbitrary, never-really-declared value makes a cycle
+    /// that changes no window size at all still look like it sends a tab-wide declare,
+    /// an artefact of the test's own setup, not of a real split, close or focus, none of
+    /// which ever change the tab's own content area). `test_pane`'s own metrics
+    /// (`cell_width: 8.0, line_height: 16.0`) are hard-coded here to match, since every
+    /// `AttachedState` these tests build already shares them.
+    fn real_tab_wide_size(content: Bounds<gpui::Pixels>) -> GridSize {
+        let padded = size::padded_bounds(
+            content,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        size::grid_size(
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
+            8.0,
+            16.0,
+        )
+    }
+
     /// Drives one full reconciliation cycle - exactly the sequence `begin_reconciliation_
     /// cycle` through `commit_reconciliation` perform in production, called here in the
     /// same order, over the same real `Writer`/fake server - on the plain local state a
     /// test can actually hold. `fresh` is this cycle's own `tab.show` answer;
-    /// `attach_snapshots` supplies one `PaneAttached` per leaf `fresh.layout.leaves()`
-    /// names that `panes` does not have yet (panics if one is missing - a test bug, not
-    /// a production one, the same posture `handle_pane_attach_reply`'s own doc already
-    /// states for a leaf a test fails to answer for).
+    /// `attach_results` supplies one result per leaf `fresh.layout.leaves()` names that
+    /// `panes` does not have yet (panics if one is missing - a test bug, not a production
+    /// one, the same posture `handle_pane_attach_reply`'s own doc already states for a
+    /// leaf a test fails to answer for).
+    ///
+    /// Review round 2's own "all or nothing" decision: if any attach this cycle sent was
+    /// refused, `fresh` is never committed - `layout`/`current_pane`/every removal stay
+    /// exactly as they were, `consecutive_uncommitted_cycles` increments (the caller's
+    /// own job to check against `should_retry_immediately`/`MAX_CONSECUTIVE_UNCOMMITTED_
+    /// CYCLES` and call this again if it says so, the same way `handle_pane_attach_reply`
+    /// itself does); a pane this cycle *did* successfully attach despite another one's own
+    /// refusal is still inserted into `panes`/`streams` regardless (its own stream is
+    /// real, already open on the reader's side - never left dangling), just not named by
+    /// any committed layout until a later, fully-successful cycle does. Returns whether
+    /// this cycle committed.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a test-only replica of four production methods' combined state, never a public signature - splitting it into several calls would only let a test forget one of them"
+        reason = "a test-only replica of five production methods' combined state, never a public signature - splitting it into several calls would only let a test forget one of them"
     )]
     fn run_cycle(
         server_side: &mut UnixStream,
@@ -4570,9 +4713,10 @@ mod reconciliation_cycle_tests {
         layout: &mut Layout,
         current_pane: &mut PaneId,
         declared_tab_size: &Cell<GridSize>,
+        consecutive_uncommitted_cycles: &mut u8,
         fresh: TabRecord,
-        mut attach_snapshots: HashMap<PaneId, PaneAttached>,
-    ) {
+        mut attach_results: HashMap<PaneId, Result<PaneAttached, steg_sdk::ApiError>>,
+    ) -> bool {
         let show_tag: CallTag = 1;
         let mut params = Map::new();
         params.insert("target".to_owned(), Value::String(tab_target.to_owned()));
@@ -4601,72 +4745,103 @@ mod reconciliation_cycle_tests {
 
         let fresh_leaves = fresh.layout.leaves();
         let new_leaves = decide_new_leaves_to_attach(panes, &fresh_leaves);
+        let mut any_refused = false;
         for (offset, pane_id) in new_leaves.iter().enumerate() {
             let attach_tag: CallTag = 100 + offset as u64;
             let pane_target = format!("{tab_target}.{pane_id}");
             writer.attach(attach_tag, pane_target.clone());
             let (attach_id, attach_request) = read_request(server_side, server_connection);
             assert_eq!(attach_request.method, "pane.attach");
-            let attached = attach_snapshots
+            let result = attach_results
                 .remove(pane_id)
-                .unwrap_or_else(|| panic!("test must supply a PaneAttached for {pane_id}"));
-            let attach_reply = serde_json::to_value(&attached).expect("PaneAttached serialises");
-            server_side
-                .write_all(&Connection::reply(attach_id, Response::Ok(attach_reply)))
-                .expect("write the pane.attach reply");
-            // The fake server's own half of a real attach (the same fix task 29's own
-            // attach test needed): a real server already has the new stream registered
-            // on its own accepting connection the moment it replies with one - this
-            // harness's own `server_connection` needs the same, or decoding anything
-            // the writer later sends on it would fail on this test's own fake server,
-            // never the production code this test is actually proving.
-            server_connection.open_stream(attached.stream);
-            let event = wait_for_event(events, TIMEOUT);
-            let ClientEvent::Attached {
-                tag,
-                result: Ok(got_attached),
-            } = event
-            else {
-                panic!("expected a successful Attached event, got {event:?}");
-            };
-            assert_eq!(tag, attach_tag);
-            writer.register_stream(got_attached.stream);
-            streams.insert(got_attached.stream, *pane_id);
-            panes.insert(*pane_id, test_pane(got_attached.stream, &pane_target));
-        }
-
-        let (remove_now, mark_layout_gone) =
-            decide_fresh_layout_removals(panes, &fresh_leaves, |state: &AttachedState| {
-                state.ended.is_some()
-            });
-        for pane_id in mark_layout_gone {
-            if let Some(state) = panes.get_mut(&pane_id) {
-                state.layout_gone = true;
+                .unwrap_or_else(|| panic!("test must supply an attach result for {pane_id}"));
+            match result {
+                Ok(attached) => {
+                    let attach_reply =
+                        serde_json::to_value(&attached).expect("PaneAttached serialises");
+                    server_side
+                        .write_all(&Connection::reply(attach_id, Response::Ok(attach_reply)))
+                        .expect("write the pane.attach reply");
+                    // The fake server's own half of a real attach (the same fix task 29's
+                    // own attach test needed): a real server already has the new stream
+                    // registered on its own accepting connection the moment it replies
+                    // with one - this harness's own `server_connection` needs the same,
+                    // or decoding anything the writer later sends on it would fail on
+                    // this test's own fake server, never the production code this test
+                    // is actually proving.
+                    server_connection.open_stream(attached.stream);
+                    let event = wait_for_event(events, TIMEOUT);
+                    let ClientEvent::Attached {
+                        tag,
+                        result: Ok(got_attached),
+                    } = event
+                    else {
+                        panic!("expected a successful Attached event, got {event:?}");
+                    };
+                    assert_eq!(tag, attach_tag);
+                    writer.register_stream(got_attached.stream);
+                    streams.insert(got_attached.stream, *pane_id);
+                    panes.insert(*pane_id, test_pane(got_attached.stream, &pane_target));
+                }
+                Err(refusal) => {
+                    server_side
+                        .write_all(&Connection::reply(attach_id, Response::Error(refusal)))
+                        .expect("write the pane.attach refusal");
+                    let event = wait_for_event(events, TIMEOUT);
+                    let ClientEvent::Attached {
+                        tag,
+                        result: Err(_),
+                    } = event
+                    else {
+                        panic!("expected a refused Attached event, got {event:?}");
+                    };
+                    assert_eq!(tag, attach_tag);
+                    any_refused = true;
+                }
             }
         }
-        for pane_id in remove_now {
-            if let Some(state) = panes.remove(&pane_id) {
-                streams.remove(&state.stream);
-            }
-        }
-        *layout = fresh.layout;
-        if panes.contains_key(&fresh.current_pane) {
-            *current_pane = fresh.current_pane;
-        }
-        declare_sizes_for_layout(
-            layout,
-            content,
-            panes,
-            writer,
-            tab_target,
-            declared_tab_size,
-            *current_pane,
-        );
 
-        // Every leaf the committed layout names has an entry in `panes` - the
-        // consistency `commit_reconciliation`'s own doc promises by committing
-        // everything together, checked here on every cycle this harness drives, not
-        // just the ones that happen to assert on it directly.
+        let committed = if any_refused {
+            *consecutive_uncommitted_cycles = consecutive_uncommitted_cycles.saturating_add(1);
+            false
+        } else {
+            *consecutive_uncommitted_cycles = 0;
+            let (remove_now, mark_layout_gone) =
+                decide_fresh_layout_removals(panes, &fresh_leaves, |state: &AttachedState| {
+                    state.ended.is_some()
+                });
+            for pane_id in mark_layout_gone {
+                if let Some(state) = panes.get_mut(&pane_id) {
+                    state.layout_gone = true;
+                }
+            }
+            for pane_id in remove_now {
+                if let Some(state) = panes.remove(&pane_id) {
+                    streams.remove(&state.stream);
+                }
+            }
+            *layout = fresh.layout;
+            if panes.contains_key(&fresh.current_pane) {
+                *current_pane = fresh.current_pane;
+            }
+            declare_sizes_for_layout(
+                layout,
+                content,
+                panes,
+                writer,
+                tab_target,
+                declared_tab_size,
+                *current_pane,
+            );
+            true
+        };
+
+        // Every leaf the committed layout names has an entry in `panes`, and
+        // `current_pane` is one of them - checked here unconditionally, committed or
+        // not, the same as production: an aborted cycle changes nothing committed at
+        // all, so the invariant holds trivially then too (review round 2's own finding:
+        // the first version of this harness checked this only assuming every cycle
+        // commits, which is exactly the assumption that let the bug through).
         for leaf in layout.leaves() {
             assert!(
                 panes.contains_key(&leaf),
@@ -4677,6 +4852,8 @@ mod reconciliation_cycle_tests {
             panes.contains_key(current_pane),
             "current_pane must always name a pane actually in panes"
         );
+
+        committed
     }
 
     fn drain_declare_calls(
@@ -4725,7 +4902,8 @@ mod reconciliation_cycle_tests {
             shown_status: None,
         };
 
-        run_cycle(
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
             &mut writer,
@@ -4737,9 +4915,11 @@ mod reconciliation_cycle_tests {
             &mut layout,
             &mut current_pane,
             &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
             fresh,
-            HashMap::from([(pane(2), sample_attached(9))]),
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
+        assert!(committed);
 
         // Two declares follow `run_cycle`'s own commit (each pane's own, then the
         // tab-wide one) - drained before the real proof below, which is the new pane's
@@ -4770,6 +4950,17 @@ mod reconciliation_cycle_tests {
     /// appears, each program resized once to its true size - the existing pane's own
     /// rectangle changes too (the tab now has two), so "each" means both, not only the
     /// new one.
+    ///
+    /// This is also what pins the stills question review round 2 raised: `pane.split`'s
+    /// own dispatch re-focuses the new pane but emits no focus event for it at all
+    /// (task.md's own citation against `crates/server/src/runtime/start.rs`/`events.rs`),
+    /// and this test never sends a `PaneFocused`/`TabFocused` event, only the one cycle
+    /// the `pane.created` event itself causes, and `current_pane` still ends on the new pane
+    /// (`fresh.current_pane`, carried by `tab.show`'s own reply alone). The window learns
+    /// a split's own new focus from that cycle, never from a dedicated focus event - so a
+    /// still taken before that one cycle's own commit lands would show the *old* pane
+    /// still current, not a bug, the capture tool's own known gap (no sound wait for
+    /// reconciliation yet).
     #[test]
     fn a_split_attaches_the_new_pane_and_resizes_every_pane_in_the_tab_exactly_once() {
         let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
@@ -4780,11 +4971,12 @@ mod reconciliation_cycle_tests {
         let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
         let mut layout = Layout::Pane(pane(1));
         let mut current_pane = pane(1);
-        let declared_tab_size = Cell::new(GridSize {
-            columns: 1,
-            rows: 1,
-        });
         let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        // Review round 2's own nit: a real split never changes the tab's own content
+        // area, so a real window would already have this declared from before the
+        // split - seeded here with the same real value, not an arbitrary one, so the
+        // assertion below reflects what a real split actually sends.
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
 
         let fresh = TabRecord {
             id: steg_sdk::TabId::from_raw(1),
@@ -4801,7 +4993,8 @@ mod reconciliation_cycle_tests {
             shown_status: None,
         };
 
-        run_cycle(
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
             &mut writer,
@@ -4813,23 +5006,23 @@ mod reconciliation_cycle_tests {
             &mut layout,
             &mut current_pane,
             &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
             fresh,
-            HashMap::from([(pane(2), sample_attached(9))]),
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
+        assert!(committed);
 
         assert_eq!(panes.len(), 2);
         assert!(streams.contains_key(&9));
         assert_eq!(current_pane, pane(2), "the split's own refocus wins");
 
-        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 3);
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 2);
         assert_eq!(
-            methods.iter().filter(|m| *m == "pane.declare-size").count(),
-            2,
-            "both panes must be resized exactly once"
-        );
-        assert_eq!(
-            methods.iter().filter(|m| *m == "tab.declare-size").count(),
-            1
+            methods,
+            vec!["pane.declare-size", "pane.declare-size"],
+            "both panes must be resized exactly once; a real split sends no tab-wide \
+             declare at all - the tab's own content area never changes, only how it is \
+             split between panes, and `declared_tab_size` already held the right value"
         );
     }
 
@@ -4856,11 +5049,11 @@ mod reconciliation_cycle_tests {
             second: Box::new(Layout::Pane(pane(2))),
         };
         let mut current_pane = pane(1);
-        let declared_tab_size = Cell::new(GridSize {
-            columns: 1,
-            rows: 1,
-        });
         let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        // Same nit as the split test above: a close never changes the tab's own
+        // content area either, only how many panes share it - seeded with the real
+        // value so the assertion below reflects what a real close actually sends.
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
 
         let fresh = TabRecord {
             id: steg_sdk::TabId::from_raw(1),
@@ -4872,7 +5065,8 @@ mod reconciliation_cycle_tests {
             shown_status: None,
         };
 
-        run_cycle(
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
             &mut writer,
@@ -4884,9 +5078,11 @@ mod reconciliation_cycle_tests {
             &mut layout,
             &mut current_pane,
             &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
             fresh,
             HashMap::new(),
         );
+        assert!(committed);
 
         assert_eq!(
             panes.len(),
@@ -4899,8 +5095,13 @@ mod reconciliation_cycle_tests {
             "its own stream entry must go with it"
         );
 
-        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 2);
-        assert_eq!(methods, vec!["pane.declare-size", "tab.declare-size"]);
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 1);
+        assert_eq!(
+            methods,
+            vec!["pane.declare-size"],
+            "the survivor is resized exactly once; a real close sends no tab-wide \
+             declare either, for the same reason a real split does not"
+        );
     }
 
     /// The orchestrator's own third scenario: `steg pane focus` of another pane moves
@@ -4941,7 +5142,8 @@ mod reconciliation_cycle_tests {
             shown_status: None,
         };
 
-        run_cycle(
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
             &mut writer,
@@ -4953,9 +5155,11 @@ mod reconciliation_cycle_tests {
             &mut layout,
             &mut current_pane,
             &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
             fresh,
             HashMap::new(),
         );
+        assert!(committed);
 
         assert_eq!(current_pane, pane(2));
         assert_eq!(
@@ -4981,11 +5185,9 @@ mod reconciliation_cycle_tests {
         let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
         let mut layout = Layout::Pane(pane(1));
         let mut current_pane = pane(1);
-        let declared_tab_size = Cell::new(GridSize {
-            columns: 1,
-            rows: 1,
-        });
         let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+        let mut consecutive_uncommitted_cycles = 0_u8;
 
         let first_split = TabRecord {
             id: steg_sdk::TabId::from_raw(1),
@@ -5001,7 +5203,7 @@ mod reconciliation_cycle_tests {
             },
             shown_status: None,
         };
-        run_cycle(
+        let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
             &mut writer,
@@ -5013,10 +5215,15 @@ mod reconciliation_cycle_tests {
             &mut layout,
             &mut current_pane,
             &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
             first_split,
-            HashMap::from([(pane(2), sample_attached(9))]),
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
-        let _ = drain_declare_calls(&mut server_side, &mut server_connection, 3);
+        assert!(committed);
+        // Two pane declares, no tab-wide one (the same real-split shape the dedicated
+        // split test above proves) - drained here only to clear the wire before the
+        // second cycle, not re-asserted.
+        let _ = drain_declare_calls(&mut server_side, &mut server_connection, 2);
 
         let second_split = TabRecord {
             id: steg_sdk::TabId::from_raw(1),
@@ -5037,7 +5244,7 @@ mod reconciliation_cycle_tests {
             },
             shown_status: None,
         };
-        run_cycle(
+        let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
             &mut writer,
@@ -5049,9 +5256,11 @@ mod reconciliation_cycle_tests {
             &mut layout,
             &mut current_pane,
             &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
             second_split,
-            HashMap::from([(pane(3), sample_attached(10))]),
+            HashMap::from([(pane(3), Ok(sample_attached(10)))]),
         );
+        assert!(committed);
 
         assert_eq!(panes.len(), 3, "only the final layout's own three panes");
         assert_eq!(
@@ -5061,5 +5270,168 @@ mod reconciliation_cycle_tests {
         );
         assert!(streams.contains_key(&9));
         assert!(streams.contains_key(&10));
+    }
+
+    /// Review round 2's own Important finding, a real bug: the fresh record names a new
+    /// pane as current; that pane's own attach is refused (it is already gone); the pane
+    /// that *was* current is also gone from the fresh layout, already `ended` (the
+    /// two-fact rule's own "remove outright" case). Committing anyway would leave a
+    /// layout naming a leaf `panes` has no entry for (the refused new pane) and
+    /// `current_pane` naming nothing at all (the old one, just removed) - exactly the two
+    /// invariants `run_cycle` itself asserts after every call, with no further cycle to
+    /// repair either one. The fix: the refusal means `fresh` is stale, so none of it - not
+    /// the removal either - is committed; the old, consistent state is kept untouched.
+    ///
+    /// Negative control (posted on this task's pull request): a scratch edit making
+    /// `run_cycle` commit unconditionally, the same way the first version of this task
+    /// did, fails this exact test - `layout` ends up naming the refused pane with no
+    /// entry, `current_pane` ends up naming the removed one, and `run_cycle`'s own
+    /// invariant assertions at the end of the very same call catch both at once.
+    #[test]
+    fn a_refused_new_current_pane_together_with_the_old_ones_removal_commits_neither() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let old_current = pane(1);
+        let mut panes = HashMap::from([(old_current, test_pane(7, "sess:tab.1"))]);
+        panes.get_mut(&old_current).expect("just inserted").ended =
+            Some(steg_sdk::EndReason::Closed);
+        let mut streams = HashMap::from([(7_u32, old_current)]);
+        let mut layout = Layout::Pane(old_current);
+        let mut current_pane = old_current;
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+        let mut consecutive_uncommitted_cycles = 0_u8;
+
+        let new_current = pane(2);
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: new_current,
+            layout: Layout::Pane(new_current),
+            shown_status: None,
+        };
+
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            fresh,
+            HashMap::from([(
+                new_current,
+                Err(steg_sdk::ApiError::new(
+                    steg_sdk::ErrorCode::NoSuchTarget,
+                    "already gone",
+                )),
+            )]),
+        );
+
+        assert!(!committed, "a refused attach must never commit the cycle");
+        assert_eq!(layout, Layout::Pane(old_current), "the old layout stands");
+        assert_eq!(current_pane, old_current, "the old current_pane stands");
+        assert!(
+            panes.contains_key(&old_current),
+            "the old current pane must not be removed by a cycle that did not commit"
+        );
+        assert_eq!(consecutive_uncommitted_cycles, 1);
+    }
+
+    /// The orchestrator's own other named case: a refused attach alone, nothing else
+    /// about the tree changed - the state is untouched, and the very next cycle (run
+    /// again here, simulating the immediate retry `handle_pane_attach_reply` itself
+    /// drives) converges once the same pane answers successfully instead.
+    #[test]
+    fn a_refused_attach_alone_leaves_state_untouched_and_the_next_cycle_converges() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+        let mut consecutive_uncommitted_cycles = 0_u8;
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            fresh.clone(),
+            HashMap::from([(
+                pane(2),
+                Err(steg_sdk::ApiError::new(
+                    steg_sdk::ErrorCode::NoSuchTarget,
+                    "already gone",
+                )),
+            )]),
+        );
+        assert!(!committed);
+        assert_eq!(layout, Layout::Pane(pane(1)), "nothing else changed either");
+        assert_eq!(current_pane, pane(1));
+        assert_eq!(panes.len(), 1);
+        assert_eq!(consecutive_uncommitted_cycles, 1);
+
+        // Immediate retry, same tree, this time pane 2 actually answers.
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            fresh,
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
+        );
+        assert!(committed, "the retry converges once the attach succeeds");
+        assert_eq!(
+            consecutive_uncommitted_cycles, 0,
+            "a commit resets the count"
+        );
+        assert_eq!(panes.len(), 2);
+        assert!(streams.contains_key(&9));
     }
 }

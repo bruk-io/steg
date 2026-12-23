@@ -367,12 +367,19 @@ fn main() {
         &mut last_pane_id,
     );
 
-    println!(
-        "capture-scenario: wrote {} stills and a {}-frame recording for {name:?} to {}",
-        scenario.steps.len(),
-        frame_count,
-        out_dir.display()
-    );
+    if scenario.stills {
+        println!(
+            "capture-scenario: wrote {} stills and a {}-frame recording for {name:?} to {}",
+            scenario.steps.len(),
+            frame_count,
+            out_dir.display()
+        );
+    } else {
+        println!(
+            "capture-scenario: ran {} steps for {name:?} and wrote no images, as it asks",
+            scenario.steps.len()
+        );
+    }
 }
 
 /// (d): reads `pane.list` for `tab_target`'s own first pane and asserts, against what the

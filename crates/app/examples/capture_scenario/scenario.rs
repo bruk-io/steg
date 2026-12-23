@@ -32,6 +32,10 @@ pub struct Scenario {
     /// before either exists, over the tool's first, control connection. Both share
     /// [`ApiCall`] as their own parsed shape - one value, one validation, never two.
     pub setup: Vec<ApiCall>,
+    /// Whether to write the stills and the recording - true unless the file says otherwise. A
+    /// scenario whose panes may run the real login shell says `stills = false`, so that
+    /// nothing of the person's own is ever written to a picture.
+    pub stills: bool,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
 }
@@ -87,6 +91,15 @@ pub enum Step {
         /// [`Confirm::NoOutput`] explicitly, never the other way round.
         confirm: Confirm,
     },
+    /// A keystroke that acts on the tab rather than on a program, confirmed by the tab taking
+    /// the shape named: first the server's own `tab.show`, then the window's own current pane
+    /// agreeing with it. No sequence number can confirm such a key, because a pane it opens
+    /// starts at zero, which drags [`steg_app::AppWindow::last_applied_seq`] back with it.
+    ///
+    /// A key that should change nothing is confirmed at once by the shape it started with, so
+    /// follow it with one that does change something: by the time that one has landed, over
+    /// the same connection, the earlier one has been answered.
+    KeyForTab { key: String, expected: TabShape },
     /// A quiet wait: nothing sent, for this long on the scenario's own clock - sampled at
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
     /// own fixed-interval mechanism independently of any key.
@@ -217,6 +230,15 @@ pub enum Step {
     ExpectPaneCount(usize),
 }
 
+/// What a [`Step::KeyForTab`] leaves: how many panes the tab has, and which one is current,
+/// counting from one in layout order - an id would differ from run to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabShape {
+    pub panes: usize,
+    pub current: usize,
+}
+
 /// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
 /// `steg_app::mouse`'s own `Action`/`Button` (private to that crate, R11: no surface only
 /// for a tool) and never `gpui::MouseButton` directly in the TOML (R1: the scenario format
@@ -250,8 +272,14 @@ struct RawFile {
     interval_ms: Option<u64>,
     #[serde(default)]
     setup: Vec<RawSetupCall>,
+    #[serde(default = "default_stills")]
+    stills: bool,
     #[serde(default)]
     step: Vec<RawStep>,
+}
+
+fn default_stills() -> bool {
+    true
 }
 
 /// One `[[setup]]` table's own raw shape: `call = "pane.split"` plus that method's own
@@ -269,12 +297,12 @@ struct RawSetupCall {
     params: toml::Table,
 }
 
-/// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`),
-/// `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`
+/// One `[[step]]` table: `key = "..."` (optionally with `confirm = "no-output"`), `key = "..."`
+/// with `expect_tab = { panes = N, current = N }`, `wait_ms = ...`, `text = "..."`, `focus = true`/`focus = false`, `scroll = N`
 /// (optionally with `report = true`), `pane_input = "..."`, `mouse = "down"`/`"up"`/
 /// `"move"` with `column`/`row` and optionally `button`/`shift`/`confirm`, `call = "..."`
 /// with an optional `[step.params]` table (`a-window-to-work-in` task 09's own addition), or
-/// `expect_pane_count = N` (that same task's own second addition) - exactly one of the ten,
+/// `expect_pane_count = N` (that same task's own second addition) - exactly one of the eleven,
 /// never more than one and never none - `untagged` picks the matching shape by which field is
 /// present, so a scenario author's mistake (two, or neither) is a parse error naming the step,
 /// not a silently wrong one.
@@ -297,6 +325,12 @@ enum RawStep {
         key: String,
         #[serde(default)]
         confirm: RawConfirm,
+    },
+    /// [`Step::KeyForTab`]'s own shape, apart from `Key` so that `deny_unknown_fields` refuses
+    /// a step naming both `expect_tab` and `confirm`.
+    KeyForTab {
+        key: String,
+        expect_tab: TabShape,
     },
     Wait {
         wait_ms: u64,
@@ -420,6 +454,10 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
         RawStep::Key { key, confirm } => Step::Key {
             key,
             confirm: confirm_from_raw(confirm),
+        },
+        RawStep::KeyForTab { key, expect_tab } => Step::KeyForTab {
+            key,
+            expected: expect_tab,
         },
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
@@ -658,6 +696,7 @@ impl Scenario {
             program: raw.program,
             interval: Duration::from_millis(interval_ms),
             setup,
+            stills: raw.stills,
             steps,
         }
     }
@@ -668,8 +707,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Confirm, MouseAction, MouseButton, RawSetupCall, RawStep, Step, api_call_from_raw,
-        setup_call_from_raw, step_from_raw,
+        Confirm, MouseAction, MouseButton, RawFile, RawSetupCall, RawStep, Step, TabShape,
+        api_call_from_raw, setup_call_from_raw, step_from_raw,
     };
 
     /// A `[[setup]]` table naming `call` plus its own flat parameters parses, through
@@ -816,6 +855,54 @@ mod tests {
         let raw: RawStep = toml::from_str("key = \"left\"\nconfirm = \"no-output\"\n")
             .expect("key with its own optional confirm field should still parse");
         assert!(matches!(raw, RawStep::Key { .. }));
+    }
+
+    #[test]
+    fn a_key_with_expect_tab_parses_to_a_key_confirmed_by_the_tab() {
+        let raw: RawStep =
+            toml::from_str("key = \"cmd-d\"\nexpect_tab = { panes = 3, current = 2 }\n")
+                .expect("a key step naming `expect_tab`");
+        let Step::KeyForTab { key, expected } = step_from_raw(raw).unwrap() else {
+            panic!("expected Step::KeyForTab, got something else");
+        };
+        assert_eq!(key, "cmd-d");
+        assert_eq!(
+            expected,
+            TabShape {
+                panes: 3,
+                current: 2
+            }
+        );
+    }
+
+    /// The two say how the same key is confirmed, so a step naming both means nothing.
+    #[test]
+    fn a_key_with_both_expect_tab_and_confirm_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str(
+            "key = \"cmd-d\"\nexpect_tab = { panes = 2, current = 2 }\nconfirm = \"no-output\"\n",
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_key_alone_is_still_confirmed_by_pane_output() {
+        let raw: RawStep = toml::from_str("key = \"left\"\n").expect("a bare key step");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Key {
+                confirm: Confirm::SeqAdvances,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stills_are_written_unless_the_file_says_not() {
+        let silent: RawFile = toml::from_str("program = [\"cat\"]\n").expect("a scenario");
+        assert!(silent.stills);
+        let refused: RawFile =
+            toml::from_str("program = [\"cat\"]\nstills = false\n").expect("a scenario");
+        assert!(!refused.stills);
     }
 
     /// A `[[step]]` naming two of the four variants' own fields at once (`key`, which

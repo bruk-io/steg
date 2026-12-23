@@ -1815,13 +1815,13 @@ impl AppWindow {
         }
     }
 
-    /// The tab's own `current_pane` as of attach (`task.md`'s own "known interim state" -
-    /// never updated since) - `None` before this window has attached to anything. Exposed
-    /// for the capture harness's own cell-to-pixel resolution below (`pixel_for_cell` now
-    /// needs to be told which pane's grid a cell belongs to): every existing scenario
-    /// attaches exactly one pane, so this is the only one its own mouse steps could ever
-    /// mean, with no new scenario-file field (`a-window-to-work-in` task 03's own pull
-    /// request: a new capability in the capture tool is its own task, not built here).
+    /// The tab's current pane as the server last told this window: at attach, then after each
+    /// reconciliation and each answered focus request. While a focus request is unanswered it
+    /// is still the pane before. `None` before this window has attached to anything.
+    ///
+    /// Exposed, read-only, for the capture harness: its mouse steps name a cell of this pane
+    /// (`pixel_for_cell`), and a key that acts on the tab is confirmed once this agrees with
+    /// the server.
     #[must_use]
     pub fn current_pane_id(&self) -> Option<steg_sdk::PaneId> {
         match &self.phase {

@@ -1,0 +1,95 @@
+# Selecting text with the mouse and copying it (`a-terminal-to-use-every-day` task 11).
+#
+# `program`: numbered lines, enough that some are already in scrollback, then one line each
+# with coloured text, wide characters, a gap left by a cursor move, and inverse text. The
+# cursor is steady so no still depends on where a dissolve had got to.
+#
+# It then prints back whatever it is sent, with `|` where a line ended, so a paste shows
+# exactly what was copied, trailing blanks included. The tty's own echo and line editing are
+# off, so each byte is printed once.
+#
+# The window draws 28 rows. The clipboard is gpui's test platform's, a value in memory.
+program = ["sh", "-c", "stty -icanon -echo -icrnl; printf '\\033[2 q'; for i in $(seq 1 45); do echo \"line $i\"; done; printf 'colour: \\033[31mred\\033[0m \\033[44mblue behind\\033[0m end\\n'; printf 'wide: a好b 漢字 end\\n'; printf 'gap:\\033[10Cafter it\\n'; printf 'inverse: \\033[7mswapped\\033[0m end\\n'; exec perl -e 'while (sysread(STDIN, my $in, 4096)) { $in =~ s/\\r/|\\n/g; syswrite(STDOUT, $in); }'"]
+
+[[step]]
+wait_ms = 500
+
+# Press on the `r` of `red`.
+[[step]]
+mouse = "down"
+column = 8
+row = 23
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+# Output scrolls the text up a row while the button is held.
+[[step]]
+pane_input = "output during the drag\n"
+
+# Drag down over the wide characters and the gap to the `d` of `swapped`.
+[[step]]
+mouse = "move"
+column = 15
+row = 25
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "up"
+column = 15
+row = 25
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+# The finished highlight moves up with its text.
+[[step]]
+pane_input = "output after the drag\n"
+
+[[step]]
+key = "cmd-c"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+# Brackets mark where the paste starts and ends.
+[[step]]
+pane_input = "pasted ["
+
+[[step]]
+key = "cmd-v"
+
+[[step]]
+pane_input = "]\n"
+
+# A second drag, from the live screen into scrollback by the wheel.
+[[step]]
+mouse = "down"
+column = 5
+row = 10
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+scroll = 20
+
+[[step]]
+mouse = "up"
+column = 5
+row = 10
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+# What it covers below the view is still selected.
+[[step]]
+scroll = -20

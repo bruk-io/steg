@@ -50,7 +50,7 @@ use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
-    TabRecord, TreeEvent, WireRole, connect, description, parse_server_hello,
+    TabId, TabRecord, TreeEvent, WireRole, connect, description, parse_server_hello,
 };
 
 use crate::client::ClientEvent;
@@ -109,6 +109,12 @@ pub struct Attached {
     /// covers. `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07: the
     /// slash form no longer exists at all).
     pub tab_target: String,
+    /// The tab's own identifier, typed (`a-window-to-work-in` task 11) - `tab_target` is
+    /// this same value already formatted for the wire, but a `TreeEvent`'s own fields
+    /// (`TabFocused`/`PaneFocused`'s own `tab: TabId`) carry the typed id, never the
+    /// string; reconciliation compares against this directly rather than parsing
+    /// `tab_target` back apart (rust.md: "wrap ids in their own types").
+    pub tab_id: TabId,
     /// The tab's own `current_pane` as of this attach (doc-14's tab row: `tab
     /// current_pane`) - `a-window-to-work-in` task 03's own "known interim state": which
     /// pane keyboard, mouse and IME input reach, read once here and never updated again
@@ -448,6 +454,11 @@ fn attach_over(
     // `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07:
     // the slash form no longer exists at all).
     let tab_target = format!("{session_id}:{tab_id}");
+    // The typed id `Attached::tab_id` carries (`a-window-to-work-in` task 11) - `tab_id`
+    // itself is this function's own wire-text form (hex, already folded into
+    // `tab_target` above), never the typed value a `TreeEvent`'s own fields carry;
+    // `tab_record.id` is the one place this function already has the real type.
+    let tab_record_id = tab_record.id;
     let current_pane = tab_record.current_pane;
     let layout = tab_record.layout;
 
@@ -542,6 +553,7 @@ fn attach_over(
         shutdown_handle,
         write_handle,
         tab_target,
+        tab_id: tab_record_id,
         current_pane,
         layout,
         panes,

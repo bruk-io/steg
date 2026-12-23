@@ -16,7 +16,8 @@ use std::thread::{self, JoinHandle};
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::{Map, Value};
 use steg_sdk::{
-    ApiError, Connection, EndReason, Incoming, Page, Response, RowId, ScreenUpdate, TreeEvent,
+    ApiError, Connection, EndReason, Incoming, Page, PaneAttached, Response, RowId, ScreenUpdate,
+    TreeEvent,
 };
 
 /// What the reader thread, and now the writer thread too, hand the foreground task - one
@@ -53,6 +54,98 @@ pub enum ClientEvent {
     Page {
         stream: u32,
         result: Result<Page, ApiError>,
+    },
+    /// A named call made through [`Writer::call`] (`a-window-to-work-in` task 29): the one
+    /// general path for a call with no stream consequence of its own (`tab.show`,
+    /// `session.show` - `pane.attach`/`pane.detach` stay on their own path, below, since
+    /// opening or closing a stream is not generic). `tag` is the caller's own correlator,
+    /// chosen when the call was made and handed back unchanged - this crate never looks
+    /// inside it, the same way `stream` already is one for [`ClientEvent::Page`]. `result`
+    /// is `Ok` with the server's own raw `Response::Ok` value, decoded into whatever type
+    /// the caller expects by the caller itself (this crate has no way to know), or `Err`
+    /// with the refusal - a local validation failure (never expected in practice: the
+    /// caller's own params are always well-formed) surfaces the same way, with no id ever
+    /// minted, the same posture [`ClientEvent::Page`]'s own validation-failure case already
+    /// has.
+    ///
+    /// `window.rs` matches this variant with `{ .. }` (task 11's own placeholder, since
+    /// nothing in this crate calls [`Writer::call`] yet): genuinely unread in production -
+    /// this task's own tests are what read it, `#[cfg_attr(not(test), ...)]` is what keeps
+    /// the lint honest about which compilation that is true in (the same idiom
+    /// `ClientEvent::Tree` already uses, one task earlier).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "task 11 and the task following it are what read this; nothing in \
+            this crate does yet outside this module's own tests"
+        )
+    )]
+    CallReply {
+        tag: CallTag,
+        result: Result<Value, ApiError>,
+    },
+    /// A [`Writer::attach`] made after start-up (`a-window-to-work-in` task 29): `Ok` with
+    /// the server's own `PaneAttached` once this connection's own reader has *already*
+    /// opened its own side of the new stream (synchronously, inside the same `drain` call
+    /// that decoded this reply - never deferred to this event reaching the window, since a
+    /// frame for that stream can already be queued immediately behind the reply), or `Err`
+    /// with the refusal (the pane named is already gone, say - a soft case the caller
+    /// decides what to do with, never fatal here). The *writer's* own connection still
+    /// needs telling separately, via [`Writer::register_stream`], once the caller has acted
+    /// on this event - this crate does not do that reactively, named in this task's own
+    /// doc as a deliberate, not-yet-raced two-step.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "task 11 is what reads this; nothing in this crate does yet outside \
+            this module's own tests"
+        )
+    )]
+    Attached {
+        tag: CallTag,
+        result: Result<PaneAttached, ApiError>,
+    },
+    /// A [`Writer::detach`] made after start-up (`a-window-to-work-in` task 29): `Ok` once
+    /// the server has confirmed it, at which point this connection's own reader has
+    /// *already* closed its own side of `stream` (synchronously, inside the same `drain`
+    /// call that decoded this reply) - never ahead of this confirmation, since an update
+    /// already in flight when the detach was requested is still legitimate and must still
+    /// decode. The *writer's* own stop-writing-to-it half does not wait for this event at
+    /// all: [`Writer::detach`] itself disarms the stream the moment it is called, before
+    /// this reply can possibly arrive - this event is only the reader's own, later half,
+    /// plus the signal to deregister the stream on the writer's own connection too
+    /// ([`Writer::deregister_stream`]).
+    ///
+    /// `Err` leaves the *reader's* side exactly as it was - never closed on a refusal this
+    /// crate cannot itself resolve, the server may still be sending updates for a pane
+    /// that never actually detached. The *writer's* side does not go back to normal on its
+    /// own: it stays disarmed (review round 2's own finding - left unfixed, a refused
+    /// detach would silence a pane forever, able to draw but never to be typed into
+    /// again). The caller is the one who re-arms it, with [`Writer::rearm`], once it has
+    /// seen this `Err` - unless this same stream has ended in the meantime (an
+    /// `a-window-to-work-in` task 26/29-owned decision, not this crate's own to make:
+    /// whoever calls `rearm` must first check whether [`ClientEvent::Ended`] already fired
+    /// for this `stream`, and skip the call if it did, since an ended stream stays
+    /// disarmed forever regardless of what any later, racing detach reply says). Nothing
+    /// queued for `stream` between the request and this `Err` is replayed once re-armed:
+    /// disarming at request time (above) already dropped it silently, and that is the
+    /// price of never writing to a stream the server may already have forgotten - a caller
+    /// that needs the dropped state restored must redeclare it itself (a size, an input
+    /// byte already typed), never assume this crate remembers what it silently discarded.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the task following task 11 is what reads this; nothing in this \
+            crate does yet outside this module's own tests"
+        )
+    )]
+    Detached {
+        tag: CallTag,
+        stream: u32,
+        result: Result<(), ApiError>,
     },
     /// One `event.watch` event (`a-window-to-work-in` task 10), decoded off this
     /// connection's own one, session-scoped subscription (`startup.rs`'s own `attach_over`),
@@ -116,6 +209,46 @@ pub(crate) fn pending_pages() -> PendingPages {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
+/// A caller's own correlator for a call made through [`Writer::call`], [`Writer::attach`] or
+/// [`Writer::detach`] (`a-window-to-work-in` task 29) - chosen by the caller when the call is
+/// made, carried through this crate untouched, and handed back on whichever [`ClientEvent`]
+/// answers it. This crate never reads it for its own purposes, the same way `stream` already
+/// is not read for [`ClientEvent::Page`]'s own meaning - only used as a map key, here and in
+/// whatever the caller itself keeps from a tag back to what it asked for.
+pub(crate) type CallTag = u64;
+
+/// What a request id pending in [`PendingRequests`] was actually for - the one thing
+/// `Incoming::Reply`'s own bare id cannot say (TASK-1.115's own review finding, generalised
+/// past `pane.page` alone by this task): a general [`Writer::call`] carries only the tag the
+/// reply is handed back with; an attach or a detach also carries what the reader's own side
+/// of the stream lifecycle needs once the reply is in hand - the new stream to open
+/// ([`Attach`](PendingKind::Attach)), or the existing one to close
+/// ([`Detach`](PendingKind::Detach)).
+#[derive(Debug, Clone)]
+pub(crate) enum PendingKind {
+    Call(CallTag),
+    Attach(CallTag),
+    Detach { stream: u32, tag: CallTag },
+}
+
+/// A request id minted through [`Writer::call`]/[`Writer::attach`]/[`Writer::detach`], still
+/// waiting on its own reply - the same shape [`PendingPages`] already is, generalised past one
+/// fixed value type (`pane.page`'s own `stream`) to [`PendingKind`], since these three calls
+/// each need to carry something different back to the reader once their reply arrives.
+/// Shared between [`Writer`]'s own write loop (inserts, before the frame for that request is
+/// actually written, the same ordering reason [`PendingPages`]'s own doc gives) and the
+/// reader thread's own `drain` (checks and removes) - kept entirely separate from
+/// `PendingPages` itself, never merged into it: `pane.page` stays on its own path
+/// unconditionally (this task's own departure, recorded on its pull request), so its own
+/// tests are untouched by anything this type does.
+pub(crate) type PendingRequests = Arc<Mutex<HashMap<u64, PendingKind>>>;
+
+/// A fresh, empty [`PendingRequests`] - one per connection, shared between [`Client::start`]
+/// and [`Writer::new`] the same way `events`/[`PendingPages`] already are.
+pub(crate) fn pending_requests() -> PendingRequests {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
 /// The connection's own reader thread, kept only so [`Client::stop`] can end it - the
 /// channel it feeds is created by the caller and shared with [`Writer`] (module doc), so
 /// either side's own `Disconnected` reaches the one place the window listens.
@@ -129,7 +262,9 @@ impl Client {
     /// call never touches either again. `shutdown_handle` is a clone of the same socket,
     /// kept only so [`Client::stop`] can unblock the reader's own `read()`. `events` is
     /// the shared sender [`Writer::new`] also holds a clone of; `pending_pages` is the
-    /// shared [`PendingPages`] [`Writer::new`] also holds a clone of (its own doc).
+    /// shared [`PendingPages`] [`Writer::new`] also holds a clone of (its own doc);
+    /// `pending_requests` is the shared [`PendingRequests`] (`a-window-to-work-in` task 29)
+    /// [`Writer::new`] also holds a clone of, the same role one level up.
     /// `buffered_events` is `startup::Attached::pending_tree_events` (review finding 2 on
     /// `a-window-to-work-in` task 10's own pull request): whatever `attach_over`'s own
     /// synchronous calls already saw on the wire before handing this connection over,
@@ -145,12 +280,21 @@ impl Client {
         shutdown_handle: UnixStream,
         events: UnboundedSender<ClientEvent>,
         pending_pages: PendingPages,
+        pending_requests: PendingRequests,
         buffered_events: Vec<ClientEvent>,
     ) -> Self {
         for event in buffered_events {
             let _ = events.unbounded_send(event);
         }
-        let reader = thread::spawn(move || read_loop(stream, connection, &events, &pending_pages));
+        let reader = thread::spawn(move || {
+            read_loop(
+                stream,
+                connection,
+                &events,
+                &pending_pages,
+                &pending_requests,
+            )
+        });
         Self {
             shutdown_handle,
             reader: Some(reader),
@@ -232,6 +376,80 @@ enum WriterCommand {
         first: RowId,
         max_rows: u16,
     },
+    /// A named call with no stream consequence of its own (`a-window-to-work-in` task 29) -
+    /// `tab.show`, `session.show`, or anything else a later caller needs. Carries no
+    /// `stream`: it names no pane's own attachment, so `write_loop`'s own per-stream
+    /// `disarm` check (`Writer::disarm`'s own doc) does not apply to it at all, unlike every
+    /// command above.
+    ///
+    /// None of these five variants is constructed anywhere in this crate outside its own
+    /// tests yet - `window.rs` calls none of [`Writer::call`]/`attach`/`detach`/
+    /// `register_stream`/`deregister_stream` today, task 11 and the task following it are
+    /// what will. `#[cfg_attr(not(test), ...)]` on each is what keeps the lint honest about
+    /// that, the same idiom `ClientEvent::Tree` already uses.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 11 is what constructs this")
+    )]
+    Call {
+        tag: CallTag,
+        method: String,
+        params: Map<String, Value>,
+    },
+    /// A `pane.attach` made after start-up (`a-window-to-work-in` task 29) - `pane_target`
+    /// is this call's own target. Carries no `stream` either, for the opposite reason
+    /// `Call` does not: the stream this attach will open does not exist yet, so there is
+    /// nothing for `disarm` to have silenced in advance.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 11 is what constructs this")
+    )]
+    Attach { tag: CallTag, pane_target: String },
+    /// A `pane.detach` made after start-up (`a-window-to-work-in` task 29) - `pane_target`
+    /// is this call's own target, `stream` is the attachment being detached. Unlike every
+    /// other command that carries a `stream`, this one is *never* subject to `write_loop`'s
+    /// own `disarm` check: `Writer::detach` already disarms `stream` itself, synchronously,
+    /// before this command is even enqueued (this task's own correction on its pull
+    /// request: the window stops writing to a stream the moment it asks for the detach, not
+    /// once the reply confirms it) - if this command were subject to that same check, it
+    /// would silence itself and strand the request forever, the one thing that must still
+    /// reach the wire despite the stream already being disarmed to everything else.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the task following task 11 is what constructs this"
+        )
+    )]
+    Detach {
+        tag: CallTag,
+        stream: u32,
+        pane_target: String,
+    },
+    /// Registers `stream` as open on the writer's own encoding `Connection` (task 29) -
+    /// sent once the window has already seen, via [`ClientEvent::Attached`], that the
+    /// reader's own side is open; never raced by it, since the writer only ever learns of a
+    /// new stream this way; no frame is built or sent for this command, it is pure local
+    /// bookkeeping.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 11 is what constructs this")
+    )]
+    OpenStream(u32),
+    /// The mirror of `OpenStream`: deregisters `stream` on the writer's own connection,
+    /// sent once the window has seen, via [`ClientEvent::Detached`], that the detach
+    /// succeeded. `Writer::disarm` (already called at the detach's own request time, above)
+    /// is what actually stops anything being sent to `stream` from this point on; this
+    /// command only tidies the connection's own bookkeeping to match - no frame is built or
+    /// sent for it either.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the task following task 11 is what constructs this"
+        )
+    )]
+    CloseStream(u32),
 }
 
 /// How many commands the writer's own queue holds before a sender is told it is full
@@ -292,6 +510,7 @@ impl Writer {
         connection: Connection,
         events: UnboundedSender<ClientEvent>,
         pending_pages: PendingPages,
+        pending_requests: PendingRequests,
     ) -> Self {
         let shutdown_handle = handle
             .try_clone()
@@ -307,6 +526,7 @@ impl Writer {
                 events: &thread_events,
                 reported: &thread_reported,
                 pending_pages: &pending_pages,
+                pending_requests: &pending_requests,
                 ended: &thread_ended,
             };
             write_loop(handle, connection, &commands_rx, context);
@@ -391,6 +611,80 @@ impl Writer {
         });
     }
 
+    /// Sends a named call with no stream consequence of its own (`a-window-to-work-in`
+    /// task 29) - `tab.show`, `session.show`, or whatever a later caller needs. `tag` is
+    /// the caller's own correlator, handed back unchanged on the [`ClientEvent::CallReply`]
+    /// that answers it. `pane.attach`/`pane.detach` have their own methods, below, never
+    /// this one - opening or closing a stream is not generic.
+    ///
+    /// Called nowhere in this crate outside its own tests yet - task 11 is the first real
+    /// caller (`tab.show`). `#[cfg_attr(not(test), ...)]` keeps the lint honest about
+    /// that, the same idiom `ClientEvent::Tree` already uses.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 11 is what calls this"))]
+    pub(crate) fn call(&mut self, tag: CallTag, method: String, params: Map<String, Value>) {
+        self.try_send(WriterCommand::Call {
+            tag,
+            method,
+            params,
+        });
+    }
+
+    /// Sends a `pane.attach` after start-up (`a-window-to-work-in` task 29) - `pane_target`
+    /// is this call's own target, `tag` the caller's own correlator, handed back on the
+    /// [`ClientEvent::Attached`] that answers it. The reader's own side of the new stream
+    /// opens reactively, inside `drain`, the moment that reply is decoded - this call alone
+    /// does not yet register anything on the *writer's* own connection; [`Writer::
+    /// register_stream`] is the caller's own second step, once it has seen that event.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 11 is what calls this"))]
+    pub(crate) fn attach(&mut self, tag: CallTag, pane_target: String) {
+        self.try_send(WriterCommand::Attach { tag, pane_target });
+    }
+
+    /// Sends a `pane.detach` after start-up (`a-window-to-work-in` task 29) - `pane_target`
+    /// is this call's own target, `stream` the attachment being detached, `tag` the
+    /// caller's own correlator, handed back on the [`ClientEvent::Detached`] that answers
+    /// it. Disarms `stream` *here*, synchronously, before the command is even enqueued -
+    /// this task's own correction on its pull request: the window stops writing to a
+    /// stream the moment it asks for the detach, not once the reply confirms it, since the
+    /// server has already forgotten the stream in between and a queued write for it would
+    /// be this same hazard from the server's own side. The reader's own side of the stream
+    /// still waits for the reply before closing, in `drain`, since an update already in
+    /// flight when this was called is still legitimate and must still decode.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the task following task 11 is what calls this")
+    )]
+    pub(crate) fn detach(&mut self, tag: CallTag, stream: u32, pane_target: String) {
+        self.disarm(stream);
+        self.try_send(WriterCommand::Detach {
+            tag,
+            stream,
+            pane_target,
+        });
+    }
+
+    /// Registers `stream` as open on the writer's own connection (`a-window-to-work-in`
+    /// task 29) - the caller's own second step after seeing a successful
+    /// [`ClientEvent::Attached`], never raced by it (the writer only ever learns of a new
+    /// stream this way, and nothing sends to a pane the window does not yet know about).
+    #[cfg_attr(not(test), expect(dead_code, reason = "task 11 is what calls this"))]
+    pub(crate) fn register_stream(&mut self, stream: u32) {
+        self.try_send(WriterCommand::OpenStream(stream));
+    }
+
+    /// Deregisters `stream` on the writer's own connection (`a-window-to-work-in` task 29),
+    /// the caller's own second step after seeing a successful [`ClientEvent::Detached`].
+    /// `Writer::disarm`, already called at the detach's own request time
+    /// ([`Writer::detach`]'s own doc), is what actually stops anything being sent to
+    /// `stream`; this only tidies the connection's own bookkeeping to match.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the task following task 11 is what calls this")
+    )]
+    pub(crate) fn deregister_stream(&mut self, stream: u32) {
+        self.try_send(WriterCommand::CloseStream(stream));
+    }
+
     /// Silences `stream` alone - every later command named with that stream is discarded
     /// in `write_loop`, immediately before a frame would be built for it, with no
     /// `Disconnected` either; every other stream sharing this one `Writer` is unaffected
@@ -413,6 +707,29 @@ impl Writer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(stream);
+    }
+
+    /// The one way back from [`Writer::disarm`] (`a-window-to-work-in` task 29, review
+    /// round 2's own finding) - for exactly one case today: a [`Writer::detach`] the
+    /// server refused. `Writer::detach` disarms `stream` the moment it is called, before
+    /// the reply is known; a refusal means the server never actually forgot the stream, so
+    /// the writer should not go on acting as though it had. The caller is the one who
+    /// decides to call this, once it has seen [`ClientEvent::Detached`]'s own `Err` for
+    /// `stream` - never this method itself, which has no way to tell "refused" apart from
+    /// "ended since" on its own (both already left `stream` in `self.ended`): calling this
+    /// on a stream that has genuinely ended, because the caller did not check first, would
+    /// wrongly resume writing to a pane that is actually gone. See [`ClientEvent::
+    /// Detached`]'s own doc for the caller's full obligation, including what happened to
+    /// anything already queued for `stream` while it was disarmed (dropped, not replayed).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the task following task 11 is what calls this")
+    )]
+    pub(crate) fn rearm(&mut self, stream: u32) {
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&stream);
     }
 
     fn try_send(&mut self, command: WriterCommand) {
@@ -472,10 +789,17 @@ struct WriteLoopContext<'a> {
     events: &'a UnboundedSender<ClientEvent>,
     reported: &'a Arc<AtomicBool>,
     pending_pages: &'a PendingPages,
+    /// `a-window-to-work-in` task 29: where `Call`/`Attach`/`Detach`'s own request ids are
+    /// recorded, the same ordering reason `pending_pages` already is - inserted before the
+    /// frame for that request is actually written.
+    pending_requests: &'a PendingRequests,
     /// a-window-to-work-in/26: streams [`Writer::disarm`] has silenced - checked once per
     /// command, immediately before a frame would be built for it, for `Input`/`Page` and
     /// for `DeclareSize` (even though that command's own wire target is the tab's, not the
-    /// pane's - `stream` is its only use there).
+    /// pane's - `stream` is its only use there). Never checked for `Call` (no stream),
+    /// `Attach` (no stream yet) or `Detach` (`a-window-to-work-in` task 29: this one must
+    /// always reach the wire despite the stream it names already being disarmed - `Writer::
+    /// detach`'s own doc has the full reasoning).
     ended: &'a Arc<Mutex<HashSet<u32>>>,
 }
 
@@ -494,21 +818,32 @@ fn write_loop(
     context: WriteLoopContext<'_>,
 ) {
     while let Ok(command) = commands.recv() {
+        // a-window-to-work-in/26's own `Writer::disarm` check, widened by task 29: `None`
+        // for `Call` (no stream of its own), `Attach` (its own stream does not exist yet)
+        // and `Detach` (must always reach the wire despite the stream it names already
+        // being disarmed - `Writer::detach`'s own doc) or either of the two stream-
+        // bookkeeping commands (`OpenStream`/`CloseStream`, which build no frame and so
+        // have nothing for `disarm` to protect in the first place).
         let stream = match &command {
             WriterCommand::Input { stream, .. }
             | WriterCommand::DeclareSize { stream, .. }
             | WriterCommand::DeclarePaneSize { stream, .. }
-            | WriterCommand::Page { stream, .. } => *stream,
+            | WriterCommand::Page { stream, .. } => Some(*stream),
+            WriterCommand::Call { .. }
+            | WriterCommand::Attach { .. }
+            | WriterCommand::Detach { .. }
+            | WriterCommand::OpenStream(_)
+            | WriterCommand::CloseStream(_) => None,
         };
-        // a-window-to-work-in/26: `Writer::disarm`'s own per-stream check - a disarmed
-        // stream's command is discarded here, before any frame is built for it, with no
-        // further consequence (never an error, never `Disconnected`) and no effect on any
-        // other stream's own commands.
-        if context
-            .ended
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&stream)
+        // a-window-to-work-in/26: a disarmed stream's command is discarded here, before
+        // any frame is built for it, with no further consequence (never an error, never
+        // `Disconnected`) and no effect on any other stream's own commands.
+        if let Some(stream) = stream
+            && context
+                .ended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&stream)
         {
             continue;
         }
@@ -580,15 +915,97 @@ fn write_loop(
                     }
                 }
             }
+            WriterCommand::Call {
+                tag,
+                method,
+                params,
+            } => match connection.call(&method, params) {
+                Ok((id, frame)) => {
+                    // Published before the frame is actually written, the same ordering
+                    // `pending_pages`'s own doc already states for `pane.page`.
+                    context
+                        .pending_requests
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(id, PendingKind::Call(tag));
+                    Some(frame)
+                }
+                Err(result) => {
+                    // Validation failed against this task's own well-formed request (never
+                    // expected in practice) - still surfaced, the same posture `pane.page`'s
+                    // own validation failure already has, never silently dropped. No id was
+                    // ever minted, so nothing goes into `pending_requests` for it.
+                    let _ = context.events.unbounded_send(ClientEvent::CallReply {
+                        tag,
+                        result: Err(result),
+                    });
+                    None
+                }
+            },
+            WriterCommand::Attach { tag, pane_target } => {
+                match connection.attach(Some(&pane_target)) {
+                    Ok((id, frame)) => {
+                        context
+                            .pending_requests
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id, PendingKind::Attach(tag));
+                        Some(frame)
+                    }
+                    Err(error) => {
+                        let _ = context.events.unbounded_send(ClientEvent::Attached {
+                            tag,
+                            result: Err(error),
+                        });
+                        None
+                    }
+                }
+            }
+            WriterCommand::Detach {
+                tag,
+                stream,
+                pane_target,
+            } => match connection.detach(Some(&pane_target)) {
+                Ok((id, frame)) => {
+                    context
+                        .pending_requests
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(id, PendingKind::Detach { stream, tag });
+                    Some(frame)
+                }
+                Err(error) => {
+                    let _ = context.events.unbounded_send(ClientEvent::Detached {
+                        tag,
+                        stream,
+                        result: Err(error),
+                    });
+                    None
+                }
+            },
+            // Pure local bookkeeping (`a-window-to-work-in` task 29) - no frame is ever
+            // built or sent for either; both fall straight through to the "nothing to
+            // write" skip just below, every time.
+            WriterCommand::OpenStream(stream) => {
+                connection.open_stream(stream);
+                None
+            }
+            WriterCommand::CloseStream(stream) => {
+                connection.close_stream(stream);
+                None
+            }
         };
         let Some(frame) = frame else {
-            // Validation failed against this task's own well-formed input (never expected
-            // in practice - `size::grid_size`'s own floor already keeps a zero size from
-            // reaching here, and `send_data` only refuses a stream this connection has not
-            // itself opened, which this one always has) - best-effort, same as before this
-            // task's own writer thread existed: skip this one command, keep serving the
-            // queue rather than treating a validation bug as a dead connection. A `Page`
-            // command's own refusal was already reported above, before reaching here.
+            // Two different reasons reach here with nothing to write, both already fully
+            // handled above: a validation failure against this task's own well-formed
+            // input (never expected in practice - `size::grid_size`'s own floor already
+            // keeps a zero size from reaching here, and `send_data` only refuses a stream
+            // this connection has not itself opened, which this one always has; `Call`/
+            // `Attach`/`Detach`'s own refusal is already reported above too, before
+            // reaching here), or `OpenStream`/`CloseStream` (`a-window-to-work-in` task
+            // 29), which never build a frame at all by design - best-effort either way,
+            // same as before this task's own writer thread existed: skip this one command,
+            // keep serving the queue rather than treating either case as a dead connection.
             continue;
         };
         if handle.write_all(&frame).is_err() {
@@ -612,6 +1029,7 @@ fn read_loop(
     mut connection: Connection,
     sender: &UnboundedSender<ClientEvent>,
     pending_pages: &PendingPages,
+    pending_requests: &PendingRequests,
 ) {
     let mut buf = [0_u8; 65536];
     loop {
@@ -621,7 +1039,7 @@ fn read_loop(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
-        if !drain(&mut connection, sender, pending_pages) {
+        if !drain(&mut connection, sender, pending_pages, pending_requests) {
             break;
         }
     }
@@ -636,6 +1054,7 @@ fn drain(
     connection: &mut Connection,
     sender: &UnboundedSender<ClientEvent>,
     pending_pages: &PendingPages,
+    pending_requests: &PendingRequests,
 ) -> bool {
     while let Some(incoming) = connection.poll() {
         let (event_stream, update) = match incoming {
@@ -680,35 +1099,124 @@ fn drain(
             // `pending_pages` now maps the id to the stream that made it
             // (a-window-to-work-in/26), which is what `ClientEvent::Page` is tagged from.
             Incoming::Reply { id, response } => {
-                let Some(stream) = pending_pages
+                if let Some(stream) = pending_pages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id)
+                {
+                    let page = match response {
+                        Response::Ok(value) => match serde_json::from_value::<Page>(value) {
+                            Ok(page) => Ok(page),
+                            // The server's own reply to a call this task's own
+                            // `pending_pages` tracked did not decode as a `Page` at all - a
+                            // genuine protocol-level surprise (a version skew or a server
+                            // bug), not the ordinary refusal `Response::Error` already
+                            // carries below, so this is treated the same as any other frame
+                            // this connection's own design does not expect: `drain` stops,
+                            // `read_loop`'s own cleanup line reports `Disconnected`.
+                            Err(_) => return false,
+                        },
+                        Response::Error(error) => Err(error),
+                    };
+                    if sender
+                        .unbounded_send(ClientEvent::Page {
+                            stream,
+                            result: page,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                // `a-window-to-work-in` task 29: `Call`/`Attach`/`Detach`'s own replies,
+                // kept entirely separate from `pending_pages` above (`pane.page` stays on
+                // its own path unconditionally, this task's own departure) - checked only
+                // once a `pane.page` id is ruled out, the same "no id minted twice" reason
+                // either map alone already relies on.
+                let Some(pending) = pending_requests
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&id)
                 else {
+                    // Truly unrecognised - a `tab.declare-size` reply's id, never tracked
+                    // anywhere (`Writer`'s own doc: "this app acts the same way whether it
+                    // succeeds or not"), unchanged by this task.
                     continue;
                 };
-                let page = match response {
-                    Response::Ok(value) => match serde_json::from_value::<Page>(value) {
-                        Ok(page) => Ok(page),
-                        // The server's own reply to a call this task's own `pending_pages`
-                        // tracked did not decode as a `Page` at all - a genuine protocol-
-                        // level surprise (a version skew or a server bug), not the ordinary
-                        // refusal `Response::Error` already carries below, so this is
-                        // treated the same as any other frame this connection's own design
-                        // does not expect: `drain` stops, `read_loop`'s own cleanup line
-                        // reports `Disconnected`.
-                        Err(_) => return false,
-                    },
-                    Response::Error(error) => Err(error),
-                };
-                if sender
-                    .unbounded_send(ClientEvent::Page {
-                        stream,
-                        result: page,
-                    })
-                    .is_err()
-                {
-                    return false;
+                match pending {
+                    PendingKind::Call(tag) => {
+                        let result = match response {
+                            Response::Ok(value) => Ok(value),
+                            Response::Error(error) => Err(error),
+                        };
+                        if sender
+                            .unbounded_send(ClientEvent::CallReply { tag, result })
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    PendingKind::Attach(tag) => {
+                        let result = match response {
+                            Response::Ok(value) => {
+                                match serde_json::from_value::<PaneAttached>(value) {
+                                    // The reader's own side of the new stream opens *here*,
+                                    // synchronously, inside this same `drain` call that decoded
+                                    // the reply - never deferred to this event reaching the
+                                    // window, since a frame for this stream can already be
+                                    // queued immediately behind the reply, in the very same
+                                    // `read()` (`startup.rs`'s own order, reply first then
+                                    // `open_stream`, given to the reader thread for a pane
+                                    // attached after start-up too - `a-window-to-work-in`
+                                    // task 29's own reason for keeping this path separate from
+                                    // the general one above).
+                                    Ok(attached) => {
+                                        connection.open_stream(attached.stream);
+                                        Ok(attached)
+                                    }
+                                    // A genuine protocol-level surprise, the same posture
+                                    // `pane.page`'s own decode failure above already has.
+                                    Err(_) => return false,
+                                }
+                            }
+                            Response::Error(error) => Err(error),
+                        };
+                        if sender
+                            .unbounded_send(ClientEvent::Attached { tag, result })
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    PendingKind::Detach { stream, tag } => {
+                        let result = match response {
+                            // The reader's own side closes *here*, synchronously, only now
+                            // that the reply actually confirms it - an update already in
+                            // flight when the detach was requested is still legitimate and
+                            // must still decode, which is why this side (unlike the
+                            // writer's own `disarm`, already called at request time) waits
+                            // for this reply rather than acting the moment the request was
+                            // made.
+                            Response::Ok(_) => {
+                                connection.close_stream(stream);
+                                Ok(())
+                            }
+                            // Left exactly as it was: never closed on a refusal this reader
+                            // cannot itself resolve.
+                            Response::Error(error) => Err(error),
+                        };
+                        if sender
+                            .unbounded_send(ClientEvent::Detached {
+                                tag,
+                                stream,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
                 }
                 continue;
             }
@@ -814,6 +1322,7 @@ mod tests {
             shutdown_handle,
             events,
             pending_pages(),
+            pending_requests(),
             Vec::new(),
         );
         (server_side, client, receiver)
@@ -891,6 +1400,7 @@ mod tests {
             shutdown_handle,
             events,
             pending_pages(),
+            pending_requests(),
             Vec::new(),
         );
         (server_side, client, receiver)
@@ -1011,6 +1521,7 @@ mod tests {
             shutdown_handle,
             events,
             pending_pages(),
+            pending_requests(),
             vec![ClientEvent::Tree(buffered.clone())],
         );
 
@@ -1143,7 +1654,13 @@ mod tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(stream);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(app_side, writer_connection, events, pending_pages());
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            pending_pages(),
+            pending_requests(),
+        );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
         (server_side, server_connection, writer, receiver)
@@ -1312,7 +1829,13 @@ mod tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(stream);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(app_side, writer_connection, events, pending_pages());
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            pending_pages(),
+            pending_requests(),
+        );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
         (
@@ -1416,7 +1939,13 @@ mod tests {
         let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
         writer_connection.open_stream(stream);
         let (events, receiver) = futures::channel::mpsc::unbounded();
-        let writer = Writer::new(app_side, writer_connection, events, pending_pages());
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            pending_pages(),
+            pending_requests(),
+        );
         (server_side, writer, receiver)
     }
 
@@ -1541,15 +2070,17 @@ mod tests {
 
         let (events, receiver) = futures::channel::mpsc::unbounded();
         let pages = pending_pages();
+        let requests = pending_requests();
         let client = Client::start(
             reader_handle,
             reader_connection,
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            requests.clone(),
             Vec::new(),
         );
-        let writer = Writer::new(app_side, writer_connection, events, pages);
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
 
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(stream);
@@ -1798,15 +2329,17 @@ mod tests {
 
         let (events, receiver) = futures::channel::mpsc::unbounded();
         let pages = pending_pages();
+        let requests = pending_requests();
         let client = Client::start(
             reader_handle,
             reader_connection,
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            requests.clone(),
             Vec::new(),
         );
-        let writer = Writer::new(app_side, writer_connection, events, pages);
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
 
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         for &stream in streams {
@@ -1933,6 +2466,9 @@ mod tests {
             other @ (ClientEvent::Update { .. }
             | ClientEvent::Ended { .. }
             | ClientEvent::Tree(_)
+            | ClientEvent::CallReply { .. }
+            | ClientEvent::Attached { .. }
+            | ClientEvent::Detached { .. }
             | ClientEvent::Disconnected) => {
                 panic!("expected the page reply first, got {other:?}")
             }
@@ -1961,7 +2497,13 @@ mod tests {
             writer_connection.open_stream(stream);
         }
         let (events_sender, mut events) = futures::channel::mpsc::unbounded();
-        let mut writer = Writer::new(app_side, writer_connection, events_sender, pending_pages());
+        let mut writer = Writer::new(
+            app_side,
+            writer_connection,
+            events_sender,
+            pending_pages(),
+            pending_requests(),
+        );
         let mut server_side = server_side;
         server_side
             .set_read_timeout(Some(Duration::from_millis(50)))
@@ -2044,6 +2586,7 @@ mod tests {
             writer_connection,
             events,
             pending_pages(),
+            pending_requests(),
         )));
 
         let payload_for = |stream: u32| vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN];
@@ -2251,6 +2794,513 @@ mod tests {
              shared thread or lock, writing concurrently, must fail to produce three clean \
              frames on this exact oversized size - if they did, the control would be a \
              strawman rather than a real failure mode",
+        );
+    }
+
+    // --- `a-window-to-work-in` task 29: a general call, and a stream opened or closed at
+    // run time - every test below is real frames through a real `Writer`/`Client` pair
+    // over a real socket (`start_writer_and_client`, already this file's own pattern),
+    // never a model of the wire, and every wait is bounded (`wait_for_event`/`read_request`
+    // already are; a plain `server_side.read` below sets its own short timeout the same
+    // way `read_request` does) -----------------------------------------------------------
+
+    #[test]
+    fn a_named_call_reaches_the_server_and_its_reply_carries_the_tag_back() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        let mut params = Map::new();
+        params.insert("target".to_owned(), json!("sess:1"));
+        writer.call(42, "tab.show".to_owned(), params);
+
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "tab.show");
+        assert_eq!(request.params.get("target"), Some(&json!("sess:1")));
+
+        let reply_value = json!({"id": "1", "current_pane": "00000001"});
+        let reply_bytes = Connection::reply(id, Response::Ok(reply_value.clone()));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the reply");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::CallReply { tag, result } = event else {
+            panic!("expected CallReply, got {event:?}");
+        };
+        assert_eq!(tag, 42, "expected the same tag the call was sent with");
+        assert_eq!(result, Ok(reply_value));
+    }
+
+    #[test]
+    fn a_pane_attach_made_after_start_up_opens_its_own_stream_on_both_connections() {
+        // Stream 7 is the harness's own baseline, pre-opened on every connection
+        // already - stream 9 is the one this test proves is opened by `Writer::attach`
+        // alone, never pre-opened by anything.
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.attach(11, "sess:1.9".to_owned());
+
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.attach");
+
+        let attached = PaneAttached {
+            stream: 9,
+            snapshot: steg_sdk::Screen {
+                rows: Vec::new(),
+                cursor: steg_sdk::Cursor {
+                    x: 0,
+                    y: 0,
+                    visible: true,
+                    blinking: false,
+                    blink_request: steg_sdk::BlinkRequest::NoRequest,
+                    shape: steg_sdk::CursorShape::Block,
+                },
+                size: steg_sdk::Size::new(80, 24),
+                mouse: None,
+                bracketed_paste: false,
+                application_cursor_keys: false,
+                alternate_screen: false,
+                top_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+                oldest_row: steg_sdk::RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+            },
+        };
+        let reply_bytes = Connection::reply(
+            id,
+            Response::Ok(serde_json::to_value(&attached).expect("PaneAttached always serialises")),
+        );
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the reply");
+        // The fake server's own half of a real attach: a real server already has the new
+        // stream registered on its own accepting connection the moment it replies with
+        // it - this harness's own `server_connection` needs the same, or decoding
+        // anything the client later sends on stream 9 would fail on this test's own fake
+        // server, never the production code this test is actually proving.
+        server_connection.open_stream(9);
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Attached { tag, result } = event else {
+            panic!("expected Attached, got {event:?}");
+        };
+        assert_eq!(tag, 11);
+        let attached = result.expect("the attach succeeded");
+        assert_eq!(attached.stream, 9);
+
+        // The reader's own side: a real update frame for stream 9, sent only now that the
+        // reply naming it has already been read - must decode as an ordinary `Update`,
+        // never `UnknownStream` (which would report `Disconnected` instead, the exact
+        // hazard this task's own text names).
+        server_side
+            .write_all(&encode_update(9, &sample_update()))
+            .expect("write an update on the newly attached stream");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Update { stream: 9, .. }),
+            "expected an ordinary Update on stream 9, got {event:?}"
+        );
+
+        // The writer's own side: `send_input` for stream 9 reaches the wire only once
+        // `register_stream` has told the writer's own connection about it - proving the
+        // two-step round trip this task's own text describes, not a reactive shortcut.
+        writer.send_input(9, b"before registering".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        let read_before = server_side.read(&mut buf);
+        assert!(
+            matches!(
+                read_before.as_ref(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "nothing should reach the wire for stream 9 before it is registered on the \
+             writer's own connection: {read_before:?}"
+        );
+
+        writer.register_stream(9);
+        writer.send_input(9, b"after registering".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let mut buf = [0_u8; 65536];
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                assert!(
+                    matches!(&incoming, Incoming::Data { stream: 9, bytes } if bytes == b"after registering"),
+                    "expected the registered stream's own input, got {incoming:?}"
+                );
+                break;
+            }
+            let n = server_side.read(&mut buf).expect("read the input");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+
+        // `Writer::deregister_stream`'s own effect, independent of `disarm` (stream 9 was
+        // never disarmed here - only detaching does that): once deregistered, the
+        // writer's own `connection.send_data` refuses it locally (the stream is no
+        // longer in that connection's own `open_streams`), so `write_loop` has no frame
+        // to send at all - silently skipped, the same as any other local validation
+        // failure, never reaching the wire.
+        writer.deregister_stream(9);
+        writer.send_input(9, b"after deregistering".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        let read_after = server_side.read(&mut buf);
+        assert!(
+            matches!(
+                read_after.as_ref(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "nothing should reach the wire for stream 9 once it is deregistered on the \
+             writer's own connection: {read_after:?}"
+        );
+    }
+
+    /// Negative control, same shape `a-window-to-work-in` task 26's own review already
+    /// asked for at start-up: a stream never attached this way stays exactly the hazard
+    /// it always was - proving this task does not quietly make every stream acceptable.
+    #[test]
+    fn a_stream_never_attached_this_way_still_decodes_as_unknown_stream() {
+        let (mut server_side, _server_connection, _client, _writer, mut events) =
+            start_writer_and_client(7);
+
+        server_side
+            .write_all(&encode_update(99, &sample_update()))
+            .expect("write an update for a stream never opened");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Disconnected),
+            "a frame for a stream this connection never opened must still end the \
+             connection, got {event:?}"
+        );
+    }
+
+    #[test]
+    fn a_pane_detach_closes_its_own_stream_on_both_connections_once_its_reply_confirms() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.detach(21, 7, "sess:1.7".to_owned());
+
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.detach");
+
+        let reply_bytes = Connection::reply(id, Response::Ok(Value::Null));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the reply");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Detached {
+            tag,
+            stream: 7,
+            result,
+        } = event
+        else {
+            panic!("expected Detached, got {event:?}");
+        };
+        assert_eq!(tag, 21);
+        result.expect("the detach succeeded");
+
+        // The reader's own side has already closed, inside the same `drain` call that
+        // decoded the reply above: a further frame for stream 7 now decodes as
+        // `UnknownStream`, reported as `Disconnected` - proving `close_stream` really ran,
+        // not merely that the event was emitted.
+        server_side
+            .write_all(&encode_update(7, &sample_update()))
+            .expect("write an update on the just-detached stream");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Disconnected),
+            "a frame on the stream just detached must decode as UnknownStream now, got \
+             {event:?}"
+        );
+    }
+
+    /// The earlier half of "nothing is written to a stream... after it is closing"
+    /// (`a-window-to-work-in` task 29's own correction on its pull request): the window
+    /// stops writing the moment it *asks* for the detach, not once the reply confirms it.
+    /// Input and a declared size queued for the same stream, before the detach's own
+    /// reply ever arrives, must reach neither the wire - only the detach request itself
+    /// does.
+    ///
+    /// Negative control (posted on the pull request): a scratch edit removing `Writer::
+    /// detach`'s own `self.disarm(stream)` call (so disarm would only ever happen later,
+    /// reactively, once some future reply confirms it - never at request time) makes this
+    /// test fail, with the queued input reaching the wire ahead of any confirmation.
+    #[test]
+    fn a_detach_disarms_at_request_time_so_queued_writes_before_the_reply_never_reach_the_wire() {
+        let (mut server_side, mut server_connection, _client, mut writer, _events) =
+            start_writer_and_client(7);
+
+        writer.detach(31, 7, "sess:1.7".to_owned());
+        // Queued immediately after, deliberately before any reply could possibly have
+        // arrived - the real race this test is named for.
+        writer.send_input(7, b"too late".to_vec());
+        writer.declare_pane_size(7, "sess:1.7".to_owned(), 80, 24);
+
+        let (_id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            request.method, "pane.detach",
+            "the detach request itself must still reach the wire"
+        );
+
+        // Nothing else ever does: a bounded read that finds nothing is this test's own
+        // passing case, not a broken harness.
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 65536];
+        match server_side.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                server_connection.receive(&buf[..n]);
+                let decoded = server_connection.poll();
+                panic!(
+                    "expected nothing further after the detach request, got {n} bytes \
+                     decoding to {decoded:?}"
+                );
+            }
+            Err(err) => assert!(
+                err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut,
+                "expected a plain timeout, got {err:?}"
+            ),
+        }
+    }
+
+    /// Review round 2's own finding on this task's pull request: a refused detach must not
+    /// leave the two sides of the connection disagreeing forever. The reader's own side
+    /// stays open (already correct, proven by the `Update` still decoding below); this is
+    /// the writer's own half - [`Writer::rearm`] is the way back once the caller (not this
+    /// crate) has seen the refusal and decided the stream is still live.
+    #[test]
+    fn a_detach_refused_with_an_error_lets_the_caller_rearm_the_writer_and_resume() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.detach(42, 7, "sess:1.7".to_owned());
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.detach");
+
+        let refusal = ApiError::new(ErrorCode::BadRequest, "the pane is still attached");
+        let reply_bytes = Connection::reply(id, Response::Error(refusal.clone()));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the refusal");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Detached {
+            tag,
+            stream: 7,
+            result: Err(error),
+        } = event
+        else {
+            panic!("expected a refused Detached event on stream 7, got {event:?}");
+        };
+        assert_eq!(tag, 42);
+        assert_eq!(error, refusal);
+
+        // The reader's own side: unchanged by the refusal, exactly as `ClientEvent::
+        // Detached`'s own doc says - an ordinary `Update` on stream 7 still decodes as one,
+        // never `UnknownStream`.
+        server_side
+            .write_all(&encode_update(7, &sample_update()))
+            .expect("write an update on the still-attached stream");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Update { stream: 7, .. }),
+            "the reader's own side must still be open after a refused detach, got {event:?}"
+        );
+
+        // Control: before `rearm`, the writer is still disarmed from the original
+        // request - input for stream 7 must not reach the wire yet.
+        writer.send_input(7, b"before rearm".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "the writer must still be disarmed before rearm is called"
+        );
+
+        // The writer's own half: once the caller calls `rearm` (simulating what the
+        // window does on seeing this `Err`), the same stream's own input reaches the wire
+        // again.
+        writer.rearm(7);
+        writer.send_input(7, b"after rearm".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let mut buf = [0_u8; 65536];
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                assert!(
+                    matches!(&incoming, Incoming::Data { stream: 7, bytes } if bytes == b"after rearm"),
+                    "expected the rearmed stream's own input, got {incoming:?}"
+                );
+                break;
+            }
+            let n = server_side.read(&mut buf).expect("read the input");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// The other half of the same finding: a stream that has genuinely ended must stay
+    /// disarmed even if a detach for it is refused afterwards - the caller's own
+    /// obligation ([`ClientEvent::Detached`]'s own doc), proven here by never calling
+    /// `rearm` at all once `Ended` has already fired, the same choice a correct caller
+    /// makes.
+    #[test]
+    fn a_detach_refused_after_the_stream_has_ended_stays_disarmed() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.detach(77, 7, "sess:1.7".to_owned());
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.detach");
+
+        // The stream ends for real while the detach is still outstanding - the race this
+        // test is named for. A correct caller (window.rs) would disarm reactively on this
+        // event the same way it already does for any other `Ended` (`a-window-to-work-in`
+        // task 26); simulated directly here, since this test has no window.
+        server_side
+            .write_all(&encode_update(7, &sample_ended(EndReason::Closed)))
+            .expect("write the ended frame on stream 7");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Ended { stream: 7, .. }),
+            "expected Ended on stream 7, got {event:?}"
+        );
+        writer.disarm(7);
+
+        // The detach's own refusal now arrives, racing behind the natural end.
+        let reply_bytes = Connection::reply(
+            id,
+            Response::Error(ApiError::new(ErrorCode::BadRequest, "already gone")),
+        );
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the refusal");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(
+                event,
+                ClientEvent::Detached {
+                    stream: 7,
+                    result: Err(_),
+                    ..
+                }
+            ),
+            "expected a refused Detached event on stream 7, got {event:?}"
+        );
+
+        // A correct caller never calls `rearm` here - `stream` is no longer live, the
+        // same fact an attachment's own book-keeping (`resolve_ended_stream` having
+        // already removed it) would have told it. Nothing reaches the wire for stream 7,
+        // ended or not refused or not.
+        writer.send_input(7, b"never sent".to_vec());
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "an ended stream must stay disarmed regardless of a later detach refusal"
+        );
+    }
+
+    /// Review round 2's own other finding: the attach refusal path was untested. Nothing
+    /// opens on either side, the window is told - the symmetric case to the stream-never-
+    /// attached negative control above, proven here directly from a refusal rather than
+    /// from no attach at all.
+    #[test]
+    fn a_pane_attach_refused_opens_nothing_on_either_side() {
+        let (mut server_side, mut server_connection, _client, mut writer, mut events) =
+            start_writer_and_client(7);
+
+        writer.attach(9, "sess:1.9".to_owned());
+        let (id, request) = read_request(
+            &mut server_side,
+            &mut server_connection,
+            Duration::from_secs(2),
+        );
+        assert_eq!(request.method, "pane.attach");
+
+        let refusal = ApiError::new(ErrorCode::NoSuchTarget, "no such pane");
+        let reply_bytes = Connection::reply(id, Response::Error(refusal.clone()));
+        server_side
+            .write_all(&reply_bytes)
+            .expect("write the refusal");
+
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        let ClientEvent::Attached {
+            tag,
+            result: Err(error),
+        } = event
+        else {
+            panic!("expected a refused Attached event, got {event:?}");
+        };
+        assert_eq!(tag, 9);
+        assert_eq!(error, refusal);
+
+        // Neither side ever opened anything for this attach - an arbitrary stream id this
+        // attach would have been free to pick, never opened, still decodes as
+        // `UnknownStream`/`Disconnected` on the reader's own side.
+        server_side
+            .write_all(&encode_update(50, &sample_update()))
+            .expect("write an update on a stream this attach never opened");
+        let event = wait_for_event(&mut events, Duration::from_secs(2));
+        assert!(
+            matches!(event, ClientEvent::Disconnected),
+            "a refused attach must open nothing on the reader's own side, got {event:?}"
         );
     }
 }

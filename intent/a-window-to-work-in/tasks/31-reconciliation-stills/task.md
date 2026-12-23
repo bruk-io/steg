@@ -16,6 +16,10 @@ fake server, and the visual proof moves here, where it waits for task 09 alone.
 
 ## What to build
 
+Before writing any code, check this task's own text against `main` as it stands, and report any
+prescription the code has made wrong, or any proof that cannot fail, rather than building around
+it.
+
 Plan step 9's own visual proof. Two capture-scenario fixtures, each using task 09's own new step
 kind:
 

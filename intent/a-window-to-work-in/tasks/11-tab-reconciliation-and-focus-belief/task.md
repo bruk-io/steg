@@ -24,6 +24,10 @@ reverse. The visual proof moves to `31-reconciliation-stills`, waiting on task 0
 
 ## What to build
 
+Before writing any code, check this task's own text against `main` as it stands, and report any
+prescription the code has made wrong, or any proof that cannot fail, rather than building around
+it.
+
 Plan step 9, the within-tab half. Depends on `29-client-call-and-stream-lifecycle` for the one
 thing this task needs that the live window could not do before: make a `tab.show` call and get
 its own reply, and attach or detach a pane's own stream after start-up, in step on both
@@ -36,16 +40,38 @@ current_pane, layout, shown_status`, never a `TabTree`; a `TabTree`'s own nested
 `event.watch`'s snapshot shape alone, confirmed by reading `crates/sdk/src/description/methods/
 tab.rs:64-76`) and reconcile: diff `layout.leaves()` against `Attachment.streams`/`panes`; attach
 a pane newly present (`pane.attach`, task 29 - open its own stream only once that reply is in
-hand, the same order `startup.rs` already uses); detach one no longer present, but never ahead of
-its own `Ended` frame - an ended pane whose program exited stays drawn with its own end reason,
-exactly as today; a pane missing from the *fresh* layout is removed from `panes` entirely, once
-its `Ended` has already been seen, never before (the hazard named for this task: a frame for a
-stream the server no longer knows ends the whole connection, which is exactly why nothing closes
-a stream ahead of the server's own signal that it is gone). Recompute every rectangle (task 01)
-and declared size (task 04) for every pane this reconciliation touches, in task 04's own order -
-read the code, not that task's own first draft: each pane's own `pane.declare-size` first, then
-the tab-wide `tab.declare-size` once, which costs nothing extra on the wire when unchanged
+hand, the same order `startup.rs` already uses). Recompute every rectangle (task 01) and declared
+size (task 04) for every pane this reconciliation touches, in task 04's own order - read the code,
+not that task's own first draft: each pane's own `pane.declare-size` first, then the tab-wide
+`tab.declare-size` once, which costs nothing extra on the wire when unchanged
 (`declared_tab_size`'s own dedup) but keeps one fixed order for every attach and resize alike.
+
+**Removing a closed pane: two facts, either order, remove on whichever arrives second.** A pane
+is never removed from `panes` ahead of its own `Ended` frame - the hazard this task is named
+for: a frame for a stream the server no longer knows ends the whole connection. But `Ended`
+arriving first (as a natural program exit already does today) and the *fresh layout* dropping the
+pane first (this task's own new case - the tree event and that pane's own `Ended` frame are sent
+by two different code paths server-side, with no ordering promise between them) are equally
+likely, and the rule has to hold for both: keep, per pane, whether its `Ended` has been seen and
+whether the last-fetched layout still names it; remove from `panes` the moment *both* are true,
+whichever became true second. Concretely: if `Ended` arrives first, the pane is marked ended and
+kept exactly as today (its last screen, its own end reason) until a later reconciliation's own
+fresh layout confirms it is gone, which then removes it at once. If the fresh layout drops the
+pane first, do not remove it yet - mark it "layout says gone" and keep it drawn, ended or not;
+the moment its own `Ended` frame then arrives (handled where `ClientEvent::Ended` already is,
+`a-window-to-work-in/26`'s own arm), remove it immediately there, without waiting for a further
+reconciliation cycle to notice.
+
+A fresh layout dropping a pane whose `Ended` never arrives at all should not happen: the server
+ends every attachment's own stream whenever a pane closes, confirmed by reading
+`crates/server/src/runtime/close.rs:388-410` (`force_end`'s own pass 0, `PaneHandle::
+mark_closing`, sent "before anything else... covers every caller of `force_end`... forced and
+plain closes alike") and `crates/server/src/pane.rs`'s own `flush_ended` (~:1723-1740: "every
+attachment that already has an `Outbound`... gets `Ended`'s own frame... and is removed") - every
+attached client, not only the one that asked for the close. If it somehow did not, the pane
+simply stays exactly as it is, drawn and marked "layout says gone" but never removed and never
+redrawn as ended either - this task never closes a stream the server has not itself ended, and
+never invents a reason the server never gave.
 
 Also on `pane.focused`/`tab.focused` naming the tab already shown: re-fetch the same `TabRecord`
 and take its `current_pane` as the one belief `current_pane_for_display` (task 05) reads - no
@@ -107,6 +133,9 @@ once task 09 is on `main` - not by this pull request, which carries no image.
 - A window-less test asserts a `pane.closed` event, once its own `Ended` has already arrived,
   removes that pane from `panes` entirely - and a negative control: a pane still in the fresh
   layout is never removed, however its own `Ended` state reads.
+- A second window-less test asserts the other order: a fresh layout already drops the pane while
+  its own `Ended` has not yet arrived - the pane stays drawn, not removed - and then its `Ended`
+  frame arrives on its own, with no further reconciliation triggered, and removes it immediately.
 - A window-less test asserts `pane.focused`/`tab.focused` naming the tab already shown updates
   `current_pane_for_display`'s own belief from the fresh `TabRecord`, with no unanswered-request
   field involved.

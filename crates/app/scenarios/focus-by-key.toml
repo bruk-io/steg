@@ -1,0 +1,65 @@
+# Moving between panes by key (`a-window-to-work-in` task 32, R17): Cmd-Option-arrow once in
+# each direction, round the far edge, and in a direction with no pane at all.
+#
+# Pane 1 is on the left; pane 2 is over pane 3 on the right. Pane 1 starts current. Each still
+# shows the active fill and cursor in the pane its step names.
+program = ["sh", "-c", "printf PANE-1; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf PANE-2; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "down"
+focus = false
+program = ["sh", "-c", "printf PANE-3; exec sleep 1000"]
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "cmd-alt-right"
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+key = "cmd-alt-down"
+expect_tab = { panes = 3, current = 3 }
+
+[[step]]
+key = "cmd-alt-up"
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+key = "cmd-alt-left"
+expect_tab = { panes = 3, current = 1 }
+
+# Nothing is above pane 1, or below it to come round to, so this stays. The unchanged tab
+# matches at once; the next step is what would show a move that should not have happened.
+[[step]]
+key = "cmd-alt-up"
+expect_tab = { panes = 3, current = 1 }
+
+# Left from the left edge comes round to the right.
+[[step]]
+key = "cmd-alt-left"
+expect_tab = { panes = 3, current = 2 }
+
+# Up from the top edge comes round to the bottom.
+[[step]]
+key = "cmd-alt-up"
+expect_tab = { panes = 3, current = 3 }
+
+# Down from the bottom edge comes round to the top.
+[[step]]
+key = "cmd-alt-down"
+expect_tab = { panes = 3, current = 2 }
+
+# Right from the right edge comes round to the left.
+[[step]]
+key = "cmd-alt-right"
+expect_tab = { panes = 3, current = 1 }

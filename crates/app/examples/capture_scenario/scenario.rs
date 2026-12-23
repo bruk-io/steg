@@ -353,7 +353,9 @@ enum RawStep {
     /// `a-window-to-work-in` task 09's own addition ([`Step::ExpectPaneCount`]'s own doc): a
     /// bare integer, the same "almost every step is one field" shape `wait_ms`/`scroll`
     /// already have.
-    ExpectPaneCount { expect_pane_count: usize },
+    ExpectPaneCount {
+        expect_pane_count: usize,
+    },
 }
 
 /// `confirm`'s own two spellings in the TOML ([`Confirm`]'s own doc) - almost every key
@@ -456,9 +458,7 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
             confirm: confirm_from_raw(confirm),
         },
         RawStep::Call { call, params } => Step::Call(api_call_from_raw(call, params)?),
-        RawStep::ExpectPaneCount { expect_pane_count } => {
-            Step::ExpectPaneCount(expect_pane_count)
-        }
+        RawStep::ExpectPaneCount { expect_pane_count } => Step::ExpectPaneCount(expect_pane_count),
     })
 }
 

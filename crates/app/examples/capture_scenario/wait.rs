@@ -237,7 +237,9 @@ pub fn call(
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) => {}
                     Err(error) => {
-                        panic!("{method}: reading from the server while waiting for a reply: {error}")
+                        panic!(
+                            "{method}: reading from the server while waiting for a reply: {error}"
+                        )
                     }
                 }
             }

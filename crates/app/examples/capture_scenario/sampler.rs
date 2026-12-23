@@ -530,10 +530,7 @@ fn wait_for_pane_count(
             params.clone(),
         );
         let panes = calls::ok_or_panic(response, step, "pane.list");
-        let actual = panes
-            .as_array()
-            .expect("pane.list returns an array")
-            .len();
+        let actual = panes.as_array().expect("pane.list returns an array").len();
         if actual == expected {
             return;
         }
@@ -937,11 +934,8 @@ pub fn run(
                     &api_call.method,
                     params,
                 );
-                let result = calls::ok_or_panic(
-                    response,
-                    &format!("step {index}"),
-                    &api_call.method,
-                );
+                let result =
+                    calls::ok_or_panic(response, &format!("step {index}"), &api_call.method);
                 calls::update_last_pane_id_from_reply(&result, last_pane_id);
                 tick(drawing, scenario.interval, &mut frames)
             }

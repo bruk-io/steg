@@ -228,7 +228,7 @@ impl Scrollback {
 
     /// Folds in what the live screen most recently reported - `window.rs`'s own call site
     /// is every `ClientEvent::Update` (`Model::top_row`/`Model::oldest_row`/`Model::
-    /// alternate_screen`, read right after `Model::apply`), plus once at attach. Three
+    /// alternate_screen`, read right after `Model::apply`), plus once at attach. Four
     /// decisions, in order:
     ///
     /// - **The alternate screen** (item 9): while it is active, there is no scrollback view
@@ -241,6 +241,9 @@ impl Scrollback {
     ///   history, not yet known to hold nothing further back). Any request already in
     ///   flight is left exactly as it is - [`InFlight::epoch`] is what lets its own reply be
     ///   recognised as stale later, in [`Scrollback::apply_page`].
+    /// - **Held rows at or after `top_row`**: a pane made taller pulls history back into the
+    ///   live screen, where the program can write on it. Those copies are dropped, or they
+    ///   would be drawn with their old text once they scroll off again.
     /// - **`oldest_row` advancing, within the same epoch** (item 3): the pane pruned
     ///   something. If the anchor was holding at a row older than the new `oldest_row`, it
     ///   moves up to exactly `oldest_row` - the oldest row still kept is the closest honest
@@ -272,6 +275,8 @@ impl Scrollback {
             self.continuation = None;
         }
         self.epoch = Some(top_row.epoch);
+        // `split_off` keeps everything below `top_row` here; the rows it returns are live now.
+        drop(self.rows.split_off(&top_row));
         if self.oldest_row != Some(oldest_row) {
             self.oldest_row = Some(oldest_row);
             self.last_empty = None;
@@ -296,13 +301,36 @@ impl Scrollback {
     /// screen then, so the cursor belongs on it; suppressing it from the wanted anchor
     /// alone would hide it over content that is not scrolled back at all.
     pub(crate) fn is_scrolled(&self, top_row: RowId, visible_rows: u16) -> bool {
-        let Anchor::At(wanted) = self.anchor else {
-            return false;
-        };
-        if wanted.epoch != top_row.epoch {
-            return false;
+        self.view_top(top_row, visible_rows) != top_row
+    }
+
+    /// The absolute row drawn at the top of the viewport: `top_row` while following the live
+    /// screen, or when the anchor is from another epoch, else [`Scrollback::drawn_anchor`].
+    pub(crate) fn view_top(&self, top_row: RowId, visible_rows: u16) -> RowId {
+        match self.anchor {
+            Anchor::At(wanted) if wanted.epoch == top_row.epoch => {
+                self.drawn_anchor(wanted, top_row, visible_rows)
+            }
+            Anchor::At(_) | Anchor::Live => top_row,
         }
-        self.drawn_anchor(wanted, top_row, visible_rows) != top_row
+    }
+
+    /// The row `id` names, wherever it is now: held below `top_row`, or in `live` (whose
+    /// first row is `top_row`) at or after it. `None` for a hole, for a row past the end of
+    /// the grid, and for any epoch but `top_row`'s own.
+    pub(crate) fn row_at<'a>(
+        &'a self,
+        id: RowId,
+        top_row: RowId,
+        live: &'a [Row],
+    ) -> Option<&'a Row> {
+        if id.epoch != top_row.epoch {
+            return None;
+        }
+        match id.offset.checked_sub(top_row.offset) {
+            None => self.rows.get(&id),
+            Some(index) => live.get(usize::try_from(index).ok()?),
+        }
     }
 
     /// Whether a `pane.page` request is currently outstanding - `window.rs`'s own
@@ -608,8 +636,8 @@ impl Scrollback {
 
     /// Which rows the window should draw right now (module doc): the live screen's own
     /// rows, unchanged, while following it; otherwise [`Scrollback::drawn_anchor`]'s own
-    /// row, joined to `live` by absolute identity - `live[0]` is `top_row` (the caller's
-    /// own guarantee, read off `Model::rows`/`Model::top_row` together), so a row older
+    /// row, joined to `live` by absolute identity ([`Scrollback::row_at`]) - `live[0]` is
+    /// `top_row` (the caller's own guarantee, read off `Model::rows`/`Model::top_row` together), so a row older
     /// than `top_row` is looked up in `self.rows`, and a row at or after it is read
     /// straight out of `live` at its own position past `top_row`. Stops, cropping the
     /// result short, the moment a wanted row is in neither set - a hole, never papered
@@ -639,37 +667,20 @@ impl Scrollback {
         live: &'a [Row],
         visible_rows: u16,
     ) -> Vec<&'a Row> {
-        let Anchor::At(wanted) = self.anchor else {
-            return live.iter().collect();
-        };
-        if wanted.epoch != top_row.epoch {
+        // Following the live screen draws all of it, whatever `visible_rows` says.
+        if !matches!(self.anchor, Anchor::At(wanted) if wanted.epoch == top_row.epoch) {
             return live.iter().collect();
         }
-        let anchor = self.drawn_anchor(wanted, top_row, visible_rows);
-        let mut out = Vec::with_capacity(usize::from(visible_rows));
-        for step in 0..u64::from(visible_rows) {
-            let offset = anchor.offset.saturating_add(step);
-            let id = RowId {
-                epoch: anchor.epoch,
-                offset,
-            };
-            let row = if offset < top_row.offset {
-                let Some(row) = self.rows.get(&id) else {
-                    break;
+        let top = self.view_top(top_row, visible_rows);
+        (0..u64::from(visible_rows))
+            .map_while(|step| {
+                let id = RowId {
+                    epoch: top.epoch,
+                    offset: top.offset.saturating_add(step),
                 };
-                row
-            } else {
-                let Ok(live_index) = usize::try_from(offset - top_row.offset) else {
-                    break;
-                };
-                let Some(row) = live.get(live_index) else {
-                    break;
-                };
-                row
-            };
-            out.push(row);
-        }
-        out
+                self.row_at(id, top_row, live)
+            })
+            .collect()
     }
 
     /// Where the viewport actually starts drawing from, given the wanted row (`self.
@@ -1851,6 +1862,48 @@ mod tests {
             drawn,
             live.iter().collect::<Vec<_>>(),
             "R3: the live screen's own rows, in place, while following it"
+        );
+    }
+
+    #[test]
+    fn view_top_is_top_row_while_live_and_the_drawn_row_once_scrolled() {
+        let mut scrollback = seeded(5); // row 0..row 4 at offsets 1000..1004
+        let top_row = row_id(0, 1005);
+        assert_eq!(scrollback.view_top(top_row, 24), top_row);
+
+        scrollback.scroll_by(2, top_row, row_id(0, 0));
+        assert_eq!(scrollback.view_top(top_row, 24), row_id(0, 1003));
+        assert_eq!(
+            scrollback.view_top(row_id(1, 1005), 24),
+            row_id(1, 1005),
+            "an anchor from another epoch names nothing on this screen"
+        );
+    }
+
+    #[test]
+    fn row_at_reads_held_rows_below_top_row_and_live_rows_from_it_on() {
+        let scrollback = seeded(5); // row 0..row 4 at offsets 1000..1004
+        let live = live_rows(3);
+        let row_at = |id| scrollback.row_at(id, row_id(0, 1005), &live);
+
+        assert_eq!(row_at(row_id(0, 1004)), Some(&sample_row("row 4")));
+        assert_eq!(row_at(row_id(0, 1005)), Some(&live[0]));
+        assert_eq!(row_at(row_id(0, 1007)), Some(&live[2]));
+    }
+
+    #[test]
+    fn row_at_is_none_for_a_hole_past_the_grid_and_in_another_epoch() {
+        let scrollback = seeded(5); // row 0..row 4 at offsets 1000..1004
+        let live = live_rows(3);
+        let row_at = |id| scrollback.row_at(id, row_id(0, 1005), &live);
+
+        assert_eq!(row_at(row_id(0, 999)), None, "never fetched");
+        assert_eq!(row_at(row_id(0, 1008)), None, "past the end of the grid");
+        assert_eq!(row_at(row_id(1, 1005)), None, "another epoch");
+        assert_eq!(
+            scrollback.row_at(row_id(0, 1004), row_id(1, 1005), &live),
+            None,
+            "a held row from an epoch the screen has left"
         );
     }
 

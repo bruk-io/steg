@@ -51,7 +51,7 @@ use gpui::{
     ParentElement as _, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Styled as _,
     Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
 };
-use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline, Wide};
+use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, Run, Underline};
 use steg_ui::foundations::TerminalTheme;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -59,7 +59,7 @@ use crate::AppWindow;
 use crate::accessibility::reduce_motion_enabled;
 use crate::clock::{Clock, SystemClock};
 use crate::metrics::{CellMetrics, terminal_font_features};
-use crate::model::{Model, run_columns};
+use crate::model::{Model, columns_per_grapheme, run_columns};
 use crate::scrollback::Scrollback;
 use crate::size;
 
@@ -412,16 +412,6 @@ fn paint_grid(
             }
             column = column.saturating_add(width);
         }
-    }
-}
-
-/// How many columns one grapheme of `run` spans - `run_columns`'s own per-run total
-/// divided evenly across its graphemes, since a `Run`'s own `style.wide` applies to every
-/// grapheme in it alike (`run_columns`'s own doc: one style, one width, for the whole run).
-fn columns_per_grapheme(run: &Run) -> u16 {
-    match run.style.wide {
-        Wide::Wide => 2,
-        Wide::Narrow | Wide::SpacerHead | Wide::SpacerTail => 1,
     }
 }
 
@@ -2343,7 +2333,7 @@ mod tests {
         Run {
             text: text.to_owned(),
             style: CellStyle {
-                wide: Wide::Wide,
+                wide: steg_sdk::Wide::Wide,
                 ..style()
             },
         }

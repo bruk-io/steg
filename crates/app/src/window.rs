@@ -20,9 +20,10 @@ use gpui::{
     TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
+use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
 
-use crate::client::{self, Client, ClientEvent, Writer};
+use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
 use crate::keys;
@@ -91,6 +92,13 @@ struct AttachedState {
     /// Which button this window's own pointer currently holds down, and whether its press
     /// was reported - `mouse::PointerCapture`'s own doc (task 10's second pull request).
     pointer_capture: PointerCapture,
+    /// `a-window-to-work-in` task 11's own half of the two-fact removal rule: `true` once
+    /// a fresh layout no longer names this pane, before its own `Ended` has arrived. Kept
+    /// drawn either way; `Ended`'s own arm (`handle_client_event`) is what actually removes
+    /// the entry, the moment it sees this already `true` - never a further reconciliation
+    /// cycle waiting to notice. `false` for the whole of an ordinary attachment's life, the
+    /// same posture `ended` above already has.
+    layout_gone: bool,
 }
 
 /// The one connection this window keeps (decision-5 point 2), shared by every pane
@@ -127,13 +135,19 @@ struct Attachment {
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
     /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
     /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
-    /// recorded here, unread by anything in this file yet, for the reconciliation task
-    /// (11) to decide what the window shows when it is `false` (the server refused the
-    /// subscription, or its reply did not decode - `startup::Attached::watching`'s own
-    /// doc has the two cases). This task carries no behaviour keyed on it at all.
+    /// recorded here, unread by anything in this file still (`a-window-to-work-in` task
+    /// 11's own departure: there is nothing task 11 could do differently when this is
+    /// `false` - no subscription means `ClientEvent::Tree` never arrives at all, so
+    /// reconciliation's own code never runs regardless of whether it reads this field;
+    /// the server refusing the subscription, or its reply failing to decode, is already a
+    /// known limit this task leaves exactly as task 10 left it, not one it closes). Still
+    /// unread, for whichever later task gives the window a way to show that limit to a
+    /// person - this field's own reason names no task until one actually reads it.
     #[expect(
         dead_code,
-        reason = "task 11 is what reads this; nothing does yet, anywhere in this crate"
+        reason = "no task reads this yet - task 11 considered it and found nothing to \
+        act on, since a refused or undecoded subscription means no ClientEvent::Tree \
+        ever arrives for it to act on anyway"
     )]
     watching: bool,
     /// The tab-wide size last actually declared (`a-window-to-work-in` task 04) - this
@@ -144,6 +158,36 @@ struct Attachment {
     /// leaf this window has not yet declared its own size for, so it still needs
     /// declaring on its own schedule, deduplicated the same way, not on every pane's.
     declared_tab_size: Cell<GridSize>,
+    /// The tab's own typed identifier (`a-window-to-work-in` task 11, `startup::Attached`'s
+    /// own new field) - what `qualifies_for_reconciliation` compares a `pane.focused`/
+    /// `tab.focused` event's own `tab` field against, never `tab_target` (a formatted
+    /// string, the wrong type to compare a typed id against - rust.md).
+    tab_id: steg_sdk::TabId,
+    /// The window's own content area in pixels, cached here (`a-window-to-work-in` task
+    /// 11) rather than read from `Window` at reconciliation time: `handle_client_event`
+    /// has no `&mut Window` (the receive task's own `weak.update`, not `update_in` -
+    /// checked directly), and widening it to get one would turn every reconciliation
+    /// decision impure and un-window-less-testable, the opposite of `crates/app/
+    /// CLAUDE.md`'s own rule. Set once here at attach (`apply_startup_result`'s own
+    /// `content`, already computed there) and kept current by every real resize
+    /// (`on_resize`, which already has a `&mut Window` of its own) - never anywhere else,
+    /// so the two can never drift.
+    content: Cell<Bounds<Pixels>>,
+    /// What a reconciliation cycle (`a-window-to-work-in` task 11) is doing right now -
+    /// `Reconciliation::Idle` outside any cycle, the state this field starts and always
+    /// returns to. `reconciliation_pending`, beside it, is the other half of the task's
+    /// own "one reconciliation at a time" rule: set when a qualifying event arrives while
+    /// this is not `Idle`, cleared and acted on the moment this returns to it.
+    reconciliation: Reconciliation,
+    reconciliation_pending: bool,
+    /// Mints this attachment's own [`CallTag`] for every `tab.show`/`pane.attach` a
+    /// reconciliation cycle sends - a plain, strictly increasing counter, never the
+    /// server's own wire id (`client.rs`'s own `CallTag` doc: opaque to that crate,
+    /// chosen by the caller). One counter for the whole attachment, not one per cycle:
+    /// nothing about a tag needs to be low or to reset: client.rs's own `PendingRequests`
+    /// map is keyed by the server's wire id, never by this value, so two different
+    /// cycles' own tags are free to differ by any amount.
+    next_call_tag: Cell<CallTag>,
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` wraps one
@@ -164,6 +208,35 @@ enum Phase {
     /// reason.
     Attached(Box<Attachment>),
     Disconnected(String),
+}
+
+/// What a reconciliation cycle (`a-window-to-work-in` task 11) is doing right now -
+/// `Attachment::reconciliation`'s own type. `Idle` outside any cycle; everything else is
+/// one cycle in flight, each step keyed by a [`CallTag`] this attachment itself minted
+/// (`Attachment::next_call_tag`), since `client.rs` leaves that value entirely up to the
+/// caller. The cycle itself is plain data with no decision of its own baked in - every
+/// actual decision (which leaves are new, which panes a fresh layout drops, whether a
+/// second qualifying event starts a cycle or only sets `reconciliation_pending`) is a free
+/// function beside this one, window-less-testable on its own
+/// (`qualifies_for_reconciliation`, `decide_new_leaves_to_attach`, `decide_fresh_layout_
+/// removals`, `on_qualifying_event`) - `handle_client_event`'s own arms are the only
+/// code that ever constructs or matches this enum for real.
+enum Reconciliation {
+    Idle,
+    /// `tab.show` sent, for this attachment's own tab; its own reply not back yet.
+    AwaitingShow {
+        tag: CallTag,
+    },
+    /// The fresh `TabRecord` is in hand; `outstanding` names every leaf it lists that
+    /// `panes` does not yet have an entry for, each with its own `pane.attach` sent and
+    /// not yet answered - this cycle cannot reach `Idle` again until every one of them
+    /// has answered, refused or not (task.md's own per-pane soft skip). Keyed by the
+    /// `CallTag` minted for that one attach, since that is the only thing a matching
+    /// `ClientEvent::Attached` carries back.
+    AwaitingAttaches {
+        fresh: steg_sdk::TabRecord,
+        outstanding: HashMap<CallTag, (steg_sdk::PaneId, String)>,
+    },
 }
 
 impl Phase {
@@ -240,6 +313,193 @@ fn should_replace_phase_on_disconnect<V>(
     is_ended: impl Fn(&V) -> bool,
 ) -> bool {
     panes.is_empty() || !panes.values().all(is_ended)
+}
+
+/// Whether a decoded `TreeEvent` qualifies this attachment for a reconciliation cycle
+/// (`a-window-to-work-in` task 11, task.md's own "What to build"): `pane.created`,
+/// `pane.closed`, `tab.created` and `tab.closed` always do, cheaply and unconditionally -
+/// a fresh `tab.show`-and-diff is idempotent, so reconciling for a tab/pane that was never
+/// this attachment's own costs nothing beyond one round trip that finds no difference.
+/// `pane.focused`/`tab.focused` qualify only when their own `tab` field names the tab
+/// already shown (task.md's own words, literally) - every other variant (a session event,
+/// a cwd/title/bell/status/setting change) never qualifies at all.
+fn qualifies_for_reconciliation(event: &steg_sdk::TreeEvent, tab_id: steg_sdk::TabId) -> bool {
+    match event {
+        steg_sdk::TreeEvent::PaneCreated { .. }
+        | steg_sdk::TreeEvent::PaneClosed { .. }
+        | steg_sdk::TreeEvent::TabCreated { .. }
+        | steg_sdk::TreeEvent::TabClosed { .. } => true,
+        steg_sdk::TreeEvent::PaneFocused { tab, .. }
+        | steg_sdk::TreeEvent::TabFocused { tab, .. } => *tab == tab_id,
+        steg_sdk::TreeEvent::SessionCreated { .. }
+        | steg_sdk::TreeEvent::SessionClosed { .. }
+        | steg_sdk::TreeEvent::SessionFocused { .. }
+        | steg_sdk::TreeEvent::PaneCwdChanged { .. }
+        | steg_sdk::TreeEvent::PaneTitleChanged { .. }
+        | steg_sdk::TreeEvent::PaneBell { .. }
+        | steg_sdk::TreeEvent::PaneExited { .. }
+        | steg_sdk::TreeEvent::PaneStatusChanged { .. }
+        | steg_sdk::TreeEvent::SettingChanged { .. } => false,
+    }
+}
+
+/// Which of a fresh layout's own leaves `panes` has no entry for yet - the ones this
+/// reconciliation cycle must send a `pane.attach` for (task.md's own "attach a pane newly
+/// present"). Generic over `V`, the same window-less-testing reason every other pure
+/// decision here is (`crates/app/CLAUDE.md`).
+fn decide_new_leaves_to_attach<V>(
+    panes: &HashMap<steg_sdk::PaneId, V>,
+    fresh_leaves: &[steg_sdk::PaneId],
+) -> Vec<steg_sdk::PaneId> {
+    fresh_leaves
+        .iter()
+        .copied()
+        .filter(|pane_id| !panes.contains_key(pane_id))
+        .collect()
+}
+
+/// Task 11's own two-fact removal rule, decided here and applied by the caller - never
+/// mutated directly inside this function, so the decision stays testable with no map to
+/// reset between assertions, the same shape [`should_replace_phase_on_disconnect`]
+/// already is. For every pane `fresh_leaves` no longer names: already `ended` (`Ended`
+/// arrived first, the natural-exit case already true today) means both facts are true
+/// now, so it goes in the first `Vec`, to be removed outright; not yet `ended` (the fresh
+/// layout is the *first* of the two facts this time) means it goes in the second, to be
+/// marked `layout_gone` and kept drawn - the second fact for `Ended`'s own arm
+/// (`handle_client_event`) to close later, without waiting for a further cycle. A pane
+/// `fresh_leaves` still names is in neither `Vec`, whatever its own `ended` state reads -
+/// the negative control task.md's own "Done when" names by name.
+fn decide_fresh_layout_removals<V>(
+    panes: &HashMap<steg_sdk::PaneId, V>,
+    fresh_leaves: &[steg_sdk::PaneId],
+    is_ended: impl Fn(&V) -> bool,
+) -> (Vec<steg_sdk::PaneId>, Vec<steg_sdk::PaneId>) {
+    let mut remove_now = Vec::new();
+    let mut mark_layout_gone = Vec::new();
+    for (pane_id, state) in panes {
+        if fresh_leaves.contains(pane_id) {
+            continue;
+        }
+        if is_ended(state) {
+            remove_now.push(*pane_id);
+        } else {
+            mark_layout_gone.push(*pane_id);
+        }
+    }
+    (remove_now, mark_layout_gone)
+}
+
+/// The other half of task.md's own "one reconciliation at a time" rule: whether a newly
+/// qualifying event should start a cycle right now, or only set `pending` for the
+/// current cycle to act on once it finishes (`take_pending_cycle`, beside this). Pure -
+/// no `Writer`, no socket - so the "exactly one more cycle, never two overlapping ones"
+/// case needs none to prove: call this twice while `reconciliation` stays non-`Idle` and
+/// `pending` is set only once, never un-set by the second call.
+fn on_qualifying_event(reconciliation: &Reconciliation, pending: &mut bool) -> bool {
+    if matches!(reconciliation, Reconciliation::Idle) {
+        true
+    } else {
+        *pending = true;
+        false
+    }
+}
+
+/// Reads and clears `reconciliation_pending` in one step - called the moment a cycle
+/// returns to `Reconciliation::Idle`, so a cycle queued behind it starts at once, and
+/// only once, never leaving a stale `true` for some later, unrelated trigger to
+/// misinterpret as its own.
+fn take_pending_cycle(pending: &mut bool) -> bool {
+    std::mem::take(pending)
+}
+
+/// Recomputes every leaf's own rectangle (`layout::pane_rectangles`) against `content`
+/// and redeclares each one's own size, then the tab-wide one - `a-window-to-work-in`
+/// task 04's own call order (`on_resize`'s own doc on why: a pane's own call needs no
+/// tab-wide size to exist first, and a later tab-wide declaration never changes a pane
+/// that already has its own). Pulled out of `on_resize` (`a-window-to-work-in` task 11)
+/// so reconciliation's own completion step calls exactly this, never a second,
+/// separately-worded copy that could drift from a real resize's own order - the one
+/// difference between the two callers is only ever which `layout`/`content` is handed
+/// in, never how either is turned into a declared size. Not generic over `V`
+/// (`AttachedState` is this function's own real target, unlike the pure decision
+/// functions above): `declare_pane_size_if_due`/`size::grid_size` already read concrete
+/// fields (`metrics`, `declared_size`, `stream`, `pane_target`) no toy type needs to
+/// stand in for, and every test of this function's own wire-level effect already needs a
+/// real `Writer` (`writer_and_server()`) regardless.
+fn declare_sizes_for_layout(
+    layout: &steg_sdk::Layout,
+    content: Bounds<Pixels>,
+    panes: &mut HashMap<steg_sdk::PaneId, AttachedState>,
+    writer: &mut Writer,
+    tab_target: &str,
+    declared_tab_size: &Cell<GridSize>,
+    current_pane: steg_sdk::PaneId,
+) {
+    let rects = layout::pane_rectangles(layout, content);
+    for (pane_id, rect) in rects {
+        let Some(state) = panes.get_mut(&pane_id) else {
+            continue;
+        };
+        if state.ended.is_some() {
+            continue;
+        }
+        let padded = size::padded_bounds(
+            rect,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        let computed = size::grid_size(
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
+            f32::from(state.metrics.cell_width),
+            f32::from(state.metrics.line_height),
+        );
+        let Some(next) = size::declare_pane_size_if_due(
+            state.ended.is_some(),
+            state.declared_size.get(),
+            computed,
+        ) else {
+            continue;
+        };
+        state.declared_size.set(next);
+        writer.declare_pane_size(
+            state.stream,
+            state.pane_target.clone(),
+            next.columns,
+            next.rows,
+        );
+    }
+
+    // The tab-wide call, sent last - see this function's own doc. Keyed by a *live*
+    // pane's own stream, preferring `current_pane` when it still qualifies
+    // (`on_resize`'s own doc on why a happens-to-have-ended pane must never be the key).
+    let live_pane_state = panes
+        .get(&current_pane)
+        .filter(|state| state.ended.is_none())
+        .or_else(|| panes.values().find(|state| state.ended.is_none()));
+    if let Some(live_pane_state) = live_pane_state {
+        let live_pane_stream = live_pane_state.stream;
+        let tab_wide_padded = size::padded_bounds(
+            content,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        let tab_wide_computed = size::grid_size(
+            f32::from(tab_wide_padded.size.width),
+            f32::from(tab_wide_padded.size.height),
+            f32::from(live_pane_state.metrics.cell_width),
+            f32::from(live_pane_state.metrics.line_height),
+        );
+        if let Some(next) = size::declare_if_changed(declared_tab_size.get(), tab_wide_computed) {
+            declared_tab_size.set(next);
+            writer.declare_size(
+                live_pane_stream,
+                tab_target.to_owned(),
+                next.columns,
+                next.rows,
+            );
+        }
+    }
 }
 
 /// Ends the one connection's client and writer (a-window-to-work-in/26: there is never
@@ -573,6 +833,7 @@ impl AppWindow {
                     scrollback: Rc::new(RefCell::new(scrollback)),
                     scroll_carry: Cell::new(0.0),
                     pointer_capture: PointerCapture::default(),
+                    layout_gone: false,
                 },
             );
         }
@@ -634,6 +895,11 @@ impl AppWindow {
             panes,
             watching: attached.watching,
             declared_tab_size: Cell::new(tab_wide_size),
+            tab_id: attached.tab_id,
+            content: Cell::new(content),
+            reconciliation: Reconciliation::Idle,
+            reconciliation_pending: false,
+            next_call_tag: Cell::new(0),
         }));
         cx.notify();
     }
@@ -708,6 +974,13 @@ impl AppWindow {
             // window closing (`teardown`) ever does.
             ClientEvent::Ended { stream, reason } => {
                 if let Phase::Attached(attachment) = &mut self.phase {
+                    // `a-window-to-work-in` task 11's own half of the two-fact removal
+                    // rule: read before `resolve_ended_stream` removes `stream`'s own
+                    // entry from `streams` below, the only way to still have the pane id
+                    // in hand afterwards to remove it from `panes` outright, if the fresh
+                    // layout already dropped it first (`layout_gone`, set only by a
+                    // reconciliation cycle's own completion step).
+                    let pane_id = attachment.streams.get(&stream).copied();
                     if let Some(state) =
                         resolve_ended_stream(&mut attachment.streams, &mut attachment.panes, stream)
                     {
@@ -723,6 +996,16 @@ impl AppWindow {
                         // read for every pane on this connection, turning "this pane
                         // ended" into "the connection ended").
                         attachment.writer.disarm(stream);
+                        // Both facts are now true (task 11, task.md's "remove on
+                        // whichever arrives second"): the fresh layout already dropped
+                        // this pane, named here only by what it was already marked with,
+                        // and `Ended` has just arrived too - remove it at once, with no
+                        // further reconciliation cycle needed to notice.
+                        if state.layout_gone
+                            && let Some(pane_id) = pane_id
+                        {
+                            attachment.panes.remove(&pane_id);
+                        }
                     } else {
                         eprintln!("unexpected Ended for unregistered stream {stream}");
                     }
@@ -760,24 +1043,52 @@ impl AppWindow {
             // changed, so an immediate re-drive would recompute and reissue the identical
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
-            // Task 10's own groundwork: decoding only, nothing acted on yet. Task 11
-            // replaces this arm with the reconciliation this event exists to drive.
-            ClientEvent::Tree(_) => false,
-            // Task 29's own groundwork: nothing in this file calls `Writer::call`/
-            // `attach`/`detach` yet, so none of these three ever actually arrives today -
-            // placeholders only, the same reason and the same shape as `ClientEvent::Tree`
-            // just above. Task 11 and the task following it are what call them and replace
-            // these three arms with the reconciliation each one drives.
-            //
-            // Whichever task replaces `ClientEvent::Detached`'s own arm: an `Err` there
-            // must call `attachment.writer.rearm(stream)` (`client.rs`'s own doc on both
-            // `Writer::rearm` and `ClientEvent::Detached` has the full reasoning, task 29
-            // review round 2) - but only when `stream` is still in `attachment.streams`;
-            // if `resolve_ended_stream` has already removed it (a natural `Ended` raced
-            // the refusal), leave it disarmed, the same as every other ended stream.
-            ClientEvent::CallReply { .. }
-            | ClientEvent::Attached { .. }
-            | ClientEvent::Detached { .. } => false,
+            // `a-window-to-work-in` task 11: the one trigger for a reconciliation cycle.
+            // `qualifies_for_reconciliation` decides whether this event is one of the six
+            // task.md names; `on_qualifying_event` decides whether to start a cycle now or
+            // only queue one (the "one reconciliation at a time" rule) - both pure, both
+            // tested with no socket. Never notifies on its own: nothing drawn changes
+            // until a cycle actually completes (`commit_reconciliation`), the same
+            // posture every `Writer::call`-only step below shares.
+            ClientEvent::Tree(event) => {
+                if let Phase::Attached(attachment) = &mut self.phase
+                    && qualifies_for_reconciliation(&event, attachment.tab_id)
+                    && on_qualifying_event(
+                        &attachment.reconciliation,
+                        &mut attachment.reconciliation_pending,
+                    )
+                {
+                    self.begin_reconciliation_cycle();
+                }
+                false
+            }
+            // `tab.show`'s own reply - the first step of a reconciliation cycle
+            // (`a-window-to-work-in` task 11). `handle_show_reply` is the only code that
+            // ever reads `Reconciliation::AwaitingShow`.
+            ClientEvent::CallReply { tag, result } => {
+                self.handle_show_reply(tag, result, cx);
+                false
+            }
+            // A run-time `pane.attach`'s own reply - a reconciliation cycle's own second
+            // step, for each leaf `handle_show_reply` found missing from `panes`
+            // (`a-window-to-work-in` task 11). `handle_pane_attach_reply` is the only
+            // code that ever reads `Reconciliation::AwaitingAttaches`.
+            ClientEvent::Attached { tag, result } => {
+                self.handle_pane_attach_reply(tag, result, cx);
+                false
+            }
+            // Task 29's own groundwork, still true after task 11: nothing in this file
+            // calls `Writer::detach` - this task's own removal is two-fact bookkeeping
+            // alone (task.md's own words: "a pane is never removed from `panes` ahead of
+            // its own `Ended` frame"), never a detach the window itself asks for. The
+            // task that switches which tab is shown (`30-follow-the-sessions-current-
+            // tab`) is the one that detaches a tab's own panes on the way out - that is
+            // the first real caller of `Writer::detach`, and the first task that must
+            // give this arm a real body and the refused-detach-rearms-the-writer test
+            // `client.rs`'s own review round 2 left as an obligation here. Placeholder
+            // only, the same shape and the same reason `ClientEvent::Tree` had one task
+            // ago - do not write a handler for an event nothing in this file produces.
+            ClientEvent::Detached { .. } => false,
             ClientEvent::Page { stream, result } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
@@ -799,6 +1110,241 @@ impl AppWindow {
                 cx.notify();
                 false
             }
+        }
+    }
+
+    /// Starts a reconciliation cycle (`a-window-to-work-in` task 11): mints this
+    /// attachment's own next [`CallTag`] and sends `tab.show` for its own tab, moving
+    /// `reconciliation` to `AwaitingShow`. The only caller is `handle_client_event`'s own
+    /// `Tree` arm, and only once `on_qualifying_event` has already said this attachment is
+    /// `Idle` - never called while a cycle is already in flight.
+    fn begin_reconciliation_cycle(&mut self) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        let tag = attachment.next_call_tag.get();
+        attachment.next_call_tag.set(tag + 1);
+        let mut params = Map::new();
+        params.insert(
+            "target".to_owned(),
+            Value::String(attachment.tab_target.clone()),
+        );
+        attachment.writer.call(tag, "tab.show".to_owned(), params);
+        attachment.reconciliation = Reconciliation::AwaitingShow { tag };
+    }
+
+    /// `tab.show`'s own reply (`a-window-to-work-in` task 11) - ignored outright if `tag`
+    /// does not match `Reconciliation::AwaitingShow`'s own (never this attachment's own
+    /// call, or a stale one from a cycle already finished some other way; today there is
+    /// only ever the one in-flight call this state names, but the check costs nothing and
+    /// stays honest about what it is for). A refusal (the shown tab itself closed, say) or
+    /// a reply that does not decode as a `TabRecord` is a soft, whole-cycle failure - task
+    /// 11's own named limit: nothing recovers the window from its own tab being gone, and
+    /// nothing in this task invents a reason the server never gave. Otherwise, diffs the
+    /// fresh layout's own leaves against `panes`: nothing missing completes the cycle at
+    /// once (`commit_reconciliation`); anything missing sends that pane's own
+    /// `pane.attach` and waits (`Reconciliation::AwaitingAttaches`).
+    fn handle_show_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<Value, steg_sdk::ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        let Reconciliation::AwaitingShow { tag: awaiting } = attachment.reconciliation else {
+            return;
+        };
+        if awaiting != tag {
+            return;
+        }
+        let fresh = result
+            .ok()
+            .and_then(|value| serde_json::from_value::<steg_sdk::TabRecord>(value).ok());
+        let Some(fresh) = fresh else {
+            attachment.reconciliation = Reconciliation::Idle;
+            self.maybe_start_pending_cycle();
+            return;
+        };
+        let fresh_leaves = fresh.layout.leaves();
+        let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh_leaves);
+        if new_leaves.is_empty() {
+            attachment.reconciliation = Reconciliation::Idle;
+            self.commit_reconciliation(fresh, cx);
+            self.maybe_start_pending_cycle();
+            return;
+        }
+        let mut outstanding = HashMap::new();
+        for pane_id in new_leaves {
+            let attach_tag = attachment.next_call_tag.get();
+            attachment.next_call_tag.set(attach_tag + 1);
+            let pane_target = format!("{}.{pane_id}", attachment.tab_target);
+            attachment.writer.attach(attach_tag, pane_target.clone());
+            outstanding.insert(attach_tag, (pane_id, pane_target));
+        }
+        attachment.reconciliation = Reconciliation::AwaitingAttaches { fresh, outstanding };
+    }
+
+    /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
+    /// outright if `tag` is not one `handle_show_reply` is actually waiting on (not this
+    /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
+    /// `AttachedState` from the attach's own snapshot and registers the stream on the
+    /// writer's own connection too (`Writer::register_stream`, `client.rs`'s own doc on
+    /// why this is a second, explicit step); `Err` is a soft, per-pane skip (task.md's own
+    /// words: "a pane named by an event but already gone by the time its own reply
+    /// arrives... never a fatal error") - simply dropped from `outstanding`, nothing else
+    /// built for it. `declared_size` is seeded with the floor, never computed here: this
+    /// pane's own rectangle does not exist against the *old* layout, only the fresh one
+    /// `commit_reconciliation` is about to install - that is where its real size is first
+    /// declared, the same single call site every other pane's own resize already goes
+    /// through, never a second, separately-worded copy of that computation here too.
+    /// Completes the cycle (`commit_reconciliation`) the moment `outstanding` empties.
+    fn handle_pane_attach_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<steg_sdk::PaneAttached, steg_sdk::ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        let Reconciliation::AwaitingAttaches { outstanding, .. } = &mut attachment.reconciliation
+        else {
+            return;
+        };
+        let Some((pane_id, pane_target)) = outstanding.remove(&tag) else {
+            return;
+        };
+        if let Ok(attached) = result {
+            // A tab always has at least one pane already attached while a reconciliation
+            // cycle can even be running (doc-15 R94, and this cycle only starts from
+            // `Phase::Attached`) - cloned, never measured again: every pane in one window
+            // shares the one font this window measured once at its own first attach
+            // (`apply_startup_result`'s own doc on `metrics`).
+            let metrics = attachment
+                .panes
+                .values()
+                .next()
+                .expect("a reconciliation cycle only runs while at least one pane is attached")
+                .metrics
+                .clone();
+            let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
+            let row_cache = terminal_element::row_cache();
+            let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(&self.clock));
+            let mut scrollback = Scrollback::new();
+            {
+                let model_ref = model.borrow();
+                scrollback.observe_screen(
+                    model_ref.top_row(),
+                    model_ref.oldest_row(),
+                    model_ref.alternate_screen(),
+                );
+            }
+            attachment.writer.register_stream(attached.stream);
+            attachment.streams.insert(attached.stream, pane_id);
+            attachment.panes.insert(
+                pane_id,
+                AttachedState {
+                    model,
+                    metrics,
+                    row_cache,
+                    cursor_fade,
+                    stream: attached.stream,
+                    pane_target,
+                    declared_size: Cell::new(GridSize {
+                        columns: size::MIN_COLUMNS,
+                        rows: size::MIN_ROWS,
+                    }),
+                    last_bounds: Rc::new(Cell::new(None)),
+                    ended: None,
+                    scrollback: Rc::new(RefCell::new(scrollback)),
+                    scroll_carry: Cell::new(0.0),
+                    pointer_capture: PointerCapture::default(),
+                    layout_gone: false,
+                },
+            );
+        }
+
+        let done = matches!(
+            &attachment.reconciliation,
+            Reconciliation::AwaitingAttaches { outstanding, .. } if outstanding.is_empty()
+        );
+        if done {
+            let Reconciliation::AwaitingAttaches { fresh, .. } =
+                std::mem::replace(&mut attachment.reconciliation, Reconciliation::Idle)
+            else {
+                unreachable!("just matched AwaitingAttaches above");
+            };
+            self.commit_reconciliation(fresh, cx);
+            self.maybe_start_pending_cycle();
+        }
+    }
+
+    /// The one place a reconciliation cycle's own fresh `TabRecord` is actually applied
+    /// (`a-window-to-work-in` task 11) - called only once every outstanding `pane.attach`
+    /// has answered, refused or not, so `layout`/`panes`/`streams`/`current_pane` are
+    /// always committed together, never mid-cycle (a fresh layout naming a leaf `panes`
+    /// has no entry for yet, however briefly, would make `panes_in_layout_order` silently
+    /// skip it - a split would draw as a gap, not a pane). Applies the two-fact removal
+    /// rule (`decide_fresh_layout_removals`), replaces `layout`, moves `current_pane` to
+    /// the fresh value only if it already names a pane in `panes` (the one race worth
+    /// guarding even though it cannot happen today: every leaf the fresh record names is
+    /// either already in `panes` or was just inserted above, assuming every outstanding
+    /// attach that could answer `Ok` already has by the time this runs) - and redeclares
+    /// every touched pane's own size, in task 04's own order
+    /// (`declare_sizes_for_layout`). The one place this cycle notifies the window: nothing
+    /// drawn changes before this, whatever took to get here.
+    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord, cx: &mut Context<Self>) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        let fresh_leaves = fresh.layout.leaves();
+        let (remove_now, mark_layout_gone) = decide_fresh_layout_removals(
+            &attachment.panes,
+            &fresh_leaves,
+            |state: &AttachedState| state.ended.is_some(),
+        );
+        for pane_id in mark_layout_gone {
+            if let Some(state) = attachment.panes.get_mut(&pane_id) {
+                state.layout_gone = true;
+            }
+        }
+        for pane_id in remove_now {
+            if let Some(state) = attachment.panes.remove(&pane_id) {
+                attachment.streams.remove(&state.stream);
+            }
+        }
+        attachment.layout = fresh.layout;
+        if attachment.panes.contains_key(&fresh.current_pane) {
+            attachment.current_pane = fresh.current_pane;
+        }
+        let content = attachment.content.get();
+        let tab_target = attachment.tab_target.clone();
+        let current_pane = attachment.current_pane;
+        declare_sizes_for_layout(
+            &attachment.layout,
+            content,
+            &mut attachment.panes,
+            &mut attachment.writer,
+            &tab_target,
+            &attachment.declared_tab_size,
+            current_pane,
+        );
+        cx.notify();
+    }
+
+    /// The other half of task.md's own "one reconciliation at a time" rule
+    /// (`take_pending_cycle`'s own doc): called the moment a cycle reaches `Idle` again,
+    /// whether by completing or by a soft failure - starts exactly one more cycle if one
+    /// was queued behind it, never more than one regardless of how many qualifying events
+    /// actually arrived while this one ran.
+    fn maybe_start_pending_cycle(&mut self) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        if take_pending_cycle(&mut attachment.reconciliation_pending) {
+            self.begin_reconciliation_cycle();
         }
     }
 
@@ -949,128 +1495,19 @@ impl AppWindow {
         // every split boundary - each pane's own `padded_bounds` call below composes the
         // content padding alone.
         let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
-        let rects = layout::pane_rectangles(&attachment.layout, content);
-
-        // `a-window-to-work-in` task 04's own call order, reversed by the owner's own
-        // "Added 2026-12-22" paragraph's own correction (`apply_startup_result`'s own doc
-        // has the reviewer's own finding that made this necessary): **each pane's own
-        // call is sent first**, then the tab-wide one - a pane's own call needs no
-        // tab-wide size to exist, and a later tab-wide declaration never changes a pane
-        // that already has its own, so every pane already correctly sized by the loop
-        // below is untouched by the tab-wide call that follows it.
-        //
-        // Disjoint field borrows through the one `&mut Attachment` above - `panes` and
-        // `writer` are different fields of the same struct, so looking one up mutably and
-        // sending through the other in the same loop iteration borrow-checks exactly the
-        // way `send_bytes`/`on_scroll`/every other writer-touching call site already does
-        // via `Phase::current_pane_and_writer_mut`, which this one call site cannot use
-        // (it needs *every* pane, not the one current one).
-        let Attachment { panes, writer, .. } = &mut **attachment;
-        for (pane_id, rect) in rects {
-            let Some(state) = panes.get_mut(&pane_id) else {
-                continue;
-            };
-            // A cheap skip for a pane nothing will ever read a declaration for again
-            // (TASK-1.129), ahead of computing one - `declare_pane_size_if_due` below also
-            // decides this itself (`ended` is its own first parameter), so a test can
-            // prove "an ended pane is never sent a declaration" with no `gpui::Window` at
-            // all; this `continue` only saves the computation that decision would discard.
-            if state.ended.is_some() {
-                continue;
-            }
-            let padded = size::padded_bounds(
-                rect,
-                terminal_element::CONTENT_PADDING_HORIZONTAL,
-                terminal_element::CONTENT_PADDING_VERTICAL,
-            );
-            let computed = size::grid_size(
-                f32::from(padded.size.width),
-                f32::from(padded.size.height),
-                f32::from(state.metrics.cell_width),
-                f32::from(state.metrics.line_height),
-            );
-            // doc-15 R100, read literally ("cropped"): below the 20x4 floor,
-            // `declare_pane_size_if_due` returns `None` and keeps the last, floor-or-above
-            // size declared - the render path draws only the portion of it that fits this
-            // pane's own, now-smaller rectangle, through the unchanged, bounds-driven crop
-            // mechanism (`metrics::CellMetrics::visible_rows`/`visible_columns`), no
-            // further code of this task's own needed for that half.
-            let Some(next) = size::declare_pane_size_if_due(
-                state.ended.is_some(),
-                state.declared_size.get(),
-                computed,
-            ) else {
-                continue;
-            };
-            state.declared_size.set(next);
-            writer.declare_pane_size(
-                state.stream,
-                state.pane_target.clone(),
-                next.columns,
-                next.rows,
-            );
-            // This task's own rework, replacing reviewer decision 2's unconditional
-            // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
-            // pull request): whether a declared size change is actually a column-count
-            // change that ends the kernel's own identity epoch is no longer this app's own
-            // guess to make. Task 15 put `top_row`/`oldest_row` on every update, so
-            // `Scrollback::observe_screen` (called from `handle_client_event`'s own
-            // `Update` arm, right after the server's own reply to this size change lands)
-            // detects a real epoch change directly, by comparing `top_row.epoch` - a
-            // row-count-only resize, which never changes the epoch, correctly keeps every
-            // held row instead of discarding them for nothing.
-        }
-
-        // The tab-wide call, sent last (this task's own 2026-12-22 reversal): the
-        // window's whole content area, never any one pane's own rectangle, deduplicated
-        // against its own last-declared size (`Attachment::declared_tab_size`), not any
-        // one pane's. Keyed by a *live* pane's own stream, preferring `current_pane` when
-        // it still qualifies - unlike `apply_startup_result`'s own version of this same
-        // call, which may always use `current_pane` (nothing has ended yet that early in
-        // a fresh attach): `write_loop`'s own per-stream `disarm` check discards a
-        // command keyed by an ended pane's stream with no further consequence, so keying
-        // this tab-wide call (which is not any one pane's own call) to a pane that
-        // happens to have ended would silently stop it for every other, still-live pane
-        // in the tab too, found while fixing this - every pane shares one font, so
-        // whichever live pane answers this also answers the metrics this call needs.
-        // Every pane already above has its own declaration by now, sent first, so this
-        // call changes nothing for any of them - only for a leaf this window has not
-        // (yet) declared its own size for.
-        let live_pane_state = attachment
-            .panes
-            .get(&attachment.current_pane)
-            .filter(|state| state.ended.is_none())
-            .or_else(|| {
-                attachment
-                    .panes
-                    .values()
-                    .find(|state| state.ended.is_none())
-            });
-        if let Some(live_pane_state) = live_pane_state {
-            let live_pane_stream = live_pane_state.stream;
-            let tab_wide_padded = size::padded_bounds(
-                content,
-                terminal_element::CONTENT_PADDING_HORIZONTAL,
-                terminal_element::CONTENT_PADDING_VERTICAL,
-            );
-            let tab_wide_computed = size::grid_size(
-                f32::from(tab_wide_padded.size.width),
-                f32::from(tab_wide_padded.size.height),
-                f32::from(live_pane_state.metrics.cell_width),
-                f32::from(live_pane_state.metrics.line_height),
-            );
-            if let Some(next) =
-                size::declare_if_changed(attachment.declared_tab_size.get(), tab_wide_computed)
-            {
-                attachment.declared_tab_size.set(next);
-                attachment.writer.declare_size(
-                    live_pane_stream,
-                    tab_target,
-                    next.columns,
-                    next.rows,
-                );
-            }
-        }
+        // `a-window-to-work-in` task 11: cached here for reconciliation's own completion
+        // step, which has no `&mut Window` of its own to read this from directly
+        // (`Attachment::content`'s own doc).
+        attachment.content.set(content);
+        declare_sizes_for_layout(
+            &attachment.layout,
+            content,
+            &mut attachment.panes,
+            &mut attachment.writer,
+            &tab_target,
+            &attachment.declared_tab_size,
+            attachment.current_pane,
+        );
     }
 
     /// Sends `bytes` as input, if attached - a no-op otherwise (there is no writer before
@@ -3214,6 +3651,7 @@ mod force_release_every_pane_tests {
             scrollback: Rc::new(RefCell::new(Scrollback::new())),
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
+            layout_gone: false,
         }
     }
 
@@ -3395,5 +3833,1233 @@ mod end_attachment_tests {
             peer_sees_shutdown_within(&mut peer),
             "the socket must show the real effect of that stop too"
         );
+    }
+}
+
+#[cfg(test)]
+mod qualifies_for_reconciliation_tests {
+    use steg_sdk::{PaneId, SessionId, TabId, TreeEvent};
+
+    use super::qualifies_for_reconciliation;
+
+    fn tab(raw: u64) -> TabId {
+        TabId::from_raw(raw)
+    }
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn session(raw: u64) -> SessionId {
+        SessionId::from_raw(raw)
+    }
+
+    /// task.md's own words, literally: these four always qualify, whichever tab or pane
+    /// they name - a fresh `tab.show`-and-diff for the wrong tab is cheap and idempotent,
+    /// so there is nothing to filter here at all.
+    #[test]
+    fn pane_created_pane_closed_tab_created_and_tab_closed_always_qualify() {
+        let shown = tab(1);
+        let other = tab(2);
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::PaneCreated {
+                id: pane(9),
+                tab: other,
+                label: None
+            },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::PaneClosed { id: pane(9) },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::TabCreated {
+                id: other,
+                session: session(1),
+                label: None
+            },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::TabClosed { id: other },
+            shown
+        ));
+    }
+
+    /// task.md's own words: `pane.focused`/`tab.focused` qualify only when their own
+    /// `tab` names the tab already shown - the one place this function actually filters.
+    #[test]
+    fn pane_focused_and_tab_focused_qualify_only_for_the_tab_already_shown() {
+        let shown = tab(1);
+        let other = tab(2);
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::PaneFocused {
+                session: session(1),
+                tab: shown,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneFocused {
+                session: session(1),
+                tab: other,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::TabFocused {
+                session: session(1),
+                tab: shown,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::TabFocused {
+                session: session(1),
+                tab: other,
+                pane: pane(1)
+            },
+            shown
+        ));
+    }
+
+    /// Every other `TreeEvent` kind - a session event, a cwd/title/bell/exited/status
+    /// change, a setting change - never qualifies, whatever it names.
+    #[test]
+    fn every_other_event_kind_never_qualifies() {
+        let shown = tab(1);
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SessionCreated {
+                id: session(1),
+                label: None
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SessionClosed { id: session(1) },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SessionFocused {
+                session: session(1),
+                tab: shown,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneCwdChanged {
+                pane: pane(1),
+                cwd: "/".to_owned()
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneTitleChanged {
+                pane: pane(1),
+                title: "x".to_owned()
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneBell { pane: pane(1) },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneExited {
+                pane: pane(1),
+                exit_code: 0
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneStatusChanged {
+                pane: pane(1),
+                status: None
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SettingChanged {
+                name: "x".to_owned(),
+                value: "y".to_owned()
+            },
+            shown
+        ));
+    }
+}
+
+#[cfg(test)]
+mod reconciliation_diff_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use steg_sdk::PaneId;
+
+    use super::{decide_fresh_layout_removals, decide_new_leaves_to_attach};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// task.md's own "attach a pane newly present": every fresh leaf `panes` has no
+    /// entry for yet, and only those.
+    #[test]
+    fn leaves_the_fresh_layout_names_but_panes_does_not_have_yet_are_the_ones_to_attach() {
+        let panes: HashMap<PaneId, ()> = HashMap::from([(pane(1), ())]);
+        let fresh_leaves = [pane(1), pane(2), pane(3)];
+        let new_leaves: HashSet<PaneId> = decide_new_leaves_to_attach(&panes, &fresh_leaves)
+            .into_iter()
+            .collect();
+        assert_eq!(new_leaves, HashSet::from([pane(2), pane(3)]));
+    }
+
+    #[test]
+    fn a_pane_already_present_is_never_listed_to_attach_again() {
+        let panes: HashMap<PaneId, ()> = HashMap::from([(pane(1), ())]);
+        let fresh_leaves = [pane(1)];
+        assert_eq!(
+            decide_new_leaves_to_attach(&panes, &fresh_leaves),
+            Vec::<PaneId>::new()
+        );
+    }
+
+    /// The negative control task.md's own "Done when" names by name: a pane the fresh
+    /// layout still names is never removed or marked gone, whatever its own `ended`
+    /// state reads - `true` and `false` both proven here, deliberately, not just one.
+    #[test]
+    fn a_pane_the_fresh_layout_still_names_is_never_removed_whatever_its_own_ended_state_reads() {
+        let panes: HashMap<PaneId, bool> = HashMap::from([(pane(1), true), (pane(2), false)]);
+        let fresh_leaves = [pane(1), pane(2)];
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(&panes, &fresh_leaves, |ended| *ended);
+        assert!(remove_now.is_empty());
+        assert!(mark_layout_gone.is_empty());
+    }
+
+    /// task.md's own first order: `Ended` arrived first (`ended` already `true` by the
+    /// time a fresh layout drops the pane) - both facts are now true, so it is removed
+    /// outright, never merely marked.
+    #[test]
+    fn a_gone_pane_already_ended_is_removed_outright() {
+        let panes: HashMap<PaneId, bool> = HashMap::from([(pane(1), true)]);
+        let fresh_leaves: [PaneId; 0] = [];
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(&panes, &fresh_leaves, |ended| *ended);
+        assert_eq!(remove_now, vec![pane(1)]);
+        assert!(mark_layout_gone.is_empty());
+    }
+
+    /// task.md's own other order: the fresh layout is the *first* of the two facts -
+    /// `ended` is still `false`, so the pane is only marked, kept drawn, never removed
+    /// here (`ClientEvent::Ended`'s own arm is what removes it later, the moment the
+    /// second fact arrives).
+    #[test]
+    fn a_gone_pane_not_yet_ended_is_marked_layout_gone_and_kept_not_removed() {
+        let panes: HashMap<PaneId, bool> = HashMap::from([(pane(1), false)]);
+        let fresh_leaves: [PaneId; 0] = [];
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(&panes, &fresh_leaves, |ended| *ended);
+        assert!(remove_now.is_empty());
+        assert_eq!(mark_layout_gone, vec![pane(1)]);
+    }
+}
+
+#[cfg(test)]
+mod reconciliation_coalescing_tests {
+    use super::{Reconciliation, on_qualifying_event, take_pending_cycle};
+
+    /// task.md's own "one reconciliation at a time": idle, a qualifying event starts a
+    /// cycle at once, and never sets `pending` to do it.
+    #[test]
+    fn a_qualifying_event_while_idle_starts_a_cycle_at_once() {
+        let mut pending = false;
+        assert!(on_qualifying_event(&Reconciliation::Idle, &mut pending));
+        assert!(!pending);
+    }
+
+    /// The property the orchestrator's own "Done when" names: a second qualifying event
+    /// arriving while one is already in flight causes exactly one more cycle, never two
+    /// overlapping ones - proven here with no socket at all, since the decision is pure.
+    #[test]
+    fn a_second_qualifying_event_while_one_is_in_flight_queues_instead_of_starting_a_second_cycle()
+    {
+        let in_flight = Reconciliation::AwaitingShow { tag: 1 };
+        let mut pending = false;
+        assert!(!on_qualifying_event(&in_flight, &mut pending));
+        assert!(
+            pending,
+            "the first event while busy must queue one more cycle"
+        );
+    }
+
+    /// A third, fourth, however many qualifying events arrive while still busy: still
+    /// exactly one pending cycle, never a second one queued behind the first.
+    #[test]
+    fn further_qualifying_events_while_still_busy_never_queue_a_second_pending_cycle() {
+        let in_flight = Reconciliation::AwaitingShow { tag: 1 };
+        let mut pending = false;
+        on_qualifying_event(&in_flight, &mut pending);
+        assert!(!on_qualifying_event(&in_flight, &mut pending));
+        assert!(pending);
+    }
+
+    #[test]
+    fn take_pending_cycle_reads_and_clears_in_one_step() {
+        let mut pending = true;
+        assert!(take_pending_cycle(&mut pending));
+        assert!(!pending);
+        assert!(!take_pending_cycle(&mut pending));
+    }
+}
+
+#[cfg(test)]
+mod declare_sizes_for_layout_tests {
+    use std::cell::{Cell, RefCell};
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui::{Bounds, point, px, size};
+    use steg_sdk::{
+        BlinkRequest, Connection, Cursor, CursorShape, Incoming, Layout, Orientation, PaneId,
+        Ratio, RowId, Screen, Size, WireRole,
+    };
+
+    use super::{AttachedState, declare_sizes_for_layout};
+    use crate::client::{self, Writer};
+    use crate::clock::SystemClock;
+    use crate::metrics::CellMetrics;
+    use crate::model::Model;
+    use crate::mouse::PointerCapture;
+    use crate::scrollback::Scrollback;
+    use crate::size::GridSize;
+    use crate::terminal_element;
+
+    /// A real `Writer` over a real socket, the fake server's own peer end - the same
+    /// construction `end_attachment_tests`/`send_pasted_text_tests` already use (this
+    /// file's own established per-module convention, never a shared helper).
+    fn writer_and_server(streams: &[u32]) -> (UnixStream, Connection, Writer) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for &stream in streams {
+            writer_connection.open_stream(stream);
+        }
+        let (events, _receiver) = futures::channel::mpsc::unbounded();
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            client::pending_pages(),
+            client::pending_requests(),
+        );
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for &stream in streams {
+            server_connection.open_stream(stream);
+        }
+        (server_side, server_connection, writer)
+    }
+
+    fn read_one(server_side: &mut UnixStream, server_connection: &mut Connection) -> Incoming {
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                return incoming;
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side
+                .read(&mut buf)
+                .expect("read what the writer wrote");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// A minimal, real `AttachedState` - the same shape `force_release_every_pane_tests`'s
+    /// own `test_attached_state` already proves constructible with no window at all
+    /// (`crates/app/CLAUDE.md`), widened here to take `declared_size` explicitly: seeded
+    /// away from whatever this test's own content/metrics will actually compute, so a
+    /// declare that happens is never confused with one that would have happened anyway.
+    fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
+        let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        })));
+        AttachedState {
+            model,
+            metrics: CellMetrics {
+                cell_width: px(8.0),
+                line_height: px(16.0),
+                family: "test".into(),
+            },
+            row_cache: terminal_element::row_cache(),
+            cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
+            stream,
+            pane_target: pane_target.to_owned(),
+            declared_size: Cell::new(GridSize {
+                columns: 1,
+                rows: 1,
+            }),
+            last_bounds: Rc::new(Cell::new(None)),
+            ended: None,
+            scrollback: Rc::new(RefCell::new(Scrollback::new())),
+            scroll_carry: Cell::new(0.0),
+            pointer_capture: PointerCapture::default(),
+            layout_gone: false,
+        }
+    }
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// Task 04's own order (task.md), proven directly against the wire for two panes
+    /// sharing a layout: each pane's own `pane.declare-size` reaches the server exactly
+    /// once, then one `tab.declare-size` - the orchestrator's own "each program resized
+    /// once" read as a count, never a presence check (a double-declare would pass a
+    /// presence check and still be the wrong behaviour).
+    #[test]
+    fn declares_each_pane_exactly_once_then_the_tab_wide_call_exactly_once() {
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server(&[7, 8]);
+        let mut panes = std::collections::HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        let layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+
+        declare_sizes_for_layout(
+            &layout,
+            content,
+            &mut panes,
+            &mut writer,
+            "sess:tab",
+            &declared_tab_size,
+            pane(1),
+        );
+
+        let mut pane_declares = 0;
+        let mut tab_declares = 0;
+        for _ in 0..3 {
+            let Incoming::Request { request, .. } =
+                read_one(&mut server_side, &mut server_connection)
+            else {
+                panic!("expected a request frame");
+            };
+            match request.method.as_str() {
+                "pane.declare-size" => pane_declares += 1,
+                "tab.declare-size" => tab_declares += 1,
+                other => panic!("unexpected method: {other}"),
+            }
+        }
+        assert_eq!(pane_declares, 2, "each pane must be declared exactly once");
+        assert_eq!(
+            tab_declares, 1,
+            "the tab-wide call must be sent exactly once, after every pane's own"
+        );
+    }
+
+    /// A second call with nothing actually different (the same layout, the same
+    /// content) declares nothing further - `size::declare_pane_size_if_due`/`declare_if_
+    /// changed`'s own dedup, already relied on by `on_resize`, carries over unchanged to
+    /// reconciliation's own completion step since this is the same function either way.
+    #[test]
+    fn calling_it_again_with_nothing_changed_declares_nothing_further() {
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server(&[7]);
+        let mut panes = std::collections::HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let layout = Layout::Pane(pane(1));
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+
+        declare_sizes_for_layout(
+            &layout,
+            content,
+            &mut panes,
+            &mut writer,
+            "sess:tab",
+            &declared_tab_size,
+            pane(1),
+        );
+        // Drains the first call's own two frames (one pane, one tab-wide - a single
+        // pane's layout still gets both, `declare_sizes_for_layout`'s own doc).
+        let _ = read_one(&mut server_side, &mut server_connection);
+        let _ = read_one(&mut server_side, &mut server_connection);
+
+        declare_sizes_for_layout(
+            &layout,
+            content,
+            &mut panes,
+            &mut writer,
+            "sess:tab",
+            &declared_tab_size,
+            pane(1),
+        );
+
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "nothing changed, so nothing should be declared a second time"
+        );
+    }
+}
+
+/// `a-window-to-work-in` task 11's own end-to-end proof: the full reconciliation cycle
+/// (`tab.show` through every outstanding `pane.attach` to `declare_sizes_for_layout`),
+/// driven exactly the sequence `begin_reconciliation_cycle`/`handle_show_reply`/
+/// `handle_pane_attach_reply`/`commit_reconciliation` perform, over a real `Client`/
+/// `Writer` pair and a real fake server - but on plain local state instead of
+/// `Attachment`, which cannot be built in a test (`Task<()>`/`Subscription`, neither
+/// constructible outside a real window, `crates/app/CLAUDE.md`'s own rule). This is the
+/// "window-state test with a fake server whose frames are real" the orchestrator asked
+/// for, for each of four scenarios; the sequence itself is the same code reviewed here,
+/// not a second copy of the glue's own logic.
+#[cfg(test)]
+mod reconciliation_cycle_tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::io::{Read, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use futures::channel::mpsc::UnboundedReceiver;
+    use gpui::{Bounds, point, px, size};
+    use serde_json::{Map, Value};
+    use steg_sdk::{
+        BlinkRequest, Connection, Cursor, CursorShape, Incoming, Layout, Orientation, PaneAttached,
+        PaneId, Ratio, Response, RowId, Screen, Size, TabRecord, WireRole,
+    };
+
+    use super::{
+        AttachedState, decide_fresh_layout_removals, decide_new_leaves_to_attach,
+        declare_sizes_for_layout,
+    };
+    use crate::client::{self, CallTag, Client, ClientEvent, Writer};
+    use crate::clock::SystemClock;
+    use crate::metrics::CellMetrics;
+    use crate::model::Model;
+    use crate::mouse::PointerCapture;
+    use crate::scrollback::Scrollback;
+    use crate::size::GridSize;
+    use crate::terminal_element;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// A real `Client`/`Writer` pair sharing one real events channel, over a real socket
+    /// pair - `end_attachment_tests`'s own `start_pair` discards its own receiver;
+    /// reading these events for real (`handle_show_reply`/`handle_pane_attach_reply`'s
+    /// own job in production) is the entire point here, so this module keeps its own
+    /// copy rather than widen that one.
+    fn start_full_pair(
+        streams: &[u32],
+    ) -> (UnixStream, Client, Writer, UnboundedReceiver<ClientEvent>) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(TIMEOUT))
+            .expect("set a read timeout");
+        let reader_handle = app_side.try_clone().expect("clone for the reader");
+        let shutdown_handle = app_side.try_clone().expect("clone for shutdown");
+
+        let mut reader_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for &stream in streams {
+            reader_connection.open_stream(stream);
+            writer_connection.open_stream(stream);
+        }
+
+        let (events, receiver) = futures::channel::mpsc::unbounded();
+        let pages = client::pending_pages();
+        let requests = client::pending_requests();
+        let app_client = Client::start(
+            reader_handle,
+            reader_connection,
+            shutdown_handle,
+            events.clone(),
+            pages.clone(),
+            requests.clone(),
+            Vec::new(),
+        );
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
+        (server_side, app_client, writer, receiver)
+    }
+
+    fn read_request(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+    ) -> (u64, steg_sdk::Request) {
+        loop {
+            if let Some(Incoming::Request { id, request }) = server_connection.poll() {
+                return (id, request);
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side
+                .read(&mut buf)
+                .expect("read what the writer wrote");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// The same shape `client.rs`'s own `wait_for_event` already is - copied, not
+    /// shared, the same per-module convention this file's own test modules already use.
+    fn wait_for_event(
+        events: &mut UnboundedReceiver<ClientEvent>,
+        timeout: Duration,
+    ) -> ClientEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(event) = events.try_recv() {
+                return event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no event arrived within the bound"
+            );
+        }
+    }
+
+    fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
+        let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        })));
+        AttachedState {
+            model,
+            metrics: CellMetrics {
+                cell_width: px(8.0),
+                line_height: px(16.0),
+                family: "test".into(),
+            },
+            row_cache: terminal_element::row_cache(),
+            cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
+            stream,
+            pane_target: pane_target.to_owned(),
+            declared_size: Cell::new(GridSize {
+                columns: 1,
+                rows: 1,
+            }),
+            last_bounds: Rc::new(Cell::new(None)),
+            ended: None,
+            scrollback: Rc::new(RefCell::new(Scrollback::new())),
+            scroll_carry: Cell::new(0.0),
+            pointer_capture: PointerCapture::default(),
+            layout_gone: false,
+        }
+    }
+
+    fn sample_attached(stream: u32) -> PaneAttached {
+        PaneAttached {
+            stream,
+            snapshot: Screen {
+                rows: Vec::new(),
+                cursor: Cursor {
+                    x: 0,
+                    y: 0,
+                    visible: true,
+                    blinking: false,
+                    blink_request: BlinkRequest::NoRequest,
+                    shape: CursorShape::Block,
+                },
+                size: Size::new(80, 24),
+                mouse: None,
+                bracketed_paste: false,
+                application_cursor_keys: false,
+                alternate_screen: false,
+                top_row: RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+                oldest_row: RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+            },
+        }
+    }
+
+    /// Drives one full reconciliation cycle - exactly the sequence `begin_reconciliation_
+    /// cycle` through `commit_reconciliation` perform in production, called here in the
+    /// same order, over the same real `Writer`/fake server - on the plain local state a
+    /// test can actually hold. `fresh` is this cycle's own `tab.show` answer;
+    /// `attach_snapshots` supplies one `PaneAttached` per leaf `fresh.layout.leaves()`
+    /// names that `panes` does not have yet (panics if one is missing - a test bug, not
+    /// a production one, the same posture `handle_pane_attach_reply`'s own doc already
+    /// states for a leaf a test fails to answer for).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a test-only replica of four production methods' combined state, never a public signature - splitting it into several calls would only let a test forget one of them"
+    )]
+    fn run_cycle(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+        writer: &mut Writer,
+        events: &mut UnboundedReceiver<ClientEvent>,
+        tab_target: &str,
+        content: Bounds<gpui::Pixels>,
+        streams: &mut HashMap<u32, PaneId>,
+        panes: &mut HashMap<PaneId, AttachedState>,
+        layout: &mut Layout,
+        current_pane: &mut PaneId,
+        declared_tab_size: &Cell<GridSize>,
+        fresh: TabRecord,
+        mut attach_snapshots: HashMap<PaneId, PaneAttached>,
+    ) {
+        let show_tag: CallTag = 1;
+        let mut params = Map::new();
+        params.insert("target".to_owned(), Value::String(tab_target.to_owned()));
+        writer.call(show_tag, "tab.show".to_owned(), params);
+        let (id, request) = read_request(server_side, server_connection);
+        assert_eq!(request.method, "tab.show");
+        let reply_value = serde_json::to_value(&fresh).expect("TabRecord always serialises");
+        server_side
+            .write_all(&Connection::reply(id, Response::Ok(reply_value)))
+            .expect("write the tab.show reply");
+        let event = wait_for_event(events, TIMEOUT);
+        let ClientEvent::CallReply {
+            tag,
+            result: Ok(value),
+        } = event
+        else {
+            panic!("expected a successful CallReply for tab.show, got {event:?}");
+        };
+        assert_eq!(tag, show_tag);
+        let decoded_fresh: TabRecord =
+            serde_json::from_value(value).expect("the reply decodes as a TabRecord");
+        assert_eq!(
+            decoded_fresh, fresh,
+            "the decoded reply must match what was sent"
+        );
+
+        let fresh_leaves = fresh.layout.leaves();
+        let new_leaves = decide_new_leaves_to_attach(panes, &fresh_leaves);
+        for (offset, pane_id) in new_leaves.iter().enumerate() {
+            let attach_tag: CallTag = 100 + offset as u64;
+            let pane_target = format!("{tab_target}.{pane_id}");
+            writer.attach(attach_tag, pane_target.clone());
+            let (attach_id, attach_request) = read_request(server_side, server_connection);
+            assert_eq!(attach_request.method, "pane.attach");
+            let attached = attach_snapshots
+                .remove(pane_id)
+                .unwrap_or_else(|| panic!("test must supply a PaneAttached for {pane_id}"));
+            let attach_reply = serde_json::to_value(&attached).expect("PaneAttached serialises");
+            server_side
+                .write_all(&Connection::reply(attach_id, Response::Ok(attach_reply)))
+                .expect("write the pane.attach reply");
+            // The fake server's own half of a real attach (the same fix task 29's own
+            // attach test needed): a real server already has the new stream registered
+            // on its own accepting connection the moment it replies with one - this
+            // harness's own `server_connection` needs the same, or decoding anything
+            // the writer later sends on it would fail on this test's own fake server,
+            // never the production code this test is actually proving.
+            server_connection.open_stream(attached.stream);
+            let event = wait_for_event(events, TIMEOUT);
+            let ClientEvent::Attached {
+                tag,
+                result: Ok(got_attached),
+            } = event
+            else {
+                panic!("expected a successful Attached event, got {event:?}");
+            };
+            assert_eq!(tag, attach_tag);
+            writer.register_stream(got_attached.stream);
+            streams.insert(got_attached.stream, *pane_id);
+            panes.insert(*pane_id, test_pane(got_attached.stream, &pane_target));
+        }
+
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(panes, &fresh_leaves, |state: &AttachedState| {
+                state.ended.is_some()
+            });
+        for pane_id in mark_layout_gone {
+            if let Some(state) = panes.get_mut(&pane_id) {
+                state.layout_gone = true;
+            }
+        }
+        for pane_id in remove_now {
+            if let Some(state) = panes.remove(&pane_id) {
+                streams.remove(&state.stream);
+            }
+        }
+        *layout = fresh.layout;
+        if panes.contains_key(&fresh.current_pane) {
+            *current_pane = fresh.current_pane;
+        }
+        declare_sizes_for_layout(
+            layout,
+            content,
+            panes,
+            writer,
+            tab_target,
+            declared_tab_size,
+            *current_pane,
+        );
+
+        // Every leaf the committed layout names has an entry in `panes` - the
+        // consistency `commit_reconciliation`'s own doc promises by committing
+        // everything together, checked here on every cycle this harness drives, not
+        // just the ones that happen to assert on it directly.
+        for leaf in layout.leaves() {
+            assert!(
+                panes.contains_key(&leaf),
+                "every leaf of the committed layout must have a panes entry: {leaf} does not"
+            );
+        }
+        assert!(
+            panes.contains_key(current_pane),
+            "current_pane must always name a pane actually in panes"
+        );
+    }
+
+    fn drain_declare_calls(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+        count: usize,
+    ) -> Vec<String> {
+        (0..count)
+            .map(|_| read_request(server_side, server_connection).1.method)
+            .collect()
+    }
+
+    /// The Done-when's own functional test, advisor-corrected: proves `Writer` sends to
+    /// the right pane's own target after reconciliation has added a pane that did not
+    /// exist when the window attached - through real **input**, never a declare-size
+    /// (which reaches the wire whether or not `register_stream` ran at all, task 29's own
+    /// finding; only a `Data` frame proves the stream was actually registered).
+    #[test]
+    fn writer_sends_input_to_the_right_target_after_reconciliation_adds_a_pane() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+
+        run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            fresh,
+            HashMap::from([(pane(2), sample_attached(9))]),
+        );
+
+        // Two declares follow `run_cycle`'s own commit (each pane's own, then the
+        // tab-wide one) - drained before the real proof below, which is the new pane's
+        // own stream, never a declare.
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 3);
+        assert_eq!(
+            methods,
+            vec!["pane.declare-size", "pane.declare-size", "tab.declare-size"]
+        );
+
+        writer.send_input(9, b"hello".to_vec());
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                assert!(
+                    matches!(&incoming, Incoming::Data { stream: 9, bytes } if bytes == b"hello"),
+                    "expected input on the new pane's own stream, got {incoming:?}"
+                );
+                break;
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side.read(&mut buf).expect("read the input");
+            assert_ne!(n, 0);
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// The orchestrator's own first scenario: `steg pane split` and the new pane
+    /// appears, each program resized once to its true size - the existing pane's own
+    /// rectangle changes too (the tab now has two), so "each" means both, not only the
+    /// new one.
+    #[test]
+    fn a_split_attaches_the_new_pane_and_resizes_every_pane_in_the_tab_exactly_once() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(2),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+
+        run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            fresh,
+            HashMap::from([(pane(2), sample_attached(9))]),
+        );
+
+        assert_eq!(panes.len(), 2);
+        assert!(streams.contains_key(&9));
+        assert_eq!(current_pane, pane(2), "the split's own refocus wins");
+
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 3);
+        assert_eq!(
+            methods.iter().filter(|m| *m == "pane.declare-size").count(),
+            2,
+            "both panes must be resized exactly once"
+        );
+        assert_eq!(
+            methods.iter().filter(|m| *m == "tab.declare-size").count(),
+            1
+        );
+    }
+
+    /// The orchestrator's own second scenario: `steg pane close` of a pane, once its own
+    /// `Ended` has already arrived (the natural-exit case), removes it entirely and
+    /// resizes the one remaining pane exactly once.
+    #[test]
+    fn a_close_after_ended_removes_the_pane_and_resizes_the_remaining_one_exactly_once() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7, 8]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+        server_connection.open_stream(8);
+
+        let mut panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        panes.get_mut(&pane(2)).expect("just inserted").ended = Some(steg_sdk::EndReason::Closed);
+        let mut streams = HashMap::from([(7_u32, pane(1)), (8_u32, pane(2))]);
+        let mut layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Pane(pane(1)),
+            shown_status: None,
+        };
+
+        run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            fresh,
+            HashMap::new(),
+        );
+
+        assert_eq!(
+            panes.len(),
+            1,
+            "the ended, now-gone pane must be removed entirely"
+        );
+        assert!(!panes.contains_key(&pane(2)));
+        assert!(
+            !streams.contains_key(&8),
+            "its own stream entry must go with it"
+        );
+
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 2);
+        assert_eq!(methods, vec!["pane.declare-size", "tab.declare-size"]);
+    }
+
+    /// The orchestrator's own third scenario: `steg pane focus` of another pane moves
+    /// `current_pane` - the one belief keyboard, mouse and typing route through
+    /// (`current_pane_for_display`) - with no attach or detach at all, same layout.
+    #[test]
+    fn a_focus_moves_current_pane_with_no_attach_or_detach() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7, 8]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+        server_connection.open_stream(8);
+
+        let mut panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        let mut streams = HashMap::from([(7_u32, pane(1)), (8_u32, pane(2))]);
+        let mut layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 40,
+            rows: 24,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(2),
+            layout: layout.clone(),
+            shown_status: None,
+        };
+
+        run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            fresh,
+            HashMap::new(),
+        );
+
+        assert_eq!(current_pane, pane(2));
+        assert_eq!(
+            panes.len(),
+            2,
+            "no attach or detach for a focus-only change"
+        );
+    }
+
+    /// The orchestrator's own fourth scenario: a second split straight after the first
+    /// never leaves the window half-updated - two cycles run one after the other (never
+    /// concurrently; the coalescing rule that guarantees that is `reconciliation_
+    /// coalescing_tests`'s own proof, not repeated here), and the state after both
+    /// reflects only the second, final layout - never the first's own, briefly correct,
+    /// intermediate one.
+    #[test]
+    fn a_second_split_straight_after_the_first_ends_on_the_final_layout_never_an_intermediate() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let first_split = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(2),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+        run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            first_split,
+            HashMap::from([(pane(2), sample_attached(9))]),
+        );
+        let _ = drain_declare_calls(&mut server_side, &mut server_connection, 3);
+
+        let second_split = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(3),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(333).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Split {
+                    orientation: Orientation::Vertical,
+                    ratio: Ratio::new(500).expect("a valid ratio"),
+                    first: Box::new(Layout::Pane(pane(2))),
+                    second: Box::new(Layout::Pane(pane(3))),
+                }),
+            },
+            shown_status: None,
+        };
+        run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            second_split,
+            HashMap::from([(pane(3), sample_attached(10))]),
+        );
+
+        assert_eq!(panes.len(), 3, "only the final layout's own three panes");
+        assert_eq!(
+            current_pane,
+            pane(3),
+            "the final layout's own current_pane, not the first's"
+        );
+        assert!(streams.contains_key(&9));
+        assert!(streams.contains_key(&10));
     }
 }

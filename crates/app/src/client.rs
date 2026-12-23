@@ -68,19 +68,8 @@ pub enum ClientEvent {
     /// minted, the same posture [`ClientEvent::Page`]'s own validation-failure case already
     /// has.
     ///
-    /// `window.rs` matches this variant with `{ .. }` (task 11's own placeholder, since
-    /// nothing in this crate calls [`Writer::call`] yet): genuinely unread in production -
-    /// this task's own tests are what read it, `#[cfg_attr(not(test), ...)]` is what keeps
-    /// the lint honest about which compilation that is true in (the same idiom
-    /// `ClientEvent::Tree` already uses, one task earlier).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task 11 and the task following it are what read this; nothing in \
-            this crate does yet outside this module's own tests"
-        )
-    )]
+    /// `a-window-to-work-in` task 11 is the first real reader: its own reconciliation
+    /// cycle's `tab.show` call, matched in `window.rs`'s own `handle_show_reply`.
     CallReply {
         tag: CallTag,
         result: Result<Value, ApiError>,
@@ -95,14 +84,10 @@ pub enum ClientEvent {
     /// needs telling separately, via [`Writer::register_stream`], once the caller has acted
     /// on this event - this crate does not do that reactively, named in this task's own
     /// doc as a deliberate, not-yet-raced two-step.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task 11 is what reads this; nothing in this crate does yet outside \
-            this module's own tests"
-        )
-    )]
+    ///
+    /// `a-window-to-work-in` task 11 is the first real reader: its own reconciliation
+    /// cycle's run-time `pane.attach` calls, matched in `window.rs`'s own
+    /// `handle_pane_attach_reply`.
     Attached {
         tag: CallTag,
         result: Result<PaneAttached, ApiError>,
@@ -162,21 +147,12 @@ pub enum ClientEvent {
     /// Decoded here, acted on nowhere in this task, since a later task is what reads
     /// `setting.changed` for anything, same as every other variant here.
     ///
-    /// `window.rs`'s own `handle_client_event` matches this variant with `_` (task 11's
-    /// own placeholder, since this task carries no window.rs change of its own beyond
-    /// that one arm), so the carried `TreeEvent` is genuinely unread in production - this
-    /// task's own tests are what read it, `#[cfg_attr(not(test), ...)]` is what keeps the
-    /// lint honest about which compilation that is true in (the same idiom `crates/kernel/
-    /// src/cursor_blink_request.rs` used for the same reason, one task earlier in a
-    /// different intent).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task 11 is what reads this; nothing in this crate \
-            does yet outside this module's own tests"
-        )
-    )]
+    /// `a-window-to-work-in` task 11 is the first real reader: `window.rs`'s own
+    /// `handle_client_event`, which decides whether a decoded event qualifies this
+    /// attachment for a reconciliation cycle (`qualifies_for_reconciliation`) - the six
+    /// kinds task 11's own task.md names; every other variant here still reaches that
+    /// match arm and is still ignored there, the same posture this crate already has for
+    /// `setting.changed`, named above.
     Tree(TreeEvent),
     /// The connection ended - a clean EOF, a write that failed, this task's own writer
     /// queue filling up behind a peer that never reads (`Writer`'s own module doc), or a
@@ -382,15 +358,10 @@ enum WriterCommand {
     /// `disarm` check (`Writer::disarm`'s own doc) does not apply to it at all, unlike every
     /// command above.
     ///
-    /// None of these five variants is constructed anywhere in this crate outside its own
-    /// tests yet - `window.rs` calls none of [`Writer::call`]/`attach`/`detach`/
-    /// `register_stream`/`deregister_stream` today, task 11 and the task following it are
-    /// what will. `#[cfg_attr(not(test), ...)]` on each is what keeps the lint honest about
-    /// that, the same idiom `ClientEvent::Tree` already uses.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 11 is what constructs this")
-    )]
+    /// `a-window-to-work-in` task 11 is the first real constructor: `Writer::call`, called
+    /// from `window.rs`'s own reconciliation cycle for `tab.show`. `Detach`/`CloseStream`,
+    /// below, are still unconstructed outside this module's own tests - the task that
+    /// follows task 11 is what first calls `Writer::detach`/`deregister_stream`.
     Call {
         tag: CallTag,
         method: String,
@@ -400,10 +371,6 @@ enum WriterCommand {
     /// is this call's own target. Carries no `stream` either, for the opposite reason
     /// `Call` does not: the stream this attach will open does not exist yet, so there is
     /// nothing for `disarm` to have silenced in advance.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 11 is what constructs this")
-    )]
     Attach { tag: CallTag, pane_target: String },
     /// A `pane.detach` made after start-up (`a-window-to-work-in` task 29) - `pane_target`
     /// is this call's own target, `stream` is the attachment being detached. Unlike every
@@ -431,10 +398,6 @@ enum WriterCommand {
     /// reader's own side is open; never raced by it, since the writer only ever learns of a
     /// new stream this way; no frame is built or sent for this command, it is pure local
     /// bookkeeping.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 11 is what constructs this")
-    )]
     OpenStream(u32),
     /// The mirror of `OpenStream`: deregisters `stream` on the writer's own connection,
     /// sent once the window has seen, via [`ClientEvent::Detached`], that the detach
@@ -617,10 +580,7 @@ impl Writer {
     /// that answers it. `pane.attach`/`pane.detach` have their own methods, below, never
     /// this one - opening or closing a stream is not generic.
     ///
-    /// Called nowhere in this crate outside its own tests yet - task 11 is the first real
-    /// caller (`tab.show`). `#[cfg_attr(not(test), ...)]` keeps the lint honest about
-    /// that, the same idiom `ClientEvent::Tree` already uses.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 11 is what calls this"))]
+    /// Task 11 is the first real caller (`tab.show`, its own reconciliation cycle).
     pub(crate) fn call(&mut self, tag: CallTag, method: String, params: Map<String, Value>) {
         self.try_send(WriterCommand::Call {
             tag,
@@ -635,7 +595,9 @@ impl Writer {
     /// opens reactively, inside `drain`, the moment that reply is decoded - this call alone
     /// does not yet register anything on the *writer's* own connection; [`Writer::
     /// register_stream`] is the caller's own second step, once it has seen that event.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 11 is what calls this"))]
+    ///
+    /// Task 11 is the first real caller, for a leaf its own reconciliation cycle finds
+    /// missing from the panes it already has.
     pub(crate) fn attach(&mut self, tag: CallTag, pane_target: String) {
         self.try_send(WriterCommand::Attach { tag, pane_target });
     }
@@ -667,7 +629,9 @@ impl Writer {
     /// task 29) - the caller's own second step after seeing a successful
     /// [`ClientEvent::Attached`], never raced by it (the writer only ever learns of a new
     /// stream this way, and nothing sends to a pane the window does not yet know about).
-    #[cfg_attr(not(test), expect(dead_code, reason = "task 11 is what calls this"))]
+    ///
+    /// Task 11 is the first real caller, once its own reconciliation cycle sees a
+    /// successful [`ClientEvent::Attached`] for a pane it just attached.
     pub(crate) fn register_stream(&mut self, stream: u32) {
         self.try_send(WriterCommand::OpenStream(stream));
     }

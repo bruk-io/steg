@@ -4527,6 +4527,60 @@ mod selection_gesture_tests {
         assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
     }
 
+    /// What gpui makes of a left button let go with Ctrl held: a right button coming up, and
+    /// no trace of Ctrl.
+    fn release_with_ctrl(state: &mut AttachedState, column: u16, row: u16) -> GestureEffect {
+        release_in_pane(
+            state,
+            &MouseUpEvent {
+                button: MouseButton::Right,
+                position: at(column, row),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn letting_go_with_ctrl_held_finishes_the_selection() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        assert_eq!(release_with_ctrl(&mut state, 2, 0), REPAINT);
+        assert!(!state.pointer_capture.is_held());
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+
+        let mut rows: Vec<Row> = (FIRST..).take(ROWS).map(line).collect();
+        rows[0] = row("overwritten");
+        update(&mut state, screen(FIRST, rows, None));
+        assert!(state.selection.borrow().is_none(), "no drag keeps it alive");
+    }
+
+    #[test]
+    fn letting_go_with_ctrl_held_reports_the_button_that_was_pressed() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press(&mut state, 0, 0);
+        assert_eq!(
+            release_with_ctrl(&mut state, 5, 1).report.as_deref(),
+            Some(b"\x1b[<0;6;2m".as_slice())
+        );
+        assert!(!state.pointer_capture.is_held());
+    }
+
+    #[test]
+    fn a_move_with_no_button_down_ends_a_drag_whose_release_was_lost() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        drag(&mut state, 2, 0);
+        let hover = MouseMoveEvent {
+            position: at(9, 3),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(drag_in_pane(&mut state, &hover), NOTHING);
+        assert!(!state.pointer_capture.is_held());
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+    }
+
     /// Scrolls the view back by `rows`, as a wheel does.
     fn scroll_back(state: &AttachedState, rows: i64) {
         state
@@ -4558,6 +4612,58 @@ mod selection_gesture_tests {
             Some("row 98 end\nrow 99 end\nrow 10"),
             "from a held row into the live screen"
         );
+    }
+
+    /// A pane with room for 12 rows whose grid is still 5, as when a smaller client declared
+    /// the size last. Scrolled back by `rows`, it draws 12.
+    fn roomy_pane(mouse: Option<MouseMode>, rows: i64) -> AttachedState {
+        let mut state = pane(mouse);
+        state.last_bounds.set(Some(gpui::Bounds::new(
+            point(px(LEFT), px(TOP)),
+            gpui::size(px(20.0 * 8.0), px(12.0 * 16.0)),
+        )));
+        land_history(&mut state);
+        scroll_back(&state, rows);
+        state
+    }
+
+    #[test]
+    fn a_selection_reaches_every_row_drawn_even_below_the_grids_own_height() {
+        let mut state = roomy_pane(None, 15); // rows 85 to 96 are drawn
+        press(&mut state, 0, 8);
+        assert_eq!(drag(&mut state, 2, 9), REPAINT);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 93 end\nrow"));
+        release(&mut state, 5, 10);
+        assert_eq!(
+            text_to_copy(&state).as_deref(),
+            Some("row 93 end\nrow 94 end\nrow 95")
+        );
+    }
+
+    #[test]
+    fn a_reported_drag_stays_on_the_programs_own_grid() {
+        let mut state = roomy_pane(Some(reporting(MouseTracking::Button)), 15);
+        press(&mut state, 0, 0);
+        assert_eq!(
+            drag(&mut state, 5, 9).report.as_deref(),
+            Some(b"\x1b[<32;6;5M".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_view_that_shrinks_under_a_still_pointer_does_not_aim_past_the_last_row() {
+        let mut state = roomy_pane(None, 15);
+        press(&mut state, 0, 10); // row 95
+        let before = view_top(&state);
+        scroll_back(&state, -15); // back to the live screen: 5 rows are drawn
+        assert!(follow_view(&state, before));
+        let reached = text_to_copy(&state);
+        assert_eq!(
+            reached.as_deref().map(|text| text.lines().count()),
+            Some(10)
+        );
+        scrolled_to(&mut state, FIRST + 3);
+        assert_eq!(text_to_copy(&state), reached, "output never extends it");
     }
 
     #[test]

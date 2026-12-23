@@ -1852,6 +1852,29 @@ mod tests {
     }
 
     #[test]
+    fn an_anchor_pulled_into_the_live_screen_follows_it_from_then_on() {
+        let mut scrollback = seeded(5); // the live screen starts at 1005
+        scrollback.scroll_by(2, row_id(0, 1005), row_id(0, 0));
+        assert_eq!(scrollback.anchor_row(), Some(row_id(0, 1003)));
+
+        // The pane is made taller, and the row the view started at is live again.
+        scrollback.observe_screen(row_id(0, 1003), row_id(0, 0), false);
+        assert_eq!(scrollback.anchor_row(), None);
+        // Later output must not take the view back to it.
+        scrollback.observe_screen(row_id(0, 1010), row_id(0, 0), false);
+        assert_eq!(scrollback.anchor_row(), None);
+        assert!(!scrollback.is_scrolled(row_id(0, 1010), 24));
+    }
+
+    #[test]
+    fn an_anchor_still_above_a_taller_live_screen_stays_where_it_is() {
+        let mut scrollback = seeded(5);
+        scrollback.scroll_by(4, row_id(0, 1005), row_id(0, 0));
+        scrollback.observe_screen(row_id(0, 1003), row_id(0, 0), false);
+        assert_eq!(scrollback.anchor_row(), Some(row_id(0, 1001)));
+    }
+
+    #[test]
     fn rows_to_draw_while_following_live_is_exactly_the_live_rows_unchanged() {
         let scrollback = seeded(5);
         let live = live_rows(24);

@@ -265,8 +265,8 @@ enum Phase {
 /// second qualifying event starts a cycle or only sets `reconciliation_pending`) is a free
 /// function beside this one, window-less-testable on its own
 /// (`qualifies_for_reconciliation`, `decide_new_leaves_to_attach`, `decide_fresh_layout_
-/// removals`, `on_qualifying_event`) - `handle_client_event`'s own arms are the only
-/// code that ever constructs or matches this enum for real.
+/// removals`, `on_qualifying_event`) - `Phase`'s own methods are the only code that ever
+/// constructs or matches this enum for real.
 enum Reconciliation {
     Idle,
     /// `tab.show` sent, for this attachment's own tab; its own reply not back yet.
@@ -1352,45 +1352,14 @@ impl AppWindow {
                 cx.notify();
                 true
             }
-            // Folds the reply into `Scrollback` (success or refusal either way clears
-            // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
-            // repaints. A landed, successful reply is one of round 2's own re-drive
-            // events (item 2): if the wanted anchor still needs more, the next request
-            // goes out at once, rather than waiting for a further scroll. A refusal is
-            // not re-driven here - `fail_fetch` leaves nothing about this struct's state
-            // changed, so an immediate re-drive would recompute and reissue the identical
-            // request on every refusal, forever; the next scroll or screen update already
-            // re-drives it once something has actually changed.
-            // `a-window-to-work-in` task 11: the one trigger for a reconciliation cycle.
-            // `qualifies_for_reconciliation` decides whether this event is one of the six
-            // task.md names; `on_qualifying_event` decides whether to start a cycle now or
-            // only queue one (the "one reconciliation at a time" rule) - both pure, both
-            // tested with no socket. Never notifies on its own: nothing drawn changes
-            // until a cycle actually completes (`commit_reconciliation`), the same
-            // posture every `Writer::call`-only step below shares.
             ClientEvent::Tree(event) => {
-                if let Phase::Attached(attachment) = &mut self.phase
-                    && qualifies_for_reconciliation(&event, attachment.tab_id)
-                    && on_qualifying_event(
-                        &attachment.reconciliation,
-                        &mut attachment.reconciliation_pending,
-                    )
-                {
-                    self.begin_reconciliation_cycle();
-                }
+                self.phase.handle_tree_event(&event);
                 false
             }
-            // `tab.show`'s own reply (`a-window-to-work-in` task 11) or a click's own
-            // `pane.focus` reply (task 06) - both travel the one general call path task 29
-            // built, told apart only by which `CallTag` each is waiting on, never by a
-            // second kind of event. Each of the two handlers
-            // checks its own tag first and returns at once if this reply is not its own
-            // (at most one of them ever does anything with a given `tag` - this crate
-            // mints every tag itself, from the one counter `Attachment::next_call_tag`
-            // is, so two outstanding calls are never given the same one).
             ClientEvent::CallReply { tag, result } => {
-                self.handle_focus_reply(tag, &result, cx);
-                self.handle_show_reply(tag, result, cx);
+                if self.phase.handle_call_reply(tag, result) {
+                    cx.notify();
+                }
                 false
             }
             // A run-time `pane.attach`'s own reply - a reconciliation cycle's own second
@@ -1398,7 +1367,12 @@ impl AppWindow {
             // (`a-window-to-work-in` task 11). `handle_pane_attach_reply` is the only
             // code that ever reads `Reconciliation::AwaitingAttaches`.
             ClientEvent::Attached { tag, result } => {
-                self.handle_pane_attach_reply(tag, result, cx);
+                if self
+                    .phase
+                    .handle_pane_attach_reply(tag, result, &self.clock)
+                {
+                    cx.notify();
+                }
                 false
             }
             // Task 29's own groundwork, still true after task 11: nothing in this file
@@ -1413,6 +1387,15 @@ impl AppWindow {
             // only, the same shape and the same reason `ClientEvent::Tree` had one task
             // ago - do not write a handler for an event nothing in this file produces.
             ClientEvent::Detached { .. } => false,
+            // Folds the reply into `Scrollback` (success or refusal either way clears
+            // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
+            // repaints. A landed, successful reply is one of round 2's own re-drive
+            // events (item 2): if the wanted anchor still needs more, the next request
+            // goes out at once, rather than waiting for a further scroll. A refusal is
+            // not re-driven here - `fail_fetch` leaves nothing about this struct's state
+            // changed, so an immediate re-drive would recompute and reissue the identical
+            // request on every refusal, forever; the next scroll or screen update already
+            // re-drives it once something has actually changed.
             ClientEvent::Page { stream, result } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
@@ -1435,14 +1418,46 @@ impl AppWindow {
             }
         }
     }
+}
+
+/// Following the server's tree: here, like input, so a test drives it without a window. Each
+/// method that can change what is drawn returns whether to repaint.
+impl Phase {
+    /// The one trigger for a reconciliation cycle (`a-window-to-work-in` task 11).
+    /// `qualifies_for_reconciliation` decides whether this event is one of the six task.md
+    /// names; `on_qualifying_event` whether to start a cycle now or only queue one (the "one
+    /// reconciliation at a time" rule). Nothing drawn changes until a cycle completes.
+    fn handle_tree_event(&mut self, event: &steg_sdk::TreeEvent) {
+        if let Self::Attached(attachment) = self
+            && qualifies_for_reconciliation(event, attachment.tab_id)
+            && on_qualifying_event(
+                &attachment.reconciliation,
+                &mut attachment.reconciliation_pending,
+            )
+        {
+            self.begin_reconciliation_cycle();
+        }
+    }
+
+    /// The answer to a `pane.focus` (task 06) or a cycle's `tab.show` (task 11), told apart
+    /// only by the `CallTag` each waits on: every tag comes from the one counter
+    /// `Attachment::next_call_tag`, so at most one handler takes any reply.
+    fn handle_call_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let focus_answered = self.handle_focus_reply(tag, &result);
+        self.handle_show_reply(tag, result) || focus_answered
+    }
 
     /// Starts a reconciliation cycle (`a-window-to-work-in` task 11): mints this
     /// attachment's own next [`CallTag`] and sends `tab.show` for its own tab, moving
-    /// `reconciliation` to `AwaitingShow`. The only caller is `handle_client_event`'s own
-    /// `Tree` arm, and only once `on_qualifying_event` has already said this attachment is
+    /// `reconciliation` to `AwaitingShow`. Called for a new event only by
+    /// `handle_tree_event`, and only once `on_qualifying_event` has already said this attachment is
     /// `Idle` - never called while a cycle is already in flight.
     fn begin_reconciliation_cycle(&mut self) {
-        let Phase::Attached(attachment) = &mut self.phase else {
+        let Self::Attached(attachment) = self else {
             return;
         };
         let tag = attachment.next_call_tag.get();
@@ -1471,16 +1486,15 @@ impl AppWindow {
         &mut self,
         tag: CallTag,
         result: Result<Value, steg_sdk::ApiError>,
-        cx: &mut Context<Self>,
-    ) {
-        let Phase::Attached(attachment) = &mut self.phase else {
-            return;
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
         };
         let Reconciliation::AwaitingShow { tag: awaiting } = attachment.reconciliation else {
-            return;
+            return false;
         };
         if awaiting != tag {
-            return;
+            return false;
         }
         let fresh = result
             .ok()
@@ -1488,15 +1502,15 @@ impl AppWindow {
         let Some(fresh) = fresh else {
             attachment.reconciliation = Reconciliation::Idle;
             self.maybe_start_pending_cycle();
-            return;
+            return false;
         };
         let fresh_leaves = fresh.layout.leaves();
         let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh_leaves);
         if new_leaves.is_empty() {
             attachment.reconciliation = Reconciliation::Idle;
-            self.commit_reconciliation(fresh, cx);
+            let repaint = self.commit_reconciliation(fresh);
             self.maybe_start_pending_cycle();
-            return;
+            return repaint;
         }
         let mut outstanding = HashMap::new();
         for pane_id in new_leaves {
@@ -1511,6 +1525,7 @@ impl AppWindow {
             outstanding,
             any_refused: false,
         };
+        false
     }
 
     /// A `pane.focus` reply, for a click or a key - ignored if it does not answer the outstanding
@@ -1521,10 +1536,9 @@ impl AppWindow {
         &mut self,
         tag: CallTag,
         result: &Result<Value, steg_sdk::ApiError>,
-        cx: &mut Context<Self>,
-    ) {
-        let Phase::Attached(attachment) = &mut self.phase else {
-            return;
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
         };
         let Some(current) = resolve_focus_reply(
             attachment.unanswered_focus_request,
@@ -1532,14 +1546,14 @@ impl AppWindow {
             tag,
             result.is_ok(),
         ) else {
-            return;
+            return false;
         };
         attachment.unanswered_focus_request = None;
         // The clicked pane can have been removed while the request was out.
         if attachment.panes.contains_key(&current) {
             attachment.current_pane = current;
         }
-        cx.notify();
+        true
     }
 
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
@@ -1570,10 +1584,10 @@ impl AppWindow {
         &mut self,
         tag: CallTag,
         result: Result<steg_sdk::PaneAttached, steg_sdk::ApiError>,
-        cx: &mut Context<Self>,
-    ) {
-        let Phase::Attached(attachment) = &mut self.phase else {
-            return;
+        clock: &Rc<dyn Clock>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
         };
         let Reconciliation::AwaitingAttaches {
             outstanding,
@@ -1581,10 +1595,10 @@ impl AppWindow {
             ..
         } = &mut attachment.reconciliation
         else {
-            return;
+            return false;
         };
         let Some((pane_id, pane_target)) = outstanding.remove(&tag) else {
-            return;
+            return false;
         };
         if result.is_err() {
             *any_refused = true;
@@ -1604,7 +1618,7 @@ impl AppWindow {
                 .clone();
             let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
             let row_cache = terminal_element::row_cache();
-            let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(&self.clock));
+            let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(clock));
             let mut scrollback = Scrollback::new();
             {
                 let model_ref = model.borrow();
@@ -1645,7 +1659,7 @@ impl AppWindow {
             Reconciliation::AwaitingAttaches { outstanding, .. } if outstanding.is_empty()
         );
         if !done {
-            return;
+            return false;
         }
         let Reconciliation::AwaitingAttaches {
             fresh, any_refused, ..
@@ -1671,10 +1685,12 @@ impl AppWindow {
             } else {
                 self.maybe_start_pending_cycle();
             }
+            false
         } else {
             attachment.consecutive_uncommitted_cycles = 0;
-            self.commit_reconciliation(fresh, cx);
+            let repaint = self.commit_reconciliation(fresh);
             self.maybe_start_pending_cycle();
+            repaint
         }
     }
 
@@ -1692,11 +1708,11 @@ impl AppWindow {
     /// (true by construction now that this only runs when every leaf attached, but kept as
     /// a guard rather than assumed - the same discipline that found the bug this doc now
     /// describes) - and redeclares every touched pane's own size, in task 04's own order
-    /// (`declare_sizes_for_layout`). The one place this cycle notifies the window: nothing
-    /// drawn changes before this, whatever took to get here.
-    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord, cx: &mut Context<Self>) {
-        let Phase::Attached(attachment) = &mut self.phase else {
-            return;
+    /// (`declare_sizes_for_layout`). The one place this cycle asks for a repaint:
+    /// nothing drawn changes before this, whatever took to get here.
+    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
         };
         // `a-window-to-work-in` task 06, R1's own full rule: a reconciliation that commits
         // discards the unanswered-focus-request belief unconditionally, before it even
@@ -1737,7 +1753,7 @@ impl AppWindow {
             &attachment.declared_tab_size,
             current_pane,
         );
-        cx.notify();
+        true
     }
 
     /// The other half of task.md's own "one reconciliation at a time" rule
@@ -1746,14 +1762,16 @@ impl AppWindow {
     /// was queued behind it, never more than one regardless of how many qualifying events
     /// actually arrived while this one ran.
     fn maybe_start_pending_cycle(&mut self) {
-        let Phase::Attached(attachment) = &mut self.phase else {
+        let Self::Attached(attachment) = self else {
             return;
         };
         if take_pending_cycle(&mut attachment.reconciliation_pending) {
             self.begin_reconciliation_cycle();
         }
     }
+}
 
+impl AppWindow {
     /// The pane-wide sequence number ([`steg_sdk::ScreenUpdate`]'s own `seq`) of the last
     /// update this window's own model has actually applied - `None` before this window has
     /// attached to anything, `Some(0)` from the moment it attaches until its first real

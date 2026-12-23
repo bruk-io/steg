@@ -30,7 +30,7 @@ use crate::keys;
 use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
-use crate::mouse::{self, Decision, Gesture, PointerCapture};
+use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
 use crate::scrollback::Scrollback;
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
@@ -195,6 +195,21 @@ struct Attachment {
     /// moment a cycle actually commits; checked against [`MAX_CONSECUTIVE_UNCOMMITTED_
     /// CYCLES`] before each immediate retry.
     consecutive_uncommitted_cycles: u8,
+    /// R1's own one exception (`a-window-to-work-in` task 06): `Some((tag, pane_id))` for
+    /// the span between a focusing click's own `pane.focus` (tagged `tag`, through the
+    /// general call path task 29 built) and that request's own reply - during which
+    /// `current_pane_for_display` reads `pane_id` here instead of `Attachment::
+    /// current_pane`, since the latest fetched tree is, for exactly that span, known to be
+    /// stale (the click that will change it has already gone out but not yet been
+    /// answered). Cleared the instant that reply arrives, `Ok` or `Err` alike
+    /// (`handle_focus_reply`), or the instant a reconciliation cycle commits for any other
+    /// reason at all (`commit_reconciliation`, cleared unconditionally at its own top,
+    /// before it decides whether to move `current_pane`) - never outlives the one gap it
+    /// exists to close (R1's own words). On `Attachment`, not a new `AppWindow` field
+    /// (task.md's own word, departed from here): `current_pane_for_display` already takes
+    /// `&Attachment`, and this field's own lifetime - one connection's belief about that
+    /// connection's own tree - is `Attachment`'s, not the window's.
+    unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
 }
 
 /// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
@@ -576,17 +591,48 @@ fn panes_in_layout_order<'a, V>(
 }
 
 /// Which pane is current, for painting (`a-window-to-work-in` task 05, R6's own
-/// provisional form, R1's spec text: "with no third source") - reads `Attachment::
-/// current_pane` directly, as it stood at the last attach or reconciliation.
+/// provisional form; task 06's own upgrade, R1's full rule, in place, per this
+/// function's own doc below - never a second helper): the app's own unanswered focus
+/// request (`Attachment::unanswered_focus_request`) when one is outstanding, since the
+/// latest fetched tree is, for exactly that span, known to be stale; `Attachment::
+/// current_pane` otherwise, as it stood at the last attach or reconciliation - no third
+/// source (R1's own spec text, quoted verbatim in that requirement's own name).
 ///
-/// **The one place to change**, not a second helper to add beside it: once `event.watch`
-/// is decoded (task 10, building now) and this window keeps a live `TabTree`/the app's own
-/// unanswered focus request (task 11), R1's full rule - that field first, this one
-/// otherwise - lands by changing this function's own input type and body, never by adding
-/// a second "which pane is current" source elsewhere; every caller already goes through
-/// this one function.
+/// **The one place to change**, not a second helper to add beside it - every caller
+/// already goes through this one function. The decision itself is `resolve_current_pane`,
+/// below, a thin extraction for testability alone (`Attachment` cannot be built in any
+/// test - `Task<()>`/`Subscription`, `crates/app/CLAUDE.md`'s own rule) - never a second,
+/// competing "which pane is current" source: this is the only caller of it.
 fn current_pane_for_display(attachment: &Attachment) -> steg_sdk::PaneId {
-    attachment.current_pane
+    resolve_current_pane(attachment.unanswered_focus_request, attachment.current_pane)
+}
+
+/// R1's own full rule, decided here: `unanswered_focus_request`'s own pane id when it is
+/// `Some` (task.md's own words: "which pane is current is read from this field instead,
+/// exactly R1's own text"), `current_pane` otherwise. `tag` plays no part in which pane is
+/// current, only in matching the eventual reply (`handle_focus_reply`) - ignored here.
+fn resolve_current_pane(
+    unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    current_pane: steg_sdk::PaneId,
+) -> steg_sdk::PaneId {
+    unanswered_focus_request.map_or(current_pane, |(_, pane_id)| pane_id)
+}
+
+/// `handle_focus_reply`'s own decision, extracted the same way and for the same reason
+/// `resolve_current_pane` is: `unanswered_focus_request` cleared to `None` if `tag` is the
+/// one it is waiting on, unchanged otherwise (not this call's own reply, or already
+/// cleared some other way). Takes no `Result` at all - the coordinator's own holding point
+/// ("the reply clears the field; a refusal clears it too") is true *because* this
+/// decision never looks at which one arrived, never because it inspects both and answers
+/// the same either way.
+fn resolve_focus_reply(
+    unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    tag: CallTag,
+) -> Option<(CallTag, steg_sdk::PaneId)> {
+    match unanswered_focus_request {
+        Some((awaiting, _)) if awaiting == tag => None,
+        other => other,
+    }
 }
 
 /// Whether `pane_id` is the one `current_pane_for_display` names (`a-window-to-work-in`
@@ -933,6 +979,7 @@ impl AppWindow {
             reconciliation_pending: false,
             next_call_tag: Cell::new(0),
             consecutive_uncommitted_cycles: 0,
+            unanswered_focus_request: None,
         }));
         cx.notify();
     }
@@ -1095,11 +1142,17 @@ impl AppWindow {
                 }
                 false
             }
-            // `tab.show`'s own reply - the first step of a reconciliation cycle
-            // (`a-window-to-work-in` task 11). `handle_show_reply` is the only code that
-            // ever reads `Reconciliation::AwaitingShow`.
+            // `tab.show`'s own reply (`a-window-to-work-in` task 11) or a click's own
+            // `pane.focus` reply (task 06) - both travel the one general call path task 29
+            // built, told apart only by which `CallTag` each is waiting on, never by a
+            // second kind of event. `result` is cloned once: each of the two handlers
+            // checks its own tag first and returns at once if this reply is not its own
+            // (at most one of them ever does anything with a given `tag` - this crate
+            // mints every tag itself, from the one counter `Attachment::next_call_tag`
+            // is, so two outstanding calls are never given the same one).
             ClientEvent::CallReply { tag, result } => {
-                self.handle_show_reply(tag, result, cx);
+                self.handle_show_reply(tag, result.clone(), cx);
+                self.handle_focus_reply(tag, result, cx);
                 false
             }
             // A run-time `pane.attach`'s own reply - a reconciliation cycle's own second
@@ -1221,6 +1274,38 @@ impl AppWindow {
             outstanding,
             any_refused: false,
         };
+    }
+
+    /// A click's own `pane.focus` reply (`a-window-to-work-in` task 06, R1's own one
+    /// exception) - ignored outright if `tag` does not match `Attachment::unanswered_
+    /// focus_request`'s own (not this click's own call, or a stale reply: the field
+    /// already cleared some other way - `commit_reconciliation`'s own unconditional clear,
+    /// or an earlier reply for the same tag already handled once). `Ok` and `Err` are
+    /// treated exactly alike: a refusal clears the field the same way a success does
+    /// (coordinator's own holding point: "a refusal clears it too and the window falls
+    /// back to the server's truth") - this method's whole job is closing the one gap the
+    /// field exists for, never deciding what the refusal *means* (nothing here retries or
+    /// reports it; the next reconciliation cycle, triggered by whatever `pane.focused`
+    /// event a *successful* `pane.focus` made elsewhere would still cause, is what the
+    /// server's own truth catches up through, the same path every other change does).
+    fn handle_focus_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<Value, steg_sdk::ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = result;
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        let next = resolve_focus_reply(attachment.unanswered_focus_request, tag);
+        if next == attachment.unanswered_focus_request {
+            // Either nothing was outstanding, or this reply answers some other, already-
+            // resolved tag - no change, so no repaint to trigger either.
+            return;
+        }
+        attachment.unanswered_focus_request = next;
+        cx.notify();
     }
 
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
@@ -1378,6 +1463,13 @@ impl AppWindow {
         let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
+        // `a-window-to-work-in` task 06, R1's own full rule: a reconciliation that commits
+        // discards the unanswered-focus-request belief unconditionally, before it even
+        // decides whether to move `current_pane` below - a commit that *declines* to move
+        // it (the guard just below failing) must still drop a stale belief, or the field
+        // would outlive the one gap it exists to close in exactly the case nothing else
+        // here would catch.
+        attachment.unanswered_focus_request = None;
         let fresh_leaves = fresh.layout.leaves();
         let (remove_now, mark_layout_gone) = decide_fresh_layout_removals(
             &attachment.panes,
@@ -1764,66 +1856,137 @@ impl AppWindow {
     /// not fixed - gpui gives no way to capture a *different* element's hitbox than the
     /// one inserted in the same prepaint, so there was no correct id for this call to
     /// capture with).
+    /// `a-window-to-work-in` task 06's own rewrite (R7): hit-tests `event.position`
+    /// against *every* pane's own rectangle (`layout::pane_rectangles`, recomputed fresh
+    /// against `Attachment::layout`/`content` - never `AttachedState::last_bounds`, which
+    /// is the *content-padded* rectangle `terminal_element`'s own canvas closure stores,
+    /// not the gap-separated outer one R7 means by "a pane's own rectangle"; composing the
+    /// gap at the window's own edge and every split boundary is `pane_rectangles`'s own
+    /// job already, confirmed directly: a point in the gap or the window's own padding
+    /// falls inside no rectangle, so `pane_at_point` answering `None` there needs nothing
+    /// further from this method). `mouse::mouse_down_outcome` then decides, against
+    /// `current_pane_for_display`'s own belief (never `Attachment::current_pane` raw, so a
+    /// second click on a pane whose own `pane.focus` is still outstanding is itself
+    /// ordinary): a hit on a different pane sends `pane.focus` through the general call
+    /// path (task 29) and is swallowed entirely - no mouse report, no selection, no
+    /// `pointer_capture` press, for either pane - task.md's own "two distinct results of
+    /// one call, never both for one mouse-down"; a hit on the already-current pane is
+    /// exactly today's own handling, unchanged, now keyed to that pane's own state instead
+    /// of `current_pane_and_writer_mut`'s own stale-during-the-gap resolution. A hit on a
+    /// pane that has already ended changes nothing either way - never expected to be
+    /// clicked, but never assumed away.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
+        let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
-        if state.ended.is_some() {
+        let content = attachment.content.get();
+        let rects = layout::pane_rectangles(&attachment.layout, content);
+        let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
+            return;
+        };
+        if attachment
+            .panes
+            .get(&hit)
+            .is_none_or(|state| state.ended.is_some())
+        {
             return;
         }
-        let Some(bounds) = state.last_bounds.get() else {
-            return;
-        };
-        let Some(cell) = metrics::cell_at_point(
-            event.position,
-            bounds,
-            state.metrics.cell_width,
-            state.metrics.line_height,
-        ) else {
-            return;
-        };
+        let current = current_pane_for_display(attachment);
         window.focus(&self.focus_handle, cx);
+        cx.stop_propagation();
+        // The real outcome, decided once and matched on below - `mouse_down_report_bytes`
+        // is called with this same value for *both* arms, so a `Focus` outcome's own
+        // "never reports" (task.md's own "two distinct results of one call, never both")
+        // is this handler's own live behaviour, not a claim about a function production
+        // calls only with an `Ordinary` literal built fresh for the call (which would
+        // leave the `Focus(_) => None` arm unreachable here, and the property unproven).
+        let outcome = mouse::mouse_down_outcome(hit, current);
+
+        let Attachment {
+            panes,
+            writer,
+            next_call_tag,
+            unanswered_focus_request,
+            ..
+        } = &mut **attachment;
+        let state = panes
+            .get_mut(&hit)
+            .expect("every leaf of the committed layout has a panes entry");
         let mode = state.model.borrow().mouse();
         let alternate_screen = state.model.borrow().alternate_screen();
-        let decision = mouse::decide(
-            Gesture::Button,
-            mode,
-            alternate_screen,
-            event.modifiers.shift,
-        );
-        let reported = if matches!(decision, Decision::Report) {
-            mode
-        } else {
-            None
-        };
-        if let Some(button) = mouse_button_for_gpui(event.button) {
-            state.pointer_capture.press(button, cell, reported);
+        // `None` when the clicked pane has never painted (no `last_bounds` yet) or the
+        // point lands outside its content area - feeds only the report path below, never
+        // gates the `Focus` arm's own `pane.focus` send: a pane with no bounds yet can
+        // still be focused, so this must never `return` the whole handler on a missing
+        // cell the way the pre-task-06 `Ordinary`-only body did.
+        let cell = state.last_bounds.get().and_then(|bounds| {
+            metrics::cell_at_point(
+                event.position,
+                bounds,
+                state.metrics.cell_width,
+                state.metrics.line_height,
+            )
+        });
+
+        if let Some(cell) = cell
+            && let Some(bytes) = mouse_down_report_bytes(
+                outcome,
+                mode,
+                alternate_screen,
+                event.button,
+                event.modifiers,
+                cell,
+            )
+        {
+            writer.send_input(state.stream, bytes);
         }
-        cx.stop_propagation();
-        match decision {
-            Decision::Report => {
-                if let Some(mode) = mode
-                    && let Some(bytes) = mouse_report_bytes_for_cell(
-                        mouse::Action::Press,
-                        event.button,
-                        event.modifiers,
-                        cell,
-                        mode,
-                    )
-                {
-                    writer.send_input(state.stream, bytes);
-                }
+
+        match outcome {
+            MouseDownOutcome::Focus(pane_id) => {
+                let pane_target = state.pane_target.clone();
+                let tag = next_call_tag.get();
+                next_call_tag.set(tag + 1);
+                let mut params = Map::new();
+                params.insert("target".to_owned(), Value::String(pane_target));
+                writer.call(tag, "pane.focus".to_owned(), params);
+                *unanswered_focus_request = Some((tag, pane_id));
+                // R1's own text: the belief is set "synchronously inside the same click
+                // handler" - the fill mark (R6) must move this same frame, not wait for
+                // the reply.
+                cx.notify();
             }
-            Decision::Select => handle_select_gesture(),
-            Decision::Scroll | Decision::ArrowKeys => {
-                // `mouse::decide` never returns these for `Gesture::Button` (mouse.rs's
-                // own doc) - kept only because `wildcard_enum_match_arm` forbids a `_`
-                // arm on this shared enum.
+            MouseDownOutcome::Ordinary(_) => {
+                let Some(cell) = cell else {
+                    return;
+                };
+                let decision = mouse::decide(
+                    Gesture::Button,
+                    mode,
+                    alternate_screen,
+                    event.modifiers.shift,
+                );
+                let reported = if matches!(decision, Decision::Report) {
+                    mode
+                } else {
+                    None
+                };
+                if let Some(button) = mouse_button_for_gpui(event.button) {
+                    state.pointer_capture.press(button, cell, reported);
+                }
+                match decision {
+                    Decision::Report => {}
+                    Decision::Select => handle_select_gesture(),
+                    Decision::Scroll | Decision::ArrowKeys => {
+                        // `mouse::decide` never returns these for `Gesture::Button`
+                        // (mouse.rs's own doc) - kept only because
+                        // `wildcard_enum_match_arm` forbids a `_` arm on this shared enum.
+                    }
+                }
             }
         }
     }
@@ -2172,6 +2335,36 @@ fn wheel_report(
         bytes.extend_from_slice(&one);
     }
     (Some(bytes), remainder)
+}
+
+/// `on_mouse_down`'s own report-building decision, pulled out pure (`a-window-to-work-in`
+/// task 06, R7's own "never both" property, task.md's own words: "the hit-test's own
+/// `Focus` outcome and an ordinary `MouseEvent` outcome must be two distinct results of
+/// one call, never both for one mouse-down") - a `Focus` outcome answers `None`
+/// structurally, never even consulting `mode`, so no mouse mode a clicked pane's own
+/// program happens to have on can make a focusing click report anything; an `Ordinary`
+/// outcome defers entirely to `mouse::decide`/`mouse_report_bytes_for_cell`, exactly the
+/// computation `on_mouse_down` already made inline before this task.
+fn mouse_down_report_bytes(
+    outcome: MouseDownOutcome,
+    mode: Option<steg_sdk::MouseMode>,
+    alternate_screen: bool,
+    button: gpui::MouseButton,
+    modifiers: Modifiers,
+    cell: (u16, u16),
+) -> Option<Vec<u8>> {
+    match outcome {
+        MouseDownOutcome::Focus(_) => None,
+        MouseDownOutcome::Ordinary(_) => {
+            let decision = mouse::decide(Gesture::Button, mode, alternate_screen, modifiers.shift);
+            if !matches!(decision, Decision::Report) {
+                return None;
+            }
+            mode.and_then(|mode| {
+                mouse_report_bytes_for_cell(mouse::Action::Press, button, modifiers, cell, mode)
+            })
+        }
+    }
 }
 
 /// `on_mouse_down`'s own `gpui::MouseButton` -> `mouse::Button` mapping, R5's event half:
@@ -4226,6 +4419,144 @@ mod retry_bound_tests {
 }
 
 #[cfg(test)]
+mod focus_request_tests {
+    use steg_sdk::PaneId;
+
+    use super::{resolve_current_pane, resolve_focus_reply};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// R1's own full rule (`a-window-to-work-in` task 06): the belief wins over
+    /// `current_pane` whenever one is outstanding - no third source, task.md's own words.
+    #[test]
+    fn the_belief_wins_when_outstanding() {
+        assert_eq!(resolve_current_pane(Some((1, pane(2))), pane(1)), pane(2));
+    }
+
+    /// With nothing outstanding, `current_pane` stands - the ordinary case, true for
+    /// every change made by the CLI, by another window, or by a key (R1's own text).
+    #[test]
+    fn current_pane_stands_with_nothing_outstanding() {
+        assert_eq!(resolve_current_pane(None, pane(1)), pane(1));
+    }
+
+    /// A reply naming the outstanding tag clears the belief - the coordinator's own
+    /// holding point: "the reply clears the field." This same input shape is also what a
+    /// *refusal's* own tag match looks like (`handle_focus_reply`'s own doc: the decision
+    /// never inspects `Ok`/`Err` at all) - "a refusal clears it too" is this same case,
+    /// not a second one to test separately.
+    #[test]
+    fn a_reply_matching_the_outstanding_tag_clears_the_belief() {
+        assert_eq!(resolve_focus_reply(Some((7, pane(2))), 7), None);
+    }
+
+    /// A reply for some other tag - not this click's own outstanding request - changes
+    /// nothing: never the stale-reply confusion a wrong tag match would risk.
+    #[test]
+    fn a_reply_for_a_different_tag_leaves_the_belief_untouched() {
+        assert_eq!(
+            resolve_focus_reply(Some((7, pane(2))), 8),
+            Some((7, pane(2)))
+        );
+    }
+
+    /// Nothing outstanding at all - any reply, however tagged, changes nothing.
+    #[test]
+    fn a_reply_with_nothing_outstanding_changes_nothing() {
+        assert_eq!(resolve_focus_reply(None, 7), None);
+    }
+}
+
+#[cfg(test)]
+mod mouse_down_report_bytes_tests {
+    use gpui::{Modifiers, MouseButton};
+    use steg_sdk::{MouseFormat, MouseMode, MouseTracking, PaneId};
+
+    use super::{MouseDownOutcome, mouse_down_report_bytes};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn reporting_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Normal,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    fn no_shift() -> Modifiers {
+        Modifiers::default()
+    }
+
+    /// task.md's own "Done when": a `Focus` outcome never produces mouse-report bytes,
+    /// even when the clicked pane's own program has mouse reporting on - the property
+    /// this function exists to make structurally true, not merely true by coincidence of
+    /// what the test happened to pass in.
+    #[test]
+    fn a_focus_outcome_never_reports_even_with_mouse_reporting_on() {
+        assert_eq!(
+            mouse_down_report_bytes(
+                MouseDownOutcome::Focus(pane(2)),
+                Some(reporting_mode()),
+                false,
+                MouseButton::Left,
+                no_shift(),
+                (3, 4),
+            ),
+            None
+        );
+    }
+
+    /// The negative control task.md's own "Done when" names: with the `Focus`/
+    /// `MouseEvent` distinction removed (every outcome treated as `Ordinary`), the
+    /// clicked pane's own mouse-report bytes appear for the same, otherwise-identical
+    /// input that the test above proves answers `None` - run and posted on this task's
+    /// pull request, not reproduced here (a real negative control changes the code under
+    /// test, which a unit test cannot do to itself).
+    #[test]
+    fn an_ordinary_outcome_with_mouse_reporting_on_does_report() {
+        assert!(
+            mouse_down_report_bytes(
+                MouseDownOutcome::Ordinary(pane(1)),
+                Some(reporting_mode()),
+                false,
+                MouseButton::Left,
+                no_shift(),
+                (3, 4),
+            )
+            .is_some(),
+            "an ordinary click on a pane with mouse reporting on must still report, \
+             proving the test above is actually distinguishing the two outcomes"
+        );
+    }
+
+    /// With no mouse mode at all, neither outcome ever reports - nothing to distinguish
+    /// either way, so this is not where the "never both" property could be hiding.
+    #[test]
+    fn neither_outcome_reports_with_no_mouse_mode() {
+        for outcome in [
+            MouseDownOutcome::Focus(pane(2)),
+            MouseDownOutcome::Ordinary(pane(1)),
+        ] {
+            assert_eq!(
+                mouse_down_report_bytes(
+                    outcome,
+                    None,
+                    false,
+                    MouseButton::Left,
+                    no_shift(),
+                    (3, 4)
+                ),
+                None
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod declare_sizes_for_layout_tests {
     use std::cell::{Cell, RefCell};
     use std::io::Read;
@@ -4486,16 +4817,18 @@ mod reconciliation_cycle_tests {
 
     use super::{
         AttachedState, decide_fresh_layout_removals, decide_new_leaves_to_attach,
-        declare_sizes_for_layout,
+        declare_sizes_for_layout, resolve_current_pane, resolve_focus_reply,
     };
     use crate::client::{self, CallTag, Client, ClientEvent, Writer};
     use crate::clock::SystemClock;
+    use crate::layout;
     use crate::metrics::CellMetrics;
     use crate::model::Model;
-    use crate::mouse::PointerCapture;
+    use crate::mouse::{self, MouseDownOutcome, PointerCapture};
     use crate::scrollback::Scrollback;
     use crate::size::{self, GridSize};
     use crate::terminal_element;
+    use steg_sdk::{ApiError, ErrorCode};
 
     const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -4714,6 +5047,7 @@ mod reconciliation_cycle_tests {
         current_pane: &mut PaneId,
         declared_tab_size: &Cell<GridSize>,
         consecutive_uncommitted_cycles: &mut u8,
+        unanswered_focus_request: &mut Option<(CallTag, PaneId)>,
         fresh: TabRecord,
         mut attach_results: HashMap<PaneId, Result<PaneAttached, steg_sdk::ApiError>>,
     ) -> bool {
@@ -4806,6 +5140,10 @@ mod reconciliation_cycle_tests {
             false
         } else {
             *consecutive_uncommitted_cycles = 0;
+            // `commit_reconciliation`'s own unconditional clear, mirrored here - task 06's
+            // own R1 rule: a reconciliation that commits discards a stale focus-request
+            // belief first, whatever else it goes on to decide.
+            *unanswered_focus_request = None;
             let (remove_now, mark_layout_gone) =
                 decide_fresh_layout_removals(panes, &fresh_leaves, |state: &AttachedState| {
                     state.ended.is_some()
@@ -4903,6 +5241,7 @@ mod reconciliation_cycle_tests {
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
         let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
@@ -4916,6 +5255,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh,
             HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
@@ -4994,6 +5334,7 @@ mod reconciliation_cycle_tests {
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
         let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
@@ -5007,6 +5348,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh,
             HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
@@ -5066,6 +5408,7 @@ mod reconciliation_cycle_tests {
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
         let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
@@ -5079,6 +5422,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh,
             HashMap::new(),
         );
@@ -5143,6 +5487,7 @@ mod reconciliation_cycle_tests {
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
         let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
@@ -5156,6 +5501,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh,
             HashMap::new(),
         );
@@ -5166,6 +5512,63 @@ mod reconciliation_cycle_tests {
             panes.len(),
             2,
             "no attach or detach for a focus-only change"
+        );
+    }
+
+    /// `a-window-to-work-in` task 06's own holding point: a reconciliation cycle that
+    /// commits, for *any* reason, clears the unanswered-focus-request belief - never only
+    /// its own `pane.focus` reply. Seeded here with a belief naming a pane entirely
+    /// unrelated to this cycle's own cause (a split elsewhere), to prove the clearing is
+    /// unconditional, not keyed to what the fresh record happens to say.
+    #[test]
+    fn a_reconciliation_cycle_that_commits_clears_the_focus_belief_for_any_reason() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Pane(pane(1)),
+            shown_status: None,
+        };
+
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        // A belief already outstanding before this cycle starts, for a reason this
+        // cycle's own cause (whatever triggered it) knows nothing about.
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = Some((999, pane(1)));
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::new(),
+        );
+
+        assert!(committed);
+        assert_eq!(
+            unanswered_focus_request, None,
+            "a committed cycle must clear the belief, whatever it was"
         );
     }
 
@@ -5188,6 +5591,7 @@ mod reconciliation_cycle_tests {
         let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
         let declared_tab_size = Cell::new(real_tab_wide_size(content));
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
 
         let first_split = TabRecord {
             id: steg_sdk::TabId::from_raw(1),
@@ -5216,6 +5620,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             first_split,
             HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
@@ -5257,6 +5662,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             second_split,
             HashMap::from([(pane(3), Ok(sample_attached(10)))]),
         );
@@ -5303,6 +5709,7 @@ mod reconciliation_cycle_tests {
         let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
         let declared_tab_size = Cell::new(real_tab_wide_size(content));
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
 
         let new_current = pane(2);
         let fresh = TabRecord {
@@ -5328,6 +5735,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh,
             HashMap::from([(
                 new_current,
@@ -5365,6 +5773,7 @@ mod reconciliation_cycle_tests {
         let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
         let declared_tab_size = Cell::new(real_tab_wide_size(content));
         let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
 
         let fresh = TabRecord {
             id: steg_sdk::TabId::from_raw(1),
@@ -5394,6 +5803,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh.clone(),
             HashMap::from([(
                 pane(2),
@@ -5423,6 +5833,7 @@ mod reconciliation_cycle_tests {
             &mut current_pane,
             &declared_tab_size,
             &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
             fresh,
             HashMap::from([(pane(2), Ok(sample_attached(9)))]),
         );
@@ -5433,5 +5844,148 @@ mod reconciliation_cycle_tests {
         );
         assert_eq!(panes.len(), 2);
         assert!(streams.contains_key(&9));
+    }
+
+    /// The *wire shape* of `a-window-to-work-in` task 06's own click-focus flow, over a
+    /// real `Writer`/`Client` pair and a real fake server, driven through the same real
+    /// decision functions `on_mouse_down` itself calls (`layout::pane_rectangles`,
+    /// `mouse::pane_at_point`, `mouse::mouse_down_outcome`): a hit on a different pane
+    /// really sends a `pane.focus` request through the general call path (task 29) with
+    /// the right target, a real reply really clears the belief (`resolve_focus_reply`,
+    /// the same function `handle_focus_reply` calls) - in place of the capture-scenario
+    /// still the task's own "Done when" asks for: task 15 (`capture-arbitrary-point`)
+    /// blocks that (this pull request's own departures have the full reasoning, confirmed
+    /// directly against `sampler.rs`'s own `cell_position`, which only ever targets the
+    /// *current* pane). The swallow claim itself - that a `Focus` outcome never produces
+    /// mouse-report bytes - is `mouse_down_report_bytes_tests`'s own job, proven there
+    /// against the same function `on_mouse_down` actually calls with the real outcome;
+    /// this test's own "nothing else reaches the wire" assertion below only confirms this
+    /// test's own hand-driven call sequence did not itself send a second thing, which is
+    /// not evidence about `on_mouse_down`'s own behaviour.
+    #[test]
+    fn a_click_on_a_different_pane_sends_pane_focus_through_the_general_call_path() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7, 8]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+        server_connection.open_stream(8);
+
+        let panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        let layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+        let current = resolve_current_pane(unanswered_focus_request, pane(1));
+
+        // The real hit-test and outcome decision, called for real.
+        let rects = layout::pane_rectangles(&layout, content);
+        let (_, pane_2_rect) = rects
+            .iter()
+            .find(|(id, _)| *id == pane(2))
+            .expect("pane 2 has a rectangle");
+        let hit_point = gpui::point(
+            pane_2_rect.origin.x + pane_2_rect.size.width * 0.5,
+            pane_2_rect.origin.y + pane_2_rect.size.height * 0.5,
+        );
+        let hit = mouse::pane_at_point(hit_point, &rects).expect("the point lands inside pane 2");
+        assert_eq!(hit, pane(2));
+        let outcome = mouse::mouse_down_outcome(hit, current);
+        assert_eq!(outcome, MouseDownOutcome::Focus(pane(2)));
+
+        // `on_mouse_down`'s own Focus branch: send `pane.focus` through the general call
+        // path (task 29), nothing else.
+        let MouseDownOutcome::Focus(pane_id) = outcome else {
+            unreachable!("already asserted Focus above")
+        };
+        let pane_target = panes[&pane_id].pane_target.clone();
+        let tag: CallTag = 1;
+        let mut params = Map::new();
+        params.insert("target".to_owned(), Value::String(pane_target.clone()));
+        writer.call(tag, "pane.focus".to_owned(), params);
+
+        let (id, request) = read_request(&mut server_side, &mut server_connection);
+        assert_eq!(request.method, "pane.focus");
+        assert_eq!(
+            request.params.get("target").and_then(Value::as_str),
+            Some(pane_target.as_str())
+        );
+
+        // This test's own driving code sent exactly one thing - confirms nothing else
+        // is sitting on the wire waiting to be read, not that `on_mouse_down` itself
+        // would never send more (`mouse_down_report_bytes_tests` carries that claim,
+        // against the real function).
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "this test's own call sequence sent nothing beyond the one pane.focus request"
+        );
+
+        // The reply, and `handle_focus_reply`'s own decision function clearing the
+        // field.
+        server_side
+            .write_all(&Connection::reply(id, Response::Ok(Value::Null)))
+            .expect("write the pane.focus reply");
+        let event = wait_for_event(&mut events, TIMEOUT);
+        let ClientEvent::CallReply { tag: got_tag, .. } = event else {
+            panic!("expected a CallReply for pane.focus, got {event:?}");
+        };
+        assert_eq!(got_tag, tag);
+        let unanswered_focus_request = resolve_focus_reply(Some((tag, pane_id)), got_tag);
+        assert_eq!(unanswered_focus_request, None);
+    }
+
+    /// The coordinator's own holding point: a refusal clears the field too, and the
+    /// window falls back to the server's truth - proven over the real wire, the refusal
+    /// a real `pane.focus` call can actually answer with.
+    #[test]
+    fn a_refused_pane_focus_clears_the_belief_and_falls_back_to_the_servers_truth() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let tag: CallTag = 1;
+        let mut params = Map::new();
+        params.insert("target".to_owned(), Value::String("sess:tab.2".to_owned()));
+        writer.call(tag, "pane.focus".to_owned(), params);
+        let (id, request) = read_request(&mut server_side, &mut server_connection);
+        assert_eq!(request.method, "pane.focus");
+
+        let refusal = ApiError::new(ErrorCode::NoSuchTarget, "already gone");
+        server_side
+            .write_all(&Connection::reply(id, Response::Error(refusal)))
+            .expect("write the refusal");
+        let event = wait_for_event(&mut events, TIMEOUT);
+        let ClientEvent::CallReply {
+            tag: got_tag,
+            result: Err(_),
+        } = event
+        else {
+            panic!("expected a refused CallReply, got {event:?}");
+        };
+        assert_eq!(got_tag, tag);
+
+        let unanswered_focus_request = resolve_focus_reply(Some((tag, pane(2))), got_tag);
+        assert_eq!(
+            unanswered_focus_request, None,
+            "a refusal must clear the field, the same as a success"
+        );
+        assert_eq!(
+            resolve_current_pane(unanswered_focus_request, pane(1)),
+            pane(1),
+            "with the belief cleared, the server's own current_pane stands again"
+        );
     }
 }

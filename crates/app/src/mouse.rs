@@ -46,8 +46,8 @@
 // this attribute itself starts failing") is gone - every item in this module is reachable
 // in the plain, non-test build too.
 
-use gpui::Modifiers;
-use steg_sdk::{MouseFormat, MouseMode, MouseTracking};
+use gpui::{Bounds, Modifiers, Pixels, Point};
+use steg_sdk::{MouseFormat, MouseMode, MouseTracking, PaneId};
 
 /// What happened to a button (or, for [`Action::Drag`], what happened while one was held).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +428,61 @@ fn legacy_bytes(
         plus_32(u32::from(column)),
         plus_32(u32::from(row)),
     ])
+}
+
+/// Which pane's own rectangle `point` falls inside, if any (`a-window-to-work-in` task 06,
+/// R7's own hit-test) - a pure function over `rects` (`crate::layout::pane_rectangles`'s
+/// own output, the caller's job to compute fresh against the current layout, never a
+/// stale or cached rectangle - this function itself has no opinion on where `rects` came
+/// from). `None` for a point in the gap between two panes or the window's own padding
+/// (`PANE_GAP.resting`, already consumed once per split boundary and once at the window's
+/// own edge by `pane_rectangles` itself, confirmed directly: "the two children's facing
+/// edges sit exactly one gap apart" - so a point exactly in that gap is outside every
+/// rectangle `pane_rectangles` returns, with nothing further this function needs to
+/// exclude on its own) - R7's own "a click outside every pane's rectangle changes
+/// nothing." The first match wins, but `rects` is never expected to have two entries
+/// whose own rectangles overlap (`pane_rectangles`'s own tree-walk never produces that).
+#[must_use]
+pub(crate) fn pane_at_point(
+    point: Point<Pixels>,
+    rects: &[(PaneId, Bounds<Pixels>)],
+) -> Option<PaneId> {
+    rects
+        .iter()
+        .find(|(_, rect)| rect.contains(&point))
+        .map(|(pane_id, _)| *pane_id)
+}
+
+/// What a mouse-down's own hit (R7's own `pane_at_point`) should do, decided once and
+/// never both for the same press (`a-window-to-work-in` task 06, task.md's own words: "The
+/// hit-test's own `Focus` outcome and an ordinary `MouseEvent` outcome must be two
+/// distinct results of one call, never both for one mouse-down"). A hit on the pane
+/// already believed current (`window.rs`'s own `current_pane_for_display`) is ordinary -
+/// the server already agrees, nothing to ask it; any other hit is a focus change, and is
+/// the one case this crate swallows (R7's own spec text, "delivered to neither a
+/// mouse-reporting program nor a selection").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseDownOutcome {
+    /// `hit` is not the pane already believed current - send `pane.focus`, swallow the
+    /// gesture, never a mouse report or a selection for it.
+    Focus(PaneId),
+    /// `hit` is already the pane believed current - handled exactly as before this task,
+    /// mouse-report or scroll-start, R5/R6's own already-built machinery.
+    Ordinary(PaneId),
+}
+
+/// Decides [`MouseDownOutcome`] for `hit` against `current` (`current_pane_for_display`'s
+/// own answer at the moment of the click - the belief, never `Attachment::current_pane`
+/// directly, so a second click on a pane whose own `pane.focus` is still outstanding is
+/// itself ordinary, not a second redundant request). Pure, so the "never both" property
+/// (task.md's own words) and its own negative control need no window or socket.
+#[must_use]
+pub(crate) fn mouse_down_outcome(hit: PaneId, current: PaneId) -> MouseDownOutcome {
+    if hit == current {
+        MouseDownOutcome::Ordinary(hit)
+    } else {
+        MouseDownOutcome::Focus(hit)
+    }
 }
 
 #[cfg(test)]
@@ -1296,5 +1351,57 @@ mod tests {
     fn force_release_with_nothing_held_sends_nothing() {
         let mut capture = PointerCapture::default();
         assert_eq!(capture.force_release(), None);
+    }
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn rect(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(
+            gpui::point(gpui::px(left), gpui::px(top)),
+            gpui::size(gpui::px(width), gpui::px(height)),
+        )
+    }
+
+    fn point(x: f32, y: f32) -> Point<Pixels> {
+        gpui::point(gpui::px(x), gpui::px(y))
+    }
+
+    /// `a-window-to-work-in` task 06's own "Done when": a small set of rectangles,
+    /// including the gap between them and the window's own padding, both answering
+    /// `None`.
+    #[test]
+    fn pane_at_point_finds_the_rectangle_a_point_falls_inside_or_none_for_the_gap_and_padding() {
+        let rects = vec![
+            (pane(1), rect(10.0, 10.0, 100.0, 100.0)),
+            (pane(2), rect(120.0, 10.0, 100.0, 100.0)),
+        ];
+
+        assert_eq!(pane_at_point(point(50.0, 50.0), &rects), Some(pane(1)));
+        assert_eq!(pane_at_point(point(150.0, 50.0), &rects), Some(pane(2)));
+        // The gap between the two rectangles (110.0 to 120.0 on this axis).
+        assert_eq!(pane_at_point(point(115.0, 50.0), &rects), None);
+        // The window's own padding, outside every rectangle (left of pane 1's own edge).
+        assert_eq!(pane_at_point(point(2.0, 50.0), &rects), None);
+    }
+
+    #[test]
+    fn pane_at_point_with_no_rects_at_all_is_none() {
+        assert_eq!(pane_at_point(point(0.0, 0.0), &[]), None);
+    }
+
+    /// A hit on the pane already believed current is ordinary; any other hit is a focus
+    /// change - task.md's own "two distinct results of one call."
+    #[test]
+    fn mouse_down_outcome_is_ordinary_for_the_current_pane_and_focus_for_any_other() {
+        assert_eq!(
+            mouse_down_outcome(pane(1), pane(1)),
+            MouseDownOutcome::Ordinary(pane(1))
+        );
+        assert_eq!(
+            mouse_down_outcome(pane(2), pane(1)),
+            MouseDownOutcome::Focus(pane(2))
+        );
     }
 }

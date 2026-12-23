@@ -140,20 +140,9 @@ struct Attachment {
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
     /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
     /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
-    /// recorded here, unread by anything in this file still (`a-window-to-work-in` task
-    /// 11's own departure: there is nothing task 11 could do differently when this is
-    /// `false` - no subscription means `ClientEvent::Tree` never arrives at all, so
-    /// reconciliation's own code never runs regardless of whether it reads this field;
-    /// the server refusing the subscription, or its reply failing to decode, is already a
-    /// known limit this task leaves exactly as task 10 left it, not one it closes). Still
-    /// unread, for whichever later task gives the window a way to show that limit to a
-    /// person - this field's own reason names no task until one actually reads it.
-    #[expect(
-        dead_code,
-        reason = "no task reads this yet - task 11 considered it and found nothing to \
-        act on, since a refused or undecoded subscription means no ClientEvent::Tree \
-        ever arrives for it to act on anyway"
-    )]
+    /// `false` when the server refused it or its reply did not decode. No
+    /// `ClientEvent::Tree` then ever arrives, so nothing is reconciled: `split_pane` reads
+    /// this, because a window that will never draw its split must not wait for it.
     watching: bool,
     /// The tab-wide size last actually declared (`a-window-to-work-in` task 04) - this
     /// attachment's own half of the resize coalescer [`size::declare_if_changed`] runs,
@@ -207,14 +196,21 @@ struct Attachment {
     /// current_pane`, since the latest fetched tree is, for exactly that span, known to be
     /// stale (the request that will change it has already gone out but not yet been
     /// answered). Cleared the instant that reply arrives, `Ok` or `Err` alike
-    /// (`handle_focus_reply`), or the instant a reconciliation cycle commits for any other
-    /// reason at all (`commit_reconciliation`, cleared unconditionally at its own top,
-    /// before it decides whether to move `current_pane`) - never outlives the one gap it
-    /// exists to close (R1's own words). On `Attachment`, not a new `AppWindow` field
+    /// (`handle_focus_reply`), or the instant a reconciliation cycle commits a tab the server
+    /// fetched after this request, or one that no longer has the pane (`settle_focus`) -
+    /// never outlives the one gap it exists to close (R1's own words). On `Attachment`, not a new `AppWindow` field
     /// (task.md's own word, departed from here): `current_pane_for_display` already takes
     /// `&Attachment`, and this field's own lifetime - one connection's belief about that
     /// connection's own tree - is `Attachment`'s, not the window's.
     unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    /// The last `pane.focus` the server granted, for a reconciliation that commits a tab
+    /// fetched before it (`settle_focus`).
+    granted_focus: Option<(CallTag, steg_sdk::PaneId)>,
+    /// The `pane.split` whose new pane is not drawn yet. The server already has that pane as
+    /// current while this window still shows the old one, so until it is drawn a close or
+    /// another split would act on the wrong pane. Ends when the split is refused, or a tab
+    /// fetched after it is committed.
+    undrawn_split: Option<CallTag>,
 }
 
 /// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
@@ -285,6 +281,9 @@ enum Reconciliation {
     /// with it - see `handle_pane_attach_reply`'s own doc on the all-or-nothing rule this
     /// exists to enforce.
     AwaitingAttaches {
+        /// The `tab.show` that fetched `fresh`: a request with a later tag is one the server
+        /// had not seen when it answered.
+        show_tag: CallTag,
         fresh: steg_sdk::TabRecord,
         outstanding: HashMap<CallTag, (steg_sdk::PaneId, String)>,
         any_refused: bool,
@@ -486,6 +485,7 @@ impl Phase {
         };
         let current = current_pane_for_display(attachment);
         match action {
+            PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_split.is_some() => false,
             PaneAction::Split(direction) => {
                 split_pane(attachment, current, direction);
                 false
@@ -559,7 +559,10 @@ fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: st
         steg_sdk::Direction::Down => "down",
     };
     params.insert("direction".to_owned(), Value::String(word.to_owned()));
-    send_call(attachment, "pane.split", params);
+    let tag = send_call(attachment, "pane.split", params);
+    if attachment.watching {
+        attachment.undrawn_split = Some(tag);
+    }
 }
 
 /// Asks for `pane` to be closed, never by force: the server refuses while a program is running
@@ -887,6 +890,34 @@ fn resolve_focus_reply(
 ) -> Option<steg_sdk::PaneId> {
     let (awaiting, requested) = unanswered_focus_request?;
     (awaiting == tag).then_some(if granted { requested } else { current_pane })
+}
+
+/// What a committed tab leaves of the window's own focus requests.
+#[derive(Debug, PartialEq, Eq)]
+struct SettledFocus {
+    unanswered: Option<(CallTag, steg_sdk::PaneId)>,
+    current_pane: steg_sdk::PaneId,
+}
+
+/// Which focus stands once `fresh`, fetched by the `tab.show` tagged `show_tag`, is committed.
+/// Tags count up and the server takes one connection's requests in order, so a focus request
+/// with a later tag is one `fresh` knows nothing of: it stands, answered or not, as long as
+/// its pane is still there (R8). Any other gives way to `fresh` (R1).
+fn settle_focus(
+    unanswered: Option<(CallTag, steg_sdk::PaneId)>,
+    granted: Option<(CallTag, steg_sdk::PaneId)>,
+    show_tag: CallTag,
+    fresh: &steg_sdk::TabRecord,
+) -> SettledFocus {
+    let leaves = fresh.layout.leaves();
+    let stands =
+        |(tag, pane): &(CallTag, steg_sdk::PaneId)| *tag > show_tag && leaves.contains(pane);
+    SettledFocus {
+        unanswered: unanswered.filter(stands),
+        current_pane: granted
+            .filter(stands)
+            .map_or(fresh.current_pane, |(_, pane)| pane),
+    }
 }
 
 /// The pane holding a pressed button, if any - at most one, since one pointer presses one
@@ -1244,6 +1275,8 @@ impl AppWindow {
             next_call_tag: Cell::new(0),
             consecutive_uncommitted_cycles: 0,
             unanswered_focus_request: None,
+            granted_focus: None,
+            undrawn_split: None,
         }));
         cx.notify();
     }
@@ -1447,6 +1480,12 @@ impl Phase {
         tag: CallTag,
         result: Result<Value, steg_sdk::ApiError>,
     ) -> bool {
+        if let Self::Attached(attachment) = self
+            && attachment.undrawn_split == Some(tag)
+            && result.is_err()
+        {
+            attachment.undrawn_split = None;
+        }
         let focus_answered = self.handle_focus_reply(tag, &result);
         self.handle_show_reply(tag, result) || focus_answered
     }
@@ -1508,7 +1547,7 @@ impl Phase {
         let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh_leaves);
         if new_leaves.is_empty() {
             attachment.reconciliation = Reconciliation::Idle;
-            let repaint = self.commit_reconciliation(fresh);
+            let repaint = self.commit_reconciliation(fresh, tag);
             self.maybe_start_pending_cycle();
             return repaint;
         }
@@ -1521,6 +1560,7 @@ impl Phase {
             outstanding.insert(attach_tag, (pane_id, pane_target));
         }
         attachment.reconciliation = Reconciliation::AwaitingAttaches {
+            show_tag: tag,
             fresh,
             outstanding,
             any_refused: false,
@@ -1551,6 +1591,9 @@ impl Phase {
         attachment.unanswered_focus_request = None;
         // The clicked pane can have been removed while the request was out.
         if attachment.panes.contains_key(&current) {
+            if result.is_ok() {
+                attachment.granted_focus = Some((tag, current));
+            }
             attachment.current_pane = current;
         }
         true
@@ -1662,7 +1705,10 @@ impl Phase {
             return false;
         }
         let Reconciliation::AwaitingAttaches {
-            fresh, any_refused, ..
+            show_tag,
+            fresh,
+            any_refused,
+            ..
         } = std::mem::replace(&mut attachment.reconciliation, Reconciliation::Idle)
         else {
             unreachable!("just matched AwaitingAttaches above");
@@ -1688,7 +1734,7 @@ impl Phase {
             false
         } else {
             attachment.consecutive_uncommitted_cycles = 0;
-            let repaint = self.commit_reconciliation(fresh);
+            let repaint = self.commit_reconciliation(fresh, show_tag);
             self.maybe_start_pending_cycle();
             repaint
         }
@@ -1704,24 +1750,25 @@ impl Phase {
     /// naming a leaf `panes` has no entry for yet, however briefly, would make `panes_in_
     /// layout_order` silently skip it - a split would draw as a gap, not a pane). Applies
     /// the two-fact removal rule (`decide_fresh_layout_removals`), replaces `layout`,
-    /// moves `current_pane` to the fresh value only if it already names a pane in `panes`
+    /// moves `current_pane` to the settled value (`settle_focus`) only if it already names a pane in `panes`
     /// (true by construction now that this only runs when every leaf attached, but kept as
     /// a guard rather than assumed - the same discipline that found the bug this doc now
     /// describes) - and redeclares every touched pane's own size, in task 04's own order
     /// (`declare_sizes_for_layout`). The one place this cycle asks for a repaint:
     /// nothing drawn changes before this, whatever took to get here.
-    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord) -> bool {
+    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord, show_tag: CallTag) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
         };
-        // `a-window-to-work-in` task 06, R1's own full rule: a reconciliation that commits
-        // discards the unanswered-focus-request belief unconditionally, before it even
-        // decides whether to move `current_pane` below - a commit that *declines* to move
-        // it (the guard just below failing) must still drop a stale belief, or the field
-        // would outlive the one gap it exists to close in exactly the case nothing else
-        // here would catch.
-        attachment.unanswered_focus_request = None;
         let fresh_leaves = fresh.layout.leaves();
+        let settled = settle_focus(
+            attachment.unanswered_focus_request,
+            attachment.granted_focus,
+            show_tag,
+            &fresh,
+        );
+        attachment.unanswered_focus_request = settled.unanswered;
+        attachment.undrawn_split = attachment.undrawn_split.filter(|split| *split > show_tag);
         let (remove_now, mark_layout_gone) = decide_fresh_layout_removals(
             &attachment.panes,
             &fresh_leaves,
@@ -1738,8 +1785,8 @@ impl Phase {
             }
         }
         attachment.layout = fresh.layout;
-        if attachment.panes.contains_key(&fresh.current_pane) {
-            attachment.current_pane = fresh.current_pane;
+        if attachment.panes.contains_key(&settled.current_pane) {
+            attachment.current_pane = settled.current_pane;
         }
         let content = attachment.content.get();
         let tab_target = attachment.tab_target.clone();
@@ -5614,7 +5661,7 @@ mod reconciliation_cycle_tests {
 
     use super::{
         AttachedState, capturing_pane, decide_fresh_layout_removals, decide_new_leaves_to_attach,
-        declare_sizes_for_layout, resolve_current_pane, resolve_focus_reply,
+        declare_sizes_for_layout, resolve_current_pane, resolve_focus_reply, settle_focus,
     };
     use crate::client::{self, CallTag, Client, ClientEvent, Writer};
     use crate::clock::SystemClock;
@@ -5938,10 +5985,8 @@ mod reconciliation_cycle_tests {
             false
         } else {
             *consecutive_uncommitted_cycles = 0;
-            // `commit_reconciliation`'s own unconditional clear, mirrored here - task 06's
-            // own R1 rule: a reconciliation that commits discards a stale focus-request
-            // belief first, whatever else it goes on to decide.
-            *unanswered_focus_request = None;
+            let settled = settle_focus(*unanswered_focus_request, None, show_tag, &fresh);
+            *unanswered_focus_request = settled.unanswered;
             let (remove_now, mark_layout_gone) =
                 decide_fresh_layout_removals(panes, &fresh_leaves, |state: &AttachedState| {
                     state.ended.is_some()
@@ -5957,8 +6002,8 @@ mod reconciliation_cycle_tests {
                 }
             }
             *layout = fresh.layout;
-            if panes.contains_key(&fresh.current_pane) {
-                *current_pane = fresh.current_pane;
+            if panes.contains_key(&settled.current_pane) {
+                *current_pane = settled.current_pane;
             }
             declare_sizes_for_layout(
                 layout,
@@ -6314,10 +6359,10 @@ mod reconciliation_cycle_tests {
     }
 
     /// `a-window-to-work-in` task 06's own holding point: a reconciliation cycle that
-    /// commits, for *any* reason, clears the unanswered-focus-request belief - never only
-    /// its own `pane.focus` reply. Seeded here with a belief naming a pane entirely
+    /// commits, for *any* reason, clears a focus request sent before its `tab.show` - never
+    /// only its own `pane.focus` reply. Seeded here with a belief naming a pane entirely
     /// unrelated to this cycle's own cause (a split elsewhere), to prove the clearing is
-    /// unconditional, not keyed to what the fresh record happens to say.
+    /// not keyed to what the fresh record happens to say.
     #[test]
     fn a_reconciliation_cycle_that_commits_clears_the_focus_belief_for_any_reason() {
         let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
@@ -6343,8 +6388,9 @@ mod reconciliation_cycle_tests {
 
         let mut consecutive_uncommitted_cycles = 0_u8;
         // A belief already outstanding before this cycle starts, for a reason this
-        // cycle's own cause (whatever triggered it) knows nothing about.
-        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = Some((999, pane(1)));
+        // cycle's own cause (whatever triggered it) knows nothing about: `run_cycle`'s own
+        // `tab.show` is tagged 1.
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = Some((0, pane(1)));
         let committed = run_cycle(
             &mut server_side,
             &mut server_connection,
@@ -6878,6 +6924,8 @@ mod attachment_tests {
             next_call_tag: Cell::new(1),
             consecutive_uncommitted_cycles: 0,
             unanswered_focus_request: None,
+            granted_focus: None,
+            undrawn_split: None,
         }
     }
 

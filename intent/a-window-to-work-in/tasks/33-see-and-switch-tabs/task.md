@@ -1,30 +1,23 @@
 ---
 kind: task
-step: 9
-delivers: [R1, R10]
-depends: [11-tab-reconciliation-and-focus-belief, 29-client-call-and-stream-lifecycle]
-size: 3
+step: 12
+delivers: [R1, R10, R14, R16, R18]
+depends: [12-ui-caption-and-tab-molecules, 15-capture-arbitrary-point]
+size: 8
 ---
-# Task: The window follows the session's own current tab, switching wholesale when it changes
-
-Cut from a pre-check (2026-12-22) that read task 11 and the code on `main` before any of it was
-built - its own findings are not repeated here, only what follows from them.
+# Task: See the session's tabs, and switch between them by click or key
 
 ## What to build
 
-Before writing any code, check this task's own text against `main` as it stands, and report any
-prescription the code has made wrong, or any proof that cannot fail, rather than building around
-it.
+One thing a person can do: see the tabs of the session and move between them, by click or by key, and have the window follow when the tab is changed from the command line. Plan Step 12 has the four parts, the keys and the artifact's words.
 
-Plan step 9, the piece task 11 (narrowed to reconciling within the shown tab) does not cover:
-*which tab* is shown, not only what is drawn inside it. R1's own text is exact about this, and
-task 11 does not change it: "which tab within [a session] is drawn is... that session's own
-`current_tab`... read fresh, never a value the window remembers between redraws." `TabRecord`
-(`tab.show`'s own reply) carries no session field at all, and nothing in `Attached`/`Attachment`
-keeps a session id today - only `tab_target: String`, already `"{session}:{tab}"`-joined, never
-parsed back apart (`names-for-panes-nobody-named` R1's own rule). This task adds a typed session
-id, kept from `startup.rs`'s own `attach_over` at the moment it already resolves one, through to
-`Attachment` - never reconstructed from a string.
+**Before any code:** check this text against `main` and the design artifact, and say on the pull request what either has made wrong. Work in small commits that each compile.
+
+Sized 8 because it is one feature in four parts. Build them in this order, each its own commit or more: follow the current tab, draw the tabs, click, keys. If the first part alone turns out large, it can merge first, since `steg tab focus` then moves the window.
+
+### Following the session's current tab
+
+`TabRecord` carries no session field, and `Attachment` keeps only `tab_target`, already joined and never to be parsed apart. Keep a typed session id from `startup.rs`'s `attach_over`, where it is already resolved, through to `Attachment`.
 
 On `tab.focused` (for any tab of the shown session, not only the one already shown) and on the
 shown tab itself closing (`tab.closed` naming the tab `Attachment.tab_target` already points
@@ -60,13 +53,19 @@ event is (which, per R94/R114, will eventually reflect the tree's own current st
 the same self-correcting property every other reconciliation already has). Never commit to step 2
 on anything less than every one of the new tab's own panes having attached.
 
-(The session's own last tab closing, ending the session entirely, is out of scope - C-empty-
-window, doc-1's own release table; R94 guarantees this case is never actually reached by anything
-this task handles.)
+(The session's last tab closing is out of scope: C-empty-window.)
+
+### Drawing, clicking and keys
+
+- One Tab component (task 12) per tab in `SessionTree.tabs`'s order, above the panes. The panes' area shrinks by the bar's height and is declared again as any layout change is. The list is refreshed by the same tree events, including a tab made or closed elsewhere.
+- The bar's height and the tabs' look come from the artifact and the generated foundations. Read whether a session with a single tab shows the bar at all.
+- A click on an unselected tab sends `tab.focus`; a click in the bar never reaches a pane.
+- The keys go in `actions.rs` if task 32 has made it; otherwise this task makes it as task 32 describes.
+- No close button yet: task 34 draws it when it works.
 
 ## Standing limits
 
-- Do not launch the app, inject keyboard or mouse input, capture the screen or touch the clipboard.
+- Do not launch the app in a window, inject keyboard or mouse input, capture the screen or touch the clipboard. The headless `just capture-scenario` is allowed.
 - Run project commands only through `just`; never run Zig by hand or edit `third_party/`.
 - Never paste environment output or raw failing output into a commit, pull request or comment.
 
@@ -84,8 +83,8 @@ this task handles.)
 - A window-less test asserts a failed switch (the new tab's own `tab.show` refused, or the tab
   itself gone) leaves the old tab's own panes, targets and drawn state completely unchanged -
   nothing of the old tab detached, nothing of the new tab left half-attached.
-- The capture-scenario stills proving this with no restart are a later, named task's own
-  (depends on this one, and on the capture tool's mid-scenario call) - not this task's "Done
-  when."
-- `just test` passes (it selects the affected crates itself; this change must select
-  `steg-app`), posted on the pull request.
+- Capture-scenarios, each with a still before and after and no restart between: the bar at rest with two or more tabs; a tab clicked; a tab switched by key; a tab switched by a server call mid-scenario; a pane split by a server call mid-scenario.
+- Every existing capture scenario is run again and any still that changed is posted and explained.
+- The pull request carries the stills named above.
+- `just check` passes at the final commit.
+- The owner's installed app is rebuilt from `main` once merged, and they are told what to try.

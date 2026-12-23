@@ -1,6 +1,6 @@
 ---
 kind: task
-step: 21
+step: 19
 delivers: [R23]
 size: 1
 ---
@@ -8,7 +8,7 @@ size: 1
 
 ## What to build
 
-Plan step 21. Fully independent of every other task in this batch - needs nothing from them. Could be built first, last, or any time in between.
+Plan step 19. Fully independent of every other task in this batch - needs nothing from them. Could be built first, last, or any time in between.
 
 `crates/app/src/startup.rs`'s `find_or_make_session` already does the whole mechanism (finds or makes one labelled session, `SESSION_LABEL`, and reattaches to it); this task is only the missing test (the old board's TASK-1.65). A functional test with no window (`crates/app/CLAUDE.md`'s own rule): against one real server, run the app's own startup resolution twice in sequence, asserting the second run finds the same session, tab and pane the first run did, rather than minting a fresh one.
 

@@ -1,4 +1,10 @@
 //! Atoms (doc-17): one thing, built from no other component of this crate, with no say in
 //! where it is placed. Uses only foundations (R119).
 //!
-//! Empty today (TASK-1.91) - no atom exists until foundations' named values do (TASK-1.93).
+//! `a-window-to-work-in` task 12's own first atoms, added for its two molecules
+//! ([`crate::molecules::pane_caption`], [`crate::molecules::tab`]): [`icon`] (doc-10's
+//! `DesignSystem.Atoms` row: "The icons") and [`status`] (same row: "the status ring and
+//! bar in every state").
+
+pub mod icon;
+pub mod status;

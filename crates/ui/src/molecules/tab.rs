@@ -1,0 +1,174 @@
+//! Tab (doc-10's own page table: "The tab... under `DesignSystem.Molecules`";
+//! `project/Molecules.dc.html`'s own "Tab" story, whose own first line names it exactly:
+//! "One tab of the open session. The same part is used in the top bar and, indented, in the
+//! side bar."). Built from [`crate::atoms::icon`] and [`crate::atoms::status`], holding no
+//! state beyond the passing kind doc-17's molecule test allows (R119): `hovered`, `pressed`
+//! and `selected` are explicit props here, not GPUI's own native `.hover()`/`.active()`
+//! pseudo-states - this module's own doc below, "Why explicit state, not pointer tracking",
+//! says why, and is this crate's own first interactive component, so the convention it
+//! sets here is the one later components follow (the coordinator's own answer to this
+//! task's question 1).
+//!
+//! # Why explicit state, not pointer tracking
+//!
+//! A real window can track a live pointer; a still picture cannot. R124 requires the
+//! gallery to show every state "in light and in dark" - a fixed set of pictures, not a
+//! recording of someone moving a mouse - so `hovered`/`pressed`/`selected` are ordinary
+//! `bool` props a caller sets however it likes: a real entity's own `on_hover`/
+//! `on_mouse_down` callback feeding its own `cx.notify()`-driven re-render (the pattern
+//! this crate's first consumer, whenever it wires a live tab, follows), or the gallery
+//! simply calling [`render`] once per state with the bool already decided. `focus_handle`
+//! still drives GPUI's own real, native keyboard-focus tracking (`track_focus`,
+//! `focus_visible`) - unlike hover and press, a keyboard-visible focus ring is something
+//! GPUI itself distinguishes correctly from an ordinary click already (real keyboard
+//! navigation works the moment this molecule is given a focus handle), so there is no
+//! reason to re-derive it as a second, caller-tracked boolean the way hover and press are.
+
+use gpui::{
+    App, ClickEvent, ElementId, FocusHandle, IntoElement, Pixels, SharedString, Window, div,
+    prelude::*, px,
+};
+
+use crate::atoms::status::{self, Status};
+use crate::foundations::{self, Theme};
+
+/// The right-end slot's own fixed width (`project/Molecules.dc.html`'s own "Tab" story,
+/// Rules: "The right end of every tab is one slot, 22px wide, so nothing ever moves
+/// sideways"). Not yet an exported foundations value (R121's own deliberate export step -
+/// `status.rs`'s own module doc on the same gap for the bar's own 120px) - a literal here,
+/// named and cited rather than guessed.
+const SLOT: Pixels = px(22.0);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is this molecule's own distinct prop, named in the artifact's \
+              own prop table (`project/Molecules.dc.html`'s own \"Tab\" story) - the same \
+              shape `terminal_element::terminal` already has precedent for in this \
+              workspace"
+)]
+pub fn render(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    selected: bool,
+    hovered: bool,
+    pressed: bool,
+    focus_ring: bool,
+    status: Option<Status>,
+    width: Pixels,
+    focus_handle: FocusHandle,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let title = title.into();
+    let (background, text_colour, weight) = if selected {
+        (
+            theme.surface_raised(),
+            theme.text(),
+            foundations::UI_BODY.weight_selected,
+        )
+    } else if pressed {
+        (
+            theme.fill_quiet(),
+            theme.text_secondary(),
+            foundations::UI_BODY.weight,
+        )
+    } else if hovered {
+        (
+            theme.fill_hover(),
+            theme.text(),
+            foundations::UI_BODY.weight,
+        )
+    } else {
+        (
+            theme.transparent(),
+            theme.text_secondary(),
+            foundations::UI_BODY.weight,
+        )
+    };
+    // "A selected tab shows no ring. Its panes are in view and their headers already
+    // carry the status. It has no permanent close button either: the pointer is on it
+    // when you select it, and Cmd+W closes it." (same story, Rules) - so a selected tab's
+    // own slot is always empty, regardless of `hovered`.
+    let show_close = hovered && !selected;
+    let slot: gpui::AnyElement = if show_close {
+        icon::slot_close(theme.text_muted()).into_any_element()
+    } else if let Some(status) = status.filter(|_| !selected) {
+        status::ring(status, theme).into_any_element()
+    } else {
+        div().w(SLOT).h(SLOT).into_any_element()
+    };
+    let tab = div()
+        .id(id.into())
+        .track_focus(&focus_handle)
+        .cursor_pointer()
+        .on_click(on_click)
+        .h(foundations::NAV_TOP.tab_height)
+        .w(width)
+        .flex()
+        .items_center()
+        .gap(foundations::ROW_GAP.tab)
+        .pl(px(12.0))
+        .pr(px(4.0))
+        .rounded(foundations::RADIUS_INNER)
+        .bg(background)
+        .text_color(text_colour)
+        .font_weight(gpui::FontWeight(weight))
+        // The real, live keyboard-focus ring: a border drawn on the tab's own box, no
+        // offset wrapper - this module's own doc below (next comment) on why the
+        // explicit `focus_ring` prop below draws the design's own offset form instead,
+        // and this native path is a deliberate, simpler approximation of it for a real
+        // window rather than the exact shape.
+        .focus_visible(|style| {
+            style
+                .border(foundations::FOCUS_RING.width)
+                .border_color(theme.focus_ring_colour())
+        })
+        .child(
+            div()
+                .flex_grow(1.0)
+                .min_w(px(0.0))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(title),
+        )
+        .child(slot);
+    // The still picture's own keyboard-focus ring (`foundations::FOCUS_RING`): a padded,
+    // bordered wrapper outside the tab's own box, matching the artifact's own "keyboard
+    // focus" story exactly (padding `focus_ring.offset`, a `focus_ring.width`-wide border
+    // in the accent colour, corner radius widened by `focus_ring.corner_radius_addition`)
+    // - drawn from the explicit `focus_ring` prop (this module's own top-level doc on why
+    // a still picture needs one), since GPUI's own tree cannot grow an extra wrapping
+    // parent from inside a style callback the way `.focus_visible()` above can only vary
+    // this element's own style.
+    if focus_ring {
+        div()
+            .p(foundations::FOCUS_RING.offset)
+            .rounded(px(foundations::RADIUS_INNER.as_f32()
+                + foundations::FOCUS_RING.corner_radius_addition.as_f32()))
+            .border(foundations::FOCUS_RING.width)
+            .border_color(theme.focus_ring_colour())
+            .child(tab)
+            .into_any_element()
+    } else {
+        tab.into_any_element()
+    }
+}
+
+mod icon {
+    use super::*;
+    use crate::atoms::icon::{self as icons, IconKind};
+
+    /// The close glyph the Tab's own slot shows once hovered or keyboard-focused, 14px -
+    /// the same icon the Pane caption's own fourth control uses (`crate::atoms::icon`'s
+    /// own doc on why it is one shape, reused).
+    pub(super) fn slot_close(colour: gpui::Hsla) -> impl IntoElement {
+        div()
+            .w(super::SLOT)
+            .h(super::SLOT)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icons::render(IconKind::Close, px(14.0), colour))
+    }
+}

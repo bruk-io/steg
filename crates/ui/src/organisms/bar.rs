@@ -1,0 +1,48 @@
+//! Bar (doc-17's own organism test: "arranges several independent units into a region of
+//! the window, owns their layout and what happens between them") - the track of tabs
+//! `project/Molecules.dc.html`'s own "Tab" story draws in its own "Try it" demo: "a rounded
+//! container holding items of one height" (`foundations::TRACK_LAYOUT`'s own doc, citing
+//! `Layout.dc.html`), each tab the same width, same gap.
+//!
+//! `a-window-to-work-in` task 12's own correction to the plan's own file list: `organisms/
+//! pane_grid.rs`, the plan's own other placeholder name, does not exist in this crate at
+//! all - doc-17's own test is applied below, not merely cited, and the finding is this
+//! module's own doc, further down.
+//!
+//! This organism owns *arrangement* only, never construction: it takes however many
+//! already-built tab elements the caller hands it (each one [`crate::molecules::tab::render`]'s
+//! own result, or a stand-in in a test) and lays them out - it does not build a [`crate::
+//! molecules::tab`] itself, which would need this organism to also know every tab's own
+//! click handler, focus handle and status, duplicating that molecule's own prop surface for
+//! no reason doc-17's own test asks for ("owns their layout", not their construction).
+//!
+//! # Why `organisms/pane_grid.rs` is not built here
+//!
+//! The plan's own step 10 names `pane_grid.rs` as a placeholder file, "for what it will
+//! arrange" (the plan's own words) - but what a pane grid arranges is terminal views, and
+//! doc-17's own scope note is explicit: "The terminal view's drawing of cells: doc-9 and the
+//! app's own task... not a component of this package's four levels unless its plan finds it
+//! should be." Nothing in `steg-ui` draws a terminal (R117/R118: this crate does no I/O and
+//! knows nothing of a pane), so there is no independent unit *in this crate* for a pane grid
+//! to arrange - it fails doc-17's own organism test on its very first clause before "owns
+//! their layout" is even reached. No file is added for it. Recorded here, and on this task's
+//! own pull request, as the correction the coordinator asked for, to carry into whichever
+//! later task's own text still names it.
+
+use gpui::{AnyElement, IntoElement, div, prelude::*};
+
+use crate::foundations::{self, Theme};
+
+/// Lays out `tabs` in the artifact's own rounded track, `gap` apart (the Tab's own width is
+/// each element's own business, not this organism's - every tab a caller hands this
+/// function is already the width it should be).
+pub fn render(tabs: Vec<AnyElement>, theme: &Theme) -> impl IntoElement {
+    let track = foundations::TRACK_LAYOUT;
+    div()
+        .flex()
+        .gap(track.gap)
+        .p(track.inset)
+        .rounded(track.radius_outer)
+        .bg(theme.tint().0.opacity(theme.tint().1))
+        .children(tabs)
+}

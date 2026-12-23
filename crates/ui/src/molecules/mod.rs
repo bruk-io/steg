@@ -2,4 +2,7 @@
 //! beyond the passing kind (hovered, pressed, open, being edited). Uses only atoms and
 //! foundations (R119).
 //!
-//! Empty today (TASK-1.91).
+//! `a-window-to-work-in` task 12's own first two: [`tab`] and [`pane_caption`].
+
+pub mod pane_caption;
+pub mod tab;

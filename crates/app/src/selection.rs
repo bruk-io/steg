@@ -22,7 +22,7 @@ use std::ops::Range;
 use steg_sdk::{Row, RowId};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::model::{columns_per_grapheme, run_columns};
+use crate::model::{Model, columns_per_grapheme, run_columns};
 use crate::scrollback::Scrollback;
 
 /// The characters that end a word, besides whitespace and box drawing.
@@ -111,6 +111,16 @@ pub(crate) struct ScreenRows<'a> {
 }
 
 impl<'a> ScreenRows<'a> {
+    pub(crate) fn new(model: &'a Model, held: &'a Scrollback) -> Self {
+        Self {
+            top_row: model.top_row(),
+            oldest_row: model.oldest_row(),
+            alternate_screen: model.alternate_screen(),
+            live: model.rows(),
+            held,
+        }
+    }
+
     fn row(&self, id: RowId) -> Option<&'a Row> {
         self.held.row_at(id, self.top_row, self.live)
     }

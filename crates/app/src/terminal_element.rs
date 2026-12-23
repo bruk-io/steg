@@ -259,7 +259,7 @@ pub fn terminal(
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            entity.update(cx, |view, _cx| view.on_mouse_move(event));
+                            entity.update(cx, |view, cx| view.on_mouse_move(event, cx));
                         }
                     });
                     window.on_mouse_event({
@@ -268,7 +268,7 @@ pub fn terminal(
                             if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            entity.update(cx, |view, _cx| view.on_mouse_up(event));
+                            entity.update(cx, |view, cx| view.on_mouse_up(event, cx));
                         }
                     });
                     last_bounds.set(Some(bounds));

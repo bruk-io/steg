@@ -131,9 +131,9 @@ pub(crate) enum Decision {
     /// instead (R6): the alternate screen's own case, which has no scrollback of its own
     /// to move into.
     ArrowKeys,
-    /// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on for this
-    /// gesture, or Shift held regardless of mode. This task only recognises it and hands
-    /// off - `window.rs`'s own named seam, which does nothing yet.
+    /// Selects text in the app itself (R6/R7): a button or a drag with no mouse reporting on
+    /// for this gesture, or Shift held regardless of mode. Only a left press's answer starts
+    /// a selection (`window.rs`'s `press_in_pane`); the moves after it follow the press.
     Select,
 }
 
@@ -195,8 +195,8 @@ fn reports(gesture: Gesture, mode: Option<MouseMode>) -> bool {
 /// real release event to encode from, must still match the format the press itself went
 /// out in, never whatever the live mode happens to be by the time it fires - which may by
 /// then be `None`, or a different format, entirely); `None` if `mouse::decide` answered
-/// "select" for the press, which this struct still tracks (for `PointerCapture::release`'s
-/// own hand-off to task 11), but never manufactures a report for.
+/// "select" for the press, which this struct still tracks (a left one is a selection being
+/// dragged, [`PointerCapture::selecting_cell`]), but never manufactures a report for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
     button: Button,
@@ -241,12 +241,13 @@ impl PointerCapture {
     }
 
     /// The pointer moved to `cell` while a button is held - updates the last known cell
-    /// [`force_release`](Self::force_release) reports from if nothing else ever does. A
-    /// no-op if nothing is held.
-    pub(crate) fn moved(&mut self, cell: (u16, u16)) {
-        if let Some(held) = &mut self.held {
-            held.cell = cell;
-        }
+    /// [`force_release`](Self::force_release) reports from if nothing else ever does. Returns
+    /// whether the cell changed: every pane registers a window-level move listener, so one
+    /// real move arrives once per pane, and only the first may act. `false` if nothing is held.
+    pub(crate) fn moved(&mut self, cell: (u16, u16)) -> bool {
+        self.held
+            .as_mut()
+            .is_some_and(|held| std::mem::replace(&mut held.cell, cell) != cell)
     }
 
     /// A button came up at `cell` - `Some((button, cell, reported))` if `button` matches
@@ -279,8 +280,8 @@ impl PointerCapture {
     /// with nothing new pressed in between answers `None` - `window.rs`'s own
     /// at-most-once property, since `render` calls this on every render while the window
     /// stays inactive. The *only* trigger this answers a release for: the pane's own
-    /// mouse mode turning off or the pane ending use [`clear`](Self::clear) instead,
-    /// which never sends anything (orchestrator's own decision, task 10's review round
+    /// mouse mode turning off or the pane ending use [`clear_reported`](Self::clear_reported)
+    /// and [`clear`](Self::clear) instead, which never send anything (orchestrator's own decision, task 10's review round
     /// 3: xterm does not synthesise a release on a mode change, and there is nothing to
     /// send to once the pane has ended).
     pub(crate) fn force_release(&mut self) -> Option<(Button, (u16, u16), MouseMode)> {
@@ -289,19 +290,40 @@ impl PointerCapture {
     }
 
     /// Clears whatever is held, sending nothing regardless of whether it was reported -
-    /// used when the pane's own mouse mode turns off or the pane ends while a button is
-    /// held (orchestrator's own decision, task 10's review round 3): unlike
-    /// [`force_release`](Self::force_release), which still answers a release for the
-    /// window merely losing active status (the program is still there, still potentially
-    /// mid-drag), these two triggers never get one - xterm's own convention does not
-    /// synthesise a release on a mode change, and there is nothing left to send to once
-    /// the pane has ended either.
+    /// used when the pane ends while a button is held (orchestrator's own decision, task
+    /// 10's review round 3): unlike [`force_release`](Self::force_release), which still
+    /// answers a release for the window merely losing active status (the program is still
+    /// there, still potentially mid-drag), there is nothing left to send to once the pane
+    /// has ended.
     pub(crate) fn clear(&mut self) {
         self.held = None;
     }
 
-    /// Whether a button is currently held at all - `window.rs`'s own gate for whether a
-    /// move has anything to update.
+    /// The pane's own mouse mode turned off: forgets a reported press, sending nothing -
+    /// xterm's own convention does not synthesise a release on a mode change. A press the app
+    /// kept for itself stays held, because the mode is off for the whole of an ordinary
+    /// selection and output must not end the drag.
+    pub(crate) fn clear_reported(&mut self) {
+        if self.is_reported() {
+            self.held = None;
+        }
+    }
+
+    /// Whether a button is held whose press was reported to the pane's program.
+    pub(crate) fn is_reported(&self) -> bool {
+        self.held.is_some_and(|held| held.reported.is_some())
+    }
+
+    /// The pointer's last cell while it is dragging out a selection: the left button, held
+    /// since a press the app kept for itself.
+    pub(crate) fn selecting_cell(&self) -> Option<(u16, u16)> {
+        self.held
+            .filter(|held| held.button == Button::Left && held.reported.is_none())
+            .map(|held| held.cell)
+    }
+
+    /// Whether a button is currently held at all - how `window.rs` finds the pane a drag or
+    /// a release belongs to.
     pub(crate) fn is_held(&self) -> bool {
         self.held.is_some()
     }
@@ -1292,6 +1314,41 @@ mod tests {
             None,
             "cleared - nothing left to force-release either"
         );
+    }
+
+    #[test]
+    fn a_mode_turning_off_forgets_a_reported_press_and_keeps_one_the_app_kept() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (3, 3), Some(sgr_mode()));
+        capture.clear_reported();
+        assert!(!capture.is_held());
+
+        capture.press(Button::Left, (3, 3), None);
+        capture.clear_reported();
+        assert_eq!(capture.selecting_cell(), Some((3, 3)));
+    }
+
+    #[test]
+    fn only_a_left_press_the_app_kept_is_selecting() {
+        let mut capture = PointerCapture::default();
+        assert_eq!(capture.selecting_cell(), None);
+        capture.press(Button::Left, (3, 3), Some(sgr_mode()));
+        assert_eq!(capture.selecting_cell(), None);
+        capture.press(Button::Right, (3, 3), None);
+        assert_eq!(capture.selecting_cell(), None);
+        capture.press(Button::Left, (3, 3), None);
+        assert_eq!(capture.selecting_cell(), Some((3, 3)));
+    }
+
+    #[test]
+    fn a_move_counts_only_when_it_reaches_another_cell_with_a_button_held() {
+        let mut capture = PointerCapture::default();
+        assert!(!capture.moved((1, 1)), "nothing is held");
+        capture.press(Button::Left, (3, 3), None);
+        assert!(!capture.moved((3, 3)));
+        assert!(capture.moved((4, 3)));
+        assert!(!capture.moved((4, 3)));
+        assert_eq!(capture.selecting_cell(), Some((4, 3)));
     }
 
     /// The same `clear` call `window.rs` makes when the pane ends - there is nothing left

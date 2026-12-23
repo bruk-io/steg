@@ -32,6 +32,7 @@ use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
 use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
 use crate::scrollback::Scrollback;
+use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::terminal_element::{self, CursorFadeState, RowCache};
@@ -92,6 +93,9 @@ struct AttachedState {
     /// Which button this window's own pointer currently holds down, and whether its press
     /// was reported - `mouse::PointerCapture`'s own doc (task 10's second pull request).
     pointer_capture: PointerCapture,
+    /// The text selected in this pane, if any. Shared with the paint closure like `model`
+    /// and `scrollback`, so the highlight is read at the moment it is drawn.
+    selection: Rc<RefCell<Option<Selection>>>,
     /// `a-window-to-work-in` task 11's own half of the two-fact removal rule: `true` once
     /// a fresh layout no longer names this pane, before its own `Ended` has arrived. Kept
     /// drawn either way; `Ended`'s own arm (`handle_client_event`) is what actually removes
@@ -936,6 +940,7 @@ impl AppWindow {
                     scrollback: Rc::new(RefCell::new(scrollback)),
                     scroll_carry: Cell::new(0.0),
                     pointer_capture: PointerCapture::default(),
+                    selection: Rc::default(),
                     layout_gone: false,
                 },
             );
@@ -1035,38 +1040,12 @@ impl AppWindow {
                     eprintln!("unexpected Update for unregistered stream {stream}");
                     return false;
                 };
-                state.model.borrow_mut().apply(update);
-                // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
-                // `oldest_row`/`alternate_screen` on every update - this is the one
-                // call site that keeps it in step with the live screen (module doc on
-                // `Scrollback`'s own fields): an epoch change, `oldest_row` advancing
-                // past the anchor, and the alternate screen all get noticed here, not
-                // reactively from `on_scroll` alone.
-                let model_ref = state.model.borrow();
-                state.scrollback.borrow_mut().observe_screen(
-                    model_ref.top_row(),
-                    model_ref.oldest_row(),
-                    model_ref.alternate_screen(),
-                );
-                let mouse_mode = model_ref.mouse();
-                drop(model_ref);
+                apply_update(state, update);
                 // Round 2's own item 2: a screen update is one of the events that can
                 // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
                 // advancing past the anchor), so it is re-driven here too, not only
                 // after a scroll.
                 drive_fetch(state, &mut attachment.writer);
-                // Task 10's own fix, review round 3 (orchestrator's own decision):
-                // the pane's own mouse mode turning off while a button is held clears
-                // the held state and sends nothing, even if the press was reported -
-                // xterm's own convention does not synthesise a release on a mode
-                // change, it simply stops generating reports from that point on, and
-                // a real release that happens after the mode turned off is never
-                // reported either. Scoped narrowly to the mode going `None` outright,
-                // not every tracking-level change - task.md's own literal wording
-                // ("the pane's mouse mode turns off"), a disclosed scope choice.
-                if mouse_mode.is_none() {
-                    state.pointer_capture.clear();
-                }
                 cx.notify();
                 false
             }
@@ -1212,8 +1191,7 @@ impl AppWindow {
                 };
                 match result {
                     Ok(page) => {
-                        let visible_rows = visible_rows_for(state);
-                        state.scrollback.borrow_mut().apply_page(page, visible_rows);
+                        apply_page_reply(state, page);
                         drive_fetch(state, &mut attachment.writer);
                     }
                     Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
@@ -1422,6 +1400,7 @@ impl AppWindow {
                     scrollback: Rc::new(RefCell::new(scrollback)),
                     scroll_carry: Cell::new(0.0),
                     pointer_capture: PointerCapture::default(),
+                    selection: Rc::default(),
                     layout_gone: false,
                 },
             );
@@ -1822,7 +1801,9 @@ impl AppWindow {
                 // gesture the moment it is this one, the same way `on_key_down` stops
                 // propagation once it has actually mapped a keystroke to something.
                 cx.stop_propagation();
-                if scroll_the_view(state, writer, event, top_row, oldest_row) {
+                let before = view_top(state);
+                let moved = scroll_the_view(state, writer, event, top_row, oldest_row);
+                if follow_view(state, before) || moved {
                     cx.notify();
                 }
             }
@@ -1858,11 +1839,8 @@ impl AppWindow {
         }
     }
 
-    /// A mouse button going down (R5's event half; R6's "select" case, recognised here and
-    /// handed off - task 11's own job to act on). Refuses a press outside the terminal
-    /// grid's own painted margin outright - nothing is reported or selected there, so
-    /// nothing is claimed either (review nit, task 10's second pull request: "do not
-    /// claim presses that land outside the grid when nothing is reported"). Takes
+    /// A mouse button going down (R5's event half; R6's "select" case) - what it does to the
+    /// pane it lands in is [`press_in_pane`]'s. Takes
     /// keyboard focus explicitly, before stopping propagation (the same review's other
     /// half of that nit: gpui's own click-to-focus listener, registered on this same
     /// `track_focus`-ed element, runs *after* this one in the bubble phase's own
@@ -1896,7 +1874,7 @@ impl AppWindow {
     /// exactly today's own handling, unchanged, now keyed to that pane's own state instead
     /// of `current_pane_and_writer_mut`'s own stale-during-the-gap resolution. A hit on a
     /// pane that has already ended changes nothing either way - never expected to be
-    /// clicked, but never assumed away.
+    /// clicked, but never assumed away - except that a left press clears its selection.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1911,11 +1889,13 @@ impl AppWindow {
         let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
             return;
         };
-        if attachment
-            .panes
-            .get(&hit)
-            .is_none_or(|state| state.ended.is_some())
-        {
+        let Some(state) = attachment.panes.get_mut(&hit) else {
+            return;
+        };
+        if state.ended.is_some() {
+            if press_in_pane(state, event) {
+                cx.notify();
+            }
             return;
         }
         let current = current_pane_for_display(attachment);
@@ -1983,31 +1963,8 @@ impl AppWindow {
                 cx.notify();
             }
             MouseDownOutcome::Ordinary(_) => {
-                let Some(cell) = cell else {
-                    return;
-                };
-                let decision = mouse::decide(
-                    Gesture::Button,
-                    mode,
-                    alternate_screen,
-                    event.modifiers.shift,
-                );
-                let reported = if matches!(decision, Decision::Report) {
-                    mode
-                } else {
-                    None
-                };
-                if let Some(button) = mouse_button_for_gpui(event.button) {
-                    state.pointer_capture.press(button, cell, reported);
-                }
-                match decision {
-                    Decision::Report => {}
-                    Decision::Select => handle_select_gesture(),
-                    Decision::Scroll | Decision::ArrowKeys => {
-                        // `mouse::decide` never returns these for `Gesture::Button`
-                        // (mouse.rs's own doc) - kept only because
-                        // `wildcard_enum_match_arm` forbids a `_` arm on this shared enum.
-                    }
+                if press_in_pane(state, event) {
+                    cx.notify();
                 }
             }
         }
@@ -2028,92 +1985,270 @@ impl AppWindow {
     /// held at all" answering the same way. Never stops propagation (orchestrator's own
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
-    pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
+    pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
-        if state.ended.is_some() {
-            return;
+        let effect = release_in_pane(state, event);
+        if let Some(bytes) = effect.report {
+            writer.send_input(state.stream, bytes);
         }
-        let Some(button) = mouse_button_for_gpui(event.button) else {
+        if effect.repaint {
+            cx.notify();
+        }
+    }
+
+    /// The pointer moving while a button is held - a drag (R5's event half; R6's "select"
+    /// case), decided by [`drag_in_pane`]. A window-level listener, the same shape and for the
+    /// same reason as `on_mouse_up`'s own doc. Only ever acts for a gesture `on_mouse_down`
+    /// already took: a plain hover, or a drag from a press that was refused, does nothing.
+    /// Never stops propagation, the same reason `on_mouse_up` does not.
+    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
-        // The clamped cell (`cell_for_captured_event`'s own doc): a release reached
-        // through the window-level listener can land anywhere on screen, even outside
-        // this window entirely - clamped to the nearest edge cell, xterm's own
-        // convention, never refused the way a press is.
-        let cell = cell_for_captured_event(state, event.position);
-        let Some((_, cell, reported)) = state.pointer_capture.release(button, cell) else {
-            return;
+        let effect = drag_in_pane(state, event);
+        if let Some(bytes) = effect.report {
+            writer.send_input(state.stream, bytes);
+        }
+        if effect.repaint {
+            cx.notify();
+        }
+    }
+}
+
+/// What a drag or a release owes: bytes for the pane's program, and whether to repaint.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GestureEffect {
+    report: Option<Vec<u8>>,
+    repaint: bool,
+}
+
+/// A button going down in a pane that is current, or has ended. Returns whether to repaint.
+///
+/// A left press always clears the pane's selection, even when the press belongs to the
+/// program, and one the app keeps starts a new selection. That one may land in the margin and
+/// takes the nearest drawn cell, so a line can be selected from its very edge. Every other
+/// press outside the grid is refused, as nothing can be reported there.
+fn press_in_pane(state: &mut AttachedState, event: &MouseDownEvent) -> bool {
+    let is_left = event.button == gpui::MouseButton::Left;
+    let cleared = is_left && state.selection.borrow_mut().take().is_some();
+    let Some(bounds) = state.last_bounds.get() else {
+        return cleared;
+    };
+    if state.ended.is_some() {
+        return cleared;
+    }
+    let (mode, alternate_screen) = {
+        let model = state.model.borrow();
+        (model.mouse(), model.alternate_screen())
+    };
+    let decision = mouse::decide(
+        Gesture::Button,
+        mode,
+        alternate_screen,
+        event.modifiers.shift,
+    );
+    let reported = mode.filter(|_| decision == Decision::Report);
+    let selects = is_left && decision == Decision::Select;
+    let cell = if selects {
+        Some(cell_for_captured_event(state, event.position))
+    } else {
+        metrics::cell_at_point(
+            event.position,
+            bounds,
+            state.metrics.cell_width,
+            state.metrics.line_height,
+        )
+    };
+    let (Some(cell), Some(button)) = (cell, mouse_button_for_gpui(event.button)) else {
+        return cleared;
+    };
+    state.pointer_capture.press(button, cell, reported);
+    if !selects {
+        return cleared;
+    }
+    let selection = Selection::begin(
+        cell_point(state, cell),
+        Granularity::from_click_count(event.click_count),
+        &ScreenRows::new(&state.model.borrow(), &state.scrollback.borrow()),
+    );
+    let begun = selection.is_some();
+    *state.selection.borrow_mut() = selection;
+    cleared || begun
+}
+
+/// The pointer moving with a button held. It follows what the press decided, never the mode
+/// or the Shift key of the moment: a selection stays one if Shift is let go, and a press the
+/// program was told about never turns into one.
+fn drag_in_pane(state: &mut AttachedState, event: &MouseMoveEvent) -> GestureEffect {
+    let Some(button) = event.pressed_button else {
+        return GestureEffect::default();
+    };
+    let cell = cell_for_captured_event(state, event.position);
+    if state.ended.is_some() || !state.pointer_capture.moved(cell) {
+        return GestureEffect::default();
+    }
+    if state.pointer_capture.selecting_cell().is_some() {
+        return GestureEffect {
+            report: None,
+            repaint: extend_selection(state, cell),
         };
-        if let Some(mode) = reported {
-            if let Some(bytes) = mouse_report_bytes_for_cell(
+    }
+    let (mode, alternate_screen) = {
+        let model = state.model.borrow();
+        (model.mouse(), model.alternate_screen())
+    };
+    let decision = mouse::decide(
+        Gesture::Motion,
+        mode,
+        alternate_screen,
+        event.modifiers.shift,
+    );
+    let report = mode
+        .filter(|_| state.pointer_capture.is_reported() && decision == Decision::Report)
+        .and_then(|mode| {
+            mouse_report_bytes_for_cell(mouse::Action::Drag, button, event.modifiers, cell, mode)
+        });
+    GestureEffect {
+        report,
+        repaint: false,
+    }
+}
+
+/// A button coming up. A reported press gets its release, in the mode it went out under; a
+/// selection takes in the last cell and is then finished.
+fn release_in_pane(state: &mut AttachedState, event: &MouseUpEvent) -> GestureEffect {
+    if state.ended.is_some() {
+        return GestureEffect::default();
+    }
+    let Some(button) = mouse_button_for_gpui(event.button) else {
+        return GestureEffect::default();
+    };
+    // The clamped cell (`cell_for_captured_event`'s own doc): a release reached through the
+    // window-level listener can land anywhere on screen, even outside this window entirely.
+    let cell = cell_for_captured_event(state, event.position);
+    let ends_a_selection =
+        button == mouse::Button::Left && state.pointer_capture.selecting_cell().is_some();
+    let repaint =
+        ends_a_selection && state.pointer_capture.moved(cell) && extend_selection(state, cell);
+    let Some((_, cell, reported)) = state.pointer_capture.release(button, cell) else {
+        return GestureEffect::default();
+    };
+    if ends_a_selection {
+        reconcile_selection(state);
+    }
+    GestureEffect {
+        report: reported.and_then(|mode| {
+            mouse_report_bytes_for_cell(
                 mouse::Action::Release,
                 event.button,
                 event.modifiers,
                 cell,
                 mode,
-            ) {
-                writer.send_input(state.stream, bytes);
-            }
-        } else {
-            handle_select_gesture();
-        }
+            )
+        }),
+        repaint,
     }
+}
 
-    /// The pointer moving while a button is held - a drag (R5's event half; R6's "select"
-    /// case, recognised here and handed off). A window-level listener, the same shape and
-    /// for the same reason as `on_mouse_up`'s own doc. Only ever acts for a gesture
-    /// `on_mouse_down` already recognised as this task's own (`PointerCapture::is_held`'s
-    /// own gate) - a plain hover move with no button held is not a gesture R5/R6 says
-    /// anything about at all (`mouse.rs`'s own module doc: no convention exists for
-    /// reporting a button-less drag either). A disclosed behaviour change from this
-    /// task's own first pull request, found while fixing the Important finding: a press
-    /// whose own cell fell outside the terminal grid now returns before ever calling
-    /// `PointerCapture::press` (`on_mouse_down`'s own doc), so a drag that started there
-    /// no longer reports anything even once the pointer moves onto the grid - previously,
-    /// a move was gated only on `event.pressed_button` being `Some`, with no memory of
-    /// where the press itself landed. Never stops propagation, the same reason
-    /// `on_mouse_up` does not.
-    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
-        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
-            return;
-        };
-        if state.ended.is_some() || !state.pointer_capture.is_held() {
-            return;
-        }
-        let Some(button) = event.pressed_button else {
-            return;
-        };
-        let cell = cell_for_captured_event(state, event.position);
-        state.pointer_capture.moved(cell);
-        let mode = state.model.borrow().mouse();
-        let alternate_screen = state.model.borrow().alternate_screen();
-        match mouse::decide(
-            Gesture::Motion,
-            mode,
-            alternate_screen,
-            event.modifiers.shift,
-        ) {
-            Decision::Report => {
-                if let Some(mode) = mode
-                    && let Some(bytes) = mouse_report_bytes_for_cell(
-                        mouse::Action::Drag,
-                        button,
-                        event.modifiers,
-                        cell,
-                        mode,
-                    )
-                {
-                    writer.send_input(state.stream, bytes);
-                }
-            }
-            Decision::Select => handle_select_gesture(),
-            Decision::Scroll | Decision::ArrowKeys => {
-                // `mouse::decide` never returns these for `Gesture::Motion` either.
-            }
-        }
+/// How many rows the painter has room for (`terminal_element::terminal`), which is what
+/// decides where a scrolled-back view starts. The model's own count before the first paint.
+fn viewport_rows(state: &AttachedState) -> u16 {
+    state.last_bounds.get().map_or_else(
+        || state.model.borrow().row_count(),
+        |bounds| state.metrics.visible_rows(bounds, u16::MAX),
+    )
+}
+
+/// The row drawn at the top of the pane right now.
+fn view_top(state: &AttachedState) -> steg_sdk::RowId {
+    let top_row = state.model.borrow().top_row();
+    state
+        .scrollback
+        .borrow()
+        .view_top(top_row, viewport_rows(state))
+}
+
+/// The cell of text drawn at a `(column, row)` cell of the screen.
+fn cell_point(state: &AttachedState, (column, row): (u16, u16)) -> CellPoint {
+    let top = view_top(state);
+    CellPoint {
+        row: steg_sdk::RowId {
+            offset: top.offset + u64::from(row),
+            ..top
+        },
+        column,
     }
+}
+
+/// Takes the pane's selection to the text drawn at `cell`. Returns whether it changed.
+fn extend_selection(state: &AttachedState, cell: (u16, u16)) -> bool {
+    let to = cell_point(state, cell);
+    let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    state
+        .selection
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|selection| selection.extend(to, &ScreenRows::new(&model, &scrollback)))
+}
+
+/// Brings the pane's selection up to date with rows that have changed, and drops it if its
+/// text is gone.
+fn reconcile_selection(state: &AttachedState) {
+    let dragging = state.pointer_capture.selecting_cell().is_some();
+    let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    let screen = ScreenRows::new(&model, &scrollback);
+    let mut selection = state.selection.borrow_mut();
+    if selection
+        .as_mut()
+        .is_some_and(|selection| !selection.observe(&screen, dragging))
+    {
+        *selection = None;
+    }
+}
+
+/// Takes a dragged selection to the text now under a still pointer, if the view has moved
+/// since it started at `before`. Never called for output: that would add lines to a
+/// selection nobody moved.
+fn follow_view(state: &AttachedState, before: steg_sdk::RowId) -> bool {
+    view_top(state) != before
+        && state
+            .pointer_capture
+            .selecting_cell()
+            .is_some_and(|cell| extend_selection(state, cell))
+}
+
+/// Folds one screen update into everything that reads the screen. The model goes first,
+/// because the rest compare against what it now holds.
+fn apply_update(state: &mut AttachedState, update: steg_sdk::ScreenUpdate) {
+    state.model.borrow_mut().apply(update);
+    let mouse_mode = {
+        let model = state.model.borrow();
+        // `Scrollback::observe_screen` is kept in step here, on every update: an epoch
+        // change, `oldest_row` advancing past the anchor and the alternate screen all get
+        // noticed as they happen, not from `on_scroll` alone.
+        state.scrollback.borrow_mut().observe_screen(
+            model.top_row(),
+            model.oldest_row(),
+            model.alternate_screen(),
+        );
+        model.mouse()
+    };
+    // Only the mode going `None` outright, not every tracking-level change (task 10).
+    if mouse_mode.is_none() {
+        state.pointer_capture.clear_reported();
+    }
+    reconcile_selection(state);
+}
+
+/// Folds one landed page of history into the scrollback and the selection.
+fn apply_page_reply(state: &mut AttachedState, page: steg_sdk::Page) {
+    let before = view_top(state);
+    let visible_rows = visible_rows_for(state);
+    state.scrollback.borrow_mut().apply_page(page, visible_rows);
+    reconcile_selection(state);
+    follow_view(state, before);
 }
 
 /// Re-drives [`Scrollback::fetch_decision`] and issues the request it returns, if any -
@@ -2508,12 +2643,6 @@ fn force_release_every_pane(
         })
         .collect()
 }
-
-/// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on, or Shift held
-/// regardless of mode. A named seam with nothing behind it yet (task.md: "this step only
-/// has to recognise it and hand off") - task 11 replaces this call, and this function,
-/// with real selection state once it is built.
-fn handle_select_gesture() {}
 
 /// `on_key_down`'s raw key path, joined with where its fourth argument (`application_cursor_
 /// keys`, R10) comes from: `Model`'s own accessor, read at the moment the key is handled,
@@ -3900,7 +4029,7 @@ mod force_release_every_pane_tests {
     /// and `pointer_capture` (the two this test actually varies) is a plain, harmless
     /// default, the same shape `startup.rs`'s own `sample_pane_attached` fixture takes for
     /// an analogous reason.
-    fn test_attached_state(stream: u32) -> AttachedState {
+    pub(super) fn test_attached_state(stream: u32) -> AttachedState {
         let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
             rows: Vec::new(),
             cursor: Cursor {
@@ -3945,6 +4074,7 @@ mod force_release_every_pane_tests {
             scrollback: Rc::new(RefCell::new(Scrollback::new())),
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
+            selection: Rc::default(),
             layout_gone: false,
         }
     }
@@ -4001,6 +4131,416 @@ mod force_release_every_pane_tests {
             (b, test_attached_state(8)),
         ]);
         assert_eq!(force_release_every_pane(&mut panes), Vec::new());
+    }
+}
+
+#[cfg(test)]
+mod selection_gesture_tests {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
+    use steg_sdk::{
+        BlinkRequest, CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode,
+        MouseTracking, Page, Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    };
+
+    use super::force_release_every_pane_tests::test_attached_state;
+    use super::{
+        AttachedState, GestureEffect, apply_page_reply, apply_update, drag_in_pane, follow_view,
+        press_in_pane, release_in_pane, view_top,
+    };
+
+    /// Where the grid starts in the window, so that there is a margin to press in.
+    const LEFT: f32 = 14.0;
+    const TOP: f32 = 8.0;
+    /// The absolute offset of the live screen's first row at the start of every test.
+    const FIRST: u64 = 100;
+    const ROWS: usize = 5;
+
+    fn id(offset: u64) -> RowId {
+        RowId { epoch: 0, offset }
+    }
+
+    fn row(text: &str) -> Row {
+        vec![Run {
+            text: text.to_owned(),
+            style: CellStyle {
+                fg: None,
+                bg: None,
+                bold: false,
+                italic: false,
+                faint: false,
+                blink: false,
+                inverse: false,
+                invisible: false,
+                strikethrough: false,
+                overline: false,
+                underline: Underline::None,
+                underline_colour: None,
+                wide: Wide::Narrow,
+                link: false,
+            },
+        }]
+    }
+
+    /// What every row holds: two words, and the row's own number, so copied text says which
+    /// row it came from.
+    fn line(offset: u64) -> Row {
+        row(&format!("row {offset} end"))
+    }
+
+    fn screen(top: u64, rows: Vec<Row>, mouse: Option<MouseMode>) -> Screen {
+        Screen {
+            rows,
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(20, 5),
+            mouse,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: id(top),
+            oldest_row: id(0),
+        }
+    }
+
+    /// The screen after output has moved `top` to its first row.
+    fn scrolled_to(state: &mut AttachedState, top: u64) {
+        let mouse = state.model.borrow().mouse();
+        let rows = (top..).take(ROWS).map(line).collect();
+        update(state, screen(top, rows, mouse));
+    }
+
+    fn update(state: &mut AttachedState, screen: Screen) {
+        apply_update(state, ScreenUpdate::Full { screen, seq: 1 });
+    }
+
+    /// A pane of 20 columns and 5 rows, with half a row of space left under the last one.
+    fn pane(mouse: Option<MouseMode>) -> AttachedState {
+        let mut state = test_attached_state(7);
+        state.last_bounds.set(Some(gpui::Bounds::new(
+            point(px(LEFT), px(TOP)),
+            gpui::size(px(20.0 * 8.0), px(5.5 * 16.0)),
+        )));
+        let rows = (FIRST..).take(ROWS).map(line).collect();
+        update(&mut state, screen(FIRST, rows, mouse));
+        state
+    }
+
+    fn reporting(tracking: MouseTracking) -> MouseMode {
+        MouseMode {
+            tracking,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// The middle of a cell.
+    fn at(column: u16, row: u16) -> gpui::Point<gpui::Pixels> {
+        point(
+            px(LEFT + 8.0 * f32::from(column) + 4.0),
+            px(TOP + 16.0 * f32::from(row) + 8.0),
+        )
+    }
+
+    fn down(position: gpui::Point<gpui::Pixels>, click_count: usize) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count,
+            ..MouseDownEvent::default()
+        }
+    }
+
+    fn press(state: &mut AttachedState, column: u16, row: u16) -> bool {
+        press_in_pane(state, &down(at(column, row), 1))
+    }
+
+    fn drag(state: &mut AttachedState, column: u16, row: u16) -> GestureEffect {
+        drag_in_pane(
+            state,
+            &MouseMoveEvent {
+                position: at(column, row),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            },
+        )
+    }
+
+    fn release(state: &mut AttachedState, column: u16, row: u16) -> GestureEffect {
+        release_in_pane(
+            state,
+            &MouseUpEvent {
+                button: MouseButton::Left,
+                position: at(column, row),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+        )
+    }
+
+    fn selected(state: &AttachedState) -> Option<String> {
+        state.selection.borrow().as_ref()?.text()
+    }
+
+    fn select_first_word(state: &mut AttachedState) {
+        press(state, 0, 0);
+        drag(state, 2, 0);
+        release(state, 2, 0);
+        assert_eq!(selected(state).as_deref(), Some("row"));
+    }
+
+    const NOTHING: GestureEffect = GestureEffect {
+        report: None,
+        repaint: false,
+    };
+    const REPAINT: GestureEffect = GestureEffect {
+        report: None,
+        repaint: true,
+    };
+
+    #[test]
+    fn a_drag_goes_on_while_output_scrolls_the_text_it_started_on() {
+        let mut state = pane(None);
+        press(&mut state, 4, 3);
+        scrolled_to(&mut state, FIRST + 2);
+        assert_eq!(drag(&mut state, 2, 2), REPAINT);
+        release(&mut state, 2, 2);
+        assert_eq!(selected(&state).as_deref(), Some("103 end\nrow"));
+    }
+
+    #[test]
+    fn a_mode_turned_off_forgets_a_reported_press_so_its_drag_does_nothing() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press(&mut state, 1, 1);
+        let rows = (FIRST..).take(ROWS).map(line).collect();
+        update(&mut state, screen(FIRST, rows, None));
+        assert!(!state.pointer_capture.is_held());
+        assert_eq!(drag(&mut state, 5, 1), NOTHING);
+        assert_eq!(selected(&state), None);
+    }
+
+    #[test]
+    fn one_two_and_three_clicks_select_nothing_a_word_and_a_row() {
+        for (clicks, expected) in [(1, None), (2, Some("101")), (3, Some("row 101 end"))] {
+            let mut state = pane(None);
+            press_in_pane(&mut state, &down(at(5, 1), clicks));
+            assert_eq!(selected(&state).as_deref(), expected, "{clicks} clicks");
+            release(&mut state, 5, 1);
+            assert_eq!(selected(&state).as_deref(), expected, "{clicks}, released");
+        }
+    }
+
+    #[test]
+    fn a_press_beside_the_grid_starts_at_the_nearest_drawn_cell() {
+        let mut state = pane(None);
+        press_in_pane(&mut state, &down(point(px(LEFT - 5.0), px(TOP + 24.0)), 1));
+        drag(&mut state, 2, 1);
+        assert_eq!(selected(&state).as_deref(), Some("row"));
+
+        // The strip of half a row under the last one.
+        let below = point(px(LEFT + 4.0), px(TOP + 5.25 * 16.0));
+        press_in_pane(&mut state, &down(below, 1));
+        drag(&mut state, 2, 4);
+        assert_eq!(selected(&state).as_deref(), Some("row"));
+        drag(&mut state, 6, 4);
+        assert_eq!(selected(&state).as_deref(), Some("row 104"));
+    }
+
+    #[test]
+    fn a_press_the_program_would_get_is_still_refused_beside_the_grid() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press_in_pane(&mut state, &down(point(px(LEFT - 5.0), px(TOP + 24.0)), 1));
+        assert!(!state.pointer_capture.is_held());
+    }
+
+    #[test]
+    fn a_left_press_clears_the_old_selection_and_a_right_or_middle_press_leaves_it() {
+        let mut state = pane(None);
+        select_first_word(&mut state);
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let other = MouseDownEvent {
+                button,
+                ..down(at(5, 1), 1)
+            };
+            assert!(!press_in_pane(&mut state, &other));
+            assert_eq!(selected(&state).as_deref(), Some("row"));
+        }
+        assert!(press(&mut state, 5, 1));
+        assert_eq!(selected(&state), None);
+    }
+
+    #[test]
+    fn a_left_press_the_program_gets_clears_the_selection_too() {
+        let mut state = pane(None);
+        select_first_word(&mut state);
+        let rows = (FIRST..).take(ROWS).map(line).collect();
+        let mode = Some(reporting(MouseTracking::Button));
+        update(&mut state, screen(FIRST, rows, mode));
+        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert!(press(&mut state, 5, 1));
+        assert!(state.selection.borrow().is_none());
+    }
+
+    #[test]
+    fn a_left_press_in_an_ended_pane_clears_its_selection_and_starts_none() {
+        let mut state = pane(None);
+        select_first_word(&mut state);
+        state.ended = Some(EndReason::Closed);
+        assert_eq!(selected(&state).as_deref(), Some("row"));
+        assert!(press_in_pane(&mut state, &down(at(5, 1), 2)));
+        assert!(state.selection.borrow().is_none());
+        assert!(!state.pointer_capture.is_held());
+    }
+
+    #[test]
+    fn a_shift_press_selects_over_a_reporting_program_even_once_shift_is_let_go() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        let press = MouseDownEvent {
+            modifiers: shift(),
+            ..down(at(0, 0), 1)
+        };
+        press_in_pane(&mut state, &press);
+        assert_eq!(drag(&mut state, 2, 0), REPAINT, "no bytes for the program");
+        assert_eq!(release(&mut state, 2, 0), NOTHING);
+        assert_eq!(selected(&state).as_deref(), Some("row"));
+    }
+
+    #[test]
+    fn a_reported_press_never_turns_into_a_selection() {
+        // Mode 1000 reports presses and releases, but no motion.
+        let mut state = pane(Some(reporting(MouseTracking::Normal)));
+        press(&mut state, 0, 0);
+        assert_eq!(drag(&mut state, 5, 1), NOTHING);
+        assert!(state.selection.borrow().is_none());
+        assert_eq!(
+            release(&mut state, 5, 1).report.as_deref(),
+            Some(b"\x1b[<0;6;2m".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_reported_drag_is_sent_once_for_each_cell_it_reaches() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press(&mut state, 0, 0);
+        assert_eq!(
+            drag(&mut state, 5, 1).report.as_deref(),
+            Some(b"\x1b[<32;6;2M".as_slice())
+        );
+        // Every pane's own listener delivers the same move again.
+        assert_eq!(drag(&mut state, 5, 1), NOTHING);
+    }
+
+    #[test]
+    fn a_double_click_stays_one_word_when_output_scrolls_under_a_still_pointer() {
+        let mut state = pane(None);
+        press_in_pane(&mut state, &down(at(5, 4), 2));
+        scrolled_to(&mut state, FIRST + 3);
+        let mut jitter = at(5, 4);
+        jitter.x += px(1.0);
+        let moved = MouseMoveEvent {
+            position: jitter,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(drag_in_pane(&mut state, &moved), NOTHING);
+        assert_eq!(release(&mut state, 5, 4), NOTHING);
+        assert_eq!(selected(&state).as_deref(), Some("104"));
+    }
+
+    #[test]
+    fn a_release_in_a_new_cell_takes_that_cell_in() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        assert_eq!(release(&mut state, 2, 0), REPAINT);
+        assert_eq!(selected(&state).as_deref(), Some("row"));
+    }
+
+    /// Scrolls the view back by `rows`, as a wheel does.
+    fn scroll_back(state: &AttachedState, rows: i64) {
+        state
+            .scrollback
+            .borrow_mut()
+            .scroll_by(rows, state.model.borrow().top_row(), id(0));
+    }
+
+    /// The reply to a request for the 20 rows above the live screen.
+    fn land_history(state: &mut AttachedState) {
+        let first = FIRST - 20;
+        state.scrollback.borrow_mut().begin_fetch(id(first), 20);
+        let rows = (first..FIRST)
+            .map(|offset| (id(offset), line(offset)))
+            .collect();
+        apply_page_reply(state, Page { rows });
+    }
+
+    #[test]
+    fn a_press_in_a_scrolled_back_view_starts_on_the_row_drawn_there() {
+        let mut state = pane(None);
+        land_history(&mut state);
+        scroll_back(&state, 3);
+        press(&mut state, 0, 1);
+        drag(&mut state, 5, 3);
+        release(&mut state, 5, 3);
+        assert_eq!(
+            selected(&state).as_deref(),
+            Some("row 98 end\nrow 99 end\nrow 10"),
+            "from a held row into the live screen"
+        );
+    }
+
+    #[test]
+    fn a_wheel_tick_during_a_drag_takes_the_end_with_the_view() {
+        let mut state = pane(None);
+        land_history(&mut state);
+        press(&mut state, 2, 0);
+        let before = view_top(&state);
+        scroll_back(&state, 2);
+        assert!(follow_view(&state, before));
+        assert_eq!(
+            selected(&state).as_deref(),
+            Some("w 98 end\nrow 99 end\nrow")
+        );
+        assert!(!follow_view(&state, view_top(&state)), "the view is still");
+    }
+
+    #[test]
+    fn a_drag_reaches_history_that_lands_after_the_wheel_moved() {
+        let mut state = pane(None);
+        press(&mut state, 2, 0);
+        let before = view_top(&state);
+        scroll_back(&state, 2);
+        assert!(!follow_view(&state, before), "nothing is held to draw yet");
+        land_history(&mut state);
+        assert_eq!(
+            selected(&state).as_deref(),
+            Some("w 98 end\nrow 99 end\nrow")
+        );
+    }
+
+    #[test]
+    fn a_finished_selection_follows_scrolling_output_and_ends_when_overwritten() {
+        let mut state = pane(None);
+        press(&mut state, 0, 3);
+        drag(&mut state, 6, 3);
+        release(&mut state, 6, 3);
+        scrolled_to(&mut state, FIRST + 2);
+        assert_eq!(selected(&state).as_deref(), Some("row 103"));
+
+        let mut rows: Vec<Row> = (FIRST + 2..).take(ROWS).map(line).collect();
+        rows[1] = row("overwritten");
+        update(&mut state, screen(FIRST + 2, rows, None));
+        assert!(state.selection.borrow().is_none());
     }
 }
 
@@ -4699,6 +5239,7 @@ mod declare_sizes_for_layout_tests {
             scrollback: Rc::new(RefCell::new(Scrollback::new())),
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
+            selection: Rc::default(),
             layout_gone: false,
         }
     }
@@ -4982,6 +5523,7 @@ mod reconciliation_cycle_tests {
             scrollback: Rc::new(RefCell::new(Scrollback::new())),
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
+            selection: Rc::default(),
             layout_gone: false,
         }
     }

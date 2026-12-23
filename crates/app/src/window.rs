@@ -7003,7 +7003,12 @@ mod attachment_tests {
                     let clock: Rc<dyn Clock> = Rc::new(SystemClock);
                     phase.handle_pane_attach_reply(tag, result, &clock);
                 }
-                other => panic!("expected an answer, got {other:?}"),
+                ClientEvent::Update { .. }
+                | ClientEvent::Ended { .. }
+                | ClientEvent::Page { .. }
+                | ClientEvent::Detached { .. }
+                | ClientEvent::Tree(_)
+                | ClientEvent::Disconnected => panic!("expected an answer to a call"),
             }
         }
 

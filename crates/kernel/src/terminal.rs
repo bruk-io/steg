@@ -1204,6 +1204,7 @@ impl Terminal {
     /// an arbitrary absolute row).
     fn build_page_row(&self, y: u32, cols: u16, palette: &[EngineRgb; 256]) -> Result<Row, Error> {
         let mut runs: Row = Vec::new();
+        let mut blanks = Vec::new();
         for x in 0..cols {
             let grid_ref = self
                 .engine
@@ -1222,16 +1223,9 @@ impl Terminal {
             let has_hyperlink = raw.has_hyperlink().map_err(Error::Engine)?;
             let resolved = resolved_cell_style(style, wide, has_hyperlink, palette);
             let text = graphemes_at(&grid_ref)?;
-
-            match runs.last_mut() {
-                Some(last) if last.style == resolved => last.text.push_str(&text),
-                _ => runs.push(Run {
-                    text,
-                    style: resolved,
-                }),
-            }
+            push_cell(&mut runs, &mut blanks, &text, resolved);
         }
-        Ok(runs)
+        Ok(finish_row(runs, blanks))
     }
 
     /// The address of the hyperlink at the given viewport cell, or `None`
@@ -1687,6 +1681,7 @@ fn build_row(
 ) -> Result<Row, Error> {
     let mut iteration = cells.update(row).map_err(Error::Engine)?;
     let mut runs: Row = Vec::new();
+    let mut blanks = Vec::new();
     while let Some(cell) = iteration.next() {
         let raw = cell.raw_cell().map_err(Error::Engine)?;
         let wide = wide_from(raw.wide().map_err(Error::Engine)?);
@@ -1702,16 +1697,51 @@ fn build_row(
         let resolved = resolved_cell_style(style, wide, has_hyperlink, palette);
         let mut text = String::new();
         cell.graphemes_utf8(&mut text).map_err(Error::Engine)?;
-
-        match runs.last_mut() {
-            Some(last) if last.style == resolved => last.text.push_str(&text),
-            _ => runs.push(Run {
-                text,
-                style: resolved,
-            }),
-        }
+        push_cell(&mut runs, &mut blanks, &text, resolved);
     }
-    Ok(runs)
+    Ok(finish_row(runs, blanks))
+}
+
+/// Adds one cell. A cell with no text waits in `blanks` and becomes a space, in its own
+/// style, only if text follows it, so trailing blanks stay unsent.
+///
+/// Without the space, a reader counting columns by characters places
+/// everything after the gap too far left.
+fn push_cell(runs: &mut Row, blanks: &mut Vec<CellStyle>, text: &str, style: CellStyle) {
+    if text.is_empty() {
+        blanks.push(style);
+        return;
+    }
+    for blank in blanks.drain(..) {
+        push_text(runs, " ", blank);
+    }
+    push_text(runs, text, style);
+}
+
+/// Extends the last run when it has the same style, or starts a new one.
+fn push_text(runs: &mut Row, text: &str, style: CellStyle) {
+    match runs.last_mut() {
+        Some(last) if last.style == style => last.text.push_str(text),
+        _ => runs.push(Run {
+            text: text.to_owned(),
+            style,
+        }),
+    }
+}
+
+/// Ends a row, dropping the blanks still waiting. A row with no text at all
+/// is one empty run in its first cell's style, never no runs, so its first
+/// run can always be read.
+fn finish_row(mut runs: Row, blanks: Vec<CellStyle>) -> Row {
+    if runs.is_empty()
+        && let Some(style) = blanks.into_iter().next()
+    {
+        runs.push(Run {
+            text: String::new(),
+            style,
+        });
+    }
+    runs
 }
 
 /// Resolves one cell's drawable style from its raw style and flags.
@@ -2780,6 +2810,88 @@ mod tests {
 
         let narrow_run = runs.iter().find(|r| r.text == "a").unwrap();
         assert_eq!(narrow_run.style.wide, Wide::Narrow);
+    }
+
+    /// A cell no program wrote, with text after it, is a column the reader
+    /// must still count (task 18).
+    mod blank_cells {
+        use steg_sdk::{Rgb, Row, Wide};
+
+        use super::Terminal;
+
+        /// The rows a fresh ten-column terminal shows after `input`, read
+        /// through `screen` and through `page`: the two build rows
+        /// separately, so each test must hold for both.
+        fn rows_both_ways(input: &str) -> [(&'static str, Vec<Row>); 2] {
+            let mut term = Terminal::new(10, 2, 100).unwrap();
+            term.write(input.as_bytes());
+
+            let screen = term.screen().unwrap().rows;
+            let page = term.page(term.top_row().unwrap(), 2).unwrap().rows;
+            let page = page.into_iter().map(|(_, row)| row).collect();
+
+            [("screen", screen), ("page", page)]
+        }
+
+        fn texts(row: &Row) -> Vec<&str> {
+            row.iter().map(|run| run.text.as_str()).collect()
+        }
+
+        #[test]
+        fn a_gap_left_by_moving_the_cursor_reads_as_spaces() {
+            for (reader, rows) in rows_both_ways("a\x1b[3Cb") {
+                assert_eq!(texts(&rows[0]), ["a   b"], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_gap_before_the_first_text_on_a_row_reads_as_spaces() {
+            for (reader, rows) in rows_both_ways("\x1b[2;3Hx") {
+                assert_eq!(texts(&rows[1]), ["  x"], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_gap_after_a_wide_character_keeps_the_next_text_in_its_column() {
+            for (reader, rows) in rows_both_ways("好\x1b[2Cb") {
+                let row = &rows[0];
+                assert_eq!(texts(row), ["好", "  b"], "{reader}");
+
+                // The wide character is two columns, so the gap is columns
+                // 2 and 3, and `b` is in column 4.
+                assert_eq!(row[0].style.wide, Wide::Wide, "{reader}");
+                assert_eq!(row[1].style.wide, Wide::Narrow, "{reader}");
+            }
+        }
+
+        #[test]
+        fn blank_cells_after_the_last_text_are_not_sent() {
+            for (reader, rows) in rows_both_ways("hi") {
+                assert_eq!(texts(&rows[0]), ["hi"], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_gap_keeps_its_own_style_not_that_of_the_text_after_it() {
+            let palette_red = Rgb {
+                r: 204,
+                g: 102,
+                b: 102,
+            };
+            for (reader, rows) in rows_both_ways("ab\x1b[31m\x1b[3Ccd") {
+                let row = &rows[0];
+                assert_eq!(texts(row), ["ab   ", "cd"], "{reader}");
+                assert_eq!(row[0].style.fg, None, "{reader}");
+                assert_eq!(row[1].style.fg, Some(palette_red), "{reader}");
+            }
+        }
+
+        #[test]
+        fn an_untouched_row_is_exactly_one_empty_run() {
+            for (reader, rows) in rows_both_ways("hi") {
+                assert_eq!(texts(&rows[1]), [""], "{reader}");
+            }
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ use gpui::{
 use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
 
+use crate::actions::{Action, action_for};
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
@@ -1858,40 +1859,43 @@ impl AppWindow {
             cx.notify();
         }
         let keystroke = &event.keystroke;
-        if is_paste_keystroke(keystroke) {
-            // The one line that reads the real clipboard - `send_pasted_text` is the
-            // rest, and is what review's own second round asked be testable without one
-            // (its own module-level doc). Consumed either way once recognised as the
-            // gesture, even when the clipboard holds nothing - never falls through to
-            // `key_to_bytes` (which would return `None` for it regardless, `keys.rs`'s
-            // own `modifiers.platform` check) or to the IME path.
-            // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
-            // `Writer::disarm` already makes the send itself a no-op; there is simply
-            // nothing left to paste into.
-            if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
-                && state.ended.is_none()
-            {
-                // R3: "... or pasting returns the view to the live screen first" -
-                // `send_pasted_text` goes straight to `Writer::send_input`, never through
-                // `send_typed`, so this needs its own call (`send_typed`'s own doc on the
-                // other one).
-                state.scrollback.borrow_mut().reset();
-                let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-                send_pasted_text_for_model(
-                    writer,
-                    state.stream,
-                    &state.model.borrow(),
-                    clipboard_text.as_deref(),
-                );
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if is_copy_keystroke(keystroke) {
-            // Consumed even with nothing to copy, like paste. The view and the selection stay
-            // as they are, and an ended pane's text can still be copied.
-            if let Some(text) = self.phase.current_pane().and_then(text_to_copy) {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+        // A bound key is always consumed, even when there is nothing for it to act on.
+        if let Some(action) = action_for(keystroke) {
+            match action {
+                Action::Copy => {
+                    // The view and the selection stay as they are, and an ended pane's text can
+                    // still be copied.
+                    if let Some(text) = self.phase.current_pane().and_then(text_to_copy) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                Action::Paste => {
+                    // The one line that reads the real clipboard - `send_pasted_text` is the
+                    // rest, and is what review's own second round asked be testable without one
+                    // (its own module-level doc). Consumed either way once recognised as the
+                    // gesture, even when the clipboard holds nothing - never falls through to
+                    // `key_to_bytes` (which would return `None` for it regardless, `keys.rs`'s
+                    // own `modifiers.platform` check) or to the IME path.
+                    // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
+                    // `Writer::disarm` already makes the send itself a no-op; there is simply
+                    // nothing left to paste into.
+                    if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
+                        && state.ended.is_none()
+                    {
+                        // R3: "... or pasting returns the view to the live screen first" -
+                        // `send_pasted_text` goes straight to `Writer::send_input`, never through
+                        // `send_typed`, so this needs its own call (`send_typed`'s own doc on the
+                        // other one).
+                        state.scrollback.borrow_mut().reset();
+                        let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
+                        send_pasted_text_for_model(
+                            writer,
+                            state.stream,
+                            &state.model.borrow(),
+                            clipboard_text.as_deref(),
+                        );
+                    }
+                }
             }
             cx.stop_propagation();
             return;
@@ -2734,26 +2738,6 @@ fn send_pasted_text_for_model(
     send_pasted_text(writer, stream, clipboard_text, model.bracketed_paste());
 }
 
-/// A plain Cmd-V: the exact gesture the approved plan names, no more.
-fn is_paste_keystroke(keystroke: &gpui::Keystroke) -> bool {
-    is_plain_command_key(keystroke, "v")
-}
-
-/// A plain Cmd-C. Ctrl-C is not one: that is the program's interrupt.
-fn is_copy_keystroke(keystroke: &gpui::Keystroke) -> bool {
-    is_plain_command_key(keystroke, "c")
-}
-
-/// `key` with the command key and nothing else (not Cmd-Shift, not Cmd-Option).
-fn is_plain_command_key(keystroke: &gpui::Keystroke, key: &str) -> bool {
-    keystroke.key == key
-        && keystroke.modifiers.platform
-        && !keystroke.modifiers.control
-        && !keystroke.modifiers.shift
-        && !keystroke.modifiers.alt
-        && !keystroke.modifiers.function
-}
-
 /// The text Cmd-C hands to the clipboard, or `None` to leave the clipboard as it is.
 fn text_to_copy(state: &AttachedState) -> Option<String> {
     state.selection.borrow().as_ref()?.text()
@@ -3403,105 +3387,6 @@ mod resolve_stream_tests {
     fn should_replace_phase_on_disconnect_is_true_for_no_panes_attached_at_all() {
         let panes: HashMap<steg_sdk::PaneId, bool> = HashMap::new();
         assert!(should_replace_phase_on_disconnect(&panes, |ended| *ended));
-    }
-}
-
-#[cfg(test)]
-mod paste_keystroke_tests {
-    use gpui::Modifiers;
-
-    use super::is_paste_keystroke;
-
-    fn keystroke(key: &str, modifiers: Modifiers) -> gpui::Keystroke {
-        gpui::Keystroke {
-            modifiers,
-            key: key.to_owned(),
-            key_char: None,
-        }
-    }
-
-    #[test]
-    fn a_plain_cmd_v_is_the_paste_keystroke() {
-        let modifiers = Modifiers {
-            platform: true,
-            ..Modifiers::default()
-        };
-        assert!(is_paste_keystroke(&keystroke("v", modifiers)));
-    }
-
-    #[test]
-    fn v_with_no_command_key_is_not_the_paste_keystroke() {
-        assert!(!is_paste_keystroke(&keystroke("v", Modifiers::default())));
-    }
-
-    #[test]
-    fn a_different_key_with_the_command_key_is_not_the_paste_keystroke() {
-        let modifiers = Modifiers {
-            platform: true,
-            ..Modifiers::default()
-        };
-        assert!(!is_paste_keystroke(&keystroke("c", modifiers)));
-    }
-
-    /// Cmd-Shift-V, Cmd-Option-V and the like are a different gesture - the approved
-    /// plan names plain Cmd-V only, no more.
-    #[test]
-    fn cmd_v_with_another_modifier_held_too_is_not_the_paste_keystroke() {
-        for modifiers in [
-            Modifiers {
-                platform: true,
-                shift: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                platform: true,
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                platform: true,
-                control: true,
-                ..Modifiers::default()
-            },
-        ] {
-            assert!(!is_paste_keystroke(&keystroke("v", modifiers)));
-        }
-    }
-}
-
-#[cfg(test)]
-mod copy_keystroke_tests {
-    use gpui::Modifiers;
-
-    use super::is_copy_keystroke;
-
-    fn is_copy(key: &str, modifiers: Modifiers) -> bool {
-        is_copy_keystroke(&gpui::Keystroke {
-            modifiers,
-            key: key.to_owned(),
-            key_char: None,
-        })
-    }
-
-    #[test]
-    fn only_a_plain_cmd_c_is_the_copy_keystroke() {
-        let command = Modifiers {
-            platform: true,
-            ..Modifiers::default()
-        };
-        assert!(is_copy("c", command));
-        assert!(!is_copy("v", command));
-        assert!(!is_copy("c", Modifiers::default()));
-        let control = Modifiers {
-            control: true,
-            ..Modifiers::default()
-        };
-        assert!(!is_copy("c", control), "Ctrl-C belongs to the program");
-        let shifted = Modifiers {
-            shift: true,
-            ..command
-        };
-        assert!(!is_copy("c", shifted));
     }
 }
 

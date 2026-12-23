@@ -1823,6 +1823,24 @@ mod tests {
     }
 
     #[test]
+    fn held_rows_pulled_back_into_the_live_screen_are_dropped_not_kept_stale() {
+        let mut scrollback = seeded(5); // row 0..row 4 at offsets 1000..1004
+
+        // The pane is made taller: two rows of history are live again, same epoch.
+        scrollback.observe_screen(row_id(0, 1003), row_id(0, 0), false);
+        // The program may write on them there, then output pushes them back into history.
+        scrollback.observe_screen(row_id(0, 1005), row_id(0, 0), false);
+
+        assert_eq!(
+            scrollback.row(row_id(0, 1002)),
+            Some(&sample_row("row 2")),
+            "a row that stayed in history is still what was fetched"
+        );
+        assert_eq!(scrollback.row(row_id(0, 1003)), None);
+        assert_eq!(scrollback.row(row_id(0, 1004)), None);
+    }
+
+    #[test]
     fn rows_to_draw_while_following_live_is_exactly_the_live_rows_unchanged() {
         let scrollback = seeded(5);
         let live = live_rows(24);

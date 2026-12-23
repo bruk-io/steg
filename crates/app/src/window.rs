@@ -581,6 +581,17 @@ fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
     }
 }
 
+/// Says that the panes of a tab that has gone were closed. A running pane says so itself when
+/// its stream ends; one whose program had already ended hears nothing more. True if any had.
+fn mark_ended_panes_closed(panes: &mut HashMap<steg_sdk::PaneId, AttachedState>) -> bool {
+    let mut any = false;
+    for reason in panes.values_mut().filter_map(|state| state.ended.as_mut()) {
+        *reason = steg_sdk::EndReason::Closed;
+        any = true;
+    }
+    any
+}
+
 /// a-window-to-work-in/26: resolves a stream-borne event's own stream to that pane's
 /// state, through `streams` - the only way `handle_client_event`'s `Update`/`Page` arms
 /// (and `Ended`'s own ordinary half, `resolve_ended_stream` beside this) ever reach a
@@ -1516,8 +1527,8 @@ impl Phase {
     /// only ever the one in-flight call this state names, but the check costs nothing and
     /// stays honest about what it is for). A refusal (the shown tab itself closed, say) or
     /// a reply that does not decode as a `TabRecord` is a soft, whole-cycle failure - task
-    /// 11's own named limit: nothing recovers the window from its own tab being gone, and
-    /// nothing in this task invents a reason the server never gave. Otherwise, diffs the
+    /// 11's own named limit: nothing recovers the window from its own tab being gone. A tab
+    /// that has gone does mark its ended panes closed (`mark_ended_panes_closed`). Otherwise, diffs the
     /// fresh layout's own leaves against `panes`: nothing missing completes the cycle at
     /// once (`commit_reconciliation`); anything missing sends that pane's own
     /// `pane.attach` and waits (`Reconciliation::AwaitingAttaches`).
@@ -1535,13 +1546,16 @@ impl Phase {
         if awaiting != tag {
             return false;
         }
+        let tab_gone =
+            matches!(&result, Err(error) if error.code == steg_sdk::ErrorCode::NoSuchTarget);
         let fresh = result
             .ok()
             .and_then(|value| serde_json::from_value::<steg_sdk::TabRecord>(value).ok());
         let Some(fresh) = fresh else {
             attachment.reconciliation = Reconciliation::Idle;
+            let repaint = tab_gone && mark_ended_panes_closed(&mut attachment.panes);
             self.maybe_start_pending_cycle();
-            return false;
+            return repaint;
         };
         let fresh_leaves = fresh.layout.leaves();
         let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh_leaves);
@@ -7280,6 +7294,51 @@ mod attachment_tests {
                 break;
             }
         }
+    }
+
+    /// Closing a tab's last pane closes the tab. One whose program had already ended gets no
+    /// second end frame, so the refused `tab.show` is all that says it has gone.
+    #[test]
+    fn closing_an_ended_last_pane_says_it_was_closed() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        end_program(&mut phase, 1);
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 1));
+        server.answer(&mut phase, "pane.close", done());
+        phase.handle_tree_event(&TreeEvent::TabClosed {
+            id: TabId::from_raw(1),
+        });
+        assert_eq!(server.next(), show_tab());
+        let gone = ApiError::new(ErrorCode::NoSuchTarget, "no such tab");
+        server.answer(&mut phase, "tab.show", Response::Error(gone));
+        assert_eq!(ended(&phase, 1), Some(EndReason::Closed));
+    }
+
+    /// Only a tab that is gone means its panes are.
+    #[test]
+    fn a_tab_show_refused_for_another_reason_leaves_an_ended_pane_as_it_was() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        end_program(&mut phase, 1);
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_tab());
+        server.answer(&mut phase, "tab.show", refused());
+        let exited = EndReason::ProgramExited { exit_code: 0 };
+        assert_eq!(ended(&phase, 1), Some(exited));
+    }
+
+    fn end_program(phase: &mut Phase, id: u64) {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        let state = attachment.panes.get_mut(&pane(id)).expect("the pane");
+        state.ended = Some(EndReason::ProgramExited { exit_code: 0 });
+    }
+
+    fn ended(phase: &Phase, id: u64) -> Option<EndReason> {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        attachment.panes[&pane(id)].ended
     }
 
     #[test]

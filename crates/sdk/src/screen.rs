@@ -594,12 +594,12 @@ pub enum ScreenUpdate {
 ///
 /// Arithmetic, for why 128 specifically: one run, with every `CellStyle`
 /// field populated (`fg` and `bg` both `Some`, every boolean `true`,
-/// `underline_colour` `Some`, and a multi-codepoint grapheme cluster
-/// such as a four-person family emoji in `text`) serialises, as plain
-/// JSON, to 322 bytes (measured, and confirmed independently on this
-/// pull request's own re-review). At `MAX_PAGE_ROWS` (128) rows, that
-/// worst case crosses [`crate::MAX_PAYLOAD`] at about 203 columns
-/// (`8_388_603 / 128 / 322 ≈ 203.7`) - which is exactly the scenario
+/// `underline_colour` `Some`, all three colour numbers two digits, a curly
+/// underline, and a multi-codepoint grapheme cluster such as a four-person
+/// family emoji in `text`) serialises, as plain JSON, to 368 bytes
+/// (measured). At `MAX_PAGE_ROWS` (128) rows, that
+/// worst case crosses [`crate::MAX_PAYLOAD`] at about 178 columns
+/// (`8_388_603 / 128 / 368 ≈ 178.1`) - which is exactly the scenario
 /// `PAGE_REPLY_BUDGET`'s own trim exists to catch, not a case this
 /// constant closes on its own. 128 is the smallest round number at or
 /// above the largest `rows` this crate's own functional tests already

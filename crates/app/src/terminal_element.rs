@@ -1969,9 +1969,11 @@ mod tests {
     #[test]
     fn a_run_shaped_in_light_is_not_reused_in_dark() {
         let only = |change: fn(&mut CellStyle)| {
-            // Text given by value, so only the changed colour differs between the two.
+            // Text given by value and no underline, which would take the text's colour: only
+            // the changed colour can then differ between the two.
             let mut style = CellStyle {
                 fg: Some(SENT),
+                underline: Underline::None,
                 ..style()
             };
             change(&mut style);
@@ -1980,7 +1982,13 @@ mod tests {
         for (what, run) in [
             ("text", only(|style| style.fg_ansi = Some(1))),
             ("background", only(|style| style.bg_ansi = Some(1))),
-            ("underline", only(|style| style.underline_ansi = Some(1))),
+            (
+                "underline",
+                only(|style| {
+                    style.underline = Underline::Single;
+                    style.underline_ansi = Some(1);
+                }),
+            ),
             ("default text", only(|style| style.fg = None)),
         ] {
             assert_ne!(key_in(&run, &light()), key_in(&run, &dark()), "{what}");

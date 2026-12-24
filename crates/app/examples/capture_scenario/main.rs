@@ -298,6 +298,11 @@ fn main() {
                     cx,
                     scenario.program.argv().to_vec(),
                     Rc::clone(&scenario_clock) as Rc<dyn steg_app::clock::Clock>,
+                    if scenario.reduce_motion {
+                        || true
+                    } else {
+                        || false
+                    },
                 )
             })
         })

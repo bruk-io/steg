@@ -26,6 +26,7 @@ mod scrollback;
 mod selection;
 mod size;
 mod startup;
+mod status_motion;
 mod tabs;
 mod terminal_element;
 mod window;

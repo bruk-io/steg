@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
+use crate::accessibility::reduce_motion_enabled;
 use crate::actions::{Action, PaneAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
@@ -38,6 +39,7 @@ use crate::scrollback::Scrollback;
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
+use crate::status_motion::StatusMotion;
 use crate::tabs::{self, PointerChange};
 use crate::terminal_element::{self, CursorFadeState, RowCache};
 
@@ -1227,6 +1229,10 @@ pub struct AppWindow {
     /// supplies one of its own (task 06) - a scenario-held clock, set once here at
     /// construction and handed to `cursor_fade_state` unchanged on every attach.
     clock: Rc<dyn Clock>,
+    /// What moves about the statuses in the tabs and the captions.
+    status_motion: StatusMotion,
+    /// Reads whether Reduce Motion is on: from macOS, or as a scenario says.
+    reduce_motion: fn() -> bool,
 }
 
 impl AppWindow {
@@ -1234,12 +1240,14 @@ impl AppWindow {
     /// keeps today's behaviour, the login shell, unchanged (`startup::spawn`'s own doc);
     /// `clock` is what `CursorFadeState`'s phase is read from once attached (R8). Both are
     /// widened parameters on a function `main.rs` already called before this task, not a
-    /// new one opened for an example's own sake (R11).
+    /// new one opened for an example's own sake (R11). `reduce_motion` is asked at every frame
+    /// whether to keep still.
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
         program: Vec<String>,
         clock: Rc<dyn Clock>,
+        reduce_motion: fn() -> bool,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1275,7 +1283,9 @@ impl AppWindow {
             ime: ImeState::default(),
             tab_pointer: tabs::Pointer::default(),
             home: std::env::var("HOME").ok(),
+            status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
+            reduce_motion,
         }
     }
 
@@ -3545,6 +3555,9 @@ impl Render for AppWindow {
                 attachment.writer.send_input(stream, bytes);
             }
         }
+        // Read at every frame, so turning it on stops what moves at once. What is still when it
+        // is turned off starts at the next frame anything draws.
+        cx.set_reduce_motion((self.reduce_motion)());
         let theme = Theme::with_default_session(self.appearance);
         match &self.phase {
             Phase::Connecting => placeholder(&theme, "connecting…"),
@@ -3603,6 +3616,9 @@ impl Render for AppWindow {
                     .interactivity()
                     .on_any_mouse_down(cx.listener(Self::on_mouse_down));
                 let current_pane = current_pane_for_display(attachment);
+                let motion = self
+                    .status_motion
+                    .frame(&attachment.records, cx.reduce_motion());
                 for (pane_id, rect, state) in
                     panes_in_layout_order(&attachment.layout, content, &attachment.panes)
                 {
@@ -3638,7 +3654,10 @@ impl Render for AppWindow {
                         title,
                         directory.map(Into::into),
                         active,
-                        status,
+                        status.map(|status| {
+                            let moment = motion.bar(pane_id, status, rect.size.width);
+                            (tabs::ring(status), moment)
+                        }),
                         false,
                         rect.size.width,
                         &theme,
@@ -3678,7 +3697,7 @@ impl Render for AppWindow {
                     container = container.child(pane_element);
                 }
                 // Drawn before the tabs are known, so the panes never move.
-                container.child(tabs::render(
+                let container = container.child(tabs::render(
                     &attachment.tabs,
                     attachment.tab_id,
                     &attachment.records,
@@ -3686,6 +3705,7 @@ impl Render for AppWindow {
                     window.viewport_size().width,
                     &self.tab_focus,
                     &theme,
+                    |pane, status| motion.ring(pane, status),
                     |click| {
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                             match click {
@@ -3702,7 +3722,11 @@ impl Render for AppWindow {
                             cx.notify();
                         })
                     },
-                ))
+                ));
+                let moving = motion.is_moving();
+                self.status_motion
+                    .drive(moving, cx, |this| &mut this.status_motion);
+                container
             }
         }
     }
@@ -3743,8 +3767,15 @@ pub fn run() {
                 ..Default::default()
             },
             |window, cx| {
-                let view =
-                    cx.new(|cx| AppWindow::new(window, cx, Vec::new(), Rc::new(SystemClock)));
+                let view = cx.new(|cx| {
+                    AppWindow::new(
+                        window,
+                        cx,
+                        Vec::new(),
+                        Rc::new(SystemClock),
+                        reduce_motion_enabled,
+                    )
+                });
                 window.on_window_should_close(cx, {
                     let view = view.clone();
                     move |_window, cx| {

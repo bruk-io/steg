@@ -57,7 +57,6 @@ use steg_ui::foundations::TerminalTheme;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::AppWindow;
-use crate::accessibility::reduce_motion_enabled;
 use crate::clock::{Clock, SystemClock};
 use crate::metrics::{CellMetrics, terminal_font_features};
 use crate::model::{Model, columns_per_grapheme, run_columns};
@@ -1386,7 +1385,7 @@ fn paint_cursor(
         window_active,
         pane_focused,
         matches!(cursor.blink_request, BlinkRequest::Steady),
-        reduce_motion_enabled(),
+        cx.reduce_motion(),
         ended,
     );
     // The one call that decides whether to arm a new wake - `paint_cursor_fade` (the

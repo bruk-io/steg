@@ -359,7 +359,7 @@ Checked by: a unit test of the layout in both states, and one that a window that
 
 ### R48: The tabs that fit are whole and can be clicked, down to the smallest window
 
-The room for the lights comes out of what the tabs and chips share, and R29's order holds: chips shorten before a tab goes below 120px. The smallest window becomes 350px wide, from 212px, so that it holds the lights, a 72px name, one tab at 72px and the three buttons. When a longer name would push those out, the name is cut with an ellipsis, to no less than 72px.
+The room for the lights comes out of what the tabs and chips share, and R29's order holds: chips shorten before a tab goes below 120px. The smallest window becomes 350px wide, from 212px, so that it holds the lights, a 72px name, one tab at 72px and the three buttons. When a longer name would push those out, the name is cut with an ellipsis, to no less than 72px. Tabs that do not all fit scroll (R55).
 
 Checked by: unit tests that nothing in the bar passes the window's right edge, at 350px and at 900px, with a short and a 240px name, one tab and many, in and out of full screen; the existing scenarios that click in the bar, with their points moved.
 
@@ -412,6 +412,25 @@ Checked by: a unit test of each button's text, with the shortcut read from the t
 When the pointer leaves the button it fades out over 120ms, or goes at once with Reduce Motion. It goes at once, even while fading, on a press, a scroll or a key press, when the window stops being the active one, and when its button goes away or is covered by the palette. Any of these, the pointer leaving included, also ends the half second's wait. It does not come back until the pointer has left the button and returned. It takes no click, scroll or keyboard focus, shown or fading: what is under it gets them. Moving to the next button starts a new half second at once, whether or not the last tooltip is still fading.
 
 Checked by: a window test of each of these, while waiting, while shown and while fading out; that leaving fades it over 120ms, and not with Reduce Motion; that the next button's tooltip comes half a second after the pointer reaches it, with the last one still fading at the start; and of a click where the tooltip is, shown and fading, reaching what is under it.
+
+### R55: When the tabs do not all fit, they scroll, and none is out of reach
+
+Every tab is in one row, in order. "They shrink together as tabs are added, and at 72px the track scrolls instead" (`project/Molecules.dc.html`, "Tab", rules). A scroll over the tabs, sideways or with an ordinary wheel, moves the row under the fingers and stops at its first and last tab. A tab at either edge may be cut, and what is seen of it can be clicked. The open session's name and the "+" stay where they are, whole, at the two ends of the track. Tabs that all fit do not move.
+
+Today the bar draws one group of tabs at a time, and the others can be reached only by key or from the palette.
+
+Checked by: unit tests of the row's place at both ends, with one tab, as many as fit, one more and forty, at 350px and at 900px; window tests of a scroll each way, and of a click on a tab that was out of view and on a cut one; a scenario of a scroll, in light and in dark.
+
+### R56: The current tab is always in view, and the bar still holds under the pointer
+
+- **When the current tab changes**, however it was changed, the row moves just far enough to show it whole. A new tab is shown so too.
+- **While the pointer is over the bar**, a scroll may take the current tab out of view, to reach another. Nothing else moves the row then but a change of the current tab, or a row grown too short for its place: closing one tab after another does not send it back.
+- **Once the pointer leaves the bar**, and whenever it is elsewhere, the current tab is whole in view, at any window size.
+- **After the row moves under a pointer at rest**, the tab now under it is the one highlighted, with its close button.
+
+The tabs keep their width while the pointer is over the bar, and the second click of a double click on a close button still does nothing. That holds too when the first click was on a tab that then moved.
+
+Checked by: a unit test of each case; window tests that choose a tab by key, by click and from the server, that close two tabs after a scroll, that narrow the window, and that scroll under a pointer at rest and then click the close button; one of a double click on a cut tab, which closes nothing.
 
 ## Design
 
@@ -488,6 +507,17 @@ Decided by an Opus agent for the owner: extending this intent; `pane.start` rath
 - **GPUI's own tooltip is not used.** It has the half second, but puts the tooltip 1px from the pointer, so over the button, and leaves it up when something covers the button (`crates/gpui/src/window.rs`, `prepaint_tooltip`; `crates/gpui/src/elements/div.rs`, at the pinned commit).
 
 Decided by an Opus agent for the owner: extending this intent; "Close pane", which `project/App.dc.html` names the button, where card 08 draws "Close"; "↵" and "esc" for the find field's buttons, a tooltip on a muted split, the side it takes near an edge and all of R54 but the fade when the pointer leaves, on which the design is silent; and what C-tooltips leaves out.
+
+### Many tabs (R55, R56)
+
+App only: no server or wire change.
+
+- **`crates/app/src/tabs.rs`** loses `barful`. All tabs are one width, so the row's place is a sum, decided without a window beside `HeldWidth`, which already knows whether the pointer is over the bar. Every tab counts towards the shared width, so tabs that do not fit are 72px.
+- **GPUI's `ScrollHandle` is not used** to bring a tab into view: it goes by where things were in the last frame (`scroll_to_active_item`, `crates/gpui/src/elements/div.rs`, at the pinned commit), so a new tab would be out of view for one.
+- **The highlight** needs its own handling: GPUI tells an element that the pointer is on it only when the pointer moves (the same file, the hover listener).
+- **`click_in_bar`** (`crates/app/src/window.rs`) keeps its guard on double clicks unchanged.
+
+Decided by an Opus agent for the owner, the design being silent: extending this intent; no fade or edge where the row is cut; the name and "+" staying put; an ordinary wheel moving the row; moving at once, with no animation; and all of R56.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -738,6 +768,14 @@ The headless capture tool draws no macOS window: no lights, no moving, no double
 - **A status in words.** The card shows "blocked" on a ring. A tab's ring gives way to its close button under the pointer, so there is nothing to rest on.
 - **Names cut short**, of tabs, chips and folders. The card is only for icons.
 - **It can cover the buttons next to it** while it shows, as "beside the icon" puts it there. In light, over the current pane, it is white on white with no edge, as the design's colours have it.
+
+### C-many-tabs: What scrolling tabs leaves out
+- owner: Bruk
+
+- **A sign that there are more.** The design draws none. A cut tab shows it, but at some widths the edge falls between two tabs, and then nothing does.
+- **A ring out of view** is not seen until its tab is. The palette shows it (R34).
+- **A cut tab moves when it is clicked**, so its close button can come under the pointer. A double click is covered; a slower second click there closes it.
+- **More session chips than fit** are still not drawn (C-sessions).
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

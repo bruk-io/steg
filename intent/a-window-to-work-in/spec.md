@@ -258,25 +258,39 @@ Checked by: a test for each kind of input with the palette open and the server s
 
 It opens the palette with ">" typed; typing ">" first in an open one does the same, and Backspace over it returns to R34's list. An action is named by what it acts on, then what it does, with its shortcut beside it: "Pane: Split right", Cmd-D. Typing narrows by title.
 
-Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers, and closing a tab. An action the window cannot do yet is not listed: filling the tab, find, renaming, a session's colour, moving the bar, settings and plugins. Each joins with the work that builds it.
+Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, find, renaming, a session's colour, moving the bar, settings and plugins. Each joins with the work that builds it.
 
-Running one closes the palette and does exactly what the shortcut does, to the current pane.
+Running one closes the palette and does exactly what its shortcut or button does, to the current pane or tab.
 
-Checked by: a unit test that every bound action is listed with its key, so a new one cannot be forgotten; a test that each does what its key does; a capture-scenario that splits a pane from the palette; a still.
+Checked by: a unit test that every bound action is listed with its key, so a new one cannot be forgotten; a test that each does what its key or button does; a capture-scenario that splits a pane from the palette; a still.
 
 ### R37: Closing something that is running asks first
 
-Closing a pane or a tab that has a program running opens the palette at a question (`project/States.dc.html`, "Closing something that is still running"): "Close tab: tests", "Keep it running" selected, "Close anyway", and what it would end. Only "Close anyway" ends it. Return, Escape and a click outside all keep it, and typed letters do nothing. Today the close is refused and nothing says so.
+Closing a pane or a tab that has a program running opens the palette at a question (`project/States.dc.html`, "Closing something that is still running"): "Close tab: tests", "Keep it running" selected, "Close anyway", and what is known to be running (below). Only "Close anyway" ends it. Return, Escape and a click outside all keep it, and typed letters do nothing. Today the close is refused and nothing says so.
 
 The server decides what is running, as now (doc-15 R127): an idle prompt or an ended program closes at once. If what was to be closed goes away by itself, the question does too.
 
-Checked by: tests that a refusal opens it, that each way of keeping sends nothing, and that "Close anyway" closes that pane or tab and no other; a capture-scenario closing a tab that runs `sleep`, kept and then closed; a still.
+**It never claims less than may end.** A pane is known to be running when its status is running or, if it was started with a command, when that program has not ended (`program_status`). A live shell with no running status is unknown, not idle: bash, a shell inside a shell and some zsh setups report nothing. So the footer says:
+
+| | Closing a pane | Closing a tab |
+|---|---|---|
+| Known to be running, no unknown pane | "cargo test is still running" | the same, naming each |
+| Known, and unknown panes too | - | "cargo test is still running, and there may be more" |
+| None known | "A program is still running" | "At least one program is still running" |
+
+"Close anyway" has "ends cargo test" beside it only in the first row, and "ends everything in it" in the others.
+
+**The question comes with the server's answer, so it may come late.** Only a key pressed after it is drawn can answer it. A key already down then, such as the Return that ran "Pane: Close", does nothing to it until it is let go and pressed again. If the palette is open when the answer comes, the question is not shown, then or later: the list keeps its keys, nothing is closed, and the close can be asked for again.
+
+Checked by: tests that a refusal opens it, that each way of keeping sends nothing, and that "Close anyway" closes that pane or tab and no other; a test of the words for a marked shell, an unmarked shell, a command pane, and a tab with a marked and an unmarked one; a test of Cmd-W, then Cmd-P, then the refusal, then Down and Return, which goes to the listed pane and sends no forced close; a test of "Pane: Close" run with Return held through the refusal, which leaves the question open; a capture-scenario closing a tab that runs `sleep`, kept and then closed; a still.
 
 ### R38: A whole session can be ended from the window, and it always asks
 
-"Session: End" joins R36's list. It asks as R37 does, even when nothing is running: "Keep the session" selected, "End it" with how many tabs it closes, and how many programs are running. Ended, the window shows R33.
+"Session: End" joins R36's list. It asks as R37 does, even when nothing is running: "Keep the session" selected, "End it" with how many tabs it closes. R37's rule for a key already down holds here too. Ended, the window shows R33.
 
-Checked by: tests that it asks with nothing running, and that keeping sends nothing; a capture-scenario that ends the open session; a still.
+The footer counts by R37's rule: "2 programs are still running" only when no pane is unknown; "At least 2 programs are still running" when some are; "Programs may be running in it" when none is known but some pane is unknown, or its panes have not been read yet; "Nothing is running in it" only when every program in it has ended.
+
+Checked by: tests that it asks with nothing running, that keeping sends nothing, and that Return held from the list answers nothing; a test of each of the four footers, among them a session whose only pane is an unmarked shell running a program, and one with a marked and an unmarked shell; a capture-scenario that ends the open session; a still.
 
 ### R39: Typing "?" first lists what the palette can do
 
@@ -311,10 +325,10 @@ All of it is in the app and `steg-ui`; the server and the wire do not change.
 - **Going there:** `pane.focus` already makes the pane's tab its session's current one (doc-15 R85). The window then shows that session as R30 does. In another session the request is sent because the person chose that pane, not because they switched.
 - **Keeping input away:** keys (`on_key_down`), input-method text (`replace_text_in_range`), presses and the wheel each arrive separately in `crates/app/src/window.rs`. Each asks first whether the palette is open.
 - **Asking before a close:** the window sends the close without force, as now. The server's `ProgramRunning` refusal opens the question, and "Close anyway" sends the same close with force. Nothing new decides what is running.
-- **Naming what is running:** the titles of the panes whose status is running. A shell steg gets no marks from reports none; then it says "A program is still running", as the design's mock does.
+- **Naming what is running:** the titles of the panes known to be running, from `status`, `program` and `program_status` in `pane.list`. The server's own test, a foreground job, is not on the wire, so R37 and R38 say what is not known.
 - **steg-ui:** the palette's input, row, group label and empty result (new), and the overlay that holds them (new).
 
-Decided by an Opus agent for the owner: extending this intent; the order above; every pane listed, those in the open tab included, where the design's mock leaves them out (doc-10 R21 says any pane); "Recent" being this window's own memory, lost when it closes; and what C-palette leaves out.
+Decided by an Opus agent for the owner: extending this intent; the order above; every pane listed, those in the open tab included, where the design's mock leaves them out (doc-10 R21 says any pane); "Recent" being this window's own memory, lost when it closes; the words for what is not known to be running, where the design's mock says "Nothing is running in it"; dropping a question that comes while the palette is open; and what C-palette leaves out.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -529,6 +543,7 @@ The window's ground stays flat. The design calls a wash of the session's colour 
 - **Cmd-Return, "open beside":** the design says it opens the chosen pane beside the current one. A pane is in one tab, so it would have to move out of its own, and nothing says whether that is meant. Proposed: leave it out until it is.
 - **"Needs you" holds only failed panes.** Waiting for a person needs the status protocol, in M2 (decision-7).
 - **Two sizes are used unconfirmed:** 40px kept clear in a window under 720px wide, and a height of at most 60% of the window (doc-10, "not yet confirmed").
+- **An exact count of what is running** needs the server to say which panes have a foreground job, a new field on the wire. Proposed: add it if "may be running" proves too vague.
 - **Settings, a session's colour, renaming and find** are later work, on top of R36.
 
 ### C-carried: Q1 and Q7 are carried unchanged

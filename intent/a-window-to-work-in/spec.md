@@ -405,13 +405,13 @@ Resting the pointer on one for half a second shows a tooltip (`project/Atoms.dc.
 
 It is drawn as the card has it: 12px text on `surface.overlay`, with 4px above and below, 8px at the sides and 8px corners. It sits beside the button, 10px away and centred on it: to the right, or to the left where the right has no room. It never covers its own button and never passes the window's edge. It fades in over 120ms, or appears at once with Reduce Motion, after the same half second.
 
-Checked by: a unit test of each button's text, with the shortcut read from the table of key bindings where it is in it; a unit test of where it goes, at each edge and in the smallest window; a window test that nothing shows before half a second and the tooltip does after; stills in light and in dark, and a recording of the fade.
+Checked by: a unit test of each button's text, with the shortcut read from the table of key bindings where it is in it; a unit test of where it goes, at each edge and in the smallest window; a window test that nothing shows before half a second and the tooltip does after; stills in light and in dark, and a recording of it fading in and out.
 
 ### R54: A tooltip is never in the way
 
-It goes at once when the pointer leaves the button, on a press, a scroll or a key press, when the window stops being the active one, and when its button goes away or is covered by the palette. Any of these also ends the half second's wait. It does not come back until the pointer has left the button and returned. It takes no click, scroll or keyboard focus: what is under it gets them. Moving to the next button starts a new half second.
+When the pointer leaves the button it fades out over 120ms, or goes at once with Reduce Motion. It goes at once, even while fading, on a press, a scroll or a key press, when the window stops being the active one, and when its button goes away or is covered by the palette. Any of these, the pointer leaving included, also ends the half second's wait. It does not come back until the pointer has left the button and returned. It takes no click, scroll or keyboard focus, shown or fading: what is under it gets them. Moving to the next button starts a new half second at once, whether or not the last tooltip is still fading.
 
-Checked by: a window test of each of these, both while waiting and while shown, and of a click where the tooltip is reaching what is under it.
+Checked by: a window test of each of these, while waiting, while shown and while fading out; that leaving fades it over 120ms, and not with Reduce Motion; that the next button's tooltip comes half a second after the pointer reaches it, with the last one still fading at the start; and of a click where the tooltip is, shown and fading, reaching what is under it.
 
 ## Design
 
@@ -487,7 +487,7 @@ Decided by an Opus agent for the owner: extending this intent; `pane.start` rath
 - **The app** already tracks which button the pointer is on (`crates/app/src/pointer.rs`); the wait and what ends it are decided beside that. A tab's close button is the one not tracked today. The shortcuts come from `Entry::shortcut` (`crates/app/src/actions.rs`), so a changed key changes its tooltip.
 - **GPUI's own tooltip is not used.** It has the half second, but puts the tooltip 1px from the pointer, so over the button, and leaves it up when something covers the button (`crates/gpui/src/window.rs`, `prepaint_tooltip`; `crates/gpui/src/elements/div.rs`, at the pinned commit).
 
-Decided by an Opus agent for the owner: extending this intent; "Close pane", which `project/App.dc.html` names the button, where card 08 draws "Close"; "↵" and "esc" for the find field's buttons, a tooltip on a muted split, the side it takes near an edge and all of R54 but the pointer leaving, on which the design is silent; going at once, where the card's style fades it out; and what C-tooltips leaves out.
+Decided by an Opus agent for the owner: extending this intent; "Close pane", which `project/App.dc.html` names the button, where card 08 draws "Close"; "↵" and "esc" for the find field's buttons, a tooltip on a muted split, the side it takes near an edge and all of R54 but the fade when the pointer leaves, on which the design is silent; and what C-tooltips leaves out.
 
 ### The terminal's colours (R26, R27, R28)
 

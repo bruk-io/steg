@@ -44,7 +44,8 @@ The server as a running thing: that it owns everything, how it starts and who ca
 - R37 (M1). The API describes itself: a client can ask for every method, its parameters,
   and its documentation.
 - R38 (M1). Clients can subscribe to events: session, tab, and pane created, closed, and
-  focused; terminal working directory, title, bell, exit, and program status changed.
+  focused; terminal working directory, title, bell, exit, and program status changed;
+  a session's label or colour changed.
 - R39 (M1). The protocol is versioned. A mismatched client and server either work
   together or fail with a message naming both versions.
 

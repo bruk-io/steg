@@ -1,7 +1,7 @@
 //! The `session` noun's dispatch arms (doc-2 section 8).
 
 use steg_kernel::Tree;
-use steg_sdk::{ApiError, Request, SessionId, SessionRecord};
+use steg_sdk::{ApiError, Colour, Request, SessionId, SessionRecord};
 
 use super::outcome::Outcome;
 use super::{
@@ -110,11 +110,20 @@ fn move_(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
 
 fn set(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_session(tree, context, request)?;
+    let colour = request.params.get("colour").cloned();
+    let colour: Option<Colour> = colour
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| bad_request("colour must be one of the five"))?;
+    let session = session_mut(tree, id)?;
+    // The one thing left that can be refused, so it comes before anything is changed.
     if let Some(label) = param_str(request, "label") {
-        let session = session_mut(tree, id)?;
         session
             .set_label(Some(label.to_string()))
             .map_err(map_kernel_error)?;
+    }
+    if let Some(colour) = colour {
+        session.set_colour(colour);
     }
     Ok(Outcome::Nothing)
 }

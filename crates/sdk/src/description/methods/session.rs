@@ -4,6 +4,17 @@ use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, Val
 
 use super::shared::{VERSION, field, flag, method, program, switch, target};
 
+/// The five words of [`crate::Colour`], which `methods::tests` holds them to.
+pub(super) fn colour() -> ValueKind {
+    ValueKind::Choice(vec![
+        "violet".into(),
+        "pink".into(),
+        "orange".into(),
+        "blue".into(),
+        "green".into(),
+    ])
+}
+
 /// doc-14's session row: `id`, `label`, `position`, `colour`,
 /// `current_tab`. Exactly `SessionRecord`'s fields (`crate::record`) — the
 /// one place this module is checked against a real type, by
@@ -17,17 +28,7 @@ pub(super) fn session_fields() -> Vec<Field> {
             ValueKind::Integer,
             "Its one-based position among the server's sessions",
         ),
-        field(
-            "colour",
-            ValueKind::Choice(vec![
-                "violet".into(),
-                "pink".into(),
-                "orange".into(),
-                "blue".into(),
-                "green".into(),
-            ]),
-            "Its colour",
-        ),
+        field("colour", colour(), "Its colour"),
         field(
             "current_tab",
             ValueKind::Text,
@@ -145,6 +146,7 @@ pub(super) fn session_methods() -> Vec<Method> {
             params: vec![
                 target("The session to change. Defaults to the current session"),
                 flag("label", ValueKind::Text, false, "The session's label"),
+                flag("colour", colour(), false, "The session's colour"),
             ],
             returns: Returns::Nothing,
             errors: vec![

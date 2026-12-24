@@ -671,3 +671,27 @@ fn sigint_during_a_hung_call_ends_the_process_by_signal() {
     );
     assert_eq!(exit_status.code(), None);
 }
+
+#[test]
+fn session_set_colour_takes_one_of_the_five_words() {
+    let (_dir, socket) = scoped_socket_path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let made = run_steg(&["session", "new", "--", "/bin/cat"], &socket);
+    let session = stdout_of(&made).trim().to_owned();
+    let colour = || {
+        let shown = run_steg(&["session", "show", &session, "--json"], &socket);
+        let shown: serde_json::Value =
+            serde_json::from_str(stdout_of(&shown).trim()).expect("a record");
+        shown["colour"].clone()
+    };
+    assert_eq!(colour(), "violet");
+
+    let set = run_steg(&["session", "set", &session, "--colour", "pink"], &socket);
+    assert_eq!(set.status.code(), Some(0), "{}", stderr_of(&set));
+    assert_eq!(stdout_of(&set), "");
+    assert_eq!(colour(), "pink");
+
+    let refused = run_steg(&["session", "set", &session, "--colour", "red"], &socket);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr_of(&refused));
+    assert_eq!(colour(), "pink");
+}

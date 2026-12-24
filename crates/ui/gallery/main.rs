@@ -25,7 +25,7 @@ use gpui::{
 };
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::status::{Motion, Status};
-use steg_ui::atoms::{button, group_label, icon, icon_button, tooltip};
+use steg_ui::atoms::{button, group_label, icon, icon_button, swatch, tooltip};
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
@@ -920,7 +920,7 @@ fn session_chip_gallery(
     div().flex().gap(px(24.0)).children(drawn)
 }
 
-/// The palette's three icons, its row in each state, and its input at rest and typed into. "Empty
+/// The palette's icons, the swatches, its row in each state, and its input at rest and typed into. "Empty
 /// result" and the whole box are in [`palette_gallery`].
 fn palette_parts_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
     let icons = [
@@ -936,6 +936,14 @@ fn palette_parts_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<>
             muted,
         )
     });
+    let swatches = [
+        ("violet", theme.ramp_1_violet()),
+        ("pink", theme.ramp_2_pink()),
+        ("orange", theme.ramp_4_orange()),
+        ("blue", theme.session_blue()),
+        ("green", theme.ramp_6_green()),
+    ];
+    let swatches = swatches.map(|(label, colour)| labeled(label, swatch::render(colour), muted));
     let rows = [
         ("at rest", palette_row::State::AtRest),
         ("selected", palette_row::State::Selected),
@@ -954,6 +962,7 @@ fn palette_parts_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<>
         .items_center()
         .gap(px(12.0))
         .children(icons)
+        .children(swatches)
         .children(rows)
         .children(inputs)
 }
@@ -974,7 +983,7 @@ fn gallery_palette_row(
 }
 
 /// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, with
-/// nothing that matches, and asking (`project/States.dc.html`, card 05).
+/// nothing that matches, asking (`project/States.dc.html`, card 05), and choosing a colour.
 fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let input =
         |mark, typed| palette_input::render(mark, typed, "Go to a session, tab or pane", theme);
@@ -1029,6 +1038,27 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
             palette_row::State::AtRest,
         ),
     ];
+    let colour = |title: &'static str, colour, note: &'static str, state| {
+        let kind = palette_row::Kind::Colour {
+            colour,
+            note: note.into(),
+        };
+        palette_row::render(title, title, kind, state, theme, |_, _, _| {}).into_any_element()
+    };
+    let at_rest = palette_row::State::AtRest;
+    let colours = vec![
+        colour("Violet", theme.ramp_1_violet(), "current", at_rest),
+        colour(
+            "Pink",
+            theme.ramp_2_pink(),
+            "",
+            palette_row::State::Selected,
+        ),
+        colour("Orange", theme.ramp_4_orange(), "", at_rest),
+        colour("Blue", theme.session_blue(), "", at_rest),
+        colour("Green", theme.ramp_6_green(), "", at_rest),
+    ];
+    let set = ["Step 2 of 2", "\u{21b5} set", "esc cancel"].as_slice();
     let still_running = ["cargo test is still running", "\u{21b5} keep", "esc keep"].as_slice();
     let go_to = ["\u{21b5} go to", "> actions", "? help"].as_slice();
     let run = ["2 actions", "\u{21b5} run", "\u{232b} on > to go to"].as_slice();
@@ -1038,9 +1068,14 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
         (input(Some(">".into()), "tab"), actions, run),
         (input(None, "zz"), nothing, go_to),
         (
-            palette_input::render_step("Close tab: tests", theme),
+            palette_input::render_step("Close tab: tests", "", theme),
             answers,
             still_running,
+        ),
+        (
+            palette_input::render_step("Session: Set colour", "", theme),
+            colours,
+            set,
         ),
     ];
     let drawn = drawn.map(|(input, list, footer)| {

@@ -211,14 +211,15 @@ fn every_error_a_method_names_has_a_record() {
 }
 
 #[test]
-fn events_has_sixteen_names_each_once() {
+fn events_has_seventeen_names_each_once() {
     let api = description();
-    assert_eq!(api.events.len(), 16);
+    assert_eq!(api.events.len(), 17);
     let names: HashSet<&str> = api.events.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names.len(), api.events.len(), "no duplicate event name");
     for expected in [
         "session.created",
         "session.closed",
+        "session.changed",
         "session.focused",
         "tab.created",
         "tab.closed",
@@ -629,4 +630,20 @@ fn unset_s_label_is_a_switch_not_a_value_taking_flag() {
             "{dotted}'s label value kind"
         );
     }
+}
+
+/// The words are written out in the description, so this holds them to the type.
+#[test]
+fn a_sessions_colour_is_set_with_the_words_of_the_five() {
+    use crate::description::shapes::ValueKind;
+
+    let api = description();
+    let set = api.method("session.set").unwrap();
+    let colour = set.params.iter().find(|p| p.name == "colour").unwrap();
+    let words = crate::Colour::ALL.map(|colour| {
+        let word = serde_json::to_value(colour).unwrap();
+        word.as_str().unwrap().to_owned()
+    });
+    assert_eq!(colour.value, ValueKind::Choice(words.to_vec()));
+    assert!(!colour.required);
 }

@@ -1,0 +1,60 @@
+# `session-colour.toml` in a dark window.
+appearance = "dark"
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 19 }
+
+[[step]]
+key = "s"
+expect_palette = { typed = ">s", rows = 11 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = ">se", rows = 7 }
+
+[[step]]
+key = "t"
+expect_palette = { typed = ">set", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Session: Set colour", rows = 5 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = "Session: Set colour e", rows = 4 }
+
+[[step]]
+key = "n"
+expect_palette = { typed = "Session: Set colour en", rows = 1 }
+
+[[step]]
+key = "x"
+expect_palette = { typed = "Session: Set colour enx", rows = 0 }
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "Session: Set colour en", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+# The run's log has the reply: the session is green.
+[[step]]
+call = "session.show"
+[step.params]
+target = "$session"
+
+[[step]]
+wait_ms = 200

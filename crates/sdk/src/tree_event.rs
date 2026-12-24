@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::colour::Colour;
 use crate::ids::{PaneId, SessionId, TabId};
 use crate::layout::Layout;
 use crate::status::Status;
@@ -30,6 +31,16 @@ pub enum TreeEvent {
     SessionClosed {
         /// The session's identifier.
         id: SessionId,
+    },
+    /// `session.changed`.
+    #[serde(rename = "session.changed")]
+    SessionChanged {
+        /// The session's identifier.
+        id: SessionId,
+        /// Its label now, if it has one.
+        label: Option<String>,
+        /// Its colour now.
+        colour: Colour,
     },
     /// `session.focused`.
     #[serde(rename = "session.focused")]
@@ -292,6 +303,14 @@ mod tests {
                 },
             ),
             (
+                "session.changed",
+                TreeEvent::SessionChanged {
+                    id: SessionId::from_raw(1),
+                    label: None,
+                    colour: crate::Colour::Pink,
+                },
+            ),
+            (
                 "session.focused",
                 TreeEvent::SessionFocused {
                     session: SessionId::from_raw(1),
@@ -394,7 +413,7 @@ mod tests {
         ];
         assert_eq!(
             examples.len(),
-            16,
+            17,
             "every one of the description's own events"
         );
 

@@ -235,6 +235,20 @@ mod tests {
         expect_bad_request(validate(&description, &asked));
     }
 
+    /// A server from before `session.set` took a colour, asked by a newer window.
+    #[test]
+    fn a_colour_is_a_bad_request_to_a_server_that_does_not_know_it() {
+        let asked = request("session.set", vec![("colour", json!("pink"))]);
+        let mut description = crate::description::description();
+        assert!(validate(&description, &asked).is_ok());
+        for method in &mut description.methods {
+            if method.name.dotted() == "session.set" {
+                method.params.retain(|param| param.name != "colour");
+            }
+        }
+        expect_bad_request(validate(&description, &asked));
+    }
+
     #[test]
     fn a_missing_required_parameter_is_a_bad_request() {
         let description = description_with_one_method();

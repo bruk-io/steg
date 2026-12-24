@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use steg_sdk::{
-    ClientKind, Connection, Incoming, Response, SessionTree, TreeEvent, TreeSnapshot,
+    ClientKind, Colour, Connection, Incoming, Response, SessionTree, TreeEvent, TreeSnapshot,
     WireRole as Role, description, parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
@@ -1294,5 +1294,94 @@ fn a_session_scoped_subscriber_still_receives_setting_changed() {
         }
     );
 
+    stop_server(&stop, handle);
+}
+
+/// Changes a session, or asks for what it already has.
+fn change(
+    (stream, connection): &mut (UnixStream, Connection),
+    method: &str,
+    session: &str,
+    property: (&str, Value),
+) {
+    let params = Map::from_iter([
+        ("target".to_owned(), json!(session)),
+        (property.0.to_owned(), property.1),
+    ]);
+    let response = call(stream, connection, method, params);
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+}
+
+/// A session's label and colour, whoever changed them, reach one client that watches it and one
+/// that watches every session. A request that changes neither tells nobody, and neither does
+/// another session's change reach the first. Each of those is followed by a change that is told
+/// of, which has then to be the next event.
+#[test]
+fn session_changed_reaches_every_watching_client_and_only_when_something_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let mut client = connect_and_handshake(&socket_path);
+    let [first, second] = [(), ()].map(|()| {
+        ok_id(call(
+            &mut client.0,
+            &mut client.1,
+            "session.new",
+            Map::new(),
+        ))
+    });
+    let mut one = connect_and_handshake(&socket_path);
+    subscribe(&mut one.0, &mut one.1, Some(&first), None, false);
+    let mut all = connect_and_handshake(&socket_path);
+    subscribe(&mut all.0, &mut all.1, None, None, true);
+
+    let told = |label: Option<&str>, colour: Colour| TreeEvent::SessionChanged {
+        id: first.parse().expect("an identifier"),
+        label: label.map(str::to_owned),
+        colour,
+    };
+    let steps = [
+        ("session.set", ("label", json!("work")), true),
+        ("session.set", ("label", json!("work")), false),
+        ("session.set", ("colour", json!("green")), true),
+        ("session.set", ("colour", json!("green")), false),
+        ("session.unset", ("label", json!(true)), true),
+        ("session.unset", ("label", json!(true)), false),
+        ("session.set", ("colour", json!("pink")), true),
+    ];
+    let mut expected = [
+        told(Some("work"), Colour::Violet),
+        told(Some("work"), Colour::Green),
+        told(None, Colour::Green),
+        told(None, Colour::Pink),
+    ]
+    .into_iter();
+    for (method, property, is_told) in steps {
+        change(&mut client, method, &first, property);
+        if is_told {
+            let event = expected.next().expect("one for each");
+            assert_eq!(read_event(&mut one.0, &mut one.1), event);
+            assert_eq!(read_event(&mut all.0, &mut all.1), event);
+        }
+    }
+
+    change(
+        &mut client,
+        "session.set",
+        &second,
+        ("colour", json!("blue")),
+    );
+    change(
+        &mut client,
+        "session.set",
+        &first,
+        ("colour", json!("orange")),
+    );
+    let last = told(None, Colour::Orange);
+    assert_eq!(read_event(&mut one.0, &mut one.1), last);
+    let other = read_event(&mut all.0, &mut all.1);
+    assert!(
+        matches!(&other, TreeEvent::SessionChanged { id, .. } if id.to_string() == second),
+        "{other:?}"
+    );
+    assert_eq!(read_event(&mut all.0, &mut all.1), last);
     stop_server(&stop, handle);
 }

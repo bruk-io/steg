@@ -27,29 +27,38 @@ pub fn render(
     theme: &Theme,
 ) -> gpui::Div {
     let typed: SharedString = typed.into();
-    let caret = caret(theme);
     let text = if typed.is_empty() && mark.is_none() {
         let placeholder = div()
             .ml(px(4.0))
             .text_color(theme.text_muted())
             .child(placeholder.into());
-        div().child(caret).child(placeholder)
+        div().child(caret(theme)).child(placeholder)
     } else {
-        // The end is what is being typed, so it is the start that gives way.
-        let typed = div()
-            .min_w(px(0.0))
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .text_ellipsis_start()
-            .child(typed);
         let mark = mark.map(|mark| div().flex_none().text_color(theme.text_muted()).child(mark));
-        div().children(mark).child(typed).child(caret)
+        div()
+            .children(mark)
+            .child(being_typed(typed))
+            .child(caret(theme))
     };
     around(None, text, theme)
 }
 
-/// Draws the input of a follow-up step, which asks about `step`. Nothing is typed in it.
-pub fn render_step(step: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+/// What has been typed. The end is what is being typed, so it is the start that gives way.
+fn being_typed(typed: SharedString) -> gpui::Div {
+    div()
+        .min_w(px(0.0))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis_start()
+        .child(typed)
+}
+
+/// Draws the input of a follow-up step, which asks about `step`, with `typed` after that.
+pub fn render_step(
+    step: impl Into<SharedString>,
+    typed: impl Into<SharedString>,
+    theme: &Theme,
+) -> gpui::Div {
     // The card's "follow-up step": `padding: 3px 10px; white-space: nowrap`.
     let chip = div()
         .min_w(px(0.0))
@@ -61,7 +70,8 @@ pub fn render_step(step: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
         .text_size(foundations::UI_BODY.size)
         .text_color(theme.text_secondary())
         .child(step.into());
-    around(Some(chip), div().child(caret(theme)), theme)
+    let text = div().child(being_typed(typed.into())).child(caret(theme));
+    around(Some(chip), text, theme)
 }
 
 pub(super) fn caret(theme: &Theme) -> gpui::Div {

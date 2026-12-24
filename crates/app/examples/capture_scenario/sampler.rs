@@ -1549,6 +1549,10 @@ pub fn run(
                 );
                 let result =
                     calls::ok_or_panic(response, &format!("step {index}"), &api_call.method);
+                // What the server holds after the steps so far, for the run's own log.
+                if api_call.method == "session.show" {
+                    println!("step {index}: {result}");
+                }
                 calls::update_targets_from_reply(&api_call.method, &result, targets);
                 tick(drawing, scenario.interval, &mut frames)
             }

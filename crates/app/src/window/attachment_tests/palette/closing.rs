@@ -34,7 +34,7 @@ fn close_of(method: &str, target: String, is_forced: bool) -> Sent {
 
 impl Shown<'_> {
     /// The server answers the oldest call to `method`, and the window draws what came of it.
-    fn answer(&mut self, method: &str, response: Response) {
+    pub(super) fn answer(&mut self, method: &str, response: Response) {
         let server = &mut self.server;
         self.window.update(self.cx, |window, cx| {
             answer_next(server, &mut window.phase, method, response);
@@ -55,7 +55,7 @@ impl Shown<'_> {
     }
 
     /// Lets a second pass, long enough for what is drawn to be read.
-    fn later(&mut self) {
+    pub(super) fn later(&mut self) {
         let clock = &self.clock.0;
         clock.set(clock.get() + Duration::from_secs(1));
     }
@@ -81,12 +81,12 @@ impl Shown<'_> {
         }
     }
 
-    fn click_at(&mut self, y: f32, click_count: usize) {
+    pub(super) fn click_at(&mut self, y: f32, click_count: usize) {
         let width = self.cx.update(|window, _| window.viewport_size().width);
         self.click(width.as_f32() / 2.0, y, click_count);
     }
 
-    fn event(&mut self, event: TreeEvent) {
+    pub(super) fn event(&mut self, event: TreeEvent) {
         self.with(|window, _, cx| {
             window.handle_client_event(ClientEvent::Tree(event), cx);
         });

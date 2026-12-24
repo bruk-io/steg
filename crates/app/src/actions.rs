@@ -21,6 +21,8 @@ pub(crate) enum Action {
     CloseTab,
     /// Make a session and show it. Also once for a press.
     NewSession,
+    /// Ask which colour the open session is to have.
+    SetSessionColour,
     /// Ask whether to end the open session.
     EndSession,
 }
@@ -122,7 +124,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 27] = [
+pub(crate) static TABLE: [Entry; 28] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -142,6 +144,7 @@ pub(crate) static TABLE: [Entry; 27] = [
     listed(COMMAND, "n", Action::NewSession, "Session: New"),
     listed(COMMAND_CONTROL, "up", Action::Session(SessionAction::Previous), "Session: Previous"),
     listed(COMMAND_CONTROL, "down", Action::Session(SessionAction::Next), "Session: Next"),
+    Entry { key: None, action: Action::SetSessionColour, title: Some("Session: Set colour\u{2026}") },
     Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
     digit("1", 0),
     digit("2", 1),
@@ -307,6 +310,7 @@ mod tests {
             ("Session: New", "⌘N"),
             ("Session: Previous", "⌃⌘↑"),
             ("Session: Next", "⌃⌘↓"),
+            ("Session: Set colour…", ""),
             ("Session: End", ""),
         ];
         let expected = expected.map(|(title, keys)| {

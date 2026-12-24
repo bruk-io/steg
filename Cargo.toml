@@ -45,6 +45,12 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [patch.crates-io]
 ghostty-vt = { path = "third_party/ghostty-vt-patched" }
 
+# Line numbers in a backtrace, and no more: full debugging information is most of what makes
+# `target/` large. A debugger cannot show variables; set `debug = true` here for a session that
+# needs it.
+[profile.dev]
+debug = "line-tables-only"
+
 # The capture tool's picture encoding is unusably slow unoptimised. These are dependencies only,
 # so optimising them in a development build costs one rebuild and no debugging of our own code.
 [profile.dev.package]

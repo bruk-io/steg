@@ -2973,7 +2973,7 @@ mod tests {
 
     /// Which of the sixteen colours a cell's colour is, sent beside its RGB.
     mod colour_numbers {
-        use steg_sdk::{CellStyle, Rgb, Row};
+        use steg_sdk::{CellStyle, Rgb, Row, ScreenUpdate};
 
         use super::{Terminal, expect_delta, expect_full};
 
@@ -3064,11 +3064,11 @@ mod tests {
             let mut read = |bytes: &[u8]| {
                 let (_, seq) = expect_full(term.changes_since(None).unwrap());
                 term.write(bytes);
-                let live = match term.changes_since(Some(seq)).unwrap() {
-                    full @ steg_sdk::ScreenUpdate::Full { .. } => {
-                        expect_full(full).0.rows.remove(0)
-                    }
-                    other => expect_delta(other).remove(0).1,
+                let update = term.changes_since(Some(seq)).unwrap();
+                let live = if matches!(update, ScreenUpdate::Full { .. }) {
+                    expect_full(update).0.rows.remove(0)
+                } else {
+                    expect_delta(update).remove(0).1
                 };
                 let first = term.top_row().unwrap();
                 let (_, paged) = term.page(first, 1).unwrap().rows.remove(0);

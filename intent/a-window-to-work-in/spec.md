@@ -228,9 +228,61 @@ It does not jump to another session (`project/States.dc.html`, "Empty window"). 
 - others remain: "<name> has ended", "Its last tab was closed. Nothing else is open in this window.", and their chips to click;
 - none remain: "No sessions yet", "A session is a group of tabs that keeps running when you close this window."
 
-Both have a "New session" button showing Cmd-N. Typing goes nowhere: with no session open there is no pane to take it. Only Cmd-N and R30's keys act, next going to the first session and previous to the last. The design's "Cmd-P to go to anything" is left out until there is a palette. Today the last pane stays, with "the pane was closed" under it.
+Both have a "New session" button showing Cmd-N. Typing goes nowhere: with no session open there is no pane to take it. Only Cmd-N, R30's keys and the palette's (R34, R36) act, next going to the first session and previous to the last. The design's "Cmd-P to go to anything" arrives with the palette (R34). Today the last pane stays, with "the pane was closed" under it.
 
 Checked by: a test that a key typed here is sent to no pane; stills of both, and one showing a new session made from there.
+
+### R34: Cmd-P, or a button in the bar, opens a list of every pane on the server, and choosing one goes there
+
+The button is at the right end of the bar (`project/App.dc.html`, `aria-label="Command palette"`). The box, its rows and its footer are the design's (`project/Organisms.dc.html`, "Command palette"; `project/Molecules.dc.html`, "Palette row", "Palette input" and "Empty result"; `project/Tokens.dc.html`, "Rules: palette").
+
+- **A row is a pane:** its status ring, or the pane icon when it has none; its title; "session · tab"; its folder. Typing keeps the rows whose title, session, tab or folder contains what was typed, in any case, so a session or a tab is found by its name. All of them can be reached: the list scrolls.
+- **Order:** panes whose status is failed come first, under "Needs you". The rest are under "Recent": the last ones used in this window first, then the server's order. Once something is typed that heading is "Matches". The pane you are in is last.
+- **Choosing**, with Up and Down then Return, or a click, closes the palette and shows that pane, in whatever tab and session it is. What is typed next is held for it as in R30, and discarded if it cannot be shown.
+- **Nothing matches:** the design's words, and Return does nothing.
+
+The empty window (R33) gains the design's "Cmd-P to go to anything".
+
+Checked by: unit tests of the rows, their order and the match; a test that chooses a pane in another session and types at once, and one whose pane has gone; a capture-scenario by key and by click, with stills at rest, narrowed, and with nothing matching, in light and in dark.
+
+### R35: While the palette is open nothing reaches a program, and it can always be closed
+
+- **From the key or click that opens it**, before any answer from the server, every key, paste, input-method text, click and wheel gesture is the palette's or goes nowhere. No other shortcut acts on what is behind it, Cmd-W included. What was typed before that still goes where it was going.
+- **Escape closes it**, whatever is typed, listed or awaited. So does a click outside the box. During an input-method composition the first Escape ends the composition. If the connection is lost it closes by itself.
+- **The key that closes it is spent:** held down, it does not repeat into the pane.
+- Cmd-P while it is open empties it.
+
+Checked by: a test for each kind of input with the palette open and the server silent, asserting that nothing is written to any pane; the same with Return and Escape held; a test of each way to close it, in each of its states.
+
+### R36: Shift-Cmd-P lists every action the window has, and Return runs one
+
+It opens the palette with ">" typed; typing ">" first in an open one does the same, and Backspace over it returns to R34's list. An action is named by what it acts on, then what it does, with its shortcut beside it: "Pane: Split right", Cmd-D. Typing narrows by title.
+
+Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers, and closing a tab. An action the window cannot do yet is not listed: filling the tab, find, renaming, a session's colour, moving the bar, settings and plugins. Each joins with the work that builds it.
+
+Running one closes the palette and does exactly what the shortcut does, to the current pane.
+
+Checked by: a unit test that every bound action is listed with its key, so a new one cannot be forgotten; a test that each does what its key does; a capture-scenario that splits a pane from the palette; a still.
+
+### R37: Closing something that is running asks first
+
+Closing a pane or a tab that has a program running opens the palette at a question (`project/States.dc.html`, "Closing something that is still running"): "Close tab: tests", "Keep it running" selected, "Close anyway", and what it would end. Only "Close anyway" ends it. Return, Escape and a click outside all keep it, and typed letters do nothing. Today the close is refused and nothing says so.
+
+The server decides what is running, as now (doc-15 R127): an idle prompt or an ended program closes at once. If what was to be closed goes away by itself, the question does too.
+
+Checked by: tests that a refusal opens it, that each way of keeping sends nothing, and that "Close anyway" closes that pane or tab and no other; a capture-scenario closing a tab that runs `sleep`, kept and then closed; a still.
+
+### R38: A whole session can be ended from the window, and it always asks
+
+"Session: End" joins R36's list. It asks as R37 does, even when nothing is running: "Keep the session" selected, "End it" with how many tabs it closes, and how many programs are running. Ended, the window shows R33.
+
+Checked by: tests that it asks with nothing running, and that keeping sends nothing; a capture-scenario that ends the open session; a still.
+
+### R39: Typing "?" first lists what the palette can do
+
+Three rows: go to a session, tab or pane; run an action; this list. Return on one switches to it (`project/States.dc.html`, "Palette: help"). Backspace returns to R34's list.
+
+Checked by: a unit test of the three and where each leads; a still.
 
 ## Design
 
@@ -248,6 +300,21 @@ All of it is in the app and `steg-ui`; the server and the wire do not change.
 - **steg-ui:** a session chip (new) and a button with a key cap (new), each in the slice that first uses it.
 
 Decided by an Opus agent for the owner: extending this intent instead of opening another; the order above; a position for a session with no label; `scratch-<n>`; typing held during a switch and not dropped, so that none is lost when it succeeds; and the four limits in C-sessions.
+
+### The palette (R34 to R39)
+
+Four slices, in this order, each usable alone: go to any pane (R34, R35); actions (R36); closing asks first (R37, R38); help (R39). The footer names only what works so far.
+
+All of it is in the app and `steg-ui`; the server and the wire do not change.
+
+- **Reading the places:** `tab.list` for each session and `pane.list` for each tab, sent when the palette opens. It opens at once and fills as they answer. A pane that goes meanwhile is a choice that fails, and the window stays where it was.
+- **Going there:** `pane.focus` already makes the pane's tab its session's current one (doc-15 R85). The window then shows that session as R30 does. In another session the request is sent because the person chose that pane, not because they switched.
+- **Keeping input away:** keys (`on_key_down`), input-method text (`replace_text_in_range`), presses and the wheel each arrive separately in `crates/app/src/window.rs`. Each asks first whether the palette is open.
+- **Asking before a close:** the window sends the close without force, as now. The server's `ProgramRunning` refusal opens the question, and "Close anyway" sends the same close with force. Nothing new decides what is running.
+- **Naming what is running:** the titles of the panes whose status is running. A shell steg gets no marks from reports none; then it says "A program is still running", as the design's mock does.
+- **steg-ui:** the palette's input, row, group label and empty result (new), and the overlay that holds them (new).
+
+Decided by an Opus agent for the owner: extending this intent; the order above; every pane listed, those in the open tab included, where the design's mock leaves them out (doc-10 R21 says any pane); "Recent" being this window's own memory, lost when it closes; and what C-palette leaves out.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -280,7 +347,7 @@ Decided by an Opus agent for the owner: this way of loading, zsh only, no off sw
 
 ### Lineage: requirements in force this spec touches
 
-Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R33 above carries a `- replaces:` line, because none of them ends a requirement in force:
+Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R39 above carries a `- replaces:` line, because none of them ends a requirement in force:
 
 - **doc-10 R20** ("A window shows a session switcher, the current session's tabs, and the current tab's panes. More than one window can be open.") - not replaced. R2 and R14 begin delivering the "current tab's panes" and "current session's tabs" parts of it; R29 and R30 deliver the session switcher; more than one window remains open for later work (area of concern C-windows).
 - **doc-10 R28/R29** ("Every action can be bound to a key... a key that is not bound reaches the terminal unchanged.") - not replaced. R17, R18 and R20 begin delivering R28 for the actions this intent's own outcome names; R8 keeps R29's own guarantee, since the action-dispatch layer this spec adds only ever intercepts a bound key, never an unbound one (confirmed by design: the new layer sits above `key_to_bytes`, which is unchanged and still reached whenever no binding matches).
@@ -451,10 +518,18 @@ Found while writing R27, and unchanged by it. The app draws default text, the ba
 
 - **Opening the app** still finds or makes the session labelled `steg-app` (R23), whichever session was open last. The design says a window never opens a session you did not ask for, so a first run would be empty. Proposed: keep it, since an empty first window is a step more for everyone.
 - **A session renamed or moved from the command line** shows its new name or place at the window's next re-read, not at once: the server sends no event for either. Proposed: add one with renaming in the window.
-- **More chips than fit** even at two letters are not drawn, and the "+" stays. doc-10 already parks many chips as not designed. Proposed: the palette reaches the rest.
-- **Ending a whole session** stays on the command line: the design draws no close on a chip (doc-10's own open question).
+- **More chips than fit** even at two letters are not drawn, and the "+" stays. doc-10 already parks many chips as not designed. The palette reaches the rest (R34).
+- **Ending a whole session** has no button: the design draws no close on a chip (doc-10's own open question). It is an action in the palette (R38).
 
 The window's ground stays flat. The design calls a wash of the session's colour "being explored".
+
+### C-palette: What the palette leaves out
+- owner: Bruk
+
+- **Cmd-Return, "open beside":** the design says it opens the chosen pane beside the current one. A pane is in one tab, so it would have to move out of its own, and nothing says whether that is meant. Proposed: leave it out until it is.
+- **"Needs you" holds only failed panes.** Waiting for a person needs the status protocol, in M2 (decision-7).
+- **Two sizes are used unconfirmed:** 40px kept clear in a window under 720px wide, and a height of at most 60% of the window (doc-10, "not yet confirmed").
+- **Settings, a session's colour, renaming and find** are later work, on top of R36.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

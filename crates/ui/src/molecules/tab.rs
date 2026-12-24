@@ -25,8 +25,8 @@
 //! reason to re-derive it as a second, caller-tracked boolean the way hover and press are.
 
 use gpui::{
-    App, ClickEvent, ElementId, FocusHandle, IntoElement, Pixels, SharedString, Window, div,
-    prelude::*, px,
+    App, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels, SharedString,
+    Window, div, prelude::*, px,
 };
 
 use crate::atoms::status::{self, Status};
@@ -52,13 +52,13 @@ pub fn render(
     selected: bool,
     hovered: bool,
     pressed: bool,
-    closable: bool,
     focus_ring: bool,
     status: Option<Status>,
     width: Pixels,
     focus_handle: FocusHandle,
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let title = title.into();
     let (background, text_colour, weight) = if selected {
@@ -89,10 +89,19 @@ pub fn render(
     // "A selected tab shows no ring. Its panes are in view and their headers already
     // carry the status. It has no permanent close button either: the pointer is on it
     // when you select it, and Cmd+W closes it." (same story, Rules) - so a selected tab's
-    // own slot is always empty, regardless of `hovered`.
-    let show_close = closable && hovered && !selected;
-    let slot: gpui::AnyElement = if show_close {
-        icon::slot_close(theme.text_muted()).into_any_element()
+    // slot is empty until the pointer is on it ("selected, under the pointer" draws the
+    // close button).
+    let slot: gpui::AnyElement = if hovered {
+        icon::slot_close(theme.text_muted())
+            .id("close")
+            .cursor_pointer()
+            // The button is inside the tab: a press on it neither presses nor selects the tab.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_close(event, window, cx);
+            })
+            .into_any_element()
     } else if let Some(status) = status.filter(|_| !selected) {
         // The ring is smaller than the slot it sits in.
         div()
@@ -171,7 +180,7 @@ mod icon {
     /// The close glyph the Tab's own slot shows once hovered or keyboard-focused, 14px -
     /// the same icon the Pane caption's own fourth control uses (`crate::atoms::icon`'s
     /// own doc on why it is one shape, reused).
-    pub(super) fn slot_close(colour: gpui::Hsla) -> impl IntoElement {
+    pub(super) fn slot_close(colour: gpui::Hsla) -> gpui::Div {
         div()
             .w(super::SLOT)
             .h(super::SLOT)

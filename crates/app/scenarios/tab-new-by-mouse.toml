@@ -1,0 +1,33 @@
+# The "+" at the end of the bar, by mouse. The "+" opens the login shell, which is
+# never drawn, so this writes no stills: `tab-closed-by-mouse` has the pictures.
+stills = false
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+# Tabs are 120px wide and 2px apart from x = 8, so the "+" is 30px from x = 130.
+[[step]]
+mouse = "down"
+x = 145.0
+y = 20.0
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+mouse = "up"
+x = 145.0
+y = 20.0
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+# One tab along, the "+" is still at the end.
+[[step]]
+mouse = "down"
+x = 267.0
+y = 20.0
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+mouse = "up"
+x = 267.0
+y = 20.0
+expect_shown_tab = { tabs = 3, shown = 3 }

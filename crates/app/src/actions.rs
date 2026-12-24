@@ -11,6 +11,8 @@ pub(crate) enum Action {
     Paste,
     Pane(PaneAction),
     Tab(TabAction),
+    /// Open a tab. Like a split, once for a press however long it is held.
+    NewTab,
 }
 
 /// Which of the session's tabs a key asks for. None repeats while its key is held.
@@ -81,6 +83,7 @@ pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
         // taken up in it.
         (COMMAND, "{") => Some(Action::Tab(TabAction::Previous)),
         (COMMAND, "}") => Some(Action::Tab(TabAction::Next)),
+        (COMMAND, "t") => Some(Action::NewTab),
         (COMMAND, "v") => Some(Action::Paste),
         (COMMAND, "d") => Some(Action::Pane(PaneAction::Split(Direction::Right))),
         (COMMAND_SHIFT, "d") => Some(Action::Pane(PaneAction::Split(Direction::Down))),
@@ -102,11 +105,12 @@ mod tests {
         Action, COMMAND, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, TabAction, action_for,
     };
 
-    const BINDINGS: [(&str, Modifiers, Action); 13] = [
+    const BINDINGS: [(&str, Modifiers, Action); 14] = [
         ("1", COMMAND, Action::Tab(TabAction::At(0))),
         ("9", COMMAND, Action::Tab(TabAction::At(8))),
         ("{", COMMAND, Action::Tab(TabAction::Previous)),
         ("}", COMMAND, Action::Tab(TabAction::Next)),
+        ("t", COMMAND, Action::NewTab),
         ("c", COMMAND, Action::Copy),
         ("v", COMMAND, Action::Paste),
         (
@@ -224,7 +228,7 @@ mod tests {
 
     #[test]
     fn an_unlisted_cmd_key_does_nothing() {
-        for key in ["t", "q", "left"] {
+        for key in ["n", "q", "left"] {
             assert_eq!(pressed(key, COMMAND), None, "Cmd-{key}");
         }
     }

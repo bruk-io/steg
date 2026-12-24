@@ -13,7 +13,7 @@
 
 use gpui::{Hsla, IntoElement, Pixels, canvas, div, point, prelude::*, px};
 
-/// The four glyphs this crate's first two molecules need. `a-window-to-work-in` task 12's
+/// The glyphs this crate draws. The first four are what its first two molecules need. `a-window-to-work-in` task 12's
 /// own departure: plan step 17 confirms at minimum a split and a close are among the pane
 /// caption's own four controls "before assuming the other two" - this names all four the
 /// artifact's own "Pane caption" story already draws, since the molecule draws what the
@@ -34,6 +34,8 @@ pub enum IconKind {
     /// close glyph (`lv-b` in the artifact's markup): one shape, reused wherever the
     /// artifact reuses it.
     Close,
+    /// Two crossed strokes: "New tab, new session." (`project/IconSet.dc.html`).
+    Plus,
 }
 
 /// A rounded rectangle at the glyph's own 16-unit coordinates, scaled by `scale` (the
@@ -70,7 +72,7 @@ fn split(size: Pixels, colour: Hsla, vertical: bool) -> impl IntoElement {
     div().relative().w(size).h(size).child(dim).child(solid)
 }
 
-/// [`IconKind::Close`]/[`IconKind::Expand`]: a handful of straight strokes, painted through
+/// [`IconKind::Close`]/[`IconKind::Expand`]/[`IconKind::Plus`]: a handful of straight strokes, painted through
 /// `canvas` the same way `terminal_element::terminal` already paints this crate's one other
 /// vector shape (that function's own doc on why `canvas` and not a styled `div`) - round
 /// caps and joins, matching the artifact's own `stroke-linecap="round" stroke-linejoin=
@@ -94,7 +96,7 @@ fn stroked(size: Pixels, colour: Hsla, segments: Vec<[(f32, f32); 2]>) -> impl I
 }
 
 /// Draws `kind` at `size` (square) in `colour` - the one entry point every caller of this
-/// atom uses, `IconKind`'s own four variants each reading their colour from the theme in
+/// atom uses, `IconKind`'s own variants each reading their colour from the theme in
 /// force the same way the rest of this crate does (R123), through whatever the caller
 /// already resolved, since this atom is given a plain `Hsla`, not a `Theme` (R118: a
 /// component decides nothing of its own, including which of a theme's named colours a
@@ -122,6 +124,12 @@ pub fn render(kind: IconKind, size: Pixels, colour: Hsla) -> impl IntoElement {
             size,
             colour,
             vec![[(4.5, 4.5), (11.5, 11.5)], [(11.5, 4.5), (4.5, 11.5)]],
+        )
+        .into_any_element(),
+        IconKind::Plus => stroked(
+            size,
+            colour,
+            vec![[(8.0, 3.5), (8.0, 12.5)], [(3.5, 8.0), (12.5, 8.0)]],
         )
         .into_any_element(),
     }

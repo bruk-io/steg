@@ -23,10 +23,12 @@ use gpui::{
     Window, WindowBounds, WindowOptions, div, linear_color_stop, linear_gradient, prelude::*, px,
     size,
 };
+use steg_ui::atoms::icon::IconKind;
+use steg_ui::atoms::icon_button;
 use steg_ui::atoms::status::Status;
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
-    MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP_DESCRIPTION,
+    MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
     OVERLAY_LAYOUT_DESCRIPTION, PALETTE_DESCRIPTION, PALETTE_INPUT, PANE_CAPTION_DESCRIPTION,
     PANE_GAP_DESCRIPTION, RADIUS_INNER, RADIUS_ROUND, RADIUS_SURFACE, RADIUS_TRACK,
     ROW_GAP_DESCRIPTION, SPACE, SPLIT_LAYOUT_DESCRIPTION, STACK_GAP_DESCRIPTION,
@@ -501,11 +503,38 @@ fn tab_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl In
                     entry.selected,
                     entry.hovered,
                     entry.pressed,
-                    true,
                     entry.focus_ring,
                     entry.status,
                     entry.width,
                     cx.focus_handle(),
+                    theme,
+                    |_, _, _| {},
+                    |_, _, _| {},
+                ),
+                muted,
+            )
+        }))
+}
+
+/// The states of `project/Atoms.dc.html`'s "Icon button" that are built, at the bar's size.
+fn icon_button_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement {
+    let states = [
+        ("at rest", false, false),
+        ("under the pointer", true, false),
+        ("pressed", true, true),
+    ];
+    div()
+        .flex()
+        .gap(px(12.0))
+        .children(states.map(|(label, hovered, pressed)| {
+            labeled(
+                label,
+                icon_button::render(
+                    label,
+                    IconKind::Plus,
+                    NAV_TOP.tab_height,
+                    hovered,
+                    pressed,
                     theme,
                     |_, _, _| {},
                 ),
@@ -696,16 +725,26 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
                 selected,
                 false,
                 false,
-                true,
                 false,
                 status,
                 TAB_WIDTH.usual,
                 cx.focus_handle(),
                 theme,
                 |_, _, _| {},
+                |_, _, _| {},
             )
             .into_any_element()
         })
+        .chain([icon_button::render(
+            "gallery-bar-new-tab",
+            IconKind::Plus,
+            NAV_TOP.tab_height,
+            false,
+            false,
+            theme,
+            |_, _, _| {},
+        )
+        .into_any_element()])
         .collect();
     bar::render(elements, theme)
 }
@@ -910,6 +949,11 @@ impl Render for Gallery {
                 terminal_themes,
             ))
             .child(section("Other named values", muted, other))
+            .child(section(
+                "Icon button",
+                muted,
+                icon_button_gallery(theme, muted),
+            ))
             .child(section("Tab", muted, tabs))
             .child(section("Pane caption", muted, pane_captions))
             .child(section("Bar", muted, bar))

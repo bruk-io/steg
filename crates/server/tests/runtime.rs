@@ -968,6 +968,128 @@ fn a_command_panes_foreground_job_still_refuses_unlike_a_shell_pane_in_the_same_
     ));
 }
 
+/// `a-window-to-work-in` R40: whether pane 1 says it blocks a close, asserting that
+/// `pane.show`, `pane.list` and both through `api.call` say the same.
+fn says_it_blocks_a_close(runtime: &Runtime, api: &Description, context: &Context) -> Value {
+    let read = |request: Request| ok(runtime.handle(api, context, &request));
+    let shown = read(request("pane.show", vec![("target", json!("1"))]))["blocks_close"].clone();
+    for other in [
+        &read(api_call("pane.show", vec![("target", json!("1"))])),
+        &read(request("pane.list", vec![]))[0],
+        &read(api_call("pane.list", vec![]))[0],
+    ] {
+        assert_eq!(other["blocks_close"], shown);
+    }
+    shown
+}
+
+/// Asserts that pane 1 says `blocks`, and that a plain close then does what it said.
+fn assert_a_close_does_what_the_record_says(
+    runtime: &Runtime,
+    api: &Description,
+    context: &Context,
+    blocks: bool,
+) {
+    assert_eq!(says_it_blocks_a_close(runtime, api, context), json!(blocks));
+    let closed = runtime.handle(
+        api,
+        context,
+        &request("pane.close", vec![("target", json!("1"))]),
+    );
+    if blocks {
+        assert_eq!(err(closed).code, ErrorCode::ProgramRunning);
+    } else {
+        ok(closed);
+    }
+}
+
+fn context_of((session, tab): (SessionId, TabId)) -> Context {
+    Context {
+        default_session: Some(session),
+        default_tab: Some(tab),
+        default_pane: Some(PaneId::from_raw(0)),
+    }
+}
+
+/// A shell that has read `line` and printed `marker`, which `line` must not spell out: the
+/// terminal echoes what is typed.
+fn shell_after(runtime: &Runtime, api: &Description, line: &str, marker: &str) -> Context {
+    assert!(!line.contains(marker));
+    let context = context_of(session_with_a_shell_pane(runtime, api));
+    type_line(runtime, api, &context, line);
+    wait_for_marker(runtime, api, &context, marker);
+    context
+}
+
+fn type_line(runtime: &Runtime, api: &Description, context: &Context, line: &str) {
+    let text = json!(format!("{line}\n"));
+    ok(runtime.handle(
+        api,
+        context,
+        &request("pane.send", vec![("target", json!("1")), ("text", text)]),
+    ));
+}
+
+#[test]
+fn an_idle_shell_says_a_close_goes_through() {
+    let (runtime, api) = runtime();
+    let context = shell_after(&runtime, &api, "echo 'shell'-'ready'", "shell-ready");
+
+    assert_a_close_does_what_the_record_says(&runtime, &api, &context, false);
+}
+
+/// `/bin/sh` here has no shell integration, so no mark says a command is running.
+#[test]
+fn a_shell_with_a_foreground_job_and_no_marks_says_a_close_is_refused() {
+    let (runtime, api) = runtime();
+    let context = shell_after(&runtime, &api, "echo 'shell'-'ready'", "shell-ready");
+    type_line(&runtime, &api, &context, "sleep 100");
+    poll(|| (says_it_blocks_a_close(&runtime, &api, &context) == json!(true)).then_some(()));
+
+    assert_a_close_does_what_the_record_says(&runtime, &api, &context, true);
+}
+
+#[test]
+fn a_shell_with_only_a_background_job_says_a_close_goes_through() {
+    let (runtime, api) = runtime();
+    let line = "sleep 100 & echo 'back'-'ground'";
+    let context = shell_after(&runtime, &api, line, "back-ground");
+
+    assert_a_close_does_what_the_record_says(&runtime, &api, &context, false);
+}
+
+#[test]
+fn a_running_command_says_a_close_is_refused() {
+    let (runtime, api) = runtime();
+    let context = context_of(session_with_a_long_running_pane(&runtime, &api));
+
+    assert_a_close_does_what_the_record_says(&runtime, &api, &context, true);
+}
+
+#[test]
+fn an_ended_command_says_a_close_goes_through() {
+    let (runtime, api) = runtime();
+    let session = ok(runtime.handle(
+        &api,
+        &no_context(),
+        &request("session.new", vec![("program", json!(["true"]))]),
+    ));
+    let target = vec![("target", json!(id_of(&session)))];
+    let shown = ok(runtime.handle(&api, &no_context(), &request("session.show", target)));
+    let tab = shown["current_tab"].as_str().unwrap().parse().unwrap();
+    let context = context_of((id_of(&session).parse().unwrap(), tab));
+    poll(|| {
+        let shown = ok(runtime.handle(
+            &api,
+            &context,
+            &request("pane.show", vec![("target", json!("1"))]),
+        ));
+        (shown["program_status"] == json!("ended")).then_some(())
+    });
+
+    assert_a_close_does_what_the_record_says(&runtime, &api, &context, false);
+}
+
 /// R4: `tab.close`/`session.close` apply R1 and R2 the same way `pane.
 /// close` does, per pane in their own scope - `panes_in_close_scope`
 /// unchanged, only `close_and_dispatch`'s own per-pane check reused.

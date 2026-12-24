@@ -155,9 +155,51 @@ impl Runtime {
 
         response
     }
+
+    /// `pane.list`/`pane.show`: the tree's own answer, with each record's
+    /// `blocks_close` filled in from [`pane_blocks_close`], the check that
+    /// refuses a close (`a-window-to-work-in` R40). Under one lock, so the
+    /// field and the rest of the record are of the same moment.
+    pub(super) fn read_panes(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+    ) -> Response {
+        let mut guard = self.lock();
+        let state: &mut State = &mut guard;
+        let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+        let mut outcome = match dispatch::dispatch_raw(
+            &mut state.tree,
+            &mut state.settings,
+            description,
+            context,
+            request,
+            now,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => return Response::Error(error),
+        };
+
+        // As `handle` does after any request that worked.
+        reapply_every_sized_tab(state);
+
+        let records = if let Outcome::PaneRecord(record) = &mut outcome {
+            std::slice::from_mut(record)
+        } else if let Outcome::PaneRecords(records) = &mut outcome {
+            records.as_mut_slice()
+        } else {
+            &mut []
+        };
+        for record in records {
+            record.blocks_close = Some(pane_blocks_close(&state.tree, &state.panes, record.id));
+        }
+        Response::Ok(outcome.into_value())
+    }
 }
 
-/// Whether `pane` blocks a plain close (no `--force`) - the check
+/// Whether `pane` blocks a plain close (no `--force`) - what `read_panes`
+/// reports, and the check
 /// `close_and_dispatch` runs over its own `scope`, now the one and only
 /// place any of `pane.close`/`tab.close`/`session.close` is ever refused
 /// from (closing-an-idle-pane/02). A command pane

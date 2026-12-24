@@ -224,6 +224,7 @@ pub(crate) mod tests {
             status: None,
             size: None,
             name: String::new(),
+            blocks_close: None,
         }
     }
 

@@ -130,6 +130,12 @@ pub struct PaneRecord {
     /// task 08) - never produced by this build's own server.
     #[serde(default)]
     pub name: String,
+    /// Whether closing it without force would be refused
+    /// (`a-window-to-work-in` R40). `None` is "not said", never "no": a
+    /// server that predates the field, or the tree `event.watch` starts
+    /// with. Left out of the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks_close: Option<bool>,
 }
 
 /// `pane.wait`'s own reply (TASK-1.140), with the same one field
@@ -421,6 +427,7 @@ mod tests {
             status: Some(Status::Running),
             size: None,
             name: "logs".to_string(),
+            blocks_close: Some(true),
         }
     }
 
@@ -442,6 +449,21 @@ mod tests {
 
         let record: PaneRecord = serde_json::from_value(value).unwrap();
         assert_eq!(record.name, String::default());
+    }
+
+    /// An older server's record has no `blocks_close`, which is "not said".
+    #[test]
+    fn a_pane_record_that_does_not_say_whether_it_blocks_a_close_has_no_such_key() {
+        let mut value = serde_json::to_value(pane_example()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("blocks_close")
+            .unwrap();
+
+        let record: PaneRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(record.blocks_close, None);
+        assert_eq!(serde_json::to_value(record).unwrap(), value);
     }
 
     #[test]

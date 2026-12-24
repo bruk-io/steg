@@ -22,7 +22,11 @@ wait_ms = 300
 
 # Only a program started once its pane has its final size fills it, so pane 3 waits for a key.
 [[step]]
-key = "cmd-alt-left"
+key = "cmd-alt-right"
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+key = "cmd-alt-down"
 expect_tab = { panes = 3, current = 3 }
 
 [[step]]

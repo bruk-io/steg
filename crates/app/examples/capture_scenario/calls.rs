@@ -29,10 +29,13 @@ pub struct Targets {
     pub last_pane: String,
     /// The tab the last `tab.new` made, else the first.
     pub last_tab: String,
+    /// The session the last `session.new` made, else this run's own.
+    pub last_session: String,
 }
 
 /// Substitutes a call's own `target` parameter, resolved fresh for each call: `"$session"` is
 /// this run's session; `"$tab"` is its first tab; `"$last_tab"` is the tab last made;
+/// `"$last_session"` is the session last made;
 /// `"$last_pane"` is the pane the most recent call (a `[[setup]]` entry or a
 /// mid-scenario `Step::Call` alike - `last_pane_id` is carried from one into the other,
 /// `main.rs`'s own doc on why) resolved or created, or the tab's one original pane before any
@@ -42,6 +45,7 @@ pub struct Targets {
 pub fn substitute_target(target: &str, targets: &Targets) -> String {
     match target {
         "$session" => targets.session.clone(),
+        "$last_session" => targets.last_session.clone(),
         "$tab" => targets.tab.clone(),
         "$last_tab" => format!("{}:{}", targets.session, targets.last_tab),
         "$last_pane" => format!("{}.{}", targets.tab, targets.last_pane),
@@ -49,12 +53,13 @@ pub fn substitute_target(target: &str, targets: &Targets) -> String {
     }
 }
 
-/// Keeps what a call made: `pane.split` and `tab.new` each reply `{"id": "<hex>"}`. Any other
+/// Keeps what a call made: `pane.split`, `tab.new` and `session.new` each reply `{"id": "<hex>"}`. Any other
 /// method leaves the targets as they were.
 pub fn update_targets_from_reply(method: &str, result: &Value, targets: &mut Targets) {
     let made = match method {
         "pane.split" => &mut targets.last_pane,
         "tab.new" => &mut targets.last_tab,
+        "session.new" => &mut targets.last_session,
         _ => return,
     };
     if let Some(id) = result.get("id").and_then(Value::as_str) {
@@ -74,6 +79,7 @@ mod tests {
             tab: "session:tab".to_string(),
             last_pane: "pane".to_string(),
             last_tab: "tab".to_string(),
+            last_session: "session".to_string(),
         }
     }
 
@@ -81,8 +87,10 @@ mod tests {
     fn each_dollar_target_stands_for_its_own_thing() {
         let mut targets = targets();
         targets.last_tab = "other".to_string();
+        targets.last_session = "made".to_string();
         for (from, to) in [
             ("$session", "session"),
+            ("$last_session", "made"),
             ("$tab", "session:tab"),
             ("$last_tab", "session:other"),
             ("$last_pane", "session:tab.pane"),
@@ -104,6 +112,9 @@ mod tests {
     #[test]
     fn only_a_split_sets_the_last_pane_and_only_a_new_tab_the_last_tab() {
         let mut targets = targets();
+        update_targets_from_reply("session.new", &json!({"id": "s2"}), &mut targets);
+        assert_eq!(targets.last_session, "s2");
+        assert_eq!(targets.session, "session");
         update_targets_from_reply("tab.new", &json!({"id": "t2"}), &mut targets);
         assert_eq!(
             (targets.last_pane.as_str(), targets.last_tab.as_str()),

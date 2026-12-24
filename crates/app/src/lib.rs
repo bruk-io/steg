@@ -26,6 +26,7 @@ mod mouse;
 mod pointer;
 mod scrollback;
 mod selection;
+mod sessions;
 mod size;
 mod startup;
 mod status_motion;

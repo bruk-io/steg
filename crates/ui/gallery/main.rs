@@ -35,7 +35,7 @@ use steg_ui::foundations::{
     STATUS_RING_DESCRIPTION, TAB_WIDTH, TAB_WIDTH_DESCRIPTION, TERMINAL_DESCRIPTION,
     TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL,
 };
-use steg_ui::molecules::{pane_caption, split_handle, tab};
+use steg_ui::molecules::{pane_caption, session_chip, split_handle, tab};
 use steg_ui::organisms::bar;
 
 /// Read the gallery's initial appearance from `STEG_GALLERY_THEME` ("light" or "dark",
@@ -783,9 +783,62 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
             theme,
             |_, _, _| {},
         )
-        .into_any_element()])
-        .collect();
-    bar::render(elements, theme)
+        .into_any_element()]);
+    let name = bar::open_name("steg", px(52.0), theme).into_any_element();
+    let chips = [("asdlc", px(60.0)), ("homelab", px(78.0))];
+    let chips = chips.into_iter().map(|(name, width)| {
+        session_chip::render(
+            format!("gallery-bar-chip-{name}"),
+            name,
+            false,
+            false,
+            width,
+            cx.focus_handle(),
+            theme,
+            |_, _, _| {},
+        )
+    });
+    let track = bar::render(std::iter::once(name).chain(elements).collect(), theme);
+    div()
+        .flex()
+        .items_center()
+        .gap(bar::CHIP_GAP)
+        .child(track)
+        .children(chips)
+}
+
+/// `project/Molecules.dc.html`, "Session chip": its states, and its size when short of room.
+fn session_chip_gallery(
+    theme: &Theme,
+    muted: Hsla,
+    cx: &mut Context<Gallery>,
+) -> impl IntoElement + use<> {
+    let states = [
+        ("at rest", "homelab", false, false, px(78.0)),
+        ("under the pointer", "homelab", true, false, px(78.0)),
+        ("pressed", "homelab", true, true, px(78.0)),
+        ("short of room", "ho", false, false, px(40.0)),
+    ];
+    let drawn = states.map(|(label, name, hovered, pressed, width)| {
+        let chip = session_chip::render(
+            format!("gallery-chip-{label}"),
+            name,
+            hovered,
+            pressed,
+            width,
+            cx.focus_handle(),
+            theme,
+            |_, _, _| {},
+        );
+        let label = div().text_color(muted).child(label);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(chip)
+            .child(label)
+    });
+    div().flex().gap(px(24.0)).children(drawn)
 }
 
 struct Gallery {
@@ -929,6 +982,7 @@ impl Render for Gallery {
         // with three unconstrained columns) - this makes it a layout invariant, not
         // something only re-checked by eye each time.
         let tabs = tab_gallery(theme, muted, cx);
+        let chips = session_chip_gallery(theme, muted, cx);
         let pane_captions = pane_caption_gallery(theme, muted);
         let bar = bar_gallery(theme, cx);
 
@@ -994,6 +1048,7 @@ impl Render for Gallery {
                 icon_button_gallery(theme, muted),
             ))
             .child(section("Tab", muted, tabs))
+            .child(section("Session chip", muted, chips))
             .child(section("Pane caption", muted, pane_captions))
             .child(section(
                 "Split handle",

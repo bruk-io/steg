@@ -1,0 +1,48 @@
+# Four tabs and four other sessions in a window 900px wide: every chip is two letters, so that
+# no tab is narrower than usual.
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "tab two"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "tab three"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "tab four"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "asdlc"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "dotfiles"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "notes"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_session = { sessions = 5, shown = 1 }

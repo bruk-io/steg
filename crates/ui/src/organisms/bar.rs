@@ -29,9 +29,40 @@
 //! own pull request, as the correction the coordinator asked for, to carry into whichever
 //! later task's own text still names it.
 
-use gpui::{AnyElement, IntoElement, div, prelude::*};
+use gpui::{AnyElement, IntoElement, Pixels, SharedString, div, prelude::*, px};
 
 use crate::foundations::{self, Theme};
+
+/// The space between the track and each session chip after it (`project/Organisms.dc.html`,
+/// "Bar, on top").
+pub const CHIP_GAP: Pixels = px(6.0);
+
+/// The space either side of the open session's name (the same card).
+pub const NAME_PADDING: Pixels = px(12.0);
+
+/// The open session's name, the first item of its track (the same card), `width` wide with
+/// [`NAME_PADDING`] in it.
+pub fn open_name(name: impl Into<SharedString>, width: Pixels, theme: &Theme) -> gpui::Div {
+    let name: SharedString = name.into();
+    div()
+        .flex_none()
+        .h(foundations::NAV_TOP.tab_height)
+        .w(width)
+        .flex()
+        .items_center()
+        .px(NAME_PADDING)
+        .text_color(theme.text())
+        .font_weight(gpui::FontWeight(foundations::UI_BODY.weight_selected))
+        .child(
+            div()
+                .flex_grow(1.0)
+                .min_w(px(0.0))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(name),
+        )
+}
 
 /// Lays out `items` in the artifact's own rounded track, `gap` apart: the tabs, and the new
 /// tab button "at the end of its track" (`project/Tokens.dc.html`). Each item's own width is

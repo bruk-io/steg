@@ -392,16 +392,13 @@ fn ring_badge(status: Status, theme: &Theme) -> Option<impl IntoElement> {
 /// `M6 5.6h1.3v4.8H6zM8.7 5.6H10v4.8H8.7z` - two filled bars), [`Status::Error`]'s own
 /// exclamation (`M7.35 4.9h1.3v3.9h-1.3zM7.35 9.8h1.3v1.3h-1.3z` - a bar and a dot, the
 /// same shape as the pause glyph's own two pieces, so both share [`two_bars`]), and
-/// [`Status::Done`]'s own check - a short two-stroke tick, this crate's own stroke
-/// approximation of the artifact's filled checkmark path (this module's own doc on why:
-/// a filled arrowhead polygon transcribed by hand has no feedback loop to confirm against,
-/// where two round-capped strokes read as the same glyph with far less risk of a silent
-/// transcription error).
+/// [`Status::Done`]'s own check, the same outline the bar draws, at the ring's own scale
+/// (`viewBox="0 0 16 16"` at 16px).
 fn badge_glyph(status: Status, colour: Hsla) -> impl IntoElement {
     match status {
         Status::Blocked { .. } => two_bars(colour, false),
         Status::Error { .. } => two_bars(colour, true),
-        Status::Done => check(colour),
+        Status::Done => mark(status, colour, px(16.0), (0.0, 16.0)).into_any_element(),
         Status::Running { .. } | Status::RunningUnknown | Status::Bell => div().into_any_element(),
     }
 }
@@ -430,38 +427,6 @@ fn two_bars(colour: Hsla, exclamation: bool) -> gpui::AnyElement {
             .child(div().w(px(1.3)).h(px(4.8)).bg(colour))
             .into_any_element()
     }
-}
-
-/// [`Status::Done`]'s own check: a short down-right stroke then a longer up-right one,
-/// this crate's own stroke approximation of the artifact's own filled checkmark path
-/// (`M5.3 8.2l.9-.9 1.3 1.3 2.4-2.6.95.9-3.3 3.5z`, a six-point filled polygon) - traced
-/// through that path's own bounding box (left 5.3, right 10.85, top 6.0, bottom 10.4) as
-/// two strokes rather than the filled polygon itself (this module's own doc on why: a
-/// hand-transcribed fill has no feedback loop to confirm against here, where two
-/// round-capped strokes read as the same glyph with far less risk of a silent
-/// transcription error - unlike reusing `crate::atoms::icon::IconKind::Close`'s own
-/// crossing diagonals, which an earlier version of this code wrongly did: that is a
-/// close/failure glyph, not a check).
-fn check(colour: Hsla) -> gpui::AnyElement {
-    div()
-        .w(px(16.0))
-        .h(px(16.0))
-        .child(canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds, (), window, _cx| {
-                let scale = bounds.size.width.as_f32() / 16.0;
-                let to_point =
-                    |(x, y): (f32, f32)| bounds.origin + point(px(x * scale), px(y * scale));
-                let mut builder = gpui::PathBuilder::stroke(px(1.6 * scale));
-                builder.move_to(to_point((5.3, 7.7)));
-                builder.line_to(to_point((7.6, 10.4)));
-                builder.line_to(to_point((10.85, 6.0)));
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, colour);
-                }
-            },
-        ))
-        .into_any_element()
 }
 
 /// The flat bar (the Pane caption's own strip, `width` the caller's own available space -
@@ -628,7 +593,7 @@ fn segment_parts(left: f32) -> impl Iterator<Item = SegmentPart> {
         })
 }
 
-/// The outlines of a parted bar's mark, in the 16-unit square the design draws marks in
+/// The outlines of a parted bar's mark, and of a finished ring's, in the 16-unit square the design draws marks in
 /// (`project/App.dc.html`, `marks`). None for a status whose bar does not part.
 fn mark_outlines(status: Status) -> &'static [&'static [(f32, f32)]] {
     match status {
@@ -655,13 +620,19 @@ fn mark_outlines(status: Status) -> &'static [&'static [(f32, f32)]] {
 /// The mark in the middle of a parted bar: larger than the ring's, since the design cuts its
 /// 14px from the middle nine units of the sixteen (`viewBox="3.5 3.5 9 9"`).
 fn bar_mark(status: Status, colour: Hsla) -> impl IntoElement {
-    div().w(px(14.0)).h(px(14.0)).child(
+    mark(status, colour, px(14.0), (3.5, 9.0))
+}
+
+/// The mark of `status` in a square of `side`, which shows the part of the design's 16-unit
+/// square that starts at `from` and is `units` across, both ways.
+fn mark(status: Status, colour: Hsla, side: Pixels, (from, units): (f32, f32)) -> impl IntoElement {
+    div().w(side).h(side).child(
         canvas(
             |_bounds, _window, _cx| (),
             move |bounds, (), window, _cx| {
-                let scale = bounds.size.width.as_f32() / 9.0;
+                let scale = bounds.size.width.as_f32() / units;
                 let at = |(x, y): (f32, f32)| {
-                    bounds.origin + point(px((x - 3.5) * scale), px((y - 3.5) * scale))
+                    bounds.origin + point(px((x - from) * scale), px((y - from) * scale))
                 };
                 for outline in mark_outlines(status) {
                     let points: Vec<_> = outline.iter().copied().map(at).collect();

@@ -18,15 +18,17 @@ pub const PADDING: (Pixels, Pixels) = (px(16.0), px(10.0));
 /// The icon's size, and the space after it (the same passage).
 pub const ICON: (Pixels, Pixels) = (px(16.0), px(10.0));
 
-/// Draws `typed`, or `placeholder` when nothing is.
+/// Draws `typed`, or `placeholder` when nothing is. A `mark` typed before it, which chooses what is
+/// listed, is muted (the card's "actions": the ">" in `{{c.muted}}`).
 pub fn render(
+    mark: Option<SharedString>,
     typed: impl Into<SharedString>,
     placeholder: impl Into<SharedString>,
     theme: &Theme,
 ) -> gpui::Div {
     let typed: SharedString = typed.into();
     let caret = caret(theme);
-    let text = if typed.is_empty() {
+    let text = if typed.is_empty() && mark.is_none() {
         let placeholder = div()
             .ml(px(4.0))
             .text_color(theme.text_muted())
@@ -40,7 +42,8 @@ pub fn render(
             .overflow_hidden()
             .text_ellipsis_start()
             .child(typed);
-        div().child(typed).child(caret)
+        let mark = mark.map(|mark| div().flex_none().text_color(theme.text_muted()).child(mark));
+        div().children(mark).child(typed).child(caret)
     };
     around(None, text, theme)
 }

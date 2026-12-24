@@ -78,7 +78,7 @@ pub(crate) fn smallest_width() -> Pixels {
 fn beside_the_tabs(left: Pixels, name: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let button = foundations::NAV_TOP.tab_height + track.gap;
-    let around = left + track.inset * 2.0 + foundations::PANE_GAP.resting;
+    let around = left + track.inset * 2.0 + bar::END_PADDING;
     let after_the_chips = (bar::CHIP_GAP + foundations::NAV_TOP.tab_height) * 2.0;
     around + (name + track.gap) + button + after_the_chips
 }
@@ -98,7 +98,7 @@ fn name_width(viewport: Pixels, left: Pixels, whole: Pixels) -> Pixels {
 /// The width the session chips have when no session is open, and so no track is drawn.
 fn chips_room(viewport: Pixels, left: Pixels) -> Pixels {
     let buttons = foundations::NAV_TOP.tab_height * 2.0 + bar::CHIP_GAP;
-    viewport - left - foundations::PANE_GAP.resting - buttons
+    viewport - left - bar::END_PADDING - buttons
 }
 
 /// The width of `count` tabs of width `each`, with the gaps between them.
@@ -354,7 +354,7 @@ where
         .items_center()
         .gap(bar::CHIP_GAP)
         .pl(left)
-        .pr(foundations::PANE_GAP.resting)
+        .pr(bar::END_PADDING)
         .text_size(foundations::UI_BODY.size)
         .children(track)
         .children(chips)
@@ -415,13 +415,13 @@ mod tests {
     fn the_track_starts_after_the_lights_and_at_the_gap_when_there_are_none() {
         assert_eq!(left_edge(false), px(86.0));
         assert_eq!(left_edge(true), px(6.0));
-        assert_eq!(smallest_width(), px(346.0));
+        assert_eq!(smallest_width(), px(350.0));
     }
 
     /// Added up from the left edge as the bar is drawn, so not by `bar_room`'s own sum.
     #[test]
     fn nothing_in_the_bar_passes_the_windows_right_edge() {
-        let widths = (346..=446).chain([900]);
+        let widths = (350..=450).chain([900]);
         for (width, full_screen, others, tabs, name) in widths.flat_map(|width| {
             [false, true].into_iter().flat_map(move |full_screen| {
                 [0, 1, 5].into_iter().flat_map(move |others| {
@@ -455,7 +455,7 @@ mod tests {
                 .map(|chip| px(6.0) + chip.at(arranged.is_short).1)
                 .fold(px(0.0), |sum, chip| sum + chip);
             let buttons = px((6.0 + 30.0) * 2.0);
-            let right = left + track + chips + buttons + px(6.0);
+            let right = left + track + chips + buttons + px(10.0);
             assert!(right <= viewport + px(0.01), "{case}: {right}");
         }
     }
@@ -464,9 +464,9 @@ mod tests {
     fn a_name_is_cut_only_when_it_would_push_a_tab_out() {
         let lights = left_edge(false);
         assert_eq!(name_width(px(900.0), lights, px(240.0)), px(240.0));
-        assert_eq!(name_width(px(400.0), lights, px(240.0)), px(126.0));
-        assert_eq!(name_width(px(346.0), lights, px(240.0)), px(72.0));
-        assert_eq!(name_width(px(346.0), lights, px(34.0)), px(34.0));
+        assert_eq!(name_width(px(400.0), lights, px(240.0)), px(122.0));
+        assert_eq!(name_width(px(350.0), lights, px(240.0)), px(72.0));
+        assert_eq!(name_width(px(350.0), lights, px(34.0)), px(34.0));
         // Narrower than the window can be made.
         assert_eq!(name_width(px(200.0), lights, px(240.0)), px(72.0));
     }
@@ -475,8 +475,8 @@ mod tests {
     /// the new tab button and its space, and the new session and palette buttons and theirs.
     #[test]
     fn the_name_and_the_three_buttons_take_their_room_from_the_tabs() {
-        assert_eq!(bar_room(px(900.0), px(86.0), px(50.0)), px(648.0));
-        assert_eq!(chips_room(px(900.0), px(86.0)), px(742.0));
+        assert_eq!(bar_room(px(900.0), px(86.0), px(50.0)), px(644.0));
+        assert_eq!(chips_room(px(900.0), px(86.0)), px(738.0));
     }
 
     #[test]

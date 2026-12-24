@@ -910,7 +910,7 @@ fn palette_parts_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<>
         div().w(px(300.0)).child(row)
     });
     let inputs = ["", "tests"].map(|typed| {
-        let input = palette_input::render(typed, "Go to a session, tab or pane", theme);
+        let input = palette_input::render(None, typed, "Go to a session, tab or pane", theme);
         div().w(px(300.0)).child(input)
     });
     div()
@@ -940,7 +940,8 @@ fn gallery_palette_row(
 /// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, with
 /// nothing that matches, and asking (`project/States.dc.html`, card 05).
 fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
-    let input = |typed| palette_input::render(typed, "Go to a session, tab or pane", theme);
+    let input =
+        |mark, typed| palette_input::render(mark, typed, "Go to a session, tab or pane", theme);
     let failed = Some(Status::Error { progress: 100.0 });
     let rows = vec![
         group_label::render("Needs you", theme).into_any_element(),
@@ -997,9 +998,9 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let run = ["2 actions", "\u{21b5} run", "\u{232b} on > to go to"].as_slice();
     let window = size(px(560.0), px(420.0));
     let drawn = [
-        (input(""), rows, go_to),
-        (input(">tab"), actions, run),
-        (input("zz"), nothing, go_to),
+        (input(None, ""), rows, go_to),
+        (input(Some(">".into()), "tab"), actions, run),
+        (input(None, "zz"), nothing, go_to),
         (
             palette_input::render_step("Close tab: tests", theme),
             answers,

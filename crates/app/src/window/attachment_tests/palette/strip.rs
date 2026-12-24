@@ -258,14 +258,28 @@ fn the_palettes_button_keeps_its_margin_in_the_smallest_window(cx: &mut TestAppC
     let attachment = attachment_of(&mut phase);
     attachment.sessions = (1..=6).map(|id| session_record(id, id)).collect();
     let shown = Shown::of((phase, server), cx);
-    for width in [346.0, 400.0, 900.0] {
+    for width in [350.0, 400.0, 900.0] {
         shown.cx.simulate_resize(gpui::size(px(width), px(600.0)));
         shown.cx.run_until_parked();
         let button = shown
             .cx
             .debug_bounds("palette-button")
             .expect("it is drawn");
-        assert_eq!(button.right(), px(width - 6.0));
+        assert_eq!(button.right(), px(width - 10.0));
         assert_eq!(button.size.width, px(30.0));
     }
+}
+
+#[gpui::test]
+fn the_buttons_of_a_panes_caption_touch(cx: &mut TestAppContext) {
+    let (phase, server) = window();
+    let shown = Shown::of((phase, server), cx);
+    shown.cx.simulate_resize(gpui::size(px(900.0), px(600.0)));
+    shown.cx.run_until_parked();
+    let [right, down, close] = ["split-right", "split-down", "close-pane"]
+        .map(|name| shown.cx.debug_bounds(name).expect("it is drawn"));
+    assert_eq!(right.right(), down.left());
+    assert_eq!(down.right(), close.left());
+    // The left of two panes: half of their gap, and the caption's own padding.
+    assert_eq!(close.right(), px(900.0 / 2.0 - 3.0 - 8.0));
 }

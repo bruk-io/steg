@@ -168,7 +168,10 @@ fn control(
     on_pointer: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let drawn = icon_button::render(id, kind, CONTROL_SIZE, state, theme, on_click);
-    let mut wrapper = div().flex_none().child(watched(id, on_pointer, drawn));
+    let mut wrapper = div()
+        .debug_selector(|| id.0.into())
+        .flex_none()
+        .child(watched(id, on_pointer, drawn));
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());

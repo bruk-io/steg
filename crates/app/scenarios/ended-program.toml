@@ -1,5 +1,6 @@
 # Programs that have ended, with their output still shown: one on the left that printed a
-# little and finished, one on the right that filled its screen to the last row and failed.
+# little and finished, one on the right that filled its screen to the last row and failed. Each
+# says what can be done with it, for which the full one gives up its top two rows.
 program = ["sh", "-c", "read line; echo 'ok  build       41.2s'; exit 0"]
 
 [[setup]]

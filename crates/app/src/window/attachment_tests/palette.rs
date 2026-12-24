@@ -20,6 +20,7 @@ use crate::strip::{Strip, TitleBarAction};
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 mod closing;
+mod ended;
 mod find;
 mod strip;
 

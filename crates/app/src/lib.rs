@@ -12,6 +12,7 @@
 //! `AppWindow::last_applied_seq` says why.
 
 mod accessibility;
+mod actions;
 mod client;
 pub mod clock;
 mod ime;

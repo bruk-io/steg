@@ -140,7 +140,7 @@ pub fn drain_pending(
 /// Sends `bytes` straight to the pane through this harness's own second connection -
 /// never through the real window's own `Writer` (this task's own addition, confirmed
 /// necessary while building the `scrollback.toml` fixture, not assumed: any input through
-/// the real window's own `AppWindow::send_bytes` resets `Scrollback`'s own anchor, R3's
+/// the real window's own `Phase::send_typed` resets `Scrollback`'s own anchor, R3's
 /// own "a key... returns the view to the live screen first" - exactly the one thing a
 /// "new output arrives while scrolled back, and the view does not move" step must *not*
 /// trigger, and a pane's own program has no way to produce new output entirely on its own

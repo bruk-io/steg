@@ -1,0 +1,30 @@
+# Programs that have ended, with their output still shown: one on the left that printed a
+# little and finished, one on the right that filled its screen to the last row and failed.
+program = ["sh", "-c", "read line; echo 'ok  build       41.2s'; exit 0"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "read line; for i in $(seq 1 60); do echo \"line $i\"; done; printf 'error: address already in use'; exit 1"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-alt-left"
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+wait_ms = 300

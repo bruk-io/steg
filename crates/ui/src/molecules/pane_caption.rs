@@ -18,9 +18,10 @@
 //! It takes no click and no focus either: the pane it belongs to is what a press focuses, the
 //! caption included (`project/App.dc.html`, the `onClick` of the pane's own `section`).
 //!
-//! Its corners are square. The story draws the strip on its own with 8px corners, but both
-//! pages that draw it in a pane do not (`project/Organisms.dc.html`, "Pane": `border-radius:
-//! 0`; `project/App.dc.html`), and a pane is the only place it goes.
+//! Its top corners are the pane's (`project/IconSet.dc.html`, "In place": `border-radius: 14px
+//! 14px 0 0`), and its bottom ones square. The pages that draw it in a pane leave the rounding
+//! to the pane, which clips it; GPUI's rounding does not clip a child, so the strip draws its
+//! own.
 //!
 //! # The one state the design does not draw
 //!
@@ -125,13 +126,14 @@ pub fn render(
             .absolute()
             .inset_0()
             .flex()
-            .child(half(ramp.stops[0].1, ramp.stops[1].1))
-            .child(half(ramp.stops[1].1, ramp.stops[2].1))
+            .child(half(ramp.stops[0].1, ramp.stops[1].1).rounded_tl(foundations::RADIUS_SURFACE))
+            .child(half(ramp.stops[1].1, ramp.stops[2].1).rounded_tr(foundations::RADIUS_SURFACE))
             .into_any_element()
     } else {
         div()
             .absolute()
             .inset_0()
+            .rounded_t(foundations::RADIUS_SURFACE)
             .bg(theme.surface_pane())
             .into_any_element()
     };

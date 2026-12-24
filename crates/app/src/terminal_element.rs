@@ -207,6 +207,8 @@ pub(crate) fn terminal(
     last_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     cursor_fade: Rc<RefCell<CursorFadeState>>,
     ended: bool,
+    // What to say under the output of a program that has ended, and its colour.
+    end_words: Option<(SharedString, Hsla)>,
     // `a-window-to-work-in` task 05 (R6): is this the tab's own current pane, computed by
     // the caller's own per-pane loop (`window.rs`'s `current_pane_for_display`) - never
     // read from `focus_handle` here, which answers a different question (see its own use
@@ -222,6 +224,8 @@ pub(crate) fn terminal(
     // the active one at the OS level - only its cursor does (`paint_cursor`'s own doc).
     div()
         .size_full()
+        // The pane's own rounding does not clip this fill.
+        .rounded_b(steg_ui::foundations::RADIUS_SURFACE)
         .bg(pane_background(pane_focused, &theme))
         .child(
             canvas(
@@ -274,7 +278,6 @@ pub(crate) fn terminal(
                             entity.update(cx, |view, cx| view.on_mouse_up(event, cx));
                         }
                     });
-                    last_bounds.set(Some(bounds));
                     let model_ref = model.borrow();
                     let scrollback_ref = scrollback.borrow();
                     // The viewport's own row budget, read fresh from this exact frame's
@@ -294,16 +297,39 @@ pub(crate) fn terminal(
                         scrollback_ref.view_top(model_ref.top_row(), viewport_rows),
                         rows.len(),
                     );
+                    let scrolled = scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows);
+                    let end = end_words
+                        .as_ref()
+                        .filter(|_| !scrolled && viewport_rows > 0)
+                        .map(|words| (words, place_end_words(output_rows(&rows), viewport_rows)));
+                    let hidden = end.map_or(0, |(_, place)| place.hidden_rows);
+                    // Starts above the pane by the rows hidden there, so a point still maps to
+                    // the row drawn under it.
+                    let hidden_height = metrics.line_height * f32::from(hidden);
+                    last_bounds.set(Some(Bounds::new(
+                        point(bounds.origin.x, bounds.origin.y - hidden_height),
+                        gpui::size(bounds.size.width, bounds.size.height + hidden_height),
+                    )));
                     paint_grid(
-                        &rows, &selected, &metrics, &theme, &row_cache, bounds, window, cx,
+                        &rows[usize::from(hidden)..],
+                        &selected[usize::from(hidden)..],
+                        &metrics,
+                        &theme,
+                        &row_cache,
+                        bounds,
+                        window,
+                        cx,
                     );
+                    if let Some(((words, colour), place)) = end {
+                        paint_end_words(words, *colour, place.row, &metrics, bounds, window, cx);
+                    }
                     // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
                     // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
                     // map lookup plus an `O(visible_rows)` walk at worst (`drawn_anchor`'s own
                     // doc), nowhere near the per-frame row-cloning item 7 exists to avoid, so
                     // this keeps the two calls independent and simple rather than threading a
                     // shared result through for one saved lookup.
-                    if !scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows) {
+                    if !scrolled {
                         paint_cursor(
                             &model_ref,
                             &metrics,
@@ -469,6 +495,69 @@ fn paint_grid(
     }
 }
 
+/// How many of `rows` reach down to the last one with something on it.
+fn output_rows(rows: &[&Row]) -> u16 {
+    let drawn =
+        |run: &Run| !run.text.trim().is_empty() || run.style.bg.is_some() || run.style.inverse;
+    let count = rows
+        .iter()
+        .rposition(|row| row.iter().any(drawn))
+        .map_or(0, |last| last + 1);
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
+/// Where the words of an ended program go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EndWordsPlace {
+    /// Rows of the grid left off the top to make room.
+    hidden_rows: u16,
+    /// The row of the pane the words are on.
+    row: u16,
+}
+
+/// Under the output with an empty line between (`project/States.dc.html`, card 02). A pane too
+/// full for that loses the empty line first, then its top rows: the end of the output is
+/// usually why it was run.
+fn place_end_words(output_rows: u16, viewport_rows: u16) -> EndWordsPlace {
+    let has_room = output_rows.saturating_add(2) <= viewport_rows;
+    let row = output_rows + u16::from(output_rows > 0 && has_room);
+    let hidden_rows = row.saturating_add(1).saturating_sub(viewport_rows);
+    EndWordsPlace {
+        hidden_rows,
+        row: row.saturating_sub(hidden_rows),
+    }
+}
+
+/// Paints the words of an ended program in the terminal's own type. They are steg's words, so
+/// they are never a row of the grid, which is what can be selected and copied.
+fn paint_end_words(
+    words: &SharedString,
+    colour: Hsla,
+    row: u16,
+    metrics: &CellMetrics,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let run = TextRun {
+        len: words.len(),
+        font: crate::metrics::terminal_font(&metrics.family),
+        color: colour,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = shape_text(window, words, run);
+    let origin = cell_origin(
+        bounds.origin,
+        metrics.cell_width,
+        metrics.line_height,
+        0,
+        row,
+    );
+    paint_glyphs(&line, origin, metrics.line_height, window, cx);
+}
+
 /// The selected columns of each of the `row_count` rows drawn from `view_top` down.
 fn selected_columns(
     selection: Option<&Selection>,
@@ -591,7 +680,7 @@ fn piece_states_at(
 /// every row without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CursorPaint {
-    /// `cursor.visible` is false - nothing paints.
+    /// `cursor.visible` is false, or the pane has ended - nothing paints.
     Hidden,
     /// The six-piece fade runs this frame ([`paint_cursor_fade`]).
     Dissolve,
@@ -632,7 +721,8 @@ fn cursor_paint_plan(
     ended: bool,
 ) -> CursorPaint {
     let focused = window_active && pane_focused;
-    if !visible {
+    // An ended pane is drawn with no cursor (`project/States.dc.html`, card 02).
+    if !visible || ended {
         return CursorPaint::Hidden;
     }
     match shape {
@@ -641,7 +731,7 @@ fn cursor_paint_plan(
         CursorShape::BlockHollow => return CursorPaint::Hollow,
         CursorShape::Block => {}
     }
-    if focused && !steady_requested && !reduce_motion && !ended {
+    if focused && !steady_requested && !reduce_motion {
         return CursorPaint::Dissolve;
     }
     if !focused {
@@ -667,7 +757,7 @@ fn cursor_paint_plan(
 fn cursor_paint_colour(plan: CursorPaint, session_colour: Hsla, hollow_colour: Hsla) -> Hsla {
     match plan {
         CursorPaint::Hidden | CursorPaint::Dissolve => unreachable!(
-            "Hidden is handled by the !cursor.visible return above, and Dissolve by the \
+            "Hidden is handled by the early return above, and Dissolve by the \
              should_run branch above - cursor_paint_plan never returns either of them past \
              that point"
         ),
@@ -1275,7 +1365,7 @@ fn paint_cursor(
     let now_in_focus = window_active && pane_focused;
     update_focus_tracking(fade, now_in_focus);
 
-    if !cursor.visible {
+    if !cursor.visible || ended {
         let _ = apply_fade_schedule_decision(fade, false);
         return;
     }
@@ -1315,11 +1405,11 @@ fn paint_cursor(
     }
 
     match plan {
-        // The early return on `!cursor.visible` above already handles `Hidden`, and the
+        // The early return above already handles `Hidden`, and the
         // `should_run` branch above already handles `Dissolve` - neither reaches here.
         CursorPaint::Hidden | CursorPaint::Dissolve => {
             unreachable!(
-                "Hidden is handled by the !cursor.visible return above, and Dissolve \
+                "Hidden is handled by the early return above, and Dissolve \
                           by the should_run branch above - cursor_paint_plan never returns \
                           either of them past that point"
             )
@@ -1961,10 +2051,13 @@ mod tests {
     fn cursor_paint_plan_matches_the_engineers_own_table() {
         // shape = Block, focused (window_active && pane_focused both true): R1/R5 - every
         // row reveals the character, either by Dissolve (the new default: no explicit
-        // steady request, Reduce Motion off, not ended) or Steady (an explicit steady
-        // request, or Reduce Motion, or ended).
+        // steady request, Reduce Motion off) or Steady (an explicit steady request, or
+        // Reduce Motion). An ended pane has no cursor, whatever else is true.
+        let unless_ended = |ended, plan| if ended { CursorPaint::Hidden } else { plan };
         for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
-            let expected = if !steady_requested && !reduce_motion && !ended {
+            let expected = if ended {
+                CursorPaint::Hidden
+            } else if !steady_requested && !reduce_motion {
                 CursorPaint::Dissolve
             } else {
                 CursorPaint::Steady
@@ -2005,7 +2098,7 @@ mod tests {
                         reduce_motion,
                         ended,
                     ),
-                    CursorPaint::Hollow,
+                    unless_ended(ended, CursorPaint::Hollow),
                     "window_active={window_active}, pane_focused={pane_focused}, \
                      steady_requested={steady_requested}, reduce_motion={reduce_motion}, \
                      ended={ended}"
@@ -2029,7 +2122,7 @@ mod tests {
                         reduce_motion,
                         ended,
                     ),
-                    CursorPaint::Hollow,
+                    unless_ended(ended, CursorPaint::Hollow),
                     "BlockHollow, window_active={window_active}, pane_focused={pane_focused}, \
                      steady_requested={steady_requested}, reduce_motion={reduce_motion}, \
                      ended={ended}"
@@ -2053,7 +2146,7 @@ mod tests {
                         reduce_motion,
                         ended,
                     ),
-                    CursorPaint::Underline,
+                    unless_ended(ended, CursorPaint::Underline),
                 );
                 assert_eq!(
                     cursor_paint_plan(
@@ -2065,7 +2158,7 @@ mod tests {
                         reduce_motion,
                         ended,
                     ),
-                    CursorPaint::Bar,
+                    unless_ended(ended, CursorPaint::Bar),
                 );
             }
         }
@@ -2083,6 +2176,43 @@ mod tests {
                 "visible = false, shape = {shape:?}"
             );
         }
+    }
+
+    // --- the words of an ended program --------------------------------------------------
+
+    fn text_row(text: &str, bg: Option<Rgb>) -> Row {
+        let style = CellStyle { bg, ..style() };
+        vec![Run {
+            text: text.to_owned(),
+            style,
+        }]
+    }
+
+    #[test]
+    fn output_reaches_down_to_the_last_row_with_something_on_it() {
+        let black = Some(Rgb { r: 0, g: 0, b: 0 });
+        let (blank, text) = (text_row("  ", None), text_row("ok", None));
+        let filled = text_row("  ", black);
+
+        assert_eq!(output_rows(&[]), 0);
+        assert_eq!(output_rows(&[&blank, &Vec::new()]), 0);
+        assert_eq!(output_rows(&[&text, &blank, &text, &blank]), 3);
+        assert_eq!(output_rows(&[&text, &filled, &blank]), 2);
+    }
+
+    #[test]
+    fn end_words_go_under_the_output_and_never_off_the_pane() {
+        let place = |output, viewport| {
+            let place = place_end_words(output, viewport);
+            (place.hidden_rows, place.row)
+        };
+        assert_eq!(place(0, 24), (0, 0), "nothing was printed");
+        assert_eq!(place(2, 24), (0, 3), "an empty line between");
+        assert_eq!(place(22, 24), (0, 23), "the last fit with an empty line");
+        assert_eq!(place(23, 24), (0, 23), "no room for the empty line");
+        assert_eq!(place(24, 24), (1, 23), "a full pane gives up its top row");
+        assert_eq!(place(40, 24), (17, 23), "a grid taller than the pane");
+        assert_eq!(place(1, 1), (1, 0));
     }
 
     // --- cursor_paint_colour: the one place that picks which colour a plan paints with --

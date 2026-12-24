@@ -3656,12 +3656,15 @@ impl Render for AppWindow {
                         Rc::clone(&state.last_bounds),
                         Rc::clone(&state.cursor_fade),
                         state.ended.is_some(),
+                        end_to_say(attachment, state)
+                            .map(|reason| (describe_end(reason).into(), theme.text_muted())),
                         pane_focused,
                     );
                     // The strip is see-through, so the pane's own fill goes behind it. What is
-                    // left under it is `caption::below_caption`, less the words of an ended
-                    // pane.
+                    // left under it is `caption::below_caption`. The strip and the terminal
+                    // round their own fills to match: GPUI's rounding does not clip a child.
                     let pane_element = positioned
+                        .rounded(foundations::RADIUS_SURFACE)
                         .bg(if pane_focused {
                             theme.surface_raised()
                         } else {
@@ -3671,16 +3674,7 @@ impl Render for AppWindow {
                         .flex()
                         .flex_col()
                         .child(div().flex_none().child(strip))
-                        .child(div().flex_1().min_h(px(0.0)).child(terminal))
-                        .when_some(end_to_say(attachment, state), |pane, reason| {
-                            pane.child(
-                                div()
-                                    .flex_none()
-                                    .bg(theme.surface_ground())
-                                    .text_color(theme.text())
-                                    .child(describe_end(reason)),
-                            )
-                        });
+                        .child(div().flex_1().min_h(px(0.0)).child(terminal));
                     container = container.child(pane_element);
                 }
                 // Drawn before the tabs are known, so the panes never move.

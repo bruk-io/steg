@@ -11,7 +11,7 @@
 //! caption's own control triggers is the app's business, decided when it is wired (plan step
 //! 17), not this atom's.
 
-use gpui::{Hsla, IntoElement, Pixels, canvas, div, point, prelude::*, px};
+use gpui::{Bounds, Hsla, IntoElement, Pixels, canvas, div, fill, point, prelude::*, px};
 
 /// The glyphs this crate draws. The first four are what its first two molecules need. `a-window-to-work-in` task 12's
 /// own departure: plan step 17 confirms at minimum a split and a close are among the pane
@@ -76,7 +76,8 @@ fn split(size: Pixels, colour: Hsla, vertical: bool) -> impl IntoElement {
 /// `canvas` the same way `terminal_element::terminal` already paints this crate's one other
 /// vector shape (that function's own doc on why `canvas` and not a styled `div`) - round
 /// caps and joins, matching the artifact's own `stroke-linecap="round" stroke-linejoin=
-/// "round"`, stroke width 2 in the glyph's own 16-unit space.
+/// "round"`, stroke width 2 in the glyph's own 16-unit space. GPUI strokes a path with square
+/// ends and exports no way to ask for round ones, so each end gets a disc as wide as the line.
 fn stroked(size: Pixels, colour: Hsla, segments: Vec<[(f32, f32); 2]>) -> impl IntoElement {
     div().w(size).h(size).child(canvas(
         move |_bounds, _window, _cx| (),
@@ -90,6 +91,12 @@ fn stroked(size: Pixels, colour: Hsla, segments: Vec<[(f32, f32); 2]>) -> impl I
             }
             if let Ok(path) = builder.build() {
                 window.paint_path(path, colour);
+            }
+            let radius = px(scale);
+            for end in segments.iter().flatten() {
+                let corner = to_point(*end) - point(radius, radius);
+                let disc = Bounds::new(corner, gpui::size(radius * 2.0, radius * 2.0));
+                window.paint_quad(fill(disc, colour).corner_radii(radius));
             }
         },
     ))

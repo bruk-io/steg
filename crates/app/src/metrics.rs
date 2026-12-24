@@ -99,7 +99,7 @@ pub fn resolve_family<'a>(candidates: &[&'a str], installed: &[String]) -> &'a s
 /// Every name `resolve_family` did not choose stays a fallback, for a glyph the chosen
 /// family itself lacks (module doc: orthogonal to which family is requested at all, and
 /// still wanted - a glyph-level concern, not this function's).
-fn terminal_font(family: &str) -> gpui::Font {
+pub(crate) fn terminal_font(family: &str) -> gpui::Font {
     let fallbacks = foundations::FONT_TERMINAL
         .iter()
         .filter(|candidate| **candidate != family)

@@ -242,17 +242,15 @@ impl Model {
     }
 }
 
-/// The exact words shown for each reason a pane ended (TASK-1.129, AC #1:
-/// "the wording comes from one function with its own tests for both
-/// reasons") - plain statements of fact, with no success/failure
-/// judgement by exit code: that drawn-state choice belongs to TASK-1.61
-/// (doc-10 already defers every drawn state of an ended program to it),
-/// and this bare window's own text is a stopgap, not a first draft of it.
+/// The words shown under a pane's output once it has ended. A program's are the design's
+/// (`project/States.dc.html`, card 02: "with its code if not zero"). It draws none for a pane
+/// that was closed.
 #[must_use]
 pub(crate) fn describe_end(reason: EndReason) -> String {
     match reason {
+        EndReason::ProgramExited { exit_code: 0 } => "Program ended.".to_owned(),
         EndReason::ProgramExited { exit_code } => {
-            format!("the program ended with status {exit_code}")
+            format!("Program ended with code {exit_code}.")
         }
         EndReason::Closed => "the pane was closed".to_owned(),
     }
@@ -267,10 +265,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn describe_end_gives_no_code_when_it_is_zero() {
+        assert_eq!(
+            describe_end(EndReason::ProgramExited { exit_code: 0 }),
+            "Program ended."
+        );
+    }
+
+    #[test]
     fn describe_end_names_the_programs_own_exit_status() {
         assert_eq!(
             describe_end(EndReason::ProgramExited { exit_code: 3 }),
-            "the program ended with status 3"
+            "Program ended with code 3."
         );
     }
 

@@ -359,9 +359,9 @@ Checked by: a unit test of the layout in both states, and one that a window that
 
 ### R48: The tabs that fit are whole and can be clicked, down to the smallest window
 
-The room for the lights comes out of what the tabs and chips share, and R29's order holds: chips shorten before a tab goes below 120px. The smallest window becomes 346px wide, from 212px, so that it holds the lights, a 72px name, one tab at 72px and the three buttons. When a longer name would push those out, the name is cut with an ellipsis, to no less than 72px.
+The room for the lights comes out of what the tabs and chips share, and R29's order holds: chips shorten before a tab goes below 120px. The smallest window becomes 350px wide, from 212px, so that it holds the lights, a 72px name, one tab at 72px and the three buttons. When a longer name would push those out, the name is cut with an ellipsis, to no less than 72px.
 
-Checked by: unit tests that nothing in the bar passes the window's right edge, at 346px and at 900px, with a short and a 240px name, one tab and many, in and out of full screen; the existing scenarios that click in the bar, with their points moved.
+Checked by: unit tests that nothing in the bar passes the window's right edge, at 350px and at 900px, with a short and a 240px name, one tab and many, in and out of full screen; the existing scenarios that click in the bar, with their points moved.
 
 ### R49: A pane whose program has ended says what can be done with it
 
@@ -388,6 +388,30 @@ Checked by: a window test of each of these that asserts no request is sent, and 
 A new method, `pane.start`, takes a pane whose program has ended and runs it again. A pane's runs are numbered, and an attach reply says which run it shows. The request may name the run whose ending was seen, as the window always does (`--run`), and is refused if the pane has been run since. It is `steg pane start` on the command line, prints nothing, and needs no new verb: `start` is in doc-2's closed set, whose section 8 gains the row. A pane whose program is running is refused with status 1, as is one whose command or directory has gone.
 
 Checked by: a server test and a command-line test of each.
+
+### R53: A button that is only an icon says its name and its shortcut
+
+Resting the pointer on one for half a second shows a tooltip (`project/Atoms.dc.html`, card 08). Its text is the name, then two spaces and the shortcut if there is one:
+
+| Button | Tooltip |
+|---|---|
+| New tab | "New tab  ⌘T" |
+| Close, in a tab | "Close tab" |
+| New session | "New session  ⌘N" |
+| The palette's | "Command palette  ⌘P" |
+| The two splits, muted or not | "Split right  ⌘D", "Split down  ⇧⌘D" |
+| Close, in a pane's header | "Close pane  ⌘W" |
+| The two beside the find field | "Next match  ↵", "Close search  esc" |
+
+It is drawn as the card has it: 12px text on `surface.overlay`, with 4px above and below, 8px at the sides and 8px corners. It sits beside the button, 10px away and centred on it: to the right, or to the left where the right has no room. It never covers its own button and never passes the window's edge. It fades in over 120ms, or appears at once with Reduce Motion, after the same half second.
+
+Checked by: a unit test of each button's text, with the shortcut read from the table of key bindings where it is in it; a unit test of where it goes, at each edge and in the smallest window; a window test that nothing shows before half a second and the tooltip does after; stills in light and in dark, and a recording of the fade.
+
+### R54: A tooltip is never in the way
+
+It goes at once when the pointer leaves the button, on a press, a scroll or a key press, when the window stops being the active one, and when its button goes away or is covered by the palette. Any of these also ends the half second's wait. It does not come back until the pointer has left the button and returned. It takes no click, scroll or keyboard focus: what is under it gets them. Moving to the next button starts a new half second.
+
+Checked by: a window test of each of these, both while waiting and while shown, and of a click where the tooltip is reaching what is under it.
 
 ## Design
 
@@ -445,7 +469,7 @@ Read in GPUI at the pinned commit (`crates/gpui/src/platform.rs`, `crates/gpui_m
 - **`crates/app/src/tabs.rs`** has the strip's left edge as a value of `Window::is_fullscreen`, read at each draw, since a change of state resizes the window. `Pointer<Spot>` already knows whether a control is under the pointer.
 - **`placeholder`** (`window.rs`) gains the empty strip; without it a disconnected window could not be moved. `smallest_window` (`crates/app/src/divider.rs`) gains the width.
 
-Decided by an Opus agent for the owner: the name as empty bar; the palette's scrim over the bar; the 346px and the cut name, on which the design is silent; and full screen starting 6px in, on which it is silent too.
+Decided by an Opus agent for the owner: the name as empty bar; the palette's scrim over the bar; the 350px and the cut name, on which the design is silent; and full screen starting 6px in, on which it is silent too.
 
 ### A pane whose program has ended (R49 to R52)
 
@@ -456,6 +480,14 @@ This delivers the rest of doc-15 R97. The first line of words and the absent cur
 - **An ended stream never resumes** (doc-14, "The end of a pane, on its stream"), so a window that hears an ended pane is running attaches to it again. The attach reply gains the run's number and no frame's form changes, so the protocol version does not. A reply without one is from an older server.
 
 Decided by an Opus agent for the owner: extending this intent; `pane.start` rather than a new verb; the half second and what restarts it; a Return after typed text only ending that line, and full-screen programs left out of that; runs known by number; the main screen and cleared modes for a new run; both lines in every ended pane, though the keys act on the current one; the words "could not run it", "try again" and "needs a newer server" here, on which the design is silent; and what C-ended leaves out.
+
+### Tooltips (R53, R54)
+
+- **steg-ui** gains the tooltip atom (doc-10's list of atoms has it).
+- **The app** already tracks which button the pointer is on (`crates/app/src/pointer.rs`); the wait and what ends it are decided beside that. A tab's close button is the one not tracked today. The shortcuts come from `Entry::shortcut` (`crates/app/src/actions.rs`), so a changed key changes its tooltip.
+- **GPUI's own tooltip is not used.** It has the half second, but puts the tooltip 1px from the pointer, so over the button, and leaves it up when something covers the button (`crates/gpui/src/window.rs`, `prepaint_tooltip`; `crates/gpui/src/elements/div.rs`, at the pinned commit).
+
+Decided by an Opus agent for the owner: extending this intent; "Close pane", which `project/App.dc.html` names the button, where card 08 draws "Close"; "↵" and "esc" for the find field's buttons, a tooltip on a muted split, the side it takes near an edge and all of R54 but the pointer leaving, on which the design is silent; going at once, where the card's style fades it out; and what C-tooltips leaves out.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -698,6 +730,14 @@ The headless capture tool draws no macOS window: no lights, no moving, no double
 - **Clicking the two offers.** `project/App.dc.html` draws them as buttons; card 02 in `States.dc.html` gives only their keys. A click there selects text, as today.
 - **A row in the palette.** R36's list does not gain this one: Return belongs to the ended pane, as it does to the find field.
 - **A full-screen program's last screen** is cleared when it is run again, with its alternate screen.
+
+### C-tooltips: What tooltips leave out
+- owner: Bruk
+
+- **Keyboard focus.** The card also shows one for it, but no button can be reached by keyboard yet.
+- **A status in words.** The card shows "blocked" on a ring. A tab's ring gives way to its close button under the pointer, so there is nothing to rest on.
+- **Names cut short**, of tabs, chips and folders. The card is only for icons.
+- **It can cover the buttons next to it** while it shows, as "beside the icon" puts it there. In light, over the current pane, it is white on white with no edge, as the design's colours have it.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

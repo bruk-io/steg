@@ -37,7 +37,8 @@ a bare `#`-prefixed hex literal, or the bare string `"session"`. Nothing else.
   `name`, `dark`, `light`, `use`.
 - `colour_aliases` — names that are themselves a reference to one of `colours`
   (`blocked`, `done`, `error`), never a second hex for the same value.
-- `opacities` — named values that are an opacity, not a colour (`faint`).
+- `opacities` — named values that are an opacity, not a colour (`faint`). The one with a
+  single form for light and dark, `icon.quiet`, is under `sizes`.
 - `ramps` — the two named ramps (`ramp`, `ramp.extended`), each an ordered list of
   colour references with a stop percentage.
 - `tint` — the session-colour-at-18% fill, referencing `"session"`.
@@ -91,7 +92,7 @@ that actually list them (a theme's `ansi`, not `focus_ring`'s; a colour's `use`,
 What the schema classifies each position as:
 
 - **Checked.** Every colour (18 of 18) and every ANSI colour (32): name and both hex
-  forms must match, or the tool refuses, naming the value and both forms. 16 `type`/
+  forms must match, or the tool refuses, naming the value and both forms. 25 `type`/
   `sizes` entries, plus the three corner sizes (`radius.surface`/`track`/`inner`, via a
   small reviewed map to the page's one merged `radius` row) are checked by name, but **by
   default only as a set of numbers**: a sentence such as `tab.width`'s "120px usual, 240px

@@ -11,6 +11,8 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from steg_tools import workspace
 from steg_tools.design_pages import SCHEMA, declared_unseen, leaf_classification_counts, main, schema_violations, validate
 
@@ -106,6 +108,30 @@ def test_swapping_tab_widths_usual_and_min_in_a_scratch_copy_is_refused(tmp_path
     captured = capsys.readouterr()  # type: ignore[attr-defined]
     assert "tab.width.usual" in captured.out
     assert "tab.width.min" in captured.out
+
+
+@pytest.mark.parametrize(
+    ("name", "one", "other"),
+    [
+        ("status.bar", "length", "thickness"),
+        ("terminal.padding", "vertical", "horizontal"),
+        ("icon", "close", "side_chevron"),
+        ("icon.button", "top_bar", "pane_header"),
+    ],
+)
+def test_swapping_two_fields_of_a_size_in_a_scratch_copy_is_refused(
+    name: str, one: str, other: str, tmp_path: Path, capsys: object
+) -> None:
+    scratch = tmp_path / "foundations.json"
+    data = json.loads(real_data_path().read_text())
+    size = data["sizes"][name]
+    size[one], size[other] = size[other], size[one]
+    scratch.write_text(json.dumps(data))
+
+    assert main(["--data-file", str(scratch)]) == 1
+    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    assert f"{name}.{one}" in captured.out
+    assert f"{name}.{other}" in captured.out
 
 
 def test_the_tools_passing_output_names_the_field_blind_caveat(capsys: object) -> None:

@@ -34,9 +34,10 @@ edited by hand to keep it in sync.
   value became a drawn page; don't run them expecting today's output.
 - `project/Layout.dc.html`, `project/Details.dc.html` — saved at artifact version
   `1794791991-5d11`, after the correction below; `project/Tokens.dc.html` — saved at
-  artifact version `1794796789-1b13`, two corrections later (TASK-1.96: the track
-  colour was added to the first colours table, and `fill.quiet`'s description dropped
-  a stale mention of `track`, which it never drew). This is the reference copy
+  artifact version `1798138707-28ff`. Since the copy before it (`1794796789-1b13`) the
+  page gained nine named values (`empty.title`, `status.bar`, `terminal.padding`,
+  `tab.slot`, `icon`, `icon.quiet`, `icon.button`, `find.field`, `find.match`) and, in
+  its rules on motion, the cursor's fade. This is the reference copy
   `crates/ui/design/foundations.json` was exported from and is checked against, and
   the reference copy for TASK-1.96's tool.
 

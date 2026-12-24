@@ -1,5 +1,5 @@
 {
-  "artifact_version": "1795195942-6a0a",
+  "artifact_version": "1798138707-28ff",
   "artifact_url": "https://claude.ai/artifact/Ex9HHnDNY8C8fxV6BR4WVZ",
   "session_colour": "session",
   "colours": [
@@ -169,7 +169,8 @@
       "letter_spacing": 0.06,
       "letter_spacing_unit": "em"
     },
-    "palette.input": { "size": 15, "unit": "px" }
+    "palette.input": { "size": 15, "unit": "px" },
+    "empty.title": { "size": 15, "unit": "px", "weight": 600, "use": "The title of a window with nothing open" }
   },
   "sizes": {
     "space": { "steps": [2, 4, 6, 8, 10, 12, 16], "unit": "px" },
@@ -216,7 +217,22 @@
       "width": 640,
       "top_offset": 120,
       "use": "The Overlay layout primitive, same width/top as palette (Layout.dc.html). Its max-height-as-percent-of-window and its 40px-clear-below-720px rule are both doc-10's not-yet-confirmed bullet (\"growing to at most 60% of the window's height\" is the same bullet as the 40px-clear rule, not a separate settled value) - carried forward as a question, not exported"
-    }
+    },
+    "status.bar": {
+      "length": 120,
+      "thickness": 4,
+      "gap": 20,
+      "mark": 14,
+      "unit": "px",
+      "use": "The bar in a pane header. A stopped one parts by the gap round its mark"
+    },
+    "terminal.padding": { "vertical": 8, "horizontal": 14, "unit": "px", "use": "Round a pane's text" },
+    "tab.slot": { "width": 22, "unit": "px", "use": "The right end of a tab: its ring or its close button" },
+    "icon": { "usual": 16, "close": 14, "side_chevron": 12, "unit": "px", "use": "An icon's side: usual, for close, and for the chevrons in the side list" },
+    "icon.quiet": { "opacity": 0.35, "use": "The quieter part of an icon, in the same colour" },
+    "icon.button": { "top_bar": 30, "pane_header": 24, "unit": "px", "use": "The side of a button that is only an icon, by where it is" },
+    "find.field": { "height": 22, "unit": "px", "use": "The field typed into to find in a pane" },
+    "find.match": { "radius": 3, "unit": "px", "use": "The corners of a find match" }
   },
   "motion": [
     {

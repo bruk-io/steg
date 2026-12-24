@@ -29,6 +29,10 @@ use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 mod support;
 use support::{ScopedTempDir, run_bounded, scoped_socket_path};
 
+#[path = "support/resize.rs"]
+mod resize;
+use resize::declare_and_see_size;
+
 /// This file's own connections' default read timeout - the same bound
 /// `pane_capture.rs` already settled on (TASK-1.123).
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -408,75 +412,6 @@ fn tab_path_of(pane_path: &str) -> String {
         .rsplit_once('.')
         .expect("a pane path is always session:tab.pane");
     tab_path.to_string()
-}
-
-/// `tab.declare-size` - the same bounded call-and-read-reply shape
-/// every other method in this file uses, `attach.rs`'s own helper of
-/// the same name.
-fn declare_size(
-    stream: &mut UnixStream,
-    connection: &mut Connection,
-    tab: &str,
-    columns: u16,
-    rows: u16,
-) -> Response {
-    let (id, bytes) = connection
-        .declare_size(Some(tab), columns, rows)
-        .expect("a valid call");
-    stream.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(Incoming::Reply {
-            id: reply_id,
-            response,
-        }) = connection.poll()
-        {
-            assert_eq!(reply_id, id, "the reply must carry the id this call minted");
-            return response;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for tab.declare-size's reply"
-        );
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let mut buf = [0_u8; 65536];
-        match stream.read(&mut buf) {
-            Ok(0) => panic!("server closed before replying"),
-            Ok(n) => connection.receive(&buf[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => panic!("read failed: {e}"),
-        }
-    }
-}
-
-/// Waits (bounded, on real `Full` updates - never a sleep) until this
-/// attachment's stream reports the exact `columns`x`rows` size - proof
-/// that a declared resize actually reached this terminal before any
-/// test built on it goes on, the same pattern `attach.rs`'s own
-/// `drain_until_size` already uses.
-fn drain_until_size(
-    stream: &mut UnixStream,
-    connection: &mut Connection,
-    wanted_stream: u32,
-    columns: u16,
-    rows: u16,
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let update = next_update(stream, connection, wanted_stream, remaining);
-        if let ScreenUpdate::Full { screen, .. } = &update
-            && screen.size.columns() == columns
-            && screen.size.rows() == rows
-        {
-            return;
-        }
-    }
 }
 
 /// Probes `epoch`'s own oldest row by trying each offset from `0` up to
@@ -1064,20 +999,13 @@ cat
     let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
     let mut held = attached.snapshot.clone();
 
-    let response = declare_size(
+    declare_and_see_size(
         &mut observer_stream,
         &mut observer_connection,
         &tab,
-        COLUMNS,
-        ROWS,
-    );
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-    drain_until_size(
-        &mut observer_stream,
-        &mut observer_connection,
         attached.stream,
-        COLUMNS,
-        ROWS,
+        &mut held,
+        (COLUMNS, ROWS),
     );
 
     // Exactly one column-changing resize happens in this test, and a

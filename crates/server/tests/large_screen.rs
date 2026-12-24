@@ -24,6 +24,10 @@ use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 mod support;
 use support::{ScopedTempDir, run_bounded, scoped_socket_path};
 
+#[path = "support/resize.rs"]
+mod resize;
+use resize::declare_and_see_size;
+
 fn test_login() -> LoginShell {
     LoginShell {
         argv0: "/bin/sh".to_string(),
@@ -309,67 +313,6 @@ fn tab_path_of(pane_path: &str) -> String {
     tab_path.to_string()
 }
 
-fn declare_size(
-    stream: &mut UnixStream,
-    connection: &mut Connection,
-    tab: &str,
-    columns: u16,
-    rows: u16,
-) -> Response {
-    let (id, bytes) = connection
-        .declare_size(Some(tab), columns, rows)
-        .expect("a valid call");
-    stream.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(Incoming::Reply {
-            id: reply_id,
-            response,
-        }) = connection.poll()
-        {
-            assert_eq!(reply_id, id, "the reply must carry the id this call minted");
-            return response;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for tab.declare-size's reply"
-        );
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let mut buf = [0_u8; 65536];
-        match stream.read(&mut buf) {
-            Ok(0) => panic!("server closed before replying"),
-            Ok(n) => connection.receive(&buf[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => panic!("read failed: {e}"),
-        }
-    }
-}
-
-fn drain_until_size(
-    stream: &mut UnixStream,
-    connection: &mut Connection,
-    wanted_stream: u32,
-    columns: u16,
-    rows: u16,
-) -> Screen {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let update = next_update(stream, connection, wanted_stream, remaining);
-        if let ScreenUpdate::Full { screen, .. } = update
-            && screen.size.columns() == columns
-            && screen.size.rows() == rows
-        {
-            return screen;
-        }
-    }
-}
-
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// About what a window filling a 4K display holds.
@@ -468,15 +411,15 @@ fn draw_the_picture(socket_path: &std::path::Path, dir: &ScopedTempDir, afterwar
     let script = format!("read _gate; cat '{}'; {afterwards}", file.display());
     let pane = new_pane_running(&mut stream, &mut connection, vec!["sh", "-c", &script]);
     let attached = attach(&mut stream, &mut connection, &pane);
-    let response = declare_size(
+    let mut held = attached.snapshot;
+    declare_and_see_size(
         &mut stream,
         &mut connection,
         &tab_path_of(&pane),
-        COLUMNS,
-        ROWS,
+        attached.stream,
+        &mut held,
+        (COLUMNS, ROWS),
     );
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-    let mut held = drain_until_size(&mut stream, &mut connection, attached.stream, COLUMNS, ROWS);
     send_input(&mut stream, &connection, attached.stream, b"go\n");
     wait_until_screen(
         &mut stream,
@@ -590,9 +533,15 @@ fn capturing_scrollback_too_large_for_one_frame_is_an_error_not_a_dropped_connec
     let script = format!("read _gate; cat '{}'; cat", file.display());
     let pane = new_pane_running(&mut stream, &mut connection, vec!["sh", "-c", &script]);
     let attached = attach(&mut stream, &mut connection, &pane);
-    let response = declare_size(&mut stream, &mut connection, &tab_path_of(&pane), WIDE, 24);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-    let mut held = drain_until_size(&mut stream, &mut connection, attached.stream, WIDE, 24);
+    let mut held = attached.snapshot;
+    declare_and_see_size(
+        &mut stream,
+        &mut connection,
+        &tab_path_of(&pane),
+        attached.stream,
+        &mut held,
+        (WIDE, 24),
+    );
     send_input(&mut stream, &connection, attached.stream, b"go\n");
     wait_until_screen(
         &mut stream,

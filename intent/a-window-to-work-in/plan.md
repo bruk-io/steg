@@ -65,10 +65,31 @@ kind: plan
 - crates/ui/src/atoms/key_cap.rs (new)
 - crates/ui/src/atoms/mod.rs
 - crates/ui/gallery/main.rs
+- crates/app/src/palette.rs (new)
+- crates/app/src/closing.rs (new)
+- crates/app/scenarios/palette-go-to.toml (new)
+- crates/app/scenarios/palette-go-to-dark.toml (new)
+- crates/app/scenarios/palette-actions.toml (new)
+- crates/app/scenarios/close-asks-first.toml (new)
+- crates/app/scenarios/session-end.toml (new)
+- crates/app/scenarios/palette-help.toml (new)
+- crates/ui/src/atoms/icon.rs
+- crates/ui/src/atoms/label.rs (new)
+- crates/ui/src/molecules/palette_row.rs (new)
+- crates/ui/src/molecules/palette_input.rs (new)
+- crates/ui/src/molecules/empty_result.rs (new)
+- crates/ui/src/organisms/palette.rs (new)
+- crates/sdk/src/record.rs
+- crates/sdk/src/description/methods/pane.rs
+- crates/server/src/dispatch/pane.rs
+- crates/server/src/dispatch/outcome.rs
+- crates/server/src/runtime/mod.rs
+- crates/server/src/runtime/close.rs
+- crates/server/tests/runtime.rs
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
-- crates/sdk/src/record.rs (`TreeSnapshot`, `SessionTree`, `TabTree`, `PaneRecord`, already built)
+- crates/sdk/src/record.rs (`TreeSnapshot`, `SessionTree`, `TabTree`, already built; `PaneRecord` gains a field in Step 30)
 - crates/sdk/src/tree_event.rs (`TreeEvent`, already built)
 - crates/sdk/src/wire/connection.rs (`Connection::attach`/`open_stream`, already built)
 - crates/kernel/src/tree.rs (`Tree::focus_pane`, `focus_tab`, `focus_direction`, `resize_pane`, `split_pane`, already built)
@@ -452,9 +473,70 @@ Needs Step 26.
 
 Proof: tests that a typed key and Cmd-T send nothing here; that opening a session from here attaches it, which panics without the move; that a session ending mid-switch gives the new session, or this state when the switch then fails. Stills from `session-ended.toml`: others left, then none left, by calls. "New session" is clicked in `session-new.toml`. `just check`, then the owner's app is rebuilt.
 
+### Step 28: Go to any pane from the palette
+- delivers: R34, R35
+
+**One place owns the keyboard.** `Attachment` gains `palette: Option<Palette>`. It goes with the attachment, so a lost connection closes it, and it cannot open while connecting. `palette.rs` holds it and everything decided without a window: what is typed, the rows, their order, the match, the selection.
+
+- **Everything that reaches a pane asks it first**, in `Phase` (`window.rs`), where it can be tested with no window: `type_key`, `send_typed`, `paste`, `act`, `act_on_tabs`, `act_on_sessions`, `new_tab`, `new_session`, `text_to_copy`, `click_in_bar`, `click_in_caption`, `press`, `scroll`, and the move and release of a button. `on_key_down` gives a key to the palette before `action_for`. `send_typed` still delivers a hold's typing once its pane is drawn: only new typing is stopped.
+- **Opening** sends no request it waits for. It lets go of a held button and a dragged border, as `start_hold` does. `TypingTarget` gains whether the palette is open, so `minding_composition` ends a composition begun in a pane.
+- **Its own keys:** text, Backspace, Up and Down, Return, Escape, Cmd-V (the first line pasted), Cmd-P. The caret stays at the end. Any other key does nothing. While `ImeState` is composing, Escape is the input method's.
+- **A spent key:** a flag set whenever the palette opens or closes makes `on_key_down` ignore a key with `is_held`, until one without it arrives. That covers Return, Escape and Cmd-P.
+
+**The rows.** On opening, `tab.list` for each session and then `pane.list` for each tab, a few at a time as `send_pane_lists` does, since more than the writer's queue holds reads as a lost connection. Their answers fill the palette's own list, not `Attachment::records`, and are dropped if it has closed. The selection is the first row until it is moved, then stays on its pane as rows arrive. "Recent" is a list of panes on the attachment, moved to the front when a cycle commits and when `focus_pane` is called.
+
+**Choosing** the current pane only closes the palette. A pane of the shown tab is `focus_pane`. For any other, `pane.focus` is sent and then a hold and a cycle of the window's own start, as `show_session` does, whatever `watching` says, for that pane's session even when it is the open one. A new `Wanted::Pane` ends the hold: typing is sent only if that pane is then the current one, else discarded. A refused `pane.focus` discards it and forgets the session asked for. Every failure takes Step 25's path.
+
+**Drawing.** `steg-ui` gains the group label, the palette's row, input and empty result, the organism that holds them over the scrim, and the three icons they and the button use. Sizes are in `foundations` already (`PALETTE`, `PALETTE_INPUT`, `surface_overlay`, `scrim`), but for what `project/App.dc.html`, `{{pal.on}}`, draws. The list scrolls to keep the selection in view. The button is at the bar's right end, and `bar_room` and `chips_room` (`tabs.rs`) lose its width. `empty.rs` gains the "Cmd-P" line. The footer says only "go to".
+
+**Capture tool:** `expect_palette = { typed, rows }` (or `false`), which waits as `expect_shown_tab` does.
+
+Proof: in `palette.rs`, the rows, order, match and selection. In `window.rs`, with the server silent: each kind of input with the palette open writes nothing to a pane; each way of closing it, at rest, typed into, with nothing matching and still reading; Return and Escape held after closing write nothing; choosing a pane in the shown tab, another tab and another session, each followed at once by typing, with `watching` true and false; a chosen pane that has gone, where the next key reaches the old pane. Stills from `palette-go-to.toml` (by key and by click: at rest, narrowed, nothing matching) and `palette-go-to-dark.toml`. `just check`.
+
+### Step 29: Run any action from the palette
+- delivers: R36
+
+Needs Step 28. The match in `action_for` (`actions.rs`) becomes one table of key, action and title, read by both the keyboard and the palette. The nine tab digits have no title. Cmd-P and Shift-Cmd-P are not in it: they open the palette itself. `on_key_down`'s match on an action moves to a function the palette calls too, after it has closed. "Tab: Close" is the one row with no key, and calls `close_tab` for the shown tab. The footer gains "> actions".
+
+Titles, in order: "Pane: Split right", "Pane: Split down", "Pane: Close", "Pane: Go left", "right", "up" and "down", "Pane: Copy", "Pane: Paste", "Tab: New", "Tab: Close", "Tab: Previous", "Tab: Next", "Session: New", "Session: Previous", "Session: Next".
+
+Proof: a test that every entry of the table but the digits is listed with its key; one that each row sends what its key or button sends; ">" typed, and Backspace over it. `palette-actions.toml` splits a pane from the palette, with a still. `just check`.
+
+### Step 30: A pane's record says whether closing it would be refused
+- delivers: R40
+
+Needs nothing before it. `PaneRecord` gains `blocks_close: Option<bool>`, absent when `None` in both directions, and `pane_fields` describes it. `record_for` leaves it `None`. `Runtime::handle` gains an arm for `pane.list` and `pane.show`: under its one lock it calls `dispatch_raw`, fills each record from `pane_blocks_close` and answers. `api.call` is resolved before that match, so it gets the field too. The tree of `event.watch` leaves it out. `steg pane list` and `steg pane show` print every described field, so they gain it as yes or no.
+
+Proof: in `crates/server/tests/runtime.rs`, the field compared with what a plain close then does, for the five cases R40 names; in `record.rs`, a record without the field decodes as `None`. `just check`.
+
+### Step 31: Closing a pane or a tab that is running asks first
+- delivers: R37
+
+Needs Steps 29 and 30.
+
+- **From refusal to question:** `Attachment` keeps the tag and target of each close sent. On `ProgramRunning` it reads `pane.list` for that tab; when that answers, the question opens, unless the palette is open by then, and the close is forgotten either way. `NoSuchTarget` to the reading means it has gone: no question. Any other error is a server that did not say.
+- **The question** is a state of `Palette`, so Step 28's rules hold: the flag for a spent key is set as it opens. Its two rows are not filtered, and text and Cmd-V do nothing. Backspace goes to the actions, as the design's input says, which closes nothing. `pane.closed`, `tab.closed` or `session.closed` for its target closes it.
+- **`closing.rs`** turns the records into what is running, what is unknown, the words, and whether to force. Only "nothing is running" sends the close without force, and that close is kept like any other, so a refusal reads and asks again.
+
+Proof: the words in `closing.rs`, for each case R37 names, with the field and without. In `window.rs`, R37's tests: keeping sends nothing; "Close anyway" sends one forced close, of that target; Cmd-W, Cmd-P, the refusal, Down, Return; "Pane: Close" with Return held; "Nothing is running in it now", confirmed without force, refused, and asked again. `close-asks-first.toml` closes a tab running `sleep`, kept and then closed, with a still. `just check`.
+
+### Step 32: End a session from the window
+- delivers: R38
+
+Needs Step 31. "Session: End" is a row with no key that opens the question in place, for the open session, before anything is read. `tab.list` and each `pane.list` fill in the tab count and the footer. Until all have answered, or if one fails, it says "Programs may be running in it". `closing.rs` gains the words that count. "End it" sends `session.close`, forced by the same rule; a refusal reads and asks again. Step 27 draws what follows.
+
+Proof: R38's tests, in the same two files; one that "End it" before the reading is forced, and that Return held from the list answers nothing. `session-end.toml`, with a still. `just check`.
+
+### Step 33: The palette lists what it can do
+- delivers: R39
+
+Needs Step 29. "?" typed first lists the three rows, and Return puts the palette in that mode. The footer gains "? help".
+
+Proof: a test of the three rows, where each leads, and Backspace; a still from `palette-help.toml`. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. Steps 11, 17, 18, 19, 20, 22 and 24 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29. Steps 11, 17, 18, 19, 20, 22, 24 and 30 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -472,6 +554,10 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Watching every session means more events.** A busy program in a session nobody is looking at must cost this window no re-read and no repaint. Step 25 tests both.
 - **C-sessions** keeps four things out, among them a rename from the command line showing only at the next re-read.
 - **Splitting has Step 24's gap too:** what is typed between Cmd-D and the new pane being drawn goes to the old pane. Found while planning and not changed here; the hold would cover it.
+- **Step 28 is the riskiest of the palette's:** an input path that does not ask whether it is open types into a shell unseen. The list in the step is every one found; a test covers each.
+- **A close can end more than the question named.** What starts between the reading and "Close anyway" is ended too when something else was named as running. R37 rules out only the case where nothing was.
+- **Step 28 changes every still that shows the bar**, by one button. Only the scenarios the change is about are run again.
+- **C-palette** keeps "open beside", waiting for a person, settings, session colour, renaming and find out, and has two sizes the owner has not confirmed.
 
 ## Proof
 
@@ -509,3 +595,10 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R31**: Step 25's test of the five colours, and `session-switch.toml`'s stills.
 - **R32**: Step 26's tests and `session-new.toml`.
 - **R33**: Step 27's tests and `session-ended.toml`'s stills.
+- **R34**: Step 28's tests of the rows and of choosing, and the stills of `palette-go-to.toml`.
+- **R35**: Step 28's tests with the server silent.
+- **R36**: Step 29's test of the table, and `palette-actions.toml`.
+- **R37**: Step 31's tests and `close-asks-first.toml`.
+- **R38**: Step 32's tests and `session-end.toml`.
+- **R39**: Step 33's test and `palette-help.toml`.
+- **R40**: Step 30's tests in `crates/server/tests/runtime.rs` and `record.rs`.

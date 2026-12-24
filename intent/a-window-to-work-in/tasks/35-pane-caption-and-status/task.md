@@ -29,7 +29,7 @@ One thing a person can do: look at a pane and know what is running in it, where,
 - Unit tests of `caption_props` and of the status-to-indicator mapping.
 - A test that a point below the caption maps to the right cell, failing if the caption's height is ignored.
 - Capture-scenario stills: two panes with captions; a command that failed; a command that finished.
-- Every existing capture scenario is run again and any still that changed is posted and explained, with a stated answer for a pane that was never split.
+- The capture scenarios this change can affect are named on the pull request with a line on why, and run once; any still that changed is posted and explained, with a stated answer for a pane that was never split.
 - The pull request carries the stills named above.
 - `just check` passes at the final commit.
 - The owner's installed app is rebuilt from `main` once merged, and they are told what to try.

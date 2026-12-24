@@ -211,7 +211,7 @@ Checked by: a test that clicks a chip and types at once, with no server reply in
 
 ### R31: The open session is drawn in its own colour
 
-Its colour is the tint of its track, the cursor, and everything else that takes the session colour today (`project/Tokens.dc.html`, "Rules: colour"; doc-10 R26). Every session is violet now, though the server already gives each its own.
+Its colour is the tint of its track, the cursor, and everything else that takes the session colour today (`project/Tokens.dc.html`, "Rules: colour"; doc-10 R26). Every session is violet now, though the server already gives each its own. A person can choose it (R57, R58), and the window's ground takes it too (R59).
 
 Checked by: a unit test of the five colours in light and in dark; R30's stills, where the two sessions differ.
 
@@ -258,7 +258,7 @@ Checked by: a test for each kind of input with the palette open and the server s
 
 It opens the palette with ">" typed; typing ">" first in an open one does the same, and Backspace over it returns to R34's list. An action is named by what it acts on, then what it does, with its shortcut beside it: "Pane: Split right", Cmd-D. Typing narrows by title.
 
-Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, renaming, a session's colour, moving the bar, settings and plugins. Each joins with the work that builds it.
+Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, renaming, moving the bar, settings and plugins. Each joins with the work that builds it.
 
 Running one closes the palette and does exactly what its shortcut or button does, to the current pane or tab.
 
@@ -432,6 +432,43 @@ The tabs keep their width while the pointer is over the bar, and the second clic
 
 Checked by: a unit test of each case; window tests that choose a tab by key, by click and from the server, that close two tabs after a scroll, that narrow the window, and that scroll under a pointer at rest and then click the close button; one of a double click on a cut tab, which closes nothing.
 
+### R57: A session's colour can be set to any of the five, and every client hears of it at once
+
+`steg session set --colour pink` sets the target session's colour, beside `--label` (doc-2, section 3). The words are violet, pink, orange, blue and green; any other is refused with status 2 and changes nothing. If either of `--label` and `--colour` is refused, neither is applied. Two sessions may have the same colour. The server keeps it for as long as the session lives, and `session show` gives it. A new session still takes the first colour not in use (doc-15 R109).
+
+When a session's label or colour changes, whoever changed it, the server sends one new event, `session.changed`, with the session's identifier, label and colour. A request that changes neither sends none. Every open window then shows the change at once (doc-10 R26), a new name in the bar included.
+
+Checked by: server tests of each colour, of a refused word, of a refused label beside a good colour, of the event reaching two clients, and of none when nothing changed; a command-line test of the flag; a window test that the event redraws the open session's colour and a chip's name.
+
+### R58: "Session: Set colour…" in the palette chooses the open session's colour
+
+It is one of R36's actions, with no shortcut. Choosing it keeps the palette open on a second step (`project/App.dc.html`, `app.pal.step === 'colour'`; `project/Organisms.dc.html`, "Command palette", "follow-up step"):
+
+- **The input** shows "Session: Set colour" as a chip, then what is typed.
+- **The rows** are Violet, Pink, Orange, Blue and Green, each starting with its swatch: a 16px square with 5px corners, never a circle (`project/Atoms.dc.html`, "Swatch"). The session's own says "current" at the far end. The first is selected. Typing narrows them by name.
+- **Nothing matches:** "No colour matches "x"", then "There are five: violet, pink, orange, blue, green."
+- **The footer:** "Step 2 of 2", "↵ set", "esc cancel".
+- **Backspace** with nothing typed goes back to the actions (`project/Molecules.dc.html`, "Palette input").
+
+Up and Down then Return, or a click, sets the colour. The palette closes once the server has answered. If the server refuses, it stays, and "needs a newer server" or "could not set it" takes the place of "Step 2 of 2". Escape closes it at any moment, and R35 holds throughout. The colour set is that of the session open when the step began; if that session ends first, the palette closes. With no session open the action does nothing.
+
+Checked by: unit tests of the rows, the match, the words and Backspace; window tests of a choice by key and by click, of each refusal, and of the session ending during the step; a capture-scenario that chooses a colour, with a `session.show` readback; stills in light and in dark.
+
+### R59: The window's ground takes the open session's colour, faintly
+
+The colour fades from the window's top left corner into the plain ground (`project/App.dc.html`, `ground`; `project/Tokens.dc.html`, card 03 and "Rules: colour"):
+
+| | Dark | Light |
+|---|---|---|
+| Top left: how much of the session's colour, in its dark form, is mixed into `surface.ground` | 20% | 30% |
+| Plain `surface.ground` from | 75% of the way | 75% of the way |
+| A pane's fill | white at 4% | white at 50% |
+| The active pane's fill, and the selected tab's | white at 10% | white |
+
+So the wash shows through the panes, behind their text. It changes with the session shown and with its colour. With no session open it is violet, as in the mock; while the window is still connecting, the ground is plain. Text, and a background colour that a program sets, are drawn as today.
+
+Checked by: a unit test of the values for each colour in light and in dark; a unit test of the contrast where the wash is strongest, for each colour: at least 7:1 for the terminal's default text and 4.3:1 for the design's secondary text; stills of the five colours in light and in dark, with two panes.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -518,6 +555,19 @@ App only: no server or wire change.
 - **`click_in_bar`** (`crates/app/src/window.rs`) keeps its guard on double clicks unchanged.
 
 Decided by an Opus agent for the owner, the design being silent: extending this intent; no fade or edge where the row is cut; the name and "+" staying put; an ordinary wheel moving the row; moving at once, with no animation; and all of R56.
+
+### A session's colour (R57 to R59)
+
+Two slices, each usable alone: choose a colour, from the command line and the window (R57, R58); then the ground (R59).
+
+- **Server and sdk:** the kernel can already change a colour (`Session::set_colour`, `crates/kernel/src/session.rs`), but no method reaches it. `session.set` gains `colour`, a choice of five words (`crates/sdk/src/description/methods/session.rs`, `crates/server/src/dispatch/session.rs`), and the command line takes its flags from that description. `session.changed` joins `TreeEvent` (`crates/sdk/src/tree_event.rs`).
+- **doc-2:** section 8's `session set` row gains `--colour`, and "Later releases add" loses it. `session unset` does not take it: a session always has a colour. Any other colour, or a gradient, stays in M2 (decision-8, doc-10 R81).
+- **The window** re-reads its sessions on `session.changed` as on `session.created` (`qualifies_for_reconciliation`, `crates/app/src/window.rs`).
+- **The palette** already has a state that is not typed text, its question before a close (`Asking`, `crates/app/src/palette.rs`); the step is another.
+- **steg-ui:** the swatch (new), the palette input's chip, and a palette row that starts with a swatch.
+- **The ground:** drawn once, behind everything. The translucent fills are for drawing only: whatever computes with a pane's background, such as inverse text or the letter under the cursor, keeps the opaque value.
+
+Decided by an Opus agent for the owner: extending this intent; `--colour` now, where doc-2 had it later, since the window needs the same call; one event for label and colour, so a session renamed from the command line shows at once too; the palette waiting for the server's answer, where the mock closes at once, so that a refusal is seen; the words for a refusal; and the wash at the mock's own strength. The mock has it on by default, though the design still calls it "being explored".
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -720,11 +770,9 @@ Found while writing R27, and unchanged by it. The app draws default text, the ba
 - owner: Bruk
 
 - **Opening the app** still finds or makes the session labelled `steg-app` (R23), whichever session was open last. The design says a window never opens a session you did not ask for, so a first run would be empty. Proposed: keep it, since an empty first window is a step more for everyone.
-- **A session renamed or moved from the command line** shows its new name or place at the window's next re-read, not at once: the server sends no event for either. Proposed: add one with renaming in the window.
+- **A session moved from the command line** shows its new place at the window's next re-read, not at once: the server sends no event for it. A new name shows at once (R57).
 - **More chips than fit** even at two letters are not drawn, and the "+" stays. doc-10 already parks many chips as not designed. The palette reaches the rest (R34).
 - **Ending a whole session** has no button: the design draws no close on a chip (doc-10's own open question). It is an action in the palette (R38).
-
-The window's ground stays flat. The design calls a wash of the session's colour "being explored".
 
 ### C-palette: What the palette leaves out
 - owner: Bruk
@@ -732,7 +780,7 @@ The window's ground stays flat. The design calls a wash of the session's colour 
 - **Cmd-Return, "open beside":** the design says it opens the chosen pane beside the current one. A pane is in one tab, so it would have to move out of its own, and nothing says whether that is meant. Proposed: leave it out until it is.
 - **"Needs you" holds only failed panes.** Waiting for a person needs the status protocol, in M2 (decision-7).
 - **Two sizes are used unconfirmed:** 40px kept clear in a window under 720px wide, and a height of at most 60% of the window (doc-10, "not yet confirmed").
-- **Settings, a session's colour and renaming** are later work, on top of R36. Find is now R41 to R44.
+- **Settings and renaming** are later work, on top of R36. Find is now R41 to R44.
 
 ### C-find: What find leaves out
 - owner: Bruk
@@ -776,6 +824,13 @@ The headless capture tool draws no macOS window: no lights, no moving, no double
 - **A ring out of view** is not seen until its tab is. The palette shows it (R34).
 - **A cut tab moves when it is clicked**, so its close button can come under the pointer. A double click is covered; a slower second click there closes it.
 - **More session chips than fit** are still not drawn (C-sessions).
+
+### C-colour: What only a person can judge about the wash
+- owner: Bruk
+
+- **Whether it is too strong**, or shows bands on a real screen. It is a slice of its own, so it can be left out or made fainter without touching R57 and R58. The design's other candidate, the ramp's three colours at 16% and 24%, is not built.
+- **Muted text is harder to read near the top left.** Worked out from the design's values, in dark it falls as low as 2.9:1 at the very corner of an active pane there (green), and secondary text to 4.4:1. Default text stays above 8:1. A fainter wash is the remedy, and the design's to choose.
+- **A setting to turn it off** is not offered: "flat" is a control of the mock itself.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

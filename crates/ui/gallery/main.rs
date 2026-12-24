@@ -805,6 +805,14 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
         .gap(bar::CHIP_GAP)
         .child(track)
         .children(chips)
+        .child(icon_button::render(
+            "gallery-bar-new-session",
+            IconKind::Plus,
+            NAV_TOP.tab_height,
+            icon_button::State::AtRest,
+            theme,
+            |_, _, _| {},
+        ))
 }
 
 /// `project/Molecules.dc.html`, "Session chip": its states, and its size when short of room.

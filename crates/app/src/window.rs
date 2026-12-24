@@ -173,8 +173,11 @@ struct Attachment {
     /// Whether the last `session.list` still had the session shown.
     shown_is_listed: bool,
     /// Whether the last click in the bar, or the first of a double click, was on a session's
-    /// chip.
-    chip_clicked: bool,
+    /// chip or the new session button.
+    session_clicked: bool,
+    /// The session being made, until the window has read the server's sessions with it among
+    /// them. Till then its name is not known to be taken, and another is not asked for.
+    new_session: Option<NewSession>,
     /// The session last asked for by a click or a key, until it is shown or cannot be. The
     /// server is told nothing: which session a window shows is the window's own.
     asked_session: Option<steg_sdk::SessionId>,
@@ -260,7 +263,8 @@ struct Attachment {
 /// meant for that and not for the pane still on screen. While there is one nothing acts on a pane.
 ///
 /// Every way a request can end must end this too, or the keyboard is dead: a commit
-/// ([`Phase::settle_hold`]), a refusal ([`Phase::handle_hold_reply`]), or a re-read that fails
+/// ([`Phase::settle_hold`]), a refusal ([`Phase::handle_hold_reply`],
+/// [`Phase::handle_new_session_reply`]), or a re-read that fails
 /// for good (`session_gone`, `abandon_cycle`).
 struct Hold {
     /// The request. A cycle that began before it knows nothing of what was asked.
@@ -275,8 +279,20 @@ enum Wanted {
     /// A new tab, until the server says which it is.
     NewTab,
     Tab(steg_sdk::TabId),
+    /// A new session, until the server says which it is. Only that answer ends it, or asking for
+    /// something else.
+    NewSession,
     /// Whatever tab of it is current.
     Session(steg_sdk::SessionId),
+}
+
+/// How far a session being made is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewSession {
+    /// `session.new` is not answered yet.
+    Asked(CallTag),
+    /// It is made, and a `session.list` sent after this request has it.
+    Made(CallTag),
 }
 
 /// One thing typed into a [`Hold`]. A key and a paste are kept as they came: which bytes they
@@ -314,9 +330,9 @@ struct TypingTarget {
 }
 
 impl TypingTarget {
-    /// Whether text half composed for `self` is still meant for `later`. A new tab has no id at
-    /// first, and is then known by its request. Of a session asked for, the tab is not known
-    /// until it is shown.
+    /// Whether text half composed for `self` is still meant for `later`. A new tab or session has
+    /// no id at first, and is then known by its request. Of a session asked for, the tab is not
+    /// known until it is shown.
     fn is_still(self, later: Self) -> bool {
         self.tab.is_some() && self.tab == later.tab
             || self.hold.is_some() && self.hold == later.hold
@@ -729,7 +745,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if attachment.asked_session.is_some() {
+        if is_session_on_its_way(attachment) {
             return;
         }
         let target = tab_target(attachment.session_id, tab);
@@ -784,7 +800,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if attachment.asked_session.is_some() {
+        if is_session_on_its_way(attachment) {
             return;
         }
         let params = session_params(attachment.session_id);
@@ -795,13 +811,32 @@ impl Phase {
         start_hold(attachment, tag, Wanted::NewTab);
     }
 
+    /// Asks for a new session running the login shell: what is typed from here on is for it. It
+    /// is shown once the server has said which it is. Another one on its way is given up.
+    /// Nothing while one is being made, so that no two are given one name.
+    fn new_session(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment.new_session.is_some() {
+            return;
+        }
+        let label = sessions::new_label(&attachment.sessions);
+        let params = Map::from_iter([("label".to_owned(), Value::String(label))]);
+        let tag = send_call(attachment, "session.new", params);
+        attachment.new_session = Some(NewSession::Asked(tag));
+        // A cycle under way for it starts over for the one shown.
+        attachment.asked_session = None;
+        start_hold(attachment, tag, Wanted::NewSession);
+    }
+
     /// Asks for `tab` to be closed, never by force: the server refuses while a program is
     /// running in it, and the tab then stays as it was.
     fn close_tab(&mut self, tab: steg_sdk::TabId) {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if attachment.asked_session.is_some() {
+        if is_session_on_its_way(attachment) {
             return;
         }
         let target = tab_target(attachment.session_id, tab);
@@ -894,17 +929,18 @@ impl Phase {
         click_count <= 1 && self.act_on(button.pane, button.action)
     }
 
-    /// Does what a click in the bar asked. The rest of a double click on a chip does nothing,
-    /// wherever it lands: the bar has moved by then, and another session's chip, a tab's close
-    /// button or the new tab button may be under the pointer. Elsewhere each click counts.
+    /// Does what a click in the bar asked. The rest of a double click on a chip or the new
+    /// session button does nothing, wherever it lands: the bar has moved by then, and another
+    /// session's chip, a tab's close button or the new tab button may be under the pointer.
+    /// Elsewhere each click counts.
     fn click_in_bar(&mut self, click: tabs::Click, click_count: usize) {
         let Self::Attached(attachment) = self else {
             return;
         };
-        let is_chip = matches!(click, tabs::Click::Session(_));
+        let is_session = matches!(click, tabs::Click::Session(_) | tabs::Click::NewSession);
         if click_count <= 1 {
-            attachment.chip_clicked = is_chip;
-        } else if is_chip || attachment.chip_clicked {
+            attachment.session_clicked = is_session;
+        } else if is_session || attachment.session_clicked {
             return;
         }
         match click {
@@ -912,6 +948,7 @@ impl Phase {
             tabs::Click::Close(tab) => self.close_tab(tab),
             tabs::Click::New => self.new_tab(),
             tabs::Click::Session(session) => self.show_session(session),
+            tabs::Click::NewSession => self.new_session(),
         }
     }
 
@@ -1014,7 +1051,7 @@ impl Phase {
         };
         let (tab, session) = match attachment.hold.as_ref().map(|hold| hold.wanted) {
             None => (Some(attachment.tab_id), Some(attachment.session_id)),
-            Some(Wanted::NewTab) => (None, None),
+            Some(Wanted::NewTab | Wanted::NewSession) => (None, None),
             Some(Wanted::Tab(tab)) => (Some(tab), None),
             Some(Wanted::Session(session)) => (None, Some(session)),
         };
@@ -1044,12 +1081,22 @@ fn wanted_session(attachment: &Attachment) -> steg_sdk::SessionId {
     attachment.asked_session.unwrap_or(attachment.session_id)
 }
 
+/// Whether another session is to take the place of the one shown, so that nothing may act on this
+/// one's tabs.
+fn is_session_on_its_way(attachment: &Attachment) -> bool {
+    attachment.asked_session.is_some()
+        || attachment
+            .hold
+            .as_ref()
+            .is_some_and(|hold| hold.wanted == Wanted::NewSession)
+}
+
 /// Holds what is typed from here on for what the request `tag` asked for, in place of any earlier
 /// hold. A button or a border still held is let go. With no events no re-read would follow a
 /// request for a tab, and so nothing would end a hold: none is started. A session's re-read is
 /// the window's own.
 fn start_hold(attachment: &mut Attachment, tag: CallTag, wanted: Wanted) {
-    if !attachment.watching && !matches!(wanted, Wanted::Session(_)) {
+    if !attachment.watching && matches!(wanted, Wanted::NewTab | Wanted::Tab(_)) {
         return;
     }
     for (stream, bytes) in force_release_every_pane(&mut attachment.panes) {
@@ -2200,7 +2247,8 @@ impl AppWindow {
             session_id: attached.session_id,
             sessions: attached.sessions,
             shown_is_listed: true,
-            chip_clicked: false,
+            session_clicked: false,
+            new_session: None,
             asked_session: None,
             tabs: Vec::new(),
             records: attached
@@ -2528,6 +2576,9 @@ impl Phase {
     }
 
     fn take_call_reply(&mut self, tag: CallTag, result: Result<Value, steg_sdk::ApiError>) -> bool {
+        if self.handle_new_session_reply(tag, &result) {
+            return false;
+        }
         self.handle_hold_reply(tag, &result);
         if let Self::Attached(attachment) = self
             && attachment.undrawn_pane == Some(tag)
@@ -2555,6 +2606,47 @@ impl Phase {
         self.handle_cycle_reply(tag, result) || focus_answered
     }
 
+    /// The server's answer to `session.new`, if `tag` is that. The session made is then asked for
+    /// like any other, keeping what was typed, unless something else has been asked for since. A
+    /// refusal discards that, and so does an answer that does not say which session was made.
+    /// Once one is made a re-read always follows, which finds its name taken.
+    fn handle_new_session_reply(
+        &mut self,
+        tag: CallTag,
+        result: &Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if attachment.new_session != Some(NewSession::Asked(tag)) {
+            return false;
+        }
+        attachment.new_session = result.is_ok().then_some(NewSession::Made(tag));
+        let made = result
+            .as_ref()
+            .ok()
+            .and_then(|value| serde_json::from_value(value.get("id")?.clone()).ok());
+        if let Some(hold) = attachment.hold.as_mut().filter(|hold| hold.tag == tag) {
+            if let Some(session) = made {
+                hold.wanted = Wanted::Session(session);
+                attachment.asked_session = Some(session);
+                attachment.asked_tab = None;
+                attachment.consecutive_uncommitted_cycles = 0;
+            } else {
+                attachment.hold = None;
+            }
+        }
+        if result.is_ok()
+            && on_qualifying_event(
+                &attachment.reconciliation,
+                &mut attachment.reconciliation_pending,
+            )
+        {
+            self.begin_reconciliation_cycle();
+        }
+        true
+    }
+
     /// The server's answer to the request a hold is for. A refusal ends the hold, and so does an
     /// answer that does not say which tab was made. Otherwise a re-read ends it: the event that
     /// brings one is sent before the answer, but a hold must not depend on that.
@@ -2570,7 +2662,7 @@ impl Phase {
                 let made = serde_json::from_value(value.get("id")?.clone()).ok()?;
                 Some(Wanted::Tab(made))
             }
-            known @ (Wanted::Tab(_) | Wanted::Session(_)) => Some(known),
+            known @ (Wanted::Tab(_) | Wanted::NewSession | Wanted::Session(_)) => Some(known),
         });
         let Some(wanted) = wanted else {
             attachment.hold = None;
@@ -2593,17 +2685,17 @@ impl Phase {
 
     /// Ends the hold once a cycle that `began` after its request has committed: what was typed
     /// goes, in order, to the tab asked for if that is the one now shown, and otherwise nowhere.
-    /// For a session any cycle that shows it will do: the server was asked nothing.
+    /// For a session any cycle that shows it will do: the server was asked nothing. One for a
+    /// session being made waits for its own answer.
     /// It is sent as one: the writer's queue is short, and a full one reads as a lost connection.
     fn settle_hold(&mut self, began: CallTag) {
         let Self::Attached(attachment) = self else {
             return;
         };
         let shown = Wanted::Session(attachment.session_id);
-        let Some(hold) = attachment
-            .hold
-            .take_if(|hold| hold.tag < began || hold.wanted == shown)
-        else {
+        let Some(hold) = attachment.hold.take_if(|hold| {
+            hold.wanted == shown || hold.tag < began && hold.wanted != Wanted::NewSession
+        }) else {
             return;
         };
         if hold.wanted != shown && hold.wanted != Wanted::Tab(attachment.tab_id) {
@@ -2704,6 +2796,9 @@ impl Phase {
         attachment
             .asked_tab
             .take_if(|(asked, _)| *asked < cycle.began);
+        attachment
+            .new_session
+            .take_if(|new| matches!(new, NewSession::Made(made) if *made < cycle.began));
         let current = fresh
             .iter()
             .find(|session| session.id == cycle.session)
@@ -2738,7 +2833,9 @@ impl Phase {
         }
         attachment.reconciliation = Reconciliation::Idle;
         attachment.session_ended = true;
-        attachment.hold = None;
+        attachment
+            .hold
+            .take_if(|hold| hold.wanted != Wanted::NewSession);
         attachment.asked_session = None;
         let repaint = mark_ended_panes_closed(&mut attachment.panes);
         self.maybe_start_pending_cycle();
@@ -2836,9 +2933,15 @@ impl Phase {
             self.give_up_switch();
         } else {
             attachment.asked_session = None;
-            attachment.hold.take_if(|hold| {
-                hold.tag < cycle.began || matches!(hold.wanted, Wanted::Session(_))
+            attachment.hold.take_if(|hold| match hold.wanted {
+                Wanted::NewSession => false,
+                Wanted::Session(_) => true,
+                Wanted::NewTab | Wanted::Tab(_) => hold.tag < cycle.began,
             });
+            // The sessions cannot be read: that must not be the end of making them.
+            attachment
+                .new_session
+                .take_if(|new| matches!(new, NewSession::Made(_)));
             self.maybe_start_pending_cycle();
         }
     }
@@ -3229,10 +3332,7 @@ impl AppWindow {
             return None;
         };
         let sessions = attachment.sessions.iter().map(|session| session.id);
-        attachment
-            .asked_session
-            .is_none()
-            .then(|| (sessions.collect(), attachment.session_id))
+        (!is_session_on_its_way(attachment)).then(|| (sessions.collect(), attachment.session_id))
     }
 
     /// Whether every running pane drawn has the size last asked for it, so that a picture
@@ -3377,6 +3477,11 @@ impl AppWindow {
                 Action::NewTab if event.is_held => {}
                 Action::NewTab => {
                     self.minding_composition(|this| this.phase.new_tab());
+                    cx.notify();
+                }
+                Action::NewSession if event.is_held => {}
+                Action::NewSession => {
+                    self.minding_composition(|this| this.phase.new_session());
                     cx.notify();
                 }
                 Action::Pane(action) => {
@@ -4623,7 +4728,7 @@ impl Render for AppWindow {
                         id != attachment.session_id
                             && attachment.sessions.iter().any(|session| session.id == id)
                     }
-                    tabs::Spot::Tab(_) | tabs::Spot::NewTab => true,
+                    tabs::Spot::Tab(_) | tabs::Spot::NewTab | tabs::Spot::NewSession => true,
                 });
                 // Drawn before the tabs are known, so the panes never move.
                 let container = container.child(tabs::render(
@@ -8235,7 +8340,8 @@ mod attachment_tests {
             session_id: SessionId::from_raw(1),
             sessions: vec![session_record(1, 1)],
             shown_is_listed: true,
-            chip_clicked: false,
+            session_clicked: false,
+            new_session: None,
             asked_session: None,
             tabs: Vec::new(),
             records,
@@ -9968,6 +10074,210 @@ mod attachment_tests {
             let reached = reached(&mut phase, &mut server);
             assert_eq!(reached, [(9, "ab".to_owned()), (9, "c".to_owned())]);
         }
+    }
+
+    /// Session 2 is made by the name the window gave it.
+    fn made() -> Response {
+        Response::Ok(json!({ "id": session(2) }))
+    }
+
+    /// Reads the next call, which asks for a session called `label`.
+    fn assert_asks_for_a_session(server: &mut FakeServer, label: &str) {
+        let params = Map::from_iter([("label".to_owned(), json!(label))]);
+        assert_eq!(server.next(), Sent::Call("session.new".to_owned(), params));
+    }
+
+    /// Whether the window hears events or not, and with one that begins a re-read before the
+    /// answer, as the server sends them.
+    #[test]
+    fn what_is_typed_right_after_asking_for_a_new_session_reaches_it_in_order() {
+        for watching in [true, false] {
+            let (mut phase, mut server) = attached(side_by_side(), 1);
+            attachment_of(&mut phase).watching = watching;
+            let old = phase.typing_target();
+            phase.new_session();
+            let asked = phase.typing_target();
+            assert!(!old.is_still(asked));
+            assert!(phase.type_key(&key("a")));
+            phase.paste(Some("b"));
+            assert_asks_for_a_session(&mut server, "scratch-1");
+            if watching {
+                phase.handle_tree_event(&TreeEvent::SessionCreated {
+                    id: session(2),
+                    label: Some("scratch-1".to_owned()),
+                });
+                assert_eq!(server.next(), list_sessions());
+            }
+            server.answer(&mut phase, "session.new", made());
+            assert!(asked.is_still(phase.typing_target()));
+            phase.type_key(&key("c"));
+            if watching {
+                // Of a re-read for the old session.
+                server.list_all(&mut phase, &both_sessions());
+            }
+            read_second_session(&mut phase, &mut server);
+            assert!(asked.is_still(phase.typing_target()) || phase.hold_mut().is_none());
+            phase.type_key(&key("d"));
+            assert_eq!(shown_session(&mut phase), 2);
+            assert_eq!(attachment_of(&mut phase).new_session, None);
+            let reached = reached(&mut phase, &mut server);
+            assert_eq!(reached, [(9, "abc".to_owned()), (9, "d".to_owned())]);
+        }
+    }
+
+    /// Refused, and answered without saying which was made.
+    #[test]
+    fn a_session_that_cannot_be_made_discards_what_was_typed_for_it() {
+        for answer in [refused(), done()] {
+            let (mut phase, mut server) = two_sessions();
+            phase.new_session();
+            phase.type_key(&key("a"));
+            answer_next(&mut server, &mut phase, "session.new", answer);
+            assert_still_on_the_old_session(&mut phase, &mut server);
+        }
+        let (mut phase, mut server) = two_sessions();
+        phase.new_session();
+        answer_next(&mut server, &mut phase, "session.new", refused());
+        phase.new_session();
+        assert_asks_for_a_session(&mut server, "scratch-1");
+    }
+
+    /// Nor after the answer, until its name is known to be taken.
+    #[test]
+    fn a_second_new_session_before_the_first_is_known_sends_nothing() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.new_session();
+        phase.type_key(&key("a"));
+        phase.new_session();
+        phase.click_in_bar(tabs::Click::NewSession, 1);
+        assert_asks_for_a_session(&mut server, "scratch-1");
+        server.answer(&mut phase, "session.new", made());
+        phase.new_session();
+        assert_eq!(server.next(), list_sessions());
+        let mut both = both_sessions();
+        both[1].label = Some("scratch-1".to_owned());
+        server.list_all(&mut phase, &both);
+        server.next();
+        server.list(&mut phase, &[second_tab()]);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        assert_eq!(reached(&mut phase, &mut server), [(9, "a".to_owned())]);
+        phase.new_session();
+        assert_asks_for_a_session(&mut server, "scratch-2");
+    }
+
+    /// By the second click a chip, or anything else, may be under the pointer.
+    #[test]
+    fn a_double_click_on_the_new_session_button_makes_one() {
+        for second in [
+            tabs::Click::NewSession,
+            tabs::Click::Session(session(1)),
+            tabs::Click::Close(TabId::from_raw(2)),
+            tabs::Click::New,
+        ] {
+            let (mut phase, mut server) = two_sessions();
+            phase.click_in_bar(tabs::Click::NewSession, 1);
+            answer_next(&mut server, &mut phase, "session.new", made());
+            read_second_session(&mut phase, &mut server);
+            phase.click_in_bar(second, 2);
+            phase.type_key(&key("a"));
+            let (calls, first) = server.calls_until_typed();
+            assert_eq!(first, typed(9, b"a"));
+            for method in ["session.new", "session.list", "tab.close", "tab.new"] {
+                assert!(calls.iter().all(|(call, _)| call != method), "{method}");
+            }
+        }
+    }
+
+    /// The one made is not shown, and its answer does not disturb what was typed since.
+    #[test]
+    fn a_session_asked_for_after_a_new_one_wins() {
+        let (mut phase, mut server) = two_sessions();
+        phase.new_session();
+        phase.type_key(&key("a"));
+        phase.show_session(session(2));
+        phase.type_key(&key("b"));
+        assert_asks_for_a_session(&mut server, "scratch-1");
+        let third = Response::Ok(json!({ "id": session(3) }));
+        server.answer(&mut phase, "session.new", third);
+        read_second_session(&mut phase, &mut server);
+        assert_eq!(shown_session(&mut phase), 2);
+        assert_eq!(reached(&mut phase, &mut server), [(9, "b".to_owned())]);
+    }
+
+    /// The switch under way gives way, and its end does not end the wait for the new one.
+    #[test]
+    fn a_new_session_asked_for_during_a_switch_wins() {
+        let (mut phase, mut server) = two_sessions();
+        phase.show_session(session(3));
+        phase.type_key(&key("a"));
+        phase.new_session();
+        phase.type_key(&key("b"));
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &both_sessions());
+        answer_next(&mut server, &mut phase, "session.new", made());
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &both_sessions());
+        read_second_session(&mut phase, &mut server);
+        assert_eq!(shown_session(&mut phase), 2);
+        assert_eq!(reached(&mut phase, &mut server), [(9, "b".to_owned())]);
+    }
+
+    /// Whatever a re-read of the old session comes to, the new one's answer is still to come.
+    #[test]
+    fn a_re_read_does_not_end_the_wait_for_a_new_session() {
+        for outcome in ["committed", "gone", "failed"] {
+            let (mut phase, mut server) = two_sessions();
+            phase.new_session();
+            phase.type_key(&key("a"));
+            phase.handle_tree_event(&tab_focused(1));
+            while server.next() != list_sessions() {}
+            match outcome {
+                "committed" => server.show(&mut phase, side_by_side(), 1),
+                "gone" => server.list_all(&mut phase, &[session_record(2, 2)]),
+                _ => {
+                    server.answer(&mut phase, "session.list", refused());
+                    for _ in 1..super::MAX_CONSECUTIVE_UNCOMMITTED_CYCLES {
+                        answer_next(&mut server, &mut phase, "session.list", refused());
+                    }
+                }
+            }
+            assert!(phase.hold_mut().is_some(), "{outcome}");
+            server.answer(&mut phase, "session.new", made());
+            read_second_session(&mut phase, &mut server);
+            assert_eq!(shown_session(&mut phase), 2, "{outcome}");
+            assert_eq!(reached(&mut phase, &mut server), [(9, "a".to_owned())]);
+        }
+    }
+
+    /// The keyboard comes back, and another can be made.
+    #[test]
+    fn a_new_session_that_cannot_be_read_is_given_up() {
+        let (mut phase, mut server) = two_sessions();
+        phase.new_session();
+        phase.type_key(&key("a"));
+        answer_next(&mut server, &mut phase, "session.new", made());
+        // The switch's re-reads, then those of the old session.
+        for _ in 0..2 * super::MAX_CONSECUTIVE_UNCOMMITTED_CYCLES {
+            answer_next(&mut server, &mut phase, "session.list", refused());
+        }
+        assert_still_on_the_old_session(&mut phase, &mut server);
+        assert_eq!(attachment_of(&mut phase).new_session, None);
+    }
+
+    #[test]
+    fn nothing_acts_on_a_tab_or_a_pane_while_a_session_is_being_made() {
+        let (mut phase, mut server) = two_sessions();
+        phase.new_session();
+        phase.focus_tab(TabId::from_raw(1));
+        phase.close_tab(TabId::from_raw(1));
+        phase.act_on_tabs(TabAction::At(0), false);
+        phase.new_tab();
+        assert!(!phase.act(PaneAction::Close, false));
+        mark(&mut phase);
+        assert!(phase.hold_mut().is_some());
+        answer_next(&mut server, &mut phase, "session.new", refused());
+        assert_eq!(server.unanswered, []);
     }
 
     #[test]

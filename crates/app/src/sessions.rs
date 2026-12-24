@@ -46,6 +46,20 @@ pub(crate) fn chosen(
     Some(sessions[(from + step) % sessions.len()].id)
 }
 
+/// What a session made from the window is called: `scratch-1`, or the first number no session has.
+/// `App.dc.html`'s own mock (`newSession`) names them so.
+pub(crate) fn new_label(sessions: &[SessionRecord]) -> String {
+    let is_free = |label: &String| {
+        sessions
+            .iter()
+            .all(|session| session.label.as_ref() != Some(label))
+    };
+    (1..)
+        .map(|number: usize| format!("scratch-{number}"))
+        .find(is_free)
+        .expect("fewer sessions than numbers")
+}
+
 /// The theme a session of this colour is drawn in: the default until its colour is known.
 pub(crate) fn theme(appearance: Appearance, colour: Option<Colour>) -> Theme {
     let theme = Theme::with_default_session(appearance);
@@ -203,7 +217,7 @@ mod tests {
     use steg_sdk::{Colour, SessionId, SessionRecord, TabId};
     use steg_ui::foundations::Appearance;
 
-    use super::{Arrangement, Measured, chosen, theme};
+    use super::{Arrangement, Measured, chosen, new_label, theme};
     use crate::actions::SessionAction;
 
     fn session(id: u64, label: Option<&str>) -> SessionRecord {
@@ -268,6 +282,18 @@ mod tests {
             chosen(&[session(1, None)], one, SessionAction::Next),
             Some(one)
         );
+    }
+
+    #[test]
+    fn a_new_session_takes_the_first_number_no_session_has() {
+        let label = |labels: &[Option<&str>]| {
+            let sessions: Vec<_> = labels.iter().map(|label| session(1, *label)).collect();
+            new_label(&sessions)
+        };
+        assert_eq!(label(&[]), "scratch-1");
+        assert_eq!(label(&[None, Some("steg"), Some("scratch")]), "scratch-1");
+        assert_eq!(label(&[Some("scratch-2"), Some("scratch-1")]), "scratch-3");
+        assert_eq!(label(&[Some("scratch-1"), Some("scratch-3")]), "scratch-2");
     }
 
     /// Five chips of 70px whole and 50 short, their gaps with them.

@@ -665,7 +665,8 @@ impl Palette {
                 let Some(panes) = read.panes.get(&tab.id) else {
                     continue;
                 };
-                let tab_name = tab_name(tab, panes);
+                let current = panes.iter().find(|pane| pane.id == tab.current_pane);
+                let tab_name = tabs::title(tab, current);
                 for record in panes.iter().filter(|record| seen.insert(record.id)) {
                     let caption = caption::caption_props(Some(record), false, self.home.as_deref());
                     rows.push(Row {
@@ -763,15 +764,6 @@ impl Palette {
         self.selected = None;
         self.scroll.scroll_to_item(0);
     }
-}
-
-/// What a tab is called, as in the bar: its label, else the program of its current pane.
-fn tab_name(tab: &TabRecord, panes: &[PaneRecord]) -> String {
-    let current = panes.iter().find(|pane| pane.id == tab.current_pane);
-    tab.label
-        .clone()
-        .or_else(|| current.map(|pane| pane.program.clone()))
-        .unwrap_or_default()
 }
 
 /// A click while the palette is open.
@@ -1029,8 +1021,8 @@ pub(crate) mod tests {
             (title.to_owned(), place.to_owned(), folder.to_owned())
         };
         assert_eq!(row(1), words("Cargo", "steg \u{b7} build", "~/src/steg"));
-        // One with no label is called by its current pane's program, as in the bar.
-        assert_eq!(row(3), words("vim", "steg \u{b7} shell", "~"));
+        // One with no label is called by its current pane's title, as in the bar.
+        assert_eq!(row(3), words("vim", "steg \u{b7} vim", "~"));
         assert_eq!(row(4), words("journal", "homelab \u{b7} logs", "/var/log"));
     }
 

@@ -47,13 +47,18 @@ pub(crate) fn caption_props(
             active,
         };
     };
-    let title = record.title.as_ref().filter(|title| !title.is_empty());
     CaptionProps {
-        title: title.unwrap_or(&record.program).clone(),
+        title: pane_title(record).to_owned(),
         directory: (!record.cwd.is_empty()).then(|| short_path(&record.cwd, home)),
         status: record.status,
         active,
     }
+}
+
+/// What a pane is called: its title, else its program.
+pub(crate) fn pane_title(record: &PaneRecord) -> &str {
+    let title = record.title.as_deref().filter(|title| !title.is_empty());
+    title.unwrap_or(&record.program)
 }
 
 /// `path` as the design writes one: `~` for the home folder (`~/src/steg`).

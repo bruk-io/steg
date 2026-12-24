@@ -970,7 +970,8 @@ impl Phase {
             return;
         }
         let record = attachment.tabs.iter().find(|record| record.id == tab);
-        let name = record.map(|record| tabs::title(record, &attachment.records));
+        let name =
+            record.map(|record| tabs::title(record, attachment.records.get(&record.current_pane)));
         let closing = Closing {
             target: Target::Tab {
                 session: attachment.session_id,
@@ -6352,6 +6353,7 @@ impl Render for AppWindow {
                     left,
                     &self.tab_focus,
                     &theme,
+                    |title| sessions::shown_width(title, window),
                     |pane, status| motion.ring(pane, status),
                     |click| {
                         cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
@@ -11262,9 +11264,20 @@ mod attachment_tests {
             panic!("attached");
         };
         assert_eq!(
-            crate::tabs::title(&unlabelled, &attachment.records),
+            crate::tabs::title(&unlabelled, attachment.records.get(&pane(3))),
             "shell"
         );
+
+        // Not the tab shown, and its name follows the program all the same.
+        assert!(phase.handle_tree_event(&TreeEvent::PaneTitleChanged {
+            pane: pane(3),
+            title: "vim".to_owned(),
+        }));
+        let Phase::Attached(attachment) = &phase else {
+            panic!("attached");
+        };
+        let current = attachment.records.get(&pane(3));
+        assert_eq!(crate::tabs::title(&unlabelled, current), "vim");
     }
 
     /// Clicking the shown tab while a switch away is on its way asks to stay: the server is

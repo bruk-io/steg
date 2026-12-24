@@ -7,16 +7,17 @@ program = ["sh", "-c", "printf ONE; exec sleep 1000"]
 [[step]]
 expect_shown_session = { sessions = 1, shown = 1 }
 
-# The track ends at x = 326, and the "+" is 30px wide from x = 332.
+# The tab's title is long, so it is 240px wide: the track ends at x = 446, and the "+" is 30px
+# wide from x = 452.
 [[step]]
 mouse = "down"
-x = 347.0
+x = 467.0
 y = 20.0
 expect_shown_session = { sessions = 1, shown = 1 }
 
 [[step]]
 mouse = "up"
-x = 347.0
+x = 467.0
 y = 20.0
 then_key = "b"
 expect_shown_session = { sessions = 2, shown = 2 }

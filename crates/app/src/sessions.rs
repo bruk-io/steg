@@ -203,6 +203,12 @@ impl Measured {
     }
 }
 
+/// The width of `text` in the bar in the weight of what is shown.
+pub(crate) fn shown_width(text: &str, window: &Window) -> Pixels {
+    let weight = FontWeight(foundations::UI_BODY.weight_selected);
+    text_width(text, weight, window)
+}
+
 /// The width of `text` in the bar.
 fn text_width(text: &str, weight: FontWeight, window: &Window) -> Pixels {
     // A line is all that can be shaped, and all the bar draws.

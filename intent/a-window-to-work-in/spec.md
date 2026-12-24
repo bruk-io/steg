@@ -191,7 +191,63 @@ It can only draw light today: GPUI's test platform always answers light, and its
 
 Checked by: a parser test; a still of one scenario in light and in dark; an existing scenario's stills unchanged.
 
+### R29: The bar shows every session on the server
+
+The open session's name comes first in its own track, ahead of its tabs. Every other session is a chip after the track, in the server's order (`project/Tokens.dc.html`, "Rules: sessions and tabs"; `project/App.dc.html`, `{{openName}}` and `closedSessions`). A chip shows no status and no colour. A session made or ended anywhere, the command line included, appears or goes at once.
+
+A session with no label is shown by its position, the number `steg session show` already takes. The design is silent on this. A label cannot be only digits, so the two cannot be confused.
+
+When the tabs would go below 120px, every chip shortens to its first two letters together, before any tab shrinks (`project/Molecules.dc.html`, "Session chip").
+
+Checked by: unit tests of the names and widths; stills with one session, with three, and short of room; a still before and after a `session.new` and a `session.close` made mid-scenario.
+
+### R30: Clicking a chip, or a key for the previous or next session, shows that session in the window
+
+The window shows that session's current tab and pane. The keys go through the sessions in the server's order and round at the ends, counting from the session last asked for; the plan picks the letters, with Cmd held (Q2). The session left behind becomes a chip and keeps running. Nothing on the server's focus changes and no other window moves: which session a window shows is the window's own (doc-15 R87, R88).
+
+**Between asking and the new session being drawn**, the old one is still on screen but nothing reaches it (R8's rule). What is typed or pasted is held, and sent in order to the new session's current pane once it is drawn. A key or a click that acts on a pane or a tab does nothing. Asking for another session, or for the one still shown, discards what was held for the first. If the switch fails, the window stays on the old session, what was held is discarded, never sent there, and the keys typed after that go to it as before.
+
+Checked by: a test that clicks a chip and types at once, with no server reply in between: nothing is written to the old pane, and the keys arrive in the new one in order; the same with the key in place of the click; the same with a switch that fails, where the held keys reach neither and the next key reaches the old pane; a capture-scenario with a `key` step straight after the `mouse` step and no `wait_ms`, then a switch back by key, with the first session's output still there; a test that a switch sends no focus request.
+
+### R31: The open session is drawn in its own colour
+
+Its colour is the tint of its track, the cursor, and everything else that takes the session colour today (`project/Tokens.dc.html`, "Rules: colour"; doc-10 R26). Every session is violet now, though the server already gives each its own.
+
+Checked by: a unit test of the five colours in light and in dark; R30's stills, where the two sessions differ.
+
+### R32: A person can make a session from the window
+
+A "+" after the last chip, and Cmd-N, make a session and show it (`project/App.dc.html`, `aria-label="New session"`; `project/States.dc.html`, "Empty window", for the key). It is labelled `scratch-1`, or the next number not in use: the design's own mock names them so. Holding Cmd-N makes one. What is typed before it is drawn is held for it, as in R30, and discarded if it cannot be made.
+
+Checked by: capture-scenarios for the key and the click, each with a `session.list` readback; a test that types straight after Cmd-N; a unit test of the number chosen.
+
+### R33: When the open session ends, the window says so and offers what to do next
+
+It does not jump to another session (`project/States.dc.html`, "Empty window"). In place of the panes:
+
+- others remain: "<name> has ended", "Its last tab was closed. Nothing else is open in this window.", and their chips to click;
+- none remain: "No sessions yet", "A session is a group of tabs that keeps running when you close this window."
+
+Both have a "New session" button showing Cmd-N. Typing goes nowhere: with no session open there is no pane to take it. Only Cmd-N and R30's keys act, next going to the first session and previous to the last. The design's "Cmd-P to go to anything" is left out until there is a palette. Today the last pane stays, with "the pane was closed" under it.
+
+Checked by: a test that a key typed here is sent to no pane; stills of both, and one showing a new session made from there.
+
 ## Design
+
+### Sessions in the window (R29 to R33)
+
+Three slices, in this order, each usable alone: see and switch (R29, R30, R31); make one (R32); the open one ends (R33). Until the second, sessions come from `steg session new`.
+
+All of it is in the app and `steg-ui`; the server and the wire do not change.
+
+- **Hearing of other sessions:** the window's `event.watch` asks for `all` instead of the one session (`crates/app/src/startup.rs`). `session.created` and `session.closed` then reach it. Events that name another session's tabs or panes are ignored; one that names no session costs at most a re-read.
+- **Reading them:** the re-read that follows an event (`Reconciliation`, `crates/app/src/window.rs`) asks `session.list` where it asked `session.show`. One reply then holds every name, colour and current tab, and says whether the open session is still there.
+- **Switching:** a tab switch already attaches the new panes, swaps everything in one step and then lets the old ones go (`switch_tab`). A session switch is the same with another session's tab. Unlike it, the window knows at once which session was asked for, and holds typing until the swap.
+- **For the plan, a panic to remove:** `handle_pane_attach_reply` (`crates/app/src/window.rs`) copies the font's measurements from a pane already held, and panics when there is none. Opening a session from the empty window (R33) reaches it with none, so the measurements must be kept with the window. A test opens a session from there.
+- **Colour:** `Theme::new` already takes a session colour; the window passes the open session's.
+- **steg-ui:** a session chip (new) and a button with a key cap (new), each in the slice that first uses it.
+
+Decided by an Opus agent for the owner: extending this intent instead of opening another; the order above; a position for a session with no label; `scratch-<n>`; typing held during a switch and not dropped, so that none is lost when it succeeds; and the four limits in C-sessions.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -224,9 +280,9 @@ Decided by an Opus agent for the owner: this way of loading, zsh only, no off sw
 
 ### Lineage: requirements in force this spec touches
 
-Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R28 above carries a `- replaces:` line, because none of them ends a requirement in force:
+Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R33 above carries a `- replaces:` line, because none of them ends a requirement in force:
 
-- **doc-10 R20** ("A window shows a session switcher, the current session's tabs, and the current tab's panes. More than one window can be open.") - not replaced. R2 and R14 begin delivering the "current tab's panes" and "current session's tabs" parts of it; the session switcher and more than one window are untouched by this spec and remain open for later work (area of concern C-windows).
+- **doc-10 R20** ("A window shows a session switcher, the current session's tabs, and the current tab's panes. More than one window can be open.") - not replaced. R2 and R14 begin delivering the "current tab's panes" and "current session's tabs" parts of it; R29 and R30 deliver the session switcher; more than one window remains open for later work (area of concern C-windows).
 - **doc-10 R28/R29** ("Every action can be bound to a key... a key that is not bound reaches the terminal unchanged.") - not replaced. R17, R18 and R20 begin delivering R28 for the actions this intent's own outcome names; R8 keeps R29's own guarantee, since the action-dispatch layer this spec adds only ever intercepts a bound key, never an unbound one (confirmed by design: the new layer sits above `key_to_bytes`, which is unchanged and still reached whenever no binding matches).
 - **doc-15 R85, R88, R89, R90** (focus is a server-held path; focusing never changes what a client views; two windows on one session agree; a pane's visibility is the app's own judgement) - not replaced, relied on as written: R1 states precisely how this spec's own requirements keep every one of these true at once (which was the point of writing R1 at all); R10's own re-fetch, rather than a cache, is exactly why R90's "a server does not track what is visible" costs nothing here.
 - **doc-15 R91** (a terminal's size follows the client most recently active in its session) - not replaced. R5's per-pane sizing is this app's own first attachment to more than one pane at once; R91's own rule about which client's size "wins" when more than one client views a session is unaffected, since this intent still makes exactly one window.
@@ -236,7 +292,7 @@ Checked against `asdlc requirement list --all` and the specs named by the intent
 - **`padding-the-design-draws.R1`/`.R2`** (approved, task about to be built): not replaced, built on, as R3's own "Composing with" subsection states in full - the call sites change, the checkable words stay true for the case they describe.
 - **`the-cursor-animates-by-default`** (in tasks) and **`names-for-panes-nobody-named`** (in tasks): neither is replaced; both share files this spec's own tasks will touch (`terminal_element.rs`'s cursor paint path; `startup.rs`'s target-string assembly and the sdk's pane shapes) - named in area of concern C-inflight, not resolved here.
 - **`record-the-app-without-a-window.R2`/`.R5`/`.R6`** (byte-identical reruns; sampling on the tool's own clock; never sampling before real output has arrived), all `built`: not replaced. R11 and R15 each extend the same tool these requirements already govern, and each states, in its own body, how it keeps all three true for the new kind of step it adds - a server mutation (R11) or a synthetic input event (R15) - rather than assuming the existing guarantee carries over unexamined.
-- **doc-1, section 6, "The rest of M1" row** ("the empty window and ended programs" is named there, not under "M1b: a window to work in"): not a requirement, but the reason this spec builds nothing for a session with no tabs or panes left to draw. R10's own reconciliation handles every tree change that still leaves at least one tab and pane in the viewed session (R94 guarantees a session always has at least one of each until it ends); what the window shows once a session's own last tab closes and it ends entirely is out of scope here by this table's own words (area of concern C-empty-window).
+- **doc-1, section 6, "The rest of M1" row** ("the empty window and ended programs" is named there, not under "M1b: a window to work in"): not a requirement, but the reason this spec builds nothing for a session with no tabs or panes left to draw. R10's own reconciliation handles every tree change that still leaves at least one tab and pane in the viewed session (R94 guarantees a session always has at least one of each until it ends); what the window shows once a session's own last tab closes and it ends entirely was out of scope here by this table's own words until R33 took it up (area of concern C-empty-window).
 
 ### Per-pane state already structured to generalise, and what does not
 
@@ -246,7 +302,7 @@ Checked directly, one field at a time, rather than assumed: today's single `Atta
 
 ### Endings
 
-Checked against the intents that already built the pieces, rather than designed fresh: a pane whose own program ends is R4's own case, above - nothing new. The viewed tab closing while others remain in the session is R114's own cascade (the tab taking its place becomes current) reflected by R10's `tab.closed` handling, exactly like any other tree change. The session's own last tab closing, which R94 says ends the session itself, is out of scope by doc-1's own release table (Lineage, above) - this window does not have to draw anything for a session with nothing left in it, because this intent is not the one the product's own plan assigns that to. The server going away is already handled at the whole-window level, unaffected by any of this: `Phase::Disconnected` (`window.rs:374`, "the server closed the connection") already covers the one connection this window keeps, whether it carries one pane's stream or several (R4) - there is no per-pane notion of "the server is gone," only "the connection is."
+Checked against the intents that already built the pieces, rather than designed fresh: a pane whose own program ends is R4's own case, above - nothing new. The viewed tab closing while others remain in the session is R114's own cascade (the tab taking its place becomes current) reflected by R10's `tab.closed` handling, exactly like any other tree change. The session's own last tab closing, which R94 says ends the session itself, is R33's own case. The server going away is already handled at the whole-window level, unaffected by any of this: `Phase::Disconnected` (`window.rs:374`, "the server closed the connection") already covers the one connection this window keeps, whether it carries one pane's stream or several (R4) - there is no per-pane notion of "the server is gone," only "the connection is."
 
 ### Files
 
@@ -366,13 +422,17 @@ R13's own breakpoint table names "four buttons" at full width but the artifact's
 
 `terminal_element.rs`'s cursor-paint path (`the-cursor-animates-by-default`, in tasks) and `startup.rs`'s target-string assembly plus the sdk's pane shapes (`names-for-panes-nobody-named`, in tasks) are both touched by this spec's own tasks too. Each task should check for open work against these files when it starts, not only when it is ready to merge - the same discipline `the-cursor-animates-by-default`'s own C6 already states for itself.
 
-### C-windows: Several windows, and the session switcher doc-10's R20 names, stay out of this spec
+### C-windows: Several windows stay out of this spec
 - owner: Bruk
+
+**2026-12-24:** the session switcher is now in, as R29 and R30. What follows about it was written before.
 
 Carried from Q4. doc-10 R20 already settles "more than one window can be open" as in scope for M1 in general; nothing here builds, closes, or depends on a second window, and nothing here draws a session switcher. The orchestrator's own brief named "switching tabs and sessions" among the later requirements to include; this spec covers switching tabs (R16, R18) alone, since the intent's own proposed-outcome list never mentions switching sessions or a session switcher, only doc-10's own R20 does, in general. Whichever later piece of work takes either up should check this spec's own per-pane and per-tab state (window.rs's Design section, above) for what it would need to generalise further, from one window to several, and from one session to more than one shown at once.
 
-### C-empty-window: What the window shows once a session's own last tab closes is out of scope, by the product's own plan
+### C-empty-window: What the window shows once a session's own last tab closes was left out, and is now R33
 - owner: Bruk
+
+**2026-12-24:** taken up by R33, because a window that can hold several sessions has somewhere to go when one ends. Kept as the record of why it waited.
 
 doc-1 section 6's own release table names "the empty window and ended programs" under "The rest of M1," not under "M1b: a window to work in." R94 guarantees a session always has at least one tab and pane until it ends entirely, so every tree change R10 handles still leaves something to draw; a session's own last tab closing, which ends it, is the one case this spec does not design for, by that table's own words, not by oversight.
 
@@ -385,6 +445,16 @@ Named under R3. The artifact states this rule plainly (a 1px outline on every su
 - owner: Bruk
 
 Found while writing R27, and unchanged by it. The app draws default text, the background and the cursor from its theme, so a program that sets them (OSC 10, 11 and 12) changes nothing. Nothing in the server sends the engine's replies back to a program either, so one that asks for the background, to choose its own light or dark colours, gets no answer. An answer needs a rule for a pane shown in a light and a dark window at once. Proposed: a slice of its own.
+
+### C-sessions: What the session switcher leaves out
+- owner: Bruk
+
+- **Opening the app** still finds or makes the session labelled `steg-app` (R23), whichever session was open last. The design says a window never opens a session you did not ask for, so a first run would be empty. Proposed: keep it, since an empty first window is a step more for everyone.
+- **A session renamed or moved from the command line** shows its new name or place at the window's next re-read, not at once: the server sends no event for either. Proposed: add one with renaming in the window.
+- **More chips than fit** even at two letters are not drawn, and the "+" stays. doc-10 already parks many chips as not designed. Proposed: the palette reaches the rest.
+- **Ending a whole session** stays on the command line: the design draws no close on a chip (doc-10's own open question).
+
+The window's ground stays flat. The design calls a wash of the session's colour "being explored".
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

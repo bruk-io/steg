@@ -908,6 +908,18 @@ impl Phase {
         send_call(attachment, "tab.close", params);
     }
 
+    /// Closes the tab that is shown, as its own close button does. Nothing while another is on its
+    /// way, as for a pane: it is not the one meant.
+    fn close_shown_tab(&mut self) {
+        if let Self::Attached(attachment) = self
+            && attachment.palette.is_none()
+            && attachment.hold.is_none()
+        {
+            let shown = attachment.tab_id;
+            self.close_tab(shown);
+        }
+    }
+
     /// Does what a key asked of the tabs. A held key does it once.
     fn act_on_tabs(&mut self, action: TabAction, is_held: bool) {
         let Self::Attached(attachment) = self else {
@@ -1202,27 +1214,44 @@ impl Phase {
         }
     }
 
-    /// Does what a key means to the open palette. Cmd-V's text comes by [`Self::paste`].
-    fn press_palette_key(&mut self, key: palette::Key) {
-        let Some(palette) = self.palette_mut() else {
-            return;
-        };
+    /// Does what a key means to the open palette. Cmd-V's text comes by [`Self::paste`]. Returns
+    /// the action chosen, if one was, for the caller to do.
+    fn press_palette_key(&mut self, key: palette::Key) -> Option<Action> {
+        let palette = self.palette_mut()?;
         match key {
             palette::Key::Text(text) => palette.insert(&text),
             palette::Key::Backspace => palette.backspace(),
             palette::Key::Up => palette.step(false),
             palette::Key::Down => palette.step(true),
             palette::Key::Clear => palette.clear(),
+            palette::Key::Actions => palette.list_actions(),
             palette::Key::Close => self.close_palette(),
             palette::Key::Choose => {
-                if let Some(row) = palette.chosen() {
-                    self.go_to(&row);
-                }
+                let choice = palette.chosen()?;
+                return self.choose(choice);
             }
             palette::Key::Paste
             | palette::Key::EndComposition
             | palette::Key::ForInputMethod
             | palette::Key::Nothing => {}
+        }
+        None
+    }
+
+    /// Closes the palette and goes to the pane chosen in it, or returns the action chosen. A pane
+    /// that is no longer listed does nothing.
+    fn choose(&mut self, choice: palette::Choice) -> Option<Action> {
+        match choice {
+            palette::Choice::Pane(pane) => {
+                let listing = self.palette()?.listing();
+                let row = listing.rows().find(|row| row.pane == pane)?;
+                self.go_to(row);
+                None
+            }
+            palette::Choice::Action(action) => {
+                self.close_palette();
+                Some(action)
+            }
         }
     }
 
@@ -1237,25 +1266,21 @@ impl Phase {
 
     /// Does what a click over the window did while the palette is open: a row is chosen, and one
     /// outside the box closes it. The rest of a double click does nothing, here or behind it.
-    fn click_in_palette(&mut self, click: palette::Click, click_count: usize) {
+    /// Returns the action chosen, if one was, for the caller to do.
+    fn click_in_palette(&mut self, click: palette::Click, click_count: usize) -> Option<Action> {
         let Self::Attached(attachment) = self else {
-            return;
+            return None;
         };
-        let Some(palette) = &attachment.palette else {
-            return;
-        };
-        if click_count > 1 {
-            return;
+        if attachment.palette.is_none() || click_count > 1 {
+            return None;
         }
         attachment.click_spent = true;
         match click {
-            palette::Click::Outside => self.close_palette(),
-            palette::Click::Row(pane) => {
-                let listing = palette.listing();
-                if let Some(row) = listing.rows().find(|row| row.pane == pane) {
-                    self.go_to(row);
-                }
+            palette::Click::Outside => {
+                self.close_palette();
+                None
             }
+            palette::Click::Row(choice) => self.choose(choice),
         }
     }
 
@@ -2248,7 +2273,7 @@ pub struct AppWindow {
     /// say.
     divider_pointer: Pointer<Divider>,
     /// What the pointer is doing to the palette's rows.
-    palette_pointer: Pointer<steg_sdk::PaneId>,
+    palette_pointer: Pointer<palette::Choice>,
     /// Whether the system's input method has yet to be told that what it was composing is
     /// dropped.
     composition_dropped: bool,
@@ -3720,7 +3745,7 @@ impl AppWindow {
         (!is_session_on_its_way(attachment)).then(|| (sessions.collect(), shown))
     }
 
-    /// What is typed in the palette and how many panes it lists, or `Some(None)` while it is
+    /// What is typed in the palette and how many rows it lists, or `Some(None)` while it is
     /// closed. `None` until every pane it will list has been read, and before this window has
     /// attached to anything. Read-only, for the capture harness.
     #[must_use]
@@ -3732,7 +3757,7 @@ impl AppWindow {
             return Some(None);
         };
         palette.is_read().then(|| {
-            let rows = palette.listing().rows().count();
+            let rows = palette.row_count();
             Some((palette.typed().to_owned(), rows))
         })
     }
@@ -3850,9 +3875,12 @@ impl AppWindow {
             self.on_palette_key(event, cx);
             return;
         }
-        if palette::is_opened_by(&event.keystroke) {
+        if let Some(key) = palette::opened_by(&event.keystroke) {
             if !event.is_held {
-                self.minding_composition(|this| this.phase.open_palette());
+                self.minding_composition(|this| {
+                    this.phase.open_palette();
+                    this.phase.press_palette_key(key);
+                });
                 cx.notify();
             }
             cx.stop_propagation();
@@ -3870,53 +3898,57 @@ impl AppWindow {
             cx.notify();
         }
         let keystroke = &event.keystroke;
-        // A bound key is always consumed, even when there is nothing for it to act on.
+        // A bound key is always consumed, even when there is nothing for it to act on, or nothing
+        // on the clipboard.
         if let Some(action) = action_for(keystroke) {
-            match action {
-                Action::Copy => {
-                    // The view and the selection stay as they are, and an ended pane's text can
-                    // still be copied.
-                    if let Some(text) = self.phase.text_to_copy() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                }
-                Action::Paste => {
-                    // Consumed even when the clipboard holds nothing.
-                    let text = cx.read_from_clipboard().and_then(|item| item.text());
-                    self.phase.paste(text.as_deref());
-                }
-                // Either lets go of a border being dragged, which is drawn.
-                Action::Tab(action) => {
-                    self.minding_composition(|this| this.phase.act_on_tabs(action, event.is_held));
-                    cx.notify();
-                }
-                Action::Session(action) => {
-                    self.minding_composition(|this| {
-                        this.phase.act_on_sessions(action, event.is_held);
-                    });
-                    cx.notify();
-                }
-                Action::NewTab if event.is_held => {}
-                Action::NewTab => {
-                    self.minding_composition(|this| this.phase.new_tab());
-                    cx.notify();
-                }
-                Action::NewSession if event.is_held => {}
-                Action::NewSession => {
-                    self.minding_composition(|this| this.phase.new_session());
-                    cx.notify();
-                }
-                Action::Pane(action) => {
-                    if self.phase.act(action, event.is_held) {
-                        cx.notify();
-                    }
-                }
-            }
+            self.run(action, event.is_held, cx);
             cx.stop_propagation();
             return;
         }
         if self.phase.type_key(keystroke) {
             cx.stop_propagation();
+        }
+    }
+
+    /// Does `action`, for a key or a row of the palette, once that has closed. `is_held` is a key
+    /// repeating.
+    fn run(&mut self, action: Action, is_held: bool, cx: &mut Context<Self>) {
+        match action {
+            Action::Copy => {
+                // The view and the selection stay as they are, and an ended pane's text can
+                // still be copied.
+                if let Some(text) = self.phase.text_to_copy() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            Action::Paste => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                self.phase.paste(text.as_deref());
+            }
+            // Either lets go of a border being dragged, which is drawn.
+            Action::Tab(action) => {
+                self.minding_composition(|this| this.phase.act_on_tabs(action, is_held));
+                cx.notify();
+            }
+            Action::Session(action) => {
+                self.minding_composition(|this| this.phase.act_on_sessions(action, is_held));
+                cx.notify();
+            }
+            Action::NewTab | Action::CloseTab | Action::NewSession if is_held => {}
+            Action::NewTab => {
+                self.minding_composition(|this| this.phase.new_tab());
+                cx.notify();
+            }
+            Action::CloseTab => self.phase.close_shown_tab(),
+            Action::NewSession => {
+                self.minding_composition(|this| this.phase.new_session());
+                cx.notify();
+            }
+            Action::Pane(action) => {
+                if self.phase.act(action, is_held) {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -3937,8 +3969,12 @@ impl AppWindow {
             | palette::Key::Choose
             | palette::Key::Close
             | palette::Key::Clear
+            | palette::Key::Actions
             | palette::Key::Nothing) => {
-                self.minding_composition(|this| this.phase.press_palette_key(key));
+                let action = self.minding_composition(|this| this.phase.press_palette_key(key));
+                if let Some(action) = action {
+                    self.run(action, false, cx);
+                }
             }
         }
         cx.stop_propagation();
@@ -5274,15 +5310,18 @@ impl Render for AppWindow {
                         |pane, status| motion.ring(pane, status),
                         |click| {
                             cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
-                                this.minding_composition(|this| {
-                                    this.phase.click_in_palette(click, event.click_count());
+                                let action = this.minding_composition(|this| {
+                                    this.phase.click_in_palette(click, event.click_count())
                                 });
+                                if let Some(action) = action {
+                                    this.run(action, false, cx);
+                                }
                                 cx.notify();
                             })
                         },
-                        |pane| {
+                        |choice| {
                             cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
-                                this.palette_pointer.apply(pane, *change);
+                                this.palette_pointer.apply(choice, *change);
                                 cx.notify();
                             })
                         },

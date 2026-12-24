@@ -1,10 +1,11 @@
-//! The keys that act on the app rather than being typed: the one place a key binding lives.
-//! Every one holds Cmd, so none is taken from a program (`a-window-to-work-in` Q2).
+//! What a person can ask of the app rather than type: the one table of actions, which the keyboard
+//! and the palette both read. Every key in it holds Cmd, so none is taken from a
+//! program (`a-window-to-work-in` Q2).
 
 use gpui::{Keystroke, Modifiers};
 use steg_sdk::Direction;
 
-/// What a key asks the app to do.
+/// What a key, or a row of the palette, asks the app to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Copy,
@@ -14,6 +15,8 @@ pub(crate) enum Action {
     Session(SessionAction),
     /// Open a tab. Like a split, once for a press however long it is held.
     NewTab,
+    /// Close the shown tab, as its own close button does.
+    CloseTab,
     /// Make a session and show it. Also once for a press.
     NewSession,
 }
@@ -81,38 +84,102 @@ const COMMAND_CONTROL: Modifiers = Modifiers {
     ..COMMAND
 };
 
+/// An action, the key it is bound to, and its title in the palette.
+#[derive(Debug)]
+pub(crate) struct Entry {
+    /// `None` for one that only the palette and a button do.
+    key: Option<(Modifiers, &'static str)>,
+    pub(crate) action: Action,
+    /// What it acts on, then what it does. `None` keeps it out of the palette.
+    pub(crate) title: Option<&'static str>,
+}
+
+const fn listed(
+    modifiers: Modifiers,
+    key: &'static str,
+    action: Action,
+    title: &'static str,
+) -> Entry {
+    Entry {
+        key: Some((modifiers, key)),
+        action,
+        title: Some(title),
+    }
+}
+
+/// Cmd and a digit, for the tab at `place`. The palette lists panes for that (R36).
+const fn digit(key: &'static str, place: usize) -> Entry {
+    Entry {
+        key: Some((COMMAND, key)),
+        action: Action::Tab(TabAction::At(place)),
+        title: None,
+    }
+}
+
+/// Every action, in the palette's order.
+#[rustfmt::skip]
+pub(crate) static TABLE: [Entry; 25] = [
+    listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
+    listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
+    listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
+    listed(COMMAND_OPTION, "left", Action::Pane(PaneAction::Focus(Direction::Left)), "Pane: Go left"),
+    listed(COMMAND_OPTION, "right", Action::Pane(PaneAction::Focus(Direction::Right)), "Pane: Go right"),
+    listed(COMMAND_OPTION, "up", Action::Pane(PaneAction::Focus(Direction::Up)), "Pane: Go up"),
+    listed(COMMAND_OPTION, "down", Action::Pane(PaneAction::Focus(Direction::Down)), "Pane: Go down"),
+    listed(COMMAND, "c", Action::Copy, "Pane: Copy"),
+    listed(COMMAND, "v", Action::Paste, "Pane: Paste"),
+    listed(COMMAND, "t", Action::NewTab, "Tab: New"),
+    Entry { key: None, action: Action::CloseTab, title: Some("Tab: Close") },
+    // Cmd-Shift-[ and Cmd-Shift-]: macOS gives the shifted character, with shift already
+    // taken up in it.
+    listed(COMMAND, "{", Action::Tab(TabAction::Previous), "Tab: Previous"),
+    listed(COMMAND, "}", Action::Tab(TabAction::Next), "Tab: Next"),
+    listed(COMMAND, "n", Action::NewSession, "Session: New"),
+    listed(COMMAND_CONTROL, "up", Action::Session(SessionAction::Previous), "Session: Previous"),
+    listed(COMMAND_CONTROL, "down", Action::Session(SessionAction::Next), "Session: Next"),
+    digit("1", 0),
+    digit("2", 1),
+    digit("3", 2),
+    digit("4", 3),
+    digit("5", 4),
+    digit("6", 5),
+    digit("7", 6),
+    digit("8", 7),
+    digit("9", 8),
+];
+
+impl Entry {
+    /// Its key as the palette shows it: "the macOS symbols in the macOS order: control, option,
+    /// shift, command" (`Atoms.dc.html`, card 04).
+    pub(crate) fn shortcut(&self) -> Option<String> {
+        let (modifiers, key) = self.key?;
+        let (is_shifted, key) = match key {
+            "{" => (true, "["),
+            "}" => (true, "]"),
+            "left" => (modifiers.shift, "\u{2190}"),
+            "up" => (modifiers.shift, "\u{2191}"),
+            "right" => (modifiers.shift, "\u{2192}"),
+            "down" => (modifiers.shift, "\u{2193}"),
+            other => (modifiers.shift, other),
+        };
+        let held = [
+            (modifiers.control, '\u{2303}'),
+            (modifiers.alt, '\u{2325}'),
+            (is_shifted, '\u{21e7}'),
+            (modifiers.platform, '\u{2318}'),
+        ];
+        let held = held.iter().filter(|(is_held, _)| *is_held);
+        let symbols: String = held.map(|(_, symbol)| symbol).collect();
+        Some(symbols + &key.to_uppercase())
+    }
+}
+
 /// The action `keystroke` is bound to, or `None` for a key that goes on to the program. The
 /// modifiers must match exactly: Cmd-Shift-V is not Cmd-V.
 pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
-    match (keystroke.modifiers, keystroke.key.as_str()) {
-        (COMMAND, "c") => Some(Action::Copy),
-        (COMMAND, "1") => Some(Action::Tab(TabAction::At(0))),
-        (COMMAND, "2") => Some(Action::Tab(TabAction::At(1))),
-        (COMMAND, "3") => Some(Action::Tab(TabAction::At(2))),
-        (COMMAND, "4") => Some(Action::Tab(TabAction::At(3))),
-        (COMMAND, "5") => Some(Action::Tab(TabAction::At(4))),
-        (COMMAND, "6") => Some(Action::Tab(TabAction::At(5))),
-        (COMMAND, "7") => Some(Action::Tab(TabAction::At(6))),
-        (COMMAND, "8") => Some(Action::Tab(TabAction::At(7))),
-        (COMMAND, "9") => Some(Action::Tab(TabAction::At(8))),
-        // Cmd-Shift-[ and Cmd-Shift-]: macOS gives the shifted character, with shift already
-        // taken up in it.
-        (COMMAND, "{") => Some(Action::Tab(TabAction::Previous)),
-        (COMMAND, "}") => Some(Action::Tab(TabAction::Next)),
-        (COMMAND, "t") => Some(Action::NewTab),
-        (COMMAND, "n") => Some(Action::NewSession),
-        (COMMAND, "v") => Some(Action::Paste),
-        (COMMAND, "d") => Some(Action::Pane(PaneAction::Split(Direction::Right))),
-        (COMMAND_SHIFT, "d") => Some(Action::Pane(PaneAction::Split(Direction::Down))),
-        (COMMAND, "w") => Some(Action::Pane(PaneAction::Close)),
-        (COMMAND_OPTION, "left") => Some(Action::Pane(PaneAction::Focus(Direction::Left))),
-        (COMMAND_OPTION, "right") => Some(Action::Pane(PaneAction::Focus(Direction::Right))),
-        (COMMAND_OPTION, "up") => Some(Action::Pane(PaneAction::Focus(Direction::Up))),
-        (COMMAND_OPTION, "down") => Some(Action::Pane(PaneAction::Focus(Direction::Down))),
-        (COMMAND_CONTROL, "up") => Some(Action::Session(SessionAction::Previous)),
-        (COMMAND_CONTROL, "down") => Some(Action::Session(SessionAction::Next)),
-        _ => None,
-    }
+    let pressed = Some((keystroke.modifiers, keystroke.key.as_str()));
+    let entry = TABLE.iter().find(|entry| entry.key == pressed)?;
+    Some(entry.action)
 }
 
 #[cfg(test)]
@@ -122,7 +189,7 @@ mod tests {
 
     use super::{
         Action, COMMAND, COMMAND_CONTROL, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, SessionAction,
-        TabAction, action_for,
+        TABLE, TabAction, action_for,
     };
 
     const BINDINGS: [(&str, Modifiers, Action); 17] = [
@@ -199,6 +266,41 @@ mod tests {
         for (key, modifiers, action) in BINDINGS {
             assert_eq!(pressed(key, modifiers), Some(action), "{key} {modifiers:?}");
         }
+    }
+
+    /// Every entry of the table is here with its key or is a digit, so a new one is not forgotten.
+    #[test]
+    fn every_action_but_the_digits_is_listed_with_its_key() {
+        let listed: Vec<_> = TABLE
+            .iter()
+            .filter(|entry| !matches!(entry.action, Action::Tab(TabAction::At(_))))
+            .map(|entry| (entry.title.expect("a title"), entry.shortcut()))
+            .collect();
+        let expected = [
+            ("Pane: Split right", "⌘D"),
+            ("Pane: Split down", "⇧⌘D"),
+            ("Pane: Close", "⌘W"),
+            ("Pane: Go left", "⌥⌘←"),
+            ("Pane: Go right", "⌥⌘→"),
+            ("Pane: Go up", "⌥⌘↑"),
+            ("Pane: Go down", "⌥⌘↓"),
+            ("Pane: Copy", "⌘C"),
+            ("Pane: Paste", "⌘V"),
+            ("Tab: New", "⌘T"),
+            ("Tab: Close", ""),
+            ("Tab: Previous", "⇧⌘["),
+            ("Tab: Next", "⇧⌘]"),
+            ("Session: New", "⌘N"),
+            ("Session: Previous", "⌃⌘↑"),
+            ("Session: Next", "⌃⌘↓"),
+        ];
+        let expected = expected.map(|(title, keys)| {
+            let keys = (!keys.is_empty()).then(|| keys.to_owned());
+            (title, keys)
+        });
+        assert_eq!(listed, expected);
+        let digits = TABLE.iter().filter(|entry| entry.title.is_none());
+        assert_eq!(digits.count(), 9);
     }
 
     /// Ctrl-C without Cmd is among these: that is the program's interrupt.

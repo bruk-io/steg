@@ -1,0 +1,35 @@
+# The palette's actions: all of them, narrowed, and with a name none has. Then Backspace over the
+# ">" to the panes, and ">" typed first to come back.
+program = ["sh", "-c", "printf '\\033]2;notes\\007ONE '; exec sleep 1000"]
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 16 }
+
+[[step]]
+key = "s"
+expect_palette = { typed = ">s", rows = 9 }
+
+[[step]]
+key = "p"
+expect_palette = { typed = ">sp", rows = 2 }
+
+[[step]]
+key = "z"
+expect_palette = { typed = ">spz", rows = 0 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 16 }
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "", rows = 1 }
+
+[[step]]
+key = ">"
+expect_palette = { typed = ">", rows = 16 }
+
+[[step]]
+key = "escape"
+expect_palette = false

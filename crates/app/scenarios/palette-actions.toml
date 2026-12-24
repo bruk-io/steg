@@ -1,0 +1,23 @@
+# Shift-Cmd-P, "sp" and Return split the pane. The new one runs the login shell, which is never
+# drawn, so this writes no stills: `palette-actions-listed.toml` has the pictures.
+stills = false
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 16 }
+
+[[step]]
+key = "s"
+expect_palette = { typed = ">s", rows = 9 }
+
+[[step]]
+key = "p"
+expect_palette = { typed = ">sp", rows = 2 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+expect_palette = false

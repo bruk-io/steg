@@ -28,12 +28,12 @@ pub fn area(viewport: Size<Pixels>) -> Bounds<Pixels> {
 }
 
 /// Draws `input` over `list` over `footer`. `scroll` is the list's own, and counts each item of
-/// it. `on_outside` hears a click on the scrim.
+/// it. The first part of `footer` takes the room the others leave. `on_outside` hears a click on the scrim.
 pub fn render(
     input: impl IntoElement,
     list: Vec<AnyElement>,
     scroll: &ScrollHandle,
-    footer: impl Into<SharedString>,
+    footer: impl IntoIterator<Item = SharedString>,
     viewport: Size<Pixels>,
     theme: &Theme,
     on_outside: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -51,15 +51,24 @@ pub fn render(
         .gap(px(2.0))
         .p(px(6.0))
         .children(list);
+    let footer = footer.into_iter().enumerate();
+    let footer = footer.map(|(place, part)| {
+        div()
+            .when(place == 0, |part| part.flex_grow(1.0))
+            .child(part)
+    });
     let footer = div()
         .flex_none()
-        // The same passage: `padding: 6px 16px 12px 16px`.
+        .flex()
+        .items_center()
+        // The same passage: `gap: 14px; padding: 6px 16px 12px 16px`.
+        .gap(px(14.0))
         .pt(px(6.0))
         .px(px(16.0))
         .pb(px(12.0))
         .text_size(foundations::UI_SMALL)
         .text_color(theme.text_muted())
-        .child(footer.into());
+        .children(footer);
     let palette = div()
         .absolute()
         .left(area.origin.x)

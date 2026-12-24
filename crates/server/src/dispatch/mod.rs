@@ -30,7 +30,7 @@ pub(crate) use lookup::{
     target_session, target_tab, wire_position_to_index,
 };
 pub use outcome::Outcome;
-pub(crate) use pane::title_of;
+pub(crate) use pane::{find_request, title_of};
 pub(crate) use server::SERVER_VERSION;
 
 use steg_kernel::{Settings, Tree};

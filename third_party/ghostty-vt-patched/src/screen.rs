@@ -5,6 +5,16 @@
 //! Both are opaque values whose fields are accessed via their methods.
 //!
 //! Adapted from libghostty-vt 0.2.2 (MIT OR Apache-2.0).
+//!
+//! **This file was changed from the upstream `ghostty-vt` 0.8.0 release**
+//! (Apache License 2.0, Section 4(b): "You must cause any modified files
+//! to carry prominent notices stating that You changed the files" - this
+//! is that notice). The change adds [`RowRef`], a reference to a row that
+//! can step along its columns (steg, `a-window-to-work-in` R44).
+//! `terminal.rs` is the only other changed file in this crate. See
+//! `../../README.md` (this directory's own, not the crate's) for the exact
+//! diffs, how to re-verify them against a pristine copy, and what dropping
+//! them takes.
 use std::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 
 use crate::{
@@ -126,6 +136,60 @@ impl GridRef<'_> {
             )
         };
         from_result_with_len(result, len)
+    }
+}
+
+/// A reference to one row, from which any of its cells can be reached.
+///
+/// [`Terminal::grid_ref`] finds its row by walking the scrollback, so
+/// reading a row cell by cell through it walks once for each cell. This
+/// walks once for the row.
+///
+/// It borrows the terminal, so neither the row nor the width can change
+/// while it is held.
+// steg patch (a-window-to-work-in R44): see this file's own changed-file
+// notice at the top.
+#[derive(Clone, Debug)]
+pub struct RowRef<'t> {
+    /// The row's last column.
+    last: GridRef<'t>,
+    cols: u16,
+}
+
+impl<'t> RowRef<'t> {
+    /// Resolve the row that `point` is on. The point's own column is not
+    /// used.
+    ///
+    /// The one lookup made is of the row's last column. A reflow that ran
+    /// out of memory can leave a row narrower than the terminal, and the
+    /// engine refuses that lookup for one, so a `RowRef` only exists for a
+    /// row that holds every column of the terminal's width.
+    pub fn new(terminal: &'t Terminal, point: Point) -> Result<Self> {
+        let cols = terminal.cols()?;
+        let x = cols.checked_sub(1).ok_or(Error::InvalidValue)?;
+        let end = |at: PointCoordinate| PointCoordinate { x, y: at.y };
+        let last = terminal.grid_ref(match point {
+            Point::Active(at) => Point::Active(end(at)),
+            Point::Viewport(at) => Point::Viewport(end(at)),
+            Point::Screen(at) => Point::Screen(end(at)),
+            Point::History(at) => Point::History(end(at)),
+        })?;
+        Ok(Self { last, cols })
+    }
+
+    /// The cell of this row at `column`.
+    ///
+    /// Returns `Err(Error::InvalidValue)` for a column at or past the
+    /// terminal's width. A [`GridRef`] holds no width, and the engine only
+    /// asserts its column, which a release build leaves out: without this
+    /// check, reading from the reference would read out of bounds.
+    pub fn at_column(&self, column: u16) -> Result<GridRef<'t>> {
+        if column >= self.cols {
+            return Err(Error::InvalidValue);
+        }
+        let mut at = self.last.clone();
+        at.inner.x = column;
+        Ok(at)
     }
 }
 

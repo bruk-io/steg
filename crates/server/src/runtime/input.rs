@@ -11,7 +11,7 @@ use steg_sdk::{
 use super::attach::map_pane_error;
 use super::{Runtime, State};
 use crate::dispatch::{self, Context};
-use crate::pane::{CAPTURE_TIMEOUT, PAGE_TIMEOUT};
+use crate::pane::{CAPTURE_TIMEOUT, FIND_TIMEOUT, PAGE_TIMEOUT};
 
 impl Runtime {
     /// `pane.send` (TASK-1.90, AC #1): validates and resolves the target
@@ -282,6 +282,61 @@ impl Runtime {
                 }
                 Err(error) => Response::Error(error),
             },
+            Err(error) => Response::Error(map_pane_error(error)),
+        }
+    }
+}
+
+impl Runtime {
+    /// `pane.find`: checks the request and resolves its target under the lock, then releases
+    /// it and has the pane's own worker search one part, as [`Runtime::page_and_dispatch`]
+    /// does. Nothing is kept for the request after it. The answer always fits a frame: it has
+    /// at most `MAX_FIND_MATCHES` matches, each of a few numbers.
+    pub(super) fn find_and_dispatch(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+    ) -> Response {
+        let (find_sender, text, before) = {
+            let mut state = self.lock();
+            let outcome = {
+                let state: &mut State = &mut state;
+                let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+                dispatch::dispatch_raw(
+                    &mut state.tree,
+                    &mut state.settings,
+                    description,
+                    context,
+                    request,
+                    now,
+                )
+            };
+            if let Err(error) = outcome {
+                return Response::Error(error);
+            }
+            // `dispatch_raw` has just accepted both of these, under this same lock.
+            let pane = match dispatch::target_pane(&state.tree, context, request) {
+                Ok(pane) => pane,
+                Err(error) => return Response::Error(error),
+            };
+            let (text, before) = match dispatch::find_request(request) {
+                Ok(asked) => asked,
+                Err(error) => return Response::Error(error),
+            };
+            let Some(handle) = state.panes.get(&pane) else {
+                return Response::Error(ApiError::new(
+                    ErrorCode::NoSuchTarget,
+                    "this pane has no running worker to search",
+                ));
+            };
+            (handle.find_sender(), text.to_string(), before)
+        };
+
+        match find_sender.find(text, before, FIND_TIMEOUT) {
+            Ok(found) => {
+                Response::Ok(serde_json::to_value(found).expect("a Found always serialises"))
+            }
             Err(error) => Response::Error(map_pane_error(error)),
         }
     }

@@ -21,6 +21,7 @@
 mod client_kind;
 mod colour;
 mod description;
+mod find;
 mod ids;
 mod keys;
 mod layout;
@@ -40,6 +41,7 @@ pub use description::{
     Param, Request, Response, Returns, Role, ValueKind, Version, description, noun_summary,
     validate,
 };
+pub use find::{FindMatch, FindPosition, Found, MAX_FIND_MATCHES, MAX_FIND_TEXT};
 pub use ids::{ClientId, PaneId, SessionId, TabId};
 pub use keys::{key_names, named_key_bytes};
 pub use layout::{Direction, Layout, Orientation, Ratio, Size};

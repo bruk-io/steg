@@ -1,12 +1,15 @@
 //! The `pane` noun's dispatch arms (doc-2 section 8).
 
 use steg_kernel::{Error, Moment, Pane, Tree};
-use steg_sdk::{ApiError, Direction, PaneKind, PaneRecord, Program, ProgramStatus, Request, Size};
+use steg_sdk::{
+    ApiError, Direction, FindPosition, MAX_FIND_TEXT, PaneKind, PaneRecord, Program, ProgramStatus,
+    Request, RowId, Size,
+};
 
 use super::outcome::Outcome;
 use super::{
     Context, bad_request, find_tab, map_kernel_error, param_bool, param_present, param_str,
-    resolve_pane_str, target_pane, target_tab,
+    param_u64, resolve_pane_str, target_pane, target_tab,
 };
 
 /// Every `pane.*` method this module matches on, checked against
@@ -25,6 +28,7 @@ pub(super) const HANDLED: &[(&str, &str)] = &[
     ("pane", "send"),
     ("pane", "capture"),
     ("pane", "page"),
+    ("pane", "find"),
 ];
 
 pub(super) fn dispatch(
@@ -48,6 +52,7 @@ pub(super) fn dispatch(
         "send" => send(tree, context, request),
         "capture" => capture(tree, context, request),
         "page" => page(tree, context, request),
+        "find" => find(tree, context, request),
         _ => unreachable!("HANDLED names every verb this match covers"),
     }
 }
@@ -416,4 +421,52 @@ fn capture(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome,
 fn page(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     target_pane(tree, context, request)?;
     Ok(Outcome::Nothing)
+}
+
+/// `pane.find`'s half that needs no pane: the target, and that what is asked is well formed.
+/// `Runtime::find_and_dispatch` does the search, as `page_and_dispatch` does the reading.
+fn find(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
+    target_pane(tree, context, request)?;
+    find_request(request)?;
+    Ok(Outcome::Nothing)
+}
+
+/// What a `pane.find` request asks: the text, and where to search before.
+///
+/// # Errors
+///
+/// [`ErrorCode::BadRequest`](steg_sdk::ErrorCode::BadRequest) for a text that is empty or too
+/// long, a position with a part missing, or a number out of range.
+pub(crate) fn find_request(request: &Request) -> Result<(&str, Option<FindPosition>), ApiError> {
+    let text = param_str(request, "text").unwrap_or_default();
+    // Stops counting at the limit: the text can be as long as a frame.
+    let length = text.chars().take(MAX_FIND_TEXT + 1).count();
+    if length == 0 || length > MAX_FIND_TEXT {
+        return Err(bad_request(format!(
+            "text must be between 1 and {MAX_FIND_TEXT} characters"
+        )));
+    }
+    let given = ["epoch", "offset", "column"].map(|name| param_present(request, name));
+    if given == [false; 3] {
+        return Ok((text, None));
+    }
+    if given != [true; 3] {
+        return Err(bad_request(
+            "epoch, offset and column name one position: give all three or none",
+        ));
+    }
+    let number = |name: &str| {
+        param_u64(request, name).ok_or_else(|| {
+            bad_request(format!(
+                "{name} must be a non-negative integer that fits a u64"
+            ))
+        })
+    };
+    let row = RowId {
+        epoch: number("epoch")?,
+        offset: number("offset")?,
+    };
+    let column = u16::try_from(number("column")?)
+        .map_err(|_| bad_request(format!("column must be between 0 and {}", u16::MAX)))?;
+    Ok((text, Some(FindPosition { row, column })))
 }

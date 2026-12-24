@@ -328,6 +328,7 @@ impl Runtime {
             "pane.send" => self.send_and_dispatch(description, context, &resolved),
             "pane.capture" => self.capture_and_dispatch(description, context, &resolved),
             "pane.page" => self.page_and_dispatch(description, context, &resolved),
+            "pane.find" => self.find_and_dispatch(description, context, &resolved),
             _ => {
                 let mut guard = self.lock();
                 // One explicit deref first: `&mut guard.tree`/`&mut

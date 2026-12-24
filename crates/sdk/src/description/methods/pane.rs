@@ -451,6 +451,66 @@ pub(super) fn pane_methods() -> Vec<Method> {
             since: VERSION,
         },
         Method {
+            name: method("pane", "find"),
+            summary: "Find text in a pane, scrollback included, one part at a time".into(),
+            details: format!(
+                "Searches one part of the pane, from its newest row towards older ones, and \
+                 answers with the matches that begin in it, newest first. Each is from the \
+                 left edge of its first cell to the right edge of its last, by the row's own \
+                 identity and the column. `next` is where to go on from: ask again with its \
+                 `epoch`, `offset` and `column`, until it is null. How much one part reads is \
+                 limited, however much the pane keeps, and one with {max_matches} matches ends \
+                 at the last of them. Case is ignored. A row that wraps runs on into the next, \
+                 and matches may overlap. The answer is `Gone` when the position's row has \
+                 been pruned or its epoch has ended, and `AlternateScreen` while a full-screen \
+                 program has that screen up. Works on a pane whose program has ended.",
+                max_matches = crate::find::MAX_FIND_MATCHES,
+            ),
+            params: vec![
+                target("The pane to search. Defaults to the current pane"),
+                flag(
+                    "text",
+                    ValueKind::Text,
+                    true,
+                    &format!(
+                        "The text to find, from 1 to {} characters",
+                        crate::find::MAX_FIND_TEXT
+                    ),
+                ),
+                flag(
+                    "epoch",
+                    ValueKind::Integer,
+                    false,
+                    "The identity epoch of the row to search before. Given together with \
+                     offset and column, or not at all",
+                ),
+                flag(
+                    "offset",
+                    ValueKind::Integer,
+                    false,
+                    "That row's position within its epoch",
+                ),
+                flag(
+                    "column",
+                    ValueKind::Integer,
+                    false,
+                    "The column in that row to search before, counted from 0",
+                ),
+            ],
+            returns: Returns::Nested {
+                of: "Found".into(),
+                summary: "the matches in this part and where to go on from, or why there are none"
+                    .into(),
+            },
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
+            ],
+            follows: Follows::Nothing,
+            since: VERSION,
+        },
+        Method {
             name: method("pane", "wait"),
             summary: "Block until a named condition, then exit".into(),
             details: "Exits 0 once the condition is met; a wait that times out is status 1, \

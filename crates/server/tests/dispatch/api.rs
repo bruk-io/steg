@@ -694,6 +694,19 @@ fn extra_params_for(
                 ("rows", json!(1)),
             ]
         }
+        "pane.find" => {
+            let other_pane = tree
+                .split_pane(
+                    context.default_pane.unwrap(),
+                    Direction::Right,
+                    PaneKind::Terminal,
+                )
+                .unwrap();
+            vec![
+                ("target", json!(other_pane.to_string())),
+                ("text", json!("placeholder")),
+            ]
+        }
 
         "event.watch" => {
             let other_session = tree.new_session(None).unwrap();

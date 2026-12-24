@@ -7,10 +7,11 @@ use crate::description::shapes::Role;
 /// `pane.declare-size` (`a-window-to-work-in` task 28, added to doc-2's
 /// own table in this same task) - plus `pane.page`
 /// (TASK-1.115: the description gains it ahead of the spec document - see
-/// this task's own pull request) - the list this module is checked
+/// this task's own pull request) and `pane.find` (`a-window-to-work-in`
+/// task 53, likewise) - the list this module is checked
 /// against. `version` and `completion` are not API methods (doc-2 section
 /// 2) and are not here.
-fn doc_2_section_8_plus_pane_page() -> Vec<(&'static str, &'static str)> {
+fn doc_2_section_8_plus_pane_page_and_pane_find() -> Vec<(&'static str, &'static str)> {
     vec![
         ("session", "list"),
         ("session", "show"),
@@ -43,6 +44,7 @@ fn doc_2_section_8_plus_pane_page() -> Vec<(&'static str, &'static str)> {
         ("pane", "send"),
         ("pane", "capture"),
         ("pane", "page"),
+        ("pane", "find"),
         ("pane", "wait"),
         ("pane", "attach"),
         ("pane", "detach"),
@@ -66,18 +68,19 @@ fn doc_2_section_8_plus_pane_page() -> Vec<(&'static str, &'static str)> {
 /// `pane.declare-size`, added to its own table by `a-window-to-work-in`
 /// task 28); TASK-1.115 adds `pane.page` to the description as a 47th,
 /// ahead of the spec document (see that task's own pull request) - so
-/// this checks the description against `doc_2_section_8_plus_pane_page()`,
+/// this checks the description against `doc_2_section_8_plus_pane_page_and_pane_find()`,
 /// not against doc-2's own count alone, and is named for what it actually
 /// asserts rather than for doc-2 alone.
 #[test]
-fn the_method_set_is_exactly_doc_2_section_8s_46_pairs_plus_pane_page() {
+fn the_method_set_is_exactly_doc_2_section_8s_46_pairs_plus_pane_page_and_pane_find() {
     let api = description();
     assert_eq!(
         api.methods.len(),
-        47,
+        48,
         "doc-2 section 8 lists 46 methods (45 plus a-window-to-work-in task 28's own \
          pane.declare-size); TASK-1.115 adds pane.page to the description as a 47th \
-         (doc-2's own spec document is not updated by that task - see its own pull request)"
+         (doc-2's own spec document is not updated by that task - see its own pull request), \
+         and a-window-to-work-in task 53 adds pane.find as a 48th, likewise"
     );
 
     let described: HashSet<(String, String)> = api
@@ -87,7 +90,7 @@ fn the_method_set_is_exactly_doc_2_section_8s_46_pairs_plus_pane_page() {
         .collect();
     assert_eq!(described.len(), api.methods.len(), "no duplicate method");
 
-    let expected: HashSet<(String, String)> = doc_2_section_8_plus_pane_page()
+    let expected: HashSet<(String, String)> = doc_2_section_8_plus_pane_page_and_pane_find()
         .into_iter()
         .map(|(noun, verb)| (noun.to_string(), verb.to_string()))
         .collect();
@@ -391,7 +394,13 @@ fn only_event_watch_and_pane_attach_have_anything_following_their_reply() {
 fn every_nested_reply_and_stream_item_names_a_real_sdk_type() {
     use crate::description::shapes::{Follows, Returns};
 
-    const KNOWN_NESTED_TYPES: &[&str] = &["TreeSnapshot", "PaneAttached", "ScreenUpdate", "Page"];
+    const KNOWN_NESTED_TYPES: &[&str] = &[
+        "TreeSnapshot",
+        "PaneAttached",
+        "ScreenUpdate",
+        "Page",
+        "Found",
+    ];
 
     fn assert_known(of: &str, dotted: &str) {
         assert!(
@@ -501,7 +510,7 @@ fn pane_wait_for_is_exactly_the_one_value_doc_2_section_8_gives_it() {
 /// for a session/tab/pane/client path and `ValueKind::Text` for the
 /// two whose target is a bare method name (`api show`/`api call`).
 /// Plus `pane.page` (TASK-1.115), not yet in doc-2's own column - the
-/// same departure `doc_2_section_8_plus_pane_page` names.
+/// same departure `doc_2_section_8_plus_pane_page_and_pane_find` names.
 fn doc_2_section_8_targets() -> Vec<(
     &'static str,
     Option<(bool, crate::description::shapes::ValueKind)>,
@@ -539,6 +548,7 @@ fn doc_2_section_8_targets() -> Vec<(
         ("pane.send", Some((false, ValueKind::Target))),
         ("pane.capture", Some((false, ValueKind::Target))),
         ("pane.page", Some((false, ValueKind::Target))),
+        ("pane.find", Some((false, ValueKind::Target))),
         ("pane.wait", Some((false, ValueKind::Target))),
         ("server.show", None),
         ("server.start", None),

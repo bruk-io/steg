@@ -394,11 +394,12 @@ Pictures: `terminal-colours-light.toml` and `terminal-colours-dark.toml`, the sa
 - **The hold:** `Attachment` gains one optional value: what was asked for, the request's tag, and what was typed since. It keeps keystrokes, pasted text and committed input-method text as they came, not as bytes, because a pane's own modes decide the bytes. `type_key`, `send_typed` and the paste arm of `on_key_down` add to it instead of sending.
 - **While it is there** a pane's keys, caption buttons, dividers, presses and wheel do nothing. A button already held is let go first (`force_release_every_pane`), and a drag ends. The tab keys and the bar still work; a new request starts an empty hold.
 - **It ends** when a re-read begun after the request is committed. If the tab asked for is then shown, everything held is sent in order to its current pane. If another is, it is discarded.
-- **It must always end**, or the keyboard is dead. So it is also discarded when the request is refused, and when `abandon_cycle` stops retrying. Where `watching` is false no re-read will come, so nothing is held.
+- **It must always end**, or the keyboard is dead. So it is also discarded when the request is refused, and when `abandon_cycle` stops retrying. Where `watching` is false no re-read follows a tab request, so nothing is held for one.
+- **A re-read that is refused:** `handle_cycle_reply`'s error arm goes to `Idle` by itself today, past `abandon_cycle`, and would leave the hold in place. `NoSuchTarget`, which here means the open session is gone, still marks its panes closed, and now discards the hold. Any other error goes through `abandon_cycle`.
 
 Splitting a pane has the same gap and is left alone: see Risks.
 
-Proof: tests beside the ones for tab switching in `window.rs`, with no reply between asking and typing, for a click, a key and Cmd-T: nothing goes to the old pane and all of it reaches the new one in order, a paste between two keys included; asking for the shown tab sends it there; a refusal and an abandoned re-read discard it, and the next key reaches the old pane. `tab-by-key.toml` and `tab-new-by-key.toml` still pass. `just test`.
+Proof: tests beside the ones for tab switching in `window.rs`, with no reply between asking and typing, for a click, a key and Cmd-T: nothing goes to the old pane and all of it reaches the new one in order, a paste between two keys included; asking for the shown tab sends it there; a refused request, and a re-read refused with another error until the retries stop, each discard it, and the next key reaches the old pane; a re-read refused with `NoSuchTarget` discards it too. `tab-by-key.toml` and `tab-new-by-key.toml` still pass. `just test`.
 
 ### Step 25: See every session and switch between them
 - delivers: R29, R30, R31
@@ -413,8 +414,9 @@ Needs Step 24's hold.
 
 **Switching**
 
-- Asking sets Step 24's hold for a session and starts a cycle. `switch_tab` takes the session too, and sets `session_id`, the tabs and every target in its one step. No `*.focus` is sent.
-- A switch fails when the session asked for is not in the list, or `abandon_cycle` stops retrying. The hold is discarded and a cycle starts for the open session. That cycle is what finds out if the open session ended meanwhile.
+- Asking sets Step 24's hold for a session and starts a cycle, or queues one behind the cycle under way. It does both whatever `watching` says: this cycle is the window's own and waits for no event, so without the hold keys would reach the old session. `switch_tab` takes the session too, and sets `session_id`, the tabs and every target in its one step. No `*.focus` is sent.
+- A switch fails when the session asked for is not in the list, when its `tab.list` is refused with `NoSuchTarget` (it ended in between), or when `abandon_cycle` stops retrying, any other error included. All three take one path: the hold is discarded, the request is forgotten, and a cycle starts for the open session. That cycle is what finds out if the open session ended meanwhile.
+- `handle_cycle_reply`'s error arm therefore looks at which session its cycle was for. Panes are marked closed, and `session_ended` set, only when the **open** session is the one gone: missing from `session.list`, or `NoSuchTarget` to its own `tab.list`. The session asked for ending never touches the old one's live panes.
 - Keys: Cmd-Ctrl-Up for the previous session, Cmd-Ctrl-Down for the next, round at the ends, never repeating. Arrows arrive the same whatever the keyboard layout; Cmd-Option-arrows already move between panes.
 
 **Drawing**
@@ -426,7 +428,7 @@ Needs Step 24's hold.
 
 **Capture tool:** `"$last_session"` as a call's target, and `expect_shown_session = { sessions, shown }`, which waits as `expect_shown_tab` does.
 
-Proof: unit tests of `sessions.rs` and of the five colours in light and dark; in `window.rs`, R30's tests for a click and a key, a switch that fails, two switches in a row, a cycle in flight for the old session, no focus request sent, and events of another session starting nothing. Stills from `sessions-at-rest.toml` (one session, then three, then one closed, by calls), `sessions-short-of-room.toml`, and `session-switch.toml` (click a chip, a key at once with no `wait_ms`, back by key). `just check`.
+Proof: unit tests of `sessions.rs` and of the five colours in light and dark; in `window.rs`, R30's tests for a click and a key, two switches in a row, a cycle in flight for the old session, no focus request sent, and events of another session starting nothing. Each way a switch fails has its own: not in the list; `NoSuchTarget` to `tab.list`; another error until the retries stop. In each the old panes are not marked closed, what was held goes nowhere, and the next key reaches the old pane. One more has the open session gone, and its panes are marked closed. R30's test for a click runs with `watching` false as well. Stills from `sessions-at-rest.toml` (one session, then three, then one closed, by calls), `sessions-short-of-room.toml`, and `session-switch.toml` (click a chip, a key at once with no `wait_ms`, back by key). `just check`.
 
 ### Step 26: Make a session from the window
 - delivers: R32

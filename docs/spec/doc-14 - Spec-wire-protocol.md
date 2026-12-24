@@ -83,6 +83,19 @@ decides it.
   changed; a delta never carries a size. The server tracks this per attachment, so one that arms
   just after a resize is still told. A client draws at that size, top left, padded or cropped (R91).
 
+### A screen too large for one frame
+
+- One frame holds 8 MiB (decision-2, section 3), and a large window full of differently coloured
+  cells needs more. The server sends such an update in parts, in order on the attachment's stream
+  and under one `seq`: a full screen whose later rows are blank, then deltas that fill them in, or
+  deltas alone when the client already has a screen of that size. A client applies each part as it
+  comes and needs to know nothing about it.
+- The snapshot in an attach reply is cut the same way, and the rest follows once the attachment is
+  armed, without waiting for anything to change.
+- A row too large for a frame of its own is sent blank.
+- A reply that would be too large, such as a capture of a very wide pane's whole scrollback, is an
+  error that says so.
+
 ### The end of a pane, on its stream
 
 - An update's third form is `Ended`: the pane has ended and nothing more will ever follow on this

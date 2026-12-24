@@ -13,3 +13,4 @@ pub mod icon;
 pub mod icon_button;
 pub mod key_cap;
 pub mod status;
+pub mod tooltip;

@@ -44,6 +44,7 @@ use crate::actions::TabAction;
 use crate::caption;
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::sessions::{Arrangement, Measured};
+use crate::tooltip::{self, Places};
 
 /// The area the panes are laid out in. It starts one gap short of the bar's foot, since
 /// `layout::pane_rectangles` insets the panes by that gap: the top pane starts where the
@@ -315,6 +316,7 @@ pub(crate) fn render<C, P>(
     held: &mut HeldWidth,
     records: &HashMap<PaneId, PaneRecord>,
     pointer: Pointer<Spot>,
+    places: &Places,
     viewport: Pixels,
     left: Pixels,
     focus_handle: &FocusHandle,
@@ -374,6 +376,7 @@ where
                     theme,
                     on_click(Click::Show(id)),
                     on_click(Click::Close(id)),
+                    Some(places.mark(tooltip::Button::CloseTab(id))),
                 ),
             );
             let name = move || format!("tab-{}", id.into_raw());
@@ -382,13 +385,16 @@ where
         items.push(watched(
             "new-tab-pointer",
             on_pointer(Spot::NewTab),
-            icon_button::render(
-                "new-tab",
-                IconKind::Plus,
-                foundations::ICON_BUTTON.top_bar,
-                pointer.state(Spot::NewTab),
-                theme,
-                on_click(Click::New),
+            places.marked(
+                tooltip::Button::NewTab,
+                icon_button::render(
+                    "new-tab",
+                    IconKind::Plus,
+                    foundations::ICON_BUTTON.top_bar,
+                    pointer.state(Spot::NewTab),
+                    theme,
+                    on_click(Click::New),
+                ),
             ),
         ));
         bar::render(items, theme)
@@ -414,25 +420,31 @@ where
     let new_session = watched(
         "new-session-pointer",
         on_pointer(Spot::NewSession),
-        icon_button::render(
-            "new-session",
-            IconKind::Plus,
-            foundations::ICON_BUTTON.top_bar,
-            pointer.state(Spot::NewSession),
-            theme,
-            on_click(Click::NewSession),
+        places.marked(
+            tooltip::Button::NewSession,
+            icon_button::render(
+                "new-session",
+                IconKind::Plus,
+                foundations::ICON_BUTTON.top_bar,
+                pointer.state(Spot::NewSession),
+                theme,
+                on_click(Click::NewSession),
+            ),
         ),
     );
     let palette = watched(
         "palette-pointer",
         on_pointer(Spot::Palette),
-        icon_button::render(
-            "open-palette",
-            IconKind::Command,
-            foundations::ICON_BUTTON.top_bar,
-            pointer.state(Spot::Palette),
-            theme,
-            on_click(Click::Palette),
+        places.marked(
+            tooltip::Button::Palette,
+            icon_button::render(
+                "open-palette",
+                IconKind::Command,
+                foundations::ICON_BUTTON.top_bar,
+                pointer.state(Spot::Palette),
+                theme,
+                on_click(Click::Palette),
+            ),
         ),
     );
     strip

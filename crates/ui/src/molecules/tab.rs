@@ -25,8 +25,8 @@
 //! reason to re-derive it as a second, caller-tracked boolean the way hover and press are.
 
 use gpui::{
-    App, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels, SharedString,
-    Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels,
+    SharedString, Window, div, prelude::*, px,
 };
 
 use crate::atoms::fill;
@@ -49,6 +49,8 @@ pub fn around_title() -> Pixels {
     PADDING_START + foundations::ROW_GAP.tab + SLOT + PADDING_END
 }
 
+/// Draws the tab. `over_slot` is laid over the slot at its right end, where the close button is
+/// drawn, for a caller that needs to know where that is.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is this molecule's own distinct prop, named in the artifact's \
@@ -69,6 +71,7 @@ pub fn render(
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    over_slot: Option<AnyElement>,
 ) -> impl IntoElement {
     let title = title.into();
     let (background, text_colour, weight) = if selected {
@@ -125,6 +128,8 @@ pub fn render(
     } else {
         div().w(SLOT).h(SLOT).into_any_element()
     };
+    // Whether or not the close button is drawn in it, so its place is always the same.
+    let slot = div().flex_none().relative().child(slot).children(over_slot);
     let id = id.into();
     let tab = div()
         .id(id.clone())

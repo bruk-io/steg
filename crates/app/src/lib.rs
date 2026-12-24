@@ -40,6 +40,7 @@ mod status_motion;
 mod strip;
 mod tabs;
 mod terminal_element;
+mod tooltip;
 mod traffic_lights;
 mod window;
 

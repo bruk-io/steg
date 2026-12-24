@@ -23,6 +23,7 @@ use crate::actions::PaneAction;
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::size::padded_bounds;
 use crate::terminal_element::{CONTENT_PADDING_HORIZONTAL, CONTENT_PADDING_VERTICAL};
+use crate::tooltip::{self, Places};
 
 /// What a pane's caption shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,12 +105,25 @@ pub(crate) struct Button {
     pub(crate) action: PaneAction,
 }
 
-/// What the button drawn as `kind` does, and its element's name. `None` where nothing does it.
-fn action_of(kind: IconKind) -> Option<(&'static str, PaneAction)> {
+/// What the button drawn as `kind` in `pane`'s caption does, its element's name, and which one its
+/// tooltip names. `None` where nothing does it.
+fn action_of(kind: IconKind, pane: PaneId) -> Option<(&'static str, PaneAction, tooltip::Button)> {
     match kind {
-        IconKind::SplitVertical => Some(("split-right", PaneAction::Split(Direction::Right))),
-        IconKind::SplitHorizontal => Some(("split-down", PaneAction::Split(Direction::Down))),
-        IconKind::Close => Some(("close-pane", PaneAction::Close)),
+        IconKind::SplitVertical => Some((
+            "split-right",
+            PaneAction::Split(Direction::Right),
+            tooltip::Button::SplitRight(pane),
+        )),
+        IconKind::SplitHorizontal => Some((
+            "split-down",
+            PaneAction::Split(Direction::Down),
+            tooltip::Button::SplitDown(pane),
+        )),
+        IconKind::Close => Some((
+            "close-pane",
+            PaneAction::Close,
+            tooltip::Button::ClosePane(pane),
+        )),
         IconKind::Expand
         | IconKind::Plus
         | IconKind::Command
@@ -126,6 +140,7 @@ pub(crate) fn button<C, P>(
     kind: IconKind,
     pane: PaneId,
     pointer: Pointer<Button>,
+    places: &Places,
     split_fits: impl Fn(Direction) -> bool,
     theme: &Theme,
     on_click: impl Fn(Button) -> C,
@@ -135,7 +150,7 @@ where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
-    let (name, action) = action_of(kind)?;
+    let (name, action, named) = action_of(kind, pane)?;
     let button = Button { pane, action };
     let id = (name, pane.into_raw());
     let state = match action {
@@ -145,6 +160,7 @@ where
     Some(control(
         id,
         kind,
+        places.mark(named),
         state,
         theme,
         on_click(button),
@@ -152,21 +168,23 @@ where
     ))
 }
 
-/// Draws a button beside the find field.
+/// Draws a button beside the find field, with `mark` laid over it.
 pub(crate) fn find_button(
     name: &'static str,
     kind: IconKind,
+    mark: AnyElement,
     state: icon_button::State,
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_pointer: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    control((name, 0), kind, state, theme, on_click, on_pointer)
+    control((name, 0), kind, mark, state, theme, on_click, on_pointer)
 }
 
 fn control(
     id: (&'static str, u64),
     kind: IconKind,
+    mark: AnyElement,
     state: icon_button::State,
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -176,7 +194,9 @@ fn control(
     let mut wrapper = div()
         .debug_selector(|| id.0.into())
         .flex_none()
-        .child(watched(id, on_pointer, drawn));
+        .relative()
+        .child(watched(id, on_pointer, drawn))
+        .child(mark);
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());

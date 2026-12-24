@@ -25,7 +25,7 @@ use gpui::{
 };
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::status::{Motion, Status};
-use steg_ui::atoms::{button, group_label, icon, icon_button};
+use steg_ui::atoms::{button, group_label, icon, icon_button, tooltip};
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
@@ -512,10 +512,39 @@ fn tab_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl In
                     theme,
                     |_, _, _| {},
                     |_, _, _| {},
+                    None,
                 ),
                 muted,
             )
         }))
+}
+
+/// `project/Atoms.dc.html`, "Tooltip": shown beside an icon, with a shortcut and without one, and
+/// half faded.
+fn tooltip_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
+    let shown = [
+        ("on a button", "Split right  \u{2318}D", 1.0),
+        ("no shortcut", "Close tab", 1.0),
+        ("fading", "Split right  \u{2318}D", 0.5),
+    ];
+    let drawn = shown.map(|(label, text, opacity)| {
+        let button = icon_button::render(
+            format!("gallery-tooltip-{label}"),
+            IconKind::SplitVertical,
+            ICON_BUTTON.pane_header,
+            icon_button::State::UnderPointer,
+            theme,
+            |_, _, _| {},
+        );
+        let beside = div()
+            .flex()
+            .items_center()
+            .gap(tooltip::GAP)
+            .child(button)
+            .child(tooltip::render(text, opacity, theme));
+        labeled(label, beside, muted)
+    });
+    div().flex().gap(px(24.0)).children(drawn)
 }
 
 /// The states of `project/Atoms.dc.html`'s "Icon button" that are built, at the bar's size.
@@ -813,6 +842,7 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
                 theme,
                 |_, _, _| {},
                 |_, _, _| {},
+                None,
             )
             .into_any_element()
         })

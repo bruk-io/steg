@@ -480,15 +480,15 @@ Checked by: a unit test of the values for each colour in light and in dark; a un
 
 Checked by: a unit test of each value under a light and a dark macOS, an unknown value included; window tests that an event changes the window, that one arriving during the opening is not lost, that a change of macOS does nothing while pinned and is followed again after `unset`, and that a refused read still opens the window; a capture-scenario that sets it from outside the window, with stills before and after.
 
-### R61: Cmd-comma opens the palette at the settings, and "Settings: Theme" chooses light, dark or macOS's own
+### R61: Cmd-comma opens the palette at the settings, and "Settings: Theme…" chooses dark, light or macOS's own
 
-Cmd-comma opens the palette with ">settings" typed (`project/States.dc.html`, "Settings"). In an open palette it does the same, as Shift-Cmd-P does with ">". "Settings: Theme" is one of R36's actions, with its value at the far end where others have a shortcut: "follows macOS", "light" or "dark". It is the only setting for now, and is there with no session open too.
+Cmd-comma opens the palette with ">settings" typed (`project/States.dc.html`, "Settings"). In an open palette it does the same, as Shift-Cmd-P does with ">". "Settings: Theme…" is one of R36's actions, with its value at the far end where others have a shortcut: "follows macOS", "dark" or "light". The footer is that of every list of actions: "1 action", "↵ run", "⌫ on > to go to" (`project/App.dc.html`; `States.dc.html` has "↵ change" there). It is the only setting for now, and is there with no session open too.
 
-Choosing it keeps the palette open on a second step, which works as R58's does:
+Choosing it keeps the palette open on a second step (`project/App.dc.html`, `app.pal.step === 'theme'`), which works as R58's does:
 
 - **The input** shows "Settings: Theme" as a chip, then what is typed.
-- **The rows** are "Follows macOS", "Light" and "Dark", with "current" at the far end of the one in force. The first is selected. Typing narrows them by name.
-- **Nothing matches:** "No theme matches "x"", then "There are three: follows macOS, light, dark."
+- **The rows** are "Follows macOS", "Dark" and "Light", with "current" at the far end of the one in force. The first is selected. Typing narrows them by name.
+- **Nothing matches:** "No theme matches "x"", then "There are three: follows macOS, dark and light."
 - **The footer, Backspace, Escape, the wait for the server's answer and the words for a refusal** are R58's.
 
 Return or a click sets `appearance` on the server. The window changes when the server has answered, even if that server sends no event for it. R35 holds throughout.
@@ -608,7 +608,8 @@ Decided by an Opus agent for the owner:
 - extending this intent;
 - the theme alone, of the four rows the design draws. The bar's position and the terminal font are not built, and the config file is M2 (doc-10);
 - "Follows macOS" sends `system`, and does not clear the setting, so that it still means that once a config file can say otherwise;
-- the rows' order, "current", and the words when nothing matches, on which the design is silent;
+- two additions to the design's step, which has only Dark and Light and says "There are two: dark and light.": the row "Follows macOS", placed first as the default, and so "three" in those words. Without it a pinned theme could not be let go from the window;
+- "↵ run" in the footer of ">settings", where the design's two pages differ: it is the same list of actions, and the footer should not change with what is typed;
 - the palette waiting for the server's answer, as for a colour.
 
 ### The terminal's colours (R26, R27, R28)

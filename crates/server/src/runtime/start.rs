@@ -220,8 +220,8 @@ impl super::Runtime {
     ///
     /// **The environment composition (TASK-1.87, doc-8 R99/AC #3): the
     /// captured login shell's own environment first, then
-    /// `pane_environment`'s five `STEG_*` variables and `PATH`, then
-    /// `TERM` - in that order, deliberately**, since
+    /// `pane_environment`'s five `STEG_*` variables and `PATH`, then, for
+    /// a zsh shell, what `crate::zsh` adds, then `TERM` - in that order, deliberately**, since
     /// `crate::pty::RealLauncher::spawn`'s own `.env_clear()` plus a
     /// later `.env()` call for an already-set key overwriting the
     /// earlier one (verified directly against `portable_pty`'s own
@@ -257,6 +257,13 @@ impl super::Runtime {
 
         let mut env = self.login.base_env.clone();
         env.extend(overrides);
+        if matches!(program, Program::Shell { .. }) {
+            env.extend(crate::zsh::variables(
+                &self.login.argv0,
+                server,
+                &self.login.base_env,
+            ));
+        }
         env.push((
             std::ffi::OsString::from("TERM"),
             std::ffi::OsString::from(PANE_TERM),

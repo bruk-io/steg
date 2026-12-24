@@ -8,7 +8,7 @@
 # exactly what was copied, trailing blanks included. The tty's own echo and line editing are
 # off, so each byte is printed once.
 #
-# The window draws 28 rows. The clipboard is gpui's test platform's, a value in memory.
+# The window draws 26 rows. The clipboard is gpui's test platform's, a value in memory.
 program = ["sh", "-c", "stty -icanon -echo -icrnl; printf '\\033[2 q'; for i in $(seq 1 45); do echo \"line $i\"; done; printf 'colour: \\033[31mred\\033[0m \\033[44mblue behind\\033[0m end\\n'; printf 'wide: a好b 漢字 end\\n'; printf 'gap:\\033[10Cafter it\\n'; printf 'inverse: \\033[7mswapped\\033[0m end\\n'; exec perl -e 'while (sysread(STDIN, my $in, 4096)) { $in =~ s/\\r/|\\n/g; syswrite(STDOUT, $in); }'"]
 
 [[step]]
@@ -18,7 +18,7 @@ wait_ms = 500
 [[step]]
 mouse = "down"
 column = 8
-row = 23
+row = 21
 confirm = "no-output"
 
 [[step]]
@@ -32,7 +32,7 @@ pane_input = "output during the drag\n"
 [[step]]
 mouse = "move"
 column = 15
-row = 25
+row = 23
 confirm = "no-output"
 
 [[step]]
@@ -41,7 +41,7 @@ wait_ms = 100
 [[step]]
 mouse = "up"
 column = 15
-row = 25
+row = 23
 confirm = "no-output"
 
 [[step]]

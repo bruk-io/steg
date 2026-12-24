@@ -1,0 +1,66 @@
+# The tab is changed, made and closed by calls to the server, as `steg tab focus`, `tab new`
+# and `tab close` do, and the window follows. A letter is typed after each.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "two"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+call = "tab.focus"
+[step.params]
+target = "$last_tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+key = "b"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+call = "tab.new"
+[step.params]
+target = "$session"
+label = "three"
+program = ["sh", "-c", "printf TAB-3; exec sleep 1000"]
+
+[[step]]
+expect_shown_tab = { tabs = 3, shown = 3 }
+
+[[step]]
+key = "c"
+expect_shown_tab = { tabs = 3, shown = 3 }
+
+[[step]]
+wait_ms = 200
+
+# The shown tab, closed: the window goes to the one the server makes current.
+[[step]]
+call = "tab.close"
+[step.params]
+target = "$last_tab"
+force = true
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+key = "d"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 200

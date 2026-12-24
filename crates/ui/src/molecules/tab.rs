@@ -52,6 +52,7 @@ pub fn render(
     selected: bool,
     hovered: bool,
     pressed: bool,
+    closable: bool,
     focus_ring: bool,
     status: Option<Status>,
     width: Pixels,
@@ -89,11 +90,19 @@ pub fn render(
     // carry the status. It has no permanent close button either: the pointer is on it
     // when you select it, and Cmd+W closes it." (same story, Rules) - so a selected tab's
     // own slot is always empty, regardless of `hovered`.
-    let show_close = hovered && !selected;
+    let show_close = closable && hovered && !selected;
     let slot: gpui::AnyElement = if show_close {
         icon::slot_close(theme.text_muted()).into_any_element()
     } else if let Some(status) = status.filter(|_| !selected) {
-        status::ring(status, theme).into_any_element()
+        // The ring is smaller than the slot it sits in.
+        div()
+            .w(SLOT)
+            .h(SLOT)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(status::ring(status, theme))
+            .into_any_element()
     } else {
         div().w(SLOT).h(SLOT).into_any_element()
     };

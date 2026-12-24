@@ -1,0 +1,18 @@
+# The bar at rest with two tabs, the unshown one carrying the ring of its running command.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+wait_ms = 300

@@ -106,6 +106,11 @@ impl Model {
         }
     }
 
+    /// The grid's size, as the server last reported it.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
     /// The grid's own row count, as the server's own `Screen.size` last reported it (module
     /// doc: authoritative, not derived from content).
     #[must_use]

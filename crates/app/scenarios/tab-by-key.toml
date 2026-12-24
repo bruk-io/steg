@@ -1,0 +1,60 @@
+# The tab keys, with a letter typed after each switch to show which pane has the keys.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "two"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+key = "cmd-}"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+key = "b"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "cmd-{"
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+key = "a"
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "cmd-2"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+key = "c"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "cmd-1"
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+key = "d"
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+wait_ms = 200

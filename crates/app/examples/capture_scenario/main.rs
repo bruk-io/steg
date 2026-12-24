@@ -203,17 +203,23 @@ fn main() {
         "pane.list",
         last_pane_params,
     ));
-    let mut last_pane_id = initial_panes
+    let first_pane_id = initial_panes
         .as_array()
         .and_then(|panes| panes.first())
         .and_then(|pane| pane.get("id"))
         .and_then(Value::as_str)
         .expect("a freshly created session's one tab has one pane, before any setup call has run")
         .to_string();
+    let mut targets = calls::Targets {
+        session: session_id.clone(),
+        tab: tab_target.clone(),
+        last_pane: first_pane_id,
+        last_tab: tab_id.clone(),
+    };
     for (index, setup_call) in scenario.setup.iter().enumerate() {
         let mut params = setup_call.params.clone();
         if let Some(Value::String(target)) = params.get_mut("target") {
-            *target = calls::substitute_target(target, &tab_target, &last_pane_id);
+            *target = calls::substitute_target(target, &targets);
         }
         let response = call(&mut stream, &mut connection, &setup_call.method, params);
         let result = calls::ok_or_panic(
@@ -221,7 +227,7 @@ fn main() {
             &format!("scenario {name:?}: setup call {index}"),
             &setup_call.method,
         );
-        calls::update_last_pane_id_from_reply(&result, &mut last_pane_id);
+        calls::update_targets_from_reply(&setup_call.method, &result, &mut targets);
     }
 
     // What used to stand here - a check that the setup loop above actually ran, in order,
@@ -363,8 +369,7 @@ fn main() {
         &mut last_seq,
         &scenario,
         &out_dir,
-        &tab_target,
-        &mut last_pane_id,
+        &mut targets,
     );
 
     if scenario.stills {

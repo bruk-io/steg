@@ -1,0 +1,62 @@
+# A click on a tab, at a point inside it on the bar, shows that tab's pane and keeps the
+# keys on it.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "two"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+mouse = "down"
+x = 190.0
+y = 20.0
+confirm = "no-output"
+
+# Held on a tab not yet shown: its pressed fill, and nothing switched.
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "up"
+x = 190.0
+y = 20.0
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+key = "b"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "down"
+x = 60.0
+y = 20.0
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "up"
+x = 60.0
+y = 20.0
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+key = "a"
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+wait_ms = 200

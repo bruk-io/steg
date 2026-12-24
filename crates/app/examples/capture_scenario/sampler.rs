@@ -39,10 +39,10 @@ use gpui::{
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, RgbaImage};
 use steg_app::AppWindow;
-use steg_sdk::{Connection, PaneId, TabRecord};
+use steg_sdk::{Connection, PaneId, SessionRecord, TabRecord};
 
 use crate::calls;
-use crate::scenario::{Confirm, MouseAction, Scenario, Step, TabShape};
+use crate::scenario::{Confirm, MouseAction, Scenario, ShownTab, Step, TabShape};
 use crate::wait;
 
 /// How long [`wait_for_pane_count`] waits, in total, before failing the run loudly (R3, R6) -
@@ -659,6 +659,81 @@ fn wait_for_tab_shape(
     }
 }
 
+/// Waits (bounded) until the server's `session.show` and `tab.list` give the tabs and the shown
+/// one `expected` names, the window's bar, shown tab and current pane agree with them, and its
+/// panes have the sizes asked for, then prints the two numbers.
+///
+/// # Panics
+/// If that is not so within [`TAB_CONFIRM_BOUND`], or the server goes away first.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a distinct piece of the harness's own state, as on `run`"
+)]
+fn wait_for_shown_tab(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    session: &str,
+    expected: ShownTab,
+    step: &str,
+) {
+    let mut params = serde_json::Map::new();
+    params.insert("target".to_string(), serde_json::json!(session));
+    let deadline = Instant::now() + TAB_CONFIRM_BOUND;
+    loop {
+        drawing.cx.run_until_parked();
+        let mut ask = |method: &str| {
+            let response = wait::call(
+                wait_stream,
+                wait_connection,
+                wait_attachment,
+                last_seq,
+                method,
+                params.clone(),
+            );
+            calls::ok_or_panic(response, step, method)
+        };
+        let record: SessionRecord = serde_json::from_value(ask("session.show"))
+            .expect("session.show's reply is a SessionRecord");
+        let tabs: Vec<TabRecord> = serde_json::from_value(ask("tab.list"))
+            .expect("tab.list's reply is a list of TabRecords");
+        let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
+        let current = tabs.iter().position(|tab| tab.id == record.current_tab);
+        let server = current.map(|index| ShownTab {
+            tabs: tabs.len(),
+            shown: index + 1,
+        });
+        let pane = current.map(|index| tabs[index].current_pane);
+        drawing.cx.run_until_parked();
+        let (bar, window_pane, settled) = drawing
+            .typed_window
+            .update(drawing.cx, |view, _window, _cx| {
+                (
+                    view.shown_tabs(),
+                    view.current_pane_id(),
+                    view.panes_settled(),
+                )
+            })
+            .expect("the headless window is still open");
+        let window_agrees = bar == Some((ids, record.current_tab)) && window_pane == pane;
+        if server == Some(expected) && window_agrees && settled {
+            println!("{step}: {} tabs, shown {}", expected.tabs, expected.shown);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{step}: expected {expected:?}, but after {TAB_CONFIRM_BOUND:?} the server has \
+             {server:?}, the window {} with it and its panes {} at their sizes",
+            if window_agrees { "agrees" } else { "disagrees" },
+            if settled { "are" } else { "are not" }
+        );
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
+        std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
 /// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
 /// [`Keystroke::parse_with_os`] expects.
 ///
@@ -688,8 +763,8 @@ fn keystroke_for_char(ch: char) -> String {
 /// it is [`wait_for_model_seq`]'s own job, not this connection's. `last_seq` is the same
 /// cell [`wait_for_attach`] already seeded - carried in across the call so this run's own
 /// first key compares against the `seq` the attach wait last saw, never `0` again as if
-/// nothing had happened yet (`wait.rs`'s own doc). `tab_target`/`last_pane_id`
-/// (`a-window-to-work-in` task 09's own addition) are `main.rs`'s own, carried into the
+/// nothing had happened yet (`wait.rs`'s own doc). `targets`
+/// (`a-window-to-work-in` task 09's own addition) is `main.rs`'s own, carried into the
 /// scripted timeline exactly as they stood at the end of `[[setup]]` - a mid-scenario
 /// `Step::Call`'s own `"$tab"`/`"$last_pane"` substitution is the identical mechanism a
 /// `[[setup]]` call already uses ([`calls::substitute_target`]'s own doc), continuing from
@@ -710,8 +785,7 @@ pub fn run(
     last_seq: &mut u64,
     scenario: &Scenario,
     out_dir: &Path,
-    tab_target: &str,
-    last_pane_id: &mut String,
+    targets: &mut calls::Targets,
 ) -> usize {
     if scenario.stills {
         std::fs::create_dir_all(out_dir).expect("create the scenario's own output directory");
@@ -810,7 +884,7 @@ pub fn run(
                     wait_connection,
                     wait_attachment,
                     last_seq,
-                    tab_target,
+                    &targets.tab,
                     *expected,
                     &step,
                 );
@@ -834,9 +908,62 @@ pub fn run(
                     wait_connection,
                     wait_attachment,
                     last_seq,
-                    tab_target,
+                    &targets.tab,
                     *expected,
                     &step,
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::KeyForShownTab { key, expected } => {
+                let step = format!("step {index} ({key:?})");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                dispatch(drawing, key);
+                wait_for_shown_tab(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    &targets.session,
+                    *expected,
+                    &step,
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::MouseForShownTab {
+                action,
+                x,
+                y,
+                button,
+                shift,
+                expected,
+            } => {
+                let step = format!("step {index} (mouse {action:?} at ({x}, {y}))");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                let at = crate::scenario::MouseAt::Point { x: *x, y: *y };
+                dispatch_mouse(drawing, *action, at, *button, *shift);
+                wait_for_shown_tab(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    &targets.session,
+                    *expected,
+                    &step,
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::ExpectShownTab(expected) => {
+                wait_for_shown_tab(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    &targets.session,
+                    *expected,
+                    &format!("step {index} (expect_shown_tab)"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }
@@ -1083,7 +1210,7 @@ pub fn run(
                 // created, setup or mid-scenario alike.
                 let mut params = api_call.params.clone();
                 if let Some(serde_json::Value::String(target)) = params.get_mut("target") {
-                    *target = calls::substitute_target(target, tab_target, last_pane_id);
+                    *target = calls::substitute_target(target, targets);
                 }
                 let response = wait::call(
                     wait_stream,
@@ -1095,7 +1222,7 @@ pub fn run(
                 );
                 let result =
                     calls::ok_or_panic(response, &format!("step {index}"), &api_call.method);
-                calls::update_last_pane_id_from_reply(&result, last_pane_id);
+                calls::update_targets_from_reply(&api_call.method, &result, targets);
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::ExpectPaneCount(expected) => {
@@ -1107,7 +1234,7 @@ pub fn run(
                     wait_connection,
                     wait_attachment,
                     last_seq,
-                    tab_target,
+                    &targets.tab,
                     *expected,
                     &format!("step {index} (expect_pane_count {expected})"),
                 );

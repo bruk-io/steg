@@ -2,8 +2,8 @@
 # whose program has ended, first one not shown and then the shown one.
 #
 # The first tab's title is long, so the tabs share the 612px from x = 172, after the session's name,
-# 2px apart: four are 151.5px wide and three 202.7px. A close button is the 22px before the last 4px
-# of its tab. Tabs 2 and 3 have ended; tabs 1 and 4 run on.
+# 2px apart: each of the four is 151.5px wide, and stays so while the pointer is over the bar. A close
+# button is the 22px before the last 4px of its tab. Tabs 2 and 3 have ended; tabs 1 and 4 run on.
 program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
 
 [[setup]]
@@ -91,11 +91,10 @@ x = 462.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
-# Closed: the shown tab. The server moves to the one after it. The tabs have widened,
-# so the pointer moves to its button.
+# Closed: the shown tab. The server moves to the one after it. The button now under the pointer is its own.
 [[step]]
 mouse = "move"
-x = 564.0
+x = 463.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
@@ -104,13 +103,13 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 564.0
+x = 463.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
 [[step]]
 mouse = "up"
-x = 564.0
+x = 463.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 

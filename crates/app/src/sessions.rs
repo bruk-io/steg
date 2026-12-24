@@ -95,6 +95,7 @@ impl Chip {
 
 /// The sessions as the bar draws them, with the width of each name.
 pub(crate) struct Measured {
+    pub(crate) open: SessionId,
     /// Empty until the sessions have been read.
     pub(crate) open_name: String,
     pub(crate) open_width: Pixels,
@@ -144,6 +145,7 @@ impl Measured {
             }
         };
         Self {
+            open,
             open_width: width(&open_name, true),
             open_name,
             chips: sessions

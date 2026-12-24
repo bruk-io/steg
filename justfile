@@ -426,6 +426,11 @@ capture-gallery: zig-deps-seeded
 # `target/<profile>/examples/<name>` shape by convention (`capture-gallery`'s own
 # `./target/debug/gallery` does guess that shape, for its own differently-named binary target
 # - this recipe does not repeat that here, on request).
+#
+# A scenario that gives a `zshrc` draws a real shell, so it gets a server whose home is a
+# folder inside this run's own socket directory, holding only that `.zshrc`
+# (`crates/server/examples/zsh_server.rs`), never `steg server start`, whose home is the
+# person's. The example itself refuses to start a shell in any other home.
 capture-scenario name: zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
@@ -450,6 +455,7 @@ capture-scenario name: zig-deps-seeded
     fi
     sock_dir="$(mktemp -d)"
     export STEG_SERVER="$sock_dir/s.sock"
+    zsh_home="$sock_dir/home"
     run_log=".quiet/capture-scenario-{{name}}.log"
     # Ends this run's own server, removes its socket directory, and reaches the scenario
     # process itself if it is still running - on every exit path (a failed capture, a failed
@@ -479,7 +485,24 @@ capture-scenario name: zig-deps-seeded
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    "$STEG_BINARY" server start --on-demand < /dev/null > /dev/null 2>&1 &
+    # Writes the `.zshrc`, and so makes the home, only for a scenario that gives one.
+    "$scenario_binary" "{{name}}" "$zsh_home" --write-zshrc
+    # What the window would start a server with if this run's own one went away.
+    window_steg="$STEG_BINARY"
+    if [ -e "$zsh_home/.zshrc" ]; then
+        # Never an ordinary server: the window would then open the person's own shell in it.
+        window_steg=/usr/bin/false
+        rm -f .quiet/build-zsh-server.log
+        {{quiet}} "build (zsh_server)" -- cargo build --example zsh_server -p steg-server --message-format=json-render-diagnostics
+        zsh_server="$(grep '"reason":"compiler-artifact"' .quiet/build-zsh-server.log 2>/dev/null | grep '"name":"zsh_server"' | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)" || true
+        if [ -z "$zsh_server" ] || [ ! -x "$zsh_server" ]; then
+            echo "error   capture-scenario: could not find zsh_server's own built executable path in .quiet/build-zsh-server.log" >&2
+            exit 1
+        fi
+        "$zsh_server" "$STEG_SERVER" "$zsh_home" < /dev/null > /dev/null 2>&1 &
+    else
+        "$STEG_BINARY" server start --on-demand < /dev/null > /dev/null 2>&1 &
+    fi
     started=0
     for _ in $(seq 1 100); do
         if "$STEG_BINARY" server show --no-autostart >/dev/null 2>&1; then
@@ -502,7 +525,7 @@ capture-scenario name: zig-deps-seeded
     # loop already takes between attempts.
     sleep 0.5
     started_at="$(date +%s)"
-    "$scenario_binary" "{{name}}" > "$run_log" 2>&1 &
+    STEG_BINARY="$window_steg" "$scenario_binary" "{{name}}" "$zsh_home" > "$run_log" 2>&1 &
     scenario_pid=$!
     if wait "$scenario_pid"; then
         status=0

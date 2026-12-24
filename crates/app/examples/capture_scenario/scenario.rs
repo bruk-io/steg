@@ -1,5 +1,6 @@
 //! The scenario format (R4): a TOML file under `crates/app/scenarios/` naming an explicit
-//! pane program and its fixed arguments - never `$SHELL` or the login shell - plus the
+//! pane program and its fixed arguments, or the `.zshrc` of a real zsh with a throwaway home
+//! ([`PaneProgram`]) - never `$SHELL` or the person's own login shell - plus the
 //! sampling interval (R5, default 100ms, overridable per scenario) and a scripted timeline
 //! of steps, read against the tool's own clock, never the wall clock.
 //!
@@ -14,10 +15,8 @@ use serde_json::Map;
 
 /// A parsed scenario.
 pub struct Scenario {
-    /// The pane's explicit program and its fixed arguments (R4) - never empty, and never
-    /// `$SHELL`: an empty `program` would mean the login shell to `session.new`
-    /// (`crates/server/src/program_param.rs`), which this tool refuses to draw.
-    pub program: Vec<String>,
+    /// What the first pane runs.
+    pub program: PaneProgram,
     /// How often the sampler takes a frame, on the scenario's own clock (R5).
     pub interval: Duration,
     /// Calls `main.rs` makes, in order, after the session and its first pane exist but
@@ -41,6 +40,56 @@ pub struct Scenario {
     pub recording: bool,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
+}
+
+/// What a scenario's first pane runs: its `program`, or a zsh reading its `zshrc`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PaneProgram {
+    /// An explicit program and its fixed arguments (R4) - never empty: an empty one would mean
+    /// the login shell to `session.new` (`crates/server/src/program_param.rs`).
+    Command(Vec<String>),
+    /// The login shell of a server the recipe started with a throwaway home, holding only this
+    /// `.zshrc`. `main.rs` checks that home before it lets any shell start.
+    Zsh { zshrc: String },
+}
+
+impl PaneProgram {
+    /// The argv to ask for; empty for a shell, which is asked for by naming no program.
+    pub fn argv(&self) -> &[String] {
+        match self {
+            Self::Command(argv) => argv,
+            Self::Zsh { .. } => &[],
+        }
+    }
+
+    /// What the server's own pane record calls it (`program_text`,
+    /// `crates/server/src/dispatch/pane.rs`).
+    pub fn reported(&self) -> String {
+        match self {
+            Self::Command(argv) => argv.join(" "),
+            Self::Zsh { .. } => "shell".to_owned(),
+        }
+    }
+}
+
+/// Reads the file's `program` and `zshrc`, exactly one of which it must give.
+///
+/// # Errors
+/// If it gives both, neither, or an empty `program`.
+fn pane_program_from_raw(
+    program: Option<Vec<String>>,
+    zshrc: Option<String>,
+) -> Result<PaneProgram, &'static str> {
+    match (program, zshrc) {
+        (Some(argv), None) if argv.is_empty() => Err(
+            "names an empty program - R4 requires an explicit pane program, never the login \
+             shell an empty one would mean",
+        ),
+        (Some(argv), None) => Ok(PaneProgram::Command(argv)),
+        (None, Some(zshrc)) => Ok(PaneProgram::Zsh { zshrc }),
+        (Some(_), Some(_)) => Err("gives both `program` and `zshrc` - it must give one"),
+        (None, None) => Err("gives neither `program` nor `zshrc` - it must give one"),
+    }
 }
 
 /// An API method name and its own parameters - the shape both a `[[setup]]` table (task 27)
@@ -332,7 +381,10 @@ pub enum MouseButton {
 
 #[derive(Deserialize)]
 struct RawFile {
-    program: Vec<String>,
+    #[serde(default)]
+    program: Option<Vec<String>>,
+    #[serde(default)]
+    zshrc: Option<String>,
     #[serde(default)]
     interval_ms: Option<u64>,
     #[serde(default)]
@@ -780,7 +832,8 @@ impl Scenario {
     /// the workspace root (`root`, resolved by the caller from `CARGO_MANIFEST_DIR`).
     ///
     /// # Panics
-    /// If the file cannot be read, does not parse as a scenario, names an empty `program`,
+    /// If the file cannot be read, does not parse as a scenario, does not give exactly
+    /// one of a non-empty `program` and a `zshrc`,
     /// or names a `[[setup]]` call or a mid-scenario `Step::Call` whose own parameters, at any
     /// depth, hold a non-finite float or a TOML datetime ([`find_value_this_format_cannot_
     /// send`]'s own doc, shared by both through [`api_call_from_raw`]) - this is a capture
@@ -796,11 +849,8 @@ impl Scenario {
             .unwrap_or_else(|error| panic!("could not read scenario {path:?}: {error}"));
         let raw: RawFile = toml::from_str(&text)
             .unwrap_or_else(|error| panic!("could not parse scenario {path:?}: {error}"));
-        assert!(
-            !raw.program.is_empty(),
-            "scenario {path:?} names an empty program - R4 requires an explicit pane \
-             program, never the login shell an empty one would mean"
-        );
+        let program = pane_program_from_raw(raw.program, raw.zshrc)
+            .unwrap_or_else(|reason| panic!("scenario {path:?} {reason}"));
         let interval_ms = raw.interval_ms.unwrap_or(DEFAULT_INTERVAL_MS);
         assert!(
             interval_ms > 0,
@@ -882,7 +932,7 @@ impl Scenario {
             "scenario {path:?}: `recording = true` writes pictures, which `stills = false` refuses"
         );
         Self {
-            program: raw.program,
+            program,
             interval: Duration::from_millis(interval_ms),
             setup,
             stills: raw.stills,
@@ -897,9 +947,46 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Confirm, MouseAction, MouseAt, MouseButton, RawFile, RawSetupCall, RawStep, Step, TabShape,
-        api_call_from_raw, setup_call_from_raw, step_from_raw,
+        Confirm, MouseAction, MouseAt, MouseButton, PaneProgram, RawFile, RawSetupCall, RawStep,
+        Step, TabShape, api_call_from_raw, pane_program_from_raw, setup_call_from_raw,
+        step_from_raw,
     };
+
+    fn pane_program(text: &str) -> Result<PaneProgram, &'static str> {
+        let raw: RawFile = toml::from_str(text).expect("a scenario");
+        pane_program_from_raw(raw.program, raw.zshrc)
+    }
+
+    #[test]
+    fn a_program_alone_is_a_command_pane() {
+        let program = pane_program("program = [\"sh\", \"-c\"]\n").expect("one of the two");
+        assert_eq!(program.argv(), ["sh", "-c"]);
+        assert_eq!(program.reported(), "sh -c");
+    }
+
+    #[test]
+    fn a_zshrc_alone_is_a_shell_pane_asked_for_with_no_program() {
+        let program = pane_program("zshrc = \"\"\"\nPS1='> '\n\"\"\"\n").expect("one of the two");
+        let zshrc = "PS1='> '\n".to_owned();
+        assert_eq!(program, PaneProgram::Zsh { zshrc });
+        assert!(program.argv().is_empty());
+        assert_eq!(program.reported(), "shell");
+    }
+
+    #[test]
+    fn a_program_and_a_zshrc_together_are_refused() {
+        assert!(pane_program("program = [\"cat\"]\nzshrc = \"\"\n").is_err());
+    }
+
+    #[test]
+    fn neither_a_program_nor_a_zshrc_is_refused() {
+        assert!(pane_program("stills = false\n").is_err());
+    }
+
+    #[test]
+    fn an_empty_program_is_refused() {
+        assert!(pane_program("program = []\n").is_err());
+    }
 
     /// `expect_shown_tab` alone, on a key and on a raw point each parse to their own step,
     /// and it is refused beside another confirmation.

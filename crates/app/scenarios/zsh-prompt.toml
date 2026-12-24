@@ -1,0 +1,20 @@
+# A real zsh, started as the server starts a person's own shell, reading only the `.zshrc`
+# below: the prompt set there is drawn, and a typed command runs. The machine's own /etc files
+# are read too, as they are for any zsh, but this prompt names neither the machine nor a person.
+# The `cd` keeps the throwaway home's own path, different on every run, out of the caption.
+zshrc = """
+PS1='scenario zshrc> '
+cd /usr/share
+"""
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+text = "echo hello"
+
+[[step]]
+key = "enter"
+
+[[step]]
+wait_ms = 600

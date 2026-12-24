@@ -51,6 +51,14 @@
 //!   recipe's own script being killed - never only the happy path.
 //! - (d) the pane this run draws is verified, against what the server itself reports (never
 //!   assumed), to be running the scenario's own program before the scripted timeline starts.
+//! - (e) a scenario that gives a `zshrc` draws a real shell, so the recipe starts it a server
+//!   of its own, `crates/server/examples/zsh_server.rs`, whose login home is a throwaway one.
+//!   Before any shell starts there, [`start_probe_in_the_throwaway_home`] has the server show
+//!   that home; against any other server this refuses, having started only `/bin/cat`.
+//!
+//! Usage: `capture_scenario <name> <home>`, where `<home>` is this run's throwaway home. With
+//! `--write-zshrc` after it, only writes the scenario's `.zshrc` there, if it gives one, which
+//! is how the recipe learns which server to start.
 
 mod calls;
 mod sampler;
@@ -65,6 +73,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, Empty, HeadlessAppContext, prelude::*, px, size};
+use scenario::PaneProgram;
 use serde_json::{Map, Value, json};
 use steg_app::AppWindow;
 use steg_sdk::{
@@ -92,12 +101,22 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_DEADLINE: Duration = Duration::from_secs(20);
 
 fn main() {
-    let name = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| panic!("usage: capture_scenario <scenario-name>"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (name, home, write_zshrc) = match args.as_slice() {
+        [name, home] => (name.clone(), PathBuf::from(home), false),
+        [name, home, flag] if flag == "--write-zshrc" => (name.clone(), PathBuf::from(home), true),
+        _ => panic!("usage: capture_scenario <scenario-name> <home> [--write-zshrc]"),
+    };
 
     let workspace_root = workspace_root();
     let scenario = scenario::Scenario::load(&workspace_root, &name);
+    if write_zshrc {
+        if let PaneProgram::Zsh { zshrc } = &scenario.program {
+            std::fs::create_dir(&home).expect("make this run's throwaway home");
+            std::fs::write(home.join(".zshrc"), zshrc).expect("write the scenario's .zshrc");
+        }
+        return;
+    }
     let binary = resolve_binary();
 
     // (b), first half: the recipe refuses (and never runs this example at all) if its own
@@ -164,26 +183,33 @@ fn main() {
          session ({sessions:?}) - this tool must never draw a session someone else is using"
     );
 
+    // (e): nothing below this may start a shell until the server's own home is known.
+    let probe = match &scenario.program {
+        PaneProgram::Zsh { .. } => Some(start_probe_in_the_throwaway_home(
+            &mut stream,
+            &mut connection,
+            &home,
+        )),
+        PaneProgram::Command(_) => None,
+    };
+
+    // No `cwd`, on purpose: the server's own home is where the pane must start.
     let mut params = Map::new();
     params.insert("label".to_string(), json!(SESSION_LABEL));
-    params.insert("program".to_string(), json!(scenario.program));
+    if let PaneProgram::Command(argv) = &scenario.program {
+        params.insert("program".to_string(), json!(argv));
+    }
     let created = ok_value(call(&mut stream, &mut connection, "session.new", params));
+    if let Some(probe) = probe {
+        close_session(&mut stream, &mut connection, &probe);
+    }
     let session_id = created
         .get("id")
         .and_then(Value::as_str)
         .expect("session.new returns {\"id\": ...}")
         .to_string();
 
-    let mut params = Map::new();
-    params.insert("target".to_string(), json!(session_id));
-    let tabs = ok_value(call(&mut stream, &mut connection, "tab.list", params));
-    let tab_id = tabs
-        .as_array()
-        .and_then(|tabs| tabs.first())
-        .and_then(|tab| tab.get("id"))
-        .and_then(Value::as_str)
-        .expect("a fresh session has one tab")
-        .to_string();
+    let tab_id = first_id(&mut stream, &mut connection, "tab.list", &session_id);
 
     let tab_target = format!("{session_id}:{tab_id}");
 
@@ -195,21 +221,7 @@ fn main() {
     // exactly as if a person had typed them at the command line first. A fresh scenario with
     // no `[[setup]]` table (every one before this task) makes this loop a no-op, unchanged
     // from before this task.
-    let mut last_pane_params = Map::new();
-    last_pane_params.insert("target".to_string(), json!(tab_target));
-    let initial_panes = ok_value(call(
-        &mut stream,
-        &mut connection,
-        "pane.list",
-        last_pane_params,
-    ));
-    let first_pane_id = initial_panes
-        .as_array()
-        .and_then(|panes| panes.first())
-        .and_then(|pane| pane.get("id"))
-        .and_then(Value::as_str)
-        .expect("a freshly created session's one tab has one pane, before any setup call has run")
-        .to_string();
+    let first_pane_id = first_id(&mut stream, &mut connection, "pane.list", &tab_target);
     let mut targets = calls::Targets {
         session: session_id.clone(),
         tab: tab_target.clone(),
@@ -284,7 +296,7 @@ fn main() {
                 AppWindow::new(
                     window,
                     cx,
-                    scenario.program.clone(),
+                    scenario.program.argv().to_vec(),
                     Rc::clone(&scenario_clock) as Rc<dyn steg_app::clock::Clock>,
                 )
             })
@@ -406,7 +418,7 @@ fn verify_pane_running_the_scenario(
     stream: &mut UnixStream,
     connection: &mut Connection,
     tab_target: &str,
-    expected_program: &[String],
+    expected_program: &PaneProgram,
 ) -> String {
     let mut params = Map::new();
     params.insert("target".to_string(), json!(tab_target));
@@ -415,7 +427,7 @@ fn verify_pane_running_the_scenario(
         .as_array()
         .and_then(|panes| panes.first())
         .unwrap_or_else(|| panic!("{tab_target} has no pane to draw"));
-    let expected = expected_program.join(" ");
+    let expected = expected_program.reported();
     assert_eq!(
         pane.get("program").and_then(Value::as_str),
         Some(expected.as_str()),
@@ -435,6 +447,79 @@ fn verify_pane_running_the_scenario(
         .and_then(Value::as_str)
         .expect("a pane record always has an id")
         .to_string()
+}
+
+/// (e): starts `/bin/cat` in a session of its own, naming no `cwd`, so that the server puts it
+/// in its own login home (`resolve_default_cwd`, `crates/server/src/runtime/start.rs`), and
+/// checks that this is `home`. A shell started later in the same server then reads its
+/// start-up files from `home` and nowhere else. Returns the session, for the caller to close.
+///
+/// # Panics
+/// If the server's home is any other folder, once the session is closed. The message names
+/// neither folder: one of them would be a person's.
+fn start_probe_in_the_throwaway_home(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    home: &Path,
+) -> String {
+    let home = home
+        .canonicalize()
+        .expect("this run's throwaway home should exist");
+    let mut params = Map::new();
+    params.insert("program".to_string(), json!(["/bin/cat"]));
+    let created = ok_value(call(stream, connection, "session.new", params));
+    let session = created
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("session.new returns {\"id\": ...}")
+        .to_string();
+
+    let tab = first_id(stream, connection, "tab.list", &session);
+    let pane = first_id(stream, connection, "pane.list", &format!("{session}:{tab}"));
+    let mut params = Map::new();
+    params.insert(
+        "target".to_string(),
+        json!(format!("{session}:{tab}.{pane}")),
+    );
+    let shown = ok_value(call(stream, connection, "pane.show", params));
+    let server_home = shown
+        .get("cwd")
+        .and_then(Value::as_str)
+        .and_then(|cwd| Path::new(cwd).canonicalize().ok());
+    if server_home.as_ref() != Some(&home) {
+        close_session(stream, connection, &session);
+        panic!(
+            "refusing to start a shell: this server's home is not this run's throwaway one, so \
+             a shell in it would read a person's own start-up files"
+        );
+    }
+    session
+}
+
+/// The id of the first thing `method` lists in `target`: a fresh session has one tab, and that
+/// tab one pane.
+fn first_id(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    method: &str,
+    target: &str,
+) -> String {
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(target));
+    ok_value(call(stream, connection, method, params))
+        .as_array()
+        .and_then(|records| records.first())
+        .and_then(|record| record.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{method} lists nothing in a freshly made {target}"))
+        .to_string()
+}
+
+fn close_session(stream: &mut UnixStream, connection: &mut Connection, session: &str) {
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(session));
+    params.insert("force".to_string(), json!(true));
+    ok_value(call(stream, connection, "session.close", params));
 }
 
 fn resolve_binary() -> PathBuf {

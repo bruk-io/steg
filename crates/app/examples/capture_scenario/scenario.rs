@@ -394,7 +394,7 @@ pub struct ShownTab {
 }
 
 /// What `expect_shown_session` names: how many sessions the server has, and which one the window
-/// shows, counting from one in the server's order.
+/// shows, counting from one in the server's order, or 0 when it has none open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShownSession {

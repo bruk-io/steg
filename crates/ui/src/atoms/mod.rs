@@ -6,6 +6,8 @@
 //! `DesignSystem.Atoms` row: "The icons") and [`status`] (same row: "the status ring and
 //! bar in every state").
 
+pub mod button;
 pub mod icon;
 pub mod icon_button;
+pub mod key_cap;
 pub mod status;

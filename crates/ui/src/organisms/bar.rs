@@ -33,10 +33,11 @@ use gpui::{AnyElement, IntoElement, div, prelude::*};
 
 use crate::foundations::{self, Theme};
 
-/// Lays out `tabs` in the artifact's own rounded track, `gap` apart (the Tab's own width is
-/// each element's own business, not this organism's - every tab a caller hands this
-/// function is already the width it should be).
-pub fn render(tabs: Vec<AnyElement>, theme: &Theme) -> impl IntoElement {
+/// Lays out `items` in the artifact's own rounded track, `gap` apart: the tabs, and the new
+/// tab button "at the end of its track" (`project/Tokens.dc.html`). Each item's own width is
+/// its own business, not this organism's: a caller hands this function items already the
+/// width they should be.
+pub fn render(items: Vec<AnyElement>, theme: &Theme) -> impl IntoElement {
     let track = foundations::TRACK_LAYOUT;
     div()
         .flex()
@@ -44,5 +45,5 @@ pub fn render(tabs: Vec<AnyElement>, theme: &Theme) -> impl IntoElement {
         .p(track.inset)
         .rounded(track.radius_outer)
         .bg(theme.tint().0.opacity(theme.tint().1))
-        .children(tabs)
+        .children(items)
 }

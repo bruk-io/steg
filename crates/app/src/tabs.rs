@@ -7,21 +7,25 @@
 //! bar and the panes beyond the bar's own height (`panePad` `0 6px 6px 6px`). Neither says
 //! how far in the track starts under a native title bar: it takes the panes' own gap.
 //!
-//! Two things that track draws are not here: the open session's name ahead of the tabs
-//! (`App.dc.html` `{{openName}}`) and the "+" after them. Nor does either page say what
-//! happens to more tabs than fit at 72px: they are drawn a barful at a time, the one holding
-//! the shown tab, so that no tab moves when one beside it is clicked.
+//! A new tab is the "+" "at the end of its track along the top" (the same rules), a tab's
+//! height square (`App.dc.html`, `aria-label="New tab"`).
+//!
+//! The open session's name, which that track draws ahead of the tabs (`App.dc.html`
+//! `{{openName}}`), is not here. More tabs than fit at 72px are drawn a barful at a time, the
+//! one holding the shown tab, so that no tab moves when one beside it is clicked.
+//! `Molecules.dc.html` ("Tab", rules) has the track scroll instead, which is not built.
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseButton, Pixels, Size, Window, div,
-    point, prelude::*, px, size,
+    AnyElement, App, Bounds, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels,
+    Size, Window, div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, Status, TabId, TabRecord};
-use steg_ui::atoms::status;
+use steg_ui::atoms::icon::IconKind;
+use steg_ui::atoms::{icon_button, status};
 use steg_ui::foundations::{self, Theme};
 use steg_ui::molecules::tab;
 use steg_ui::organisms::bar;
@@ -39,9 +43,12 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-/// The track's own width to share: the window's, less its margins and insets.
+/// The width the tabs share: the window's, less the track's margins and insets and the new
+/// tab button at its end.
 fn track_room(viewport: Pixels) -> Pixels {
-    viewport - foundations::PANE_GAP.resting * 2.0 - foundations::TRACK_LAYOUT.inset * 2.0
+    let track = foundations::TRACK_LAYOUT;
+    let button = foundations::NAV_TOP.tab_height + track.gap;
+    viewport - foundations::PANE_GAP.resting * 2.0 - track.inset * 2.0 - button
 }
 
 /// The places of the tabs drawn out of `count`: all of them, or when they do not fit, the
@@ -60,31 +67,46 @@ pub(crate) fn barful(viewport: Pixels, count: usize, shown: usize) -> Range<usiz
     start..count.min(start + fit)
 }
 
-/// What the pointer did to a tab.
+/// Something in the bar the pointer can be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spot {
+    Tab(TabId),
+    NewTab,
+}
+
+/// What a click in the bar asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Click {
+    Show(TabId),
+    Close(TabId),
+    New,
+}
+
+/// What the pointer did to a spot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PointerChange {
     Over(bool),
     Held(bool),
 }
 
-/// The tab under the pointer and the one a button is held on.
+/// The spot under the pointer and the one a button is held on.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pointer {
-    hovered: Option<TabId>,
-    held: Option<TabId>,
+    hovered: Option<Spot>,
+    held: Option<Spot>,
 }
 
 impl Pointer {
-    /// Takes one change. Leaving a tab clears only that tab: the next one may be entered
+    /// Takes one change. Leaving a spot clears only that spot: the next one may be entered
     /// before the last is left.
-    pub(crate) fn apply(&mut self, tab: TabId, change: PointerChange) {
+    pub(crate) fn apply(&mut self, spot: Spot, change: PointerChange) {
         let (place, on) = match change {
             PointerChange::Over(on) => (&mut self.hovered, on),
             PointerChange::Held(on) => (&mut self.held, on),
         };
         if on {
-            *place = Some(tab);
-        } else if *place == Some(tab) {
+            *place = Some(spot);
+        } else if *place == Some(spot) {
             *place = None;
         }
     }
@@ -134,7 +156,7 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 /// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, and the two things its tabs report"
+    reason = "what the bar shows, and the two things it reports"
 )]
 pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
@@ -145,8 +167,8 @@ pub(crate) fn render<C, P>(
     viewport: Pixels,
     focus_handle: &FocusHandle,
     theme: &Theme,
-    on_click: impl Fn(TabId) -> C,
-    on_pointer: impl Fn(TabId) -> P,
+    on_click: impl Fn(Click) -> C,
+    on_pointer: impl Fn(Spot) -> P,
 ) -> impl IntoElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -156,32 +178,20 @@ where
     let drawn = barful(viewport, tabs.len(), place);
     // Of a full barful even when the last one is not, so the widths hold still.
     let width = tab_width(viewport, barful(viewport, tabs.len(), 0).len());
-    let tabs = tabs[drawn]
+    let mut items: Vec<_> = tabs[drawn]
         .iter()
         .map(|record| {
             let id = record.id;
-            let report = Rc::new(on_pointer(id));
-            let held = |on: bool| {
-                let report = Rc::clone(&report);
-                move |window: &mut Window, cx: &mut App| {
-                    report(&PointerChange::Held(on), window, cx);
-                }
-            };
-            let (down, up, up_out) = (held(true), held(false), held(false));
-            let over = Rc::clone(&report);
-            div()
-                .id(("tab-pointer", id.into_raw()))
-                .on_hover(move |on, window, cx| over(&PointerChange::Over(*on), window, cx))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| down(window, cx))
-                .on_mouse_up(MouseButton::Left, move |_, window, cx| up(window, cx))
-                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| up_out(window, cx))
-                .child(tab::render(
+            let spot = Spot::Tab(id);
+            watched(
+                ("tab-pointer", id.into_raw()),
+                on_pointer(spot),
+                tab::render(
                     ("tab", id.into_raw()),
                     title(record, programs),
                     id == shown,
-                    pointer.hovered == Some(id),
-                    pointer.held == Some(id),
-                    false,
+                    pointer.hovered == Some(spot),
+                    pointer.held == Some(spot),
                     false,
                     record
                         .shown_status
@@ -190,11 +200,25 @@ where
                     width,
                     focus_handle.clone(),
                     theme,
-                    on_click(id),
-                ))
-                .into_any_element()
+                    on_click(Click::Show(id)),
+                    on_click(Click::Close(id)),
+                ),
+            )
         })
         .collect();
+    items.push(watched(
+        "new-tab-pointer",
+        on_pointer(Spot::NewTab),
+        icon_button::render(
+            "new-tab",
+            IconKind::Plus,
+            foundations::NAV_TOP.tab_height,
+            pointer.hovered == Some(Spot::NewTab),
+            pointer.held == Some(Spot::NewTab),
+            theme,
+            on_click(Click::New),
+        ),
+    ));
     let mut wrapper = div()
         .absolute()
         .top_0()
@@ -208,11 +232,33 @@ where
         // Before the tabs see it, or the one pressed would take the keyboard.
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(bar::render(tabs, theme));
+        .child(bar::render(items, theme));
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
     wrapper
+}
+
+/// Wraps something in the bar so that what the pointer does to it is told to `report`.
+fn watched(
+    id: impl Into<ElementId>,
+    report: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
+    content: impl IntoElement,
+) -> AnyElement {
+    let report = Rc::new(report);
+    let held = |on: bool| {
+        let report = Rc::clone(&report);
+        move |window: &mut Window, cx: &mut App| report(&PointerChange::Held(on), window, cx)
+    };
+    let (down, up, up_out) = (held(true), held(false), held(false));
+    div()
+        .id(id.into())
+        .on_hover(move |on, window, cx| report(&PointerChange::Over(*on), window, cx))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| down(window, cx))
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| up(window, cx))
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| up_out(window, cx))
+        .child(content)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -223,7 +269,7 @@ mod tests {
     use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
-    use super::{Pointer, PointerChange, barful, chosen, pane_area, ring, tab_width, title};
+    use super::{Pointer, PointerChange, Spot, barful, chosen, pane_area, ring, tab_width, title};
     use crate::actions::TabAction;
     use crate::layout::pane_rectangles;
 
@@ -256,9 +302,10 @@ mod tests {
     #[test]
     fn tabs_take_the_usual_width_until_there_is_no_room_and_never_less_than_the_least() {
         assert_eq!(tab_width(px(900.0), 1), px(120.0));
-        assert_eq!(tab_width(px(900.0), 7), px(120.0));
-        // 900 less the two gaps, the two insets and nine spaces, shared by ten.
-        assert_eq!(tab_width(px(900.0), 10), px(86.6));
+        assert_eq!(tab_width(px(900.0), 6), px(120.0));
+        // 900 less the two gaps, the two insets, the new tab button and its space, and nine
+        // spaces, shared by ten.
+        assert_eq!(tab_width(px(900.0), 10), px(83.4));
         assert_eq!(tab_width(px(900.0), 20), px(72.0));
     }
 
@@ -274,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn leaving_one_tab_after_entering_the_next_keeps_the_next_hovered() {
-        let (first, second) = (TabId::from_raw(1), TabId::from_raw(2));
+    fn leaving_one_spot_after_entering_the_next_keeps_the_next_hovered() {
+        let (first, second) = (Spot::Tab(TabId::from_raw(1)), Spot::NewTab);
         let mut pointer = Pointer::default();
         pointer.apply(first, PointerChange::Over(true));
         pointer.apply(second, PointerChange::Over(true));

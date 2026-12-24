@@ -7,4 +7,5 @@
 //! bar in every state").
 
 pub mod icon;
+pub mod icon_button;
 pub mod status;

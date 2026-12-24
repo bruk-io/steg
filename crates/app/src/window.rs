@@ -225,11 +225,14 @@ struct Attachment {
     /// The last `pane.focus` the server granted, for a reconciliation that commits a tab
     /// fetched before it (`settle_focus`).
     granted_focus: Option<(CallTag, steg_sdk::PaneId)>,
-    /// The `pane.split` whose new pane is not drawn yet. The server already has that pane as
-    /// current while this window still shows the old one, so until it is drawn a close or
-    /// another split would act on the wrong pane. Ends when the split is refused, or a tab
+    /// The `pane.split` or `tab.new` whose new pane is not drawn yet. The server already has
+    /// that pane as current while this window still shows the old one, so until it is drawn a
+    /// close or a split would act on the wrong pane. Ends when the call is refused, or a tab
     /// fetched after it is committed.
-    undrawn_split: Option<CallTag>,
+    undrawn_pane: Option<CallTag>,
+    /// Whether the session shown has ended, so that no tab or pane will take the place of
+    /// the ones drawn.
+    session_ended: bool,
 }
 
 /// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
@@ -488,6 +491,30 @@ impl Phase {
         attachment.asked_tab = Some((tag, tab));
     }
 
+    /// Asks for a new tab running the login shell. The server makes it current, and the window
+    /// follows it there.
+    fn new_tab(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let params = session_params(attachment);
+        let tag = send_call(attachment, "tab.new", params);
+        if attachment.watching {
+            attachment.undrawn_pane = Some(tag);
+        }
+    }
+
+    /// Asks for `tab` to be closed, never by force: the server refuses while a program is
+    /// running in it, and the tab then stays as it was.
+    fn close_tab(&mut self, tab: steg_sdk::TabId) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let target = tab_target(attachment.session_id, tab);
+        let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
+        send_call(attachment, "tab.close", params);
+    }
+
     /// Does what a key asked of the tabs. A held key does it once.
     fn act_on_tabs(&mut self, action: TabAction, is_held: bool) {
         let Self::Attached(attachment) = self else {
@@ -550,7 +577,7 @@ impl Phase {
         };
         let current = current_pane_for_display(attachment);
         match action {
-            PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_split.is_some() => false,
+            PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_pane.is_some() => false,
             PaneAction::Split(direction) => {
                 split_pane(attachment, current, direction);
                 false
@@ -626,7 +653,7 @@ fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: st
     params.insert("direction".to_owned(), Value::String(word.to_owned()));
     let tag = send_call(attachment, "pane.split", params);
     if attachment.watching {
-        attachment.undrawn_split = Some(tag);
+        attachment.undrawn_pane = Some(tag);
     }
 }
 
@@ -730,7 +757,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     // Everything asked of the old tab's panes is moot.
     attachment.unanswered_focus_request = None;
     attachment.granted_focus = None;
-    attachment.undrawn_split = None;
+    attachment.undrawn_pane = None;
     // The new tab has been told no size, whatever the old one was.
     attachment.declared_tab_size.set(GridSize {
         columns: 0,
@@ -793,6 +820,16 @@ fn mark_ended_panes_closed(panes: &mut HashMap<steg_sdk::PaneId, AttachedState>)
         any = true;
     }
     any
+}
+
+/// Why `state`'s program ended, once that is to be said. Of a pane that was closed, only when
+/// nothing will take its place: otherwise the next reconciliation removes it a moment later,
+/// and the words would flash by.
+fn end_to_say(attachment: &Attachment, state: &AttachedState) -> Option<steg_sdk::EndReason> {
+    let is_last = attachment.session_ended || !attachment.watching;
+    state
+        .ended
+        .filter(|reason| *reason != steg_sdk::EndReason::Closed || is_last)
 }
 
 /// a-window-to-work-in/26: resolves a stream-borne event's own stream to that pane's
@@ -1499,7 +1536,8 @@ impl AppWindow {
             consecutive_uncommitted_cycles: 0,
             unanswered_focus_request: None,
             granted_focus: None,
-            undrawn_split: None,
+            undrawn_pane: None,
+            session_ended: false,
         }));
         // Reads the session's tabs, and catches a change made while attaching.
         self.phase.begin_reconciliation_cycle();
@@ -1583,6 +1621,9 @@ impl AppWindow {
                 };
                 if should_replace {
                     self.phase = Phase::Disconnected("the server closed the connection".into());
+                } else if let Phase::Attached(attachment) = &mut self.phase {
+                    // Nothing more will be heard of what takes a closed pane's place.
+                    attachment.session_ended = true;
                 }
                 cx.notify();
                 true
@@ -1737,10 +1778,10 @@ impl Phase {
         result: Result<Value, steg_sdk::ApiError>,
     ) -> bool {
         if let Self::Attached(attachment) = self
-            && attachment.undrawn_split == Some(tag)
+            && attachment.undrawn_pane == Some(tag)
             && result.is_err()
         {
-            attachment.undrawn_split = None;
+            attachment.undrawn_pane = None;
         }
         if let Self::Attached(attachment) = self
             && attachment.pane_lists.remove(&tag).is_some()
@@ -1795,8 +1836,10 @@ impl Phase {
             Ok(value) => value,
             Err(error) => {
                 attachment.reconciliation = Reconciliation::Idle;
-                let repaint = error.code == steg_sdk::ErrorCode::NoSuchTarget
-                    && mark_ended_panes_closed(&mut attachment.panes);
+                let repaint = error.code == steg_sdk::ErrorCode::NoSuchTarget && {
+                    attachment.session_ended = true;
+                    mark_ended_panes_closed(&mut attachment.panes)
+                };
                 self.maybe_start_pending_cycle();
                 return repaint;
             }
@@ -2096,7 +2139,7 @@ impl Phase {
             &fresh,
         );
         attachment.unanswered_focus_request = settled.unanswered;
-        attachment.undrawn_split = attachment.undrawn_split.filter(|split| *split > show_tag);
+        attachment.undrawn_pane = attachment.undrawn_pane.filter(|split| *split > show_tag);
         let (remove_now, mark_layout_gone) = decide_fresh_layout_removals(
             &attachment.panes,
             &fresh_leaves,
@@ -2402,6 +2445,8 @@ impl AppWindow {
                     }
                 }
                 Action::Tab(action) => self.phase.act_on_tabs(action, event.is_held),
+                Action::NewTab if event.is_held => {}
+                Action::NewTab => self.phase.new_tab(),
                 Action::Pane(action) => {
                     if self.phase.act(action, event.is_held) {
                         cx.notify();
@@ -3570,7 +3615,7 @@ impl Render for AppWindow {
                     // terminal by a row's worth of space on *every* window, ended or not,
                     // which neither this task's own tests nor a live run it is not allowed
                     // to perform would catch.
-                    let pane_element = if let Some(reason) = state.ended {
+                    let pane_element = if let Some(reason) = end_to_say(attachment, state) {
                         positioned
                             .flex()
                             .flex_col()
@@ -3625,15 +3670,19 @@ impl Render for AppWindow {
                     window.viewport_size().width,
                     &self.tab_focus,
                     &theme,
-                    |tab| {
+                    |click| {
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                            this.phase.focus_tab(tab);
+                            match click {
+                                tabs::Click::Show(tab) => this.phase.focus_tab(tab),
+                                tabs::Click::Close(tab) => this.phase.close_tab(tab),
+                                tabs::Click::New => this.phase.new_tab(),
+                            }
                             cx.notify();
                         })
                     },
-                    |tab| {
+                    |spot| {
                         cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
-                            this.tab_pointer.apply(tab, *change);
+                            this.tab_pointer.apply(spot, *change);
                             cx.notify();
                         })
                     },
@@ -7199,7 +7248,7 @@ mod attachment_tests {
     use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
-        declare_sizes_for_layout,
+        declare_sizes_for_layout, end_to_say,
     };
     use crate::actions::{PaneAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
@@ -7286,7 +7335,8 @@ mod attachment_tests {
             consecutive_uncommitted_cycles: 0,
             unanswered_focus_request: None,
             granted_focus: None,
-            undrawn_split: None,
+            undrawn_pane: None,
+            session_ended: false,
         }
     }
 
@@ -8347,5 +8397,83 @@ mod attachment_tests {
             .map(|(_, target)| target)
             .collect();
         assert_eq!(asked, [target_of(1), target_of(2)]);
+    }
+
+    #[test]
+    fn a_new_tab_is_asked_for_in_the_session_shown() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.new_tab();
+        assert_eq!(server.next(), session_call("tab.new"));
+        assert_eq!(shown(&phase), (1, side_by_side()));
+    }
+
+    /// The server has the new tab's pane as current by then: a close would end the pane the
+    /// person has just left.
+    #[test]
+    fn a_close_or_split_before_the_new_tab_is_drawn_is_dropped() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.new_tab();
+        phase.act(PaneAction::Close, false);
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(methods, ["tab.new"]);
+        server.answer(&mut phase, "tab.new", refused());
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 1));
+    }
+
+    #[test]
+    fn closing_a_tab_never_forces_it_and_a_refusal_changes_nothing() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.close_tab(TabId::from_raw(1));
+        let target = json!(target_of(1));
+        assert_eq!(
+            server.next(),
+            Sent::Call(
+                "tab.close".to_owned(),
+                Map::from_iter([("target".to_owned(), target)])
+            )
+        );
+        server.answer(&mut phase, "tab.close", refused());
+        assert_eq!(shown(&phase), (1, side_by_side()));
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
+    }
+
+    fn said_of(phase: &Phase, id: u64) -> Option<EndReason> {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        end_to_say(attachment, &attachment.panes[&pane(id)])
+    }
+
+    #[test]
+    fn a_closed_pane_says_so_only_once_the_session_has_ended() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_ended(7, EndReason::Closed);
+        phase.handle_ended(8, EndReason::ProgramExited { exit_code: 3 });
+        assert_eq!(said_of(&phase, 1), None);
+        let exited = Some(EndReason::ProgramExited { exit_code: 3 });
+        assert_eq!(said_of(&phase, 2), exited);
+        phase.handle_tree_event(&TreeEvent::TabClosed {
+            id: TabId::from_raw(1),
+        });
+        assert_eq!(server.next(), show_session());
+        let gone = ApiError::new(ErrorCode::NoSuchTarget, "gone");
+        server.answer(&mut phase, "session.show", Response::Error(gone));
+        assert_eq!(said_of(&phase, 1), Some(EndReason::Closed));
+    }
+
+    /// With no events to follow, nothing will take a closed pane's place.
+    #[test]
+    fn a_window_that_hears_no_events_says_a_pane_was_closed_at_once() {
+        let (mut phase, _server) = attached(side_by_side(), 1);
+        if let Phase::Attached(attachment) = &mut phase {
+            attachment.watching = false;
+        }
+        phase.handle_ended(7, EndReason::Closed);
+        assert_eq!(said_of(&phase, 1), Some(EndReason::Closed));
     }
 }

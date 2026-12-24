@@ -1,0 +1,19 @@
+# Cmd-T opens a tab and the window follows it there. It runs the login shell, which is never
+# drawn, so this writes no stills.
+stills = false
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+key = "cmd-t"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+key = "cmd-t"
+expect_shown_tab = { tabs = 3, shown = 3 }
+
+[[step]]
+key = "cmd-1"
+expect_shown_tab = { tabs = 3, shown = 1 }

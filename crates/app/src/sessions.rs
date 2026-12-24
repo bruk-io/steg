@@ -156,8 +156,15 @@ impl Measured {
     }
 
     /// Shares `room` with the tabs, which would take `usual` and can do with `least`. The chips
-    /// may always have half: a session with many tabs does not hide the others.
-    pub(crate) fn arrange(&self, room: Pixels, usual: Pixels, least: Pixels) -> Arrangement {
+    /// may have half: a session with many tabs does not hide the others. But one tab at its least,
+    /// `one`, always fits beside them.
+    pub(crate) fn arrange(
+        &self,
+        room: Pixels,
+        usual: Pixels,
+        least: Pixels,
+        one: Pixels,
+    ) -> Arrangement {
         let taken = |drawn: Range<usize>, is_short| {
             self.chips[drawn]
                 .iter()
@@ -173,7 +180,7 @@ impl Measured {
                 left_for_tabs: room - whole,
             };
         }
-        let allowed = (room - least).max(room / 2.0);
+        let allowed = (room - least).max((room / 2.0).min(room - one));
         // Outwards from the open session, one on each side in turn.
         let mut drawn = self.before_open..self.before_open;
         loop {
@@ -216,7 +223,7 @@ fn text_width(text: &str, weight: FontWeight, window: &Window) -> Pixels {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui::{Hsla, px, rgb};
     use steg_sdk::{Colour, SessionId, SessionRecord, TabId};
     use steg_ui::foundations::Appearance;
@@ -224,7 +231,7 @@ mod tests {
     use super::{Arrangement, Measured, chosen, new_label, theme};
     use crate::actions::SessionAction;
 
-    fn session(id: u64, label: Option<&str>) -> SessionRecord {
+    pub(crate) fn session(id: u64, label: Option<&str>) -> SessionRecord {
         SessionRecord {
             id: SessionId::from_raw(id),
             label: label.map(str::to_owned),
@@ -235,7 +242,7 @@ mod tests {
     }
 
     /// Ten pixels a letter, and 24 round it.
-    fn measured(sessions: &[SessionRecord], open: u64) -> Measured {
+    pub(crate) fn measured(sessions: &[SessionRecord], open: u64) -> Measured {
         Measured::with(sessions, SessionId::from_raw(open), |name, _| {
             let letters = u16::try_from(name.chars().count()).expect("a short name");
             px(f32::from(letters) * 10.0 + 24.0)
@@ -312,7 +319,7 @@ mod tests {
     #[test]
     fn every_chip_shortens_at_once_when_the_tabs_would_go_below_their_usual_width() {
         let bar = measured(&five(), 1);
-        let fits = bar.arrange(px(550.0), px(200.0), px(100.0));
+        let fits = bar.arrange(px(550.0), px(200.0), px(100.0), px(72.0));
         assert_eq!(
             fits,
             Arrangement {
@@ -321,7 +328,7 @@ mod tests {
                 left_for_tabs: px(200.0),
             }
         );
-        let short = bar.arrange(px(549.0), px(200.0), px(100.0));
+        let short = bar.arrange(px(549.0), px(200.0), px(100.0), px(72.0));
         assert_eq!(
             short,
             Arrangement {
@@ -336,7 +343,7 @@ mod tests {
     fn chips_that_do_not_fit_even_short_leave_out_those_furthest_from_the_open_session() {
         // Room for two beside tabs at their least.
         let drawn = |open| {
-            let left = measured(&five(), open).arrange(px(200.0), px(400.0), px(100.0));
+            let left = measured(&five(), open).arrange(px(200.0), px(400.0), px(100.0), px(72.0));
             assert_eq!(left.left_for_tabs, px(100.0));
             left.drawn
         };
@@ -344,9 +351,9 @@ mod tests {
         assert_eq!(drawn(3), 1..3);
         assert_eq!(drawn(6), 3..5);
         // Many tabs do not take the chips' half.
-        let crowded = measured(&five(), 1).arrange(px(200.0), px(4000.0), px(2000.0));
+        let crowded = measured(&five(), 1).arrange(px(200.0), px(4000.0), px(2000.0), px(72.0));
         assert_eq!(crowded.drawn, 0..2);
-        let none = measured(&five(), 1).arrange(px(20.0), px(400.0), px(100.0));
+        let none = measured(&five(), 1).arrange(px(20.0), px(400.0), px(100.0), px(72.0));
         assert_eq!(none.drawn, 0..0);
     }
 

@@ -1,5 +1,5 @@
-# Four tabs and four other sessions in a window 900px wide: every chip is two letters, so that
-# no tab is narrower than usual.
+# Four tabs and four other sessions in a window 900px wide: every chip is two letters, and
+# with the lights' room gone too the tabs are 107px, a little narrower than usual.
 program = ["sh", "-c", "printf ONE; exec sleep 1000"]
 
 [[setup]]

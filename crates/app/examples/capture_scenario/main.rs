@@ -308,6 +308,8 @@ fn main() {
                         Appearance::Light => |_| WindowAppearance::Light,
                         Appearance::Dark => |_| WindowAppearance::Dark,
                     },
+                    // There is no macOS window to move.
+                    Rc::new(|_, _| {}),
                 )
             })
         })

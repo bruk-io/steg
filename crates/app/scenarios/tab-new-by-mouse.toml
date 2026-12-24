@@ -6,28 +6,28 @@ program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
 [[step]]
 expect_shown_tab = { tabs = 1, shown = 1 }
 
-# Tabs are 120px wide and 2px apart from x = 92, after the session's name, so the "+" is 30px from x = 214.
+# Tabs are 120px wide and 2px apart from x = 172, after the session's name, so the "+" is 30px from x = 294.
 [[step]]
 mouse = "down"
-x = 229.0
+x = 309.0
 y = 20.0
 expect_shown_tab = { tabs = 1, shown = 1 }
 
 [[step]]
 mouse = "up"
-x = 229.0
+x = 309.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
 # One tab along, the "+" is still at the end.
 [[step]]
 mouse = "down"
-x = 351.0
+x = 431.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
 [[step]]
 mouse = "up"
-x = 351.0
+x = 431.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 3 }

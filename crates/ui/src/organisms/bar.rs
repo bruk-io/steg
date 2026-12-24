@@ -31,6 +31,7 @@
 
 use gpui::{AnyElement, IntoElement, Pixels, SharedString, div, prelude::*, px};
 
+use crate::atoms::outline::{self, Around};
 use crate::foundations::{self, Theme};
 
 /// The space between the track and each session chip after it (`project/Organisms.dc.html`,
@@ -81,4 +82,5 @@ pub fn render(items: Vec<AnyElement>, theme: &Theme) -> impl IntoElement {
         .rounded(track.radius_outer)
         .bg(theme.tint().0.opacity(theme.tint().1))
         .children(items)
+        .children(outline::render(Around::Surface, track.radius_outer, theme))
 }

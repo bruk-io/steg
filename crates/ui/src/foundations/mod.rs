@@ -53,6 +53,7 @@ pub struct Theme {
     /// The session's colour in its dark form, whichever the appearance: what the window's ground
     /// is washed with.
     wash: Hsla,
+    has_outlines: bool,
 }
 
 impl Theme {
@@ -62,7 +63,21 @@ impl Theme {
             appearance,
             session,
             wash,
+            has_outlines: false,
         }
+    }
+
+    /// The same theme with a line round each surface, or without: for Increase Contrast.
+    #[must_use]
+    pub fn with_outlines(self, has_outlines: bool) -> Self {
+        Self {
+            has_outlines,
+            ..self
+        }
+    }
+
+    pub fn has_outlines(&self) -> bool {
+        self.has_outlines
     }
 
     /// A `Theme` with the design's own default session colour: `ramp.1 violet`'s own

@@ -41,6 +41,8 @@ pub struct Scenario {
     /// Whether the window is told that Reduce Motion is on - false unless the file says
     /// otherwise, whatever this machine's own setting is.
     pub reduce_motion: bool,
+    /// Whether the window is told that Increase Contrast is on, in the same way.
+    pub increase_contrast: bool,
     /// Whether the window is drawn light or dark - light unless the file says otherwise,
     /// whatever this machine's own setting is.
     pub appearance: Appearance,
@@ -485,6 +487,8 @@ struct RawFile {
     recording: bool,
     #[serde(default)]
     reduce_motion: bool,
+    #[serde(default)]
+    increase_contrast: bool,
     #[serde(default)]
     appearance: Appearance,
     #[serde(default)]
@@ -1165,6 +1169,7 @@ impl Scenario {
             stills: raw.stills,
             recording: raw.recording,
             reduce_motion: raw.reduce_motion,
+            increase_contrast: raw.increase_contrast,
             appearance: raw.appearance,
             steps,
         }

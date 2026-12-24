@@ -9,6 +9,7 @@ use gpui::{
     Window, div, point, prelude::*, px, size,
 };
 
+use crate::atoms::outline::{self, Around};
 use crate::foundations::{self, Theme};
 
 /// The space kept clear at each side in a window too narrow for the box, and the most of the
@@ -87,7 +88,12 @@ pub fn render(
         .text_color(theme.text())
         .child(input)
         .child(list)
-        .child(footer);
+        .child(footer)
+        .children(outline::render(
+            Around::Surface,
+            foundations::RADIUS_SURFACE,
+            theme,
+        ));
     div()
         .absolute()
         .top_0()

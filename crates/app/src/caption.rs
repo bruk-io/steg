@@ -196,7 +196,13 @@ pub(crate) fn apply(
             record.cwd.clone_from(cwd);
         }),
         TreeEvent::PaneStatusChanged { pane, status } => {
-            change(pane, &|record| record.status = *status)
+            change(pane, &|record| {
+                record.status = *status;
+                // Its program has been run again.
+                if *status == Some(Status::Running) {
+                    record.exit_code = None;
+                }
+            })
         }
         // The server sends no status event for a pane whose own program ends.
         TreeEvent::PaneExited { pane, exit_code } => change(pane, &|record| {

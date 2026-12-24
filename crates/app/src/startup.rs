@@ -170,6 +170,8 @@ pub struct PaneAttachment {
     /// (TASK-1.121 plan §3, widened to one-per-pane by task 26).
     pub stream_id: u32,
     pub snapshot: steg_sdk::Screen,
+    /// Which run of its program that is ([`PaneAttached::run`]).
+    pub run: Option<u64>,
     /// `{session}:{tab}.{pane}` - this pane's own target, and `pane.page`'s own
     /// (TASK-1.115's own app-side half): unlike `tab.declare-size`, `pane.page` has no
     /// per-connection default to fall back on here (`Context::from_hello` only ever
@@ -518,6 +520,7 @@ fn attach_over(
             pane_id,
             stream_id: attached.stream,
             snapshot: attached.snapshot,
+            run: attached.run,
             pane_target: attach_target,
         });
     }

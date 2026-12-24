@@ -1,0 +1,28 @@
+# Return runs an ended program again: it ends, runs again under what it printed before, and ends.
+program = ["sh", "-c", "echo building; read line; echo 'ok  build       41.2s'"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 1, current = 1 }
+
+# Longer than the half second the offer has to have been on screen.
+[[step]]
+wait_ms = 1000
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 1, current = 1 }
+
+# As long as the cursor takes to go and come back, so that it is there to be seen.
+[[step]]
+wait_ms = 1400
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+wait_ms = 1000

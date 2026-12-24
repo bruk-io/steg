@@ -60,6 +60,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::AppWindow;
 use crate::clock::{Clock, SystemClock};
+use crate::ended::Seen;
 use crate::metrics::{CellMetrics, terminal_font_features};
 use crate::model::{Model, columns_per_grapheme, run_columns};
 use crate::scrollback::Scrollback;
@@ -270,8 +271,7 @@ pub(crate) fn terminal(
     last_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     cursor_fade: Rc<RefCell<CursorFadeState>>,
     ended: bool,
-    // What to say under the output of a program that has ended, and its colour.
-    end_words: Option<(SharedString, Hsla)>,
+    end_words: Option<EndWords>,
     // `a-window-to-work-in` task 05 (R6): is this the tab's own current pane, computed by
     // the caller's own per-pane loop (`window.rs`'s `current_pane_for_display`) - never
     // read from `focus_handle` here, which answers a different question (see its own use
@@ -372,7 +372,20 @@ pub(crate) fn terminal(
                     let end = end_words
                         .as_ref()
                         .filter(|_| !scrolled && viewport_rows > 0)
-                        .map(|words| (words, place_end_words(output_rows(&rows), viewport_rows)));
+                        .map(|words| {
+                            let lines = 1 + u16::from(words.second.is_some());
+                            let output = output_rows(&rows);
+                            (words, place_end_words(output, viewport_rows, lines))
+                        });
+                    if let Some(words) = &end_words {
+                        let is_offered = end.is_some_and(|(_, place)| place.lines > 1);
+                        match words.now.filter(|_| is_offered) {
+                            Some(now) => words.seen.is_drawn(now),
+                            None => {
+                                words.seen.start_over();
+                            }
+                        }
+                    }
                     let hidden = end.map_or(0, |(_, place)| place.hidden_rows);
                     found.retain_mut(|span| {
                         let row = span.row.checked_sub(hidden);
@@ -399,8 +412,8 @@ pub(crate) fn terminal(
                         window,
                         cx,
                     );
-                    if let Some(((words, colour), place)) = end {
-                        paint_end_words(words, *colour, place.row, &metrics, bounds, window, cx);
+                    if let Some((words, place)) = end {
+                        paint_end_words(words, place, &metrics, bounds, window, cx);
                     }
                     // `is_scrolled` recomputes `Scrollback::drawn_anchor` a second time here -
                     // `rows_to_draw`, just above, already did once. Both are an `O(log n)`
@@ -671,56 +684,74 @@ fn output_rows(rows: &[&Row]) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
 }
 
+/// What to say under the output of a program that has ended.
+pub(crate) struct EndWords {
+    pub(crate) first: SharedString,
+    /// What can be done with the pane, if anything can.
+    pub(crate) second: Option<SharedString>,
+    pub(crate) colour: Hsla,
+    /// Told whether the second line is on screen.
+    pub(crate) seen: Rc<Seen>,
+    /// The time, or `None` while the keys are for something else.
+    pub(crate) now: Option<Instant>,
+}
+
 /// Where the words of an ended program go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EndWordsPlace {
     /// Rows of the grid left off the top to make room.
     hidden_rows: u16,
-    /// The row of the pane the words are on.
+    /// The row of the pane the first line is on.
     row: u16,
+    /// How many lines are drawn.
+    lines: u16,
 }
 
 /// Under the output with an empty line between (`project/States.dc.html`, card 02). A pane too
 /// full for that loses the empty line first, then its top rows: the end of the output is
-/// usually why it was run.
-fn place_end_words(output_rows: u16, viewport_rows: u16) -> EndWordsPlace {
-    let has_room = output_rows.saturating_add(2) <= viewport_rows;
+/// usually why it was run. One without room for both `lines` keeps the first.
+fn place_end_words(output_rows: u16, viewport_rows: u16, lines: u16) -> EndWordsPlace {
+    let lines = lines.min(viewport_rows);
+    let has_room = output_rows.saturating_add(1 + lines) <= viewport_rows;
     let row = output_rows + u16::from(output_rows > 0 && has_room);
-    let hidden_rows = row.saturating_add(1).saturating_sub(viewport_rows);
+    let hidden_rows = row.saturating_add(lines).saturating_sub(viewport_rows);
     EndWordsPlace {
         hidden_rows,
         row: row.saturating_sub(hidden_rows),
+        lines,
     }
 }
 
 /// Paints the words of an ended program in the terminal's own type. They are steg's words, so
 /// they are never a row of the grid, which is what can be selected and copied.
 fn paint_end_words(
-    words: &SharedString,
-    colour: Hsla,
-    row: u16,
+    words: &EndWords,
+    place: EndWordsPlace,
     metrics: &CellMetrics,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let run = TextRun {
-        len: words.len(),
-        font: crate::metrics::terminal_font(&metrics.family),
-        color: colour,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = shape_text(window, words, run);
-    let origin = cell_origin(
-        bounds.origin,
-        metrics.cell_width,
-        metrics.line_height,
-        0,
-        row,
-    );
-    paint_glyphs(&line, origin, metrics.line_height, window, cx);
+    let lines = std::iter::once(&words.first).chain(&words.second);
+    for (row, text) in (place.row..).zip(lines.take(usize::from(place.lines))) {
+        let run = TextRun {
+            len: text.len(),
+            font: crate::metrics::terminal_font(&metrics.family),
+            color: words.colour,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = shape_text(window, text, run);
+        let origin = cell_origin(
+            bounds.origin,
+            metrics.cell_width,
+            metrics.line_height,
+            0,
+            row,
+        );
+        paint_glyphs(&line, origin, metrics.line_height, window, cx);
+    }
 }
 
 /// The selected columns of each of the `row_count` rows drawn from `view_top` down.
@@ -2614,7 +2645,8 @@ mod tests {
     #[test]
     fn end_words_go_under_the_output_and_never_off_the_pane() {
         let place = |output, viewport| {
-            let place = place_end_words(output, viewport);
+            let place = place_end_words(output, viewport, 1);
+            assert_eq!(place.lines, 1);
             (place.hidden_rows, place.row)
         };
         assert_eq!(place(0, 24), (0, 0), "nothing was printed");
@@ -2624,6 +2656,24 @@ mod tests {
         assert_eq!(place(24, 24), (1, 23), "a full pane gives up its top row");
         assert_eq!(place(40, 24), (17, 23), "a grid taller than the pane");
         assert_eq!(place(1, 1), (1, 0));
+    }
+
+    #[test]
+    fn two_lines_of_end_words_push_a_full_pane_up_by_two() {
+        let place = |output, viewport| {
+            let place = place_end_words(output, viewport, 2);
+            (place.hidden_rows, place.row, place.lines)
+        };
+        assert_eq!(place(0, 24), (0, 0, 2), "nothing was printed");
+        assert_eq!(place(2, 24), (0, 3, 2), "an empty line between");
+        assert_eq!(place(21, 24), (0, 22, 2), "the last fit with an empty line");
+        assert_eq!(place(22, 24), (0, 22, 2), "no room for the empty line");
+        assert_eq!(place(23, 24), (1, 22, 2), "one row short");
+        assert_eq!(place(24, 24), (2, 22, 2), "a full pane gives up two rows");
+        assert_eq!(place(40, 24), (18, 22, 2), "a grid taller than the pane");
+        assert_eq!(place(2, 2), (2, 0, 2));
+        assert_eq!(place(1, 1), (1, 0, 1), "the first line stays");
+        assert_eq!(place(0, 1), (0, 0, 1));
     }
 
     // --- cursor_paint_colour: the one place that picks which colour a plan paints with --

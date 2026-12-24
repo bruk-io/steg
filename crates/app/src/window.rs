@@ -35,6 +35,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::divider::{self, Divider, Drag};
 use crate::empty;
+use crate::ended::{self, Answer, Does, Offer, OpenLines, ReturnPress, Seen};
 use crate::find::{self, Find};
 use crate::ime::{self, ImeState};
 use crate::input_method;
@@ -88,9 +89,8 @@ struct AttachedState {
     last_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// `Some` once the pane has ended (TASK-1.129) - `None` for the whole
     /// of this attachment's ordinary life. Keeps the last screen and the
-    /// reason, never cleared: a pane does not spontaneously un-end, and
-    /// nothing in this app's own design ever re-attaches this state to a
-    /// different pane.
+    /// reason, never cleared: a pane run again is attached to again, which
+    /// puts a new state in place of this one ([`has_run_since`]).
     ended: Option<steg_sdk::EndReason>,
     /// This task's own addition (08-app-scroll-view, R3), reworked after review against
     /// task 15's `top_row`/`oldest_row`: the anchor and the fetched rows behind the live
@@ -122,6 +122,16 @@ struct AttachedState {
     /// cycle waiting to notice. `false` for the whole of an ordinary attachment's life, the
     /// same posture `ended` above already has.
     layout_gone: bool,
+    /// Which run of its program this shows, or, if it began as this was asked for, the one before.
+    /// `None` from a server too old to number them.
+    run: Option<u64>,
+    /// The `pane.attach` that brought this, against [`Attachment::reran`]. Zero for the ones made
+    /// at start-up.
+    asked: CallTag,
+    /// Since when the offer to run it again has been on screen.
+    seen: Rc<Seen>,
+    /// Why it was not run again, if it was asked to be and was not.
+    refusal: Option<Offer>,
 }
 
 /// The one connection this window keeps (decision-5 point 2), shared by every pane
@@ -223,6 +233,13 @@ struct Attachment {
     find_call: Option<CallTag>,
     /// The closes asked for and not settled, by the call each waits on.
     closes: HashMap<CallTag, PendingClose>,
+    /// The panes whose typed text no Return has ended yet.
+    lines: OpenLines,
+    /// The `pane.start` calls not answered yet, by the pane and the run whose ending was seen.
+    starts: HashMap<CallTag, (steg_sdk::PaneId, u64)>,
+    /// When each pane was last known to have been run again, among this window's own calls. An
+    /// ended pane attached to before that shows an older run ([`has_run_since`]).
+    reran: HashMap<steg_sdk::PaneId, CallTag>,
     /// Set when the palette or the find field opens or closes, until another key is pressed.
     spent_key: Option<SpentKey>,
     /// The key that is down, unless it was pressed with Cmd: macOS does not say when that one is
@@ -372,6 +389,16 @@ enum Typed {
 }
 
 impl Typed {
+    /// What this does to a line being typed.
+    fn on_line(&self) -> ended::Typed {
+        match self {
+            Self::Key(keystroke) => ended::Typed::of(keystroke),
+            Self::Paste(text) if text.is_empty() => ended::Typed::Neither,
+            Self::Committed(bytes) if bytes.is_empty() => ended::Typed::Neither,
+            Self::Paste(_) | Self::Committed(_) => ended::Typed::Text,
+        }
+    }
+
     /// What this means to the program in the pane `model` is of.
     fn into_bytes(self, model: &Model) -> Vec<u8> {
         match self {
@@ -1031,7 +1058,8 @@ impl Phase {
         let Some(bytes) = bytes else {
             return false;
         };
-        self.send_typed(bytes);
+        self.note_typed(ended::Typed::of(keystroke));
+        self.send_to_current_pane(bytes);
         true
     }
 
@@ -1161,7 +1189,84 @@ impl Phase {
             hold.typed.push(Typed::Committed(bytes));
             return;
         }
+        if !bytes.is_empty() {
+            self.note_typed(ended::Typed::Text);
+        }
         self.send_to_current_pane(bytes);
+    }
+
+    /// Something was typed for the current pane, whether or not its program has ended.
+    fn note_typed(&mut self, typed: ended::Typed) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let pane = current_pane_for_display(attachment);
+        if let Some(state) = attachment.panes.get(&pane) {
+            let is_line = state.ended.is_some() || !state.model.borrow().alternate_screen();
+            attachment.lines.typed(pane, typed, is_line);
+        }
+    }
+
+    /// A key was pressed, whatever it is for: the offer to run a program again has to be seen
+    /// afresh in every pane. True if there was one to see.
+    fn see_offers_afresh(&self) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let started_over = attachment
+            .panes
+            .values()
+            .filter(|state| state.seen.start_over());
+        started_over.count() > 0
+    }
+
+    /// Whether the current pane's offer has been on screen long enough at `now` to be taken.
+    fn has_seen_offer(&self, now: Instant) -> bool {
+        self.current_pane()
+            .is_some_and(|state| state.seen.is_long_enough(now))
+    }
+
+    /// A Return for the current pane, if its program has ended: `was_seen` is
+    /// [`Self::has_seen_offer`] before this key. The one path by which anything is run again.
+    /// Returns whether it was one, and so is used up.
+    fn press_return(&mut self, event: &KeyDownEvent, is_composing: bool, was_seen: bool) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if !ended::is_return(&event.keystroke)
+            || attachment.hold.is_some()
+            || attachment.palette.is_some()
+            || attachment.find.is_some()
+        {
+            return false;
+        }
+        let pane = current_pane_for_display(attachment);
+        let Some(state) = attachment.panes.get(&pane) else {
+            return false;
+        };
+        if state.ended.is_none() {
+            return false;
+        }
+        let top_row = state.model.borrow().top_row();
+        let does = ReturnPress {
+            modifiers: event.keystroke.modifiers,
+            is_held: event.is_held,
+            is_composing,
+            is_scrolled: view_top(state) != top_row,
+            ends_line: attachment.lines.is_open(pane),
+            was_seen,
+        }
+        .does();
+        match does {
+            Does::Nothing => {}
+            Does::EndLine => self.note_typed(ended::Typed::Return),
+            Does::ScrollBack => {
+                state.scrollback.borrow_mut().reset();
+                self.note_typed(ended::Typed::Return);
+            }
+            Does::Run => run_again(attachment, pane),
+        }
+        true
     }
 
     /// Sends what was typed for the current pane, whatever has been opened since.
@@ -1198,6 +1303,9 @@ impl Phase {
         {
             state.scrollback.borrow_mut().reset();
             send_pasted_text_for_model(writer, state.stream, &state.model.borrow(), text);
+        }
+        if text.is_some_and(|text| !text.is_empty()) {
+            self.note_typed(ended::Typed::Text);
         }
     }
 
@@ -1909,6 +2017,95 @@ fn next_tag(attachment: &Attachment) -> CallTag {
     tag
 }
 
+/// What can be done with an ended pane, or `None` if nothing can: with no server, or once the pane
+/// was closed.
+fn offer(attachment: &Attachment, state: &AttachedState) -> Option<Offer> {
+    let has_exited = matches!(state.ended, Some(steg_sdk::EndReason::ProgramExited { .. }));
+    if attachment.session_ended || !has_exited {
+        return None;
+    }
+    Some(match state.run {
+        None => Offer::TooOld,
+        Some(_) => state.refusal.unwrap_or(Offer::RunAgain),
+    })
+}
+
+/// Asks for the program of `pane` to be run again, naming the run whose ending is drawn, unless it
+/// has been asked already or something else is about to take the pane's place.
+fn run_again(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    let is_asked = attachment.starts.values().any(|(asked, _)| *asked == pane);
+    let is_leaving = attachment.undrawn_pane.is_some()
+        || attachment.asked_tab.is_some()
+        || !may_act_on_tabs(attachment);
+    let Some(state) = attachment.panes.get(&pane) else {
+        return;
+    };
+    let can_run = matches!(
+        offer(attachment, state),
+        Some(Offer::RunAgain | Offer::TryAgain)
+    );
+    let Some(run) = state.run.filter(|_| can_run && !is_asked && !is_leaving) else {
+        return;
+    };
+    let Some(mut params) = params_for_pane(attachment, pane) else {
+        return;
+    };
+    params.insert("run".to_owned(), Value::from(run));
+    let tag = send_call(attachment, "pane.start", params);
+    attachment.starts.insert(tag, (pane, run));
+}
+
+/// Whether what is drawn of `pane` is a run that has ended, and another has begun since it was
+/// attached to. An ended stream never resumes, so the pane is then attached to again.
+fn has_run_since(
+    reran: &HashMap<steg_sdk::PaneId, CallTag>,
+    pane: steg_sdk::PaneId,
+    state: &AttachedState,
+) -> bool {
+    state.ended.is_some() && reran.get(&pane).is_some_and(|reran| *reran > state.asked)
+}
+
+/// Notes from an event, before `records` takes it, that a pane's program has been run again. A
+/// running status says so only of a pane whose program had ended: a shell gives one for each
+/// command. It can come before the end of the run before it does, on that run's own stream.
+fn note_rerun(attachment: &mut Attachment, event: &steg_sdk::TreeEvent) {
+    match event {
+        steg_sdk::TreeEvent::PaneStatusChanged {
+            pane,
+            status: Some(steg_sdk::Status::Running),
+        } => {
+            let record = attachment.records.get(pane);
+            let is_drawn_ended = attachment
+                .panes
+                .get(pane)
+                .is_some_and(|state| state.ended.is_some());
+            if is_drawn_ended || record.is_none_or(|record| record.exit_code.is_some()) {
+                let tag = next_tag(attachment);
+                attachment.reran.insert(*pane, tag);
+            }
+        }
+        steg_sdk::TreeEvent::PaneClosed { id } => {
+            attachment.reran.remove(id);
+            attachment.lines.forget(*id);
+        }
+        steg_sdk::TreeEvent::SessionCreated { .. }
+        | steg_sdk::TreeEvent::SessionClosed { .. }
+        | steg_sdk::TreeEvent::SessionFocused { .. }
+        | steg_sdk::TreeEvent::TabCreated { .. }
+        | steg_sdk::TreeEvent::TabClosed { .. }
+        | steg_sdk::TreeEvent::TabFocused { .. }
+        | steg_sdk::TreeEvent::TabLayoutChanged { .. }
+        | steg_sdk::TreeEvent::PaneCreated { .. }
+        | steg_sdk::TreeEvent::PaneFocused { .. }
+        | steg_sdk::TreeEvent::PaneCwdChanged { .. }
+        | steg_sdk::TreeEvent::PaneTitleChanged { .. }
+        | steg_sdk::TreeEvent::PaneBell { .. }
+        | steg_sdk::TreeEvent::PaneExited { .. }
+        | steg_sdk::TreeEvent::PaneStatusChanged { .. }
+        | steg_sdk::TreeEvent::SettingChanged { .. } => {}
+    }
+}
+
 /// A call's parameters, starting with the pane it acts on. `None` once that pane is gone.
 fn params_for_pane(attachment: &Attachment, pane: steg_sdk::PaneId) -> Option<Map<String, Value>> {
     let target = attachment.panes.get(&pane)?.pane_target.clone();
@@ -2056,6 +2253,17 @@ fn send_attaches(attachment: &mut Attachment) {
         let tag = attachment.next_call_tag.get();
         attachment.next_call_tag.set(tag + 1);
         let pane_target = format!("{tab_target}.{pane_id}");
+        // One held already has ended. It stays drawn until the new one is here, but the server
+        // keeps one stream for a pane, so its own is let go of first.
+        if let Some(state) = attachment.panes.get(&pane_id)
+            && attachment.detaching.insert(state.stream)
+        {
+            let detach = attachment.next_call_tag.get();
+            attachment.next_call_tag.set(detach + 1);
+            attachment
+                .writer
+                .detach(detach, state.stream, pane_target.clone());
+        }
         attachment.writer.attach(tag, pane_target.clone());
         outstanding.insert(tag, (pane_id, pane_target));
     }
@@ -2382,17 +2590,19 @@ fn take_borders(
 
 /// Which of a fresh layout's own leaves `panes` has no entry for yet - the ones this
 /// reconciliation cycle must send a `pane.attach` for (task.md's own "attach a pane newly
-/// present"). Generic over `V`, the same window-less-testing reason every other pure
+/// present") - and which it holds only an ended run of ([`has_run_since`]). Generic over `V`, the same window-less-testing reason every other pure
 /// decision here is (`crates/app/CLAUDE.md`).
 fn decide_new_leaves_to_attach<V>(
     panes: &HashMap<steg_sdk::PaneId, V>,
     fresh_leaves: &[steg_sdk::PaneId],
+    has_run_since: impl Fn(steg_sdk::PaneId, &V) -> bool,
 ) -> Vec<steg_sdk::PaneId> {
-    fresh_leaves
-        .iter()
-        .copied()
-        .filter(|pane_id| !panes.contains_key(pane_id))
-        .collect()
+    let is_wanted = |pane_id: &steg_sdk::PaneId| {
+        panes
+            .get(pane_id)
+            .is_none_or(|state| has_run_since(*pane_id, state))
+    };
+    fresh_leaves.iter().copied().filter(is_wanted).collect()
 }
 
 /// Task 11's own two-fact removal rule, decided here and applied by the caller - never
@@ -3054,6 +3264,10 @@ impl AppWindow {
                     pointer_capture: PointerCapture::default(),
                     selection: Rc::default(),
                     layout_gone: false,
+                    run: pane_attachment.run,
+                    asked: 0,
+                    seen: Rc::default(),
+                    refusal: None,
                 },
             );
         }
@@ -3140,6 +3354,9 @@ impl AppWindow {
             find: None,
             find_call: None,
             closes: HashMap::new(),
+            lines: OpenLines::default(),
+            starts: HashMap::new(),
+            reran: HashMap::new(),
             spent_key: None,
             key_down: None,
             recent: Vec::new(),
@@ -3148,7 +3365,7 @@ impl AppWindow {
             content: Cell::new(content),
             reconciliation: Reconciliation::Idle,
             reconciliation_pending: false,
-            next_call_tag: Cell::new(0),
+            next_call_tag: Cell::new(1),
             consecutive_uncommitted_cycles: 0,
             unanswered_focus_request: None,
             granted_focus: None,
@@ -3335,11 +3552,62 @@ impl Phase {
         state.pointer_capture.clear();
         // `disarm`, never `stop`: `stop` would end the connection for every other pane.
         attachment.writer.disarm(stream);
+        let Some(pane_id) = pane_id else {
+            return;
+        };
         // Both facts are now true, so no further cycle is needed to remove it.
-        if state.layout_gone
-            && let Some(pane_id) = pane_id
-        {
+        if state.layout_gone {
             attachment.panes.remove(&pane_id);
+        } else if has_run_since(&attachment.reran, pane_id, state) {
+            self.read_again();
+        }
+    }
+
+    /// Starts a reconciliation cycle, or has one follow the one under way.
+    fn read_again(&mut self) {
+        if let Self::Attached(attachment) = self
+            && on_qualifying_event(
+                &attachment.reconciliation,
+                &mut attachment.reconciliation_pending,
+            )
+        {
+            self.begin_reconciliation_cycle();
+        }
+    }
+
+    /// The server's answer to a `pane.start`, if `tag` is one: whether to repaint. Nothing is said
+    /// of a pane that no longer shows the run it was asked about.
+    fn handle_start_reply(
+        &mut self,
+        tag: CallTag,
+        result: &Result<Value, steg_sdk::ApiError>,
+    ) -> Option<bool> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        let (pane, run) = attachment.starts.remove(&tag)?;
+        let Some(state) = attachment.panes.get_mut(&pane) else {
+            return Some(false);
+        };
+        if state.ended.is_none() || state.run != Some(run) {
+            return Some(false);
+        }
+        match ended::read_answer(result.as_ref().err().map(|error| error.code)) {
+            Answer::HasRun => {
+                // The event that says so comes before the answer, but this must not depend on it.
+                if !has_run_since(&attachment.reran, pane, state) {
+                    let reran = next_tag(attachment);
+                    attachment.reran.insert(pane, reran);
+                }
+                self.read_again();
+                Some(false)
+            }
+            Answer::Refused(refusal) => {
+                state.refusal = Some(refusal);
+                state.seen.start_over();
+                Some(true)
+            }
+            Answer::Gone => Some(false),
         }
     }
 
@@ -3395,6 +3663,7 @@ impl Phase {
         if let steg_sdk::TreeEvent::TabLayoutChanged { tab, layout } = event {
             return self.handle_layout_changed(*tab, layout);
         }
+        note_rerun(attachment, event);
         // Kept true for the panes of other sessions too, for when they are shown.
         let changed = caption::apply(&mut attachment.records, event);
         let mut repaint = changed.is_some_and(|pane| is_in_a_tab_shown(attachment, pane));
@@ -3490,6 +3759,9 @@ impl Phase {
     fn take_call_reply(&mut self, tag: CallTag, result: Result<Value, steg_sdk::ApiError>) -> bool {
         if self.handle_new_session_reply(tag, &result) {
             return false;
+        }
+        if let Some(repaint) = self.handle_start_reply(tag, &result) {
+            return repaint;
         }
         if let Some(is_asked) = self.handle_close_reply(tag, &result) {
             return is_asked;
@@ -3692,6 +3964,9 @@ impl Phase {
         if !is_shown {
             return;
         }
+        for typed in &hold.typed {
+            self.note_typed(typed.on_line());
+        }
         let Some(state) = self.current_pane() else {
             return;
         };
@@ -3873,7 +4148,11 @@ impl Phase {
             self.abandon_cycle(cycle);
             return false;
         };
-        let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh.layout.leaves());
+        let new_leaves = decide_new_leaves_to_attach(
+            &attachment.panes,
+            &fresh.layout.leaves(),
+            |pane, state| has_run_since(&attachment.reran, pane, state),
+        );
         if new_leaves.is_empty() {
             return self.finish_cycle(cycle, tabs, fresh, tag);
         }
@@ -4079,8 +4358,19 @@ impl Phase {
                     pointer_capture: PointerCapture::default(),
                     selection: Rc::default(),
                     layout_gone: false,
+                    run: attached.run,
+                    asked: tag,
+                    seen: Rc::default(),
+                    refusal: None,
                 },
             );
+            // The same pane, run again, under the field.
+            if let Some(find) = &mut attachment.find
+                && find.pane() == Some(pane_id)
+                && let Some(state) = attachment.panes.get(&pane_id)
+            {
+                find.screen_changed(find_view(state));
+            }
         }
 
         send_attaches(attachment);
@@ -4188,8 +4478,13 @@ impl Phase {
             }
         }
         attachment.layout = fresh.layout;
-        if attachment.panes.contains_key(&settled.current_pane) {
+        let was_current = current_pane_for_display(attachment);
+        if let Some(state) = attachment.panes.get(&settled.current_pane) {
             attachment.current_pane = settled.current_pane;
+            // Not by a click or a key here: a Return on its way was for the pane before.
+            if was_current != settled.current_pane {
+                state.seen.start_over();
+            }
         }
         // One whose panes have changed is no longer there to drag.
         attachment.drag = attachment
@@ -4476,6 +4771,8 @@ impl AppWindow {
     /// use for is still consumed: macOS would hand the same key to the input method, which could
     /// give it back as text once the palette has closed.
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let was_seen = self.phase.has_seen_offer(self.clock.now());
+        self.see_offers_afresh(cx);
         if self.phase.is_spent(&event.keystroke, event.is_held) {
             cx.stop_propagation();
             return;
@@ -4519,8 +4816,21 @@ impl AppWindow {
             cx.stop_propagation();
             return;
         }
+        let is_composing = self.ime.marked_range_utf16().is_some();
+        if self.phase.press_return(event, is_composing, was_seen) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.phase.type_key(keystroke) {
             cx.stop_propagation();
+        }
+    }
+
+    /// Something was typed. The offers are drawn again, as that is what they are counted from.
+    fn see_offers_afresh(&self, cx: &mut Context<Self>) {
+        if self.phase.see_offers_afresh() {
+            cx.notify();
         }
     }
 
@@ -5586,7 +5896,8 @@ impl EntityInputHandler for AppWindow {
         self.ime.marked_range_utf16()
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.see_offers_afresh(cx);
         self.ime.unmark();
     }
 
@@ -5599,6 +5910,7 @@ impl EntityInputHandler for AppWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.see_offers_afresh(cx);
         let bytes = self.ime.commit(text);
         if self.phase.type_text_in_overlay(text) {
             cx.notify();
@@ -5625,6 +5937,7 @@ impl EntityInputHandler for AppWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.see_offers_afresh(cx);
         self.ime.mark(new_text);
         cx.notify();
     }
@@ -5793,6 +6106,9 @@ impl Render for AppWindow {
                     .status_motion
                     .frame(&attachment.records, cx.reduce_motion());
                 let layout = drawn_layout(attachment);
+                let takes_keys = attachment.palette.is_none()
+                    && attachment.find.is_none()
+                    && attachment.hold.is_none();
                 for (pane_id, rect, state) in
                     panes_in_layout_order(&layout, content, &attachment.panes)
                 {
@@ -5936,8 +6252,16 @@ impl Render for AppWindow {
                         Rc::clone(&state.last_bounds),
                         Rc::clone(&state.cursor_fade),
                         state.ended.is_some(),
-                        end_to_say(attachment, state)
-                            .map(|reason| (describe_end(reason).into(), theme.text_muted())),
+                        end_to_say(attachment, state).map(|reason| {
+                            let offer = offer(attachment, state);
+                            terminal_element::EndWords {
+                                first: describe_end(reason).into(),
+                                second: offer.map(|offer| offer.words().into()),
+                                colour: theme.text_muted(),
+                                seen: Rc::clone(&state.seen),
+                                now: takes_keys.then(|| self.clock.now()),
+                            }
+                        }),
                         pane_focused,
                     );
                     // The strip is see-through, so the pane's own fill goes behind it. What is
@@ -7114,6 +7438,10 @@ mod force_release_every_pane_tests {
             pointer_capture: PointerCapture::default(),
             selection: Rc::default(),
             layout_gone: false,
+            run: Some(1),
+            asked: 0,
+            seen: Rc::default(),
+            refusal: None,
         }
     }
 
@@ -7861,9 +8189,10 @@ mod reconciliation_diff_tests {
     fn leaves_the_fresh_layout_names_but_panes_does_not_have_yet_are_the_ones_to_attach() {
         let panes: HashMap<PaneId, ()> = HashMap::from([(pane(1), ())]);
         let fresh_leaves = [pane(1), pane(2), pane(3)];
-        let new_leaves: HashSet<PaneId> = decide_new_leaves_to_attach(&panes, &fresh_leaves)
-            .into_iter()
-            .collect();
+        let new_leaves: HashSet<PaneId> =
+            decide_new_leaves_to_attach(&panes, &fresh_leaves, |_, ()| false)
+                .into_iter()
+                .collect();
         assert_eq!(new_leaves, HashSet::from([pane(2), pane(3)]));
     }
 
@@ -7872,7 +8201,7 @@ mod reconciliation_diff_tests {
         let panes: HashMap<PaneId, ()> = HashMap::from([(pane(1), ())]);
         let fresh_leaves = [pane(1)];
         assert_eq!(
-            decide_new_leaves_to_attach(&panes, &fresh_leaves),
+            decide_new_leaves_to_attach(&panes, &fresh_leaves, |_, ()| false),
             Vec::<PaneId>::new()
         );
     }
@@ -8268,6 +8597,10 @@ mod declare_sizes_for_layout_tests {
             pointer_capture: PointerCapture::default(),
             selection: Rc::default(),
             layout_gone: false,
+            run: Some(1),
+            asked: 0,
+            seen: Rc::default(),
+            refusal: None,
         }
     }
 
@@ -8552,6 +8885,10 @@ mod reconciliation_cycle_tests {
             pointer_capture: PointerCapture::default(),
             selection: Rc::default(),
             layout_gone: false,
+            run: Some(1),
+            asked: 0,
+            seen: Rc::default(),
+            refusal: None,
         }
     }
 
@@ -8676,7 +9013,7 @@ mod reconciliation_cycle_tests {
         );
 
         let fresh_leaves = fresh.layout.leaves();
-        let new_leaves = decide_new_leaves_to_attach(panes, &fresh_leaves);
+        let new_leaves = decide_new_leaves_to_attach(panes, &fresh_leaves, |_, _| false);
         let mut any_refused = false;
         for (offset, pane_id) in new_leaves.iter().enumerate() {
             let attach_tag: CallTag = 100 + offset as u64;
@@ -9634,6 +9971,7 @@ mod attachment_tests {
     use crate::actions::{PaneAction, SessionAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
     use crate::clock::{Clock, SystemClock};
+    use crate::ended::OpenLines;
     use crate::mouse;
     use crate::size::{self, GridSize};
     use crate::tabs;
@@ -9733,6 +10071,9 @@ mod attachment_tests {
             find: None,
             find_call: None,
             closes: HashMap::new(),
+            lines: OpenLines::default(),
+            starts: HashMap::new(),
+            reran: HashMap::new(),
             spent_key: None,
             key_down: None,
             recent: Vec::new(),

@@ -1,0 +1,23 @@
+# The new tab button's tooltip fades in over 120ms, half a second after the pointer comes onto it,
+# and out as the pointer leaves.
+recording = true
+interval_ms = 20
+program = ["sh", "-c", "printf '\\033[2 q$ '; exec sleep 1000"]
+
+[[step]]
+mouse = "move"
+x = 428.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 900
+
+[[step]]
+mouse = "move"
+x = 300.0
+y = 300.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 300

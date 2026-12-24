@@ -87,7 +87,7 @@ impl Fade {
 
 /// How far a change has come when `passed` of its time has. The design names no curve, which in
 /// CSS is `ease`: `cubic-bezier(0.25, 0.1, 0.25, 1)`.
-fn ease(passed: f32) -> f32 {
+pub(crate) fn ease(passed: f32) -> f32 {
     let curve = |first: f32, second: f32, at: f32| {
         let left = 1.0 - at;
         3.0 * left * left * at * first + 3.0 * left * at * at * second + at * at * at

@@ -15,15 +15,16 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase,
-    EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task, TitlebarOptions,
-    TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div,
-    prelude::*, px, size,
+    App, AsyncWindowContext, AvailableSpace, Bounds, ClickEvent, ClipboardItem, Context,
+    DispatchPhase, EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    KeyUpEvent, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _,
+    Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance,
+    WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use serde_json::{Map, Value};
 use steg_ui::atoms::icon::IconKind;
+use steg_ui::atoms::tooltip as tooltip_atom;
 use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
@@ -55,6 +56,7 @@ use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
 use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
+use crate::tooltip::{self, Moment, Places, Tooltips};
 use crate::traffic_lights;
 
 /// Everything this window holds once attached, per pane: the model a background thread
@@ -2915,6 +2917,11 @@ pub struct AppWindow {
     find_pointer: Pointer<find::Button>,
     /// Times find's rest between two passes over new output. A new one ends the one before.
     find_rest: Option<Task<()>>,
+    /// The tooltip of the button the pointer rests on, and where the buttons that have one are.
+    tooltips: Tooltips,
+    tooltip_places: Places,
+    /// Times the half second before a tooltip is shown. A new one ends the one before.
+    tooltip_wait: Option<Task<()>>,
     /// Whether the system's input method has yet to be told that what it was composing is
     /// dropped.
     composition_dropped: bool,
@@ -2938,6 +2945,14 @@ pub struct AppWindow {
     /// Looks for the end of a change to or from full screen. It ends by itself.
     full_screen_watch: Option<Task<()>>,
     _bounds_subscription: Subscription,
+}
+
+/// Now, as the fills' own fades count it.
+fn tooltip_moment(cx: &App) -> Moment {
+    Moment {
+        now: cx.background_executor().now(),
+        is_still: cx.reduce_motion(),
+    }
 }
 
 /// Carries out what the strip at the top asks for.
@@ -3006,6 +3021,9 @@ impl AppWindow {
             palette_pointer: Pointer::default(),
             find_pointer: Pointer::default(),
             find_rest: None,
+            tooltips: Tooltips::default(),
+            tooltip_places: Places::default(),
+            tooltip_wait: None,
             composition_dropped: false,
             palette_scrolled: None,
             status_motion: StatusMotion::new(Rc::clone(&clock)),
@@ -3037,6 +3055,87 @@ impl AppWindow {
         }));
     }
 
+    /// Lets `change` say what has happened to the tooltips, and times the half second it may have
+    /// begun. While the window is not the active one, or the palette covers it, there are none.
+    /// Returns whether they are now to be drawn differently.
+    fn change_tooltips(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Tooltips, &Places, Moment),
+    ) -> bool {
+        let before = self.tooltips;
+        let at = tooltip_moment(cx);
+        change(&mut self.tooltips, &self.tooltip_places, at);
+        if !window.is_window_active() || self.phase.palette().is_some() {
+            self.tooltips.end();
+        }
+        if self.tooltips.waiting() != before.waiting() {
+            self.tooltip_wait = self.tooltips.waiting().map(|_| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(tooltip_atom::DELAY).await;
+                    // The window may have closed.
+                    let _ = this.update(cx, |this, cx| {
+                        this.tooltips.waited(cx.background_executor().now());
+                        cx.notify();
+                    });
+                })
+            });
+        }
+        self.tooltips.looks_unlike(&before)
+    }
+
+    /// [`Self::change_tooltips`] for something that happens between two frames.
+    fn tell_tooltips(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Tooltips, &Places, Moment),
+    ) {
+        if self.change_tooltips(window, cx, change) {
+            cx.notify();
+        }
+    }
+
+    /// Draws the tooltips. It has to be the last thing drawn: only then is it known where every
+    /// button is in this frame, and nothing covers it.
+    fn draw_tooltips(theme: Rc<Theme>, cx: &Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        canvas(
+            move |_, window, cx| {
+                let shown = entity.update(cx, |this, cx| {
+                    // As GPUI's own hover does: what a key brings under the pointer is not what
+                    // the pointer was put on.
+                    let may_begin = !window.last_input_was_keyboard();
+                    this.change_tooltips(window, cx, |tooltips, places, at| {
+                        tooltips.drawn(places, may_begin, at);
+                    });
+                    let at = tooltip_moment(cx);
+                    if this.tooltips.is_fading(at) {
+                        window.request_animation_frame();
+                    }
+                    this.tooltips.shown(&this.tooltip_places, at)
+                });
+                let drawn = shown.into_iter().filter_map(|(button, bounds, opacity)| {
+                    let drawn = tooltip_atom::render(button.text(), opacity, &theme);
+                    let drawn = div().debug_selector(|| "tooltip".into()).child(drawn);
+                    let mut drawn = drawn.into_any_element();
+                    let size = drawn.layout_as_root(AvailableSpace::min_size(), window, cx);
+                    let origin = tooltip::place(bounds, size, window.viewport_size())?;
+                    drawn.prepaint_at(origin, window, cx);
+                    Some(drawn)
+                });
+                drawn.collect::<Vec<_>>()
+            },
+            |_, drawn, window, cx| {
+                for mut tooltip in drawn {
+                    tooltip.paint(window, cx);
+                }
+            },
+        )
+        .absolute()
+    }
+
     fn press_on_strip(&mut self, event: &MouseDownEvent, window: &mut Window) {
         if event.button == MouseButton::Left
             && let Some(action) = self.strip.press_on_bar(event.click_count)
@@ -3045,18 +3144,30 @@ impl AppWindow {
         }
     }
 
-    /// Hears every press, movement and release in the window before anything can stop it. It has
-    /// to be the first thing drawn.
-    fn hear_for_strip(cx: &Context<Self>) -> impl IntoElement {
+    /// Hears every press, movement, release and scroll in the window before anything can stop it,
+    /// for the strip and the tooltips. It has to be the first thing drawn.
+    fn hear_first(cx: &Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         canvas(
             |_, _, _| {},
             move |_, (), window, _| {
                 let (pressed, moved) = (entity.clone(), entity.clone());
-                let (left, released) = (entity.clone(), entity);
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                let (left, released) = (entity.clone(), entity.clone());
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        pressed.update(cx, |this, _| this.strip.press());
+                        pressed.update(cx, |this, cx| {
+                            this.strip.press();
+                            this.tell_tooltips(window, cx, |tooltips, places, _| {
+                                tooltips.pressed(event.position, places);
+                            });
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        entity.update(cx, |this, cx| {
+                            this.tell_tooltips(window, cx, |tooltips, _, _| tooltips.end());
+                        });
                     }
                 });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -3070,15 +3181,21 @@ impl AppWindow {
                             if let Some(action) = this.strip.movement(is_left_down) {
                                 (this.act_as_title_bar)(action, window);
                             }
+                            this.tell_tooltips(window, cx, |tooltips, places, at| {
+                                tooltips.pointer_moved(event.position, places, at);
+                            });
                         });
                     }
                 });
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         left.update(cx, |this, cx| {
                             if this.held_tabs.set_over(false) {
                                 cx.notify();
                             }
+                            this.tell_tooltips(window, cx, |tooltips, _, at| {
+                                tooltips.pointer_left_the_window(at);
+                            });
                         });
                     }
                 });
@@ -6055,17 +6172,26 @@ impl Render for AppWindow {
                 .find(|session| session.id == attachment.session_id),
             Phase::Connecting | Phase::Disconnected(_) => None,
         };
-        let theme = sessions::theme(self.appearance, open.map(|session| session.colour));
+        let theme = Rc::new(sessions::theme(
+            self.appearance,
+            open.map(|session| session.colour),
+        ));
         self.drawn_full_screen = window.is_fullscreen();
         let left = tabs::left_edge(self.drawn_full_screen);
         let strip = tabs::strip(cx.listener(|this: &mut Self, event, window, _| {
             this.press_on_strip(event, window);
         }));
-        let hearing = Self::hear_for_strip(cx);
+        let hearing = Self::hear_first(cx);
+        self.tooltip_places.clear();
+        let tooltips = Self::draw_tooltips(Rc::clone(&theme), cx);
         match &self.phase {
-            Phase::Connecting => placeholder(&theme, "connecting…", hearing).child(strip),
+            Phase::Connecting => placeholder(&theme, "connecting…", hearing)
+                .child(strip)
+                .child(tooltips),
             Phase::Disconnected(message) => {
-                placeholder(&theme, &format!("disconnected: {message}"), hearing).child(strip)
+                placeholder(&theme, &format!("disconnected: {message}"), hearing)
+                    .child(strip)
+                    .child(tooltips)
             }
             // R2/R3/R4 (this intent's own spec): one terminal element per attached pane,
             // at the rectangle `layout::pane_rectangles` computes for it, in `Layout::
@@ -6113,6 +6239,9 @@ impl Render for AppWindow {
                     .size_full()
                     .bg(theme.surface_ground())
                     .track_focus(&self.focus_handle)
+                    .capture_key_down(cx.listener(|this: &mut Self, _, window, cx| {
+                        this.tell_tooltips(window, cx, |tooltips, _, _| tooltips.end());
+                    }))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_key_up(cx.listener(Self::on_key_up))
                     .on_scroll(cx.listener(Self::on_scroll))
@@ -6173,7 +6302,7 @@ impl Render for AppWindow {
                             current_text: theme.surface_ground(),
                         });
                     let searching = find.map(|find| {
-                        let button = |button, name, kind| {
+                        let button = |button, name, kind, named| {
                             let clicked =
                                 cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                                     this.minding_composition(|this| {
@@ -6190,6 +6319,7 @@ impl Render for AppWindow {
                             caption::find_button(
                                 name,
                                 kind,
+                                self.tooltip_places.mark(named),
                                 self.find_pointer.state(button),
                                 &theme,
                                 clicked,
@@ -6200,8 +6330,18 @@ impl Render for AppWindow {
                             title.clone(),
                             find.typed().to_owned(),
                             find.count().map(Into::into),
-                            button(find::Button::Next, "next-match", IconKind::ChevronDown),
-                            button(find::Button::Close, "close-search", IconKind::Close),
+                            button(
+                                find::Button::Next,
+                                "next-match",
+                                IconKind::ChevronDown,
+                                tooltip::Button::NextMatch,
+                            ),
+                            button(
+                                find::Button::Close,
+                                "close-search",
+                                IconKind::Close,
+                                tooltip::Button::CloseSearch,
+                            ),
                             Rc::clone(&find.drawn),
                             rect.size.width,
                             &theme,
@@ -6223,6 +6363,7 @@ impl Render for AppWindow {
                                         kind,
                                         pane_id,
                                         self.caption_pointer,
+                                        &self.tooltip_places,
                                         |direction| {
                                             let tab = attachment.declared_tab_size.get();
                                             size::split_fits(
@@ -6371,6 +6512,7 @@ impl Render for AppWindow {
                     &mut self.held_tabs,
                     &attachment.records,
                     self.tab_pointer,
+                    &self.tooltip_places,
                     window.viewport_size().width,
                     left,
                     &self.tab_focus,
@@ -6467,7 +6609,7 @@ impl Render for AppWindow {
                 let moving = motion.is_moving();
                 self.status_motion
                     .drive(moving, cx, |this| &mut this.status_motion);
-                container
+                container.child(tooltips)
             }
         }
     }

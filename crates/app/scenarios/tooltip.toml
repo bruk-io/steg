@@ -1,0 +1,21 @@
+# Half a second after the pointer comes to rest on a button that is only an icon, its name and
+# shortcut are beside it: the palette's, at the end of the bar, and the pane's Split right.
+program = ["sh", "-c", "printf '\\033[2 q$ '; exec sleep 1000"]
+
+[[step]]
+mouse = "move"
+x = 879.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 700
+
+[[step]]
+mouse = "move"
+x = 826.0
+y = 55.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 700

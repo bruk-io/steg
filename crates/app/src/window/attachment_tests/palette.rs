@@ -17,12 +17,14 @@ use crate::pointer::Pointer;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
+use crate::tooltip::{Places, Tooltips};
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 mod closing;
 mod ended;
 mod find;
 mod strip;
+mod tooltip;
 
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
 /// (panes 3 and 4).
@@ -593,6 +595,9 @@ impl<'a> Shown<'a> {
                 palette_pointer: Pointer::default(),
                 find_pointer: Pointer::default(),
                 find_rest: None,
+                tooltips: Tooltips::default(),
+                tooltip_places: Places::default(),
+                tooltip_wait: None,
                 composition_dropped: false,
                 palette_scrolled: None,
                 status_motion: StatusMotion::new(Rc::clone(&clock)),

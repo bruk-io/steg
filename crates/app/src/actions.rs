@@ -180,6 +180,12 @@ impl Entry {
     }
 }
 
+/// The key bound to `action`, as the palette and the tooltips show it.
+pub(crate) fn shortcut_of(action: Action) -> Option<String> {
+    let entry = TABLE.iter().find(|entry| entry.action == action)?;
+    entry.shortcut()
+}
+
 /// The action `keystroke` is bound to, or `None` for a key that goes on to the program. The
 /// modifiers must match exactly: Cmd-Shift-V is not Cmd-V.
 pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {

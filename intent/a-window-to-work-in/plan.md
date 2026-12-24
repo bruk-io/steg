@@ -140,6 +140,19 @@ kind: plan
 - crates/app/scenarios/tooltip-fades.toml (new)
 - crates/app/scenarios/tabs-scroll.toml (new)
 - crates/app/scenarios/tabs-scroll-dark.toml (new)
+- crates/sdk/src/description/methods/session.rs
+- crates/sdk/src/description/methods/event.rs
+- crates/server/src/dispatch/session.rs
+- crates/server/src/runtime/events.rs
+- crates/ui/src/atoms/swatch.rs (new)
+- crates/ui/design/foundations.json
+- crates/ui/src/foundations/mod.rs
+- crates/ui/src/foundations/generated.rs
+- crates/app/scenarios/session-colour.toml (new)
+- crates/app/scenarios/session-colour-dark.toml (new)
+- crates/app/scenarios/session-wash.toml (new)
+- crates/app/scenarios/session-wash-dark.toml (new)
+- docs/spec/doc-8 - Spec-server-and-sessions.md
 - docs/spec/doc-10 - Spec-app.md
 
 Read, not changed:
@@ -151,7 +164,7 @@ Read, not changed:
 - crates/kernel/src/tab.rs (`Tab::current`, `Tab::neighbour`, already built)
 - crates/kernel/src/session.rs (`Session::current_tab`, already built)
 - crates/server/src/dispatch/pane.rs, tab.rs, event.rs (already built)
-- crates/server/src/runtime/events.rs, start.rs (`emit_focus_event`, already built, read for C-focus-event's own limit)
+- crates/server/src/runtime/start.rs (already built; `emit_focus_event` in runtime/events.rs is read for C-focus-event's own limit)
 - crates/ui/src/foundations/generated.rs (`PANE_GAP`, `PANE_CAPTION`, `surface_ground`/`surface_pane`/`surface_raised`, `TerminalTheme::bg`/`bg_inactive`, already built)
 - crates/app/src/model.rs (`Model`, already shaped per-attachment; no field changes needed)
 - crates/app/src/keys.rs (`key_to_bytes`, pure, unchanged throughout)
@@ -769,9 +782,53 @@ Proof: in `tabs.rs`, R55's sums and each case of R56. In `window.rs`, through th
 
 Stills of `tabs-scroll.toml` and `tabs-scroll-dark.toml`: twelve tabs, at rest, scrolled, and after a key chooses a tab out of view. `just check`, then the owner's app is rebuilt.
 
+### Step 42: Choose a session's colour, from the palette or the command line
+- delivers: R57, R58
+
+Needs nothing that is not on `main`.
+
+**Server and sdk.** `session.set` gains `colour`, a `Choice` of the five words, and the command line's `--colour` comes from that. `set` checks the label before it applies either. `session.changed` (id, label, colour) joins `TreeEvent` and the description's events. The runtime reads the session's label and colour before and after `session.set` and `session.unset`, under the lock it already holds, and sends the event only when one differs, to those watching that session or all of them.
+
+**The window.** `session.changed` counts in `qualifies_for_reconciliation` for any session, since a chip shows a name. The other places that match on every event gain an arm that does nothing.
+
+**The palette.** `Entry` for "Session: Set colour…", listed after "Session: Next". The step is a state beside `Asking`: the session it is for, what is typed, and whether it waits for an answer or was refused. While it waits, only Escape and a click outside do anything, so Return held or pressed twice sends one request. A refusal is worded by its code: the five words are always valid, so `BadRequest` means a server without the parameter, "needs a newer server"; anything else is "could not set it". `NoSuchTarget`, or the session's end, closes the palette. An answer that comes after the palette was closed or opened again changes nothing in it.
+
+**steg-ui.** The swatch (`Atoms.dc.html`, card 06), in the gallery; a chip with typing after it in the palette's input; a row that starts with a swatch, in the weight of a place.
+
+**The specs**, in the same pull request:
+
+- doc-2: the property rule in section 5 ("and in M2 `--colour`") says `--colour`, which only `set` accepts, since a session always has one; section 8 gives `session set` a row of its own with `--label` and `--colour`; "Later releases add" loses it.
+- doc-8 R38's list of events gains a session's label or colour changed.
+
+No decision record changes: decision-8 already has the five colours in M1.
+
+Proof:
+
+- **Server** (`crates/server/tests/dispatch/session.rs`, `events.rs`): each colour, read back by `session.show`; an unknown word; a refused label beside a good colour, with neither applied; the event at two clients, for a label, a colour and an unset label; none for a request that changes nothing.
+- **An old server refuses the new parameter:** a test in `crates/sdk/src/description/request.rs` that `session.set` with `colour`, checked against a description whose `session.set` lacks it, is `BadRequest`. A window test then gives that answer to a choice: the palette stays and says "needs a newer server".
+- **Command line:** `steg session set --colour pink`, and `--colour red` exiting with status 2.
+- **Palette and window:** the rows, the match, the words and Backspace in `palette.rs`; in `window.rs`, a choice by key and by click, two quick Returns sending one request, each refusal, Escape while waiting, the session ending during the step, no session open, no key reaching a pane, and the event redrawing the open session's colour and a chip's name.
+
+Stills of `session-colour.toml` and `session-colour-dark.toml`: the step, narrowed, nothing matching, and the window after a choice, with a `session.show` readback. `just check`, then the owner's app and server are rebuilt.
+
+### Step 43: The window's ground takes the session's colour
+- delivers: R59
+
+Needs Step 42, whose choice its stills show.
+
+**The values** (R59's table) go in `foundations.json` with the passage each came from, and `just generate-foundations` writes them out. `Theme` then gives the ground as a gradient from the session's colour, and the two see-through fills. The colour mixed in is the dark form in both appearances, so `sessions::theme` passes it as well. `gpui::linear_gradient` draws it; its angle and stops are checked against the mock's `135deg` in a window that is not square.
+
+**Each fill is painted once.** Today a pane's fill is painted by the pane, by the terminal over it and, for a pane that is not current, by its caption. See-through, they would add up. The pane keeps its fill and the other two paint none. The selected tab, the chips and the "New session" button take the same fills, as in the mock (`c.bg`, `c.raised`). The palette, tooltips and the find field stay opaque.
+
+**The opaque values stay for sums:** `TerminalTheme`'s `bg` and `bg_inactive` still give inverse text, the letter under the cursor and the cursor's shades.
+
+The empty window is violet; "connecting" and "disconnected" keep the plain ground.
+
+Proof: a unit test of the ground and fills for each colour, light and dark. A unit test of contrast at the very corner, for each colour, on the ground and on both fills: at least 7:1 for the terminal's default text, 4.3:1 for secondary text and **2.9:1 for muted text**. A unit test that the terminal and the caption paint no fill of their own. Stills of `session-wash.toml` and `session-wash-dark.toml`: two panes in each of the five colours, and one with the palette open. One still sampled in the middle of each pane matches the fill painted once. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40 and 41 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41 and 42 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -787,12 +844,12 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 23 makes a screen's message larger.** A live screen, unlike a page, is not trimmed to `PAGE_REPLY_BUDGET`. The worst case, every cell its own run with every field filled, reaches `MAX_PAYLOAD` at about 22,000 cells, not 26,000. Ordinary screens are far below either. Found while planning and not changed here.
 - **Steps 24 and 25 can leave the keyboard dead**, if a hold is never ended. It is the riskiest thing in the session steps. Every way a request can finish ends it, and each has a test.
 - **Watching every session means more events.** A busy program in a session nobody is looking at must cost this window no re-read and no repaint. Step 25 tests both.
-- **C-sessions** keeps four things out, among them a rename from the command line showing only at the next re-read.
+- **C-sessions** keeps four things out, among them a session moved from the command line showing only at the next re-read.
 - **Splitting has Step 24's gap too:** what is typed between Cmd-D and the new pane being drawn goes to the old pane. Found while planning and not changed here; the hold would cover it.
 - **Step 28 is the riskiest of the palette's:** an input path that does not ask whether it is open types into a shell unseen. The list in the step is every one found; a test covers each.
 - **A close can end more than the question named.** What starts between the reading and "Close anyway" is ended too when something else was named as running. R37 rules out only the case where nothing was.
 - **Step 28 changes every still that shows the bar**, by one button. Only the scenarios the change is about are run again.
-- **C-palette** keeps "open beside", waiting for a person, settings, session colour, renaming and find out, and has two sizes the owner has not confirmed.
+- **C-palette** keeps "open beside", waiting for a person, settings and renaming out, and has two sizes the owner has not confirmed.
 - **Step 35 is the riskiest of find's:** as with Step 28, one input path that does not ask types into a shell unseen, and here the pane under the field can change by itself. The field is asked about in the same functions as the palette, and each has a test.
 - **An owner's running server may be older than the app.** Find then says "needs a newer server" until that server is restarted, which ends what runs in it.
 - **`RowRef` relies on what the engine's reference holds** (a page, an x and a y), and an unchecked column would read out of bounds. Hence the refusal and its test. A new engine version must be checked against it.
@@ -803,6 +860,9 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 38 changes how a restarted program's first output reaches the worker.** A relay never released would leave the pane silent; the test that runs `true` fifty times would hang on it.
 - **Step 40 adds a listener for every press, scroll and key.** It only reads them. A test that each still reaches the pane while a tooltip shows covers it.
 - **Step 41 changes who gets every scroll in the window.** One wrongly dropped would make a pane feel stuck. Hence the tests of a new start and of the pause, over a pane as over the bar.
+- **Step 42 needs a new server.** One left running from before says "needs a newer server" until it is restarted, which ends what runs in it.
+- **Step 43 changes every still.** Only the scenarios it names are run again.
+- **Step 43's look is for the owner to judge (C-colour):** muted text near the top left, and bands. It can be undone alone.
 
 ## Proof
 
@@ -863,3 +923,6 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R54**: Step 40's tests in `window.rs` of each ending, of the fade out and of a click through a tooltip.
 - **R55**: Step 41's sums in `tabs.rs`, its tests in `window.rs` of a scroll and of the clicks, and the stills of `tabs-scroll.toml` and `tabs-scroll-dark.toml`.
 - **R56**: Step 41's tests of each case in `tabs.rs` and `window.rs`, those of a scroll that crosses between bar and pane included.
+- **R57**: Step 42's server, sdk and command-line tests, and its window test of the event.
+- **R58**: Step 42's tests in `palette.rs` and `window.rs`, and the stills of `session-colour.toml` and `session-colour-dark.toml`.
+- **R59**: Step 43's tests of the values, of contrast and of a fill painted once, and the stills of `session-wash.toml` and `session-wash-dark.toml`.

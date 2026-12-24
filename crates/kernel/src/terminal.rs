@@ -1263,14 +1263,15 @@ impl Terminal {
         let options = FormatterOptions::new()
             .with_format(Format::Plain)
             .with_unwrap(false)
-            .with_trim(true);
+            .with_trim(false);
         // Not `format_alloc`, which fails when there is nothing to write.
         let mut written = Vec::new();
         Formatter::new(&self.engine, options)
             .and_then(|mut formatter| formatter.format_to(&mut written))
             .map_err(Error::Engine)?;
         let written = String::from_utf8_lossy(&written);
-        // The engine leaves out the blank rows at the end, and trims only the space character.
+        // The engine leaves out the blank rows at the end. Its own trimming is off, since it
+        // takes a space for blank even with a combining mark on it, and drops the mark.
         let total = self.engine.total_rows().map_err(Error::Engine)?;
         let mut text = String::with_capacity(written.len() + total);
         let mut lines = written.split('\n');
@@ -6879,6 +6880,8 @@ mod tests {
             "\x1b[31mred\x1b[0m\x1b[44m  \x1b[K\x1b[0m\r\n",
             "eleven col \u{6f22}\u{5b57}\r\n", // a wide character that does not fit the edge
             "e\u{301}\u{302} \u{1f469}\u{200d}\u{1f680}\r\n",
+            "a \u{301}b\r\n", // a mark on a space, between text
+            "c \u{301}\r\n",  // and at the end of a row
             "\x1b]8;;https://example.com\x07link\x1b]8;;\x07\r\n",
             "\r\n\r\nlast\r\n\r\n", // blank rows between, and at the end
         );
@@ -6890,6 +6893,7 @@ mod tests {
             text.starts_with("\n\nplain\na row that w\nraps over th\ne edge\n"),
             "{text:?}"
         );
+        assert!(text.contains("\na \u{301}b\nc \u{301}\n"), "{text:?}");
         assert!(text.ends_with("link\n\n\nlast\n\n"), "{text:?}");
     }
 

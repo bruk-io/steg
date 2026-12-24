@@ -268,6 +268,8 @@ impl Scrollback {
         self.alternate_screen = alternate_screen;
         if alternate_screen {
             self.anchor = Anchor::Live;
+            // It may have been empty only because this screen was already up.
+            self.last_empty = None;
             return;
         }
         if self.epoch.is_some_and(|epoch| epoch != top_row.epoch) {
@@ -572,8 +574,8 @@ impl Scrollback {
     ///   ("the page ending just above `top_row`"), with no special case.
     ///
     /// The seam and further-back branches each size their own request with
-    /// [`request_size`] and never ask at or beyond `oldest_row`; the backward branch also
-    /// skips a request identical to [`Scrollback::last_empty`].
+    /// [`request_size`] and never ask at or beyond `oldest_row`, and both skip a request
+    /// identical to [`Scrollback::last_empty`].
     pub(crate) fn fetch_decision(
         &self,
         top_row: RowId,
@@ -607,13 +609,13 @@ impl Scrollback {
             if seam_frontier < top_row.offset && view_end > seam_frontier {
                 let count = bounded_u16(top_row.offset - seam_frontier, size);
                 if count > 0 {
-                    return Some((
-                        RowId {
-                            epoch: newest.epoch,
-                            offset: seam_frontier,
-                        },
-                        count,
-                    ));
+                    let first = RowId {
+                        epoch: newest.epoch,
+                        offset: seam_frontier,
+                    };
+                    // Nothing else is asked for either: an empty answer to that would replace
+                    // the one remembered, and the two would take turns without end.
+                    return (Some(first) != self.last_empty).then_some((first, count));
                 }
             }
         }

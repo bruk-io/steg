@@ -584,6 +584,7 @@ impl<'a> Shown<'a> {
                 divider_pointer: Pointer::default(),
                 palette_pointer: Pointer::default(),
                 find_pointer: Pointer::default(),
+                find_rest: None,
                 composition_dropped: false,
                 palette_scrolled: None,
                 status_motion: StatusMotion::new(Rc::clone(&clock)),

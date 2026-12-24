@@ -494,6 +494,109 @@ fn a_place_pushed_out_of_the_scrollback_is_searched_for_again_from_the_view() {
     assert_eq!((&method[..], &params["offset"]), ("pane.find", &json!(905)));
 }
 
+/// Output in pane 1, whose live screen is then rows `top` to `top + 4` and which keeps the rows
+/// from `oldest`.
+fn output(oldest: u64, top: u64) -> ScreenUpdate {
+    let mut screen = screen(top, (top..top + 5).map(line).collect(), None);
+    screen.oldest_row.offset = oldest;
+    ScreenUpdate::Full { screen, seq: 2 }
+}
+
+/// By output that adds a match, overwrites the current one, prunes it, prunes all of them, and
+/// changes nothing. The view is scrolled back, and it is at the bottom.
+#[test]
+fn searching_what_was_printed_since_moves_no_view() {
+    let cases: [(&str, u64, u64, &[u64], &str); 5] = [
+        ("adds one", 0, 110, &[112, 103, 102], "3 of 4"),
+        ("overwrites", 0, 100, &[102], "2 of 2"),
+        ("prunes", 103, 110, &[103], "1 of 1"),
+        ("prunes all", 105, 110, &[112], "1 of 1"),
+        ("changes nothing", 0, 100, &[103, 102], "3 of 3"),
+    ];
+    for is_scrolled in [false, true] {
+        for (name, oldest, top, since, says) in cases {
+            let (mut phase, mut server) = window();
+            phase.open_find();
+            type_in(&mut phase, "row");
+            answer_search(&mut phase, &mut server, &[103, 102, 20], &[]);
+            if is_scrolled {
+                phase.scroll(&wheel(OVER_PANE_1, 3.0, TouchPhase::Moved));
+            }
+            assert!(phase.handle_update(7, output(oldest, top)), "{name}");
+            let views = |phase: &mut Phase| (drawn_top(phase, 1), scrolled_to(phase));
+            let before = views(&mut phase);
+            phase.change_find(find::Find::end_rest);
+            answer_next(&mut server, &mut phase, "pane.find", matches_on(since));
+            if name == "prunes all" {
+                answer_next(&mut server, &mut phase, "pane.find", matches_on(&[]));
+            }
+            assert_eq!(count(&phase), says, "{name}");
+            assert_eq!(views(&mut phase), before, "{name}");
+            assert_eq!(reached(&mut phase, &mut server), [], "{name}");
+        }
+    }
+}
+
+/// By the window's own timer, in a pane that prints all the while.
+#[gpui::test]
+fn a_busy_pane_is_asked_once_at_a_time_and_100_ms_after_the_last_answer(cx: &mut TestAppContext) {
+    let mut shown = Shown::of(window(), cx);
+    shown.press("cmd-f", false);
+    shown.press("a", false);
+    let print = |shown: &mut Shown| {
+        shown.with(|window, _, cx| {
+            let update = output(0, 110);
+            window.handle_client_event(ClientEvent::Update { stream: 7, update }, cx);
+        });
+    };
+    let sent = |shown: &mut Shown| {
+        let server = &mut shown.server;
+        shown
+            .window
+            .update(shown.cx, |window, _| finds_sent(&mut window.phase, server))
+    };
+    let answer = |shown: &mut Shown| {
+        let event = shown.server.answered("pane.find", matches_on(&[]));
+        shown.with(|window, _, cx| {
+            window.handle_client_event(event, cx);
+        });
+    };
+    let pass = |shown: &mut Shown, millis| {
+        shown
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(millis));
+        shown.cx.run_until_parked();
+    };
+    // The search has two parts, with no rest between them.
+    for _ in 0..2 {
+        assert_eq!(sent(&mut shown), 1);
+        answer(&mut shown);
+    }
+    for _ in 0..3 {
+        print(&mut shown);
+        pass(&mut shown, 99);
+        print(&mut shown);
+        assert_eq!(sent(&mut shown), 0, "it rests");
+        pass(&mut shown, 1);
+        assert_eq!(sent(&mut shown), 1);
+        // However long the answer takes.
+        print(&mut shown);
+        pass(&mut shown, 500);
+        assert_eq!(sent(&mut shown), 0, "one is out");
+        answer(&mut shown);
+    }
+    // What came during the last one is asked about too, and then there is nothing more.
+    pass(&mut shown, 100);
+    assert_eq!(sent(&mut shown), 1);
+    answer(&mut shown);
+    pass(&mut shown, 500);
+    assert_eq!(sent(&mut shown), 0);
+    // Printed after a rest, it is asked about at once.
+    print(&mut shown);
+    assert_eq!(sent(&mut shown), 1);
+}
+
 /// It would take the keys of whoever is typing in the field.
 #[test]
 fn a_close_refused_while_it_is_open_asks_nothing() {

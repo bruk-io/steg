@@ -1248,6 +1248,13 @@ impl Phase {
         }
     }
 
+    fn find_mut(&mut self) -> Option<&mut Find> {
+        match self {
+            Self::Attached(attachment) => attachment.find.as_mut(),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
     /// Opens the find field, or empties it if it is open: from here on everything typed is the
     /// field's, whatever the server has yet to answer. Nothing happens with no pane there or on
     /// its way, or once the connection is lost.
@@ -1669,6 +1676,10 @@ impl Phase {
 /// what ends it.
 const SCROLL_GAP: Duration = Duration::from_millis(150);
 
+/// How long find leaves a pane alone between two passes over its new output (`a-window-to-work-in`
+/// plan, Step 36).
+const FIND_REST: Duration = Duration::from_millis(100);
+
 /// The session a re-read reads: the one asked for, else the one shown.
 fn wanted_session(attachment: &Attachment) -> steg_sdk::SessionId {
     attachment.asked_session.unwrap_or(attachment.session_id)
@@ -1741,6 +1752,7 @@ fn find_view(state: &AttachedState) -> find::View {
             offset: top.offset + u64::from(drawn_rows(state).saturating_sub(1)),
             ..top
         },
+        live_top: model.top_row(),
         is_full_screen: model.alternate_screen(),
     }
 }
@@ -2681,6 +2693,8 @@ pub struct AppWindow {
     palette_pointer: Pointer<palette::Choice>,
     /// The same for the buttons beside the find field.
     find_pointer: Pointer<find::Button>,
+    /// Times find's rest between two passes over new output. A new one ends the one before.
+    find_rest: Option<Task<()>>,
     /// Whether the system's input method has yet to be told that what it was composing is
     /// dropped.
     composition_dropped: bool,
@@ -2751,6 +2765,7 @@ impl AppWindow {
             divider_pointer: Pointer::default(),
             palette_pointer: Pointer::default(),
             find_pointer: Pointer::default(),
+            find_rest: None,
             composition_dropped: false,
             palette_scrolled: None,
             status_motion: StatusMotion::new(Rc::clone(&clock)),
@@ -3078,8 +3093,24 @@ impl AppWindow {
         self.minding_composition(|this| {
             let stop = this.apply_client_event(event, cx);
             this.phase.follow_find();
+            this.time_find_rest(cx);
             stop
         })
+    }
+
+    /// Times a rest of find's that has just begun, after which it asks for what was printed
+    /// meanwhile. One begins only with an answer from the server.
+    fn time_find_rest(&mut self, cx: &Context<Self>) {
+        if !self.phase.find_mut().is_some_and(Find::takes_rest) {
+            return;
+        }
+        self.find_rest = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FIND_REST).await;
+            // The window may have closed.
+            let _ = this.update(cx, |this, _| {
+                this.phase.change_find(Find::end_rest);
+            });
+        }));
     }
 
     /// Does `act`, and drops text being composed if what is typed now goes somewhere else.
@@ -4246,7 +4277,7 @@ impl AppWindow {
             return Some(None);
         };
         let is_done = attachment.find_call.is_none()
-            && find.next_question().is_none()
+            && find.is_up_to_date()
             && self.scrollback_request_in_flight() == Some(false);
         is_done.then(|| {
             let count = find.count().unwrap_or_default();
@@ -9657,6 +9688,12 @@ mod attachment_tests {
 
         /// Answers the oldest call to `method` read so far, and lets the window act on it.
         fn answer(&mut self, phase: &mut Phase, method: &str, response: Response) {
+            let event = self.answered(method, response);
+            Self::take(phase, event);
+        }
+
+        /// Answers the oldest call to `method` read so far. Returns what the window hears of it.
+        fn answered(&mut self, method: &str, response: Response) -> ClientEvent {
             let index = self
                 .unanswered
                 .iter()
@@ -9667,13 +9704,16 @@ mod attachment_tests {
                 .write_all(&Connection::reply(id, response))
                 .expect("write the answer");
             let deadline = Instant::now() + Duration::from_secs(2);
-            let event = loop {
+            loop {
                 if let Ok(event) = self.events.try_recv() {
-                    break event;
+                    return event;
                 }
                 assert!(Instant::now() < deadline, "the answer never arrived");
                 std::thread::yield_now();
-            };
+            }
+        }
+
+        fn take(phase: &mut Phase, event: ClientEvent) {
             match event {
                 ClientEvent::CallReply { tag, result } => {
                     phase.handle_call_reply(tag, result);

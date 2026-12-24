@@ -84,6 +84,8 @@ pub(crate) struct View {
     pub(crate) oldest: RowId,
     /// The row at the bottom of what is drawn.
     pub(crate) bottom: RowId,
+    /// The top of the live screen, whatever is drawn. Rows from here on can still change.
+    pub(crate) live_top: RowId,
     /// Whether a full-screen program is up, which has no scrollback to search.
     pub(crate) is_full_screen: bool,
 }
@@ -110,11 +112,35 @@ enum Stage {
     FullScreen,
 }
 
+/// A second look at the rows that may have changed since they were last searched, and at those
+/// printed since. What it finds replaces what was found there before, all at once.
+struct Pass {
+    /// The oldest row looked at.
+    from: RowId,
+    /// Where to go on from, once some have been read.
+    next: Option<FindPosition>,
+    /// Newest first.
+    found: Vec<FindMatch>,
+    is_cut_newer: bool,
+}
+
+/// The time left alone after a search or a pass before the next pass, so that a busy program is
+/// not read without pause. The window keeps the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    Over,
+    /// The window has not been told.
+    Begun,
+    Timed,
+}
+
 /// The open field, and the search for what is typed in it.
 pub(crate) struct Find {
     typed: String,
     /// The pane it is in: `None` while the one it is for is on its way.
     pane: Option<PaneId>,
+    /// What was last heard of that pane.
+    view: Option<View>,
     /// The row at the bottom of the view as the field took the pane. Every search starts there.
     place: Option<RowId>,
     is_full_screen: bool,
@@ -122,9 +148,21 @@ pub(crate) struct Find {
     /// The matches at or above the place, and those below it, both newest first.
     above: Vec<FindMatch>,
     below: Vec<FindMatch>,
-    /// Whether some on either side were left out.
-    is_cut: bool,
+    /// Whether some were left out that are older, or newer, than all of those kept.
+    is_cut_older: bool,
+    is_cut_newer: bool,
     current: Option<FindMatch>,
+    /// Whether this text has already moved the view to a match. Only a person moves it again.
+    has_gone_to_match: bool,
+    /// Whether output has already pushed out a place this text was being searched from.
+    has_lost_place: bool,
+    /// The top of the live screen as it was last searched, or the oldest row that has been its top
+    /// since.
+    searched_top: Option<RowId>,
+    /// Whether the screen has changed since it was last searched.
+    has_changed: bool,
+    pass: Option<Pass>,
+    rest: Rest,
     /// The call this search waits on. One sent for an earlier search is not it.
     awaited: Option<CallTag>,
     /// Where the text was last drawn.
@@ -136,13 +174,21 @@ impl Find {
         Self {
             typed: String::new(),
             pane: None,
+            view: None,
             place: None,
             is_full_screen: false,
             stage: Stage::Above(None),
             above: Vec::new(),
             below: Vec::new(),
-            is_cut: false,
+            is_cut_older: false,
+            is_cut_newer: false,
             current: None,
+            has_gone_to_match: false,
+            has_lost_place: false,
+            searched_top: None,
+            has_changed: false,
+            pass: None,
+            rest: Rest::Over,
             awaited: None,
             drawn: Rc::default(),
         }
@@ -184,13 +230,34 @@ impl Find {
         self.start();
     }
 
-    /// Forgets what was found, and starts from the place again.
+    /// Starts a search that is new to the person: it goes to the match it chooses.
     fn start(&mut self) {
+        self.has_gone_to_match = false;
+        self.has_lost_place = false;
+        self.search();
+    }
+
+    /// Forgets what was found, and searches from the place, or from the bottom of the view if that
+    /// is gone.
+    fn search(&mut self) {
         self.above.clear();
         self.below.clear();
-        self.is_cut = false;
+        self.is_cut_older = false;
+        self.is_cut_newer = false;
         self.current = None;
         self.awaited = None;
+        self.pass = None;
+        self.has_changed = false;
+        self.searched_top = self.view.map(|view| view.live_top);
+        if !self.is_full_screen
+            && let Some(view) = self.view
+        {
+            self.place = Some(
+                self.place
+                    .filter(|&place| view.keeps(place))
+                    .unwrap_or(view.bottom),
+            );
+        }
         self.stage = if self.is_full_screen {
             Stage::FullScreen
         } else {
@@ -201,6 +268,7 @@ impl Find {
     /// The field is in no pane: the one it is for is on its way.
     pub(crate) fn leave(&mut self) {
         if self.pane.take().is_some() {
+            self.view = None;
             self.place = None;
             self.is_full_screen = false;
             self.start();
@@ -209,19 +277,23 @@ impl Find {
 
     /// The field is in `pane`, which it searches afresh if it was in another.
     pub(crate) fn enter(&mut self, pane: PaneId, view: View) {
+        self.view = Some(view);
         if self.pane == Some(pane) {
             return;
         }
         self.pane = Some(pane);
         self.is_full_screen = view.is_full_screen;
-        self.place = (!view.is_full_screen).then_some(view.bottom);
+        self.place = None;
         self.start();
     }
 
-    /// Takes a change to the pane's screen. A place that is gone is replaced by the bottom of
-    /// `view`: a search under way starts again from there, and one that has ended keeps what it
-    /// found that is still there.
+    /// Takes a change to the pane's screen. After a change of width everything is searched again.
+    /// Otherwise what was found and is still kept stays, and what may have changed is due a pass.
+    /// A place pushed out while the rows above it are read is replaced by the bottom of `view`.
+    /// That happens once: under a program that prints faster than the search it would never end,
+    /// so from then on the rows below are read, which are all there are.
     pub(crate) fn screen_changed(&mut self, view: View) {
+        self.view = Some(view);
         if view.is_full_screen {
             if !self.is_full_screen {
                 self.is_full_screen = true;
@@ -235,33 +307,101 @@ impl Find {
             .place
             .is_some_and(|place| place.epoch == view.oldest.epoch);
         let is_place_kept = self.place.is_some_and(|place| view.keeps(place));
-        if !is_place_kept {
-            self.place = Some(view.bottom);
-        }
+        self.has_changed = true;
+        self.searched_top = Some(
+            self.searched_top
+                .map_or(view.live_top, |top| top.min(view.live_top)),
+        );
         match self.stage {
-            Stage::FullScreen | Stage::PlaceGone => self.start(),
-            Stage::Above(_) | Stage::Below(_) if !is_place_kept => self.start(),
-            Stage::Read if !is_same_epoch => self.start(),
-            Stage::Above(_) | Stage::Below(_) | Stage::Read | Stage::Failed | Stage::TooOld => {
+            Stage::FullScreen => self.start(),
+            Stage::Above(_) | Stage::Below(_) | Stage::Read | Stage::PlaceGone
+                if !is_same_epoch =>
+            {
+                self.start();
+            }
+            Stage::Above(_) | Stage::PlaceGone if !is_place_kept => {
+                let place = self.place;
+                self.search();
+                if self.has_lost_place {
+                    self.place = place;
+                    self.stage = Stage::Below(None);
+                }
+                self.has_lost_place = true;
+            }
+            Stage::PlaceGone => self.search(),
+            // Every row still kept is below a place that is gone.
+            Stage::Above(_) | Stage::Below(_) => self.drop_all_but(view),
+            Stage::Read | Stage::Failed | Stage::TooOld => {
+                if !is_place_kept {
+                    self.place = Some(view.bottom);
+                }
                 self.drop_all_but(view);
             }
         }
     }
 
-    /// Drops the matches no longer kept. The oldest left takes the place of a current one that
-    /// was; with none left of some, they are looked for again.
+    /// Drops the matches no longer kept. With none left of some, they are looked for again.
     fn drop_all_but(&mut self, view: View) {
-        let had_some = !self.above.is_empty() || !self.below.is_empty();
+        let count = self.above.len() + self.below.len();
         let is_kept = |found: &FindMatch| view.keeps(found.start.row);
         self.above.retain(is_kept);
         self.below.retain(is_kept);
-        if self.current.is_some_and(|current| !is_kept(&current)) {
-            self.current = self.above.last().or(self.below.last()).copied();
+        if let Some(pass) = &mut self.pass {
+            pass.found.retain(is_kept);
         }
-        let has_none = self.above.is_empty() && self.below.is_empty();
-        if had_some && has_none && self.stage == Stage::Read {
-            self.start();
+        let left = self.above.len() + self.below.len();
+        if left == count {
+            return;
         }
+        // Those left out were older still.
+        self.is_cut_older = false;
+        self.settle_current();
+        if left == 0 && self.stage == Stage::Read {
+            self.search_quietly();
+        }
+    }
+
+    /// Searches everything again without moving the view.
+    fn search_quietly(&mut self) {
+        self.has_gone_to_match = true;
+        self.has_lost_place = false;
+        self.search();
+    }
+
+    /// Keeps the current match if it is still among those found. If not, the nearest above takes
+    /// its place, else the nearest below.
+    fn settle_current(&mut self) {
+        let Some(current) = self.current else {
+            return;
+        };
+        let nearest = self
+            .newest_first()
+            .find(|found| found.start <= current.start)
+            .or(self.newest_first().last());
+        self.current = nearest;
+    }
+
+    /// Whether what was found is of the screen as it was last heard of.
+    pub(crate) fn is_up_to_date(&self) -> bool {
+        self.typed.is_empty()
+            || match self.stage {
+                Stage::Read => !self.has_changed && self.pass.is_none(),
+                Stage::Failed | Stage::TooOld | Stage::FullScreen => true,
+                Stage::Above(_) | Stage::Below(_) | Stage::PlaceGone => false,
+            }
+    }
+
+    /// Whether a rest has begun that the caller is to time, and end with [`Self::end_rest`].
+    pub(crate) fn takes_rest(&mut self) -> bool {
+        let has_begun = self.rest == Rest::Begun;
+        if has_begun {
+            self.rest = Rest::Timed;
+        }
+        has_begun
+    }
+
+    pub(crate) fn end_rest(&mut self) {
+        self.rest = Rest::Over;
     }
 
     pub(crate) fn has_failed(&self) -> bool {
@@ -276,7 +416,12 @@ impl Find {
         let before = match self.stage {
             Stage::Above(None) => Some(after(self.place?)),
             Stage::Above(next) | Stage::Below(next) => next,
-            Stage::Read | Stage::PlaceGone | Stage::Failed | Stage::TooOld | Stage::FullScreen => {
+            Stage::Read => match &self.pass {
+                Some(pass) => pass.next,
+                None if self.has_changed && self.rest == Rest::Over => None,
+                None => return None,
+            },
+            Stage::PlaceGone | Stage::Failed | Stage::TooOld | Stage::FullScreen => {
                 return None;
             }
         };
@@ -288,6 +433,29 @@ impl Find {
 
     pub(crate) fn asked(&mut self, tag: CallTag) {
         self.awaited = Some(tag);
+        if self.stage == Stage::Read && self.pass.is_none() {
+            self.begin_pass();
+        }
+    }
+
+    fn begin_pass(&mut self) {
+        let (Some(view), Some(top)) = (self.view, self.searched_top) else {
+            return;
+        };
+        // A match can begin above the screen and run on into it. Each row it covers has at least
+        // one of its characters.
+        let rows_above = self.typed.chars().count().saturating_sub(1);
+        self.pass = Some(Pass {
+            from: RowId {
+                offset: top.offset.saturating_sub(rows_above as u64),
+                ..top
+            },
+            next: None,
+            found: Vec::new(),
+            is_cut_newer: false,
+        });
+        self.searched_top = Some(view.live_top);
+        self.has_changed = false;
     }
 
     /// Takes the answer to the call `tag`, unless it was sent for something typed before. Returns
@@ -300,7 +468,7 @@ impl Find {
         answer: Result<Found, Option<ErrorCode>>,
     ) -> Option<FindMatch> {
         self.awaited.take_if(|awaited| *awaited == tag)?;
-        let before = self.current;
+        let was_searching = self.stage != Stage::Read;
         match answer {
             Err(Some(ErrorCode::BadRequest)) => self.stage = Stage::TooOld,
             Err(_) => self.stage = Stage::Failed,
@@ -308,32 +476,52 @@ impl Find {
                 self.start();
                 self.stage = Stage::FullScreen;
             }
-            Ok(Found::Gone) => {
-                let is_place_gone = self.stage == Stage::Above(None);
-                self.start();
-                if is_place_gone {
-                    self.stage = Stage::PlaceGone;
+            Ok(Found::Gone) => self.read_to_the_end(),
+            // The width has changed, and the update that says so is on its way.
+            Ok(Found::Matches { matches, next }) if self.is_of_another_epoch(&matches, next) => {
+                self.search();
+                self.stage = Stage::PlaceGone;
+            }
+            Ok(Found::Matches { mut matches, next }) => {
+                // The update that pushed some out can come before the answer that has them.
+                matches.retain(|found| self.view.is_none_or(|view| view.keeps(found.start.row)));
+                match self.stage {
+                    Stage::Above(_) => self.read_above(matches, next),
+                    Stage::Below(_) => self.read_below(&matches, next),
+                    Stage::Read => self.read_pass(&matches, next),
+                    Stage::PlaceGone | Stage::Failed | Stage::TooOld | Stage::FullScreen => {}
                 }
             }
-            Ok(Found::Matches { matches, next }) => match self.stage {
-                Stage::Above(_) => self.read_above(matches, next),
-                Stage::Below(_) => self.read_below(&matches, next),
-                Stage::Read
-                | Stage::PlaceGone
-                | Stage::Failed
-                | Stage::TooOld
-                | Stage::FullScreen => {}
-            },
         }
-        // One dropped while the rows below were read has another in its place, not to go to.
-        self.current.filter(|_| before.is_none())
+        if self.has_gone_to_match || self.stage == Stage::Read && !was_searching {
+            return None;
+        }
+        self.has_gone_to_match = self.current.is_some();
+        self.current
+    }
+
+    fn is_of_another_epoch(&self, matches: &[FindMatch], next: Option<FindPosition>) -> bool {
+        let mut positions = matches.iter().map(|found| found.start).chain(next);
+        positions.any(|at| Some(at.row.epoch) != self.place.map(|place| place.epoch))
+    }
+
+    /// Output has pushed out the rows still to be read, so there is nothing older. Starting again
+    /// would never end under a program that prints without pause.
+    fn read_to_the_end(&mut self) {
+        match self.stage {
+            Stage::Above(None) => self.stage = Stage::PlaceGone,
+            Stage::Above(Some(_)) => self.read_above(Vec::new(), None),
+            Stage::Below(_) => self.read_below(&[], None),
+            Stage::Read => self.read_pass(&[], None),
+            Stage::PlaceGone | Stage::Failed | Stage::TooOld | Stage::FullScreen => {}
+        }
     }
 
     fn read_above(&mut self, matches: Vec<FindMatch>, next: Option<FindPosition>) {
         self.above.extend(matches);
         let is_full = self.above.len() > MAX_MATCHES;
         self.above.truncate(MAX_MATCHES);
-        self.is_cut |= is_full;
+        self.is_cut_older |= is_full;
         self.stage = match next {
             Some(next) if !is_full => Stage::Above(Some(next)),
             Some(_) | None => Stage::Below(None),
@@ -349,19 +537,61 @@ impl Find {
             .iter()
             .take_while(|found| found.start >= after(place));
         self.below.extend(below);
-        let too_many = self.below.len().saturating_sub(MAX_MATCHES);
-        let dropped = self.below.drain(..too_many);
-        self.is_cut |= dropped.len() > 0;
-        // Stepped to, and now too far from the place: the farthest kept is the nearest to it.
-        if dropped.into_iter().any(|found| self.current == Some(found)) {
-            self.current = self.below.first().copied();
-        }
+        self.is_cut_newer |= keep_oldest(&mut self.below, 0);
+        // One stepped to can be too far from the place now.
+        self.settle_current();
         self.stage = match next {
             Some(next) if next > after(place) => Stage::Below(Some(next)),
             Some(_) | None => Stage::Read,
         };
         if self.stage == Stage::Read {
             self.current = self.current.or(self.below.last().copied());
+            self.rest = Rest::Begun;
+        }
+    }
+
+    fn read_pass(&mut self, matches: &[FindMatch], next: Option<FindPosition>) {
+        let (Some(place), Some(mut pass)) = (self.place, self.pass.take()) else {
+            return;
+        };
+        let from = FindPosition {
+            row: pass.from,
+            column: 0,
+        };
+        let since = matches.iter().take_while(|found| found.start >= from);
+        pass.found.extend(since);
+        let above = count_above(&pass.found, place);
+        pass.is_cut_newer |= keep_oldest(&mut pass.found, above);
+        pass.next = next.filter(|next| *next > from && above <= MAX_MATCHES);
+        if pass.next.is_some() {
+            self.pass = Some(pass);
+        } else {
+            self.finish_pass(pass, from, place);
+        }
+    }
+
+    /// Puts what a pass found in place of what was found in the same rows.
+    fn finish_pass(&mut self, pass: Pass, from: FindPosition, place: RowId) {
+        self.rest = Rest::Begun;
+        let mut all = pass.found;
+        // Past the newest kept there are some that were left out, so any further on are too.
+        if self.is_cut_newer
+            && let Some(newest) = self.newest_first().next()
+        {
+            all.retain(|found| found.start <= newest.start);
+        }
+        all.extend(self.newest_first().filter(|found| found.start < from));
+        let above = count_above(&all, place);
+        self.is_cut_newer |= pass.is_cut_newer | keep_oldest(&mut all, above);
+        self.above = all.split_off(all.len() - above);
+        self.below = all;
+        self.is_cut_older |= above > MAX_MATCHES;
+        self.above.truncate(MAX_MATCHES);
+        self.settle_current();
+        let nearest = self.above.first().or(self.below.last());
+        self.current = self.current.or(nearest.copied());
+        if self.current.is_none() && self.is_cut_newer {
+            self.search_quietly();
         }
     }
 
@@ -408,7 +638,11 @@ impl Find {
                 match place {
                     // From the top.
                     Some(place) => {
-                        let more = if self.is_cut { "+" } else { "" };
+                        let more = if self.is_cut_older || self.is_cut_newer {
+                            "+"
+                        } else {
+                            ""
+                        };
                         format!("{} of {count}{more}", count - place)
                     }
                     None => "no matches".to_owned(),
@@ -433,6 +667,19 @@ pub(crate) struct Question<'a> {
     pub(crate) text: &'a str,
     /// Search only what begins before this. `None` starts at the newest row.
     pub(crate) before: Option<FindPosition>,
+}
+
+/// How many of `found`, newest first, are at or above `place`.
+fn count_above(found: &[FindMatch], place: RowId) -> usize {
+    found.len() - found.partition_point(|found| found.start >= after(place))
+}
+
+/// Leaves out the newest of `found`, newest first, so that at most [`MAX_MATCHES`] are left
+/// besides the oldest `above`. Returns whether there were any to leave out.
+fn keep_oldest(found: &mut Vec<FindMatch>, above: usize) -> bool {
+    let too_many = found.len().saturating_sub(above + MAX_MATCHES);
+    found.drain(..too_many);
+    too_many > 0
 }
 
 /// The position just after the row `place`.
@@ -488,6 +735,7 @@ mod tests {
         View {
             oldest: row(oldest),
             bottom: row(bottom),
+            live_top: row(bottom.saturating_sub(4)),
             is_full_screen: false,
         }
     }
@@ -740,6 +988,7 @@ mod tests {
         let narrower = View {
             oldest: new(0),
             bottom: new(70),
+            live_top: new(66),
             is_full_screen: false,
         };
         for mut find in [searching(), read_whole(&[90], &[]), read_whole(&[], &[])] {
@@ -763,11 +1012,277 @@ mod tests {
         );
         find.screen_changed(view(300, 400));
         assert_eq!(ask(&mut find, 2), Some(at(401)));
-        // Further on the place may still be there: the same search again.
-        find.answered(2, Ok(part([], Some(350))));
-        ask(&mut find, 3);
-        find.answered(3, Ok(Found::Gone));
-        assert_eq!(ask(&mut find, 4), Some(at(401)));
+    }
+
+    #[test]
+    fn rows_pushed_out_before_they_are_read_end_the_search_and_keep_a_step() {
+        let mut find = searching();
+        read(&mut find, part([90, 80], Some(70)));
+        assert_eq!(find.step(false), Some(found(80)));
+        find.screen_changed(view(75, 100));
+        assert_eq!(read(&mut find, Found::Gone), None);
+        assert_eq!(ask(&mut find, 1), None, "the rows below, from the newest");
+        assert_eq!(find.answered(1, Ok(part([300], Some(250)))), None);
+        assert_eq!(read(&mut find, Found::Gone), None);
+        assert_eq!(count(&find), "1 of 3");
+        assert_eq!(current(&find), Some(80));
+    }
+
+    #[test]
+    fn a_search_ends_though_every_place_it_starts_from_is_pushed_out() {
+        // Told by the server before the update, and by the update before the server.
+        for is_refused in [true, false] {
+            let mut find = searching();
+            for oldest in [300, 600] {
+                ask(&mut find, 1);
+                if is_refused {
+                    find.answered(1, Ok(Found::Gone));
+                }
+                find.screen_changed(view(oldest, oldest + 10));
+            }
+            assert_eq!(ask(&mut find, 2), None);
+            find.answered(2, Ok(part([900], Some(850))));
+            find.screen_changed(view(800, 810));
+            assert_eq!(ask(&mut find, 3), Some(at(850)), "it goes on");
+            assert_eq!(find.answered(3, Ok(part([820], None))), Some(found(820)));
+            assert_eq!(count(&find), "1 of 2");
+        }
+    }
+
+    /// The screen has changed, and the rest is over.
+    fn printed(find: &mut Find, view: View) {
+        find.screen_changed(view);
+        find.end_rest();
+    }
+
+    #[test]
+    fn output_that_adds_a_match_changes_only_the_count() {
+        let mut find = read_whole(&[90, 40], &[]);
+        assert!(find.is_up_to_date());
+        printed(&mut find, view(0, 200));
+        assert!(!find.is_up_to_date());
+        assert_eq!(ask(&mut find, 1), None, "from the newest row");
+        assert_eq!(find.answered(1, Ok(part([180, 150], Some(140)))), None);
+        assert_eq!(count(&find), "2 of 2", "together, once all are read");
+        assert_eq!(ask(&mut find, 1), Some(at(140)));
+        // It ends at the top of the screen as first searched, row 96.
+        assert_eq!(find.answered(1, Ok(part([98, 90], Some(85)))), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(90), "2 of 5".to_owned())
+        );
+        assert_eq!(find.next_question(), None);
+        assert!(find.is_up_to_date());
+        // The next one begins at the top of the screen as this one found it.
+        printed(&mut find, view(0, 210));
+        assert_eq!(read(&mut find, part([199, 196], Some(196))), None);
+        assert_eq!(find.next_question(), None);
+        assert_eq!(count(&find), "2 of 7");
+    }
+
+    #[test]
+    fn the_first_match_to_be_printed_is_counted_and_not_gone_to() {
+        let mut find = read_whole(&[], &[]);
+        printed(&mut find, view(0, 200));
+        assert_eq!(count(&find), "no matches");
+        assert_eq!(read(&mut find, part([180, 150], None)), None);
+        assert_eq!(count(&find), "1 of 2");
+        assert_eq!(find.step(true), Some(found(180)));
+    }
+
+    #[test]
+    fn a_current_match_overwritten_gives_way_to_the_nearest_above_else_below() {
+        let mut find = read_whole(&[99, 97, 40], &[]);
+        printed(&mut find, view(0, 100));
+        assert_eq!(read(&mut find, part([98, 97], None)), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(98), "3 of 3".to_owned())
+        );
+        printed(&mut find, view(0, 100));
+        assert_eq!(read(&mut find, part([100], None)), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(40), "1 of 2".to_owned())
+        );
+
+        let mut find = read_whole(&[97], &[]);
+        printed(&mut find, view(0, 100));
+        assert_eq!(read(&mut find, part([99, 98], None)), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(98), "1 of 2".to_owned())
+        );
+        printed(&mut find, view(0, 100));
+        assert_eq!(read(&mut find, part([], None)), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (None, "no matches".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_match_that_runs_on_into_the_screen_is_looked_at_again() {
+        let mut find = Find::new();
+        find.enter(PaneId::from_raw(1), view(0, 100));
+        find.insert("abc");
+        read(&mut find, part([95, 94, 93], None));
+        read(&mut find, part([], None));
+        printed(&mut find, view(0, 100));
+        // Three characters reach over two rows more.
+        read(&mut find, part([], None));
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(93), "1 of 1".to_owned())
+        );
+    }
+
+    #[test]
+    fn output_that_prunes_every_match_looks_again_without_a_move() {
+        let mut find = read_whole(&[90, 40], &[]);
+        printed(&mut find, view(200, 300));
+        assert_eq!(ask(&mut find, 1), Some(at(301)));
+        assert_eq!(find.answered(1, Ok(part([250], None))), None);
+        assert_eq!(read(&mut find, part([], None)), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(250), "1 of 1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_pass_that_changes_nothing_leaves_everything() {
+        let mut find = read_whole(&[99, 40], &[150]);
+        find.step(false);
+        printed(&mut find, view(0, 100));
+        assert_eq!(read(&mut find, part([150, 99], Some(90))), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(40), "1 of 3".to_owned())
+        );
+        assert_eq!(find.next_question(), None);
+    }
+
+    #[test]
+    fn a_pass_overtaken_by_the_output_ends_with_what_is_kept() {
+        let mut find = read_whole(&[90], &[]);
+        printed(&mut find, view(0, 5000));
+        read(&mut find, part([4999], Some(4000)));
+        find.screen_changed(view(4500, 14_500));
+        // The one match had gone, so this is a search of everything, and quiet.
+        assert_eq!(count(&find), "searching");
+        let mut find = read_whole(&[90], &[]);
+        printed(&mut find, view(0, 5000));
+        read(&mut find, part([4999], Some(4000)));
+        assert_eq!(read(&mut find, Found::Gone), None);
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(90), "1 of 2".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_match_pushed_out_before_its_answer_comes_or_before_its_pass_ends_is_not_kept() {
+        let mut find = searching();
+        ask(&mut find, 1);
+        find.screen_changed(view(50, 100));
+        find.answered(1, Ok(part([90, 40], None)));
+        read(&mut find, part([], None));
+        assert_eq!(count(&find), "1 of 1");
+        printed(&mut find, view(50, 300));
+        read(&mut find, part([200, 97], Some(97)));
+        ask(&mut find, 1);
+        find.screen_changed(view(98, 300));
+        // The one it had is gone, so all is read again.
+        assert_eq!(count(&find), "searching");
+
+        let mut find = read_whole(&[100, 97], &[]);
+        printed(&mut find, view(0, 300));
+        read(&mut find, part([200, 100, 98], Some(97)));
+        ask(&mut find, 1);
+        find.screen_changed(view(99, 300));
+        find.answered(1, Ok(part([97], None)));
+        assert_eq!(count(&find), "1 of 2");
+    }
+
+    #[test]
+    fn a_busy_pane_has_one_request_out_and_a_rest_after_each_pass() {
+        let mut find = read_whole(&[90], &[]);
+        find.screen_changed(view(0, 110));
+        assert_eq!(find.next_question(), None, "after a search too");
+        assert!(find.takes_rest());
+        assert!(!find.takes_rest(), "timed once");
+        find.end_rest();
+        for _ in 0..3 {
+            ask(&mut find, 1);
+            find.screen_changed(view(0, 120));
+            assert_eq!(find.next_question(), None);
+            find.answered(1, Ok(part([], None)));
+            find.screen_changed(view(0, 130));
+            assert_eq!(find.next_question(), None);
+            assert!(find.takes_rest());
+            assert_eq!(find.next_question(), None);
+            find.end_rest();
+        }
+        // With nothing printed since, nothing is asked.
+        read(&mut find, part([], None));
+        find.end_rest();
+        assert_eq!(find.next_question(), None);
+    }
+
+    #[test]
+    fn another_letter_ends_a_pass_under_way() {
+        let mut find = read_whole(&[90], &[]);
+        printed(&mut find, view(0, 200));
+        ask(&mut find, 1);
+        find.insert("b");
+        assert_eq!(find.answered(1, Ok(part([180], None))), None);
+        assert_eq!(ask(&mut find, 2), Some(at(101)));
+        assert_eq!(find.answered(2, Ok(part([80], None))), Some(found(80)));
+    }
+
+    #[test]
+    fn passes_keep_the_nearest_thousand_on_each_side() {
+        let mut find = read_whole(&[90], &[]);
+        printed(&mut find, view(0, 3000));
+        read(&mut find, part((2001..=3000).rev(), Some(2001)));
+        read(&mut find, part((1001..=2000).rev(), None));
+        assert_eq!(count(&find), "1 of 1001+");
+        assert_eq!(find.step(false), Some(found(2000)));
+        // Any newer are further off than those left out.
+        printed(&mut find, view(0, 3010));
+        read(&mut find, part((2990..=3010).rev(), None));
+        assert_eq!(
+            (current(&find), count(&find)),
+            (Some(2000), "1001 of 1001+".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_answer_from_after_a_change_of_width_waits_for_the_update_that_says_so() {
+        let mut find = searching();
+        read(&mut find, part([], None));
+        ask(&mut find, 1);
+        let newer = FindPosition {
+            row: RowId {
+                epoch: EPOCH + 1,
+                offset: 5,
+            },
+            column: 0,
+        };
+        let matches = vec![FindMatch {
+            start: newer,
+            end: newer,
+        }];
+        let answer = Found::Matches {
+            matches,
+            next: None,
+        };
+        assert_eq!(find.answered(1, Ok(answer)), None);
+        assert_eq!(
+            (find.next_question(), count(&find)),
+            (None, "searching".to_owned())
+        );
     }
 
     #[test]

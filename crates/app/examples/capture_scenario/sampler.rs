@@ -933,6 +933,9 @@ fn wait_for_find(
     let deadline = Instant::now() + TAB_CONFIRM_BOUND;
     let wanted = Some(expected.map(|shown| (shown.typed.clone(), shown.count.clone())));
     loop {
+        // Find rests between two passes over new output, on the window's own timer.
+        drawing.clock.advance(MODEL_POLL_INTERVAL);
+        drawing.cx.advance_clock(MODEL_POLL_INTERVAL);
         drawing.cx.run_until_parked();
         let find = drawing
             .typed_window

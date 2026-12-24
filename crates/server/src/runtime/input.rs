@@ -549,6 +549,9 @@ mod tests {
             }),
             wide: Wide::Narrow,
             link: true,
+            fg_ansi: Some(15),
+            bg_ansi: Some(15),
+            underline_ansi: Some(15),
         }
     }
 

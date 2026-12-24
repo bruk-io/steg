@@ -860,8 +860,8 @@ impl Terminal {
     /// Returns [`Error::Engine`] if the engine could not report its state.
     pub fn screen(&mut self) -> Result<Screen, Error> {
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
-        let palette = snapshot.colors().map_err(Error::Engine)?.palette;
-        let rows = all_rows(&snapshot, &palette)?;
+        let palettes = Palettes::of(&self.engine)?;
+        let rows = all_rows(&snapshot, &palettes)?;
         let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         let size = self.current_size()?;
         // `snapshot`'s own last use was `read_cursor` above, so its borrow
@@ -947,7 +947,7 @@ impl Terminal {
 
         let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
         let dirty = snapshot.dirty().map_err(Error::Engine)?;
-        let palette = snapshot.colors().map_err(Error::Engine)?.palette;
+        let palettes = Palettes::of(&self.engine)?;
         let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         // `snapshot` is used again below (`dirty_rows`/`all_rows`, in
         // whichever arm of the match on `dirty` runs), so its borrow of
@@ -984,11 +984,11 @@ impl Terminal {
                     Some(Outcome::Delta(Vec::new()))
                 }
                 Dirty::Clean => None,
-                Dirty::Partial => Some(Outcome::Delta(dirty_rows(&snapshot, &palette)?)),
-                Dirty::Full => Some(Outcome::Full(all_rows(&snapshot, &palette)?)),
+                Dirty::Partial => Some(Outcome::Delta(dirty_rows(&snapshot, &palettes)?)),
+                Dirty::Full => Some(Outcome::Full(all_rows(&snapshot, &palettes)?)),
             }
         } else {
-            Some(Outcome::Full(all_rows(&snapshot, &palette)?))
+            Some(Outcome::Full(all_rows(&snapshot, &palettes)?))
         };
 
         // Every path that is about to report anything (both `Delta` arms
@@ -1199,7 +1199,7 @@ impl Terminal {
         let end = start.saturating_add(usize::from(max_rows)).min(total);
 
         let cols = self.cols()?;
-        let palette = self.engine.color_palette().map_err(Error::Engine)?.0;
+        let palettes = Palettes::of(&self.engine)?;
 
         let mut rows = Vec::with_capacity(end - start);
         for position in start..end {
@@ -1207,7 +1207,7 @@ impl Terminal {
                 epoch: self.epoch,
                 offset: self.rows_scrolled_off + position as u64,
             };
-            let row = self.build_page_row(position as u32, cols, &palette)?;
+            let row = self.build_page_row(position as u32, cols, &palettes)?;
             rows.push((id, row));
         }
         Ok(Page { rows })
@@ -1218,7 +1218,7 @@ impl Terminal {
     /// render-state path [`Terminal::screen`] uses (that path only ever
     /// visits the viewport, plus whatever overscan is requested - never
     /// an arbitrary absolute row).
-    fn build_page_row(&self, y: u32, cols: u16, palette: &[EngineRgb; 256]) -> Result<Row, Error> {
+    fn build_page_row(&self, y: u32, cols: u16, palettes: &Palettes) -> Result<Row, Error> {
         let mut runs: Row = Vec::new();
         let mut blanks = Vec::new();
         for x in 0..cols {
@@ -1237,7 +1237,7 @@ impl Terminal {
 
             let style = grid_ref.style().map_err(Error::Engine)?;
             let has_hyperlink = raw.has_hyperlink().map_err(Error::Engine)?;
-            let resolved = resolved_cell_style(style, wide, has_hyperlink, palette);
+            let resolved = resolved_cell_style(style, wide, has_hyperlink, palettes);
             let text = graphemes_at(&grid_ref)?;
             push_cell(&mut runs, &mut blanks, &text, resolved);
         }
@@ -1660,14 +1660,14 @@ fn top_row_of(engine: &Engine, epoch: u64, rows_scrolled_off: u64) -> Result<Row
 /// Shared by [`Terminal::screen`] and [`Terminal::changes_since`]'s
 /// [`ScreenUpdate::Full`] arm, so a whole-screen read means the same thing from
 /// either caller.
-fn all_rows(snapshot: &Snapshot<'_>, palette: &[EngineRgb; 256]) -> Result<Vec<Row>, Error> {
+fn all_rows(snapshot: &Snapshot<'_>, palettes: &Palettes) -> Result<Vec<Row>, Error> {
     let mut row_iterator = RowIterator::new().map_err(Error::Engine)?;
     let mut row_iteration = row_iterator.update(snapshot).map_err(Error::Engine)?;
     let mut cell_iterator = CellIterator::new().map_err(Error::Engine)?;
 
     let mut rows = Vec::new();
     while let Some(row) = row_iteration.next() {
-        rows.push(build_row(row, &mut cell_iterator, palette)?);
+        rows.push(build_row(row, &mut cell_iterator, palettes)?);
     }
     Ok(rows)
 }
@@ -1679,17 +1679,14 @@ fn all_rows(snapshot: &Snapshot<'_>, palette: &[EngineRgb; 256]) -> Result<Vec<R
 /// the snapshot's own [`Dirty`] is `Full` or `Clean` (`next_dirty` would
 /// return every row, or none, respectively - the caller already branches
 /// on `Dirty` to pick the cheaper read).
-fn dirty_rows(
-    snapshot: &Snapshot<'_>,
-    palette: &[EngineRgb; 256],
-) -> Result<Vec<(u16, Row)>, Error> {
+fn dirty_rows(snapshot: &Snapshot<'_>, palettes: &Palettes) -> Result<Vec<(u16, Row)>, Error> {
     let mut row_iterator = RowIterator::new().map_err(Error::Engine)?;
     let mut row_iteration = row_iterator.update(snapshot).map_err(Error::Engine)?;
     let mut cell_iterator = CellIterator::new().map_err(Error::Engine)?;
 
     let mut rows = Vec::new();
     while let Some((y, row)) = row_iteration.next_dirty() {
-        rows.push((y, build_row(row, &mut cell_iterator, palette)?));
+        rows.push((y, build_row(row, &mut cell_iterator, palettes)?));
     }
     Ok(rows)
 }
@@ -1700,7 +1697,7 @@ fn dirty_rows(
 fn build_row(
     row: &RowIteration<'_>,
     cells: &mut CellIterator,
-    palette: &[EngineRgb; 256],
+    palettes: &Palettes,
 ) -> Result<Row, Error> {
     let mut iteration = cells.update(row).map_err(Error::Engine)?;
     let mut runs: Row = Vec::new();
@@ -1717,7 +1714,7 @@ fn build_row(
 
         let style = cell.style().map_err(Error::Engine)?;
         let has_hyperlink = raw.has_hyperlink().map_err(Error::Engine)?;
-        let resolved = resolved_cell_style(style, wide, has_hyperlink, palette);
+        let resolved = resolved_cell_style(style, wide, has_hyperlink, palettes);
         let mut text = String::new();
         cell.graphemes_utf8(&mut text).map_err(Error::Engine)?;
         push_cell(&mut runs, &mut blanks, &text, resolved);
@@ -1767,6 +1764,22 @@ fn finish_row(mut runs: Row, blanks: Vec<CellStyle>) -> Row {
     runs
 }
 
+/// The engine's 256 colours as they are now, and as they were before any
+/// program changed one with OSC 4.
+struct Palettes {
+    current: [EngineRgb; 256],
+    default: [EngineRgb; 256],
+}
+
+impl Palettes {
+    fn of(engine: &Engine) -> Result<Self, Error> {
+        Ok(Self {
+            current: engine.color_palette().map_err(Error::Engine)?.0,
+            default: engine.default_color_palette().map_err(Error::Engine)?.0,
+        })
+    }
+}
+
 /// Resolves one cell's drawable style from its raw style and flags.
 ///
 /// Shared by [`build_row`] (the render-state path) and
@@ -1782,11 +1795,11 @@ fn resolved_cell_style(
     style: EngineStyle,
     wide: Wide,
     has_hyperlink: bool,
-    palette: &[EngineRgb; 256],
+    palettes: &Palettes,
 ) -> CellStyle {
     CellStyle {
-        fg: resolve_style_color(style.fg_color, palette),
-        bg: resolve_style_color(style.bg_color, palette),
+        fg: resolve_style_color(style.fg_color, palettes),
+        bg: resolve_style_color(style.bg_color, palettes),
         bold: style.bold,
         italic: style.italic,
         faint: style.faint,
@@ -1796,21 +1809,40 @@ fn resolved_cell_style(
         strikethrough: style.strikethrough,
         overline: style.overline,
         underline: underline_from(style.underline),
-        underline_colour: resolve_style_color(style.underline_color, palette),
+        underline_colour: resolve_style_color(style.underline_color, palettes),
         wide,
         link: has_hyperlink,
+        fg_ansi: ansi_number(style.fg_color, palettes),
+        bg_ansi: ansi_number(style.bg_color, palettes),
+        underline_ansi: ansi_number(style.underline_color, palettes),
     }
 }
 
 /// Resolves a style colour (possibly a palette index) to the RGB value a
 /// client draws, the same resolution the engine already does for a cell's
 /// foreground and background (decision-2 section 3).
-fn resolve_style_color(color: StyleColor, palette: &[EngineRgb; 256]) -> Option<Rgb> {
+fn resolve_style_color(color: StyleColor, palettes: &Palettes) -> Option<Rgb> {
     match color {
         StyleColor::None => None,
         StyleColor::Rgb(rgb) => Some(rgb_from(rgb)),
-        StyleColor::Palette(index) => palette.get(usize::from(index.0)).copied().map(rgb_from),
+        StyleColor::Palette(index) => palettes
+            .current
+            .get(usize::from(index.0))
+            .copied()
+            .map(rgb_from),
     }
+}
+
+/// Which of the sixteen terminal colours a style colour is, for a client
+/// that draws those in its own values. `None` once the program has changed
+/// that colour (OSC 4): its own value is then the one to draw.
+fn ansi_number(color: StyleColor, palettes: &Palettes) -> Option<u8> {
+    let StyleColor::Palette(index) = color else {
+        return None;
+    };
+    let entry = usize::from(index.0);
+    let unchanged = palettes.current.get(entry) == palettes.default.get(entry);
+    (entry < 16 && unchanged).then_some(index.0)
 }
 
 /// Reads one cell's grapheme cluster through the point-lookup API
@@ -2936,6 +2968,126 @@ mod tests {
             for (reader, rows) in rows_both_ways("hi") {
                 assert_eq!(texts(&rows[1]), [""], "{reader}");
             }
+        }
+    }
+
+    /// Which of the sixteen colours a cell's colour is, sent beside its RGB.
+    mod colour_numbers {
+        use steg_sdk::{CellStyle, Rgb, Row, ScreenUpdate};
+
+        use super::{Terminal, expect_delta, expect_full};
+
+        /// The live screen's first row, and the same line read from history
+        /// after it has scrolled off.
+        fn rows_both_ways(input: &str) -> [(&'static str, Row); 2] {
+            let mut term = Terminal::new(10, 2, 100).unwrap();
+            let first = term.top_row().unwrap();
+            term.write(input.as_bytes());
+            let live = term.screen().unwrap().rows.remove(0);
+            term.write(b"\x1b[0m\r\n\r\n\r\n");
+            assert_ne!(term.top_row().unwrap(), first, "the line is in history");
+            let (_, history) = term.page(first, 1).unwrap().rows.remove(0);
+            [("live", live), ("history", history)]
+        }
+
+        fn numbers(style: &CellStyle) -> [Option<u8>; 3] {
+            [style.fg_ansi, style.bg_ansi, style.underline_ansi]
+        }
+
+        #[test]
+        fn a_colour_chosen_by_number_carries_it_beside_its_rgb() {
+            for (number, fg, bg) in [(0, 30, 40), (7, 37, 47), (8, 90, 100), (15, 97, 107)] {
+                let input = format!("\x1b[4;{fg};{bg};58;5;{number}mx");
+                for (reader, row) in rows_both_ways(&input) {
+                    let style = &row[0].style;
+                    assert_eq!(numbers(style), [Some(number); 3], "{reader} {number}");
+                    assert!(style.fg.is_some(), "{reader} {number}");
+                    assert_eq!(style.bg, style.fg, "{reader} {number}");
+                    assert_eq!(style.underline_colour, style.fg, "{reader} {number}");
+                }
+            }
+        }
+
+        #[test]
+        fn any_other_colour_is_sent_by_value_only() {
+            let own = Some(Rgb { r: 1, g: 2, b: 3 });
+            let cube_blue = Some(Rgb { r: 0, g: 0, b: 95 });
+            let grey = Some(Rgb {
+                r: 238,
+                g: 238,
+                b: 238,
+            });
+            for (colour, expected) in [("2;1;2;3", own), ("5;17", cube_blue), ("5;255", grey)] {
+                let input = format!("\x1b[4;38;{colour};48;{colour};58;{colour}mx");
+                for (reader, row) in rows_both_ways(&input) {
+                    let style = &row[0].style;
+                    assert_eq!(numbers(style), [None; 3], "{reader} {colour}");
+                    assert_eq!(style.fg, expected, "{reader} {colour}");
+                    assert_eq!(style.bg, expected, "{reader} {colour}");
+                    assert_eq!(style.underline_colour, expected, "{reader} {colour}");
+                }
+            }
+            for (reader, row) in rows_both_ways("\x1b[38;5;16mx") {
+                assert_eq!(
+                    row[0].style.fg_ansi, None,
+                    "{reader}: the first above fifteen"
+                );
+            }
+        }
+
+        #[test]
+        fn the_default_colours_have_no_number() {
+            for (reader, row) in rows_both_ways("x") {
+                assert_eq!(numbers(&row[0].style), [None; 3], "{reader}");
+            }
+        }
+
+        #[test]
+        fn a_number_and_the_same_colour_by_value_are_separate_runs() {
+            for (reader, row) in rows_both_ways("\x1b[31ma\x1b[38;2;204;102;102mb") {
+                assert_eq!(row[0].style.fg, row[1].style.fg, "{reader}");
+                assert_eq!(row[0].style.fg_ansi, Some(1), "{reader}");
+                assert_eq!(row[1].style.fg_ansi, None, "{reader}");
+            }
+        }
+
+        /// OSC 4 changes a cell already on the screen, so the row must also
+        /// be sent again: read through `changes_since`, as a client is.
+        #[test]
+        fn a_colour_the_program_changes_loses_its_number_until_it_is_put_back() {
+            let mut term = Terminal::new(10, 2, 100).unwrap();
+            term.write(b"\x1b[31;42mx");
+            let (before, _) = expect_full(term.changes_since(None).unwrap());
+            let before = before.rows[0][0].style.clone();
+            assert_eq!(numbers(&before), [Some(1), Some(2), None]);
+
+            let mut read = |bytes: &[u8]| {
+                let (_, seq) = expect_full(term.changes_since(None).unwrap());
+                term.write(bytes);
+                let update = term.changes_since(Some(seq)).unwrap();
+                let live = if matches!(update, ScreenUpdate::Full { .. }) {
+                    expect_full(update).0.rows.remove(0)
+                } else {
+                    expect_delta(update).remove(0).1
+                };
+                let first = term.top_row().unwrap();
+                let (_, paged) = term.page(first, 1).unwrap().rows.remove(0);
+                assert_eq!(live, paged, "both readers agree");
+                live[0].style.clone()
+            };
+
+            let changed = read(b"\x1b]4;1;rgb:0a/14/1e\x1b\\");
+            assert_eq!(numbers(&changed), [None, Some(2), None]);
+            assert_eq!(
+                changed.fg,
+                Some(Rgb {
+                    r: 10,
+                    g: 20,
+                    b: 30
+                })
+            );
+
+            assert_eq!(read(b"\x1b]104;1\x1b\\"), before);
         }
     }
 

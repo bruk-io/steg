@@ -1,0 +1,25 @@
+# `terminal-colours-light.toml`'s program in a dark window: the sixteen are the design's "steg
+# dark", and the colours the program chose for itself are as they are in the light one.
+appearance = "dark"
+# One line to the shell, since the pane's caption is the command: as text, as a background,
+# inverse, and as an underline under default text.
+program = ["sh", "-c", """\
+  line() { printf '\\033[38;5;%sm%-14s\\033[0m |\\033[48;5;%sm        \\033[0m| ' "$1" "$2" "$1"; \
+    printf '\\033[7;38;5;%sm inverse \\033[0m \\033[4:3;58:5:%smunderline\\033[0m\\n' "$1" "$1"; }; \
+  i=0; \
+  for name in black red green yellow blue magenta cyan white; do line $i $name; i=$((i + 1)); done; \
+  for name in black red green yellow blue magenta cyan white; do line $i "bright $name"; i=$((i + 1)); done; \
+  printf '\\n\\033[38;2;224;112;26m24-bit        \\033[0m |\\033[48;2;224;112;26m        \\033[0m|\\n'; \
+  line 99 'one of the 240'; \
+  read _; \
+  printf '\\033]4;1;rgb:e0/70/1a\\033\\\\'; \
+  exec cat"""]
+
+[[step]]
+wait_ms = 600
+
+[[step]]
+key = "enter"
+
+[[step]]
+wait_ms = 300

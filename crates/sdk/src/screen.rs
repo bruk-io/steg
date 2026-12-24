@@ -19,8 +19,9 @@ use crate::layout::Size;
 /// A resolved 24-bit colour.
 ///
 /// Always resolved: the server resolves a cell's palette index, or its
-/// default colour, before it reaches here, so a client never holds a
-/// palette (decision-2 section 3).
+/// default colour, before it reaches here, so a client never needs a
+/// palette (decision-2 section 3). A client with sixteen colours of its own
+/// can use them through [`CellStyle::fg_ansi`] and its two neighbours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rgb {
     /// Red component.
@@ -98,6 +99,19 @@ pub struct CellStyle {
     /// Presence only: a link's address is asked for by cell, not carried
     /// here, and two adjacent links are not told apart by this flag alone.
     pub link: bool,
+    /// Which of the sixteen terminal colours `fg` is, 0 to 15, or `None` when
+    /// it is any other colour or the program has changed that one (OSC 4).
+    ///
+    /// `fg` is always filled as well, so a client may ignore this. A number
+    /// above 15 means nothing and is read as `None`. Older servers send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_ansi: Option<u8>,
+    /// The same for `bg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_ansi: Option<u8>,
+    /// The same for `underline_colour`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_ansi: Option<u8>,
 }
 
 /// One run of cells sharing the same [`CellStyle`].
@@ -580,12 +594,12 @@ pub enum ScreenUpdate {
 ///
 /// Arithmetic, for why 128 specifically: one run, with every `CellStyle`
 /// field populated (`fg` and `bg` both `Some`, every boolean `true`,
-/// `underline_colour` `Some`, and a multi-codepoint grapheme cluster
-/// such as a four-person family emoji in `text`) serialises, as plain
-/// JSON, to 322 bytes (measured, and confirmed independently on this
-/// pull request's own re-review). At `MAX_PAGE_ROWS` (128) rows, that
-/// worst case crosses [`crate::MAX_PAYLOAD`] at about 203 columns
-/// (`8_388_603 / 128 / 322 ≈ 203.7`) - which is exactly the scenario
+/// `underline_colour` `Some`, all three colour numbers two digits, a curly
+/// underline, and a multi-codepoint grapheme cluster such as a four-person
+/// family emoji in `text`) serialises, as plain JSON, to 368 bytes
+/// (measured). At `MAX_PAGE_ROWS` (128) rows, that
+/// worst case crosses [`crate::MAX_PAYLOAD`] at about 178 columns
+/// (`8_388_603 / 128 / 368 ≈ 178.1`) - which is exactly the scenario
 /// `PAGE_REPLY_BUDGET`'s own trim exists to catch, not a case this
 /// constant closes on its own. 128 is the smallest round number at or
 /// above the largest `rows` this crate's own functional tests already
@@ -657,13 +671,15 @@ mod tests {
             Underline::Dashed,
         ] {
             for wide in [Wide::Narrow, Wide::Wide, Wide::SpacerTail, Wide::SpacerHead] {
-                for (fg, bg, underline_colour) in [
-                    (None, None, None),
-                    (
-                        Some(Rgb { r: 1, g: 2, b: 3 }),
-                        Some(Rgb { r: 4, g: 5, b: 6 }),
-                        Some(Rgb { r: 7, g: 8, b: 9 }),
-                    ),
+                let (fg, bg, underline_colour) = (
+                    Some(Rgb { r: 1, g: 2, b: 3 }),
+                    Some(Rgb { r: 4, g: 5, b: 6 }),
+                    Some(Rgb { r: 7, g: 8, b: 9 }),
+                );
+                for ((fg, bg, underline_colour), (fg_ansi, bg_ansi, underline_ansi)) in [
+                    ((None, None, None), (None, None, None)),
+                    ((fg, bg, underline_colour), (None, None, None)),
+                    ((fg, bg, underline_colour), (Some(0), Some(7), Some(15))),
                 ] {
                     styles.push(CellStyle {
                         fg,
@@ -680,6 +696,9 @@ mod tests {
                         underline_colour,
                         wide,
                         link: true,
+                        fg_ansi,
+                        bg_ansi,
+                        underline_ansi,
                     });
                 }
             }
@@ -692,6 +711,83 @@ mod tests {
         for style in every_underline_and_wide_style() {
             round_trips(&style);
         }
+    }
+
+    /// `CellStyle` as it was before the three numbers, standing for an older
+    /// app or an older server.
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct OlderCellStyle {
+        fg: Option<Rgb>,
+        bg: Option<Rgb>,
+        bold: bool,
+        italic: bool,
+        faint: bool,
+        blink: bool,
+        inverse: bool,
+        invisible: bool,
+        strikethrough: bool,
+        overline: bool,
+        underline: Underline,
+        underline_colour: Option<Rgb>,
+        wide: Wide,
+        link: bool,
+    }
+
+    fn older_style() -> OlderCellStyle {
+        OlderCellStyle {
+            fg: Some(Rgb { r: 1, g: 2, b: 3 }),
+            bg: Some(Rgb { r: 4, g: 5, b: 6 }),
+            bold: true,
+            italic: false,
+            faint: false,
+            blink: false,
+            inverse: false,
+            invisible: false,
+            strikethrough: false,
+            overline: false,
+            underline: Underline::Single,
+            underline_colour: Some(Rgb { r: 7, g: 8, b: 9 }),
+            wide: Wide::Narrow,
+            link: false,
+        }
+    }
+
+    fn style_from_an_older_server() -> CellStyle {
+        let json = serde_json::to_value(older_style()).unwrap();
+        serde_json::from_value(json).expect("an older server's style still decodes")
+    }
+
+    #[test]
+    fn a_style_from_an_older_server_has_no_colour_numbers() {
+        let style = style_from_an_older_server();
+        assert_eq!(
+            (style.fg_ansi, style.bg_ansi, style.underline_ansi),
+            (None, None, None)
+        );
+        assert_eq!(style.fg, older_style().fg);
+    }
+
+    #[test]
+    fn an_older_app_reads_a_numbered_style_with_its_rgb_intact() {
+        let style = CellStyle {
+            fg_ansi: Some(1),
+            bg_ansi: Some(2),
+            underline_ansi: Some(3),
+            ..style_from_an_older_server()
+        };
+        let json = serde_json::to_value(style).unwrap();
+        assert_eq!(json["fg_ansi"], 1, "the numbers are really sent");
+        let older: OlderCellStyle =
+            serde_json::from_value(json).expect("an older app still decodes the new style");
+        assert_eq!(older, older_style());
+    }
+
+    #[test]
+    fn a_style_with_no_colour_numbers_is_sent_as_it_was_before_them() {
+        assert_eq!(
+            serde_json::to_string(&style_from_an_older_server()).unwrap(),
+            serde_json::to_string(&older_style()).unwrap()
+        );
     }
 
     fn sample_screen() -> Screen {

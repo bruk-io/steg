@@ -363,6 +363,32 @@ The room for the lights comes out of what the tabs and chips share, and R29's or
 
 Checked by: unit tests that nothing in the bar passes the window's right edge, at 346px and at 900px, with a short and a 240px name, one tab and many, in and out of full screen; the existing scenarios that click in the bar, with their points moved.
 
+### R49: A pane whose program has ended says what can be done with it
+
+Under the output are two lines, muted and in the terminal's font (`project/States.dc.html`, card 02): "Program ended." or "Program ended with code 1.", which are drawn today, then "↵ run it again   ⌘W close". Neither can be selected, copied or found, and the pane has no cursor, as today. Cmd-W closes the pane without asking, as today. A pane too full for both lines loses the empty line first, then its top rows. Without a server there is nothing to offer, so only the first line is drawn; so too for a pane that was closed.
+
+Checked by: unit tests of the words and where they go; a test that Cmd-W closes an ended pane; stills in light and in dark, with a little output and with a full pane.
+
+### R50: Return runs the same command again, in the same pane and directory
+
+The output stays, and what the new run prints starts on a line of its own under it. The new run starts as in a new terminal: on the main screen, with no mode, colour or hidden cursor left by the last one, at the pane's present size. The pane is then live as before: its status is running, its cursor is back and it takes keys. Every window showing the pane follows, whoever asked. Keys pressed after Return and before the pane is live go nowhere.
+
+If it cannot be run, because its directory or program has gone, the output stays and the second line says "could not run it   ↵ try again   ⌘W close". With a server too old to know how, it says "needs a newer server   ⌘W close".
+
+Checked by: server tests of a second run's output under the first's, its directory and size, one after a program that died in the alternate screen with the mouse on, and each refusal leaving the pane as it was; window tests that a second client's pane goes live too, and of a run that ends before the pane is attached again; a capture-scenario that ends, runs again and ends.
+
+### R51: No Return runs a program by accident
+
+Only a plain Return, pressed in the current pane once the offer has been on screen for half a second with no other key pressed, runs anything. The half second starts again at each key press. So none of these does: a Return held since before the end, or its repeats; one meant for the program that has just ended; the second of two quick ones; one typed while a tab or pane is on its way; one that ends a composition, or is pasted; one that opens, closes or answers the palette or the find field; one held from another pane. With the offer scrolled out of view, Return only brings it back. One request is sent at a time, and the server refuses to run what is already running, so two windows start one program.
+
+Checked by: a window test of each of these that asserts no request is sent, and of one Return after the wait that sends exactly one; a server test of two requests, the second refused.
+
+### R52: The server can run an ended pane's command again, for any client
+
+A new method, `pane.start`, takes a pane whose program has ended and runs it again. It is `steg pane start` on the command line, prints nothing, and needs no new verb: `start` is in doc-2's closed set, whose section 8 gains the row. A pane whose program is running is refused with status 1, as is one whose command or directory has gone.
+
+Checked by: a server test and a command-line test of each.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -420,6 +446,16 @@ Read in GPUI at the pinned commit (`crates/gpui/src/platform.rs`, `crates/gpui_m
 - **`placeholder`** (`window.rs`) gains the empty strip; without it a disconnected window could not be moved. `smallest_window` (`crates/app/src/divider.rs`) gains the width.
 
 Decided by an Opus agent for the owner: the name as empty bar; the palette's scrim over the bar; the 346px and the cut name, on which the design is silent; and full screen starting 6px in, on which it is silent too.
+
+### A pane whose program has ended (R49 to R52)
+
+This delivers the rest of doc-15 R97. The first line of words and the absent cursor are already built (`describe_end`, `paint_end_words`, `cursor_paint_plan` in `crates/app/src`); nothing here changes them.
+
+- **The server has most of it.** `Tree::restart_program` (`crates/kernel/src/tree.rs`) keeps the pane's command and directory, and `PaneHandle::restart` (`crates/server/src/pane.rs`) starts a new process on the same terminal, output kept. No method reaches either today, and a test says so (`no_described_method_can_reach_restart_program_or_record_exit`); it changes with this. `launch_spec` (`runtime/start.rs`) builds the environment and size as for a new pane.
+- **Missing there:** clearing what the last program left in the terminal, trying the new process before the tree says it runs, and the `pane.status_changed` event that tells every client.
+- **An ended stream never resumes** (doc-14, "The end of a pane, on its stream"), so a window that hears an ended pane is running attaches to it again. No frame changes, so the protocol version does not.
+
+Decided by an Opus agent for the owner: extending this intent; `pane.start` rather than a new verb; the half second and what restarts it; the main screen and cleared modes for a new run; both lines in every ended pane, though the keys act on the current one; the words "could not run it", "try again" and "needs a newer server" here, on which the design is silent; and what C-ended leaves out.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -655,6 +691,13 @@ The headless capture tool draws no macOS window: no lights, no moving, no double
 - dragging empty bar and the name moves the window, and dragging a tab does not;
 - a double click on empty bar does what System Settings says;
 - entering and leaving full screen, with no gap left and no lights over the tabs afterwards. With the pointer at the top of a full screen, macOS slides its own menu bar and lights in, which may cover the tabs until it leaves.
+
+### C-ended: What an ended pane leaves out
+- owner: Bruk
+
+- **Clicking the two offers.** `project/App.dc.html` draws them as buttons; card 02 in `States.dc.html` gives only their keys. A click there selects text, as today.
+- **A row in the palette.** R36's list does not gain this one: Return belongs to the ended pane, as it does to the find field.
+- **A full-screen program's last screen** is cleared when it is run again, with its alternate screen.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

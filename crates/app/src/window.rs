@@ -30,6 +30,7 @@ use crate::actions::{Action, PaneAction, SessionAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
+use crate::closing::{Closing, Running, Target};
 use crate::divider::{self, Divider, Drag};
 use crate::empty;
 use crate::ime::{self, ImeState};
@@ -209,6 +210,8 @@ struct Attachment {
     hold: Option<Hold>,
     /// The command palette, while it is open: everything typed and clicked is then its own.
     palette: Option<Palette>,
+    /// The closes asked for and not settled, by the call each waits on.
+    closes: HashMap<CallTag, PendingClose>,
     /// Set when the palette opens or closes, until another key is pressed.
     spent_key: Option<SpentKey>,
     /// The key that is down, unless it was pressed with Cmd: macOS does not say when that one is
@@ -313,6 +316,14 @@ enum Wanted {
         tab: steg_sdk::TabId,
         pane: steg_sdk::PaneId,
     },
+}
+
+/// A close sent without force, until the server has done it or the person has been asked.
+enum PendingClose {
+    /// The close itself is not answered yet.
+    Sent(Closing),
+    /// It was refused, as something is running, and what that is is being read.
+    Refused(Closing),
 }
 
 /// The key that was down when the palette opened or closed, whose repeats are nobody's.
@@ -895,7 +906,7 @@ impl Phase {
     }
 
     /// Asks for `tab` to be closed, never by force: the server refuses while a program is
-    /// running in it, and the tab then stays as it was.
+    /// running in it, and the person is then asked.
     fn close_tab(&mut self, tab: steg_sdk::TabId) {
         let Self::Attached(attachment) = self else {
             return;
@@ -903,9 +914,17 @@ impl Phase {
         if !may_act_on_tabs(attachment) {
             return;
         }
-        let target = tab_target(attachment.session_id, tab);
-        let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
-        send_call(attachment, "tab.close", params);
+        let record = attachment.tabs.iter().find(|record| record.id == tab);
+        let name = record.map(|record| tabs::title(record, &attachment.records));
+        let closing = Closing {
+            target: Target {
+                session: attachment.session_id,
+                tab,
+                pane: None,
+            },
+            name: name.unwrap_or_default(),
+        };
+        send_close(attachment, closing);
     }
 
     /// Closes the tab that is shown, as its own close button does. Nothing while another is on its
@@ -1185,6 +1204,11 @@ impl Phase {
     /// on everything typed and clicked is the palette's. A button or a border still held is let
     /// go. Nothing happens once the connection is lost, as there is then nowhere to go.
     fn open_palette(&mut self) {
+        self.open_palette_at(None);
+    }
+
+    /// Opens the palette, at `question` if there is one: what to close, and what is running in it.
+    fn open_palette_at(&mut self, question: Option<(Closing, Running)>) {
         let Self::Attached(attachment) = self else {
             return;
         };
@@ -1196,12 +1220,16 @@ impl Phase {
             .ended_name
             .is_none()
             .then(|| current_pane_for_display(attachment));
-        attachment.palette = Some(Palette::new(
+        let mut palette = Palette::new(
             attachment.sessions.clone(),
             attachment.recent.clone(),
             current,
             attachment.home.clone(),
-        ));
+        );
+        if let Some((closing, running)) = question {
+            palette.ask(closing, running);
+        }
+        attachment.palette = Some(palette);
         spend_key(attachment);
         send_palette_questions(attachment);
     }
@@ -1235,13 +1263,38 @@ impl Phase {
             | palette::Key::ForInputMethod
             | palette::Key::Nothing => {}
         }
+        // From a question to a list, which has then to be read.
+        if let Self::Attached(attachment) = self {
+            send_palette_questions(attachment);
+        }
         None
     }
 
-    /// Closes the palette and goes to the pane chosen in it, or returns the action chosen. A pane
-    /// that is no longer listed does nothing.
+    /// Closes the palette and goes to the pane chosen in it, does as was answered, or returns the
+    /// action chosen. What is no longer listed does nothing.
     fn choose(&mut self, choice: palette::Choice) -> Option<Action> {
+        if !self.palette()?.lists(choice) {
+            return None;
+        }
         match choice {
+            palette::Choice::Answer(palette::Answer::Keep) => {
+                self.close_palette();
+                None
+            }
+            palette::Choice::Answer(palette::Answer::CloseAnyway) => {
+                let confirmed = self.palette_mut()?.confirm();
+                self.close_palette();
+                if let Self::Attached(attachment) = self
+                    && let Some((closing, is_forced)) = confirmed
+                {
+                    if is_forced {
+                        send_forced_close(attachment, closing.target);
+                    } else {
+                        send_close(attachment, closing);
+                    }
+                }
+                None
+            }
             palette::Choice::Pane(pane) => {
                 let listing = self.palette()?.listing();
                 let row = listing.rows().find(|row| row.pane == pane)?;
@@ -1338,6 +1391,14 @@ impl Phase {
         attachment.spent_key = None;
         attachment.key_down = (!keystroke.modifiers.platform).then(|| keystroke.key.clone());
         false
+    }
+
+    /// The key going down now came before what the palette asks could be seen. It does nothing
+    /// for as long as it is held.
+    fn ignore_key(&mut self) {
+        if let Self::Attached(attachment) = self {
+            spend_key(attachment);
+        }
     }
 
     fn key_let_go(&mut self, key: &str) {
@@ -1761,11 +1822,48 @@ fn drop_panes(attachment: &mut Attachment, gone: &[steg_sdk::PaneId]) {
 }
 
 /// Asks for `pane` to be closed, never by force: the server refuses while a program is running
-/// in it, and the pane then stays as it was.
+/// in it, and the person is then asked.
 fn close_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
-    if let Some(params) = params_for_pane(attachment, pane) {
-        send_call(attachment, "pane.close", params);
+    if !attachment.panes.contains_key(&pane) {
+        return;
     }
+    let record = attachment.records.get(&pane);
+    let closing = Closing {
+        target: Target {
+            session: attachment.session_id,
+            tab: attachment.tab_id,
+            pane: Some(pane),
+        },
+        name: caption::caption_props(record, false, None).title,
+    };
+    send_close(attachment, closing);
+}
+
+/// Asks for a close without force, and keeps what it was for until the server has answered: a
+/// refusal is what the person is asked about.
+fn send_close(attachment: &mut Attachment, closing: Closing) {
+    let (method, params) = close_call(closing.target);
+    let tag = send_call(attachment, method, params);
+    attachment.closes.insert(tag, PendingClose::Sent(closing));
+}
+
+/// Closes `target` with whatever is running in it. Only for the person's own answer to a question
+/// that said something is running, or may be.
+fn send_forced_close(attachment: &mut Attachment, target: Target) {
+    let (method, mut params) = close_call(target);
+    params.insert("force".to_owned(), Value::Bool(true));
+    send_call(attachment, method, params);
+}
+
+/// The call that closes `target`, without force.
+fn close_call(target: Target) -> (&'static str, Map<String, Value>) {
+    let tab = tab_target(target.session, target.tab);
+    let (method, target) = match target.pane {
+        Some(pane) => ("pane.close", format!("{tab}.{pane}")),
+        None => ("tab.close", tab),
+    };
+    let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
+    (method, params)
 }
 
 /// Asks for `pane` to be current, and treats it as current until the server answers (R1).
@@ -2628,6 +2726,7 @@ impl AppWindow {
             asked_tab: None,
             hold: None,
             palette: None,
+            closes: HashMap::new(),
             spent_key: None,
             key_down: None,
             recent: Vec::new(),
@@ -2880,7 +2979,18 @@ impl Phase {
         }
         // Kept true for the panes of other sessions too, for when they are shown.
         let changed = caption::apply(&mut attachment.records, event);
-        let repaint = changed.is_some_and(|pane| is_in_a_tab_shown(attachment, pane));
+        let mut repaint = changed.is_some_and(|pane| is_in_a_tab_shown(attachment, pane));
+        // Nothing is left to ask about something that has gone.
+        attachment.closes.retain(|_, close| {
+            let (PendingClose::Sent(closing) | PendingClose::Refused(closing)) = close;
+            !closing.target.is_closed_by(event)
+        });
+        let asked_about = attachment.palette.as_ref().and_then(Palette::asks_about);
+        let is_moot = asked_about.is_some_and(|target| target.is_closed_by(event));
+        if is_moot && attachment.palette.take().is_some() {
+            spend_key(attachment);
+            repaint = true;
+        }
         if qualifies_for_reconciliation(attachment, event)
             && on_qualifying_event(
                 &attachment.reconciliation,
@@ -2958,6 +3068,9 @@ impl Phase {
         if self.handle_new_session_reply(tag, &result) {
             return false;
         }
+        if let Some(is_asked) = self.handle_close_reply(tag, &result) {
+            return is_asked;
+        }
         if let Self::Attached(attachment) = self
             && let Some(palette) = &mut attachment.palette
             && palette.answered(tag, &result)
@@ -2990,6 +3103,47 @@ impl Phase {
         }
         let focus_answered = self.handle_focus_reply(tag, &result);
         self.handle_cycle_reply(tag, result) || focus_answered
+    }
+
+    /// The server's answer to a close, or to what is running in one it refused, if `tag` is
+    /// either: whether the person is now asked. They are not while the palette is open, then or
+    /// later. It keeps the keys it has, and the close can be asked for again.
+    fn handle_close_reply(
+        &mut self,
+        tag: CallTag,
+        result: &Result<Value, steg_sdk::ApiError>,
+    ) -> Option<bool> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        let close = attachment.closes.remove(&tag)?;
+        if attachment.palette.is_some() {
+            return Some(false);
+        }
+        match close {
+            PendingClose::Sent(closing) => {
+                let is_refused = result
+                    .as_ref()
+                    .is_err_and(|error| error.code == steg_sdk::ErrorCode::ProgramRunning);
+                if is_refused {
+                    let tab = tab_target(closing.target.session, closing.target.tab);
+                    let params = Map::from_iter([("target".to_owned(), Value::String(tab))]);
+                    let tag = send_call(attachment, "pane.list", params);
+                    let refused = PendingClose::Refused(closing);
+                    attachment.closes.insert(tag, refused);
+                }
+                Some(false)
+            }
+            PendingClose::Refused(closing) => {
+                // It may have gone meanwhile.
+                let running = closing.running(result);
+                let is_asked = running.is_some();
+                if let Some(running) = running {
+                    self.open_palette_at(Some((closing, running)));
+                }
+                Some(is_asked)
+            }
+        }
     }
 
     /// The server's answer to `session.new`, if `tag` is that. The session made is then asked for
@@ -3745,8 +3899,8 @@ impl AppWindow {
         (!is_session_on_its_way(attachment)).then(|| (sessions.collect(), shown))
     }
 
-    /// What is typed in the palette and how many rows it lists, or `Some(None)` while it is
-    /// closed. `None` until every pane it will list has been read, and before this window has
+    /// What is typed in the palette, or asked in it, and how many rows it lists, or `Some(None)`
+    /// while it is closed. `None` until every pane it will list has been read, and before this window has
     /// attached to anything. Read-only, for the capture harness.
     #[must_use]
     pub fn shown_palette(&self) -> Option<Option<(String, usize)>> {
@@ -3756,10 +3910,7 @@ impl AppWindow {
         let Some(palette) = &attachment.palette else {
             return Some(None);
         };
-        palette.is_read().then(|| {
-            let rows = palette.row_count();
-            Some((palette.typed().to_owned(), rows))
-        })
+        palette.shown().map(Some)
     }
 
     /// Whether every running pane drawn has the size last asked for it, so that a picture
@@ -3954,9 +4105,21 @@ impl AppWindow {
 
     /// A key while the palette is open. Only one an input method needs is passed on.
     fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let is_heard = |palette: &Palette| palette.hears(now);
+        if !self.phase.palette().is_some_and(is_heard) {
+            self.phase.ignore_key();
+            cx.stop_propagation();
+            return;
+        }
         let is_composing = self.ime.marked_range_utf16().is_some();
         match palette::meaning(&event.keystroke, event.is_held, is_composing) {
-            palette::Key::ForInputMethod => return,
+            // At a question there is nothing to compose.
+            palette::Key::ForInputMethod => {
+                if self.phase.palette().and_then(Palette::asks_about).is_none() {
+                    return;
+                }
+            }
             palette::Key::EndComposition => self.drop_composition(),
             palette::Key::Paste => {
                 let text = cx.read_from_clipboard().and_then(|item| item.text());
@@ -5301,6 +5464,9 @@ impl Render for AppWindow {
                 if attachment.palette.is_none() {
                     self.palette_pointer = Pointer::default();
                 }
+                if let Some(palette) = &attachment.palette {
+                    palette.is_drawn(self.clock.now());
+                }
                 let container = container.children(attachment.palette.as_ref().map(|palette| {
                     palette::render(
                         palette,
@@ -5310,6 +5476,11 @@ impl Render for AppWindow {
                         |pane, status| motion.ring(pane, status),
                         |click| {
                             cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
+                                let is_heard =
+                                    this.phase.palette().is_some_and(Palette::hears_click);
+                                if !is_heard {
+                                    return;
+                                }
                                 let action = this.minding_composition(|this| {
                                     this.phase.click_in_palette(click, event.click_count())
                                 });
@@ -5333,6 +5504,17 @@ impl Render for AppWindow {
                     canvas(
                         |_, _, _| {},
                         move |_, (), window, _| {
+                            let pressed = entity.clone();
+                            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    pressed.update(cx, |this, _| {
+                                        let now = this.clock.now();
+                                        if let Some(palette) = this.phase.palette_mut() {
+                                            palette.pressed(now, event.click_count);
+                                        }
+                                    });
+                                }
+                            });
                             window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
                                 if phase == DispatchPhase::Capture {
                                     entity.update(cx, |this, _| {
@@ -8941,6 +9123,7 @@ mod attachment_tests {
             asked_tab: None,
             hold: None,
             palette: None,
+            closes: HashMap::new(),
             spent_key: None,
             key_down: None,
             recent: Vec::new(),

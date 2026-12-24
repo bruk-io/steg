@@ -16,6 +16,7 @@ mod actions;
 mod caption;
 mod client;
 pub mod clock;
+mod closing;
 mod divider;
 mod empty;
 mod ime;

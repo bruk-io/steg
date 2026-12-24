@@ -1,4 +1,4 @@
-# Cmd-W, in pictures (`a-window-to-work-in` task 32, R20): refused while a program runs, and
+# Cmd-W, in pictures (`a-window-to-work-in` task 32, R20): asked about while a program runs, and kept, and
 # closing a pane whose program has ended. Every pane runs a fixed program, so unlike
 # `split-and-close-by-key` this one can be drawn.
 #
@@ -22,10 +22,17 @@ program = ["sh", "-c", "printf PANE-3; read line"]
 [[step]]
 wait_ms = 200
 
-# Refused: pane 3 is still running. The letter shows it is still there and still takes keys.
+# Asked about, and kept: pane 3 is still running. The letter shows it is still there and still takes keys.
 [[step]]
 key = "cmd-w"
-expect_tab = { panes = 3, current = 3 }
+expect_palette = { typed = "Close pane: sh -c printf PANE-3; read line", rows = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "escape"
+expect_palette = false
 
 [[step]]
 key = "a"
@@ -54,12 +61,19 @@ expect_tab = { panes = 2, current = 2 }
 [[step]]
 wait_ms = 100
 
-# Refused: pane 2 is running.
+# Asked about, and kept: pane 2 is running.
 [[step]]
 key = "cmd-w"
-expect_tab = { panes = 2, current = 2 }
+expect_palette = { typed = "Close pane: sh -c printf PANE-2; exec sleep 1000", rows = 2 }
 
-# The server answers this after that close, and still has two panes.
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "escape"
+expect_palette = false
+
+# Still two panes.
 [[step]]
 key = "cmd-alt-left"
 expect_tab = { panes = 2, current = 1 }

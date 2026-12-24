@@ -132,6 +132,9 @@ pub enum Confirm {
     NoOutput,
 }
 
+/// Where a scroll lands when its step names no point: the middle of the window.
+const SCROLL_AT: (f32, f32) = (450.0, 300.0);
+
 /// One step of a scenario's scripted timeline.
 #[derive(Debug)]
 pub enum Step {
@@ -226,8 +229,11 @@ pub enum Step {
     /// scroll (`mouse::decide`'s own doc) - a scenario demonstrating exactly that case
     /// sets this `true` and `report` `false`, since Shift means this wheel tick scrolls
     /// steg's own view, not a report, even over a pane whose program asked for one.
+    ///
+    /// `at` is the point of the window it lands on, [`SCROLL_AT`] unless the step names one.
     Scroll {
         lines: i32,
+        at: (f32, f32),
         report: bool,
         shift: bool,
     },
@@ -489,6 +495,13 @@ enum RawStep {
         #[serde(default)]
         shift: bool,
     },
+    /// A plain scroll at a point of the window, to reach a pane other than the one at its
+    /// centre.
+    ScrollPoint {
+        scroll: i32,
+        x: f32,
+        y: f32,
+    },
     PaneInput {
         pane_input: String,
     },
@@ -693,8 +706,15 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
             shift,
         } => Step::Scroll {
             lines: scroll,
+            at: SCROLL_AT,
             report,
             shift,
+        },
+        RawStep::ScrollPoint { scroll, x, y } => Step::Scroll {
+            lines: scroll,
+            at: (x, y),
+            report: false,
+            shift: false,
         },
         RawStep::PaneInput { pane_input } => Step::PaneInput(pane_input),
         RawStep::Mouse {
@@ -957,7 +977,7 @@ mod tests {
 
     use super::{
         Confirm, MouseAction, MouseAt, MouseButton, PaneProgram, RawFile, RawSetupCall, RawStep,
-        Step, TabShape, api_call_from_raw, pane_program_from_raw, setup_call_from_raw,
+        SCROLL_AT, Step, TabShape, api_call_from_raw, pane_program_from_raw, setup_call_from_raw,
         step_from_raw,
     };
 
@@ -1261,6 +1281,7 @@ mod tests {
             step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: 5,
+                at: SCROLL_AT,
                 report: false,
                 shift: false,
             }
@@ -1277,6 +1298,7 @@ mod tests {
             step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: -3,
+                at: SCROLL_AT,
                 report: false,
                 shift: false,
             }
@@ -1294,6 +1316,7 @@ mod tests {
             step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: 2,
+                at: SCROLL_AT,
                 report: true,
                 shift: false,
             }
@@ -1310,8 +1333,24 @@ mod tests {
             step_from_raw(raw).unwrap(),
             Step::Scroll {
                 lines: 2,
+                at: SCROLL_AT,
                 report: false,
                 shift: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn scroll_at_a_point_parses_to_the_right_step() {
+        let raw: RawStep =
+            toml::from_str("scroll = 2\nx = 700.0\ny = 150.0\n").expect("scroll at a point");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Scroll {
+                lines: 2,
+                at: (700.0, 150.0),
+                report: false,
+                shift: false,
             }
         ));
     }

@@ -1,28 +1,5 @@
-# `a-window-to-work-in` task 09's own proof (R11, this task's own "Done when"): a pane split
-# made against the running server mid-timeline, through the new `Step::Call`, with nobody
-# watching but this harness.
-#
-# `a-window-to-work-in` R10 (the window reconciling a server-side tree change into its own
-# drawn state) is not built yet - confirmed directly against the code, not assumed: grepped
-# `crates/app/src` for any use of `TreeEvent`/`event.watch` beyond decoding it
-# (`client.rs:59`: "nothing in this crate acts on it yet"), and `startup.rs:425`: "Task 11
-# reconciles through `tab.show`, not this snapshot." So the still after this scenario's own
-# `Step::Call` is *expected* to be pixel-identical to the one before it - this scenario's own
-# proof is the server's own tree, asked directly (`Step::ExpectPaneCount`), never the window's
-# pixels, which is why R11's own "Checked by" text ("the window's drawn state reflects the
-# mutation on the very next sampled frame") is read here as the server's state, not the
-# window's, until R10 lands (this task's own pull request names this as a departure from R11's
-# own literal wording).
-#
-# Still 0: the pane this harness attaches to, alone (`expect_pane_count = 1`, this scenario's
-# own first step, checked against the server before the mutation ever runs, so a failure here
-# names a harness bug, not this task's own). Still 1: right after the mid-scenario `pane.split`
-# (`Step::Call`'s own confirmation is the call's own reply arriving, R11's own text; no fixed
-# sleep, no poll loop guessing when the server might be done - the kernel is synchronous, so
-# the mutation is already applied by the time that reply is in hand). Still 2: `expect_pane_
-# count = 2`, checked fresh against the server, never inferred from this scenario's own single
-# `Step::Call` - the generic mechanism `a-window-to-work-in` task 09's own departure 4 replaces
-# the harness's old, broken count-from-call-count assumption with.
+# A pane split by a call to the server mid-timeline, as `steg pane split` does: the window
+# draws both panes without a restart.
 program = ["sh", "-c", "printf ONE; exec sleep 1000"]
 
 [[step]]
@@ -37,3 +14,10 @@ program = ["sh", "-c", "printf TWO; exec sleep 1000"]
 
 [[step]]
 expect_pane_count = 2
+
+# The same count again, now waited for in the window.
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+wait_ms = 200

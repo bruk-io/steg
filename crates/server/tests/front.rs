@@ -24,7 +24,7 @@ fn a_stock_zsh_pane_follows_cd_and_names_what_it_runs() {
     with_zsh(&home, |client, _| {
         let home = home.str();
         let (pane, id) = first_pane(client);
-        assert_eq!(client.shown(&id), ("shell".to_owned(), home.to_owned()));
+        assert_eq!(client.shown(&id), ("zsh".to_owned(), home.to_owned()));
 
         client.type_line(&id, "cd work");
         let work = format!("{home}/work");
@@ -33,7 +33,7 @@ fn a_stock_zsh_pane_follows_cd_and_names_what_it_runs() {
             cwd: work.clone(),
         };
         assert_eq!(client.next_change(), moved);
-        assert_eq!(client.shown(&id), ("shell".to_owned(), work.clone()));
+        assert_eq!(client.shown(&id), ("zsh".to_owned(), work.clone()));
 
         let titled = |title: &str| TreeEvent::PaneTitleChanged {
             pane,
@@ -45,7 +45,7 @@ fn a_stock_zsh_pane_follows_cd_and_names_what_it_runs() {
 
         // Ctrl-D, which ends `cat` and brings the prompt back.
         client.call("pane.send", json!({ "target": id, "text": "\u{4}" }));
-        assert_eq!(client.next_change(), titled("shell"));
-        assert_eq!(client.shown(&id), ("shell".to_owned(), work));
+        assert_eq!(client.next_change(), titled("zsh"));
+        assert_eq!(client.shown(&id), ("zsh".to_owned(), work));
     });
 }

@@ -89,7 +89,7 @@ pub(super) fn record_for(
     PaneRecord {
         id: pane.id(),
         label: pane.label().map(str::to_string),
-        title: title_of(pane),
+        title: title_of(tree, pane),
         kind: pane.kind(),
         cwd: pane.cwd().unwrap_or_default().to_string(),
         program: pane.program().map(program_text).unwrap_or_default(),
@@ -106,12 +106,16 @@ pub(super) fn record_for(
     }
 }
 
-/// What a pane is showing: what is in front in it, or else its own program. A record and
-/// `pane.title_changed` both say this, so the two agree.
-pub(crate) fn title_of(pane: &Pane) -> Option<String> {
+/// What a pane is showing: what is in front in it, or else its own program, a login shell by its
+/// name ("zsh"). A record and `pane.title_changed` both say this, so the two agree.
+pub(crate) fn title_of(tree: &Tree, pane: &Pane) -> Option<String> {
+    let own = |program: &Program| match program {
+        Program::Shell { .. } => tree.shell_name().to_owned(),
+        Program::Command { .. } => program_text(program),
+    };
     pane.title()
         .map(str::to_owned)
-        .or_else(|| pane.program().map(program_text))
+        .or_else(|| pane.program().map(own))
 }
 
 /// A pane's own effective terminal size in whole cells
@@ -172,7 +176,8 @@ fn list(
 /// kind (`Program` itself only ever means one of these two things; no
 /// wildcard arm, so a third kind fails this to build, same reasoning
 /// `Pane::kind`'s own doc gives), never the whole `Program` value's debug
-/// form.
+/// form. "shell" is how a client tells a login shell from a command
+/// (`crates/app/src/closing.rs`); which shell it is, [`title_of`] says.
 fn program_text(program: &Program) -> String {
     match program {
         Program::Shell { .. } => "shell".to_string(),

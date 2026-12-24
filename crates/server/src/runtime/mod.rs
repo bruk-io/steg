@@ -218,9 +218,13 @@ impl Runtime {
         attach_tick: Duration,
         random: Arc<dyn RandomIndex>,
     ) -> Self {
+        let mut tree = Tree::new_with_random(random);
+        if let Some(name) = login.shell_name() {
+            tree.set_shell_name(name);
+        }
         let (events_tx, events_rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(State {
-            tree: Tree::new_with_random(random),
+            tree,
             panes: HashMap::new(),
             settings: Settings::new(),
             clock_origin: Instant::now(),

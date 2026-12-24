@@ -143,6 +143,8 @@ pub struct Tree {
     /// new_with_random`]; [`Tree::new`] defaults to [`name::
     /// DefaultRandom`].
     random: Arc<dyn RandomIndex>,
+    /// What a login shell is called ([`Tree::shell_name`]).
+    shell_name: String,
 }
 
 /// Hand-written because `Arc<dyn RandomIndex>` is not `Debug` and
@@ -158,6 +160,7 @@ impl std::fmt::Debug for Tree {
             .field("clients", &self.clients)
             .field("activity", &self.activity)
             .field("random", &"<dyn RandomIndex>")
+            .field("shell_name", &self.shell_name)
             .finish()
     }
 }
@@ -191,7 +194,20 @@ impl Tree {
             clients: Vec::new(),
             activity: 0,
             random,
+            shell_name: "shell".to_string(),
         }
+    }
+
+    /// What the login shell of every [`steg_sdk::Program::Shell`] pane is called: "shell" until
+    /// [`Tree::set_shell_name`] says which one it is.
+    #[must_use]
+    pub fn shell_name(&self) -> &str {
+        &self.shell_name
+    }
+
+    /// Says what the login shell is called, as in "zsh".
+    pub fn set_shell_name(&mut self, name: String) {
+        self.shell_name = name;
     }
 
     /// Advances the tree's own activity counter and returns the new tick -

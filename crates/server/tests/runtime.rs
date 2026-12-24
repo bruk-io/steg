@@ -293,6 +293,7 @@ fn pane_split_with_no_program_or_cwd_runs_the_login_shell_at_home() {
         &request("pane.show", vec![("target", json!("1"))]),
     ));
     assert_eq!(record["program"], json!("shell"));
+    assert_eq!(record["title"], json!("sh"), "the login shell's own name");
     assert_eq!(record["cwd"], json!("/tmp"));
     assert_eq!(record["program_status"], json!("running"));
 }

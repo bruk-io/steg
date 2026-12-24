@@ -17,7 +17,7 @@ fn running() -> Response {
 /// A shell with `title` in front of it, which blocks a close, or an idle one.
 fn shell(id: u64, title: Option<&str>) -> PaneRecord {
     PaneRecord {
-        title: Some(title.unwrap_or("shell").to_owned()),
+        title: Some(title.unwrap_or("zsh").to_owned()),
         blocks_close: Some(title.is_some()),
         ..caption::tests::record(id, "shell")
     }

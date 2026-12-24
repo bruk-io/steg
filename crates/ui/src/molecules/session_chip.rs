@@ -7,6 +7,7 @@ use gpui::{
     prelude::*, px,
 };
 
+use crate::atoms::fill;
 use crate::foundations::{self, Theme};
 
 /// The space either side of the name (the same card: `padding: 0 12px`).
@@ -34,8 +35,9 @@ pub fn render(
     } else {
         (theme.surface_pane(), theme.text_secondary())
     };
-    div()
-        .id(id.into())
+    let id = id.into();
+    let chip = div()
+        .id(id.clone())
         .track_focus(&focus_handle)
         .cursor_pointer()
         .on_click(on_click)
@@ -47,7 +49,6 @@ pub fn render(
         .items_center()
         .px(PADDING)
         .rounded(foundations::RADIUS_TRACK)
-        .bg(background)
         .text_color(text_colour)
         .focus_visible(|style| {
             style
@@ -62,5 +63,6 @@ pub fn render(
                 .overflow_hidden()
                 .text_ellipsis()
                 .child(name.into()),
-        )
+        );
+    fill::fading(id, chip, background)
 }

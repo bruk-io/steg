@@ -592,9 +592,15 @@ fn split_handle_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> 
     div()
         .flex()
         .gap(px(12.0))
-        .children(states.map(|(label, state)| {
-            let across = split_handle::render(split_handle::Direction::Across, state, theme);
-            let down = split_handle::render(split_handle::Direction::Down, state, theme);
+        .children((0_u64..).zip(states).map(|(place, (label, state))| {
+            let across = split_handle::render(
+                ("across", place),
+                split_handle::Direction::Across,
+                state,
+                theme,
+            );
+            let down =
+                split_handle::render(("down", place), split_handle::Direction::Down, state, theme);
             let card = || div().w(px(150.0)).h(px(64.0)).flex();
             let drawn = div()
                 .flex()
@@ -928,13 +934,13 @@ fn gallery_palette_row(
     title: &'static str,
     state: palette_row::State,
     theme: &Theme,
-) -> impl IntoElement + use<> {
+) -> gpui::AnyElement {
     let kind = palette_row::Kind::Place {
         status: status.map(|status| (status, Motion::STILL)),
         place: "steg \u{b7} tests".into(),
         folder: "~/src/steg".into(),
     };
-    palette_row::render(id, title, kind, state, theme, |_, _, _| {})
+    palette_row::render(id, title, kind, state, theme, |_, _, _| {}).into_any_element()
 }
 
 /// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, with

@@ -11,6 +11,11 @@ workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 
+[dev-dependencies]
+# The test window that `atoms/fill.rs` counts frames in. Only ever a dev-dependency
+# (`just check-shipped-features`), as in `steg-app`.
+gpui_platform = { workspace = true, features = ["test-support"] }
+
 # TASK-1.91: the gallery (R124) is a program in this package, not an example and not a
 # separate crate - doc-17's own tree puts `gallery/` as a sibling of `src/`, and doc-16's
 # package table has exactly one UI package. It is the only thing in this crate that calls

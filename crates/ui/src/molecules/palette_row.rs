@@ -5,9 +5,10 @@
 //! The state is given, for the reason [`crate::molecules::tab`] gives. The card's
 //! action from a plugin, and the swatch of its choice, are not drawn, since nothing needs them yet.
 
-use gpui::{App, ClickEvent, ElementId, FontWeight, SharedString, Window};
+use gpui::{App, ClickEvent, ElementId, FontWeight, IntoElement, SharedString, Window};
 use gpui::{div, prelude::*, px};
 
+use crate::atoms::fill;
 use crate::atoms::icon::{self, IconKind};
 use crate::atoms::key_cap;
 use crate::atoms::status::{self, Motion, Status};
@@ -51,7 +52,7 @@ pub fn render(
     state: State,
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
+) -> impl IntoElement {
     let background = match state {
         State::AtRest => theme.transparent(),
         State::Selected => theme.tint().0.opacity(theme.tint().1),
@@ -85,8 +86,9 @@ pub fn render(
             (None, weight, SharedString::default(), None, consequence)
         }
     };
-    div()
-        .id(id.into())
+    let id = id.into();
+    let row = div()
+        .id(id.clone())
         .cursor_pointer()
         .on_click(on_click)
         .flex_none()
@@ -98,7 +100,6 @@ pub fn render(
         // The card: `padding: 0 10px`.
         .px(px(10.0))
         .rounded(foundations::RADIUS_INNER)
-        .bg(background)
         .text_color(theme.text())
         .children(lead.map(|lead| div().flex_none().child(lead)))
         .child(
@@ -125,5 +126,6 @@ pub fn render(
                 .text_size(foundations::UI_SMALL)
                 .text_color(theme.text_secondary())
                 .child(right),
-        )
+        );
+    fill::fading(id, row, background)
 }

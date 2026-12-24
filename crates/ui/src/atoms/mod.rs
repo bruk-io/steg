@@ -7,6 +7,7 @@
 //! bar in every state").
 
 pub mod button;
+pub mod fill;
 pub mod group_label;
 pub mod icon;
 pub mod icon_button;

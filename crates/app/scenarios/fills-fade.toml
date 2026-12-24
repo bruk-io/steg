@@ -1,0 +1,46 @@
+# A tab's fill fades in as the pointer comes onto it and out as it leaves, over 80ms, and the
+# button it goes to fades in meanwhile.
+recording = true
+interval_ms = 20
+program = ["sh", "-c", "printf '\\033[2 qTAB-1'; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "two"
+program = ["sh", "-c", "printf '\\033[2 qTAB-2'; exec sleep 1000"]
+
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "move"
+x = 500.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 20
+
+[[step]]
+wait_ms = 160
+
+# The palette's button, at the bar's end.
+[[step]]
+mouse = "move"
+x = 875.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 20
+
+[[step]]
+wait_ms = 160

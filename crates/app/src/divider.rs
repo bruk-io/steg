@@ -354,7 +354,7 @@ pub(crate) fn handle(
         .h(grab.size.height)
         .cursor(cursor(*divider))
         .on_hover(move |on, window, cx| on_pointer(&PointerChange::Over(*on), window, cx))
-        .child(split_handle::render(direction, state, theme))
+        .child(split_handle::render("pill", direction, state, theme))
         .into_any_element()
 }
 

@@ -102,6 +102,13 @@ kind: plan
 - crates/app/src/scrollback.rs
 - crates/app/scenarios/find.toml (new)
 - crates/app/scenarios/find-dark.toml (new)
+- crates/app/src/strip.rs (new)
+- crates/app/src/divider.rs
+- crates/app/Cargo.toml
+- Cargo.lock
+- crates/app/scenarios/tab-clicked.toml
+- crates/app/scenarios/tab-closed-by-mouse.toml
+- crates/app/scenarios/tab-new-by-mouse.toml
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -606,9 +613,36 @@ Needs Step 35. After an update, and once a search is done, the rows from the top
 
 Proof: in `find.rs`, output that adds a match, that overwrites the current one on the live screen, that prunes it, and that changes nothing; a busy pane, where passes keep to one request and the interval; the view unmoved in each. `just check`, then the owner's app is rebuilt.
 
+### Step 37: One strip at the top of the window
+- delivers: R45, R46, R47, R48
+
+Needs nothing that is not on `main`.
+
+**The window** (`run`, `window.rs`) opens with `appears_transparent`, `app_owns_titlebar_drag` and a `traffic_light_position` of 14px across and 12px down, right for a button 16px high. Once it is open, the real height is read from the window's own close button (`NSApplication::windows`, then `standardWindowButton`, both safe in `objc2-app-kit`, which gains the features they need), and `Window::set_traffic_light_position` puts the lights at `(40 - height) / 2`. If no button is found the first position stays.
+
+**Moving and double click.** New, `strip.rs`: what a press on the bar has begun, decided without a window.
+
+- A press is on empty bar when no control took it: `watched` marks a control held before the bar's own listener runs. What is hovered is not asked, since it can be out of date.
+- The first movement with the left button still down asks for a move, once. The movement is heard by the window, not the strip, so a quick drag that has already left the strip counts.
+- **The pending drag is cleared** on any mouse up, on a press anywhere else, when the move starts (macOS keeps that mouse up for itself), and by a movement with no button down.
+- A double click counts only when both presses began on empty bar. Closing the last tab with two quick clicks puts the second on empty bar, and it must not zoom the window.
+- `AppWindow::new` takes what carries out a move or a double click as an argument, as it takes `reduce_motion`. `run` passes the real calls and tests a record, since GPUI's test window panics when asked to move.
+
+`placeholder` gains the same strip.
+
+**Room.** `tabs.rs` takes the strip's left edge, 86px or, when `Window::is_fullscreen`, 6px, into `bar_room`, `chips_room` and `render`. `smallest_window` (`divider.rs`) becomes 346px wide. The open name is cut to what leaves one 72px tab, and to no less than 72px.
+
+**Chips no longer push the bar over its edge.** `Measured::arrange` (`sessions.rs`) lets chips have half the room even when that leaves less than one 72px tab, and the tab is then drawn at 72px all the same. Chips get half only as far as one 72px tab still fits; the rest are not drawn, as C-sessions has it.
+
+**Leaving full screen.** GPUI draws after a change of size, but tells nobody when the transition ends (`window_did_exit_fullscreen`, `crates/gpui_macos/src/window.rs`), and nothing there shows that the last change of size comes after `is_fullscreen` turns false. So `observe_window_bounds` starts a watch: for two seconds after the last change of size it compares `is_fullscreen` with what was last drawn, every 100 ms, and asks for a draw only when they differ. One watch at a time, and none at rest.
+
+**Scenarios:** every point on the bar left of its empty space moves 80px right, and the comments that give one: `tab-clicked`, `tab-closed-by-mouse`, `tab-new-by-mouse`, `session-new`, `session-switch`, `close-asks-first`. `sessions-short-of-room.toml` says no tab is narrower than usual, which 80px less may end; correct it to what is drawn.
+
+Proof: in `strip.rs`, a move asked for once; none after a mouse up, a press elsewhere or a movement with no button; a double click; and two presses of which either was on a control. In `window.rs`, through the window's own events: a drag and a double click on empty bar and on the name, attached, connecting and disconnected; on a tab, a chip and each button nothing is asked for; a quick drag that leaves the strip in one movement; no program is sent anything; a window whose full screen ends after its last change of size is drawn again with the room. In `tabs.rs` and `sessions.rs`, R48's sums at 900px and at every width from 346px to 446px, **with none, one and five other sessions**, a short and a 240px name, one tab and twenty, in and out of full screen: nothing passes the right edge. The test with five sessions fails without the change to `arrange`. Stills of `sessions-at-rest.toml`, `sessions-short-of-room.toml`, `session-ended.toml` and `tab-clicked.toml`. `just check`, then the owner's app is rebuilt and C-title-bar's list goes to the owner.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35. Steps 11, 17, 18, 19, 20, 22, 24, 30 and 34 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34 and 37 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -634,6 +668,8 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **An owner's running server may be older than the app.** Find then says "needs a newer server" until that server is restarted, which ends what runs in it.
 - **`RowRef` relies on what the engine's reference holds** (a page, an x and a y), and an unchecked column would read out of bounds. Hence the refusal and its test. A new engine version must be checked against it.
 - **C-find** keeps full-screen programs, case, patterns and searching every pane out.
+- **Step 37's half that matters most cannot be tested here (C-title-bar):** the lights, the move, the double click and full screen are macOS's. What the app asks for is tested; what macOS does with it waits for the owner.
+- **Step 37 changes every still that shows the bar**, by the room on the left. Only the scenarios it names are run again.
 
 ## Proof
 
@@ -682,3 +718,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R42**: Step 35's tests in `window.rs`.
 - **R43**: Step 34's tests of the limit and its posted times, and Step 35's of one request at a time.
 - **R44**: Step 34's tests in `crates/kernel/src/find.rs` and `crates/server/tests/pane_find.rs`.
+- **R45**: Step 37's sums in `tabs.rs` and its stills; the lights by hand.
+- **R46**: Step 37's tests in `strip.rs` and `window.rs`; the movement by hand.
+- **R47**: Step 37's sums for full screen and its test of leaving it; the change by hand.
+- **R48**: Step 37's sums with none, one and five other sessions, and the scenarios that click in the bar.

@@ -465,6 +465,17 @@ impl Phase {
         }
     }
 
+    /// Asks for `tab` to be current, for a click or a key. The shown one is asked for too: a
+    /// switch away from it may be on its way. Nothing changes here until the server says so.
+    fn focus_tab(&mut self, tab: steg_sdk::TabId) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let target = tab_target(attachment.session_id, tab);
+        let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
+        send_call(attachment, "tab.focus", params);
+    }
+
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
     /// with no pane to send them to, so the caller keeps it from the input method.
     fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
@@ -3495,7 +3506,12 @@ impl Render for AppWindow {
                     window.viewport_size().width,
                     &self.tab_focus,
                     &theme,
-                    |_| |_: &ClickEvent, _: &mut Window, _: &mut App| {},
+                    |tab| {
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.phase.focus_tab(tab);
+                            cx.notify();
+                        })
+                    },
                 ))
             }
         }
@@ -8043,5 +8059,24 @@ mod attachment_tests {
             crate::tabs::title(&unlabelled, &attachment.programs),
             "shell"
         );
+    }
+
+    /// Clicking the shown tab while a switch away is on its way asks to stay: the server is
+    /// told, and the fetch that follows finds that tab current again.
+    #[test]
+    fn choosing_any_tab_asks_the_server_and_changes_nothing_here() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        for tab in [2, 1] {
+            phase.focus_tab(TabId::from_raw(tab));
+            let target = json!(target_of(tab));
+            assert_eq!(
+                server.next(),
+                Sent::Call(
+                    "tab.focus".to_owned(),
+                    Map::from_iter([("target".to_owned(), target)])
+                )
+            );
+        }
+        assert_eq!(shown(&phase), (1, side_by_side()));
     }
 }

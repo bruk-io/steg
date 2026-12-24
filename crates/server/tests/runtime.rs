@@ -1496,11 +1496,12 @@ fn tab_close_with_force_ends_every_program_in_scope_within_one_grace_window() {
     // the polite signal, so every one needs the escalation - a serial
     // "signal, wait the whole grace, escalate" loop would cost roughly
     // `4 * grace` at minimum; a shared window costs roughly one `grace`
-    // regardless of how many panes. The grace here (500ms) is
+    // regardless of how many panes. The grace here (1s) is
     // deliberately real, not `TEST_GRACE`'s usual 30ms: a bound tight
     // enough to separate "one window" from "four windows" needs a
-    // window wide enough that scheduling noise cannot close the gap.
-    let grace = Duration::from_millis(500);
+    // window wide enough that scheduling noise cannot close the gap: a
+    // hosted CI runner once took 1.09s with a 500ms grace.
+    let grace = Duration::from_secs(1);
     let runtime = Runtime::new(
         Arc::new(RealLauncher::default()),
         login_for_force_tests(),

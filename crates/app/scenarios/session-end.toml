@@ -1,0 +1,87 @@
+# "Session: End" ends the open session, with both its tabs (`a-window-to-work-in` task 51, R38):
+# asked and kept, then ended. The window then says so, and the other session is left. Every pane
+# runs a fixed program, so this can be drawn. What a question hears starts a fifth of a second
+# after it is drawn.
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "tests"
+program = ["sleep", "100"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf TWO; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 17 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = ">e", rows = 17 }
+
+[[step]]
+key = "n"
+expect_palette = { typed = ">en", rows = 1 }
+
+[[step]]
+key = "d"
+expect_palette = { typed = ">end", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "End session: steg-app", rows = 2 }
+
+[[step]]
+wait_ms = 300
+
+# Kept.
+[[step]]
+key = "enter"
+expect_palette = false
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 17 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = ">e", rows = 17 }
+
+[[step]]
+key = "n"
+expect_palette = { typed = ">en", rows = 1 }
+
+[[step]]
+key = "d"
+expect_palette = { typed = ">end", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "End session: steg-app", rows = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "down"
+expect_palette = { typed = "End session: steg-app", rows = 2 }
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+key = "enter"
+expect_shown_session = { sessions = 1, shown = 0 }
+
+[[step]]
+wait_ms = 100

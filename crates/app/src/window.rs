@@ -30,7 +30,7 @@ use crate::actions::{Action, PaneAction, SessionAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
-use crate::closing::{Closing, Running, Target};
+use crate::closing::{Closing, Found, Reading, Target};
 use crate::divider::{self, Divider, Drag};
 use crate::empty;
 use crate::ime::{self, ImeState};
@@ -917,10 +917,9 @@ impl Phase {
         let record = attachment.tabs.iter().find(|record| record.id == tab);
         let name = record.map(|record| tabs::title(record, &attachment.records));
         let closing = Closing {
-            target: Target {
+            target: Target::Tab {
                 session: attachment.session_id,
                 tab,
-                pane: None,
             },
             name: name.unwrap_or_default(),
         };
@@ -1207,8 +1206,27 @@ impl Phase {
         self.open_palette_at(None);
     }
 
-    /// Opens the palette, at `question` if there is one: what to close, and what is running in it.
-    fn open_palette_at(&mut self, question: Option<(Closing, Running)>) {
+    /// Asks whether to end the open session, whatever is running in it, and reads what that is
+    /// behind the question. Nothing while none is open or another is on its way.
+    fn ask_to_end_session(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if !may_act_on_tabs(attachment) {
+            return;
+        }
+        let session = attachment.session_id;
+        let record = attachment.sessions.iter().find(|open| open.id == session);
+        let closing = Closing {
+            target: Target::Session(session),
+            name: record.map(sessions::name).unwrap_or_default(),
+        };
+        let found = Found::Session(Reading::new(session));
+        self.open_palette_at(Some((closing, found)));
+    }
+
+    /// Opens the palette, at `question` if there is one: what to close, and what is known of it.
+    fn open_palette_at(&mut self, question: Option<(Closing, Found)>) {
         let Self::Attached(attachment) = self else {
             return;
         };
@@ -1226,8 +1244,8 @@ impl Phase {
             current,
             attachment.home.clone(),
         );
-        if let Some((closing, running)) = question {
-            palette.ask(closing, running);
+        if let Some((closing, found)) = question {
+            palette.ask(closing, found);
         }
         attachment.palette = Some(palette);
         spend_key(attachment);
@@ -1829,10 +1847,10 @@ fn close_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
     }
     let record = attachment.records.get(&pane);
     let closing = Closing {
-        target: Target {
+        target: Target::Pane {
             session: attachment.session_id,
             tab: attachment.tab_id,
-            pane: Some(pane),
+            pane,
         },
         name: caption::caption_props(record, false, None).title,
     };
@@ -1857,10 +1875,12 @@ fn send_forced_close(attachment: &mut Attachment, target: Target) {
 
 /// The call that closes `target`, without force.
 fn close_call(target: Target) -> (&'static str, Map<String, Value>) {
-    let tab = tab_target(target.session, target.tab);
-    let (method, target) = match target.pane {
-        Some(pane) => ("pane.close", format!("{tab}.{pane}")),
-        None => ("tab.close", tab),
+    let (method, target) = match target {
+        Target::Session(session) => ("session.close", session.to_string()),
+        Target::Tab { session, tab } => ("tab.close", tab_target(session, tab)),
+        Target::Pane { session, tab, pane } => {
+            ("pane.close", format!("{}.{pane}", tab_target(session, tab)))
+        }
     };
     let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
     (method, params)
@@ -3125,21 +3145,32 @@ impl Phase {
                 let is_refused = result
                     .as_ref()
                     .is_err_and(|error| error.code == steg_sdk::ErrorCode::ProgramRunning);
-                if is_refused {
-                    let tab = tab_target(closing.target.session, closing.target.tab);
-                    let params = Map::from_iter([("target".to_owned(), Value::String(tab))]);
-                    let tag = send_call(attachment, "pane.list", params);
-                    let refused = PendingClose::Refused(closing);
-                    attachment.closes.insert(tag, refused);
+                if !is_refused {
+                    return Some(false);
                 }
-                Some(false)
+                match closing.target {
+                    // Read behind the question, as when it was first asked.
+                    Target::Session(session) => {
+                        let found = Found::Session(Reading::new(session));
+                        self.open_palette_at(Some((closing, found)));
+                        Some(true)
+                    }
+                    Target::Tab { session, tab } | Target::Pane { session, tab, .. } => {
+                        let tab = Value::String(tab_target(session, tab));
+                        let params = Map::from_iter([("target".to_owned(), tab)]);
+                        let tag = send_call(attachment, "pane.list", params);
+                        let refused = PendingClose::Refused(closing);
+                        attachment.closes.insert(tag, refused);
+                        Some(false)
+                    }
+                }
             }
             PendingClose::Refused(closing) => {
                 // It may have gone meanwhile.
                 let running = closing.running(result);
                 let is_asked = running.is_some();
                 if let Some(running) = running {
-                    self.open_palette_at(Some((closing, running)));
+                    self.open_palette_at(Some((closing, Found::Read(running))));
                 }
                 Some(is_asked)
             }
@@ -4085,12 +4116,17 @@ impl AppWindow {
                 self.minding_composition(|this| this.phase.act_on_sessions(action, is_held));
                 cx.notify();
             }
-            Action::NewTab | Action::CloseTab | Action::NewSession if is_held => {}
+            Action::NewTab | Action::CloseTab | Action::NewSession | Action::EndSession
+                if is_held => {}
             Action::NewTab => {
                 self.minding_composition(|this| this.phase.new_tab());
                 cx.notify();
             }
             Action::CloseTab => self.phase.close_shown_tab(),
+            Action::EndSession => {
+                self.minding_composition(|this| this.phase.ask_to_end_session());
+                cx.notify();
+            }
             Action::NewSession => {
                 self.minding_composition(|this| this.phase.new_session());
                 cx.notify();

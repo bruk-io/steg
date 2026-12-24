@@ -1009,7 +1009,9 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
         ("Session: Previous", "cmd-ctrl-up"),
         ("Session: Next", "cmd-ctrl-down"),
     ];
-    let titles: Vec<_> = TABLE.iter().filter_map(|entry| entry.title).collect();
+    // "Session: End" has neither, and asks before it does anything: `closing.rs` here.
+    let titles = TABLE.iter().filter_map(|entry| entry.title);
+    let titles: Vec<_> = titles.filter(|title| *title != "Session: End").collect();
     assert_eq!(rows.map(|(title, _)| title).to_vec(), titles);
     // Starts with what doing nothing leaves, so a row that does nothing is found too.
     let mut all = vec![done_in(&mut shown_among_many(cx))];
@@ -1050,12 +1052,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(16));
+    assert_eq!(count(&mut shown), Some(17));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(16));
+    assert_eq!(count(&mut shown), Some(17));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

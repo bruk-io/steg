@@ -45,6 +45,8 @@ kind: plan
 - crates/server/src/runtime/start.rs
 - crates/server/tests/zsh.rs (new)
 - crates/sdk/src/screen.rs
+- crates/sdk/src/description/shapes.rs
+- crates/steg/tests/cli_exit_statuses.rs
 - crates/kernel/src/terminal.rs
 - crates/server/src/runtime/input.rs
 - crates/app/scenarios/terminal-colours-light.toml (new)
@@ -109,6 +111,20 @@ kind: plan
 - crates/app/scenarios/tab-clicked.toml
 - crates/app/scenarios/tab-closed-by-mouse.toml
 - crates/app/scenarios/tab-new-by-mouse.toml
+- crates/kernel/src/pane.rs
+- crates/kernel/src/terminal.rs
+- crates/sdk/src/screen.rs
+- crates/sdk/src/description/shapes.rs
+- crates/steg/tests/cli_exit_statuses.rs
+- crates/server/src/front.rs
+- crates/server/src/dispatch/kernel_error.rs
+- crates/server/src/runtime/attach.rs
+- crates/server/tests/pane_start.rs (new)
+- crates/app/src/ended.rs (new)
+- crates/app/scenarios/ended-program.toml
+- crates/app/scenarios/ended-program-dark.toml (new)
+- crates/app/scenarios/run-again.toml (new)
+- docs/spec/doc-2 - Spec-CLI.md
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -640,9 +656,54 @@ Needs nothing that is not on `main`.
 
 Proof: in `strip.rs`, a move asked for once; none after a mouse up, a press elsewhere or a movement with no button; a double click; and two presses of which either was on a control. In `window.rs`, through the window's own events: a drag and a double click on empty bar and on the name, attached, connecting and disconnected; on a tab, a chip and each button nothing is asked for; a quick drag that leaves the strip in one movement; no program is sent anything; a window whose full screen ends after its last change of size is drawn again with the room. In `tabs.rs` and `sessions.rs`, R48's sums at 900px and at every width from 346px to 446px, **with none, one and five other sessions**, a short and a 240px name, one tab and twenty, in and out of full screen: nothing passes the right edge. The test with five sessions fails without the change to `arrange`. Stills of `sessions-at-rest.toml`, `sessions-short-of-room.toml`, `session-ended.toml` and `tab-clicked.toml`. `just check`, then the owner's app is rebuilt and C-title-bar's list goes to the owner.
 
+### Step 38: The server runs an ended pane's command again
+- delivers: R50, R52
+
+Needs nothing that is not on `main`. The server's part of R50.
+
+**The method.** `pane.start` (`description/methods/pane.rs`) takes the target and an optional `run`, and answers with nothing; doc-2's section 8 gains its row. A new function in `runtime/start.rs` does all of it under the one state lock:
+
+1. Refuse with `ProgramRunning` when the pane is running, or `run` is not its latest run; the message says which, and the code's summary says both.
+2. Refuse with `ProgramFailed` when the starting directory, `Program::cwd` and never `Pane::cwd`, is gone.
+3. `launch_spec` with the pane's present size, then `PaneHandle::restart`. If it fails the tree is untouched.
+4. `Tree::restart_program`, which also clears the pane's title and reported folder. Then `pane.status_changed`, and `pane.title_changed` and `pane.cwd_changed` where those changed.
+
+**A fast program's exit comes after its restart, in both places it is recorded.**
+
+- In the tree: the control thread needs the same lock to record an exit, so it waits for step 4.
+- In the pane's worker: `PaneHandle::restart` starts the relay thread before it sends `Resume`, so a quick exit can be queued first, and `Resume` then marks a dead program as running for good. The relay must read nothing until `Resume` has been sent.
+
+**Runs are numbered** from 1. The kernel's `Pane` and the pane's worker each count, at the start and at each restart. The worker puts its number in the attach answer with the snapshot, so the two agree, and `PaneAttached` gains `run`, absent from an older server.
+
+**What the last run left** is cleared by the worker on `Resume`, before any new output, in a new `Terminal` method: an unfinished sequence is ended, then the alternate screen, modes, keyboard protocol, scroll region, character set, style, cursor, title, folder and any palette or colour the program set. `Terminal::reset` cannot do it, as it clears the scrollback too. The cursor then goes to the first empty line under the last row with text. `Front` starts afresh, so an old title is not reported again.
+
+Proof: in `pane_start.rs`, a second run's output under the first's, its size, and its starting directory after a run that reported another by OSC 7; the title and folder gone from the record; `true` run fifty times over, each ending as ended with its own run number; two requests naming one ending, the second refused while the new run lasts and after it; a missing directory and a missing program, each leaving the pane ended with its output; a shell pane refused. In the kernel, a terminal left in the alternate screen, in the middle of a sequence, with every mode on, compared with a new one. A worker test that holds `Resume` back while the program ends, which fails without the relay's wait. The command line's statuses and `--run`. `just check`.
+
+### Step 39: Return runs an ended program again
+- delivers: R49, R50, R51
+
+Needs Step 38.
+
+**The words.** `describe_end` gives one or two lines. **`place_end_words` is given how many**, and makes room for them all: the last fit with an empty line is `output + 1 + lines`, and a full pane gives up two rows, not one. Its table of cases is redone for two lines, for one, and for a pane one row high, where the first line stays.
+
+**Whether a Return counts** is decided in a new `ended.rs`, without a window, from the app's `Clock`. Each pane's `AttachedState` holds:
+
+- when the offer was first drawn, cleared by any key press and whenever it is not drawn (scrolled away, another tab, the palette open);
+- whether a line of typed text is open. Text by key, paste or input method opens it; Return, Ctrl-C, Ctrl-D and Ctrl-U close it, the last three without using up the next Return. Text typed on the alternate screen while the program runs does not open one. **Once the program has ended text always does**, whichever screen it died on.
+
+`on_key_down` asks it after the spent key, the palette, the find field and the bound shortcuts, and never when a hold is on or a composition is open. A repeat never counts. No other path, `send_to_current_pane` among them, can run anything. With the offer scrolled away, Return resets the view.
+
+**The answer.** The request names the run of the pane's attachment. One at a time for each pane.
+
+- Granted, or `ProgramRunning`: the pane is attached to again, in the reconciliation there is, by letting `decide_new_leaves_to_attach` name an ended pane that is known to have run since. Its old state stays drawn until the new one replaces it.
+- `ProgramFailed`: "could not run it". An unknown method, or an attachment with no run number: "needs a newer server".
+- `pane.status_changed` to running, for any ended pane this window holds, does the same as granted, whoever asked. If the new run is over by then, its attachment says so and carries its own number.
+
+Proof: in `ended.rs` and `window.rs`, each case of R51 sends nothing: `ls` typed before the end, after it, and across it, then a pause and Return; the Return after that sends one. `ls`, then each of Ctrl-C, Ctrl-D and Ctrl-U, a pause and Return sends one. `q` typed on the alternate screen, then the end, a pause and Return sends one; `q` typed after a program died there, then Return, sends none. Each answer above, a second window's run, and Cmd-W on an ended pane. Stills of `ended-program.toml`, in dark too, and of `run-again.toml`, which ends, runs again and ends. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34 and 37 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37 and 38 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -670,6 +731,8 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **C-find** keeps full-screen programs, case, patterns and searching every pane out.
 - **Step 37's half that matters most cannot be tested here (C-title-bar):** the lights, the move, the double click and full screen are macOS's. What the app asks for is tested; what macOS does with it waits for the owner.
 - **Step 37 changes every still that shows the bar**, by the room on the left. Only the scenarios it names are run again.
+- **Step 39 is the one that could run something unasked.** Hence one place that decides, one path to it, and a test for each way R51 names.
+- **Step 38 changes how a restarted program's first output reaches the worker.** A relay never released would leave the pane silent; the test that runs `true` fifty times would hang on it.
 
 ## Proof
 
@@ -722,3 +785,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R46**: Step 37's tests in `strip.rs` and `window.rs`; the movement by hand.
 - **R47**: Step 37's sums for full screen and its test of leaving it; the change by hand.
 - **R48**: Step 37's sums with none, one and five other sessions, and the scenarios that click in the bar.
+- **R49**: Step 39's tests of the words and of `place_end_words`, and the stills of `ended-program.toml` and `ended-program-dark.toml`.
+- **R50**: Step 38's tests in `pane_start.rs` and the kernel, Step 39's of each answer, and `run-again.toml`.
+- **R51**: Step 39's tests in `ended.rs` and `window.rs`, and Step 38's of two requests naming one ending.
+- **R52**: Step 38's tests in `pane_start.rs` and of the command line.

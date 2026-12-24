@@ -8171,7 +8171,10 @@ mod attachment_tests {
             let Phase::Attached(attachment) = phase else {
                 panic!("attached");
             };
-            (attachment.pane_lists.len(), attachment.pane_list_queue.len())
+            (
+                attachment.pane_lists.len(),
+                attachment.pane_list_queue.len(),
+            )
         };
         assert_eq!(outstanding(&phase), (8, 92));
         while !server.unanswered.iter().any(|(_, m)| m == "pane.list") {

@@ -171,79 +171,84 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
         .relative()
         .w(size)
         .h(size)
-        .child(div().absolute().size_full().child(canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds, (), window, _cx| {
-                let centre = bounds.center();
-                paint_arc(window, centre, radius, thickness, 0.0, 360.0, track);
-                match status {
-                    Status::Running { progress } => {
-                        for band in ring_bands(progress, &ramp_extended) {
-                            paint_arc(
-                                window,
-                                centre,
-                                radius,
-                                thickness,
-                                band.start_deg,
-                                band.sweep_deg,
-                                band.colour,
-                            );
+        .child(
+            div().absolute().size_full().child(
+                canvas(
+                    move |_bounds, _window, _cx| (),
+                    move |bounds, (), window, _cx| {
+                        let centre = bounds.center();
+                        paint_arc(window, centre, radius, thickness, 0.0, 360.0, track);
+                        match status {
+                            Status::Running { progress } => {
+                                for band in ring_bands(progress, &ramp_extended) {
+                                    paint_arc(
+                                        window,
+                                        centre,
+                                        radius,
+                                        thickness,
+                                        band.start_deg,
+                                        band.sweep_deg,
+                                        band.colour,
+                                    );
+                                }
+                            }
+                            Status::RunningUnknown | Status::Bell => {
+                                // The still (Reduce-Motion) form (this module's own doc): three
+                                // short segments of the ramp's own first three stops, clustered
+                                // 30 degrees apart - read directly from the artifact's own three
+                                // circles (`stroke-dasharray="3.17 37.70"`, `rotate(-50/-20/10)`):
+                                // `3.17/37.70*360 ≈ 30.3°` sweep each, starting 30° apart; this
+                                // function's own 0-at-top, clockwise frame adds 90° to each SVG
+                                // rotation (-50→40, -20→70, 10→100) - evenly spread around the
+                                // whole ring, as an earlier version of this code wrongly drew it,
+                                // is a different picture, not this one.
+                                const START_DEG: [f32; 3] = [40.0, 70.0, 100.0];
+                                const SWEEP_DEG: f32 = 30.27;
+                                for (index, (_, colour)) in ramp_extended.iter().take(3).enumerate()
+                                {
+                                    paint_arc(
+                                        window,
+                                        centre,
+                                        radius,
+                                        thickness,
+                                        START_DEG[index],
+                                        SWEEP_DEG,
+                                        *colour,
+                                    );
+                                }
+                            }
+                            Status::Blocked { progress } => {
+                                paint_arc(
+                                    window,
+                                    centre,
+                                    radius,
+                                    thickness,
+                                    0.0,
+                                    progress.clamp(0.0, 100.0) * 3.6,
+                                    blocked,
+                                );
+                            }
+                            Status::Done => {
+                                paint_arc(window, centre, radius, thickness, 0.0, 360.0, done);
+                            }
+                            Status::Error { progress } => {
+                                paint_arc(
+                                    window,
+                                    centre,
+                                    radius,
+                                    thickness,
+                                    0.0,
+                                    progress.clamp(0.0, 100.0) * 3.6,
+                                    error,
+                                );
+                            }
                         }
-                    }
-                    Status::RunningUnknown | Status::Bell => {
-                        // The still (Reduce-Motion) form (this module's own doc): three
-                        // short segments of the ramp's own first three stops, clustered
-                        // 30 degrees apart - read directly from the artifact's own three
-                        // circles (`stroke-dasharray="3.17 37.70"`, `rotate(-50/-20/10)`):
-                        // `3.17/37.70*360 ≈ 30.3°` sweep each, starting 30° apart; this
-                        // function's own 0-at-top, clockwise frame adds 90° to each SVG
-                        // rotation (-50→40, -20→70, 10→100) - evenly spread around the
-                        // whole ring, as an earlier version of this code wrongly drew it,
-                        // is a different picture, not this one.
-                        const START_DEG: [f32; 3] = [40.0, 70.0, 100.0];
-                        const SWEEP_DEG: f32 = 30.27;
-                        for (index, (_, colour)) in ramp_extended.iter().take(3).enumerate() {
-                            paint_arc(
-                                window,
-                                centre,
-                                radius,
-                                thickness,
-                                START_DEG[index],
-                                SWEEP_DEG,
-                                *colour,
-                            );
-                        }
-                    }
-                    Status::Blocked { progress } => {
-                        paint_arc(
-                            window,
-                            centre,
-                            radius,
-                            thickness,
-                            0.0,
-                            progress.clamp(0.0, 100.0) * 3.6,
-                            blocked,
-                        );
-                    }
-                    Status::Done => {
-                        paint_arc(window, centre, radius, thickness, 0.0, 360.0, done);
-                    }
-                    Status::Error { progress } => {
-                        paint_arc(
-                            window,
-                            centre,
-                            radius,
-                            thickness,
-                            0.0,
-                            progress.clamp(0.0, 100.0) * 3.6,
-                            error,
-                        );
-                    }
-                }
-            },
+                    },
+                )
+                // A canvas has no size of its own, and the ring is centred on its bounds.
+                .size_full(),
+            ),
         )
-        // A canvas has no size of its own, and the ring is centred on its bounds.
-        .size_full()))
         .when_some(badge, |this, badge| this.child(badge))
 }
 

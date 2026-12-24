@@ -24,6 +24,7 @@ mod detach;
 mod dispatch;
 mod env;
 mod error;
+mod fit;
 mod front;
 mod idle;
 mod listen;

@@ -56,9 +56,12 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
-use steg_sdk::{EndReason, Frame, Page, PaneId, RowId, Screen, ScreenUpdate, Size, encode_frame};
+use steg_sdk::{
+    EndReason, Frame, MAX_PAYLOAD, Page, PaneId, RowId, Screen, ScreenUpdate, Size, encode_frame,
+};
 
 use crate::error::Error;
+use crate::fit;
 use crate::front::{Front, Groups};
 use crate::outbound::{EnqueueDataError, Outbound};
 use crate::process;
@@ -402,6 +405,29 @@ struct Attachment {
 enum AttachState {
     CaughtUp(u64),
     NeedsResync,
+    /// The attach reply had no room for every row (`crate::fit`), so what this attachment holds
+    /// is wrong until the rest is sent, even if nothing on the screen changes. [`run_tick`]
+    /// sends it on the first tick after arming, without waiting for a change.
+    HoldsPart,
+}
+
+/// The most bytes of screen an attach reply carries. The rest of the frame is for what the reply
+/// wraps it in (`Control::Reply` around `PaneAttached`), which is far smaller.
+const ATTACH_SCREEN_LIMIT: usize = MAX_PAYLOAD - 1024;
+
+/// Encodes `update` as the frames that carry it on `stream`, in order.
+fn update_frames(stream: u32, update: &ScreenUpdate, knows_size: bool) -> Vec<Vec<u8>> {
+    frames_of(stream, fit::payloads(update, knows_size, MAX_PAYLOAD))
+}
+
+fn frames_of(stream: u32, payloads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    payloads
+        .into_iter()
+        .map(|payload| {
+            encode_frame(&Frame::control(stream, payload))
+                .expect("fit::payloads keeps every payload within MAX_PAYLOAD")
+        })
+        .collect()
 }
 
 /// What happened to a pane's program, reported out of its worker thread.
@@ -1463,11 +1489,16 @@ fn worker_loop(
                         // only ever later, after a real resize.
                         let id = AttachmentId(next_attachment_id);
                         next_attachment_id += 1;
+                        let (screen, incomplete) = fit::screen_within(screen, ATTACH_SCREEN_LIMIT);
                         attachments.push(Attachment {
                             id,
                             stream,
                             outbound: None,
-                            caught_up_to: AttachState::CaughtUp(tracked_seq),
+                            caught_up_to: if incomplete {
+                                AttachState::HoldsPart
+                            } else {
+                                AttachState::CaughtUp(tracked_seq)
+                            },
                             last_told_size: screen.size,
                         });
                         Ok((id, screen))
@@ -1523,17 +1554,13 @@ fn worker_loop(
                             // `changes_since`'s own tracked point - so
                             // there is no more meaningful value to put
                             // here than the one already in scope.
+                            let knows_size = screen.size == attachment.last_told_size;
                             let full = ScreenUpdate::Full {
                                 screen,
                                 seq: tracked_seq,
                             };
-                            let payload = serde_json::to_vec(&full)
-                                .expect("ScreenUpdate always serialises to JSON");
-                            if let Ok(bytes) =
-                                encode_frame(&Frame::control(attachment.stream, payload))
-                            {
-                                let _ = outbound.enqueue_data(attachment.stream, bytes);
-                            }
+                            let frames = update_frames(attachment.stream, &full, knows_size);
+                            let _ = outbound.enqueue_data_parts(attachment.stream, frames);
                         }
                         let payload = serde_json::to_vec(&ScreenUpdate::Ended { reason })
                             .expect("ScreenUpdate always serialises to JSON");
@@ -1664,20 +1691,21 @@ fn run_tick(terminal: &mut Terminal, tracked_seq: &mut u64, attachments: &mut [A
         current_size.is_some_and(|size| size != attachment.last_told_size)
     };
 
-    let any_work = attachments
-        .iter()
-        .any(|a| a.outbound.is_some() && (content_changed || size_stale(a)));
+    let any_work = attachments.iter().any(|a| {
+        a.outbound.is_some()
+            && (content_changed || size_stale(a) || a.caught_up_to == AttachState::HoldsPart)
+    });
     if !any_work {
         return;
     }
     *tracked_seq = new_seq;
 
-    // The JSON payload for an attachment that is caught up on *both*
+    // The JSON payloads for an attachment that is caught up on *both*
     // content and size - built once, shared by every such attachment,
     // not recomputed per attachment (decision-2 section 3's own point:
     // one update per tick, fanned out). Framed separately per attachment
     // below, since the stream id is part of the frame, not the payload.
-    let mut ready_payload: Option<Vec<u8>> = None;
+    let mut ready_payloads: Option<Vec<Vec<u8>>> = None;
 
     for attachment in attachments.iter_mut() {
         let Some(outbound) = attachment.outbound.clone() else {
@@ -1687,16 +1715,17 @@ fn run_tick(terminal: &mut Terminal, tracked_seq: &mut u64, attachments: &mut [A
             matches!(attachment.caught_up_to, AttachState::CaughtUp(seq) if seq == previous);
         let needs_size_catch_up = size_stale(attachment);
 
-        if !content_changed && !needs_size_catch_up {
+        let holds_part = attachment.caught_up_to == AttachState::HoldsPart;
+
+        if !content_changed && !needs_size_catch_up && !holds_part {
             continue; // nothing new for this attachment specifically
         }
 
-        let payload = if content_changed && content_ready && !needs_size_catch_up {
-            ready_payload
-                .get_or_insert_with(|| {
-                    serde_json::to_vec(&outcome).expect("ScreenUpdate always serialises to JSON")
-                })
-                .clone()
+        let frames = if content_changed && content_ready && !needs_size_catch_up {
+            let payloads = ready_payloads
+                .get_or_insert_with(|| fit::payloads(&outcome, true, MAX_PAYLOAD))
+                .clone();
+            frames_of(attachment.stream, payloads)
         } else {
             // Needs a fresh, independent, scrollback-free screen - never
             // the tick's own `outcome` (which may be a `Delta` this
@@ -1712,13 +1741,10 @@ fn run_tick(terminal: &mut Terminal, tracked_seq: &mut u64, attachments: &mut [A
                 screen,
                 seq: new_seq,
             };
-            serde_json::to_vec(&full).expect("ScreenUpdate always serialises to JSON")
+            update_frames(attachment.stream, &full, !needs_size_catch_up)
         };
 
-        let bytes = encode_frame(&Frame::control(attachment.stream, payload))
-            .expect("a screen update fits under the frame cap");
-
-        match outbound.enqueue_data(attachment.stream, bytes) {
+        match outbound.enqueue_data_parts(attachment.stream, frames) {
             Ok(()) => {
                 attachment.caught_up_to = AttachState::CaughtUp(new_seq);
                 if let Some(size) = current_size {
@@ -1726,7 +1752,9 @@ fn run_tick(terminal: &mut Terminal, tracked_seq: &mut u64, attachments: &mut [A
                 }
             }
             Err(EnqueueDataError::Full | EnqueueDataError::NotOpen) => {
-                attachment.caught_up_to = AttachState::NeedsResync;
+                if !holds_part {
+                    attachment.caught_up_to = AttachState::NeedsResync;
+                }
                 // `last_told_size` is left exactly as it was: this
                 // attachment did not actually receive anything, so it is
                 // no more caught up on size than it was before this tick

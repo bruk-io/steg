@@ -23,7 +23,7 @@ use super::handshake::{
     ClientHello, Handshake, PROTOCOL_VERSION, STEG_MAGIC, ServerHello, check_hello,
 };
 use crate::client_kind::ClientKind;
-use crate::description::{ApiError, Description, Request, Response, validate};
+use crate::description::{ApiError, Description, ErrorCode, Request, Response, validate};
 use crate::ids::ClientId;
 
 /// Which end of a connection this value is driving. Nothing here changes
@@ -490,15 +490,33 @@ impl Connection {
     /// Answers a request, matched by id, with its result or its error
     /// (AC #5).
     ///
+    /// A result too large for one frame is answered with
+    /// [`ErrorCode::EngineFailed`] and a message that says so: a pane's
+    /// whole scrollback can be that large (`pane.capture`), and the caller
+    /// is owed an answer either way.
+    ///
     /// # Panics
-    /// Never in practice: a response stays far under the 8 MiB frame cap.
+    /// Never in practice: only an error's own message over the frame cap
+    /// would.
     #[must_use]
     pub fn reply(id: u64, response: Response) -> Vec<u8> {
         let payload = Control::Reply { id, response }
             .to_payload()
             .expect("Control always serializes to JSON");
-        encode_frame(&Frame::control(CONTROL_STREAM, payload))
-            .expect("a reply fits under the frame cap")
+        encode_frame(&Frame::control(CONTROL_STREAM, payload)).unwrap_or_else(|_| {
+            let refusal = ApiError::new(
+                ErrorCode::EngineFailed,
+                "the answer is too large to send in one reply; ask for less",
+            );
+            let payload = Control::Reply {
+                id,
+                response: Response::Error(refusal),
+            }
+            .to_payload()
+            .expect("Control always serializes to JSON");
+            encode_frame(&Frame::control(CONTROL_STREAM, payload))
+                .expect("a short error fits under the frame cap")
+        })
     }
 
     /// Emits an event on stream 0. Carries no id, so a long-lived

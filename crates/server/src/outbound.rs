@@ -305,9 +305,24 @@ impl Outbound {
         self.lock().remove_stream(stream);
     }
 
-    /// Queues opaque bytes on an already-open data stream - called once per
-    /// armed attachment, per tick, by `crate::pane::run_tick` (TASK-1.47).
+    /// [`Outbound::enqueue_data_parts`] with one frame.
+    #[cfg(test)]
     pub(crate) fn enqueue_data(&self, stream: u32, bytes: Vec<u8>) -> Result<(), EnqueueDataError> {
+        self.enqueue_data_parts(stream, vec![bytes])
+    }
+
+    /// Queues one update's frames on an already-open data stream - called once per armed
+    /// attachment, per tick, by `crate::pane::run_tick` (TASK-1.47). Nearly always one frame; a
+    /// screen too large for one is several (`crate::fit`), queued all or none: a client left
+    /// with half an update would hold a screen that never was.
+    ///
+    /// An empty queue takes them however many they are, or an update of more than [`DATA_CAP`]
+    /// frames could never be sent.
+    pub(crate) fn enqueue_data_parts(
+        &self,
+        stream: u32,
+        parts: Vec<Vec<u8>>,
+    ) -> Result<(), EnqueueDataError> {
         let mut queues = self.lock();
         if queues.closed {
             return Err(EnqueueDataError::Closed);
@@ -315,10 +330,10 @@ impl Outbound {
         let Some(queue) = queues.data.get_mut(&stream) else {
             return Err(EnqueueDataError::NotOpen);
         };
-        if queue.len() >= DATA_CAP {
+        if !queue.is_empty() && queue.len() + parts.len() > DATA_CAP {
             return Err(EnqueueDataError::Full);
         }
-        queue.push_back(bytes);
+        queue.extend(parts);
         self.ready.notify_one();
         Ok(())
     }
@@ -535,6 +550,28 @@ mod tests {
             read_exact_bytes(&mut client, b"only-this".len()),
             b"only-this"
         );
+    }
+
+    #[test]
+    fn an_update_in_parts_is_queued_whole_or_not_at_all() {
+        let outbound = Outbound::new();
+        outbound.open_stream(1);
+        let parts = |count: usize| vec![b"part".to_vec(); count];
+        // More than the queue holds, and nothing ahead of it: it could never go otherwise.
+        assert_eq!(outbound.enqueue_data_parts(1, parts(DATA_CAP + 1)), Ok(()));
+        assert_eq!(
+            outbound.enqueue_data_parts(1, parts(1)),
+            Err(EnqueueDataError::Full)
+        );
+
+        outbound.open_stream(2);
+        assert_eq!(outbound.enqueue_data_parts(2, parts(DATA_CAP - 1)), Ok(()));
+        assert_eq!(
+            outbound.enqueue_data_parts(2, parts(2)),
+            Err(EnqueueDataError::Full)
+        );
+        // The refused update left nothing behind, so there is still room for one.
+        assert_eq!(outbound.enqueue_data_parts(2, parts(1)), Ok(()));
     }
 
     #[test]

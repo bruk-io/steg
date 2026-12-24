@@ -50,7 +50,7 @@ use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
-    TabId, TabRecord, TreeEvent, WireRole, connect, description, parse_server_hello,
+    SessionId, TabId, TabRecord, TreeEvent, WireRole, connect, description, parse_server_hello,
 };
 
 use crate::client::ClientEvent;
@@ -109,6 +109,9 @@ pub struct Attached {
     /// covers. `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07: the
     /// slash form no longer exists at all).
     pub tab_target: String,
+    /// The session this window shows: what it asks for the current tab and the list of tabs,
+    /// and what a new tab's targets are built from.
+    pub session_id: SessionId,
     /// The tab's own identifier, typed (`a-window-to-work-in` task 11) - `tab_target` is
     /// this same value already formatted for the wire, but a `TreeEvent`'s own fields
     /// (`TabFocused`/`PaneFocused`'s own `tab: TabId`) carry the typed id, never the
@@ -362,6 +365,9 @@ fn attach_over(
         &sessions,
         program,
     )?;
+    let typed_session_id: SessionId = session_id
+        .parse()
+        .map_err(|err| StartupError::Protocol(format!("session id {session_id}: {err}")))?;
 
     // `a-window-to-work-in` task 10: the one subscription this app ever opens, alongside
     // the other control requests above and below, before this connection is ever handed
@@ -442,7 +448,7 @@ fn attach_over(
         "tab.list",
         params(&[("target", json!(session_id))]),
     )?)?;
-    let tab_id = first_id(&tabs, "tab.list")?;
+    let tab_id = choose_tab(&tabs, current_tab_of(&sessions, &session_id))?;
 
     let (tab_id, tab_record) = resolve_tab(
         &mut stream,
@@ -553,6 +559,7 @@ fn attach_over(
         shutdown_handle,
         write_handle,
         tab_target,
+        session_id: typed_session_id,
         tab_id: tab_record_id,
         current_pane,
         layout,
@@ -704,6 +711,31 @@ fn resolve_tab(
     let tab_record: TabRecord = serde_json::from_value(tab_record_value)
         .map_err(|err| StartupError::Protocol(format!("tab.show: {err}")))?;
     Ok((tab_id, tab_record))
+}
+
+/// The current tab `session.list` gave for `session_id`: none for a session made just now.
+fn current_tab_of<'a>(sessions: &'a Value, session_id: &str) -> Option<&'a str> {
+    sessions
+        .as_array()?
+        .iter()
+        .find(|record| record.get("id").and_then(Value::as_str) == Some(session_id))?
+        .get("current_tab")?
+        .as_str()
+}
+
+/// The tab to attach to: the current one if `tabs` still lists it, else the first (a new
+/// session, or a tab closed since `session.list` answered).
+fn choose_tab(tabs: &Value, current: Option<&str>) -> Result<String, StartupError> {
+    let listed = current.filter(|current| {
+        tabs.as_array().is_some_and(|tabs| {
+            tabs.iter()
+                .any(|tab| tab.get("id").and_then(Value::as_str) == Some(*current))
+        })
+    });
+    match listed {
+        Some(id) => Ok(id.to_owned()),
+        None => first_id(tabs, "tab.list"),
+    }
 }
 
 fn first_id(records: &Value, method: &'static str) -> Result<String, StartupError> {
@@ -1458,13 +1490,13 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "session.list",
-            json!([{"id": "sess", "label": SESSION_LABEL}]),
+            json!([{"id": "0000000a", "label": SESSION_LABEL}]),
         );
         let (id, params) =
             read_one_request(&mut server_side, &mut server_connection, "event.watch");
         assert_eq!(
             params.get("target"),
-            Some(&json!("sess")),
+            Some(&json!("0000000a")),
             "event.watch must target the session this window shows"
         );
         assert_eq!(
@@ -1485,6 +1517,51 @@ mod tests {
         // own closure return, with nothing left in this test needing that result.
         drop(server_side);
         let _ = bounded_join(worker);
+    }
+
+    /// Which tab `attach_over` asks for its panes, given these replies.
+    fn tab_asked_for(current_tab: &str) -> Value {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let slot_for_worker = Arc::clone(&slot);
+        let worker = thread::spawn(move || {
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+        });
+
+        let mut server_connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut server_connection);
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "session.list",
+            json!([{"id": "0000000a", "label": SESSION_LABEL, "current_tab": current_tab}]),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "event.watch",
+            sample_tree_snapshot_value(),
+        );
+        answer_one(
+            &mut server_side,
+            &mut server_connection,
+            "tab.list",
+            json!([{"id": "00000001"}, {"id": "00000002"}]),
+        );
+        let (_id, params) = read_one_request(&mut server_side, &mut server_connection, "pane.list");
+        drop(server_side);
+        let _ = bounded_join(worker);
+        params.get("target").cloned().unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn start_up_attaches_the_sessions_current_tab_not_the_first() {
+        assert_eq!(tab_asked_for("00000002"), json!("0000000a:00000002"));
+    }
+
+    #[test]
+    fn a_current_tab_that_is_no_longer_listed_falls_back_to_the_first() {
+        assert_eq!(tab_asked_for("00000009"), json!("0000000a:00000001"));
     }
 
     /// Drives `attach_over` through a full, successful attach after answering
@@ -1509,7 +1586,7 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "session.list",
-            json!([{"id": "sess", "label": SESSION_LABEL}]),
+            json!([{"id": "0000000a", "label": SESSION_LABEL}]),
         );
         let (id, _params) =
             read_one_request(&mut server_side, &mut server_connection, "event.watch");
@@ -1646,7 +1723,7 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "session.list",
-            json!([{"id": "sess", "label": SESSION_LABEL}]),
+            json!([{"id": "0000000a", "label": SESSION_LABEL}]),
         );
         answer_one(
             &mut server_side,
@@ -1741,7 +1818,7 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "session.list",
-            json!([{"id": "sess", "label": SESSION_LABEL}]),
+            json!([{"id": "0000000a", "label": SESSION_LABEL}]),
         );
         answer_one(
             &mut server_side,
@@ -1820,7 +1897,7 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "session.list",
-            json!([{"id": "sess", "label": SESSION_LABEL}]),
+            json!([{"id": "0000000a", "label": SESSION_LABEL}]),
         );
         answer_one(
             &mut server_side,
@@ -2051,7 +2128,7 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "session.list",
-            json!([{"id": "sess", "label": SESSION_LABEL}]),
+            json!([{"id": "0000000a", "label": SESSION_LABEL}]),
         );
         answer_one(
             &mut server_side,

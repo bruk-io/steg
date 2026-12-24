@@ -14,11 +14,11 @@ use std::thread::JoinHandle;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle,
-    Focusable, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task,
-    TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _,
+    Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
@@ -36,6 +36,7 @@ use crate::scrollback::Scrollback;
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
+use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
 
 /// Everything this window holds once attached, per pane: the model a background thread
@@ -161,6 +162,11 @@ struct Attachment {
     session_id: steg_sdk::SessionId,
     /// The session's tabs as the last committed cycle fetched them, in the server's order.
     tabs: Vec<steg_sdk::TabRecord>,
+    /// The program of each pane read so far, which names an unlabelled tab. A pane's program
+    /// never changes, so none is read twice.
+    programs: HashMap<steg_sdk::PaneId, String>,
+    /// `pane.list` calls not answered yet, by the pane whose program each was sent for.
+    program_requests: HashMap<CallTag, steg_sdk::PaneId>,
     /// Streams of panes no longer shown, until the server confirms their detach. What still
     /// arrives on one is ignored.
     detaching: HashSet<u32>,
@@ -590,6 +596,49 @@ fn session_params(attachment: &Attachment) -> Map<String, Value> {
         "target".to_owned(),
         Value::String(attachment.session_id.to_string()),
     )])
+}
+
+/// Asks for the panes of each unlabelled tab whose current pane's program is not known or
+/// already asked for.
+fn request_programs(attachment: &mut Attachment) {
+    let unknown: Vec<(steg_sdk::TabId, steg_sdk::PaneId)> = attachment
+        .tabs
+        .iter()
+        .filter(|tab| {
+            tab.label.is_none()
+                && !attachment.programs.contains_key(&tab.current_pane)
+                && !attachment
+                    .program_requests
+                    .values()
+                    .any(|pane| *pane == tab.current_pane)
+        })
+        .map(|tab| (tab.id, tab.current_pane))
+        .collect();
+    for (tab, pane) in unknown {
+        let target = tab_target(attachment.session_id, tab);
+        let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
+        let tag = send_call(attachment, "pane.list", params);
+        attachment.program_requests.insert(tag, pane);
+    }
+}
+
+/// Keeps the programs a `pane.list` named. True if the pane it was sent for is now known. A
+/// refusal is left there: the next commit asks again.
+fn read_programs(
+    attachment: &mut Attachment,
+    asked_for: steg_sdk::PaneId,
+    result: Result<Value, steg_sdk::ApiError>,
+) -> bool {
+    let Some(panes) = result
+        .ok()
+        .and_then(|value| serde_json::from_value::<Vec<steg_sdk::PaneRecord>>(value).ok())
+    else {
+        return false;
+    };
+    attachment
+        .programs
+        .extend(panes.into_iter().map(|pane| (pane.id, pane.program)));
+    attachment.programs.contains_key(&asked_for)
 }
 
 /// Shows `fresh`, whose panes are all held, in place of the tab shown until now, in one step.
@@ -1039,6 +1088,8 @@ pub(crate) fn pane_is_current(pane_id: steg_sdk::PaneId, current_pane: steg_sdk:
 pub struct AppWindow {
     phase: Phase,
     focus_handle: FocusHandle,
+    /// The tabs' own focus handle, which a press is kept from ever focusing.
+    tab_focus: FocusHandle,
     appearance: Appearance,
     /// Joined as soon as [`startup::spawn`]'s own oneshot resolves, or by
     /// `on_window_should_close` if the window closes first - either way, before the
@@ -1099,6 +1150,7 @@ impl AppWindow {
         Self {
             phase: Phase::Connecting,
             focus_handle,
+            tab_focus: cx.focus_handle(),
             appearance: appearance_from(window.appearance()),
             startup_thread: Some(startup_thread),
             startup_shutdown,
@@ -1193,7 +1245,7 @@ impl AppWindow {
         // own edge and at every split boundary (`crate::layout`'s own module doc), which
         // is why each pane's own `padded_bounds` call below composes the content padding
         // *alone*, never `PANE_GAP.resting + content padding` a second time.
-        let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
+        let content = tabs::pane_area(window.viewport_size());
         let rects: HashMap<steg_sdk::PaneId, Bounds<Pixels>> =
             layout::pane_rectangles(&attached.layout, content)
                 .into_iter()
@@ -1369,6 +1421,8 @@ impl AppWindow {
             tab_id: attached.tab_id,
             session_id: attached.session_id,
             tabs: Vec::new(),
+            programs: HashMap::new(),
+            program_requests: HashMap::new(),
             detaching: HashSet::new(),
             content: Cell::new(content),
             reconciliation: Reconciliation::Idle,
@@ -1609,6 +1663,11 @@ impl Phase {
             && result.is_err()
         {
             attachment.undrawn_split = None;
+        }
+        if let Self::Attached(attachment) = self
+            && let Some(asked_for) = attachment.program_requests.remove(&tag)
+        {
+            return read_programs(attachment, asked_for, result);
         }
         let focus_answered = self.handle_focus_reply(tag, &result);
         self.handle_cycle_reply(tag, result) || focus_answered
@@ -1934,6 +1993,7 @@ impl Phase {
             return false;
         };
         attachment.tabs = tabs;
+        request_programs(attachment);
         if fresh.id != attachment.tab_id {
             switch_tab(attachment, fresh);
             return true;
@@ -2143,7 +2203,7 @@ impl AppWindow {
         // consumed entirely by `pane_rectangles`, both at the window's own edge and at
         // every split boundary - each pane's own `padded_bounds` call below composes the
         // content padding alone.
-        let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
+        let content = tabs::pane_area(window.viewport_size());
         // `a-window-to-work-in` task 11: cached here for reconciliation's own completion
         // step, which has no `&mut Window` of its own to read this from directly
         // (`Attachment::content`'s own doc).
@@ -3309,7 +3369,7 @@ impl Render for AppWindow {
             // the same fill, stated plainly on this task's own pull request rather than
             // silently left for that task to notice.
             Phase::Attached(attachment) => {
-                let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
+                let content = tabs::pane_area(window.viewport_size());
                 let terminal_theme = match theme.appearance() {
                     Appearance::Dark => foundations::steg_dark(theme.session()),
                     Appearance::Light => foundations::steg_light(theme.session()),
@@ -3427,7 +3487,16 @@ impl Render for AppWindow {
                     };
                     container = container.child(pane_element);
                 }
-                container
+                // Drawn before the tabs are known, so the panes never move.
+                container.child(tabs::render(
+                    &attachment.tabs,
+                    attachment.tab_id,
+                    &attachment.programs,
+                    window.viewport_size().width,
+                    &self.tab_focus,
+                    &theme,
+                    |_| |_: &ClickEvent, _: &mut Window, _: &mut App| {},
+                ))
             }
         }
     }
@@ -7022,7 +7091,8 @@ mod attachment_tests {
     fn tab_record(id: u64, layout: Layout, current: u64) -> TabRecord {
         TabRecord {
             id: TabId::from_raw(id),
-            label: None,
+            // Labelled, so no `pane.list` is owed for its title.
+            label: Some(format!("tab {id}")),
             title: None,
             position: usize::try_from(id).expect("a small id"),
             current_pane: pane(current),
@@ -7059,6 +7129,8 @@ mod attachment_tests {
             tab_id: TabId::from_raw(1),
             session_id: SessionId::from_raw(1),
             tabs: Vec::new(),
+            programs: HashMap::new(),
+            program_requests: HashMap::new(),
             detaching: HashSet::new(),
             content: Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -7934,6 +8006,42 @@ mod attachment_tests {
         assert!(
             calls.iter().all(|(method, _)| method != "session.show"),
             "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn an_unlabelled_tabs_program_is_asked_for_once_and_names_it() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        let unlabelled = TabRecord {
+            label: None,
+            ..tab_record(1, side_by_side(), 1)
+        };
+        for _ in 0..2 {
+            phase.handle_tree_event(&focused(1));
+            while server.next() != show_session() {}
+            server.fetch(&mut phase, 1);
+            server.list(&mut phase, std::slice::from_ref(&unlabelled));
+        }
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        let asked = calls
+            .iter()
+            .filter(|(method, _)| method == "pane.list")
+            .count();
+        // The loop read the first fetch's; the second sent none while that one was unanswered.
+        assert_eq!(asked, 0, "{calls:?}");
+
+        let record = json!([{
+            "id": pane(1), "label": null, "title": null, "kind": "terminal", "cwd": "/",
+            "program": "shell", "exit_code": null,
+        }]);
+        server.answer(&mut phase, "pane.list", Response::Ok(record));
+        let Phase::Attached(attachment) = &phase else {
+            panic!("attached");
+        };
+        assert_eq!(
+            crate::tabs::title(&unlabelled, &attachment.programs),
+            "shell"
         );
     }
 }

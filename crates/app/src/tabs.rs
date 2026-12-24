@@ -18,6 +18,8 @@ use steg_ui::foundations::{self, Theme};
 use steg_ui::molecules::tab;
 use steg_ui::organisms::bar;
 
+use crate::actions::TabAction;
+
 /// The area the panes are laid out in. It starts one gap short of the bar's foot, since
 /// `layout::pane_rectangles` insets the panes by that gap: the top pane starts where the
 /// bar ends.
@@ -49,6 +51,17 @@ pub(crate) fn title(tab: &TabRecord, programs: &HashMap<PaneId, String>) -> Stri
         .clone()
         .or_else(|| programs.get(&tab.current_pane).cloned())
         .unwrap_or_default()
+}
+
+/// The tab `action` asks for while `shown` is shown, if there is one.
+pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Option<TabId> {
+    let step = match action {
+        TabAction::At(place) => return tabs.get(place).map(|tab| tab.id),
+        TabAction::Previous => tabs.len().checked_sub(1)?,
+        TabAction::Next => 1,
+    };
+    let from = tabs.iter().position(|tab| tab.id == shown)?;
+    tabs.get((from + step) % tabs.len()).map(|tab| tab.id)
 }
 
 /// Draws the bar over the top of the window, `viewport` wide, with `shown` selected. A press
@@ -112,7 +125,8 @@ mod tests {
     use gpui::{point, px, size};
     use steg_sdk::{Layout, PaneId, TabId, TabRecord};
 
-    use super::{pane_area, tab_width, title};
+    use super::{chosen, pane_area, tab_width, title};
+    use crate::actions::TabAction;
     use crate::layout::pane_rectangles;
 
     fn record(label: Option<&str>) -> TabRecord {
@@ -148,6 +162,29 @@ mod tests {
         // 900 less the two gaps, the two insets and nine spaces, shared by ten.
         assert_eq!(tab_width(px(900.0), 10), px(86.6));
         assert_eq!(tab_width(px(900.0), 20), px(72.0));
+    }
+
+    #[test]
+    fn previous_and_next_go_round_and_a_place_past_the_last_is_no_tab() {
+        let tabs: Vec<TabRecord> = (1..=3)
+            .map(|id| TabRecord {
+                id: TabId::from_raw(id),
+                ..record(None)
+            })
+            .collect();
+        let of = |shown, action| chosen(&tabs, TabId::from_raw(shown), action);
+        for (shown, action, wanted) in [
+            (1, TabAction::Previous, Some(3)),
+            (2, TabAction::Previous, Some(1)),
+            (3, TabAction::Next, Some(1)),
+            (1, TabAction::Next, Some(2)),
+            (2, TabAction::At(1), Some(2)),
+            (1, TabAction::At(2), Some(3)),
+            (1, TabAction::At(3), None),
+        ] {
+            assert_eq!(of(shown, action), wanted.map(TabId::from_raw), "{action:?}");
+        }
+        assert_eq!(chosen(&[], TabId::from_raw(1), TabAction::Previous), None);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use gpui::{
 use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
 
-use crate::actions::{Action, PaneAction, action_for};
+use crate::actions::{Action, PaneAction, TabAction, action_for};
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
@@ -474,6 +474,19 @@ impl Phase {
         let target = tab_target(attachment.session_id, tab);
         let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
         send_call(attachment, "tab.focus", params);
+    }
+
+    /// Does what a key asked of the tabs. A held key does it once.
+    fn act_on_tabs(&mut self, action: TabAction, is_held: bool) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if is_held {
+            return;
+        }
+        if let Some(tab) = tabs::chosen(&attachment.tabs, attachment.tab_id, action) {
+            self.focus_tab(tab);
+        }
     }
 
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
@@ -2285,6 +2298,7 @@ impl AppWindow {
                         );
                     }
                 }
+                Action::Tab(action) => self.phase.act_on_tabs(action, event.is_held),
                 Action::Pane(action) => {
                     if self.phase.act(action, event.is_held) {
                         cx.notify();
@@ -7076,7 +7090,7 @@ mod attachment_tests {
         AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
         declare_sizes_for_layout,
     };
-    use crate::actions::PaneAction;
+    use crate::actions::{PaneAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
     use crate::clock::{Clock, SystemClock};
     use crate::mouse;
@@ -8078,5 +8092,26 @@ mod attachment_tests {
             );
         }
         assert_eq!(shown(&phase), (1, side_by_side()));
+    }
+
+    #[test]
+    fn a_tab_key_asks_for_its_tab_the_shown_one_included_and_never_repeats() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
+        server.list(&mut phase, &both_tabs(second_tab()));
+        phase.act_on_tabs(TabAction::Next, true);
+        phase.act_on_tabs(TabAction::At(2), false);
+        phase.act_on_tabs(TabAction::At(0), false);
+        phase.act_on_tabs(TabAction::Next, false);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        let asked: Vec<_> = calls
+            .into_iter()
+            .filter(|(method, _)| method == "tab.focus")
+            .map(|(_, target)| target)
+            .collect();
+        assert_eq!(asked, [target_of(1), target_of(2)]);
     }
 }

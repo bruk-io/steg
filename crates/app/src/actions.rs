@@ -10,6 +10,18 @@ pub(crate) enum Action {
     Copy,
     Paste,
     Pane(PaneAction),
+    Tab(TabAction),
+}
+
+/// Which of the session's tabs a key asks for. None repeats while its key is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabAction {
+    /// The tab at this place in the bar, counting from zero. Past the last one, none.
+    At(usize),
+    /// The tab before the shown one, or the last from the first.
+    Previous,
+    /// The tab after the shown one, or the first from the last.
+    Next,
 }
 
 /// What a key asks of the current pane.
@@ -56,6 +68,19 @@ const COMMAND_OPTION: Modifiers = Modifiers {
 pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
     match (keystroke.modifiers, keystroke.key.as_str()) {
         (COMMAND, "c") => Some(Action::Copy),
+        (COMMAND, "1") => Some(Action::Tab(TabAction::At(0))),
+        (COMMAND, "2") => Some(Action::Tab(TabAction::At(1))),
+        (COMMAND, "3") => Some(Action::Tab(TabAction::At(2))),
+        (COMMAND, "4") => Some(Action::Tab(TabAction::At(3))),
+        (COMMAND, "5") => Some(Action::Tab(TabAction::At(4))),
+        (COMMAND, "6") => Some(Action::Tab(TabAction::At(5))),
+        (COMMAND, "7") => Some(Action::Tab(TabAction::At(6))),
+        (COMMAND, "8") => Some(Action::Tab(TabAction::At(7))),
+        (COMMAND, "9") => Some(Action::Tab(TabAction::At(8))),
+        // Cmd-Shift-[ and Cmd-Shift-]: macOS gives the shifted character, with shift already
+        // taken up in it.
+        (COMMAND, "{") => Some(Action::Tab(TabAction::Previous)),
+        (COMMAND, "}") => Some(Action::Tab(TabAction::Next)),
         (COMMAND, "v") => Some(Action::Paste),
         (COMMAND, "d") => Some(Action::Pane(PaneAction::Split(Direction::Right))),
         (COMMAND_SHIFT, "d") => Some(Action::Pane(PaneAction::Split(Direction::Down))),
@@ -73,9 +98,15 @@ mod tests {
     use gpui::{Keystroke, Modifiers};
     use steg_sdk::Direction;
 
-    use super::{Action, COMMAND, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, action_for};
+    use super::{
+        Action, COMMAND, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, TabAction, action_for,
+    };
 
-    const BINDINGS: [(&str, Modifiers, Action); 9] = [
+    const BINDINGS: [(&str, Modifiers, Action); 13] = [
+        ("1", COMMAND, Action::Tab(TabAction::At(0))),
+        ("9", COMMAND, Action::Tab(TabAction::At(8))),
+        ("{", COMMAND, Action::Tab(TabAction::Previous)),
+        ("}", COMMAND, Action::Tab(TabAction::Next)),
         ("c", COMMAND, Action::Copy),
         ("v", COMMAND, Action::Paste),
         (
@@ -173,6 +204,13 @@ mod tests {
                 assert_eq!(held(with_shift), expected, "{key} {with_shift:?}");
             }
         }
+    }
+
+    /// The bracket itself never arrives with shift held, so a binding on it would never fire.
+    #[test]
+    fn the_unshifted_bracket_is_not_bound() {
+        assert_eq!(pressed("[", COMMAND_SHIFT), None);
+        assert_eq!(pressed("]", COMMAND_SHIFT), None);
     }
 
     #[test]

@@ -7,12 +7,14 @@ use std::time::Instant;
 
 use steg_kernel::{Moment, Tree};
 use steg_sdk::{
-    ApiError, Description, ErrorCode, PaneId, Program, Request, Response, SessionId, TabId,
-    validate,
+    ApiError, Description, ErrorCode, PaneId, Program, ProgramStatus, Request, Response, SessionId,
+    Status, TabId, TreeEvent, validate,
 };
 
 use super::tree::session_owning_tab;
-use super::{State, broadcast, reapply_every_sized_tab};
+use super::{
+    State, broadcast, emit_pane_event, emit_pane_status_changed, pane_in, reapply_every_sized_tab,
+};
 use crate::dispatch::{self, Context};
 use crate::env::pane_environment;
 use crate::pane::{self, DEFAULT_PANE_SIZE};
@@ -173,6 +175,97 @@ impl super::Runtime {
         }
     }
 
+    /// `pane.start`: runs an ended pane's command again (`a-window-to-work-in` R50, R52), all
+    /// of it under the one lock. So of two requests for one ending the second finds the run the
+    /// first began, and the control thread cannot record that run's exit before it is in the
+    /// tree. A refusal or a failure leaves the tree as it was.
+    pub(super) fn run_again(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+    ) -> Response {
+        match self.try_run_again(description, context, request) {
+            Ok(()) => Response::Ok(dispatch::Outcome::Nothing.into_value()),
+            Err(error) => Response::Error(error),
+        }
+    }
+
+    fn try_run_again(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+    ) -> Result<(), ApiError> {
+        validate(description, request)?;
+        let named = dispatch::start_request(request)?;
+        let mut guard = self.lock();
+        let state: &mut State = &mut guard;
+        let id = dispatch::target_pane(&state.tree, context, request)?;
+        let gone = || ApiError::new(ErrorCode::NoSuchTarget, "this pane is gone");
+        let pane = pane_in(&state.tree, id).ok_or_else(gone)?;
+
+        let latest = pane.run();
+        let ended = matches!(pane.program_status(), Some(ProgramStatus::Ended { .. }));
+        // A shell's pane closes when it ends, so one that is here is running.
+        if !ended || pane.closes_on_exit() {
+            return Err(ApiError::new(
+                ErrorCode::ProgramRunning,
+                format!("its program is still running (run {latest})"),
+            ));
+        }
+        if let Some(named) = named.filter(|named| *named != latest) {
+            return Err(ApiError::new(
+                ErrorCode::ProgramRunning,
+                format!("run {named} is not its latest run, which is run {latest}"),
+            ));
+        }
+        let program = pane.program().ok_or_else(gone)?.clone();
+        // Where it was started, and not `Pane::cwd`, which is where the last run went.
+        if !std::path::Path::new(program.cwd()).is_dir() {
+            return Err(ApiError::new(
+                ErrorCode::ProgramFailed,
+                format!("its directory is gone: {}", program.cwd()),
+            ));
+        }
+        let before = (dispatch::title_of(pane), pane.cwd().map(str::to_owned));
+
+        let tab = state.tree.tab_of_pane(id).ok_or_else(gone)?;
+        let handle = state.panes.get(&id).ok_or_else(gone)?;
+        let spec = self.launch_spec(
+            &program,
+            handle.size(),
+            &state.server_address.clone().unwrap_or_default(),
+            session_owning_tab(&state.tree, tab),
+            tab,
+            id,
+        );
+        handle
+            .restart(spec)
+            .map_err(|error| ApiError::new(ErrorCode::ProgramFailed, error.to_string()))?;
+        state
+            .tree
+            .restart_program(id)
+            .expect("checked above under this same lock: a command, and it has ended");
+
+        emit_pane_status_changed(state, id, Some(Status::Running));
+        let Some(pane) = pane_in(&state.tree, id) else {
+            return Ok(());
+        };
+        let (title, cwd) = (dispatch::title_of(pane), pane.cwd().map(str::to_owned));
+        if title != before.0
+            && let Some(title) = title
+        {
+            emit_pane_event(state, id, &TreeEvent::PaneTitleChanged { pane: id, title });
+        }
+        if cwd != before.1
+            && let Some(cwd) = cwd
+        {
+            emit_pane_event(state, id, &TreeEvent::PaneCwdChanged { pane: id, cwd });
+        }
+        Ok(())
+    }
+
     /// Rule B, §2: the live directory of the pane this request's target
     /// inherits from (the pane being split, or the session's current
     /// pane for `tab.new`), falling back to [`LoginShell::home`] in
@@ -210,9 +303,9 @@ impl super::Runtime {
     /// only ever sees the *shape*) and the pane's real environment.
     /// `server`/`session`/`tab`/`pane` are this pane's real identifiers
     /// and this server's real bound address (TASK-1.146) - computed by
-    /// this function's one caller, `start_and_dispatch`, under the same
-    /// lock that minted the pane, and handed in as plain data rather than
-    /// read here. **This function must never call `self.lock()`**: its
+    /// this function's callers, `start_and_dispatch` and `run_again`, under
+    /// the lock that finds the pane, and handed in as plain data rather than
+    /// read here. **This function must never call `self.lock()`**: each
     /// caller already holds that guard for the whole surrounding call, so
     /// a second acquisition here would self-deadlock. `bin_dir` (this
     /// process's own binary location, for `STEG_BIN_DIR` and `PATH`) is
@@ -332,8 +425,6 @@ fn new_pane_from(tree: &Tree, method: &str, value: &serde_json::Value) -> Option
 /// others get `None`, never the same text repeated on something it was
 /// never given for.
 fn emit_creation_events(state: &State, method: &str, new_pane: PaneId, request: &Request) {
-    use steg_sdk::TreeEvent;
-
     let label = dispatch::param_str(request, "label").map(str::to_owned);
     let tab_id = state
         .tree
@@ -451,6 +542,108 @@ mod tests {
     use super::super::testing::{TEST_GRACE, TEST_TICK, login, test_random};
     use super::super::{LoginShell, Runtime};
     use crate::pty::RealLauncher;
+
+    /// Launches real programs, and keeps what shows whether the last of them is still there:
+    /// its pid, and a value its relay thread drops with the reader when it finishes.
+    #[derive(Default)]
+    struct Watching(std::sync::Mutex<Option<(u32, std::sync::Weak<()>)>>);
+
+    struct WatchedReader(Box<dyn std::io::Read + Send>, std::sync::Arc<()>);
+
+    impl std::io::Read for WatchedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = &self.1;
+            self.0.read(buf)
+        }
+    }
+
+    impl crate::pty::ProgramLauncher for Watching {
+        fn spawn(
+            &self,
+            spec: &crate::pty::LaunchSpec,
+        ) -> Result<crate::pty::SpawnedProgram, crate::error::Error> {
+            let mut spawned = RealLauncher::default().spawn(spec)?;
+            let relay = std::sync::Arc::new(());
+            let pid = spawned.child.process_id().unwrap();
+            *self.0.lock().unwrap() = Some((pid, std::sync::Arc::downgrade(&relay)));
+            spawned.reader = Box::new(WatchedReader(spawned.reader, relay));
+            Ok(spawned)
+        }
+    }
+
+    /// The pane's worker has gone, so nothing can be told of the new run: it is ended again,
+    /// and the pane is as it was (`a-window-to-work-in` task 57).
+    #[test]
+    fn a_run_the_panes_worker_cannot_be_told_of_leaves_nothing_behind() {
+        const BOUND: Duration = Duration::from_secs(20);
+        let launcher = std::sync::Arc::new(Watching::default());
+        let runtime = Runtime::new(
+            std::sync::Arc::clone(&launcher) as _,
+            login(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        );
+        let description = steg_sdk::description();
+        let call = |method: &str, params: serde_json::Value| {
+            let params = params.as_object().unwrap().clone();
+            let method = method.to_string();
+            runtime.handle(
+                &description,
+                &crate::dispatch::Context::none(),
+                &steg_sdk::Request { method, params },
+            )
+        };
+        let marker = std::env::temp_dir().join(format!(
+            "steg-run-again-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        // Ends at once the first time, and stays the second.
+        let script = format!("[ -e {0} ] && sleep 1000; touch {0}", marker.display());
+        let steg_sdk::Response::Ok(session) = call(
+            "session.new",
+            serde_json::json!({"program": ["sh", "-c", script]}),
+        ) else {
+            panic!("session.new failed");
+        };
+        let target = format!("{}:1.1", session["id"].as_str().unwrap());
+        let pane_now = || {
+            let state = runtime.lock();
+            state.tree.sessions()[0].tabs()[0].panes()[0].clone()
+        };
+        let deadline = std::time::Instant::now() + BOUND;
+        let ended = Some(steg_sdk::ProgramStatus::Ended { exit_code: 0 });
+        while pane_now().program_status() != ended {
+            assert!(std::time::Instant::now() < deadline, "the first run stays");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = pane_now();
+        assert!(runtime.lock().panes[&before.id()].settle_worker(BOUND));
+        // It answers just before it goes, so wait for its end of the queue to go too.
+        while runtime.lock().panes[&before.id()].resize(80, 24).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the worker stays");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Through `api.call`, which must come to the same place.
+        let params = serde_json::json!({"method": "pane.start", "target": target});
+        let response = call("api.call", params);
+        let _ = fs::remove_file(&marker);
+        let steg_sdk::Response::Error(error) = response else {
+            panic!("it cannot have been run: {response:?}");
+        };
+        assert_eq!(error.code, steg_sdk::ErrorCode::ProgramFailed);
+        assert_eq!(pane_now(), before);
+        let (pid, relay) = launcher.0.lock().unwrap().take().unwrap();
+        assert!(relay.upgrade().is_none(), "the relay thread is left");
+        let there = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!there.success(), "the program is left");
+    }
 
     /// A unique suffix for a throwaway path - `line!()` alone is not
     /// enough, since the one call site below is inside this helper's own

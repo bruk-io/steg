@@ -2846,6 +2846,7 @@ mod tests {
 
         let attached = PaneAttached {
             stream: 9,
+            run: None,
             snapshot: steg_sdk::Screen {
                 rows: Vec::new(),
                 cursor: steg_sdk::Cursor {

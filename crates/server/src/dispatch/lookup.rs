@@ -358,6 +358,7 @@ pub(crate) const DEFAULTABLE_METHODS: &[(&str, bool)] = &[
     ("pane.show", true),
     ("pane.split", false),
     ("pane.close", false),
+    ("pane.start", false),
     ("pane.move", false),
     ("pane.set", false),
     ("pane.unset", false),

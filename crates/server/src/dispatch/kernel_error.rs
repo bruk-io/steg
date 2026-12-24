@@ -10,9 +10,9 @@
 //! lists has a kernel source that can produce it today — is not asserted:
 //! `ErrorCode::ProgramRunning` now has two kernel sources below
 //! (TASK-1.40's `Error::ProgramAlreadyStarted`/`ProgramStillRunning`),
-//! but neither is reachable through a served method yet — dispatch calls
-//! none of `Tree::start_program`/`record_exit`/`restart_program` (that is
-//! a later task's job, not this one's) — and `ErrorCode::NotImplementedYet`
+//! but neither is reachable through a served method — `pane.start` refuses
+//! a running pane itself, with the run's number in what it says
+//! (`runtime/start.rs`) — and `ErrorCode::NotImplementedYet`
 //! never comes from this function at all; it is dispatch's own synthetic
 //! error for an arm or branch that is not built (`not_implemented_yet`, in
 //! `mod.rs`).
@@ -105,11 +105,8 @@ pub fn map_kernel_error(error: Error) -> ApiError {
         // `InvalidTargetPath`, and TASK-1.42's `ClientNotViewingPane`/
         // `ClientNotViewingTab` just above, already rest on) - not a
         // guess at a code that doesn't exist. Neither is reachable
-        // through a served method today
-        // (dispatch calls none of `Tree::start_program`/`restart_program`/
-        // `record_exit`); the task that adds program methods to dispatch
-        // is the one that decides whether either deserves a code of its
-        // own.
+        // through a served method: `pane.start` refuses a shell's pane
+        // before it asks the tree.
         Error::ProgramNotStarted(_) | Error::ShellCannotRestart(_) => {
             ApiError::new(ErrorCode::BadRequest, error.to_string())
         }

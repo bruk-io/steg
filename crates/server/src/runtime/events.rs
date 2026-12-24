@@ -21,7 +21,11 @@ use crate::pane::PaneEvent;
 /// cannot be scoped to a session (the pane is already gone from the tree,
 /// §5's own documented race) - there is no subscriber whose filter could
 /// meaningfully match it at that point anyway.
-fn emit_pane_status_changed(state: &State, pane: PaneId, status: Option<steg_sdk::Status>) {
+pub(super) fn emit_pane_status_changed(
+    state: &State,
+    pane: PaneId,
+    status: Option<steg_sdk::Status>,
+) {
     emit_pane_event(
         state,
         pane,
@@ -29,7 +33,7 @@ fn emit_pane_status_changed(state: &State, pane: PaneId, status: Option<steg_sdk
     );
 }
 
-fn emit_pane_event(state: &State, pane: PaneId, event: &steg_sdk::TreeEvent) {
+pub(super) fn emit_pane_event(state: &State, pane: PaneId, event: &steg_sdk::TreeEvent) {
     let Some(tab) = state.tree.tab_of_pane(pane) else {
         return;
     };
@@ -68,7 +72,7 @@ fn status_of(state: &State, pane: PaneId, now: Moment) -> Option<steg_sdk::Statu
     pane_in(&state.tree, pane)?.status(now)
 }
 
-fn pane_in(tree: &steg_kernel::Tree, pane: PaneId) -> Option<&steg_kernel::Pane> {
+pub(super) fn pane_in(tree: &steg_kernel::Tree, pane: PaneId) -> Option<&steg_kernel::Pane> {
     tree.sessions()
         .iter()
         .flat_map(steg_kernel::Session::tabs)

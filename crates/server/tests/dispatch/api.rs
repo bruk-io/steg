@@ -707,6 +707,16 @@ fn extra_params_for(
                 ("text", json!("placeholder")),
             ]
         }
+        "pane.start" => {
+            let other_pane = tree
+                .split_pane(
+                    context.default_pane.unwrap(),
+                    Direction::Right,
+                    PaneKind::Terminal,
+                )
+                .unwrap();
+            vec![("target", json!(other_pane.to_string())), ("run", json!(1))]
+        }
 
         "event.watch" => {
             let other_session = tree.new_session(None).unwrap();

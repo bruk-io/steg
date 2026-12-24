@@ -515,6 +515,55 @@ fn a_program_still_running_refuses_close_with_status_1() {
     );
 }
 
+/// `pane start` (`a-window-to-work-in` R52): nothing printed and 0 when the command was run
+/// again; 1 while it runs, for a run that is not the latest, and once its directory is gone.
+#[test]
+fn pane_start_prints_nothing_and_refuses_with_status_1() {
+    let (_socket_dir, socket) = scoped_socket_path("pane-start.sock");
+    let _server_guard = ServerAtSocket(socket.clone());
+    let folder = socket.with_file_name("work");
+    std::fs::create_dir(&folder).unwrap();
+    let steg = |args: &[&str], status: i32| {
+        let output = run_steg(args, &socket);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        stdout_of(&output)
+    };
+
+    // Ends at once, but for the second run, which stays until told.
+    let script =
+        "echo run >> runs; [ $(wc -l < runs) -ne 2 ] || while [ ! -e go ]; do sleep 0.02; done";
+    let cwd = folder.to_str().unwrap();
+    let session = steg(
+        &[
+            "session", "new", "--cwd", cwd, "--", "/bin/sh", "-c", script,
+        ],
+        0,
+    );
+    let pane = format!("{}:1.1", session.trim());
+    let wait = ["pane", "wait", &pane, "--for", "exit", "--timeout", "20"];
+    steg(&wait, 0);
+
+    assert_eq!(steg(&["pane", "start", &pane, "--run", "1"], 0), "");
+    assert_eq!(steg(&["pane", "start", &pane], 1), "");
+    std::fs::write(folder.join("go"), "").unwrap();
+    steg(&wait, 0);
+    steg(&["pane", "start", &pane, "--run", "1"], 1);
+    steg(&["pane", "start", &pane, "--run", "0"], 2);
+    assert_eq!(steg(&["pane", "start", &pane], 0), "");
+    steg(&wait, 0);
+    let runs = std::fs::read_to_string(folder.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 3);
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    steg(&["pane", "start", &pane], 1);
+    steg(&["session", "close", session.trim()], 0);
+}
+
 // --- status 130: interrupted ------------------------------------------------
 
 /// Reads off `stream` until a complete hello frame is decoded (the

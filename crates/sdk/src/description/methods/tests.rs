@@ -34,6 +34,7 @@ fn doc_2_section_8_plus_pane_page_and_pane_find() -> Vec<(&'static str, &'static
         ("pane", "show"),
         ("pane", "split"),
         ("pane", "close"),
+        ("pane", "start"),
         ("pane", "move"),
         ("pane", "set"),
         ("pane", "unset"),
@@ -72,15 +73,15 @@ fn doc_2_section_8_plus_pane_page_and_pane_find() -> Vec<(&'static str, &'static
 /// not against doc-2's own count alone, and is named for what it actually
 /// asserts rather than for doc-2 alone.
 #[test]
-fn the_method_set_is_exactly_doc_2_section_8s_46_pairs_plus_pane_page_and_pane_find() {
+fn the_method_set_is_exactly_doc_2_section_8s_47_pairs_plus_pane_page_and_pane_find() {
     let api = description();
     assert_eq!(
         api.methods.len(),
-        48,
-        "doc-2 section 8 lists 46 methods (45 plus a-window-to-work-in task 28's own \
-         pane.declare-size); TASK-1.115 adds pane.page to the description as a 47th \
+        49,
+        "doc-2 section 8 lists 47 methods (45 plus a-window-to-work-in task 28's own \
+         pane.declare-size and task 57's pane.start); TASK-1.115 adds pane.page as a 48th \
          (doc-2's own spec document is not updated by that task - see its own pull request), \
-         and a-window-to-work-in task 53 adds pane.find as a 48th, likewise"
+         and a-window-to-work-in task 53 adds pane.find as a 49th, likewise"
     );
 
     let described: HashSet<(String, String)> = api
@@ -477,6 +478,7 @@ fn pane_attachs_stream_id_field_names_a_real_field_of_its_own_reply() {
                 offset: 0,
             },
         },
+        run: None,
     };
     let value = serde_json::to_value(&sample).unwrap();
     let object = value.as_object().unwrap();
@@ -539,6 +541,7 @@ fn doc_2_section_8_targets() -> Vec<(
         ("pane.show", Some((false, ValueKind::Target))),
         ("pane.split", Some((false, ValueKind::Target))),
         ("pane.close", Some((false, ValueKind::Target))),
+        ("pane.start", Some((false, ValueKind::Target))),
         ("pane.move", Some((false, ValueKind::Target))),
         ("pane.set", Some((false, ValueKind::Target))),
         ("pane.unset", Some((false, ValueKind::Target))),

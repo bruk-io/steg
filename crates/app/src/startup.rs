@@ -1447,6 +1447,7 @@ mod tests {
     fn sample_pane_attached() -> PaneAttached {
         PaneAttached {
             stream: 7,
+            run: None,
             snapshot: steg_sdk::Screen {
                 rows: Vec::new(),
                 cursor: steg_sdk::Cursor {

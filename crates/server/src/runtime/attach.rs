@@ -83,10 +83,11 @@ impl Runtime {
             })?;
             (pane, handle.attach_sender())
         };
-        let (attachment_id, screen) = attach_sender.attach(stream).map_err(map_pane_error)?;
+        let (attachment_id, screen, run) = attach_sender.attach(stream).map_err(map_pane_error)?;
         let attached = steg_sdk::PaneAttached {
             stream,
             snapshot: screen,
+            run: Some(run),
         };
         let value =
             serde_json::to_value(&attached).expect("PaneAttached always serialises to JSON");

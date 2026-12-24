@@ -233,6 +233,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--for` | `wait`, `event watch` | For `event watch`, which events to keep: the names come from the API description's event records (R38). For `pane wait`, what to wait for: in M1 the only condition is `exit`, the pane's program ending; it is a condition of its own and not an event name. Either way the CLI checks the word before any request, and an unknown one is status 2 |
 | `--timeout <seconds>` | `wait`, `watch` | Give up after this long, with status 1. For `pane wait`, `0` and negative values are in section 6 |
 | `--by <cells>` | `pane resize` | How far to move the border, in character cells |
+| `--run <n>` | `pane start` | The run whose ending was seen, counted from 1, as `pane attach` gives it. Refused if the pane has been run since |
 | `--with <target>` | `pane swap` | The pane to exchange places with |
 | `--all` | `event watch`, `client list` | Every session on the host, not just the target's; or command line clients as well |
 | `--force` | `close`, `server stop` | Do it even though programs are still running (`close`) or sessions exist (`server stop`) |
@@ -303,6 +304,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `pane show` | pane | Kind, size, working directory, title, running program, and its exit code once it has ended |
 | `pane split` | pane | `--direction`, `--cwd`, `--label`, `--focus`, and a program after `--` |
 | `pane close` | pane | `--force` if a program is running |
+| `pane start` | pane | Runs the command of a pane whose program has ended again, in the directory it was started in. `--run`. Status 1 while its program is running, when `--run` is not its latest run, and when its command or directory has gone |
 | `pane move` | pane | `--to` another tab |
 | `pane set`, `pane unset` | pane | `--label`, `--zoomed` |
 | `pane focus` | pane | Or `--direction` from the target, with `--wrap` |

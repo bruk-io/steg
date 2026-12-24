@@ -258,7 +258,7 @@ Checked by: a test for each kind of input with the palette open and the server s
 
 It opens the palette with ">" typed; typing ">" first in an open one does the same, and Backspace over it returns to R34's list. An action is named by what it acts on, then what it does, with its shortcut beside it: "Pane: Split right", Cmd-D. Typing narrows by title.
 
-Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, find, renaming, a session's colour, moving the bar, settings and plugins. Each joins with the work that builds it.
+Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, renaming, a session's colour, moving the bar, settings and plugins. Each joins with the work that builds it.
 
 Running one closes the palette and does exactly what its shortcut or button does, to the current pane or tab.
 
@@ -305,6 +305,40 @@ Checked by: a unit test of the three and where each leads; a still.
 
 Checked by: a server test that compares it with what a plain close does, for an idle shell, a shell with a foreground job and no marks, one with only a background job, a running command and an ended one; a test that a record without the field decodes as not said.
 
+### R41: Cmd-F finds text in the current pane, scrollback included
+
+The field, its fills and its buttons are the design's (`project/States.dc.html`, "Search in a pane"; `project/App.dc.html`, `aria-label="Find in this pane"`). It takes the place of the directory in the pane's caption; the status bar and split buttons step aside while it is open. "Pane: Find…" joins R36's list.
+
+- **Matching:** the text as typed, in any case, anywhere in what the pane keeps, also where a long line wraps onto the next row. Every match in view has the quiet fill; the current one has the session colour, with its text in the ground colour.
+- **Which is current:** the last match at or above the bottom of the view, or the first below it if there is none. Editing the text chooses again.
+- **Stepping:** Return, or the button, goes to the next match down, and Shift-Return to the one above. Both wrap. The match is scrolled into view, however far back it is.
+- **The count** says "2 of 5", numbered from the top, or "no matches", as the design does. Until everything has been read it says "searching", and stepping goes only among those found. The newest 1,000 matches are kept; past that it says "of 1000+".
+- **Output that arrives meanwhile** is searched too. It moves neither the view nor the current match, unless the current match is itself overwritten or no longer kept.
+- **It never says "no matches" without having looked.** In a full-screen program (the alternate screen) it says "not in full-screen programs"; from a server too old to search, "needs a newer server"; if a search fails, "search failed", and Return tries again.
+
+Checked by: unit tests of the choice, the steps, the wrap and each text of the count; a test that a match thousands of rows back is drawn after one step; a capture-scenario that finds text in scrollback, steps both ways and closes, with stills in light and in dark.
+
+### R42: What is typed for the find field never reaches a program, and find can always be closed
+
+- **From the Cmd-F that opens it**, before any answer from the server, every key, paste and input-method text is the field's or goes nowhere. If another pane is on its way (R30), the field opens there, and what follows is still the field's.
+- **Escape or the close button closes it**, whatever is typed or awaited. During an input-method composition the first Escape ends the composition. The view stays where it is, as the design says. The key that closes it is spent: held down, it does not repeat into the pane.
+- **Another of steg's shortcuts, the palette's included, or a click in another pane, tab or session** closes it and then does what it always does. Cmd-C still copies a selection, Cmd-V pastes its first line into the field, and Cmd-F again empties it: these keep it open.
+- **It never closes by itself onto a pane.** If the current pane changes without the person asking (it closes, or a command line moves the focus), the open field goes with it and searches the new one. With no pane left (R33), or the connection lost, it closes, and typing goes nowhere.
+
+Checked by: a test for each kind of input with the field open and the server silent, asserting that nothing is written to any pane; the same with Return and Escape held, with Cmd-F during a tab switch, and with the pane closed, and the focus moved, from outside while typing; a test of each way to close it, in each state of the count.
+
+### R43: Searching never holds up the window, a program or another pane
+
+The server reads the pane a part at a time, each part limited by the number of cells and not of rows, so wide panes are covered too. Between parts the pane takes its input and output as usual. The window has one request out at a time, asks for the next part only once the last is answered, and asks for nothing more of a text that has been changed or a field that has been closed.
+
+Checked by: a server test that no request reads more than the limit, on 10,000 rows, on very wide rows and on one line that wraps over thousands of rows; one that input sent between two parts is written before the second is answered; an app test that typing ten letters quickly leaves one request out, and that a late answer for an older text is ignored.
+
+### R44: The server finds text in a pane for any client
+
+A new method, `pane.find`, takes a pane, a text and where to start, and searches one part (R43) towards older rows. It answers with the matches found, newest first, each by the identity of its rows (as `pane.page` names them) and its columns, and with where to go on from, or that nothing is left. It says when the rows asked about are gone, and when the alternate screen is up, instead of answering that there is no match. Nothing is kept in the server between two requests. An empty or over-long text is refused.
+
+Checked by: server tests of a match in scrollback, on the live screen, across a wrap, across two parts, beside wide characters and in another case, each found exactly once; of a pane whose program has ended; and of rows gone and the alternate screen.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -337,6 +371,20 @@ All of it is in the app and `steg-ui`, but for R40.
 - **steg-ui:** the palette's input, row, group label and empty result (new), and the overlay that holds them (new).
 
 Decided by an Opus agent for the owner: extending this intent; the order above; every pane listed, those in the open tab included, where the design's mock leaves them out (doc-10 R21 says any pane); "Recent" being this window's own memory, lost when it closes; `blocks_close` on the wire, so that the question is exact; the words for an older server; dropping a question that comes while the palette is open; and what C-palette leaves out.
+
+### Find in a pane (R41 to R44)
+
+This delivers the find part of doc-9 R17. One slice a person can use, with a small step in the server before it (R44).
+
+- **Searching is the server's.** It keeps the scrollback (doc-9 R15), 10,000 lines; the window holds only pages near the view (`crates/app/src/scrollback.rs`). Fetching all of it to search in the window would send every cell and its style.
+- **A new command for the pane's own thread**, beside `Page` in `crates/server/src/pane.rs`, and like it answered without holding the server's lock (`page_and_dispatch`, `crates/server/src/runtime/input.rs`).
+- **The engine has a search of its own** (`third_party/ghostty-vt-patched/src/search.rs`). It is not used: it keeps its state beside the terminal for each search, so the server would have to hold and end one for every client, and only ASCII letters match in any case. Reading rows a part at a time needs neither.
+- **Matches are held in the window by row identity**, so marks stay on their text as output arrives. The live screen's rows can change in place, so they, and whatever has scrolled off since, are asked about again after an update, still one request at a time. A new epoch (the width changed) starts the search again.
+- **Jumping far:** `Scrollback` asks for pages only outward from the rows it holds. A step to a distant match must drop those and ask for the rows around the match, not for everything between.
+- **Keeping input away:** the four ways in that the palette already guards in `crates/app/src/window.rs` ask about the field too; clicks and the wheel in the pane act as usual. Typing in the field must not return the view to the live screen, as typing in the pane does.
+- **steg-ui:** the pane caption gains its searching state (`crates/ui/src/molecules/pane_caption.rs`). The glass is already in the icon set; the down chevron is added if it is not.
+
+Decided by an Opus agent for the owner: extending this intent; starting from the newest match in view, where the design's mock starts from the first of all; the limit of 1,000; the words "searching", "search failed", "not in full-screen programs" and "needs a newer server", on which the design is silent; a shortcut or a click elsewhere closing the field, and the field following a pane that changes by itself; the server keeping nothing between requests; and what C-find leaves out.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -551,7 +599,17 @@ The window's ground stays flat. The design calls a wash of the session's colour 
 - **Cmd-Return, "open beside":** the design says it opens the chosen pane beside the current one. A pane is in one tab, so it would have to move out of its own, and nothing says whether that is meant. Proposed: leave it out until it is.
 - **"Needs you" holds only failed panes.** Waiting for a person needs the status protocol, in M2 (decision-7).
 - **Two sizes are used unconfirmed:** 40px kept clear in a window under 720px wide, and a height of at most 60% of the window (doc-10, "not yet confirmed").
-- **Settings, a session's colour, renaming and find** are later work, on top of R36.
+- **Settings, a session's colour and renaming** are later work, on top of R36. Find is now R41 to R44.
+
+### C-find: What find leaves out
+- owner: Bruk
+
+Each can be a later slice; none is needed to find something.
+
+- **Full-screen programs:** their screen has no row identities to answer with. vim and less have a search of their own.
+- **Matching case, whole words and patterns:** the design draws no control for them.
+- **Moving within the typed text:** it is edited at its end only, as the palette's is.
+- **Searching every pane at once.** The design says search belongs to one pane.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

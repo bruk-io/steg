@@ -53,6 +53,7 @@ use crate::scrolls::{Owner, Scrolls};
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
 use crate::size::{self, GridSize};
+use crate::smallest_window;
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
@@ -3036,9 +3037,12 @@ pub struct AppWindow {
     act_as_title_bar: ActAsTitleBar,
     /// Whether the window was in full screen when it was last drawn, and so had no lights.
     drawn_full_screen: bool,
+    /// How small macOS lets the window be made.
+    smallest: smallest_window::Limit,
     /// Looks for the end of a change to or from full screen. It ends by itself.
     full_screen_watch: Option<Task<()>>,
     _bounds_subscription: Subscription,
+    _screen_subscriptions: [Subscription; 2],
 }
 
 /// Now, as the fills' own fades count it.
@@ -3128,9 +3132,35 @@ impl AppWindow {
             strip: Strip::default(),
             act_as_title_bar,
             drawn_full_screen: false,
+            smallest: smallest_window::Limit::new(smallest_window::room_on_screen),
             full_screen_watch: None,
-            _bounds_subscription: cx.observe_window_bounds(window, Self::watch_full_screen),
+            _bounds_subscription: Self::watch_bounds(window, cx),
+            _screen_subscriptions: Self::watch_screens(window, cx),
         }
+    }
+
+    fn watch_bounds(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.smallest.check_screen();
+            this.watch_full_screen(window, cx);
+        })
+    }
+
+    /// Hears of the window going to another screen, and of a screen that changes under it.
+    fn watch_screens(window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 2] {
+        let this = cx.weak_entity();
+        [
+            cx.observe_window_display(window, |this, _, cx| this.check_screen(cx)),
+            cx.observe_displays(move |_, cx| {
+                // The window may have closed.
+                let _ = this.update(cx, Self::check_screen);
+            }),
+        ]
+    }
+
+    fn check_screen(&mut self, cx: &mut Context<Self>) {
+        self.smallest.check_screen();
+        cx.notify();
     }
 
     /// Draws the window again if it enters or leaves full screen after its last change of size:
@@ -3149,6 +3179,24 @@ impl AppWindow {
                 }
             }
         }));
+    }
+
+    /// Has the window stop where the panes it draws are at their smallest, whoever last changed
+    /// how they are laid out.
+    fn keep_room_for_the_panes(&mut self, cx: &Context<Self>) {
+        let needed = match &self.phase {
+            Phase::Attached(attachment) if attachment.ended_name.is_none() => {
+                smallest_window::with_panes(&attachment.layout, smallest_pane(attachment))
+            }
+            Phase::Attached(_) | Phase::Connecting | Phase::Disconnected(_) => {
+                smallest_window::with_one_pane()
+            }
+        };
+        if let Some(smallest) = self.smallest.follow(needed) {
+            // Not here: macOS may call back into this window as it is told.
+            cx.spawn(async move |_, _| smallest_window::tell_macos(smallest))
+                .detach();
+        }
     }
 
     /// Lets `change` say what has happened to the tooltips, and times the half second it may have
@@ -6318,6 +6366,7 @@ impl Render for AppWindow {
             cx.spawn(async |_, _| input_method::discard_composition())
                 .detach();
         }
+        self.keep_room_for_the_panes(cx);
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
                 .sessions
@@ -6813,7 +6862,7 @@ pub fn run() {
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
-                window_min_size: Some(divider::smallest_window()),
+                window_min_size: Some(smallest_window::with_one_pane()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("steg".into()),
                     appears_transparent: true,

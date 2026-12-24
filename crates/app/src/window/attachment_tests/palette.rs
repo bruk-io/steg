@@ -16,6 +16,7 @@ use crate::ime::ImeState;
 use crate::palette::{Choice, Click, Key};
 use crate::pointer::Pointer;
 use crate::scrolls::Scrolls;
+use crate::smallest_window;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
@@ -29,6 +30,7 @@ mod contrast;
 mod ended;
 mod fills;
 mod find;
+mod smallest;
 mod strip;
 mod tabs_scroll;
 mod theme;
@@ -619,9 +621,10 @@ impl<'a> Shown<'a> {
                 strip: Strip::default(),
                 act_as_title_bar: Rc::new(move |action, _| record.borrow_mut().push(action)),
                 drawn_full_screen: false,
+                smallest: smallest_window::Limit::new(|| None),
                 full_screen_watch: None,
-                _bounds_subscription: cx
-                    .observe_window_bounds(window, AppWindow::watch_full_screen),
+                _bounds_subscription: AppWindow::watch_bounds(window, cx),
+                _screen_subscriptions: AppWindow::watch_screens(window, cx),
             }
         });
         cx.update_window_entity(&window, |window, gpui_window, _| {

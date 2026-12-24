@@ -1,0 +1,102 @@
+# A caption with little room, on a pane whose program has ended. Pane 2 is 218px wide and has
+# all its buttons, with split right muted: half of it is less than the smallest pane.
+#
+# Return ends pane 2. With pane 1 current, a press on it makes it current again, its muted button does nothing, and its
+# close button closes it.
+program = ["sh", "-c", "printf RUNNING; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "read line; printf ENDED"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf RUNNING; exec sleep 1000"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+mouse = "down"
+x = 100.0
+y = 400.0
+expect_tab = { panes = 3, current = 1 }
+
+[[step]]
+mouse = "up"
+x = 100.0
+y = 400.0
+expect_tab = { panes = 3, current = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "down"
+x = 560.0
+y = 400.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+mouse = "up"
+x = 560.0
+y = 400.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+wait_ms = 200
+
+# Nothing is sent: the close after it would otherwise find four panes.
+[[step]]
+mouse = "move"
+x = 586.0
+y = 55.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+mouse = "down"
+x = 586.0
+y = 55.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+mouse = "up"
+x = 586.0
+y = 55.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+mouse = "move"
+x = 650.0
+y = 55.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "down"
+x = 650.0
+y = 55.0
+expect_tab = { panes = 3, current = 2 }
+
+[[step]]
+mouse = "up"
+x = 650.0
+y = 55.0
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+wait_ms = 200

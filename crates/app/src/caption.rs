@@ -3,14 +3,24 @@
 //! The design: `Tokens.dc.html` names `pane.caption` (30px high). `App.dc.html` draws it
 //! inside every pane, one that was never split included, over the pane's own fill, and starts
 //! the terminal's padding below it. `Molecules.dc.html` ("Pane caption") says what it shows:
-//! the running program, a path, and the status its tab's ring would show.
+//! the running program, a path, and the status its tab's ring would show. The current pane's
+//! also has buttons. Of the four drawn, the one that fills the tab with the pane is left out:
+//! there is no such action yet.
 
 use std::collections::HashMap;
 
-use gpui::{Bounds, Pixels, point, px, size};
-use steg_sdk::{PaneId, PaneRecord, Status, TreeEvent};
-use steg_ui::foundations;
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, IntoElement, Pixels, Window, div, point, prelude::*, px,
+    size,
+};
+use steg_sdk::{Direction, PaneId, PaneRecord, Status, TreeEvent};
+use steg_ui::atoms::icon::IconKind;
+use steg_ui::atoms::icon_button;
+use steg_ui::foundations::{self, Theme};
+use steg_ui::molecules::pane_caption::CONTROL_SIZE;
 
+use crate::actions::PaneAction;
+use crate::pointer::{Pointer, PointerChange, watched};
 use crate::size::padded_bounds;
 use crate::terminal_element::{CONTENT_PADDING_HORIZONTAL, CONTENT_PADDING_VERTICAL};
 
@@ -72,6 +82,63 @@ pub(crate) fn grid_bounds(pane: Bounds<Pixels>) -> Bounds<Pixels> {
         CONTENT_PADDING_HORIZONTAL,
         CONTENT_PADDING_VERTICAL,
     )
+}
+
+/// A button in a pane's caption: the pane, and what the button does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Button {
+    pub(crate) pane: PaneId,
+    pub(crate) action: PaneAction,
+}
+
+/// What the button drawn as `kind` does, and its element's name. `None` where nothing does it.
+fn action_of(kind: IconKind) -> Option<(&'static str, PaneAction)> {
+    match kind {
+        IconKind::SplitVertical => Some(("split-right", PaneAction::Split(Direction::Right))),
+        IconKind::SplitHorizontal => Some(("split-down", PaneAction::Split(Direction::Down))),
+        IconKind::Close => Some(("close-pane", PaneAction::Close)),
+        IconKind::Expand | IconKind::Plus => None,
+    }
+}
+
+/// Draws the button for `kind` in `pane`'s caption, if there is one. A split that does not fit
+/// is drawn muted ("A split that would make either half smaller is refused, and the split
+/// button goes muted", `Organisms.dc.html`, card 04). No press on a button reaches the pane.
+pub(crate) fn button<C, P>(
+    kind: IconKind,
+    pane: PaneId,
+    pointer: Pointer<Button>,
+    split_fits: impl Fn(Direction) -> bool,
+    theme: &Theme,
+    on_click: impl Fn(Button) -> C,
+    on_pointer: impl Fn(Button) -> P,
+) -> Option<AnyElement>
+where
+    C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
+{
+    let (name, action) = action_of(kind)?;
+    let button = Button { pane, action };
+    let state = match action {
+        PaneAction::Split(direction) if !split_fits(direction) => icon_button::State::CannotBeUsed,
+        PaneAction::Split(_) | PaneAction::Close | PaneAction::Focus(_) => pointer.state(button),
+    };
+    let id = pane.into_raw();
+    let drawn = icon_button::render(
+        (name, id),
+        kind,
+        CONTROL_SIZE,
+        state,
+        theme,
+        on_click(button),
+    );
+    let mut wrapper = div()
+        .flex_none()
+        .child(watched((name, id), on_pointer(button), drawn));
+    wrapper
+        .interactivity()
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
+    Some(wrapper.into_any_element())
 }
 
 /// What an event changed in the panes' records.

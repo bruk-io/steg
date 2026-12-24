@@ -519,22 +519,22 @@ fn tab_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl In
 /// The states of `project/Atoms.dc.html`'s "Icon button" that are built, at the bar's size.
 fn icon_button_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement {
     let states = [
-        ("at rest", false, false),
-        ("under the pointer", true, false),
-        ("pressed", true, true),
+        ("at rest", icon_button::State::AtRest),
+        ("under the pointer", icon_button::State::UnderPointer),
+        ("pressed", icon_button::State::Pressed),
+        ("cannot be used", icon_button::State::CannotBeUsed),
     ];
     div()
         .flex()
         .gap(px(12.0))
-        .children(states.map(|(label, hovered, pressed)| {
+        .children(states.map(|(label, state)| {
             labeled(
                 label,
                 icon_button::render(
                     label,
                     IconKind::Plus,
                     NAV_TOP.tab_height,
-                    hovered,
-                    pressed,
+                    state,
                     theme,
                     |_, _, _| {},
                 ),
@@ -688,7 +688,17 @@ fn pane_caption_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> 
                     entry.directory.map(Into::into),
                     entry.active,
                     entry.status.map(|status| (status, Motion::STILL)),
-                    entry.show_controls,
+                    move |kind| {
+                        let button = icon_button::render(
+                            gpui::SharedString::from(format!("{} {kind:?}", entry.label)),
+                            kind,
+                            pane_caption::CONTROL_SIZE,
+                            icon_button::State::AtRest,
+                            theme,
+                            |_, _, _| {},
+                        );
+                        entry.show_controls.then(|| button.into_any_element())
+                    },
                     entry.width,
                     theme,
                 ),
@@ -731,8 +741,7 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
             "gallery-bar-new-tab",
             IconKind::Plus,
             NAV_TOP.tab_height,
-            false,
-            false,
+            icon_button::State::AtRest,
             theme,
             |_, _, _| {},
         )

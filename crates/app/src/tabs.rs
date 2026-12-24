@@ -17,11 +17,10 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels,
-    Size, Window, div, point, prelude::*, px, size,
+    App, Bounds, ClickEvent, FocusHandle, IntoElement, Pixels, Size, Window, div, point,
+    prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -32,6 +31,7 @@ use steg_ui::molecules::tab;
 use steg_ui::organisms::bar;
 
 use crate::actions::TabAction;
+use crate::pointer::{Pointer, PointerChange, watched};
 
 /// The area the panes are laid out in. It starts one gap short of the bar's foot, since
 /// `layout::pane_rectangles` insets the panes by that gap: the top pane starts where the
@@ -81,36 +81,6 @@ pub(crate) enum Click {
     Show(TabId),
     Close(TabId),
     New,
-}
-
-/// What the pointer did to a spot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PointerChange {
-    Over(bool),
-    Held(bool),
-}
-
-/// The spot under the pointer and the one a button is held on.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Pointer {
-    hovered: Option<Spot>,
-    held: Option<Spot>,
-}
-
-impl Pointer {
-    /// Takes one change. Leaving a spot clears only that spot: the next one may be entered
-    /// before the last is left.
-    pub(crate) fn apply(&mut self, spot: Spot, change: PointerChange) {
-        let (place, on) = match change {
-            PointerChange::Over(on) => (&mut self.hovered, on),
-            PointerChange::Held(on) => (&mut self.held, on),
-        };
-        if on {
-            *place = Some(spot);
-        } else if *place == Some(spot) {
-            *place = None;
-        }
-    }
 }
 
 /// How a status is drawn in a ring. A program's status carries no progress, and
@@ -167,7 +137,7 @@ pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
     shown: TabId,
     records: &HashMap<PaneId, PaneRecord>,
-    pointer: Pointer,
+    pointer: Pointer<Spot>,
     viewport: Pixels,
     focus_handle: &FocusHandle,
     theme: &Theme,
@@ -188,7 +158,7 @@ where
         .map(|record| {
             let id = record.id;
             let spot = Spot::Tab(id);
-            let hovered = pointer.hovered == Some(spot);
+            let hovered = pointer.is_over(spot);
             // Neither a shown tab nor one under the pointer has a ring.
             let reported = record.shown_status.filter(|_| id != shown && !hovered);
             let ring = reported.and_then(|pane| {
@@ -203,7 +173,7 @@ where
                     title(record, records),
                     id == shown,
                     hovered,
-                    pointer.held == Some(spot),
+                    pointer.is_held(spot),
                     false,
                     ring,
                     width,
@@ -222,8 +192,7 @@ where
             "new-tab",
             IconKind::Plus,
             foundations::NAV_TOP.tab_height,
-            pointer.hovered == Some(Spot::NewTab),
-            pointer.held == Some(Spot::NewTab),
+            pointer.state(Spot::NewTab),
             theme,
             on_click(Click::New),
         ),
@@ -248,28 +217,6 @@ where
     wrapper
 }
 
-/// Wraps something in the bar so that what the pointer does to it is told to `report`.
-fn watched(
-    id: impl Into<ElementId>,
-    report: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
-    content: impl IntoElement,
-) -> AnyElement {
-    let report = Rc::new(report);
-    let held = |on: bool| {
-        let report = Rc::clone(&report);
-        move |window: &mut Window, cx: &mut App| report(&PointerChange::Held(on), window, cx)
-    };
-    let (down, up, up_out) = (held(true), held(false), held(false));
-    div()
-        .id(id.into())
-        .on_hover(move |on, window, cx| report(&PointerChange::Over(*on), window, cx))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| down(window, cx))
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| up(window, cx))
-        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| up_out(window, cx))
-        .child(content)
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -278,7 +225,7 @@ mod tests {
     use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
-    use super::{Pointer, PointerChange, Spot, barful, chosen, pane_area, ring, tab_width, title};
+    use super::{barful, chosen, pane_area, ring, tab_width, title};
     use crate::actions::TabAction;
     use crate::caption::tests::record as pane_record;
     use crate::layout::pane_rectangles;
@@ -328,19 +275,6 @@ mod tests {
         assert_eq!(barful(px(900.0), 13, 11), 11..13);
         assert_eq!(barful(px(10.0), 3, 1), 1..2);
         assert_eq!(barful(px(900.0), 0, 0), 0..0);
-    }
-
-    #[test]
-    fn leaving_one_spot_after_entering_the_next_keeps_the_next_hovered() {
-        let (first, second) = (Spot::Tab(TabId::from_raw(1)), Spot::NewTab);
-        let mut pointer = Pointer::default();
-        pointer.apply(first, PointerChange::Over(true));
-        pointer.apply(second, PointerChange::Over(true));
-        pointer.apply(first, PointerChange::Over(false));
-        assert_eq!(pointer.hovered, Some(second));
-        pointer.apply(second, PointerChange::Held(true));
-        pointer.apply(second, PointerChange::Held(false));
-        assert_eq!(pointer.held, None);
     }
 
     #[test]

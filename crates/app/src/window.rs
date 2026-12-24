@@ -35,12 +35,13 @@ use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
 use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
+use crate::pointer::{Pointer, PointerChange};
 use crate::scrollback::Scrollback;
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::status_motion::StatusMotion;
-use crate::tabs::{self, PointerChange};
+use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
 
 /// Everything this window holds once attached, per pane: the model a background thread
@@ -402,9 +403,8 @@ impl Phase {
     /// task.md's own "two distinct results of one call, never both for one mouse-down"; a
     /// hit on the already-current pane is exactly today's own handling, unchanged, now
     /// keyed to that pane's own state instead of `current_pane_and_writer_mut`'s own
-    /// stale-during-the-gap resolution. A hit on a pane that has already ended changes
-    /// nothing either way - never expected to be clicked, but never assumed away - except
-    /// that a left press clears its selection.
+    /// stale-during-the-gap resolution. A hit on a pane that has already ended only makes it
+    /// current, so that it can be closed or split, and clears its selection.
     fn press(&mut self, event: &MouseDownEvent) -> Pressed {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
@@ -421,9 +421,14 @@ impl Phase {
             return Pressed::default();
         };
         if state.ended.is_some() {
+            let cleared = press_in_pane(state, event);
+            let is_current = hit == current_pane_for_display(attachment);
+            if !is_current {
+                focus_pane(attachment, hit);
+            }
             return Pressed {
-                handled: false,
-                repaint: press_in_pane(state, event),
+                handled: !is_current,
+                repaint: cleared || !is_current,
             };
         }
         let current = current_pane_for_display(attachment);
@@ -584,21 +589,36 @@ impl Phase {
             return false;
         };
         let current = current_pane_for_display(attachment);
+        self.act_on(current, action)
+    }
+
+    /// Does what a click on a button in a caption asked of that caption's pane, current or
+    /// not. The second click of a double click does nothing: the pane now under the pointer
+    /// may be another one. Returns whether to repaint.
+    fn click_in_caption(&mut self, button: caption::Button, click_count: usize) -> bool {
+        click_count <= 1 && self.act_on(button.pane, button.action)
+    }
+
+    /// Does `action` to `pane`. Returns whether to repaint.
+    fn act_on(&mut self, pane: steg_sdk::PaneId, action: PaneAction) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
         match action {
             PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_pane.is_some() => false,
             PaneAction::Split(direction) => {
-                split_pane(attachment, current, direction);
+                split_pane(attachment, pane, direction);
                 false
             }
             PaneAction::Close => {
-                close_pane(attachment, current);
+                close_pane(attachment, pane);
                 false
             }
             PaneAction::Focus(direction) => {
                 let layout = &attachment.layout;
                 let Some(next) = layout
-                    .neighbour(current, direction)
-                    .or_else(|| layout.far_edge_pane(current, direction))
+                    .neighbour(pane, direction)
+                    .or_else(|| layout.far_edge_pane(pane, direction))
                 else {
                     return false;
                 };
@@ -1221,7 +1241,9 @@ pub struct AppWindow {
     /// `Phase::Attached`, harmless either way (nothing reads it until then).
     ime: ImeState,
     /// What the pointer is doing to the bar's tabs.
-    tab_pointer: tabs::Pointer,
+    tab_pointer: Pointer<tabs::Spot>,
+    /// What the pointer is doing to the buttons in the panes' captions.
+    caption_pointer: Pointer<caption::Button>,
     /// The home folder, which a caption writes as `~`.
     home: Option<String>,
     /// The clock [`CursorFadeState`]'s phase is read from (R8, this intent's own spec):
@@ -1281,7 +1303,8 @@ impl AppWindow {
             _startup_task: startup_task,
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
-            tab_pointer: tabs::Pointer::default(),
+            tab_pointer: Pointer::default(),
+            caption_pointer: Pointer::default(),
             home: std::env::var("HOME").ok(),
             status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
@@ -3616,6 +3639,9 @@ impl Render for AppWindow {
                     .interactivity()
                     .on_any_mouse_down(cx.listener(Self::on_mouse_down));
                 let current_pane = current_pane_for_display(attachment);
+                // Only the current pane's caption has buttons.
+                self.caption_pointer
+                    .retain(|button| button.pane == current_pane);
                 let motion = self
                     .status_motion
                     .frame(&attachment.records, cx.reduce_motion());
@@ -3658,7 +3684,38 @@ impl Render for AppWindow {
                             let moment = motion.bar(pane_id, status, rect.size.width);
                             (tabs::ring(status), moment)
                         }),
-                        false,
+                        |kind| {
+                            caption::button(
+                                kind,
+                                pane_id,
+                                self.caption_pointer,
+                                |direction| {
+                                    let tab = attachment.declared_tab_size.get();
+                                    size::split_fits(&attachment.layout, tab, pane_id, direction)
+                                },
+                                &theme,
+                                |button| {
+                                    cx.listener(
+                                        move |this: &mut Self, click: &ClickEvent, _, cx| {
+                                            if this
+                                                .phase
+                                                .click_in_caption(button, click.click_count())
+                                            {
+                                                cx.notify();
+                                            }
+                                        },
+                                    )
+                                },
+                                |button| {
+                                    cx.listener(
+                                        move |this: &mut Self, change: &PointerChange, _, cx| {
+                                            this.caption_pointer.apply(button, *change);
+                                            cx.notify();
+                                        },
+                                    )
+                                },
+                            )
+                        },
                         rect.size.width,
                         &theme,
                     );
@@ -7717,6 +7774,59 @@ mod attachment_tests {
         assert_eq!(server.next(), call_on("pane.focus", 2));
     }
 
+    /// As the server's word that the program of the pane with this id has ended.
+    fn end(phase: &mut Phase, id: u64) {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        let state = attachment.panes.get_mut(&pane(id)).expect("the pane");
+        state.ended = Some(EndReason::ProgramExited { exit_code: 0 });
+        attachment.writer.disarm(state.stream);
+    }
+
+    #[test]
+    fn a_press_on_an_ended_pane_makes_it_current() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        end(&mut phase, 2);
+        let pressed = phase.press(&left_press(450.0, 200.0));
+        assert_eq!((pressed.handled, pressed.repaint), (true, true));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        // Current already, so nothing more is asked: the close is the next thing sent.
+        phase.press(&left_press(450.0, 200.0));
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 2));
+    }
+
+    fn click(phase: &mut Phase, id: u64, action: PaneAction, click_count: usize) {
+        let button = crate::caption::Button {
+            pane: pane(id),
+            action,
+        };
+        assert!(!phase.click_in_caption(button, click_count));
+    }
+
+    #[test]
+    fn a_button_acts_on_its_own_pane_and_not_the_current_one() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        click(&mut phase, 2, PaneAction::Close, 1);
+        assert_eq!(server.next(), call_on("pane.close", 2));
+        click(&mut phase, 2, PaneAction::Split(Direction::Down), 1);
+        let Sent::Call(method, params) = server.next() else {
+            panic!("a call");
+        };
+        assert_eq!(method, "pane.split");
+        assert_eq!(params["target"], json!(pane_target(1, 2)));
+        assert_eq!(params["direction"], json!("down"));
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_click_does_nothing() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        click(&mut phase, 1, PaneAction::Close, 2);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
+    }
+
     /// The one already on its way may have been answered before the pane was made.
     #[test]
     fn a_new_panes_caption_is_asked_for_even_while_an_answer_is_awaited() {
@@ -8024,11 +8134,7 @@ mod attachment_tests {
     #[test]
     fn a_pane_whose_program_has_ended_can_still_be_closed() {
         let (mut phase, mut server) = attached(side_by_side(), 2);
-        if let Phase::Attached(attachment) = &mut phase {
-            let ended = attachment.panes.get_mut(&pane(2)).expect("pane 2");
-            ended.ended = Some(EndReason::ProgramExited { exit_code: 0 });
-            attachment.writer.disarm(ended.stream);
-        }
+        end(&mut phase, 2);
         phase.act(PaneAction::Close, false);
         assert_eq!(server.next(), call_on("pane.close", 2));
     }

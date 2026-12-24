@@ -23,22 +23,16 @@
 //! to the pane, which clips it; GPUI's rounding does not clip a child, so the strip draws its
 //! own.
 //!
-//! # The one state the design does not draw
+//! # Its controls
 //!
-//! Decided by the orchestrator standing in for the owner, on this task's own pull request:
-//! the artifact's own "Pane caption" story never draws an active caption with its four
-//! controls hidden - `.lv-cap.on .lv-ctl{display:flex}` ties them to `active` unconditionally,
-//! and every row of the Sizes table draws them down to Compact's own close-only form. But
-//! plan step 11 ("Each drawn pane's caption shows its title, directory and status, without
-//! its control buttons") needs exactly that combination until step 17 wires the controls for
-//! real ("no control is drawn before it works"). So `show_controls` below is an explicit prop
-//! the artifact's own markup never names - **this is the one state this molecule draws that
-//! the design itself does not**, labelled as such in the gallery rather than presented as
-//! something the artifact shows.
+//! "Four buttons", on the active caption only (`.lv-cap.on .lv-ctl{display:flex}`). This part
+//! decides which of them there is room for; the caller draws each, as a
+//! [`crate::atoms::icon_button`] of [`CONTROL_SIZE`], since it holds what the pointer is doing
+//! to it. A control the caller has no action for is left out: none is drawn before it works.
 
-use gpui::{IntoElement, Pixels, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, IntoElement, Pixels, SharedString, div, prelude::*, px};
 
-use crate::atoms::icon::{self, IconKind};
+use crate::atoms::icon::IconKind;
 use crate::atoms::status::{self, Motion, Status};
 use crate::foundations::{self, Theme};
 
@@ -83,6 +77,18 @@ const CONTROLS: [IconKind; 4] = [
     IconKind::Close,
 ];
 
+/// The side of a control ("24px in a pane caption", `project/Atoms.dc.html`, card 02).
+pub const CONTROL_SIZE: Pixels = px(24.0);
+
+/// The controls a caption this wide has room for: "Dropped first: the directory, then the
+/// status bar, then split and fill. Never the title or close."
+fn controls(breakpoint: Breakpoint) -> &'static [IconKind] {
+    match breakpoint {
+        Breakpoint::Full | Breakpoint::Regular | Breakpoint::Narrow => &CONTROLS,
+        Breakpoint::Compact => &[IconKind::Close],
+    }
+}
+
 /// The status bar's own fixed width (`status::bar`'s own module doc on why this is a
 /// literal, not yet an exported foundations value).
 const STATUS_BAR_WIDTH: Pixels = px(120.0);
@@ -93,21 +99,27 @@ pub fn shows_status(width: Pixels) -> bool {
     matches!(breakpoint(width), Breakpoint::Full | Breakpoint::Regular)
 }
 
+/// Draws the caption. `control` is asked for each button an active one has room for.
 pub fn render(
     title: impl Into<SharedString>,
     directory: Option<SharedString>,
     active: bool,
     status: Option<(Status, Motion)>,
-    show_controls: bool,
+    control: impl Fn(IconKind) -> Option<AnyElement>,
     width: Pixels,
     theme: &Theme,
 ) -> impl IntoElement {
     let breakpoint = breakpoint(width);
-    let controls_shown = active && show_controls;
-    let (left_pad, right_pad) = if controls_shown {
-        (14.0, 8.0)
+    let controls: Vec<AnyElement> = if active {
+        let shown = controls(breakpoint).iter().copied();
+        shown.filter_map(control).collect()
     } else {
+        Vec::new()
+    };
+    let (left_pad, right_pad) = if controls.is_empty() {
         (14.0, 14.0)
+    } else {
+        (14.0, 8.0)
     };
     // "The strip itself only ever says one thing: the active pane carries the ramp at
     // half strength." (same story, Rules) - `Theme::ramp`'s own `caption_opacity` (dark
@@ -187,39 +199,7 @@ pub fn render(
             STATUS_BAR_WIDTH,
         )));
     }
-    if controls_shown {
-        let shown: &[IconKind] = if matches!(breakpoint, Breakpoint::Compact) {
-            // "Dropped first: the directory, then the status bar, then split and fill.
-            // Never the title or close." - compact keeps only the last control (close).
-            &CONTROLS[3..]
-        } else {
-            &CONTROLS
-        };
-        for kind in shown {
-            // Every control's own icon is 16px *except* close, which the artifact draws
-            // at 14px inside the same 24px slot in every row this story shows it (the
-            // "Try it" demo, every "Stories" example, and every row of the Sizes table) -
-            // `tab.rs`'s own `slot_close` already reads this the same way for the
-            // identical glyph; this function's own earlier version wrongly drew all four
-            // at 16px.
-            let icon_size = if matches!(kind, IconKind::Close) {
-                px(14.0)
-            } else {
-                px(16.0)
-            };
-            row = row.child(
-                div()
-                    .flex_none()
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon::render(*kind, icon_size, theme.text_secondary())),
-            );
-        }
-    }
-    row
+    row.children(controls)
 }
 
 #[cfg(test)]
@@ -248,5 +228,11 @@ mod tests {
     fn compact_below_narrow() {
         assert_eq!(breakpoint(px(199.0)), Breakpoint::Compact);
         assert_eq!(breakpoint(px(0.0)), Breakpoint::Compact);
+    }
+
+    #[test]
+    fn only_a_compact_caption_drops_controls_and_it_keeps_close() {
+        assert_eq!(controls(Breakpoint::Narrow), CONTROLS);
+        assert_eq!(controls(Breakpoint::Compact), [IconKind::Close]);
     }
 }

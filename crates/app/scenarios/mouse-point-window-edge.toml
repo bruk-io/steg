@@ -4,9 +4,9 @@
 # outer margin, in no pane's rectangle (`mouse::pane_at_point`), produces nothing.
 #
 # Geometry: the window is a fixed 900x600 (`main.rs`'s own `open_window` size). With no
-# split at all, the one pane's own grid is inside the pane's rectangle, which is the window
-# inset by `PANE_GAP.resting` (6px) on every edge - from (6, 6) to (894, 594). `x = 2.0` sits
-# inside that 6px margin; `x = 450.0` sits well inside the grid.
+# split at all, the one pane's own grid is inside the pane's rectangle, which starts at the foot
+# of the tab bar and is inset by `PANE_GAP.resting` (6px) at the sides and foot - from (6, 40)
+# to (894, 594). `x = 2.0` sits inside that 6px margin; `x = 450.0` sits well inside the grid.
 #
 # `program`: the same mouse-reporting technique `mouse-report.toml` already uses - `stty raw
 # -echo` (no tty-driven line editing or local echo), a steady-cursor request (`\e[2 q`,

@@ -2,8 +2,8 @@
 # a press and a drag in the right pane's padding, which no grid cell can name.
 #
 # Geometry, in the window's own 900x600: two panes side by side, 6px (`PANE_GAP.resting`) from
-# the edges and from each other, so the left one spans x 6..447 and the right one 453..894. A
-# pane's grid is inset a further 14px left and right and 8px top and bottom
+# the sides and from each other, so the left one spans x 6..447 and the right one 453..894. Both
+# start at y 40, the foot of the tab bar. A pane's grid is inset a further 14px left and right and 8px top and bottom
 # (`terminal_element::CONTENT_PADDING_HORIZONTAL`/`VERTICAL`), so the right grid starts at x 467.
 # x = 460 is in the right pane and outside its grid.
 #
@@ -42,7 +42,7 @@ wait_ms = 200
 [[step]]
 mouse = "down"
 x = 460.0
-y = 20.0
+y = 54.0
 confirm = "no-output"
 
 [[step]]
@@ -51,7 +51,7 @@ wait_ms = 100
 [[step]]
 mouse = "move"
 x = 520.0
-y = 20.0
+y = 54.0
 confirm = "no-output"
 
 [[step]]
@@ -60,7 +60,7 @@ wait_ms = 100
 [[step]]
 mouse = "up"
 x = 520.0
-y = 20.0
+y = 54.0
 confirm = "no-output"
 
 [[step]]

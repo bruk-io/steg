@@ -170,6 +170,11 @@ struct Attachment {
     /// The server's sessions as the last re-read fetched them, in its order. The one shown is
     /// always among them once read, even after it has ended.
     sessions: Vec<steg_sdk::SessionRecord>,
+    /// Whether the last `session.list` still had the session shown.
+    shown_is_listed: bool,
+    /// Whether the last click in the bar, or the first of a double click, was on a session's
+    /// chip.
+    chip_clicked: bool,
     /// The session last asked for by a click or a key, until it is shown or cannot be. The
     /// server is told nothing: which session a window shows is the window's own.
     asked_session: Option<steg_sdk::SessionId>,
@@ -889,6 +894,27 @@ impl Phase {
         click_count <= 1 && self.act_on(button.pane, button.action)
     }
 
+    /// Does what a click in the bar asked. The rest of a double click on a chip does nothing,
+    /// wherever it lands: the bar has moved by then, and another session's chip, a tab's close
+    /// button or the new tab button may be under the pointer. Elsewhere each click counts.
+    fn click_in_bar(&mut self, click: tabs::Click, click_count: usize) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let is_chip = matches!(click, tabs::Click::Session(_));
+        if click_count <= 1 {
+            attachment.chip_clicked = is_chip;
+        } else if is_chip || attachment.chip_clicked {
+            return;
+        }
+        match click {
+            tabs::Click::Show(tab) => self.focus_tab(tab),
+            tabs::Click::Close(tab) => self.close_tab(tab),
+            tabs::Click::New => self.new_tab(),
+            tabs::Click::Session(session) => self.show_session(session),
+        }
+    }
+
     /// Does `action` to `pane`. Returns whether to repaint.
     fn act_on(&mut self, pane: steg_sdk::PaneId, action: PaneAction) -> bool {
         let Self::Attached(attachment) = self else {
@@ -1235,8 +1261,11 @@ fn send_pane_lists(attachment: &mut Attachment) {
     }
 }
 
-/// Sends the `pane.attach` calls the cycle under way still owes, up to the limit.
+/// Sends the `pane.attach` calls the cycle under way still owes, up to the limit. None goes out
+/// while another session is wanted, but they stay owed: this one may be asked for again before
+/// the calls already out have answered.
 fn send_attaches(attachment: &mut Attachment) {
+    let wanted = wanted_session(attachment);
     let Reconciliation::AwaitingAttaches {
         cycle,
         fresh,
@@ -1247,6 +1276,9 @@ fn send_attaches(attachment: &mut Attachment) {
     else {
         return;
     };
+    if cycle.session != wanted {
+        return;
+    }
     let tab_target = tab_target(cycle.session, fresh.id);
     while outstanding.len() < MAX_ATTACHES {
         let Some(pane_id) = waiting.pop_front() else {
@@ -2167,6 +2199,8 @@ impl AppWindow {
             tab_id: attached.tab_id,
             session_id: attached.session_id,
             sessions: attached.sessions,
+            shown_is_listed: true,
+            chip_clicked: false,
             asked_session: None,
             tabs: Vec::new(),
             records: attached
@@ -2674,6 +2708,9 @@ impl Phase {
             .iter()
             .find(|session| session.id == cycle.session)
             .map(|session| session.current_tab);
+        attachment.shown_is_listed = fresh
+            .iter()
+            .any(|session| session.id == attachment.session_id);
         let sessions = take_sessions(&attachment.sessions, attachment.session_id, fresh);
         let repaint = sessions != attachment.sessions;
         attachment.sessions = sessions;
@@ -2881,7 +2918,6 @@ impl Phase {
         };
         let wanted = wanted_session(attachment);
         let Reconciliation::AwaitingAttaches {
-            cycle,
             waiting,
             outstanding,
             attached: of_this_cycle,
@@ -2896,12 +2932,10 @@ impl Phase {
         };
         if result.is_err() {
             *any_refused = true;
+            // Nothing more is needed for a cycle that cannot commit.
+            waiting.clear();
         } else {
             of_this_cycle.push(pane_id);
-        }
-        // Nothing more is needed for a cycle that will not commit.
-        if *any_refused || cycle.session != wanted {
-            waiting.clear();
         }
         if let Ok(attached) = result {
             // A tab always has at least one pane already attached while a reconciliation
@@ -3019,6 +3053,12 @@ impl Phase {
             return false;
         };
         if session != attachment.session_id {
+            // One that has ended was kept in the bar only while it was shown.
+            if !attachment.shown_is_listed {
+                let ended = attachment.session_id;
+                attachment.sessions.retain(|session| session.id != ended);
+                attachment.shown_is_listed = true;
+            }
             attachment.session_id = session;
             attachment.session_ended = false;
         }
@@ -4597,12 +4637,9 @@ impl Render for AppWindow {
                     &theme,
                     |pane, status| motion.ring(pane, status),
                     |click| {
-                        cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                            this.minding_composition(|this| match click {
-                                tabs::Click::Show(tab) => this.phase.focus_tab(tab),
-                                tabs::Click::Close(tab) => this.phase.close_tab(tab),
-                                tabs::Click::New => this.phase.new_tab(),
-                                tabs::Click::Session(id) => this.phase.show_session(id),
+                        cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
+                            this.minding_composition(|this| {
+                                this.phase.click_in_bar(click, event.click_count());
                             });
                             cx.notify();
                         })
@@ -8118,6 +8155,7 @@ mod attachment_tests {
     use crate::clock::{Clock, SystemClock};
     use crate::mouse;
     use crate::size::{self, GridSize};
+    use crate::tabs;
 
     fn pane(raw: u64) -> PaneId {
         PaneId::from_raw(raw)
@@ -8196,6 +8234,8 @@ mod attachment_tests {
             tab_id: TabId::from_raw(1),
             session_id: SessionId::from_raw(1),
             sessions: vec![session_record(1, 1)],
+            shown_is_listed: true,
+            chip_clicked: false,
             asked_session: None,
             tabs: Vec::new(),
             records,
@@ -10096,14 +10136,86 @@ mod attachment_tests {
         assert_eq!(attachment_of(&mut phase).sessions, [session_record(1, 1)]);
     }
 
+    /// Its chip goes with it, at the switch and not at some later re-read.
     #[test]
     fn a_session_can_be_shown_from_one_that_has_ended() {
         let (mut phase, mut server) = two_sessions();
         attachment_of(&mut phase).session_ended = true;
         phase.show_session(session(2));
-        read_second_session(&mut phase, &mut server);
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &[session_record(2, 2)]);
+        assert_eq!(attachment_of(&mut phase).sessions, both_sessions());
+        server.next();
+        server.list(&mut phase, &[second_tab()]);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
         assert!(!attachment_of(&mut phase).session_ended);
         assert_eq!(shown_session(&mut phase), 2);
+        assert_eq!(attachment_of(&mut phase).sessions, [session_record(2, 2)]);
+    }
+
+    /// By the second click the first session's chip is under the pointer, or anything else.
+    #[test]
+    fn a_double_click_on_a_chip_switches_once() {
+        for second in [
+            tabs::Click::Session(session(1)),
+            tabs::Click::Show(TabId::from_raw(2)),
+            tabs::Click::Close(TabId::from_raw(2)),
+            tabs::Click::New,
+        ] {
+            let (mut phase, mut server) = two_sessions();
+            phase.click_in_bar(tabs::Click::Session(session(2)), 1);
+            read_second_session(&mut phase, &mut server);
+            phase.click_in_bar(second, 2);
+            phase.type_key(&key("a"));
+            let (calls, first) = server.calls_until_typed();
+            assert_eq!(first, typed(9, b"a"));
+            for method in ["session.list", "tab.focus", "tab.close", "tab.new"] {
+                assert!(calls.iter().all(|(call, _)| call != method), "{method}");
+            }
+            assert_eq!(shown_session(&mut phase), 2);
+        }
+    }
+
+    #[test]
+    fn each_click_of_a_double_click_off_the_chips_counts() {
+        let (mut phase, mut server) = two_sessions();
+        phase.click_in_bar(tabs::Click::Close(TabId::from_raw(1)), 1);
+        phase.click_in_bar(tabs::Click::Close(TabId::from_raw(1)), 2);
+        mark(&mut phase);
+        let (calls, _) = server.calls_until_typed();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+    }
+
+    /// Back to the first session and again to the second while its panes are coming, with
+    /// answers taken in between: it is shown only with all of them.
+    #[test]
+    fn a_session_asked_for_again_while_it_is_fetched_is_shown_whole() {
+        let (mut phase, mut server) = two_sessions();
+        phase.show_session(session(2));
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &both_sessions());
+        server.next();
+        let ids: Vec<_> = (11..=22).collect();
+        let layout = (12..=22).fold(Layout::Pane(pane(11)), |layout, id| {
+            split(Orientation::Horizontal, layout, Layout::Pane(pane(id)))
+        });
+        // The current pane is the last to be asked for.
+        server.list(&mut phase, &[tab_record(2, layout, 22)]);
+        server.attach_next(&mut phase, 11);
+        phase.show_session(session(1));
+        for id in 12..=15 {
+            server.attach_next(&mut phase, id);
+        }
+        phase.show_session(session(2));
+        phase.type_key(&key("a"));
+        for id in 16..=22 {
+            assert_eq!(shown_session(&mut phase), 1);
+            server.attach_next(&mut phase, id);
+        }
+        assert_eq!(shown_session(&mut phase), 2);
+        assert_eq!(held_panes(&phase), ids);
+        assert_eq!(reached(&mut phase, &mut server), [(28, "a".to_owned())]);
     }
 
     #[test]

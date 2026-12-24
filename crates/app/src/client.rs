@@ -1991,6 +1991,24 @@ mod tests {
         );
     }
 
+    /// The same calls that lose the connection one by one
+    /// (`a_full_queue_reports_disconnected_exactly_once_even_across_many_further_calls`).
+    #[test]
+    fn commands_gathered_together_take_one_place_in_the_queue_however_many_they_are() {
+        let (_server_side, mut writer, mut events) = writer_against_a_peer_that_never_reads(7);
+        writer.gather();
+        for _ in 0..(PROMPT_RETURN_CALLS * 4) {
+            writer.send_input(7, vec![b'x'; 64]);
+        }
+        writer.send_gathered();
+        // The queue has room for every place but the one or two the gathered ones took.
+        for _ in 0..(WRITER_QUEUE_CAPACITY - 2) {
+            writer.send_input(7, vec![b'y']);
+        }
+        // `report_disconnected` runs in the call that finds the queue full.
+        assert!(events.try_recv().is_err());
+    }
+
     #[test]
     fn stop_joins_the_writer_within_its_bound_even_while_it_is_blocked_in_a_write() {
         let (_server_side, mut writer, _events) = writer_against_a_peer_that_never_reads(7);

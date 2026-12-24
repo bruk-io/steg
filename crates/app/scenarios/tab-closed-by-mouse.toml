@@ -1,7 +1,7 @@
 # A tab's close button: under the pointer, refused while a program runs, and closing a tab
 # whose program has ended, first one not shown and then the shown one.
 #
-# Tabs are 120px wide and 2px apart from x = 8; a close button is the 22px before the last
+# Tabs are 120px wide and 2px apart from x = 92, after the session's name; a close button is the 22px before the last
 # 4px of its tab. Tabs 2 and 3 have ended; tabs 1 and 4 run on.
 program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
 
@@ -36,7 +36,7 @@ wait_ms = 200
 # Refused: tab 4 is running. The press on the button does not select its tab either.
 [[step]]
 mouse = "move"
-x = 480.0
+x = 564.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
@@ -45,13 +45,13 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 480.0
+x = 564.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
 [[step]]
 mouse = "up"
-x = 480.0
+x = 564.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
@@ -67,26 +67,26 @@ expect_shown_tab = { tabs = 4, shown = 3 }
 # Closed: tab 2, which is not shown.
 [[step]]
 mouse = "move"
-x = 236.0
+x = 320.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
 [[step]]
 mouse = "down"
-x = 236.0
+x = 320.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
 [[step]]
 mouse = "up"
-x = 236.0
+x = 320.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
 # Closed: the shown tab. The server moves to the one after it. The button now under the pointer is its own.
 [[step]]
 mouse = "move"
-x = 237.0
+x = 321.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
@@ -95,13 +95,13 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 237.0
+x = 321.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
 [[step]]
 mouse = "up"
-x = 237.0
+x = 321.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 

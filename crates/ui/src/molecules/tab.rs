@@ -29,7 +29,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::atoms::status::{self, Status};
+use crate::atoms::status::{self, Motion, Status};
 use crate::foundations::{self, Theme};
 
 /// The right-end slot's own fixed width (`project/Molecules.dc.html`'s own "Tab" story,
@@ -53,7 +53,7 @@ pub fn render(
     hovered: bool,
     pressed: bool,
     focus_ring: bool,
-    status: Option<Status>,
+    status: Option<(Status, Motion)>,
     width: Pixels,
     focus_handle: FocusHandle,
     theme: &Theme,
@@ -102,7 +102,7 @@ pub fn render(
                 on_close(event, window, cx);
             })
             .into_any_element()
-    } else if let Some(status) = status.filter(|_| !selected) {
+    } else if let Some((status, motion)) = status.filter(|_| !selected) {
         // The ring is smaller than the slot it sits in.
         div()
             .w(SLOT)
@@ -110,7 +110,7 @@ pub fn render(
             .flex()
             .items_center()
             .justify_center()
-            .child(status::ring(status, theme))
+            .child(status::ring(status, motion, theme))
             .into_any_element()
     } else {
         div().w(SLOT).h(SLOT).into_any_element()

@@ -11,12 +11,16 @@
 //!
 //! How much of a parted bar is filled is `project/App.dc.html`'s own arithmetic: each half
 //! takes its half of the progress, and a failed one's last [`BROKEN_END`] is broken off in a
-//! step. Its motion (the running segment sliding, the end crumbling) is not built: what is
-//! drawn is what the page draws with Reduce Motion on.
+//! step.
+//!
+//! What moves is a [`Motion`], worked out from times the caller gives. The flakes that spill
+//! from a failed bar (`project/Tokens.dc.html`, "Rules: accessibility") are not built.
+
+use std::time::Duration;
 
 use gpui::{Hsla, IntoElement, Pixels, canvas, div, point, prelude::*, px};
 
-use crate::foundations::Theme;
+use crate::foundations::{MOTION_STATUS_FADE, Theme};
 
 /// What a pane or tab reports about the program running in it - every state
 /// `project/Molecules.dc.html`'s own "Pane caption" story draws a dedicated example of
@@ -28,11 +32,7 @@ use crate::foundations::Theme;
 pub enum Status {
     /// A known fraction done, 0.0 to 100.0.
     Running { progress: f32 },
-    /// Running, fraction unknown. Drawn in its Reduce-Motion-safe form always (this task's
-    /// own departure, on the pull request): the artifact's own default form spins the
-    /// middle segment; building that motion is out of this task's scope, so this atom draws
-    /// only the still form the artifact's own "With Reduce Motion" section shows ("the
-    /// segment sits still in the middle").
+    /// Running, fraction unknown: a short arc that turns, or a short segment that travels.
     RunningUnknown,
     /// Waiting on something outside the program, stopped at a known fraction.
     Blocked { progress: f32 },
@@ -44,6 +44,105 @@ pub enum Status {
     /// falls back to [`RunningUnknown`]'s own still form for it rather than inventing a
     /// ring the design does not show; [`bar`] draws it as the artifact does.
     Bell,
+}
+
+/// How long the ring's arc of unknown progress takes to go round once
+/// (`project/Atoms.dc.html`, `.an-spin{animation:an-spin 1.6s linear infinite}`).
+const TURN: Duration = Duration::from_millis(1600);
+
+/// How long the bar's segment of unknown progress takes to cross it (`project/Atoms.dc.html`,
+/// `.an-slide{animation:an-slide 2.2s linear infinite}`).
+const TRAVEL: Duration = Duration::from_millis(2200);
+
+/// How wide that segment is, and where it sits with Reduce Motion on, as parts of the bar
+/// (`project/Atoms.dc.html`, the `an-slide` span: `left: 35%; width: 22%`).
+const SEGMENT_WIDTH: f32 = 0.22;
+const SEGMENT_RESTING_LEFT: f32 = 0.35;
+
+/// One failed ring's shake: this many beats of this length, so far to a side at the first
+/// (`project/Status.dc.html`, whose clock ticks every 80ms and which moves the ring by
+/// `1.4 * sin(s * 2.1) * (1 - s / 12)` for twelve ticks).
+const SHAKE_BEAT: Duration = Duration::from_millis(80);
+const SHAKE_BEATS: f32 = 12.0;
+const SHAKE_REACH: f32 = 1.4;
+const SHAKE_RADIANS_A_BEAT: f32 = 2.1;
+
+/// Where a status is in what moves about it, at one moment. A still one is
+/// [`Motion::STILL`], which is also how every status is drawn with Reduce Motion on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    /// How far round the arc of unknown progress has turned, in degrees.
+    turned: f32,
+    /// Where the segment of unknown progress starts, as a part of the bar's width.
+    segment_left: f32,
+    /// How much of the status's colour has come in, 0.0 to 1.0.
+    settled: f32,
+    /// How far to the right the ring is shaken, in pixels.
+    shaken: f32,
+}
+
+impl Motion {
+    /// Nothing moving, every change done.
+    pub const STILL: Self = Self {
+        turned: 0.0,
+        segment_left: SEGMENT_RESTING_LEFT,
+        settled: 1.0,
+        shaken: 0.0,
+    };
+
+    /// How the ring of `status` moves at this moment, or `None` when it is still.
+    ///
+    /// `running` is a time that only goes up, the same for every ring so that they turn
+    /// together. `age` is how long ago the status changed to this one, `None` for one that was
+    /// not seen to change.
+    #[must_use]
+    pub fn of_ring(status: Status, running: Duration, age: Option<Duration>) -> Option<Self> {
+        if let Status::Error { .. } = status {
+            // "A failure does not fade: ring and bar turn red at once. The ring shakes once."
+            // (`project/Tokens.dc.html`, "Rules: accessibility").
+            let beats = age?.div_duration_f32(SHAKE_BEAT);
+            return (beats < SHAKE_BEATS).then(|| Self {
+                shaken: SHAKE_REACH
+                    * (beats * SHAKE_RADIANS_A_BEAT).sin()
+                    * (1.0 - beats / SHAKE_BEATS),
+                ..Self::STILL
+            });
+        }
+        Self::of_colour(status, running, age)
+    }
+
+    /// How the bar of `status` moves at this moment, or `None` when it is still. The times are
+    /// [`Motion::of_ring`]'s. A failed bar turns red at once and does not shake.
+    #[must_use]
+    pub fn of_bar(status: Status, running: Duration, age: Option<Duration>) -> Option<Self> {
+        if let Status::Error { .. } = status {
+            return None;
+        }
+        Self::of_colour(status, running, age)
+    }
+
+    /// What the ring and the bar share: the colour coming in, and unknown progress going on.
+    fn of_colour(status: Status, running: Duration, age: Option<Duration>) -> Option<Self> {
+        let settled = age.map_or(1.0, |age| age.div_duration_f32(MOTION_STATUS_FADE).min(1.0));
+        let unknown = matches!(status, Status::RunningUnknown);
+        (unknown || settled < 1.0).then(|| Self {
+            turned: 360.0 * part_of(running, TURN),
+            segment_left: part_of(running, TRAVEL) * (1.0 + SEGMENT_WIDTH) - SEGMENT_WIDTH,
+            settled,
+            shaken: 0.0,
+        })
+    }
+}
+
+/// How far into its current round of `period` a time is, 0.0 to 1.0.
+fn part_of(time: Duration, period: Duration) -> f32 {
+    let into = time.as_nanos() % period.as_nanos();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a part of a round, drawn on a few pixels"
+    )]
+    let part = into as f32 / period.as_nanos() as f32;
+    part
 }
 
 /// One coloured arc of the ring, in degrees, 0 at the top (`rotate(-90)` in the artifact's
@@ -149,7 +248,7 @@ fn paint_arc(
 /// (`project/Molecules.dc.html`'s own "Tab" story: a 16x16 `<svg>` inside a 22x22 slot).
 /// [`Status::Bell`] has no ring form in the artifact (this module's own doc); drawn here as
 /// [`Status::RunningUnknown`]'s own still form rather than invented.
-pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
+pub fn ring(status: Status, motion: Motion, theme: &Theme) -> impl IntoElement {
     let size = crate::foundations::STATUS_RING.diameter;
     let thickness = crate::foundations::STATUS_RING.thickness;
     let radius = px(size.as_f32() / 2.0 - thickness.as_f32());
@@ -158,9 +257,12 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
     let blocked = theme.blocked();
     let error = theme.error();
     let ramp_extended = theme.ramp_extended();
+    let ramp = theme.ramp();
     let badge = ring_badge(status, theme);
+    let settled = motion.settled;
     div()
         .relative()
+        .left(px(motion.shaken))
         .w(size)
         .h(size)
         .child(
@@ -170,23 +272,31 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
                     move |bounds, (), window, _cx| {
                         let centre = bounds.center();
                         paint_arc(window, centre, radius, thickness, 0.0, 360.0, track);
+                        let paint_bands = |window: &mut gpui::Window, progress, opacity| {
+                            for band in ring_bands(progress, &ramp_extended) {
+                                paint_arc(
+                                    window,
+                                    centre,
+                                    radius,
+                                    thickness,
+                                    band.start_deg,
+                                    band.sweep_deg,
+                                    band.colour.opacity(opacity),
+                                );
+                            }
+                        };
+                        // The colour of an ended task comes in over the ramp it had run
+                        // through (`project/App.dc.html`, `icon`, `fade < 1`).
+                        if let Some(progress) = ran_to(status).filter(|_| settled < 1.0) {
+                            paint_bands(window, progress, 1.0);
+                        }
                         match status {
                             Status::Running { progress } => {
-                                for band in ring_bands(progress, &ramp_extended) {
-                                    paint_arc(
-                                        window,
-                                        centre,
-                                        radius,
-                                        thickness,
-                                        band.start_deg,
-                                        band.sweep_deg,
-                                        band.colour,
-                                    );
-                                }
+                                paint_bands(window, progress, settled);
                             }
                             Status::RunningUnknown | Status::Bell => {
-                                // The still (Reduce-Motion) form (this module's own doc): three
-                                // short segments of the ramp's own first three stops, clustered
+                                // Where the turn starts, and where it stays with Reduce Motion on:
+                                // three short segments of the ramp's own first three stops, clustered
                                 // 30 degrees apart - read directly from the artifact's own three
                                 // circles (`stroke-dasharray="3.17 37.70"`, `rotate(-50/-20/10)`):
                                 // `3.17/37.70*360 ≈ 30.3°` sweep each, starting 30° apart; this
@@ -196,16 +306,15 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
                                 // is a different picture, not this one.
                                 const START_DEG: [f32; 3] = [40.0, 70.0, 100.0];
                                 const SWEEP_DEG: f32 = 30.27;
-                                for (index, (_, colour)) in ramp_extended.iter().take(3).enumerate()
-                                {
+                                for (index, (_, colour)) in ramp.stops.iter().enumerate() {
                                     paint_arc(
                                         window,
                                         centre,
                                         radius,
                                         thickness,
-                                        START_DEG[index],
+                                        START_DEG[index] + motion.turned,
                                         SWEEP_DEG,
-                                        *colour,
+                                        colour.opacity(settled),
                                     );
                                 }
                             }
@@ -217,11 +326,12 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
                                     thickness,
                                     0.0,
                                     progress.clamp(0.0, 100.0) * 3.6,
-                                    blocked,
+                                    blocked.opacity(settled),
                                 );
                             }
                             Status::Done => {
-                                paint_arc(window, centre, radius, thickness, 0.0, 360.0, done);
+                                let colour = done.opacity(settled);
+                                paint_arc(window, centre, radius, thickness, 0.0, 360.0, colour);
                             }
                             Status::Error { progress } => {
                                 paint_arc(
@@ -241,7 +351,20 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
                 .size_full(),
             ),
         )
-        .when_some(badge, |this, badge| this.child(badge))
+        .when_some(badge, |this, badge| {
+            this.child(div().absolute().inset_0().opacity(settled).child(badge))
+        })
+}
+
+/// How far the ramp had run when a task stopped, for a status that ends one. Unknown progress
+/// runs out to the end first ("On finishing, the arc and the fill run out to the end first and
+/// then turn green", `project/Tokens.dc.html`, "Rules: accessibility").
+fn ran_to(status: Status) -> Option<f32> {
+    match status {
+        Status::Done => Some(100.0),
+        Status::Blocked { progress } | Status::Error { progress } => Some(progress),
+        Status::Running { .. } | Status::RunningUnknown | Status::Bell => None,
+    }
 }
 
 /// The small glyph centred inside [`ring`] for a status that has one - `None` for
@@ -346,9 +469,10 @@ fn check(colour: Hsla) -> gpui::AnyElement {
 /// into two halves around a centred badge for every status but [`Status::Running`] (which
 /// has none - a running bar is one continuous fill, left to right, the same `ramp_extended`
 /// bands [`ring_bands`] computes, remapped from degrees to this bar's own width) and
-/// [`Status::RunningUnknown`] (a single still segment, matching the ring's own still form).
-pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
+/// [`Status::RunningUnknown`] (a single segment that travels along it).
+pub fn bar(status: Status, motion: Motion, theme: &Theme, width: Pixels) -> impl IntoElement {
     let track = theme.track();
+    let settled = motion.settled;
     match status {
         Status::Running { progress } => {
             let ramp_extended = theme.ramp_extended();
@@ -373,7 +497,15 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
                 .overflow_hidden()
                 .bg(track)
                 .when(total > 0.0, |this| {
-                    this.child(div().absolute().left_0().top_0().h_full().child(fill))
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h_full()
+                            .opacity(settled)
+                            .child(fill),
+                    )
                 })
         }
         Status::RunningUnknown | Status::Bell => {
@@ -386,14 +518,32 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
             // gradients, the identical technique the pane caption's own active backdrop
             // already uses.
             let ramp = theme.ramp();
-            let segment_width = px(width.as_f32() * 0.22);
-            let half = |from: Hsla, to: Hsla| {
-                div().flex_grow(1.0).h_full().bg(gpui::linear_gradient(
-                    90.0,
-                    gpui::linear_color_stop(from, 0.0),
-                    gpui::linear_color_stop(to, 1.0),
-                ))
-            };
+            let parts = segment_parts(motion.segment_left).map(|part| {
+                let (from, to) = (ramp.stops[part.half].1, ramp.stops[part.half + 1].1);
+                // Each half is put on whole pixels by itself, so the first reaches a pixel under
+                // the second, or the track shows between them.
+                let under = if part.last { 0.0 } else { 1.0 };
+                div()
+                    .absolute()
+                    .left(px(width.as_f32() * part.left))
+                    .top_0()
+                    .h_full()
+                    .w(px(width.as_f32() * part.width + under))
+                    .opacity(settled)
+                    // The segment's ends are round (`border-radius: 999px`), and so are the
+                    // track's, which do not clip what is in it.
+                    .when(part.first, |this| {
+                        this.rounded_l(crate::foundations::RADIUS_ROUND)
+                    })
+                    .when(part.last, |this| {
+                        this.rounded_r(crate::foundations::RADIUS_ROUND)
+                    })
+                    .bg(gpui::linear_gradient(
+                        90.0,
+                        gpui::linear_color_stop(from, part.gradient.0),
+                        gpui::linear_color_stop(to, part.gradient.1),
+                    ))
+            });
             div()
                 .relative()
                 .w(width)
@@ -401,17 +551,7 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
                 .rounded(crate::foundations::RADIUS_ROUND)
                 .overflow_hidden()
                 .bg(track)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(width.as_f32() * 0.35))
-                        .top_0()
-                        .h_full()
-                        .w(segment_width)
-                        .flex()
-                        .child(half(ramp.stops[0].1, ramp.stops[1].1))
-                        .child(half(ramp.stops[1].1, ramp.stops[2].1)),
-                )
+                .children(parts)
                 .when(matches!(status, Status::Bell), |this| {
                     this.child(
                         div()
@@ -435,6 +575,8 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
                 progress,
                 matches!(status, Status::Error { .. }),
                 bar_mark(status, colour),
+                settled,
+                &theme.ramp_extended(),
             )
         }
         Status::Done => split_bar(
@@ -444,8 +586,46 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
             100.0,
             false,
             bar_mark(status, theme.done()),
+            settled,
+            &theme.ramp_extended(),
         ),
     }
+}
+
+/// What shows of one half of the segment of unknown progress, in parts of the bar's width.
+#[derive(Debug, PartialEq)]
+struct SegmentPart {
+    /// Which half: 0 from the ramp's first colour to its second, 1 from there to its third.
+    half: usize,
+    left: f32,
+    width: f32,
+    /// Where the half's own two colours fall in what shows of it, 0.0 its left end and 1.0 its
+    /// right: outside those for the end that is cut off.
+    gradient: (f32, f32),
+    /// Whether it is the first, or the last, of what shows.
+    first: bool,
+    last: bool,
+}
+
+/// The halves of a segment starting at `left` that show, cut off at the bar's ends.
+fn segment_parts(left: f32) -> impl Iterator<Item = SegmentPart> {
+    let half = SEGMENT_WIDTH / 2.0;
+    let middle = left + half;
+    [left, middle]
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(index, from)| {
+            let (start, end) = (from.max(0.0), (from + half).min(1.0));
+            let width = end - start;
+            (width > 0.0).then(|| SegmentPart {
+                half: index,
+                left: start,
+                width,
+                gradient: ((from - start) / width, (from + half - start) / width),
+                first: index == 0 || middle <= 0.0,
+                last: index == 1 || middle >= 1.0,
+            })
+        })
 }
 
 /// The outlines of a parted bar's mark, in the 16-unit square the design draws marks in
@@ -562,6 +742,7 @@ fn split_bar_geometry(progress: f32) -> (HalfFill, HalfFill) {
 /// `rounded_l` 2px, one end only). `anchor_right` places the *track* itself
 /// (`left_0`/`right_0`); the fill inside reads its own anchor edge from `fill.edge`
 /// ([`split_bar_geometry`]'s own doc on why that is a value, not a hardcoded call).
+/// `under` is what the task ran through, drawn beneath the fill while its colour comes in.
 fn half_track(
     anchor_right: bool,
     width: Pixels,
@@ -569,6 +750,7 @@ fn half_track(
     fill_colour: Hsla,
     fill: HalfFill,
     broken: bool,
+    under: Option<gpui::Div>,
 ) -> gpui::Div {
     let mut track_div = div()
         .absolute()
@@ -606,14 +788,27 @@ fn half_track(
             .h(px(2.0))
             .bg(fill_colour)
     };
-    track_div.child(fill_div).when(broken, |this| {
-        this.child(step(0.0, 2.0)).child(step(2.0, 4.0))
-    })
+    track_div
+        .children(under)
+        .child(fill_div)
+        .when(broken, |this| {
+            this.child(step(0.0, 2.0)).child(step(2.0, 4.0))
+        })
 }
 
 /// How much of a failed bar's end is broken off, in two steps (`project/App.dc.html`, `B.g1`).
 const BROKEN_END: Pixels = px(4.0);
 
+/// The gap a parted bar opens in its middle for its mark (`project/App.dc.html`, `bg = 20 * bf`).
+const PARTED_GAP: f32 = 20.0;
+
+/// A bar in two halves about its mark. While its colour comes in (`settled` under 1.0) the gap
+/// is still opening and the ramp the task ran through shows beneath (`project/App.dc.html`,
+/// `B`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one thing the bar is drawn from"
+)]
 fn split_bar(
     width: Pixels,
     track: Hsla,
@@ -621,9 +816,29 @@ fn split_bar(
     progress: f32,
     broken: bool,
     mark: impl IntoElement,
+    settled: f32,
+    ramp_extended: &[(f32, Hsla)],
 ) -> gpui::Div {
-    let half = px(width.as_f32() / 2.0 - 10.0);
+    let half = px((width.as_f32() - PARTED_GAP * settled) / 2.0);
     let (left, right) = split_bar_geometry(progress);
+    let fill = fill.opacity(settled);
+    // The ramp runs along the whole bar, so each half shows its own part of it.
+    let under = |from: Pixels| {
+        (settled < 1.0).then(|| {
+            let bands = ring_bands(progress, ramp_extended);
+            let last = bands.len().saturating_sub(1);
+            let bands = bands.into_iter().enumerate().map(|(index, band)| {
+                let share = px(width.as_f32() * band.sweep_deg / 360.0);
+                div()
+                    .h_full()
+                    .w(share)
+                    .bg(band.colour)
+                    .when(index == 0, |this| this.rounded_l(px(2.0)))
+                    .when(index == last, |this| this.rounded_r(px(2.0)))
+            });
+            div().absolute().left(-from).h_full().flex().children(bands)
+        })
+    };
     div()
         .relative()
         .w(width)
@@ -635,6 +850,7 @@ fn split_bar(
             fill,
             left,
             broken && right.width_fraction == 0.0 && left.width_fraction > 0.0,
+            under(px(0.0)),
         ))
         .child(half_track(
             true,
@@ -643,12 +859,14 @@ fn split_bar(
             fill,
             right,
             broken && right.width_fraction > 0.0,
+            under(width - half),
         ))
         .child(
             div()
                 .absolute()
                 .left(px(width.as_f32() / 2.0 - 7.0))
                 .top(px(0.0))
+                .opacity(settled)
                 .child(mark),
         )
 }
@@ -695,6 +913,85 @@ fn bell(colour: Hsla) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RUNNING: Duration = Duration::from_millis(400);
+
+    fn after(millis: u64) -> Option<Duration> {
+        Some(Duration::from_millis(millis))
+    }
+
+    #[test]
+    fn unknown_progress_turns_and_travels_for_as_long_as_it_runs() {
+        for age in [None, after(100), after(60_000)] {
+            let ring = Motion::of_ring(Status::RunningUnknown, RUNNING, age).expect("it moves");
+            assert!((ring.turned - 90.0).abs() < 0.01, "a quarter of 1.6s");
+            assert!(Motion::of_bar(Status::RunningUnknown, RUNNING, age).is_some());
+        }
+        let left = |millis| {
+            Motion::of_bar(Status::RunningUnknown, Duration::from_millis(millis), None)
+                .expect("it moves")
+                .segment_left
+        };
+        // From wholly off one end to wholly off the other, then round again.
+        assert!((left(0) + 0.22).abs() < 0.001);
+        assert!((left(1100) - 0.39).abs() < 0.001);
+        assert!((left(2200) + 0.22).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_segment_is_cut_off_at_the_bars_ends_and_keeps_its_colours_where_they_were() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.001;
+        let whole: Vec<_> = segment_parts(0.35).collect();
+        assert_eq!(whole.len(), 2);
+        for part in &whole {
+            assert!(near(part.gradient.0, 0.0) && near(part.gradient.1, 1.0));
+        }
+        assert_eq!((whole[0].first, whole[0].last), (true, false));
+        assert_eq!((whole[1].first, whole[1].last), (false, true));
+
+        // Its first half and half of its second are still to come.
+        let entering: Vec<_> = segment_parts(-0.165).collect();
+        assert_eq!(entering.len(), 1);
+        let part = &entering[0];
+        assert_eq!((part.half, part.first, part.last), (1, true, true));
+        assert!(near(part.left, 0.0) && near(part.width, 0.055));
+        assert!(near(part.gradient.0, -1.0) && near(part.gradient.1, 1.0));
+
+        let leaving: Vec<_> = segment_parts(0.945).collect();
+        assert_eq!(leaving.len(), 1);
+        let part = &leaving[0];
+        assert_eq!((part.half, part.first, part.last), (0, true, true));
+        assert_eq!(segment_parts(-0.23).count() + segment_parts(1.0).count(), 0);
+    }
+
+    #[test]
+    fn a_change_comes_in_over_the_designs_duration_and_then_is_still() {
+        for motion in [Motion::of_ring, Motion::of_bar] {
+            let half = motion(Status::Done, RUNNING, after(100)).expect("it moves");
+            assert!((half.settled - 0.5).abs() < 0.001);
+            assert_eq!(motion(Status::Done, RUNNING, after(200)), None);
+            assert_eq!(motion(Status::Done, RUNNING, None), None);
+        }
+    }
+
+    #[test]
+    fn a_failure_is_red_at_once_and_only_its_ring_shakes_and_only_once() {
+        let failed = Status::Error { progress: 100.0 };
+        assert_eq!(Motion::of_bar(failed, RUNNING, after(1)), None);
+        assert_eq!(Motion::of_ring(failed, RUNNING, None), None);
+        let ring = |millis| Motion::of_ring(failed, RUNNING, after(millis));
+        let moved: Vec<f32> = (0..960)
+            .step_by(80)
+            .filter_map(ring)
+            .map(|m| m.shaken)
+            .collect();
+        assert_eq!(moved.len(), 12);
+        assert!(moved.iter().any(|x| *x > 1.0) && moved.iter().any(|x| *x < -0.5));
+        assert!(moved.iter().all(|x| x.abs() <= SHAKE_REACH));
+        assert_eq!(ring(80).expect("it moves").settled, 1.0);
+        assert_eq!(ring(960), None);
+        assert_eq!(ring(60_000), None);
+    }
 
     fn stops() -> Vec<(f32, Hsla)> {
         vec![

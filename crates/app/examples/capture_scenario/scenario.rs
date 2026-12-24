@@ -38,6 +38,9 @@ pub struct Scenario {
     /// Whether to write the recording as well - false unless the file says otherwise, since
     /// encoding it takes far longer than the rest of a run. For a change that is motion.
     pub recording: bool,
+    /// Whether the window is told that Reduce Motion is on - false unless the file says
+    /// otherwise, whatever this machine's own setting is.
+    pub reduce_motion: bool,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
 }
@@ -393,6 +396,8 @@ struct RawFile {
     stills: bool,
     #[serde(default)]
     recording: bool,
+    #[serde(default)]
+    reduce_motion: bool,
     #[serde(default)]
     step: Vec<RawStep>,
 }
@@ -937,6 +942,7 @@ impl Scenario {
             setup,
             stills: raw.stills,
             recording: raw.recording,
+            reduce_motion: raw.reduce_motion,
             steps,
         }
     }

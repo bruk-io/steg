@@ -39,7 +39,7 @@
 use gpui::{IntoElement, Pixels, SharedString, div, prelude::*, px};
 
 use crate::atoms::icon::{self, IconKind};
-use crate::atoms::status::{self, Status};
+use crate::atoms::status::{self, Motion, Status};
 use crate::foundations::{self, Theme};
 
 /// The breakpoints `project/Molecules.dc.html`'s own "Pane caption" story names in its own
@@ -87,11 +87,17 @@ const CONTROLS: [IconKind; 4] = [
 /// literal, not yet an exported foundations value).
 const STATUS_BAR_WIDTH: Pixels = px(120.0);
 
+/// Whether a caption this wide has room for its status.
+#[must_use]
+pub fn shows_status(width: Pixels) -> bool {
+    matches!(breakpoint(width), Breakpoint::Full | Breakpoint::Regular)
+}
+
 pub fn render(
     title: impl Into<SharedString>,
     directory: Option<SharedString>,
     active: bool,
-    status: Option<Status>,
+    status: Option<(Status, Motion)>,
     show_controls: bool,
     width: Pixels,
     theme: &Theme,
@@ -173,14 +179,13 @@ pub fn render(
     } else {
         row = row.child(div().flex_grow(1.0));
     }
-    if matches!(breakpoint, Breakpoint::Full | Breakpoint::Regular)
-        && let Some(status) = status
-    {
-        row = row.child(
-            div()
-                .flex_none()
-                .child(status::bar(status, theme, STATUS_BAR_WIDTH)),
-        );
+    if let Some((status, motion)) = status.filter(|_| shows_status(width)) {
+        row = row.child(div().flex_none().child(status::bar(
+            status,
+            motion,
+            theme,
+            STATUS_BAR_WIDTH,
+        )));
     }
     if controls_shown {
         let shown: &[IconKind] = if matches!(breakpoint, Breakpoint::Compact) {

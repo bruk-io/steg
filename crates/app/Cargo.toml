@@ -26,6 +26,9 @@ serde_json.workspace = true
 # only smol::Timer/util::smol_timeout), but adds no new crate to the licence graph: 0.3.34
 # is already resolved in this workspace's Cargo.lock through gpui's own dependency on it.
 futures = "0.3"
+# Reads the Reduce Motion setting (NSWorkspace, `src/accessibility.rs`), which gpui does not.
+# The version gpui_macos already resolves, so it adds no crate.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }
 # A Run's own text is one grapheme cluster per cell it covers (crates/sdk/src/screen.rs's
 # own doc) and same-styled cells merge into one Run by string concatenation - recovering
 # how many cells a run's text spans (the column bookkeeping painting needs) means counting

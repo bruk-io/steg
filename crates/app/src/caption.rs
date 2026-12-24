@@ -9,11 +9,9 @@ use std::collections::HashMap;
 
 use gpui::{Bounds, Pixels, point, px, size};
 use steg_sdk::{PaneId, PaneRecord, Status, TreeEvent};
-use steg_ui::atoms::status;
 use steg_ui::foundations;
 
 use crate::size::padded_bounds;
-use crate::tabs;
 use crate::terminal_element::{CONTENT_PADDING_HORIZONTAL, CONTENT_PADDING_VERTICAL};
 
 /// What a pane's caption shows.
@@ -21,7 +19,7 @@ use crate::terminal_element::{CONTENT_PADDING_HORIZONTAL, CONTENT_PADDING_VERTIC
 pub(crate) struct CaptionProps {
     pub(crate) title: String,
     pub(crate) directory: Option<String>,
-    pub(crate) status: Option<status::Status>,
+    pub(crate) status: Option<Status>,
     pub(crate) active: bool,
 }
 
@@ -43,7 +41,7 @@ pub(crate) fn caption_props(
     CaptionProps {
         title: title.unwrap_or(&record.program).clone(),
         directory: (!record.cwd.is_empty()).then(|| short_path(&record.cwd, home)),
-        status: record.status.map(tabs::ring),
+        status: record.status,
         active,
     }
 }
@@ -133,7 +131,6 @@ pub(crate) mod tests {
 
     use gpui::{Bounds, point, px, size};
     use steg_sdk::{PaneId, PaneKind, PaneRecord, Status, TreeEvent};
-    use steg_ui::atoms::status;
 
     use super::{Change, apply, below_caption, caption_props, grid_bounds, short_path};
     use crate::metrics::cell_at_point;
@@ -165,7 +162,7 @@ pub(crate) mod tests {
         let props = caption_props(Some(&running), true, HOME);
         assert_eq!(props.title, "cargo test");
         assert_eq!(props.directory.as_deref(), Some("~/src"));
-        assert_eq!(props.status, Some(status::Status::RunningUnknown));
+        assert_eq!(props.status, Some(Status::Running));
         assert!(props.active);
         let idle = caption_props(Some(&record(1, "shell")), false, HOME);
         assert_eq!(idle.status, None);

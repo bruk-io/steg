@@ -25,6 +25,7 @@ use gpui::{
 };
 use steg_sdk::{PaneId, PaneRecord, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
+use steg_ui::atoms::status::Motion;
 use steg_ui::atoms::{icon_button, status};
 use steg_ui::foundations::{self, Theme};
 use steg_ui::molecules::tab;
@@ -156,10 +157,11 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 }
 
 /// Draws the bar over the top of the window, `viewport` wide, with `shown` selected. A press
-/// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind.
+/// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind. `motion`
+/// is asked how each ring drawn moves.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, and the two things it reports"
+    reason = "what the bar shows, how it moves, and the two things it reports"
 )]
 pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
@@ -169,6 +171,7 @@ pub(crate) fn render<C, P>(
     viewport: Pixels,
     focus_handle: &FocusHandle,
     theme: &Theme,
+    motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
     on_pointer: impl Fn(Spot) -> P,
 ) -> impl IntoElement
@@ -185,6 +188,13 @@ where
         .map(|record| {
             let id = record.id;
             let spot = Spot::Tab(id);
+            let hovered = pointer.hovered == Some(spot);
+            // Neither a shown tab nor one under the pointer has a ring.
+            let reported = record.shown_status.filter(|_| id != shown && !hovered);
+            let ring = reported.and_then(|pane| {
+                let status = records.get(&pane)?.status?;
+                Some((ring(status), motion(pane, status)))
+            });
             watched(
                 ("tab-pointer", id.into_raw()),
                 on_pointer(spot),
@@ -192,13 +202,10 @@ where
                     ("tab", id.into_raw()),
                     title(record, records),
                     id == shown,
-                    pointer.hovered == Some(spot),
+                    hovered,
                     pointer.held == Some(spot),
                     false,
-                    record
-                        .shown_status
-                        .and_then(|pane| records.get(&pane)?.status)
-                        .map(ring),
+                    ring,
                     width,
                     focus_handle.clone(),
                     theme,

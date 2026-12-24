@@ -25,7 +25,7 @@ use gpui::{
 };
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::icon_button;
-use steg_ui::atoms::status::Status;
+use steg_ui::atoms::status::{Motion, Status};
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
@@ -504,7 +504,7 @@ fn tab_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl In
                     entry.hovered,
                     entry.pressed,
                     entry.focus_ring,
-                    entry.status,
+                    entry.status.map(|status| (status, Motion::STILL)),
                     entry.width,
                     cx.focus_handle(),
                     theme,
@@ -687,7 +687,7 @@ fn pane_caption_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> 
                     },
                     entry.directory.map(Into::into),
                     entry.active,
-                    entry.status,
+                    entry.status.map(|status| (status, Motion::STILL)),
                     entry.show_controls,
                     entry.width,
                     theme,
@@ -718,7 +718,7 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
                 false,
                 false,
                 false,
-                status,
+                status.map(|status| (status, Motion::STILL)),
                 TAB_WIDTH.usual,
                 cx.focus_handle(),
                 theme,

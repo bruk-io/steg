@@ -55,7 +55,7 @@ use gpui::{
 use steg_sdk::{
     BlinkRequest, CellStyle, Cursor, CursorShape, FindMatch, Rgb, Row, RowId, Run, Underline,
 };
-use steg_ui::foundations::{AnsiColours, TerminalTheme};
+use steg_ui::foundations::{AnsiColours, FIND_MATCH, TERMINAL_PADDING, TerminalTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::AppWindow;
@@ -71,16 +71,10 @@ fn rgb_to_hsla(rgb: Rgb) -> Hsla {
     gpui::rgb(u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b)).into()
 }
 
-/// The pane's own content padding, read directly off the design artifact's own markup
-/// (decision-10, `https://claude.ai/artifact/Ex9HHnDNY8C8fxV6BR4WVZ`) rather than from a
-/// named token: `Organisms.dc.html`'s Pane stories and `App.dc.html` both draw the
-/// terminal's own text with `padding: 8px 14px`, confirmed directly against the artifact
-/// (`padding-the-design-draws.R1`, area of concern C2) - not yet a `foundations` export,
-/// since the content padding has no row of its own in `Tokens.dc.html`'s sizes table (that
-/// stays Bruk's to decide). Horizontal (left/right).
-pub(crate) const CONTENT_PADDING_HORIZONTAL: Pixels = px(14.0);
+/// The pane's own content padding (`padding-the-design-draws.R1`). Horizontal (left/right).
+pub(crate) const CONTENT_PADDING_HORIZONTAL: Pixels = TERMINAL_PADDING.horizontal;
 /// Same source as [`CONTENT_PADDING_HORIZONTAL`], vertical (top/bottom).
-pub(crate) const CONTENT_PADDING_VERTICAL: Pixels = px(8.0);
+pub(crate) const CONTENT_PADDING_VERTICAL: Pixels = TERMINAL_PADDING.vertical;
 
 /// How a run was painted, kept exactly as painted - so a cache hit replays the same path,
 /// never mixing the fast path's single line with the slow path's per-grapheme one (module
@@ -247,9 +241,6 @@ fn match_spans(
     spans.sort_by_key(|span| span.is_current);
     spans
 }
-
-/// The corners of a match (the same card: `border-radius: 3px`).
-const MATCH_RADIUS: Pixels = px(3.0);
 
 #[expect(
     clippy::too_many_arguments,
@@ -625,7 +616,7 @@ fn paint_grid(
     if let Some((highlights, spans)) = found {
         let others = spans.iter().filter(|span| !span.is_current);
         for cells in others.filter_map(cells) {
-            window.paint_quad(fill(cells, highlights.fill).corner_radii(MATCH_RADIUS));
+            window.paint_quad(fill(cells, highlights.fill).corner_radii(FIND_MATCH));
         }
     }
 
@@ -638,7 +629,7 @@ fn paint_grid(
     if let Some((highlights, spans)) = found {
         let current = spans.iter().filter(|span| span.is_current);
         for (row, cells) in current.filter_map(|span| Some((span.row, cells(span)?))) {
-            window.paint_quad(fill(cells, highlights.current_fill).corner_radii(MATCH_RADIUS));
+            window.paint_quad(fill(cells, highlights.current_fill).corner_radii(FIND_MATCH));
             let on_row = current_runs.iter().filter(|(_, run)| run.row == row);
             window.with_content_mask(Some(ContentMask { bounds: cells }), |window| {
                 for (cached, placement) in on_row {

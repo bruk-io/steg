@@ -44,7 +44,7 @@ pub fn render(
         .bg(background)
         .text_size(foundations::UI_BODY.size)
         .text_color(colour)
-        .child(icon::render(kind, px(16.0), colour))
+        .child(icon::render(kind, foundations::ICON.usual, colour))
         .child(label.into())
         .children(keys.map(|keys| key_cap::render(keys, theme)))
 }

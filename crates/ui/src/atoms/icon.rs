@@ -13,6 +13,8 @@
 
 use gpui::{Bounds, Hsla, IntoElement, Pixels, canvas, div, fill, point, prelude::*, px};
 
+use crate::foundations::ICON_QUIET;
+
 /// The glyphs this crate draws. The first four are what its first two molecules need. `a-window-to-work-in` task 12's
 /// own departure: plan step 17 confirms at minimum a split and a close are among the pane
 /// caption's own four controls "before assuming the other two" - this names all four the
@@ -60,7 +62,7 @@ fn bar(x: f32, y: f32, w: f32, h: f32, scale: f32, colour: Hsla, dim: bool) -> g
         .h(px(h * scale))
         .rounded(px(2.5 * scale))
         .bg(colour)
-        .when(dim, |this| this.opacity(0.35))
+        .when(dim, |this| this.opacity(ICON_QUIET))
 }
 
 /// [`IconKind::SplitVertical`]/[`IconKind::SplitHorizontal`]: two bars, one dim - a plain

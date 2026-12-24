@@ -34,15 +34,13 @@ use crate::foundations::{self, Theme};
 
 /// The right-end slot's own fixed width (`project/Molecules.dc.html`'s own "Tab" story,
 /// Rules: "The right end of every tab is one slot, 22px wide, so nothing ever moves
-/// sideways"). Not yet an exported foundations value (R121's own deliberate export step -
-/// `status.rs`'s own module doc on the same gap for the bar's own 120px) - a literal here,
-/// named and cited rather than guessed.
-const SLOT: Pixels = px(22.0);
+/// sideways").
+const SLOT: Pixels = foundations::TAB_SLOT;
 
 /// Before the title, and after the slot (`project/App.dc.html`, the top bar's tabs:
 /// `padding: 0 4px 0 12px`).
-const PADDING_START: Pixels = px(12.0);
-const PADDING_END: Pixels = px(4.0);
+const PADDING_START: Pixels = foundations::SPACE[5];
+const PADDING_END: Pixels = foundations::SPACE[1];
 
 /// What a tab holds beside its title: a tab this much wider than its title shows all of it.
 #[must_use]
@@ -198,6 +196,10 @@ mod icon {
             .flex()
             .items_center()
             .justify_center()
-            .child(icons::render(IconKind::Close, px(14.0), colour))
+            .child(icons::render(
+                IconKind::Close,
+                foundations::ICON.close,
+                colour,
+            ))
     }
 }

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use gpui::{Hsla, IntoElement, Pixels, canvas, div, point, prelude::*, px};
 
-use crate::foundations::{MOTION_STATUS_FADE, Theme};
+use crate::foundations::{MOTION_STATUS_FADE, STATUS_BAR, STATUS_RING, Theme};
 
 /// What a pane or tab reports about the program running in it - every state
 /// `project/Molecules.dc.html`'s own "Pane caption" story draws a dedicated example of
@@ -398,7 +398,7 @@ fn badge_glyph(status: Status, colour: Hsla) -> impl IntoElement {
     match status {
         Status::Blocked { .. } => two_bars(colour, false),
         Status::Error { .. } => two_bars(colour, true),
-        Status::Done => mark(status, colour, px(16.0), (0.0, 16.0)).into_any_element(),
+        Status::Done => mark(status, colour, STATUS_RING.diameter, (0.0, 16.0)).into_any_element(),
         Status::Running { .. } | Status::RunningUnknown | Status::Bell => div().into_any_element(),
     }
 }
@@ -429,8 +429,7 @@ fn two_bars(colour: Hsla, exclamation: bool) -> gpui::AnyElement {
     }
 }
 
-/// The flat bar (the Pane caption's own strip, `width` the caller's own available space -
-/// `foundations` names no token for it yet: this module's own doc, top, on why). Splits
+/// The flat bar (the Pane caption's own strip, `width` the caller's own available space). Splits
 /// into two halves around a centred badge for every status but [`Status::Running`] (which
 /// has none - a running bar is one continuous fill, left to right, the same `ramp_extended`
 /// bands [`ring_bands`] computes, remapped from degrees to this bar's own width) and
@@ -457,7 +456,7 @@ pub fn bar(status: Status, motion: Motion, theme: &Theme, width: Pixels) -> impl
             div()
                 .relative()
                 .w(width)
-                .h(px(4.0))
+                .h(STATUS_BAR.thickness)
                 .rounded(crate::foundations::RADIUS_ROUND)
                 .overflow_hidden()
                 .bg(track)
@@ -512,7 +511,7 @@ pub fn bar(status: Status, motion: Motion, theme: &Theme, width: Pixels) -> impl
             div()
                 .relative()
                 .w(width)
-                .h(px(4.0))
+                .h(STATUS_BAR.thickness)
                 .rounded(crate::foundations::RADIUS_ROUND)
                 .overflow_hidden()
                 .bg(track)
@@ -521,7 +520,7 @@ pub fn bar(status: Status, motion: Motion, theme: &Theme, width: Pixels) -> impl
                     this.child(
                         div()
                             .absolute()
-                            .left(px(width.as_f32() * 0.5 - 7.0))
+                            .left((width - STATUS_BAR.mark) / 2.0)
                             .top(px(0.0))
                             .child(bell(theme.blocked())),
                     )
@@ -620,7 +619,7 @@ fn mark_outlines(status: Status) -> &'static [&'static [(f32, f32)]] {
 /// The mark in the middle of a parted bar: larger than the ring's, since the design cuts its
 /// 14px from the middle nine units of the sixteen (`viewBox="3.5 3.5 9 9"`).
 fn bar_mark(status: Status, colour: Hsla) -> impl IntoElement {
-    mark(status, colour, px(14.0), (3.5, 9.0))
+    mark(status, colour, STATUS_BAR.mark, (3.5, 9.0))
 }
 
 /// The mark of `status` in a square of `side`, which shows the part of the design's 16-unit
@@ -725,9 +724,9 @@ fn half_track(
 ) -> gpui::Div {
     let mut track_div = div()
         .absolute()
-        .top(px(5.0))
+        .top((STATUS_BAR.mark - STATUS_BAR.thickness) / 2.0)
         .w(width)
-        .h(px(4.0))
+        .h(STATUS_BAR.thickness)
         .rounded(crate::foundations::RADIUS_ROUND)
         .overflow_hidden()
         .bg(track);
@@ -770,9 +769,6 @@ fn half_track(
 /// How much of a failed bar's end is broken off, in two steps (`project/App.dc.html`, `B.g1`).
 const BROKEN_END: Pixels = px(4.0);
 
-/// The gap a parted bar opens in its middle for its mark (`project/App.dc.html`, `bg = 20 * bf`).
-const PARTED_GAP: f32 = 20.0;
-
 /// A bar in two halves about its mark. While its colour comes in (`settled` under 1.0) the gap
 /// is still opening and the ramp the task ran through shows beneath (`project/App.dc.html`,
 /// `B`).
@@ -790,7 +786,7 @@ fn split_bar(
     settled: f32,
     ramp_extended: &[(f32, Hsla)],
 ) -> gpui::Div {
-    let half = px((width.as_f32() - PARTED_GAP * settled) / 2.0);
+    let half = (width - STATUS_BAR.gap * settled) / 2.0;
     let (left, right) = split_bar_geometry(progress);
     let fill = fill.opacity(settled);
     // The ramp runs along the whole bar, so each half shows its own part of it.
@@ -813,7 +809,7 @@ fn split_bar(
     div()
         .relative()
         .w(width)
-        .h(px(14.0))
+        .h(STATUS_BAR.mark)
         .child(half_track(
             false,
             half,
@@ -835,7 +831,7 @@ fn split_bar(
         .child(
             div()
                 .absolute()
-                .left(px(width.as_f32() / 2.0 - 7.0))
+                .left((width - STATUS_BAR.mark) / 2.0)
                 .top(px(0.0))
                 .opacity(settled)
                 .child(mark),
@@ -843,7 +839,7 @@ fn split_bar(
 }
 
 fn bell(colour: Hsla) -> impl IntoElement {
-    div().w(px(14.0)).h(px(14.0)).child(canvas(
+    div().size(STATUS_BAR.mark).child(canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
             let scale = bounds.size.width.as_f32() / 16.0;

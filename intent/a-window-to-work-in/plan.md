@@ -86,6 +86,22 @@ kind: plan
 - crates/server/src/runtime/mod.rs
 - crates/server/src/runtime/close.rs
 - crates/server/tests/runtime.rs
+- third_party/README.md
+- third_party/ghostty-vt-patched/src/screen.rs
+- third_party/ghostty-vt-patched/src/terminal.rs
+- third_party/ghostty-vt-patched/row-ref.patch (new)
+- third_party/ghostty-vt-patched/semantic-prompt.patch
+- crates/kernel/src/lib.rs
+- crates/kernel/src/find.rs (new)
+- crates/sdk/src/find.rs (new)
+- crates/sdk/src/lib.rs
+- crates/sdk/src/description/methods/tests.rs
+- crates/server/src/pane.rs
+- crates/server/tests/pane_find.rs (new)
+- crates/app/src/find.rs (new)
+- crates/app/src/scrollback.rs
+- crates/app/scenarios/find.toml (new)
+- crates/app/scenarios/find-dark.toml (new)
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -534,9 +550,65 @@ Needs Step 29. "?" typed first lists the three rows, and Return puts the palette
 
 Proof: a test of the three rows, where each leads, and Backspace; a still from `palette-help.toml`. `just check`, then the owner's app is rebuilt.
 
+### Step 34: The server finds text in a pane
+- delivers: R44
+
+Needs nothing before it. `pane.find` follows `pane.page`'s path: described in `methods/pane.rs`, resolved in `dispatch/pane.rs`, then a `PaneCommand::Find` sent to the pane's thread with the server's lock released, as `page_and_dispatch` does.
+
+- **Asked:** a pane, a text (1 to 256 characters), and optionally a position (epoch, offset, column) to search before; without one, from the newest row.
+- **Answered**, one of three: the matches, newest first, each from a row and column to a row and column, with the position to go on from or none; the position is gone (another epoch, or pruned); the alternate screen is up.
+- **A match** begins and ends at a cell's edge. Both sides are compared by `char::to_lowercase`, one cell at a time, so columns are counted in cells and never in folded letters. Every place the text begins counts, overlapping or not, so that parts agree without knowing of each other. Blank cells are spaces up to a row's last text. A wrapped row runs on into the next.
+- **A part** is a fixed number of cells, and can stop inside a row. A match belongs to the part it begins in; reading runs past that part's newer end by no more than the text's own length.
+- **Reading:** one `grid_ref` for each row, then along the row from it, through the addition to the binding below. If the time of a part still differs between the two ends of 10,000 rows, step by row inside a page as well.
+- **The limit** is chosen from release-build times at 10,000 rows of 80 and of 1,000 columns, at both ends, posted on the pull request. Aim for a part within a few milliseconds.
+
+**The addition to the vendored binding**, `third_party/ghostty-vt-patched`, whose references cannot step along a row:
+
+- **`RowRef`** in `screen.rs`. `RowRef::new(&Terminal, Point)` makes the one `grid_ref` and reads `cols()` from that same terminal. It keeps the width and the terminal's borrow, so neither can change under it nor come from another terminal. `at_column(column)` gives the `GridRef` with only x changed, and `Error::InvalidValue` for a column at or past the width. That check is the safety: a `GridRef` holds no width, and the engine only asserts the column, so a bad one would read out of bounds.
+- **The patch file:** `row-ref.patch`, the unified diff of `screen.rs` from the pristine 0.8.0 file, committed beside `semantic-prompt.patch`.
+- **The changed-file notices** (Apache 2.0, section 4): one at the top of `screen.rs`, and `terminal.rs`'s own corrected, since it says every other file is unmodified. That changes `terminal.rs`, so `semantic-prompt.patch` is made again.
+- **`third_party/README.md`**, "ghostty-vt-patched": two files and two patches where it says one; the second patch, its notice and what dropping it takes; and the re-verify steps for both files, with `diff -rq` expected to name both. The steps are run as written, and their output is posted on the pull request.
+
+Proof: a kernel test that `at_column` gives the last column and refuses the width itself, `u16::MAX`, and, after the terminal is made narrower, a column that used to be inside (the vendored crate's own tests are not run here); R44's cases in `crates/kernel/src/find.rs`, among them `İ`, "e" with a combining accent, wide characters at a wrap, and a text lying across two parts; in `pane_find.rs`, the walk over 10,000 rows, over rows of 1,000 columns and over one line of thousands of rows, each match found once and no part over the limit; input sent between two parts written before the second is answered; an ended pane; a position pruned between two parts. `just check`.
+
+### Step 35: Find text in the current pane
+- delivers: R41, R42, R43
+
+Needs Step 34. `find.rs` holds everything decided without a window: the text, the place, the matches, the choice, the steps, the words of the count, and what to ask next.
+
+**The field's keyboard.** `Attachment` gains `find: Option<Find>`, beside `palette`. Every function in `Phase` that asks whether the palette is open asks about the field too, before it asks about a hold: `type_key`, `send_typed`, `paste`, `act`, `act_on_tabs`, `act_on_sessions`, `new_tab`, `new_session`, `text_to_copy`, `click_in_bar`, `click_in_caption`, `press`. `TypingTarget` gains it, so a composition begun in the pane ends. What differs from the palette is R42's: a shortcut or a click elsewhere closes the field first and then acts, and copying, selecting and the wheel in its own pane still work. The palette's `spent_key` covers Cmd-F, Escape and Return.
+
+**Which pane it is in** is always the current one, never stored as a choice of its own:
+
+- During a hold it is in none yet: it takes text and asks nothing. `settle_hold` sends the hold's own typing, then the field takes the pane shown.
+- **When the switch fails**, the hold's typing is discarded as now, and the field takes the pane that stays, with its text. Every way a hold ends (listed on `Hold`) goes through one function that does this.
+- When a commit changes the current pane, the field takes the new one and searches again. `session_ended` and a lost connection drop it.
+
+**The place** is the row at the bottom of the view when the field took the pane. Every search starts from it, also after the text is edited.
+
+- It is gone when its epoch ends **or when output pushes it out of the scrollback** (it is older than `oldest_row`), and when the server answers that the position is gone. Then the bottom of the view at that moment replaces it. A search still running starts again from there; a finished one keeps its matches and its current one, if that is still kept.
+- **Order of asking:** from just after the place towards older rows, until 1,000 matches or the oldest row; then from the newest row down to the place, keeping the 1,000 nearest to it. So the first match above to arrive is the right one and is chosen at once. If there is none, nothing is chosen and the view does not move until the rows below have all been read.
+
+**Asking:** `Writer::call`, one at a time, each answer matched to the search that asked. Changing the text starts a new search once the request that is out is answered. An empty field asks nothing. **The field holds at most 256 characters**, `pane.find`'s own limit, read from one constant in the sdk: typing, pasting and input-method text past it are cut. So the window's own request is always well formed, and `BadRequest` can only mean a server without the method.
+
+**Going to a match:** if it is not in view, the view is put with it in the middle. `Scrollback` gains a jump: when the rows wanted do not touch those held, it drops them and asks for the page around the match.
+
+**Drawing:** `pane_caption.rs` gains the searching state, at the sizes in `project/States.dc.html`, "Search in a pane"; `icon.rs` the down chevron. In a caption too narrow for all of it, the title gives way first and the close button never does. `paint_grid` fills the matches in view after the selection; the current one's text is drawn in the ground colour. `TABLE` gains "Pane: Find…", Cmd-F. The input method's candidates sit at the field, as `input_bounds` does for the palette.
+
+Until Step 36, only what was there when the text was typed is searched.
+
+Proof: in `find.rs`, the choice, steps, wrap, limits and every text of the count; no choice before the rows above have been read, nor, with none above, before all below have; more than 1,000 matches below the view, which does not jump down; a second letter after the view has moved; **the place pushed out by output, during a search and after one, and lost to a change of width**. In `scrollback.rs`, a jump thousands of rows back drawn after one answer. In `window.rs`, with the server silent, R42's list: each kind of input, each way to close in each state of the count, held Return and Escape, the pane closed and the focus moved from outside, Cmd-F during a tab switch and during a session switch, **and a session switch that fails, after which the field in the old pane holds the text and no pane has been sent any of it**; text past 256 characters, typed and pasted, is cut and still searched, and never reads "needs a newer server"; ten letters leave one request out, and a late answer is ignored. `find.toml` finds text in scrollback, steps both ways and closes; `find-dark.toml`; stills of both. `just check`.
+
+### Step 36: Find keeps up with new output
+- delivers: R41
+
+Needs Step 35. After an update, and once a search is done, the rows from the top of the live screen as it was last searched to the newest row are asked about again, and their matches replaced together when the last part has answered. One such pass at a time, and none sooner than 100 ms after the last, so a busy program is not read without pause. Matches in pruned rows are dropped. The current match stays current by its position; if it is no longer there, the nearest one above takes its place, else the nearest below, and the view does not move.
+
+Proof: in `find.rs`, output that adds a match, that overwrites the current one on the live screen, that prunes it, and that changes nothing; a busy pane, where passes keep to one request and the interval; the view unmoved in each. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29. Steps 11, 17, 18, 19, 20, 22, 24 and 30 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35. Steps 11, 17, 18, 19, 20, 22, 24, 30 and 34 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -558,6 +630,10 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **A close can end more than the question named.** What starts between the reading and "Close anyway" is ended too when something else was named as running. R37 rules out only the case where nothing was.
 - **Step 28 changes every still that shows the bar**, by one button. Only the scenarios the change is about are run again.
 - **C-palette** keeps "open beside", waiting for a person, settings, session colour, renaming and find out, and has two sizes the owner has not confirmed.
+- **Step 35 is the riskiest of find's:** as with Step 28, one input path that does not ask types into a shell unseen, and here the pane under the field can change by itself. The field is asked about in the same functions as the palette, and each has a test.
+- **An owner's running server may be older than the app.** Find then says "needs a newer server" until that server is restarted, which ends what runs in it.
+- **`RowRef` relies on what the engine's reference holds** (a page, an x and a y), and an unchecked column would read out of bounds. Hence the refusal and its test. A new engine version must be checked against it.
+- **C-find** keeps full-screen programs, case, patterns and searching every pane out.
 
 ## Proof
 
@@ -602,3 +678,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R38**: Step 32's tests and `session-end.toml`.
 - **R39**: Step 33's test and `palette-help.toml`.
 - **R40**: Step 30's tests in `crates/server/tests/runtime.rs` and `record.rs`.
+- **R41**: Step 35's tests in `find.rs` and `scrollback.rs`, the stills of `find.toml` and `find-dark.toml`, and Step 36's tests.
+- **R42**: Step 35's tests in `window.rs`.
+- **R43**: Step 34's tests of the limit and its posted times, and Step 35's of one request at a time.
+- **R44**: Step 34's tests in `crates/kernel/src/find.rs` and `crates/server/tests/pane_find.rs`.

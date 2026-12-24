@@ -21,6 +21,7 @@
               Kept to this test file, which exists only to exercise that one module."
 )]
 
+use std::io::ErrorKind;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,22 +73,41 @@ fn binary_that_exists_but_is_not_executable() -> NonExecutableFile {
     NonExecutableFile { path }
 }
 
-/// A socket path unique to this test, under the real `TMPDIR` -
-/// deliberately not a directory this test creates: each test names one
-/// unused file under a directory the OS already made private to this
-/// user.
-fn unique_socket_path() -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let suffix = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "steg-sdk-test-{}-{suffix}.sock",
-        std::process::id()
-    ))
+/// A new directory with room for one socket, removed with what is in it when the test ends,
+/// passed or failed. A name of the process's id alone would come round again, and a socket
+/// left under it by an earlier run would refuse this one's `bind`.
+struct SocketDir(PathBuf);
+
+impl SocketDir {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("steg-sdk-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                // Left by a process that was killed: the next name.
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("s.sock")
+    }
+}
+
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
 fn connects_without_spawning_when_a_listener_is_already_bound() {
-    let socket_path = unique_socket_path();
+    let dir = SocketDir::new();
+    let socket_path = dir.socket();
     let _listener = UnixListener::bind(&socket_path).unwrap();
 
     let options = ConnectOptions {
@@ -101,9 +121,10 @@ fn connects_without_spawning_when_a_listener_is_already_bound() {
 
 #[test]
 fn refuses_to_start_one_when_autostart_is_false() {
+    let dir = SocketDir::new();
     let options = ConnectOptions {
         binary: binary_path_that_does_not_exist(),
-        socket_path: Some(unique_socket_path()),
+        socket_path: Some(dir.socket()),
         autostart: false,
         connect_timeout: Duration::from_millis(200),
     };
@@ -115,9 +136,10 @@ fn refuses_to_start_one_when_autostart_is_false() {
 
 #[test]
 fn starts_one_and_waits_when_nothing_is_listening_and_autostart_is_true() {
+    let dir = SocketDir::new();
     let options = ConnectOptions {
         binary: fixture_binary(),
-        socket_path: Some(unique_socket_path()),
+        socket_path: Some(dir.socket()),
         autostart: true,
         connect_timeout: Duration::from_secs(5),
     };
@@ -126,12 +148,13 @@ fn starts_one_and_waits_when_nothing_is_listening_and_autostart_is_true() {
 
 #[test]
 fn gives_up_with_a_timeout_when_nothing_ever_binds() {
+    let dir = SocketDir::new();
     // `/bin/sh` is a real, spawnable program that exits immediately
     // without touching the socket, standing in for a server that never
     // answers.
     let options = ConnectOptions {
         binary: PathBuf::from("/bin/sh"),
-        socket_path: Some(unique_socket_path()),
+        socket_path: Some(dir.socket()),
         autostart: true,
         connect_timeout: Duration::from_millis(100),
     };
@@ -147,9 +170,10 @@ fn gives_up_with_a_timeout_when_nothing_ever_binds() {
 /// it.
 #[test]
 fn spawn_fails_promptly_when_the_binarys_path_does_not_exist() {
+    let dir = SocketDir::new();
     let options = ConnectOptions {
         binary: binary_path_that_does_not_exist(),
-        socket_path: Some(unique_socket_path()),
+        socket_path: Some(dir.socket()),
         autostart: true,
         connect_timeout: Duration::from_secs(5),
     };
@@ -169,10 +193,11 @@ fn spawn_fails_promptly_when_the_binarys_path_does_not_exist() {
 /// at all.
 #[test]
 fn spawn_fails_when_the_binary_exists_but_is_not_executable() {
+    let dir = SocketDir::new();
     let fixture = binary_that_exists_but_is_not_executable();
     let options = ConnectOptions {
         binary: fixture.path().to_path_buf(),
-        socket_path: Some(unique_socket_path()),
+        socket_path: Some(dir.socket()),
         autostart: true,
         connect_timeout: Duration::from_secs(5),
     };

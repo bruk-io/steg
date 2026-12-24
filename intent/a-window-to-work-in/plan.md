@@ -125,6 +125,19 @@ kind: plan
 - crates/app/scenarios/ended-program-dark.toml (new)
 - crates/app/scenarios/run-again.toml (new)
 - docs/spec/doc-2 - Spec-CLI.md
+- crates/ui/src/atoms/tooltip.rs (new)
+- crates/ui/src/atoms/mod.rs
+- crates/ui/src/atoms/fill.rs
+- crates/ui/src/molecules/tab.rs
+- crates/ui/gallery/main.rs
+- crates/app/src/tooltip.rs (new)
+- crates/app/src/pointer.rs
+- crates/app/src/caption.rs
+- crates/app/src/tabs.rs
+- crates/app/src/actions.rs
+- crates/app/scenarios/tooltip.toml (new)
+- crates/app/scenarios/tooltip-dark.toml (new)
+- crates/app/scenarios/tooltip-fades.toml (new)
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -646,7 +659,7 @@ Needs nothing that is not on `main`.
 
 `placeholder` gains the same strip.
 
-**Room.** `tabs.rs` takes the strip's left edge, 86px or, when `Window::is_fullscreen`, 6px, into `bar_room`, `chips_room` and `render`. `smallest_window` (`divider.rs`) becomes 346px wide. The open name is cut to what leaves one 72px tab, and to no less than 72px.
+**Room.** `tabs.rs` takes the strip's left edge, 86px or, when `Window::is_fullscreen`, 6px, into `bar_room`, `chips_room` and `render`. `smallest_window` (`divider.rs`) becomes 350px wide. The open name is cut to what leaves one 72px tab, and to no less than 72px.
 
 **Chips no longer push the bar over its edge.** `Measured::arrange` (`sessions.rs`) lets chips have half the room even when that leaves less than one 72px tab, and the tab is then drawn at 72px all the same. Chips get half only as far as one 72px tab still fits; the rest are not drawn, as C-sessions has it.
 
@@ -654,7 +667,7 @@ Needs nothing that is not on `main`.
 
 **Scenarios:** every point on the bar left of its empty space moves 80px right, and the comments that give one: `tab-clicked`, `tab-closed-by-mouse`, `tab-new-by-mouse`, `session-new`, `session-switch`, `close-asks-first`. `sessions-short-of-room.toml` says no tab is narrower than usual, which 80px less may end; correct it to what is drawn.
 
-Proof: in `strip.rs`, a move asked for once; none after a mouse up, a press elsewhere or a movement with no button; a double click; and two presses of which either was on a control. In `window.rs`, through the window's own events: a drag and a double click on empty bar and on the name, attached, connecting and disconnected; on a tab, a chip and each button nothing is asked for; a quick drag that leaves the strip in one movement; no program is sent anything; a window whose full screen ends after its last change of size is drawn again with the room. In `tabs.rs` and `sessions.rs`, R48's sums at 900px and at every width from 346px to 446px, **with none, one and five other sessions**, a short and a 240px name, one tab and twenty, in and out of full screen: nothing passes the right edge. The test with five sessions fails without the change to `arrange`. Stills of `sessions-at-rest.toml`, `sessions-short-of-room.toml`, `session-ended.toml` and `tab-clicked.toml`. `just check`, then the owner's app is rebuilt and C-title-bar's list goes to the owner.
+Proof: in `strip.rs`, a move asked for once; none after a mouse up, a press elsewhere or a movement with no button; a double click; and two presses of which either was on a control. In `window.rs`, through the window's own events: a drag and a double click on empty bar and on the name, attached, connecting and disconnected; on a tab, a chip and each button nothing is asked for; a quick drag that leaves the strip in one movement; no program is sent anything; a window whose full screen ends after its last change of size is drawn again with the room. In `tabs.rs` and `sessions.rs`, R48's sums at 900px and at every width from 350px to 450px, **with none, one and five other sessions**, a short and a 240px name, one tab and twenty, in and out of full screen: nothing passes the right edge. The test with five sessions fails without the change to `arrange`. Stills of `sessions-at-rest.toml`, `sessions-short-of-room.toml`, `session-ended.toml` and `tab-clicked.toml`. `just check`, then the owner's app is rebuilt and C-title-bar's list goes to the owner.
 
 ### Step 38: The server runs an ended pane's command again
 - delivers: R50, R52
@@ -701,9 +714,32 @@ Needs Step 38.
 
 Proof: in `ended.rs` and `window.rs`, each case of R51 sends nothing: `ls` typed before the end, after it, and across it, then a pause and Return; the Return after that sends one. `ls`, then each of Ctrl-C, Ctrl-D and Ctrl-U, a pause and Return sends one. `q` typed on the alternate screen, then the end, a pause and Return sends one; `q` typed after a program died there, then Return, sends none. Each answer above, a second window's run, and Cmd-W on an ended pane. Stills of `ended-program.toml`, in dark too, and of `run-again.toml`, which ends, runs again and ends. `just check`, then the owner's app is rebuilt.
 
+### Step 40: Tooltips that name a button and its shortcut
+- delivers: R53, R54
+
+Needs nothing that is not on `main`.
+
+**The atom.** `atoms/tooltip.rs` in steg-ui draws a text at an opacity, with card 08's sizes. It has no listener, so GPUI gives it no hitbox and what is under it gets the pointer. It goes in the gallery. `fill.rs` lends it its easing curve.
+
+**What is decided without a window** is in a new `tooltip.rs`:
+
+- **The buttons and their words**, one name for each of R53's. The shortcut comes from the entry in `actions.rs` with the button's action; the palette's from `palette::KEYS`; "↵" and "esc" are written here.
+- **The state.** One button is waiting, shown or spent, and beside it one tooltip may be fading out. So a new wait never depends on the last fade. Anything of R54's that ends it at once clears both and leaves the button spent until the pointer has left. A pointer that leaves during the fade in fades out from the opacity reached.
+- **The place**, from the button's rectangle, the text's width and the window's size.
+
+**In the window.**
+
+- `watched` (`pointer.rs`) also reports its button's rectangle. A tab's close button, not tracked today, reports the pointer and its rectangle from `tab.rs`.
+- **The pointer has left when it is outside that rectangle**, not when GPUI's hover ends: a press can end the hover of a button the pointer is still on, and the tooltip would come back after the click. **A `MouseExitEvent` is leaving too**, whether waiting or shown: a fast pointer can leave the window with no last move, and GPUI keeps the old position, which is still inside the rectangle. That position is not read again until the next move.
+- The wait is a `background_executor` timer kept in the window, as `find_rest` is, and dropping it ends it. Time is that executor's, as in `fill.rs`. Frames are asked for only during a fade.
+- Presses and scrolls are heard in the capture phase anywhere in the window, as the open palette hears them today, and key presses in the capture phase on the window's container. An inactive window, an open palette and a button no longer drawn are seen at each draw.
+- It is drawn last, on the window's container: a pane clips what is drawn inside it.
+
+Proof: in `tooltip.rs`, each button's text; the place at each edge, and for every button's width in a window 350px wide; each move between the states. In `window.rs`, through the window's own events: nothing at 490ms and the tooltip at 500ms; each ending of R54 while waiting, shown and fading; no tooltip after a click until the pointer has left and returned; a `MouseExitEvent` with no move before it, which ends the wait, and fades out a tooltip that is shown, with neither coming back at a later draw; a fade out of 120ms, and none with Reduce Motion; the next button's tooltip half a second after the pointer reaches it, during the last one's fade; a click through a tooltip, shown and fading, reaching the button or pane under it; no frame asked for while one is only shown. Stills of `tooltip.toml` and `tooltip-dark.toml`, with a button in the bar and one in a header, and a recording of `tooltip-fades.toml`, in and out. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37 and 38 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38 and 40 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -733,6 +769,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 37 changes every still that shows the bar**, by the room on the left. Only the scenarios it names are run again.
 - **Step 39 is the one that could run something unasked.** Hence one place that decides, one path to it, and a test for each way R51 names.
 - **Step 38 changes how a restarted program's first output reaches the worker.** A relay never released would leave the pane silent; the test that runs `true` fifty times would hang on it.
+- **Step 40 adds a listener for every press, scroll and key.** It only reads them. A test that each still reaches the pane while a tooltip shows covers it.
 
 ## Proof
 
@@ -789,3 +826,5 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R50**: Step 38's tests in `pane_start.rs` and the kernel, Step 39's of each answer, and `run-again.toml`.
 - **R51**: Step 39's tests in `ended.rs` and `window.rs`, and Step 38's of two requests naming one ending.
 - **R52**: Step 38's tests in `pane_start.rs` and of the command line.
+- **R53**: Step 40's tests of the texts, the place and the wait, the stills of `tooltip.toml` and `tooltip-dark.toml`, and `tooltip-fades.toml`.
+- **R54**: Step 40's tests in `window.rs` of each ending, of the fade out and of a click through a tooltip.

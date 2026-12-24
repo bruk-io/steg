@@ -39,6 +39,17 @@ use crate::foundations::{self, Theme};
 /// named and cited rather than guessed.
 const SLOT: Pixels = px(22.0);
 
+/// Before the title, and after the slot (`project/App.dc.html`, the top bar's tabs:
+/// `padding: 0 4px 0 12px`).
+const PADDING_START: Pixels = px(12.0);
+const PADDING_END: Pixels = px(4.0);
+
+/// What a tab holds beside its title: a tab this much wider than its title shows all of it.
+#[must_use]
+pub fn around_title() -> Pixels {
+    PADDING_START + foundations::ROW_GAP.tab + SLOT + PADDING_END
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is this molecule's own distinct prop, named in the artifact's \
@@ -125,8 +136,8 @@ pub fn render(
         .flex()
         .items_center()
         .gap(foundations::ROW_GAP.tab)
-        .pl(px(12.0))
-        .pr(px(4.0))
+        .pl(PADDING_START)
+        .pr(PADDING_END)
         .rounded(foundations::RADIUS_INNER)
         .bg(background)
         .text_color(text_colour)

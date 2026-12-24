@@ -95,6 +95,7 @@ impl Chip {
 
 /// The sessions as the bar draws them, with the width of each name.
 pub(crate) struct Measured {
+    pub(crate) open: SessionId,
     /// Empty until the sessions have been read.
     pub(crate) open_name: String,
     pub(crate) open_width: Pixels,
@@ -144,6 +145,7 @@ impl Measured {
             }
         };
         Self {
+            open,
             open_width: width(&open_name, true),
             open_name,
             chips: sessions
@@ -201,6 +203,12 @@ impl Measured {
             is_short: true,
         }
     }
+}
+
+/// The width of `text` in the bar in the weight of what is shown.
+pub(crate) fn shown_width(text: &str, window: &Window) -> Pixels {
+    let weight = FontWeight(foundations::UI_BODY.weight_selected);
+    text_width(text, weight, window)
 }
 
 /// The width of `text` in the bar.

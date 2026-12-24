@@ -1,8 +1,9 @@
 # A tab's close button: under the pointer, asked about while a program runs and kept, and closing a tab
 # whose program has ended, first one not shown and then the shown one.
 #
-# Tabs are 120px wide and 2px apart from x = 172, after the session's name; a close button is the 22px before the last
-# 4px of its tab. Tabs 2 and 3 have ended; tabs 1 and 4 run on.
+# The first tab's title is long, so the tabs share the 612px from x = 172, after the session's name,
+# 2px apart: each of the four is 151.5px wide, and stays so while the pointer is over the bar. A close
+# button is the 22px before the last 4px of its tab. Tabs 2 and 3 have ended; tabs 1 and 4 run on.
 program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
 
 [[setup]]
@@ -36,7 +37,7 @@ wait_ms = 200
 # Asked about, and kept: tab 4 is running. The press on the button does not select its tab either.
 [[step]]
 mouse = "move"
-x = 644.0
+x = 769.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
@@ -45,13 +46,13 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 644.0
+x = 769.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
 [[step]]
 mouse = "up"
-x = 644.0
+x = 769.0
 y = 20.0
 expect_palette = { typed = "Close tab: running", rows = 2 }
 
@@ -74,26 +75,26 @@ expect_shown_tab = { tabs = 4, shown = 3 }
 # Closed: tab 2, which is not shown.
 [[step]]
 mouse = "move"
-x = 400.0
+x = 462.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
 [[step]]
 mouse = "down"
-x = 400.0
+x = 462.0
 y = 20.0
 expect_shown_tab = { tabs = 4, shown = 3 }
 
 [[step]]
 mouse = "up"
-x = 400.0
+x = 462.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
 # Closed: the shown tab. The server moves to the one after it. The button now under the pointer is its own.
 [[step]]
 mouse = "move"
-x = 401.0
+x = 463.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
@@ -102,13 +103,13 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 401.0
+x = 463.0
 y = 20.0
 expect_shown_tab = { tabs = 3, shown = 2 }
 
 [[step]]
 mouse = "up"
-x = 401.0
+x = 463.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 

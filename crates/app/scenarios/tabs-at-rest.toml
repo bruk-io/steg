@@ -1,10 +1,12 @@
-# The bar at rest with two tabs, the unshown one carrying the ring of its running command.
-program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+# The bar at rest with two tabs, the unshown one carrying the ring of its running command. Neither
+# has a label, so each is called by its pane's title, as the header is. The longer title is whole,
+# and the other tab is as wide.
+program = ["sh", "-c", "printf '\\033]2;integration-tests\\007TAB-1'; exec sleep 1000"]
 
 [[setup]]
 call = "tab.new"
 target = "$session"
-program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+program = ["sh", "-c", "printf '\\033]2;server\\007TAB-2'; exec sleep 1000"]
 
 # Whichever tab the new one left current, start on the first.
 [[setup]]

@@ -17,10 +17,10 @@ use futures::StreamExt as _;
 use gpui::{
     App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase,
     EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollEvent, Styled as _, Subscription, Task, TitlebarOptions, TouchPhase,
-    UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, prelude::*,
-    px, size,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task, TitlebarOptions,
+    TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div,
+    prelude::*, px, size,
 };
 use serde_json::{Map, Value};
 use steg_ui::atoms::icon::IconKind;
@@ -970,7 +970,8 @@ impl Phase {
             return;
         }
         let record = attachment.tabs.iter().find(|record| record.id == tab);
-        let name = record.map(|record| tabs::title(record, &attachment.records));
+        let name =
+            record.map(|record| tabs::title(record, attachment.records.get(&record.current_pane)));
         let closing = Closing {
             target: Target::Tab {
                 session: attachment.session_id,
@@ -1113,7 +1114,8 @@ impl Phase {
     /// Does what a click in the bar asked. The rest of a double click on a chip or the new
     /// session button does nothing, wherever it lands: the bar has moved by then, and another
     /// session's chip, a tab's close button or the new tab button may be under the pointer. So
-    /// too on the palette's button, and after a click in the palette. Elsewhere each click counts.
+    /// too on a tab's close button, which another tab's may take the place of, on the palette's
+    /// button, and after a click in the palette. Elsewhere each click counts.
     fn click_in_bar(&mut self, click: tabs::Click, click_count: usize) {
         let Self::Attached(attachment) = self else {
             return;
@@ -1123,7 +1125,10 @@ impl Phase {
         }
         let counts_once = matches!(
             click,
-            tabs::Click::Session(_) | tabs::Click::NewSession | tabs::Click::Palette
+            tabs::Click::Session(_)
+                | tabs::Click::NewSession
+                | tabs::Click::Close(_)
+                | tabs::Click::Palette
         );
         if click_count <= 1 {
             attachment.click_spent = counts_once;
@@ -2895,6 +2900,8 @@ pub struct AppWindow {
     ime: ImeState,
     /// What the pointer is doing to the bar's tabs.
     tab_pointer: Pointer<tabs::Spot>,
+    /// The width of the bar's tabs, while the pointer is over the bar.
+    held_tabs: tabs::HeldWidth,
     /// What the pointer is doing to the button shown when no session is open.
     empty_pointer: Pointer<()>,
     /// What the pointer is doing to the buttons in the panes' captions.
@@ -2992,6 +2999,7 @@ impl AppWindow {
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
             tab_pointer: Pointer::default(),
+            held_tabs: tabs::HeldWidth::default(),
             empty_pointer: Pointer::default(),
             caption_pointer: Pointer::default(),
             divider_pointer: Pointer::default(),
@@ -3044,7 +3052,8 @@ impl AppWindow {
         canvas(
             |_, _, _| {},
             move |_, (), window, _| {
-                let (pressed, moved, released) = (entity.clone(), entity.clone(), entity);
+                let (pressed, moved) = (entity.clone(), entity.clone());
+                let (left, released) = (entity.clone(), entity);
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
                         pressed.update(cx, |this, _| this.strip.press());
@@ -3053,9 +3062,22 @@ impl AppWindow {
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let is_left_down = event.pressed_button == Some(MouseButton::Left);
-                        moved.update(cx, |this, _| {
+                        let is_over_bar = tabs::is_over_bar(event.position, window.viewport_size());
+                        moved.update(cx, |this, cx| {
+                            if this.held_tabs.set_over(is_over_bar) {
+                                cx.notify();
+                            }
                             if let Some(action) = this.strip.movement(is_left_down) {
                                 (this.act_as_title_bar)(action, window);
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        left.update(cx, |this, cx| {
+                            if this.held_tabs.set_over(false) {
+                                cx.notify();
                             }
                         });
                     }
@@ -6346,12 +6368,14 @@ impl Render for AppWindow {
                     &attachment.tabs,
                     is_open.then_some(attachment.tab_id),
                     &sessions::Measured::of(&attachment.sessions, attachment.session_id, window),
+                    &mut self.held_tabs,
                     &attachment.records,
                     self.tab_pointer,
                     window.viewport_size().width,
                     left,
                     &self.tab_focus,
                     &theme,
+                    |title| sessions::shown_width(title, window),
                     |pane, status| motion.ring(pane, status),
                     |click| {
                         cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
@@ -11262,9 +11286,20 @@ mod attachment_tests {
             panic!("attached");
         };
         assert_eq!(
-            crate::tabs::title(&unlabelled, &attachment.records),
+            crate::tabs::title(&unlabelled, attachment.records.get(&pane(3))),
             "shell"
         );
+
+        // Not the tab shown, and its name follows the program all the same.
+        assert!(phase.handle_tree_event(&TreeEvent::PaneTitleChanged {
+            pane: pane(3),
+            title: "vim".to_owned(),
+        }));
+        let Phase::Attached(attachment) = &phase else {
+            panic!("attached");
+        };
+        let current = attachment.records.get(&pane(3));
+        assert_eq!(crate::tabs::title(&unlabelled, current), "vim");
     }
 
     /// Clicking the shown tab while a switch away is on its way asks to stay: the server is
@@ -12354,13 +12389,32 @@ mod attachment_tests {
     }
 
     #[test]
-    fn each_click_of_a_double_click_off_the_chips_counts() {
+    fn each_click_of_a_double_click_on_the_new_tab_button_counts() {
         let (mut phase, mut server) = two_sessions();
-        phase.click_in_bar(tabs::Click::Close(TabId::from_raw(1)), 1);
-        phase.click_in_bar(tabs::Click::Close(TabId::from_raw(1)), 2);
+        phase.click_in_bar(tabs::Click::New, 1);
+        phase.click_in_bar(tabs::Click::New, 2);
         mark(&mut phase);
         let (calls, _) = server.calls_until_typed();
         assert_eq!(calls.len(), 2, "{calls:?}");
+    }
+
+    /// The first click closes a tab, or adds one, and another tab is then under the pointer. An
+    /// idle shell in it would end without being asked about.
+    #[test]
+    fn the_second_click_of_a_double_click_closes_no_tab() {
+        let close = |tab| tabs::Click::Close(TabId::from_raw(tab));
+        for (first, second) in [
+            (close(1), close(2)),
+            (close(1), tabs::Click::New),
+            (tabs::Click::New, close(2)),
+        ] {
+            let (mut phase, mut server) = two_sessions();
+            phase.click_in_bar(first, 1);
+            phase.click_in_bar(second, 2);
+            mark(&mut phase);
+            let (calls, _) = server.calls_until_typed();
+            assert_eq!(calls.len(), 1, "{first:?}, {second:?}: {calls:?}");
+        }
     }
 
     /// Back to the first session and again to the second while its panes are coming, with

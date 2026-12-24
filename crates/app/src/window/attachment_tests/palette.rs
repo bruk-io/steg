@@ -586,6 +586,7 @@ impl<'a> Shown<'a> {
                 _appearance_subscription: Subscription::new(|| {}),
                 ime: ImeState::default(),
                 tab_pointer: Pointer::default(),
+                held_tabs: tabs::HeldWidth::default(),
                 empty_pointer: Pointer::default(),
                 caption_pointer: Pointer::default(),
                 divider_pointer: Pointer::default(),

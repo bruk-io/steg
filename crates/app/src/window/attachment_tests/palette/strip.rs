@@ -141,6 +141,34 @@ fn a_press_on_a_tabs_close_button_neither_moves_nor_zooms(cx: &mut TestAppContex
     assert_eq!(asked(&shown), []);
 }
 
+/// A tab's name changes while the pointer is on the bar, and then the pointer leaves it.
+#[gpui::test]
+fn tabs_change_width_only_once_the_pointer_has_left_the_bar(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    let widths = |shown: &mut Shown| {
+        ["tab-1", "tab-5"].map(|tab| Some(shown.cx.debug_bounds(tab)?.size.width.as_f32()))
+    };
+    assert_eq!(widths(&mut shown), [Some(120.0); 2]);
+    let rename = |shown: &mut Shown, name: &str| {
+        shown.with(|window, _, cx| {
+            attachment_of(&mut window.phase).tabs[0].label = Some(name.to_owned());
+            cx.notify();
+        });
+    };
+    move_to(&mut shown, bar.close, MIDDLE, None);
+    rename(&mut shown, &"l".repeat(100));
+    assert_eq!(widths(&mut shown), [Some(120.0); 2]);
+    move_to(&mut shown, bar.close, 300.0, None);
+    assert_eq!(widths(&mut shown), [Some(240.0); 2]);
+
+    // Held wide too, when what made them so has gone.
+    move_to(&mut shown, bar.close, MIDDLE, None);
+    rename(&mut shown, "zsh");
+    assert_eq!(widths(&mut shown), [Some(240.0); 2]);
+    shown.dispatch(PlatformInput::MouseExited(gpui::MouseExitEvent::default()));
+    assert_eq!(widths(&mut shown), [Some(120.0); 2]);
+}
+
 /// The tab goes as it does when a key closes it: the next read of the tabs is without it.
 #[gpui::test]
 fn a_tab_closed_while_it_is_pressed_does_not_stop_the_next_drag(cx: &mut TestAppContext) {

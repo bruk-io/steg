@@ -3,7 +3,10 @@
 //! The design: `Tokens.dc.html` names `nav.top` (40px high, 30px tabs in a track inset by
 //! 2px), `tab.width` (120 usual, 240 at most, 72 at least) and, under "Rules: sessions and
 //! tabs", that a tab is called what the person named it, otherwise the program in its active
-//! pane. `App.dc.html`'s top bar holds the tabs in one track, and leaves no gap between the
+//! pane. That pane's header names the program by the pane's title, and so does the tab, whose
+//! `title` is "set by the program or the person" (`Molecules.dc.html`, "Tab", props). Every tab
+//! is the same width (the same card, rules): the usual one, or up to the most "when the title
+//! needs it" (sizes). `App.dc.html`'s top bar holds the tabs in one track, and leaves no gap between the
 //! bar and the panes beyond the bar's own height (`panePad` `0 6px 6px 6px`). macOS's own
 //! buttons are at its left, and [`left_edge`] is where the track starts after them. In full
 //! screen there are none, and the design is silent: the track takes the panes' own gap.
@@ -26,8 +29,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Size, Window, div,
-    point, prelude::*, px, size,
+    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Point, Size, Window,
+    div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -38,6 +41,7 @@ use steg_ui::molecules::{session_chip, tab};
 use steg_ui::organisms::bar;
 
 use crate::actions::TabAction;
+use crate::caption;
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::sessions::{Arrangement, Measured};
 
@@ -50,6 +54,12 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
         point(px(0.0), top),
         size(viewport.width, (viewport.height - top).max(px(0.0))),
     )
+}
+
+/// Whether `position` in a window of size `viewport` is over the bar.
+pub(crate) fn is_over_bar(position: Point<Pixels>, viewport: Size<Pixels>) -> bool {
+    let bar = size(viewport.width, foundations::NAV_TOP.height);
+    Bounds::new(Point::default(), bar).contains(&position)
 }
 
 /// Where the track starts after the lights: `App.dc.html`'s top bar (`aria-label="Sessions and
@@ -108,12 +118,12 @@ fn tabs_width(count: usize, each: Pixels) -> Pixels {
 }
 
 /// Shares `room` between `count` tabs and the chips. The chips shorten before any tab goes
-/// below its usual width, and are left out only when the tabs are at their least.
-fn arrange(room: Pixels, count: usize, sessions: &Measured) -> Arrangement {
+/// below its `usual` width, and are left out only when the tabs are at their least.
+fn arrange(room: Pixels, count: usize, usual: Pixels, sessions: &Measured) -> Arrangement {
     let widths = foundations::TAB_WIDTH;
     sessions.arrange(
         room,
-        tabs_width(count, widths.usual),
+        tabs_width(count, usual),
         tabs_width(count, widths.min),
         widths.min,
     )
@@ -166,26 +176,93 @@ pub(crate) fn ring(status: Status) -> status::Status {
     }
 }
 
-/// The width of each of `count` tabs in `room`: the usual width, or an equal share of less, down
-/// to the least a tab may be.
-fn tab_width(room: Pixels, count: usize) -> Pixels {
+/// The width that shows the longest of `titles` whole, from the usual width to the most a tab may
+/// be. `measure` is the width of a title as the shown tab draws it, which is the widest: no tab
+/// changes width when another is chosen.
+fn wanted_width(titles: &[String], measure: impl Fn(&str) -> Pixels) -> Pixels {
+    let widths = foundations::TAB_WIDTH;
+    titles
+        .iter()
+        .map(|title| (measure(title) + tab::around_title()).ceil())
+        .fold(widths.usual, Pixels::max)
+        .min(widths.max)
+}
+
+/// The width of each of `count` tabs in `room`: `wanted`, or an equal share of less, down to the
+/// least a tab may be.
+fn tab_width(room: Pixels, count: usize, wanted: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let widths = foundations::TAB_WIDTH;
     let count = u16::try_from(count.max(1)).map_or(f32::from(u16::MAX), f32::from);
     let shared = room - track.gap * (count - 1.0);
-    (shared / count).max(widths.min).min(widths.usual)
+    (shared / count).max(widths.min).min(wanted)
 }
 
-/// What a tab is called: its label, else the program of its current pane. Empty until that
-/// program has been read.
-pub(crate) fn title(tab: &TabRecord, records: &HashMap<PaneId, PaneRecord>) -> String {
-    tab.label
-        .clone()
-        .or_else(|| {
-            let pane = records.get(&tab.current_pane)?;
-            Some(pane.program.clone())
-        })
+/// How the tabs of a session were last drawn while the pointer was over the bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Drawn {
+    session: SessionId,
+    width: Pixels,
+    is_short: bool,
+}
+
+/// Holds the width of the tabs while the pointer is over the bar: a title that changes, or a tab
+/// that closes, would otherwise put another tab's close button under it. They still narrow when
+/// there is no room. The design is silent on this.
+#[derive(Debug, Default)]
+pub(crate) struct HeldWidth {
+    is_over: bool,
+    drawn: Option<Drawn>,
+}
+
+impl HeldWidth {
+    /// The pointer is over the bar, or is not. Returns whether that changed.
+    pub(crate) fn set_over(&mut self, is_over: bool) -> bool {
+        if !is_over {
+            self.drawn = None;
+        }
+        std::mem::replace(&mut self.is_over, is_over) != is_over
+    }
+
+    /// Shares `room` between the chips and the tabs called `titles`, and says how wide each tab
+    /// is. Nothing is held until every tab has its name.
+    fn share(
+        &mut self,
+        room: Pixels,
+        titles: &[String],
+        sessions: &Measured,
+        measure: impl Fn(&str) -> Pixels,
+    ) -> (Arrangement, Pixels) {
+        let usual = foundations::TAB_WIDTH.usual;
+        let held = self.drawn.filter(|drawn| drawn.session == sessions.open);
+        // Chips that are short stay so until whole ones leave the tabs the width they have.
+        let least = held
+            .filter(|drawn| drawn.is_short)
+            .map_or(usual, |drawn| drawn.width.max(usual));
+        let arranged = arrange(room, titles.len(), least, sessions);
+        let room = arranged.left_for_tabs;
+        // Of a full barful even when the last one is not, so the widths hold still.
+        let count = barful(room, titles.len(), 0).len();
+        let wanted = held.map_or_else(|| wanted_width(titles, measure), |drawn| drawn.width);
+        let width = tab_width(room, count, wanted);
+        let is_named = titles.iter().all(|title| !title.is_empty());
+        self.drawn = (self.is_over && (held.is_some() || is_named)).then_some(Drawn {
+            session: sessions.open,
+            width,
+            is_short: arranged.is_short,
+        });
+        (arranged, width)
+    }
+}
+
+/// What a tab is called: its label, else what its `current` pane is. Empty until that pane has
+/// been read.
+pub(crate) fn title(tab: &TabRecord, current: Option<&PaneRecord>) -> String {
+    let label = tab.label.as_deref();
+    label
+        .or_else(|| current.map(caption::pane_title))
         .unwrap_or_default()
+        .to_owned()
 }
 
 /// The tab `action` asks for while `shown` is shown, if there is one.
@@ -225,7 +302,7 @@ pub(crate) fn strip(
 
 /// Draws the bar in `strip`, in a window `viewport` wide, from `left`, with the tab `shown` selected. With
 /// none shown no session is open, and there is no track, only the chips and the buttons after
-/// them. `motion` is asked how each ring drawn moves.
+/// them. `measure` is the width of a tab's title when shown. `motion` is asked how each ring drawn moves.
 #[expect(
     clippy::too_many_arguments,
     reason = "what the bar shows, how it moves, and the two things it reports"
@@ -235,12 +312,14 @@ pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
     shown: Option<TabId>,
     sessions: &Measured,
+    held: &mut HeldWidth,
     records: &HashMap<PaneId, PaneRecord>,
     pointer: Pointer<Spot>,
     viewport: Pixels,
     left: Pixels,
     focus_handle: &FocusHandle,
     theme: &Theme,
+    measure: impl Fn(&str) -> Pixels,
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
     on_pointer: impl Fn(Spot) -> P,
@@ -249,22 +328,27 @@ where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
+    let titles: Vec<String> = tabs
+        .iter()
+        .map(|tab| title(tab, records.get(&tab.current_pane)))
+        .collect();
     let name_width = name_width(viewport, left, sessions.open_width);
-    let arranged = if shown.is_some() {
+    let (arranged, width) = if shown.is_some() {
         let room = bar_room(viewport, left, name_width);
-        arrange(room, tabs.len(), sessions)
+        held.share(room, &titles, sessions, measure)
     } else {
-        sessions.arrange(chips_room(viewport, left), px(0.0), px(0.0), px(0.0))
+        let none = px(0.0);
+        let room = chips_room(viewport, left);
+        (sessions.arrange(room, none, none, none), none)
     };
     let track = shown.map(|shown| {
         let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
         let room = arranged.left_for_tabs;
         let drawn = barful(room, tabs.len(), place);
-        // Of a full barful even when the last one is not, so the widths hold still.
-        let width = tab_width(room, barful(room, tabs.len(), 0).len());
         let name = bar::open_name(sessions.open_name.clone(), name_width, theme);
         let mut items = vec![name.into_any_element()];
-        items.extend(tabs[drawn].iter().map(|record| {
+        let drawn = tabs[drawn.clone()].iter().zip(&titles[drawn]);
+        items.extend(drawn.map(|(record, title)| {
             let id = record.id;
             let spot = Spot::Tab(id);
             let hovered = pointer.is_over(spot);
@@ -274,12 +358,12 @@ where
                 let status = records.get(&pane)?.status?;
                 Some((ring(status), motion(pane, status)))
             });
-            watched(
+            let tab = watched(
                 ("tab-pointer", id.into_raw()),
                 on_pointer(spot),
                 tab::render(
                     ("tab", id.into_raw()),
-                    title(record, records),
+                    title.clone(),
                     id == shown,
                     hovered,
                     pointer.is_held(spot),
@@ -291,7 +375,9 @@ where
                     on_click(Click::Show(id)),
                     on_click(Click::Close(id)),
                 ),
-            )
+            );
+            let name = move || format!("tab-{}", id.into_raw());
+            div().debug_selector(name).child(tab).into_any_element()
         }));
         items.push(watched(
             "new-tab-pointer",
@@ -370,15 +456,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use gpui::{point, px, size};
-    use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
+    use gpui::{Pixels, point, px, size};
+    use steg_sdk::{Layout, PaneId, PaneRecord, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
     use super::{
-        arrange, bar_room, barful, chips_room, chosen, left_edge, name_width, pane_area, ring,
-        smallest_width, tab_width, tabs_width, title,
+        HeldWidth, arrange, bar_room, barful, chips_room, chosen, left_edge, name_width, pane_area,
+        ring, smallest_width, tab_width, tabs_width, title, wanted_width,
     };
     use crate::actions::TabAction;
     use crate::caption::tests::record as pane_record;
@@ -442,13 +526,13 @@ mod tests {
             let sessions = measured(&sessions, 1);
             let name = name_width(viewport, left, sessions.open_width);
             assert!(name >= sessions.open_width.min(px(72.0)), "{case}");
-            let arranged = arrange(bar_room(viewport, left, name), tabs, &sessions);
+            let arranged = arrange(bar_room(viewport, left, name), tabs, px(120.0), &sessions);
             let room = arranged.left_for_tabs;
             let drawn = barful(room, tabs, 0).len();
             let track = px(2.0)
                 + name
                 + px(2.0)
-                + tabs_width(drawn, tab_width(room, drawn))
+                + tabs_width(drawn, tab_width(room, drawn, px(240.0)))
                 + px(2.0 + 30.0 + 2.0);
             let chips = sessions.chips[arranged.drawn]
                 .iter()
@@ -480,12 +564,91 @@ mod tests {
     }
 
     #[test]
-    fn tabs_take_the_usual_width_until_there_is_no_room_and_never_less_than_the_least() {
-        assert_eq!(tab_width(px(850.0), 1), px(120.0));
-        assert_eq!(tab_width(px(850.0), 6), px(120.0));
+    fn tabs_take_the_width_they_want_until_there_is_no_room_and_never_less_than_the_least() {
+        assert_eq!(tab_width(px(850.0), 1, px(120.0)), px(120.0));
+        assert_eq!(tab_width(px(850.0), 6, px(120.0)), px(120.0));
+        assert_eq!(tab_width(px(850.0), 3, px(240.0)), px(240.0));
+        // Less three spaces, shared by four.
+        assert_eq!(tab_width(px(850.0), 4, px(240.0)), px(211.0));
         // Less nine spaces, shared by ten.
-        assert_eq!(tab_width(px(852.0), 10), px(83.4));
-        assert_eq!(tab_width(px(850.0), 20), px(72.0));
+        assert_eq!(tab_width(px(852.0), 10, px(120.0)), px(83.4));
+        assert_eq!(tab_width(px(850.0), 20, px(240.0)), px(72.0));
+    }
+
+    fn ten_a_letter(title: &str) -> Pixels {
+        px(10.0 * f32::from(u16::try_from(title.len()).expect("a short title")))
+    }
+
+    /// Ten pixels a letter, and 44 round a title.
+    #[test]
+    fn the_longest_title_widens_every_tab_from_the_usual_width_to_the_most() {
+        let wanted = |titles: &[&str]| {
+            let titles: Vec<String> = titles.iter().map(ToString::to_string).collect();
+            wanted_width(&titles, ten_a_letter)
+        };
+        assert_eq!(wanted(&[]), px(120.0));
+        assert_eq!(wanted(&["", "zsh"]), px(120.0));
+        assert_eq!(wanted(&["zsh", "cargo test", "vim"]), px(144.0));
+        assert_eq!(wanted(&["zsh", &"l".repeat(100)]), px(240.0));
+    }
+
+    /// The widths drawn in turn for each room and set of titles, in a session with no others.
+    fn widths(held: &mut HeldWidth, open: u64, room: f32, titles: &[&str]) -> Pixels {
+        let sessions = measured(&[session(open, Some("steg"))], open);
+        let titles: Vec<String> = titles.iter().map(ToString::to_string).collect();
+        held.share(px(room), &titles, &sessions, ten_a_letter).1
+    }
+
+    #[test]
+    fn tabs_keep_their_width_while_the_pointer_is_over_the_bar() {
+        let mut held = HeldWidth::default();
+        let long = "l".repeat(100);
+        assert!(held.set_over(true));
+        assert!(!held.set_over(true));
+        assert_eq!(widths(&mut held, 1, 850.0, &["zsh", "vim"]), px(120.0));
+        assert_eq!(widths(&mut held, 1, 850.0, &["zsh", &long]), px(120.0));
+        assert!(held.set_over(false));
+        assert_eq!(widths(&mut held, 1, 850.0, &["zsh", &long]), px(240.0));
+        // Four share the room, and the three left when one closes do not take its part.
+        held.set_over(true);
+        assert_eq!(widths(&mut held, 1, 646.0, &["", &long, "", ""]), px(160.0));
+        assert_eq!(
+            widths(&mut held, 1, 646.0, &["a", &long, "b", "c"]),
+            px(160.0)
+        );
+        assert_eq!(widths(&mut held, 1, 646.0, &["a", &long, "b"]), px(160.0));
+        // They narrow all the same when there is no room.
+        let six = ["a", &long, "b", "c", "d", "e"];
+        assert_eq!(widths(&mut held, 1, 646.0, &six), px(106.0));
+    }
+
+    #[test]
+    fn a_width_is_held_only_for_its_own_session_and_only_once_every_tab_is_named() {
+        let mut held = HeldWidth::default();
+        held.set_over(true);
+        assert_eq!(widths(&mut held, 1, 850.0, &["cargo test"]), px(144.0));
+        assert_eq!(widths(&mut held, 2, 850.0, &[""]), px(120.0));
+        assert_eq!(widths(&mut held, 2, 850.0, &["vim notes.md"]), px(164.0));
+        // A new tab whose name is still to come lets go of nothing.
+        assert_eq!(widths(&mut held, 2, 850.0, &["vim", ""]), px(164.0));
+    }
+
+    /// Five chips of 100px, their gaps with them, or 50px short. Three tabs leave too little for
+    /// them whole; two leave enough, but not at the width the tabs have.
+    #[test]
+    fn chips_do_not_lengthen_at_the_cost_of_a_width_that_is_held() {
+        let sessions: Vec<_> = (1..=6).map(|id| session(id, Some("abcdefg"))).collect();
+        let sessions = measured(&sessions, 1);
+        let mut held = HeldWidth::default();
+        held.set_over(true);
+        let mut share = |count: usize| {
+            let titles = vec!["l".repeat(100); count];
+            let (arranged, width) = held.share(px(800.0), &titles, &sessions, ten_a_letter);
+            (arranged.is_short, width)
+        };
+        let (is_short, width) = share(3);
+        assert!(is_short && width > px(180.0), "{width}");
+        assert_eq!(share(2), (true, width));
     }
 
     #[test]
@@ -531,10 +694,15 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_is_called_its_label_else_its_current_panes_program() {
-        let records = HashMap::from([(PaneId::from_raw(2), pane_record(2, "shell"))]);
-        assert_eq!(title(&record(Some("build")), &records), "build");
-        assert_eq!(title(&record(None), &records), "shell");
-        assert_eq!(title(&record(None), &HashMap::new()), "");
+    fn a_tab_is_called_its_label_else_its_current_panes_title_else_its_program() {
+        let untitled = pane_record(2, "shell");
+        let titled = PaneRecord {
+            title: Some("cargo test".to_owned()),
+            ..untitled.clone()
+        };
+        assert_eq!(title(&record(Some("build")), Some(&titled)), "build");
+        assert_eq!(title(&record(None), Some(&titled)), "cargo test");
+        assert_eq!(title(&record(None), Some(&untitled)), "shell");
+        assert_eq!(title(&record(None), None), "");
     }
 }

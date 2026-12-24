@@ -52,7 +52,8 @@ _trim-cache limit="20":
     size() { if [ -d target ]; then du -sk target | awk '{print int($1 / 1048576)}'; else echo 0; fi; }
     for dir in target/debug/incremental target/debug; do
         before="$(size)"
-        if [ "$before" -lt "{{limit}}" ]; then break; fi
+        # Written this way round so a comparison that errors deletes nothing.
+        [ "$before" -ge "{{limit}}" ] || break
         rm -rf "$dir"
         echo "ok      _trim-cache: target/ was ${before} GB, removed $dir"
     done

@@ -10,6 +10,10 @@
 //! after it ends, so output is what says it is time to look: once [`SETTLE`] after it, and once
 //! more [`SETTLE_AGAIN`] later for a program that was slower to start. A quiet pane costs
 //! nothing.
+//!
+//! A program can be slower than that, a second and more on a busy machine, and one that prints
+//! nothing would never be seen. So while a shell has said that a command started, and is itself
+//! still in front, the looks go on, each after twice the wait of the one before.
 
 use std::time::{Duration, Instant};
 
@@ -71,6 +75,10 @@ pub(crate) struct Front {
     reported_folder: LastReport,
     look_at: Option<Instant>,
     look_again: bool,
+    /// The shell has said that a command started, and not yet that it ended.
+    command_started: bool,
+    /// How long to wait for a command's program the next time a look does not find it.
+    next_wait: Duration,
 }
 
 impl Front {
@@ -86,7 +94,14 @@ impl Front {
             reported_folder: LastReport::default(),
             look_at: None,
             look_again: false,
+            command_started: false,
+            next_wait: SETTLE_AGAIN,
         }
+    }
+
+    /// The shell has said that a command started or ended.
+    pub(crate) fn command(&mut self, started: bool) {
+        self.command_started = started;
     }
 
     /// Something in the pane printed what `terminal` has just been given.
@@ -106,7 +121,12 @@ impl Front {
             self.reported_folder = LastReport::new(terminal.cwd(), groups());
         }
         self.look_again = true;
-        self.look_at.get_or_insert(now + SETTLE);
+        self.next_wait = SETTLE_AGAIN;
+        // Never later than the second look would be, however long the wait had become.
+        self.look_at = Some(match self.look_at {
+            Some(at) => at.min(now + SETTLE_AGAIN),
+            None => now + SETTLE,
+        });
     }
 
     /// When to look next, if at all.
@@ -117,6 +137,7 @@ impl Front {
     /// The program has ended: what it was last seen as stays.
     pub(crate) fn ended(&mut self) {
         self.look_at = None;
+        self.command_started = false;
     }
 
     pub(crate) fn look(
@@ -126,7 +147,15 @@ impl Front {
         name: impl FnOnce(i32) -> Option<String>,
         folder: impl FnOnce(i32) -> Option<String>,
     ) -> Changes {
-        self.look_at = self.look_again.then(|| now + SETTLE_AGAIN);
+        let still_to_come =
+            self.command_started && groups.is_some_and(|groups| groups.front == groups.own);
+        self.look_at = if still_to_come {
+            let wait = self.next_wait;
+            self.next_wait = wait.saturating_mul(2);
+            Some(now + wait)
+        } else {
+            self.look_again.then(|| now + SETTLE_AGAIN)
+        };
         self.look_again = false;
         let Some(Groups { own, front }) = groups else {
             return Changes::default();
@@ -306,5 +335,48 @@ mod tests {
         assert_eq!(front.look_at(), Some(first + SETTLE_AGAIN));
         front.look(first + SETTLE_AGAIN, Some(SHELL), |_| None, |_| None);
         assert_eq!(front.look_at(), None);
+    }
+
+    /// What the looks after a typed command do, given as whether each finds the shell in front.
+    fn waits(front: &mut Front, start: Instant, shell_in_front: &[bool]) -> Vec<Option<Duration>> {
+        let mut now = start;
+        let mut waits = Vec::new();
+        for shell in shell_in_front {
+            let groups = if *shell { SHELL } else { JOB };
+            front.look(now, Some(groups), |_| None, |_| None);
+            waits.push(front.look_at().map(|at| at - now));
+            now = front.look_at().unwrap_or(now);
+        }
+        waits
+    }
+
+    #[test]
+    fn a_command_whose_program_is_slow_to_start_is_looked_for_until_it_is_in_front() {
+        let mut front = Front::new("/a".to_owned());
+        let start = Instant::now();
+        front.command(true);
+        front.output(start, &mut terminal(), || Some(SHELL));
+        let after = |times: u32| Some(SETTLE_AGAIN * times);
+        assert_eq!(
+            waits(&mut front, start + SETTLE, &[true, true, true, true, false]),
+            [after(1), after(2), after(4), after(8), None]
+        );
+    }
+
+    #[test]
+    fn output_ends_a_long_wait_and_a_command_that_ended_is_not_waited_for() {
+        let mut front = Front::new("/a".to_owned());
+        let mut terminal = terminal();
+        let start = Instant::now();
+        front.command(true);
+        front.output(start, &mut terminal, || Some(SHELL));
+        waits(&mut front, start, &[true; 6]);
+        front.command(false);
+        front.output(start, &mut terminal, || Some(SHELL));
+        assert_eq!(front.look_at(), Some(start + SETTLE_AGAIN));
+        assert_eq!(
+            waits(&mut front, start, &[true, true]),
+            [Some(SETTLE_AGAIN), None]
+        );
     }
 }

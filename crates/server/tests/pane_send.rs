@@ -39,6 +39,10 @@ use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 mod support;
 use support::{ScopedTempDir, run_bounded, scoped_socket_path};
 
+#[path = "support/resize.rs"]
+mod resize;
+use resize::declare_and_see_size;
+
 /// A working `PATH` is required (TASK-1.87) - every program this file
 /// starts is given explicitly (never the caller's own `$SHELL`/`HOME`).
 fn test_login() -> LoginShell {
@@ -278,48 +282,6 @@ fn tab_path_of(pane_path: &str) -> String {
         .rsplit_once('.')
         .expect("a pane path is always session:tab.pane");
     tab_path.to_string()
-}
-
-/// `tab.declare-size` - the same bounded call-and-read-reply shape every
-/// other method in this file uses, over the sdk's own typed helper.
-fn declare_size(
-    stream: &mut UnixStream,
-    connection: &mut Connection,
-    tab: &str,
-    columns: u16,
-    rows: u16,
-) -> Response {
-    let (id, bytes) = connection
-        .declare_size(Some(tab), columns, rows)
-        .expect("a valid call");
-    stream.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(Incoming::Reply {
-            id: reply_id,
-            response,
-        }) = connection.poll()
-        {
-            assert_eq!(reply_id, id, "the reply must carry the id this call minted");
-            return response;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for tab.declare-size's reply"
-        );
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let mut buf = [0_u8; 65536];
-        match stream.read(&mut buf) {
-            Ok(0) => panic!("server closed before replying"),
-            Ok(n) => connection.receive(&buf[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => panic!("read failed: {e}"),
-        }
-    }
 }
 
 /// Reads one `Incoming::StreamControl` for `wanted_stream`, decoded as a
@@ -726,16 +688,13 @@ fn pane_send_delivers_each_named_key_with_its_documented_bytes() {
     // after the screen's own height stopped being found at all, since
     // `hex_lines` only ever reads the *active* screen, never
     // scrollback. Comfortably more rows than this test could ever need.
-    let response = declare_size(
+    declare_and_see_size(
         &mut observer_stream,
         &mut observer_connection,
         &tab_path_of(&pane),
-        80,
-        1000,
-    );
-    assert!(
-        matches!(response, Response::Ok(_)),
-        "tab.declare-size: {response:?}"
+        attached.stream,
+        &mut held,
+        (80, 1000),
     );
     wait_for_exact_line(
         &mut observer_stream,

@@ -31,6 +31,10 @@ use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 mod support;
 use support::{ScopedTempDir, run_bounded, scoped_socket_path};
 
+#[path = "support/resize.rs"]
+mod resize;
+use resize::declare_and_see_size;
+
 /// This file's own connections' default read timeout (TASK-1.123) - see
 /// `connect_and_handshake`'s own doc for why 15s, not the 5s it replaces.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -547,6 +551,28 @@ fn apply_update(held: &mut steg_sdk::Screen, update: ScreenUpdate) {
     }
 }
 
+/// Reads until a declared size reaches this attachment. Not for the connection that declared it:
+/// that one's screen can change before its reply comes ([`declare_and_see_size`]).
+fn drain_until_size(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    wanted_stream: u32,
+    columns: u16,
+    rows: u16,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
+        let update = next_update(stream, connection, wanted_stream, Duration::from_secs(5));
+        if let ScreenUpdate::Full { screen, .. } = &update
+            && screen.size.columns() == columns
+            && screen.size.rows() == rows
+        {
+            return;
+        }
+    }
+}
+
 fn screen_text(screen: &steg_sdk::Screen) -> String {
     screen
         .rows
@@ -646,7 +672,7 @@ fn attach_reports_a_cursor_only_delta_when_only_the_blink_request_changed() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
-    // `stty -echo` so the two bare newlines sent below (gates for the
+    // `stty -echo` so the bare newlines sent below (gates for the
     // program's own `read`, never a sleep) never echo back and move the
     // cursor themselves - the only two things meant to change it are the
     // DECSCUSR and mode-12 escapes the program prints itself.
@@ -656,13 +682,16 @@ fn attach_reports_a_cursor_only_delta_when_only_the_blink_request_changed() {
         vec![
             "sh",
             "-c",
-            "stty -echo; printf blink-request-marker; read -r _; printf '\\033[2 q'; \
+            "stty -echo; read -r _; printf blink-request-marker; read -r _; printf '\\033[2 q'; \
              read -r _; printf '\\033[?12l'; exec sleep 100",
         ],
     );
 
+    // The first update a pane sends is always a `Full`. So the marker is printed only
+    // now: seeing it is seeing that first update, and what follows it is a `Delta`.
     let attached = attach(&mut stream, &mut connection, &pane);
     let mut held = attached.snapshot;
+    send_input(&mut stream, &connection, attached.stream, b"\n");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !screen_text(&held).contains("blink-request-marker") {
         assert!(
@@ -1239,28 +1268,15 @@ fn a_declared_size_reaches_the_pty_and_is_reported_on_every_attached_stream() {
     let attached_a = attach(&mut stream_a, &mut connection_a, &pane);
     let attached_b = attach(&mut stream_b, &mut connection_b, &pane);
 
-    fn drain_until_size(
-        stream: &mut UnixStream,
-        connection: &mut Connection,
-        wanted_stream: u32,
-        columns: u16,
-        rows: u16,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
-            let update = next_update(stream, connection, wanted_stream, Duration::from_secs(5));
-            if let ScreenUpdate::Full { screen, .. } = &update
-                && screen.size.columns() == columns
-                && screen.size.rows() == rows
-            {
-                return;
-            }
-        }
-    }
-
-    let response = declare_size(&mut stream_b, &mut connection_b, &tab, 100, 30);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    let mut held = attached_b.snapshot;
+    declare_and_see_size(
+        &mut stream_b,
+        &mut connection_b,
+        &tab,
+        attached_b.stream,
+        &mut held,
+        (100, 30),
+    );
 
     // Both streams must see the new size - the proof that "every
     // attachment is told", not only the declarer (client B, above). A
@@ -1268,7 +1284,6 @@ fn a_declared_size_reaches_the_pty_and_is_reported_on_every_attached_stream() {
     // the current size; `Delta` carries none - see `steg_sdk::screen`'s
     // own doc for why), never a bare field on a `Delta`.
     drain_until_size(&mut stream_a, &mut connection_a, attached_a.stream, 100, 30);
-    drain_until_size(&mut stream_b, &mut connection_b, attached_b.stream, 100, 30);
 
     // And the real pty: a plain command run at the shell's own prompt
     // reports the real dimensions through `stty size` ("<rows> <cols>")
@@ -1285,7 +1300,6 @@ fn a_declared_size_reaches_the_pty_and_is_reported_on_every_attached_stream() {
         b"stty size\n",
     );
 
-    let mut held = attached_b.snapshot;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !screen_text(&held).contains("30 100") {
         assert!(
@@ -1317,9 +1331,15 @@ fn a_declared_size_reaches_the_pty_and_is_reported_on_every_attached_stream() {
     // is unit-tested directly in `crate::pane::attach_tests`, where the
     // precondition can be constructed without depending on whether any
     // real resize ever produces it.
-    let response = declare_size(&mut stream_a, &mut connection_a, &tab, 100, 45);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-    drain_until_size(&mut stream_a, &mut connection_a, attached_a.stream, 100, 45);
+    let mut held_by_a = attached_a.snapshot;
+    declare_and_see_size(
+        &mut stream_a,
+        &mut connection_a,
+        &tab,
+        attached_a.stream,
+        &mut held_by_a,
+        (100, 45),
+    );
     drain_until_size(&mut stream_b, &mut connection_b, attached_b.stream, 100, 45);
 
     stop_server(&stop, handle);
@@ -1345,40 +1365,30 @@ fn detaching_releases_the_claim_and_the_survivor_returns_to_its_own_declared_siz
     let pane = new_pane_running(&mut stream_a, &mut connection_a, vec!["sh"]);
     let tab = tab_path_of(&pane);
 
-    let attached_a = attach(&mut stream_a, &mut connection_a, &pane);
-    let attached_b = attach(&mut stream_b, &mut connection_b, &pane);
+    let mut attached_a = attach(&mut stream_a, &mut connection_a, &pane);
+    let mut attached_b = attach(&mut stream_b, &mut connection_b, &pane);
 
     // B declares first (60x15), then A declares (100x30) - A is now
     // latest unconditionally (declaring is activity, decision-6), so the
     // tab's size is A's. Drained past both clients' own "I declared"
     // updates before detaching, so the detach's own effect below is not
     // confused with these.
-    let response = declare_size(&mut stream_b, &mut connection_b, &tab, 60, 15);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-    let response = declare_size(&mut stream_a, &mut connection_a, &tab, 100, 30);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-
-    fn drain_until_size(
-        stream: &mut UnixStream,
-        connection: &mut Connection,
-        wanted_stream: u32,
-        columns: u16,
-        rows: u16,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
-            let update = next_update(stream, connection, wanted_stream, Duration::from_secs(5));
-            if let ScreenUpdate::Full { screen, .. } = &update
-                && screen.size.columns() == columns
-                && screen.size.rows() == rows
-            {
-                return;
-            }
-        }
-    }
-
-    drain_until_size(&mut stream_a, &mut connection_a, attached_a.stream, 100, 30);
+    declare_and_see_size(
+        &mut stream_b,
+        &mut connection_b,
+        &tab,
+        attached_b.stream,
+        &mut attached_b.snapshot,
+        (60, 15),
+    );
+    declare_and_see_size(
+        &mut stream_a,
+        &mut connection_a,
+        &tab,
+        attached_a.stream,
+        &mut attached_a.snapshot,
+        (100, 30),
+    );
     drain_until_size(&mut stream_b, &mut connection_b, attached_b.stream, 100, 30);
 
     // A detaches: releases its claim. B is the only remaining viewer, so
@@ -1411,35 +1421,25 @@ fn a_dropped_connection_releases_its_claim_the_same_way() {
     let pane = new_pane_running(&mut stream_a, &mut connection_a, vec!["sh"]);
     let tab = tab_path_of(&pane);
 
-    let attached_a = attach(&mut stream_a, &mut connection_a, &pane);
-    let attached_b = attach(&mut stream_b, &mut connection_b, &pane);
+    let mut attached_a = attach(&mut stream_a, &mut connection_a, &pane);
+    let mut attached_b = attach(&mut stream_b, &mut connection_b, &pane);
 
-    let response = declare_size(&mut stream_b, &mut connection_b, &tab, 60, 15);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-    let response = declare_size(&mut stream_a, &mut connection_a, &tab, 100, 30);
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-
-    fn drain_until_size(
-        stream: &mut UnixStream,
-        connection: &mut Connection,
-        wanted_stream: u32,
-        columns: u16,
-        rows: u16,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(Instant::now() < deadline, "never saw size {columns}x{rows}");
-            let update = next_update(stream, connection, wanted_stream, Duration::from_secs(5));
-            if let ScreenUpdate::Full { screen, .. } = &update
-                && screen.size.columns() == columns
-                && screen.size.rows() == rows
-            {
-                return;
-            }
-        }
-    }
-
-    drain_until_size(&mut stream_a, &mut connection_a, attached_a.stream, 100, 30);
+    declare_and_see_size(
+        &mut stream_b,
+        &mut connection_b,
+        &tab,
+        attached_b.stream,
+        &mut attached_b.snapshot,
+        (60, 15),
+    );
+    declare_and_see_size(
+        &mut stream_a,
+        &mut connection_a,
+        &tab,
+        attached_a.stream,
+        &mut attached_a.snapshot,
+        (100, 30),
+    );
     drain_until_size(&mut stream_b, &mut connection_b, attached_b.stream, 100, 30);
 
     // A's connection is dropped hard, not detached politely - the socket

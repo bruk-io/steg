@@ -88,7 +88,7 @@ struct AttachedState {
     /// at paint time, so a frame's own join (`Scrollback::rows_to_draw`) never clones the
     /// rows it draws (item 7). `handle_client_event`'s `Update` arm calls `Scrollback::
     /// observe_screen` on every update; `on_scroll` moves the anchor; a key press or a
-    /// paste resets it (`Phase::send_typed`, `on_key_down`'s own paste branch). C3 (decided):
+    /// paste resets it (`Phase::send_typed`, `Phase::paste`). C3 (decided):
     /// this is the only place the anchor lives - nothing is added to the server.
     scrollback: Rc<RefCell<Scrollback>>,
     /// The fractional row this task's own wheel/trackpad accumulator (`accumulate_scroll_
@@ -178,6 +178,8 @@ struct Attachment {
     /// The tab last asked for by a click or a key, until the server's current tab is read
     /// after that request.
     asked_tab: Option<(CallTag, steg_sdk::TabId)>,
+    /// What is typed while something else is on its way to being shown.
+    hold: Option<Hold>,
     /// Streams of panes no longer shown, until the server confirms their detach. What still
     /// arrives on one is ignored.
     detaching: HashSet<u32>,
@@ -242,6 +244,62 @@ struct Attachment {
     drag: Option<Drag>,
 }
 
+/// What is typed between asking for something else to be shown and its being drawn, which is
+/// meant for that and not for the pane still on screen. While there is one nothing acts on a pane.
+///
+/// Every way a request can end must end this too, or the keyboard is dead: a commit
+/// ([`Phase::settle_hold`]), a refusal ([`Phase::handle_hold_reply`]), or a re-read that fails
+/// for good (`handle_cycle_reply`, `abandon_cycle`).
+struct Hold {
+    /// The request. A cycle that began before it knows nothing of what was asked.
+    tag: CallTag,
+    /// The tab asked for: `None` for a new one, until the server says which it is.
+    wanted: Option<steg_sdk::TabId>,
+    typed: Vec<Typed>,
+}
+
+/// One thing typed into a [`Hold`]. A key and a paste are kept as they came: which bytes they
+/// mean is for the modes of the pane that gets them.
+enum Typed {
+    Key(gpui::Keystroke),
+    Paste(String),
+    /// An input method's text, whose bytes are the same for every pane.
+    Committed(Vec<u8>),
+}
+
+impl Typed {
+    /// What this means to the program in the pane `model` is of.
+    fn into_bytes(self, model: &Model) -> Vec<u8> {
+        match self {
+            Self::Key(keystroke) => key_bytes_for_model(
+                model,
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+            )
+            .unwrap_or_default(),
+            Self::Paste(text) => pasted_bytes(&text, model.bracketed_paste()),
+            Self::Committed(bytes) => bytes,
+        }
+    }
+}
+
+/// Where what is typed now will go.
+#[derive(Clone, Copy)]
+struct TypingTarget {
+    tab: Option<steg_sdk::TabId>,
+    hold: Option<CallTag>,
+}
+
+impl TypingTarget {
+    /// Whether text half composed for `self` is still meant for `later`. A new tab has no id at
+    /// first, and is then known by its request.
+    fn is_still(self, later: Self) -> bool {
+        self.tab.is_some() && self.tab == later.tab
+            || self.hold.is_some() && self.hold == later.hold
+    }
+}
+
 /// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
 /// 11, review round 2): one retry already covers the case the orchestrator's own finding
 /// named directly - the fetched record stale by exactly one further change; a second
@@ -304,6 +362,8 @@ enum Reconciliation {
     },
     /// `tab.list` sent, to read `current` and the rest of the tabs.
     AwaitingTabs {
+        /// The `session.show` that read `current`.
+        began: CallTag,
         tag: CallTag,
         current: steg_sdk::TabId,
     },
@@ -319,6 +379,8 @@ enum Reconciliation {
     /// with it - see `handle_pane_attach_reply`'s own doc on the all-or-nothing rule this
     /// exists to enforce.
     AwaitingAttaches {
+        /// The `session.show` that said `fresh` is current.
+        began: CallTag,
         /// The `tab.list` that fetched `fresh`: a request with a later tag is one the server
         /// had not seen when it answered.
         show_tag: CallTag,
@@ -329,6 +391,17 @@ enum Reconciliation {
         attached: Vec<steg_sdk::PaneId>,
         any_refused: bool,
     },
+}
+
+impl Reconciliation {
+    /// The first request of the cycle under way.
+    fn began(&self) -> Option<CallTag> {
+        match self {
+            Self::Idle => None,
+            Self::AwaitingSession { tag } => Some(*tag),
+            Self::AwaitingTabs { began, .. } | Self::AwaitingAttaches { began, .. } => Some(*began),
+        }
+    }
 }
 
 /// What a mouse button going down did: whether it landed in a live pane, which takes it, and
@@ -413,6 +486,9 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
         };
+        if attachment.hold.is_some() {
+            return Pressed::default();
+        }
         let content = attachment.content.get();
         // No other button does anything while a border is held.
         if attachment.drag.is_some_and(|drag| drag.is_held) {
@@ -523,6 +599,9 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return None;
         };
+        if attachment.hold.is_some() {
+            return None;
+        }
         // In every pane, as a gesture that starts over one can reach another, which may still
         // hold part of a line from an earlier gesture.
         if matches!(event.touch_phase, TouchPhase::Started) {
@@ -616,6 +695,7 @@ impl Phase {
         let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
         let tag = send_call(attachment, "tab.focus", params);
         attachment.asked_tab = Some((tag, tab));
+        start_hold(attachment, tag, Some(tab));
     }
 
     /// Asks for a new tab running the login shell. The server makes it current, and the window
@@ -629,6 +709,7 @@ impl Phase {
         if attachment.watching {
             attachment.undrawn_pane = Some(tag);
         }
+        start_hold(attachment, tag, None);
     }
 
     /// Asks for `tab` to be closed, never by force: the server refuses while a program is
@@ -667,6 +748,20 @@ impl Phase {
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
     /// with no pane to send them to, so the caller keeps it from the input method.
     fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        if let Some(hold) = self.hold_mut() {
+            // The modes change which bytes a key means, never whether it means any.
+            let means_bytes = keys::key_to_bytes(
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+                false,
+            )
+            .is_some();
+            if means_bytes {
+                hold.typed.push(Typed::Key(keystroke.clone()));
+            }
+            return means_bytes;
+        }
         let bytes = if let Some(state) = self.current_pane() {
             key_bytes_for_model(
                 &state.model.borrow(),
@@ -718,6 +813,9 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
+        if attachment.hold.is_some() {
+            return false;
+        }
         match action {
             PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_pane.is_some() => false,
             PaneAction::Split(direction) => {
@@ -750,6 +848,10 @@ impl Phase {
     /// disarm` is what actually guarantees nothing reaches the wire either way; this is
     /// for clarity, not load-bearing on its own.
     fn send_typed(&mut self, bytes: Vec<u8>) {
+        if let Some(hold) = self.hold_mut() {
+            hold.typed.push(Typed::Committed(bytes));
+            return;
+        }
         if let Some((state, writer)) = self.current_pane_and_writer_mut()
             && state.ended.is_none()
         {
@@ -761,6 +863,76 @@ impl Phase {
             writer.send_input(state.stream, bytes);
         }
     }
+
+    /// Pastes `text` into the current pane, which first returns to the live screen (R3). A pane
+    /// whose program has ended takes nothing.
+    fn paste(&mut self, text: Option<&str>) {
+        if let Some(hold) = self.hold_mut() {
+            hold.typed
+                .extend(text.map(|text| Typed::Paste(text.to_owned())));
+            return;
+        }
+        if let Some((state, writer)) = self.current_pane_and_writer_mut()
+            && state.ended.is_none()
+        {
+            state.scrollback.borrow_mut().reset();
+            send_pasted_text_for_model(writer, state.stream, &state.model.borrow(), text);
+        }
+    }
+
+    /// The text Cmd-C copies, if any. The selection may be in a pane that has ended.
+    fn text_to_copy(&self) -> Option<String> {
+        if let Self::Attached(attachment) = self
+            && attachment.hold.is_some()
+        {
+            return None;
+        }
+        self.current_pane().and_then(text_to_copy)
+    }
+
+    fn hold_mut(&mut self) -> Option<&mut Hold> {
+        match self {
+            Self::Attached(attachment) => attachment.hold.as_mut(),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    fn typing_target(&self) -> TypingTarget {
+        match self {
+            Self::Attached(attachment) => TypingTarget {
+                tab: attachment
+                    .hold
+                    .as_ref()
+                    .map_or(Some(attachment.tab_id), |hold| hold.wanted),
+                hold: attachment.hold.as_ref().map(|hold| hold.tag),
+            },
+            Self::Connecting | Self::Disconnected(_) => TypingTarget {
+                tab: None,
+                hold: None,
+            },
+        }
+    }
+}
+
+/// Holds what is typed from here on for what the request `tag` asked for, in place of any earlier
+/// hold. A button or a border still held is let go. With no events no re-read would follow, and
+/// so nothing would end a hold: none is started.
+fn start_hold(attachment: &mut Attachment, tag: CallTag, wanted: Option<steg_sdk::TabId>) {
+    if !attachment.watching {
+        return;
+    }
+    for (stream, bytes) in force_release_every_pane(&mut attachment.panes) {
+        attachment.writer.send_input(stream, bytes);
+    }
+    if let Some(drag) = attachment.drag.as_mut().filter(|drag| drag.is_held) {
+        drag.is_held = false;
+        drive_drag(attachment);
+    }
+    attachment.hold = Some(Hold {
+        tag,
+        wanted,
+        typed: Vec::new(),
+    });
 }
 
 /// The layout the panes are drawn in: the server's, with a border being dragged where the
@@ -1800,6 +1972,7 @@ impl AppWindow {
             pane_lists: HashMap::new(),
             pane_list_queue: VecDeque::new(),
             asked_tab: None,
+            hold: None,
             detaching: HashSet::new(),
             content: Cell::new(content),
             reconciliation: Reconciliation::Idle,
@@ -1832,13 +2005,17 @@ impl AppWindow {
     /// has no entry for is reported and otherwise discarded (never a panic, never routed
     /// to another pane, never ending the connection for every other pane too).
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
-        let shown = self.phase.shown_tab();
-        let stop = self.apply_client_event(event, cx);
-        // Text being composed was meant for a pane that is no longer shown.
-        if self.phase.shown_tab() != shown {
+        self.minding_composition(|this| this.apply_client_event(event, cx))
+    }
+
+    /// Does `act`, and drops text being composed if what is typed now goes somewhere else.
+    fn minding_composition<T>(&mut self, act: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.phase.typing_target();
+        let done = act(self);
+        if !before.is_still(self.phase.typing_target()) {
             self.ime.unmark();
         }
-        stop
+        done
     }
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
@@ -1897,6 +2074,7 @@ impl AppWindow {
                 } else if let Phase::Attached(attachment) = &mut self.phase {
                     // Nothing more will be heard of what takes a closed pane's place.
                     attachment.session_ended = true;
+                    attachment.hold = None;
                 }
                 cx.notify();
                 true
@@ -1952,14 +2130,6 @@ impl AppWindow {
 /// Following the server's tree: here, like input, so a test drives it without a window. Each
 /// method that can change what is drawn returns whether to repaint.
 impl Phase {
-    /// The tab the window shows.
-    fn shown_tab(&self) -> Option<steg_sdk::TabId> {
-        match self {
-            Self::Attached(attachment) => Some(attachment.tab_id),
-            Self::Connecting | Self::Disconnected(_) => None,
-        }
-    }
-
     /// A pane's program has ended: it stays drawn, ended, and takes no more input.
     fn handle_ended(&mut self, stream: u32, reason: steg_sdk::EndReason) {
         let Self::Attached(attachment) = self else {
@@ -2113,6 +2283,7 @@ impl Phase {
         tag: CallTag,
         result: Result<Value, steg_sdk::ApiError>,
     ) -> bool {
+        self.handle_hold_reply(tag, &result);
         if let Self::Attached(attachment) = self
             && attachment.undrawn_pane == Some(tag)
             && result.is_err()
@@ -2139,6 +2310,64 @@ impl Phase {
         self.handle_cycle_reply(tag, result) || focus_answered
     }
 
+    /// The server's answer to the request a hold is for. A refusal ends the hold, and so does an
+    /// answer that does not say which tab was made. Otherwise a re-read ends it: the event that
+    /// brings one is sent before the answer, but a hold must not depend on that.
+    fn handle_hold_reply(&mut self, tag: CallTag, result: &Result<Value, steg_sdk::ApiError>) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let Some(hold) = attachment.hold.as_mut().filter(|hold| hold.tag == tag) else {
+            return;
+        };
+        let wanted = result.as_ref().ok().and_then(|value| {
+            hold.wanted
+                .or_else(|| serde_json::from_value(value.get("id")?.clone()).ok())
+        });
+        if wanted.is_none() {
+            attachment.hold = None;
+            return;
+        }
+        hold.wanted = wanted;
+        let is_read_after = attachment.reconciliation.began() > Some(tag);
+        if !is_read_after
+            && on_qualifying_event(
+                &attachment.reconciliation,
+                &mut attachment.reconciliation_pending,
+            )
+        {
+            self.begin_reconciliation_cycle();
+        }
+    }
+
+    /// Ends the hold once a cycle that `began` after its request has committed: what was typed
+    /// goes, in order, to the tab asked for if that is the one now shown, and otherwise nowhere.
+    /// It is sent as one: the writer's queue is short, and a full one reads as a lost connection.
+    fn settle_hold(&mut self, began: CallTag) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let Some(hold) = attachment.hold.take_if(|hold| hold.tag < began) else {
+            return;
+        };
+        if hold.wanted != Some(attachment.tab_id) {
+            return;
+        }
+        let Some(state) = self.current_pane() else {
+            return;
+        };
+        let bytes: Vec<u8> = {
+            let model = state.model.borrow();
+            hold.typed
+                .into_iter()
+                .flat_map(|typed| typed.into_bytes(&model))
+                .collect()
+        };
+        if !bytes.is_empty() {
+            self.send_typed(bytes);
+        }
+    }
+
     /// Starts a reconciliation cycle: `session.show` for the current tab, then `tab.list`,
     /// then a `pane.attach` for each pane not held yet. Nothing drawn changes until all of
     /// them have answered. Only called while no cycle is in flight.
@@ -2163,9 +2392,10 @@ impl Phase {
         let current = match attachment.reconciliation {
             Reconciliation::AwaitingSession { tag: awaiting } if awaiting == tag => None,
             Reconciliation::AwaitingTabs {
+                began,
                 tag: awaiting,
                 current,
-            } if awaiting == tag => Some(current),
+            } if awaiting == tag => Some((began, current)),
             Reconciliation::Idle
             | Reconciliation::AwaitingSession { .. }
             | Reconciliation::AwaitingTabs { .. }
@@ -2173,14 +2403,18 @@ impl Phase {
         };
         let value = match result {
             Ok(value) => value,
-            Err(error) => {
+            // The session shown has gone.
+            Err(error) if error.code == steg_sdk::ErrorCode::NoSuchTarget => {
                 attachment.reconciliation = Reconciliation::Idle;
-                let repaint = error.code == steg_sdk::ErrorCode::NoSuchTarget && {
-                    attachment.session_ended = true;
-                    mark_ended_panes_closed(&mut attachment.panes)
-                };
+                attachment.session_ended = true;
+                attachment.hold = None;
+                let repaint = mark_ended_panes_closed(&mut attachment.panes);
                 self.maybe_start_pending_cycle();
                 return repaint;
+            }
+            Err(_) => {
+                self.abandon_cycle(current.map_or(tag, |(began, _)| began));
+                return false;
             }
         };
         match current {
@@ -2189,24 +2423,25 @@ impl Phase {
                 if attachment.asked_tab.is_some_and(|(asked, _)| asked < tag) {
                     attachment.asked_tab = None;
                 }
-                self.handle_session_reply(value);
+                self.handle_session_reply(tag, value);
                 false
             }
-            Some(current) => self.handle_tabs_reply(tag, current, value),
+            Some((began, current)) => self.handle_tabs_reply(began, tag, current, value),
         }
     }
 
-    fn handle_session_reply(&mut self, value: Value) {
+    fn handle_session_reply(&mut self, began: CallTag, value: Value) {
         let Self::Attached(attachment) = self else {
             return;
         };
         let Ok(session) = serde_json::from_value::<steg_sdk::SessionRecord>(value) else {
-            self.abandon_cycle();
+            self.abandon_cycle(began);
             return;
         };
         let params = session_params(attachment);
         let tag = send_call(attachment, "tab.list", params);
         attachment.reconciliation = Reconciliation::AwaitingTabs {
+            began,
             tag,
             current: session.current_tab,
         };
@@ -2214,7 +2449,13 @@ impl Phase {
 
     /// Sends a `pane.attach` for each pane of the current tab that is not held, or commits at
     /// once when all of them are.
-    fn handle_tabs_reply(&mut self, tag: CallTag, current: steg_sdk::TabId, value: Value) -> bool {
+    fn handle_tabs_reply(
+        &mut self,
+        began: CallTag,
+        tag: CallTag,
+        current: steg_sdk::TabId,
+        value: Value,
+    ) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
         };
@@ -2225,7 +2466,7 @@ impl Phase {
                 Some((tabs, fresh))
             });
         let Some((tabs, fresh)) = found else {
-            self.abandon_cycle();
+            self.abandon_cycle(began);
             return false;
         };
         let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh.layout.leaves());
@@ -2233,6 +2474,7 @@ impl Phase {
             attachment.reconciliation = Reconciliation::Idle;
             attachment.consecutive_uncommitted_cycles = 0;
             let repaint = self.commit_reconciliation(tabs, fresh, tag);
+            self.settle_hold(began);
             self.maybe_start_pending_cycle();
             return repaint;
         }
@@ -2246,6 +2488,7 @@ impl Phase {
             outstanding.insert(attach_tag, (pane_id, pane_target));
         }
         attachment.reconciliation = Reconciliation::AwaitingAttaches {
+            began,
             show_tag: tag,
             tabs,
             fresh: Box::new(fresh),
@@ -2257,8 +2500,9 @@ impl Phase {
     }
 
     /// Ends a cycle that committed nothing: what it read was stale or unreadable, so it
-    /// fetches again at once, a bounded number of times.
-    fn abandon_cycle(&mut self) {
+    /// fetches again at once, a bounded number of times. A hold for a request made since the cycle
+    /// `began` stands: the request's own re-read is still to come.
+    fn abandon_cycle(&mut self, began: CallTag) {
         let Self::Attached(attachment) = self else {
             return;
         };
@@ -2268,6 +2512,7 @@ impl Phase {
         if should_retry_immediately(attachment.consecutive_uncommitted_cycles) {
             self.begin_reconciliation_cycle();
         } else {
+            attachment.hold.take_if(|hold| hold.tag < began);
             self.maybe_start_pending_cycle();
         }
     }
@@ -2412,6 +2657,7 @@ impl Phase {
             return false;
         }
         let Reconciliation::AwaitingAttaches {
+            began,
             show_tag,
             tabs,
             fresh,
@@ -2429,11 +2675,12 @@ impl Phase {
             if fresh.id != attachment.tab_id {
                 drop_panes(attachment, &attached);
             }
-            self.abandon_cycle();
+            self.abandon_cycle(began);
             false
         } else {
             attachment.consecutive_uncommitted_cycles = 0;
             let repaint = self.commit_reconciliation(tabs, *fresh, show_tag);
+            self.settle_hold(began);
             self.maybe_start_pending_cycle();
             repaint
         }
@@ -2740,40 +2987,25 @@ impl AppWindow {
                 Action::Copy => {
                     // The view and the selection stay as they are, and an ended pane's text can
                     // still be copied.
-                    if let Some(text) = self.phase.current_pane().and_then(text_to_copy) {
+                    if let Some(text) = self.phase.text_to_copy() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
                 Action::Paste => {
-                    // The one line that reads the real clipboard - `send_pasted_text` is the
-                    // rest, and is what review's own second round asked be testable without one
-                    // (its own module-level doc). Consumed either way once recognised as the
-                    // gesture, even when the clipboard holds nothing - never falls through to
-                    // `key_to_bytes` (which would return `None` for it regardless, `keys.rs`'s
-                    // own `modifiers.platform` check) or to the IME path.
-                    // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
-                    // `Writer::disarm` already makes the send itself a no-op; there is simply
-                    // nothing left to paste into.
-                    if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
-                        && state.ended.is_none()
-                    {
-                        // R3: "... or pasting returns the view to the live screen first" -
-                        // `send_pasted_text` goes straight to `Writer::send_input`, never through
-                        // `send_typed`, so this needs its own call (`send_typed`'s own doc on the
-                        // other one).
-                        state.scrollback.borrow_mut().reset();
-                        let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-                        send_pasted_text_for_model(
-                            writer,
-                            state.stream,
-                            &state.model.borrow(),
-                            clipboard_text.as_deref(),
-                        );
-                    }
+                    // Consumed even when the clipboard holds nothing.
+                    let text = cx.read_from_clipboard().and_then(|item| item.text());
+                    self.phase.paste(text.as_deref());
                 }
-                Action::Tab(action) => self.phase.act_on_tabs(action, event.is_held),
+                // Either lets go of a border being dragged, which is drawn.
+                Action::Tab(action) => {
+                    self.minding_composition(|this| this.phase.act_on_tabs(action, event.is_held));
+                    cx.notify();
+                }
                 Action::NewTab if event.is_held => {}
-                Action::NewTab => self.phase.new_tab(),
+                Action::NewTab => {
+                    self.minding_composition(|this| this.phase.new_tab());
+                    cx.notify();
+                }
                 Action::Pane(action) => {
                     if self.phase.act(action, event.is_held) {
                         cx.notify();
@@ -3651,11 +3883,19 @@ fn send_pasted_text(
     clipboard_text: Option<&str>,
     bracketed_paste: bool,
 ) {
-    let Some(text) = clipboard_text.filter(|text| !text.is_empty()) else {
-        return;
-    };
+    let bytes = pasted_bytes(clipboard_text.unwrap_or_default(), bracketed_paste);
+    if !bytes.is_empty() {
+        writer.send_input(stream, bytes);
+    }
+}
+
+/// The bytes a paste of `text` sends: none, and no markers either, for an empty one.
+fn pasted_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec::new();
+    }
     let text = wrap_bracketed_paste(text, bracketed_paste);
-    writer.send_input(stream, ime::normalize_line_endings(&text).into_bytes());
+    ime::normalize_line_endings(&text).into_bytes()
 }
 
 impl EntityInputHandler for AppWindow {
@@ -4009,11 +4249,11 @@ impl Render for AppWindow {
                     |pane, status| motion.ring(pane, status),
                     |click| {
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                            match click {
+                            this.minding_composition(|this| match click {
                                 tabs::Click::Show(tab) => this.phase.focus_tab(tab),
                                 tabs::Click::Close(tab) => this.phase.close_tab(tab),
                                 tabs::Click::New => this.phase.new_tab(),
-                            }
+                            });
                             cx.notify();
                         })
                     },
@@ -7686,6 +7926,7 @@ mod attachment_tests {
             pane_lists: HashMap::new(),
             pane_list_queue: VecDeque::new(),
             asked_tab: None,
+            hold: None,
             detaching: HashSet::new(),
             content: Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -8784,7 +9025,7 @@ mod attachment_tests {
         server.list(&mut phase, &[first, second, third]);
         phase.act_on_tabs(TabAction::Next, false);
         phase.act_on_tabs(TabAction::Next, false);
-        phase.type_key(&key("a"));
+        mark(&mut phase);
         let (calls, _) = server.calls_until_typed();
         let asked: Vec<_> = calls
             .into_iter()
@@ -8884,7 +9125,7 @@ mod attachment_tests {
         phase.act_on_tabs(TabAction::At(2), false);
         phase.act_on_tabs(TabAction::At(0), false);
         phase.act_on_tabs(TabAction::Next, false);
-        phase.type_key(&key("a"));
+        mark(&mut phase);
         let (calls, _) = server.calls_until_typed();
         let asked: Vec<_> = calls
             .into_iter()
@@ -8910,7 +9151,7 @@ mod attachment_tests {
         phase.new_tab();
         phase.act(PaneAction::Close, false);
         phase.act(PaneAction::Split(Direction::Right), false);
-        phase.type_key(&key("a"));
+        mark(&mut phase);
         let (calls, _) = server.calls_until_typed();
         let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
         assert_eq!(methods, ["tab.new"]);
@@ -8935,6 +9176,397 @@ mod attachment_tests {
         assert_eq!(shown(&phase), (1, side_by_side()));
         phase.type_key(&key("a"));
         assert_eq!(server.next(), typed(7, b"a"));
+    }
+
+    /// A stalled server and a key repeating: more than the writer's queue and the socket hold
+    /// between them, which would read as a lost connection if each key were sent by itself.
+    #[test]
+    fn a_long_hold_reaches_its_tab_whole() {
+        let (mut phase, mut server) = two_tabs();
+        phase.focus_tab(TabId::from_raw(1));
+        for _ in 0..3000 {
+            phase.type_key(&key("a"));
+        }
+        phase.paste(Some("b"));
+        phase.type_key(&key("c"));
+        phase.handle_tree_event(&tab_focused(1));
+        while server.next() != show_session() {}
+        server.show(&mut phase, side_by_side(), 1);
+        let whole = "a".repeat(3000) + "bc";
+        assert_eq!(reached(&mut phase, &mut server), [(7, whole)]);
+    }
+
+    /// The re-read queued behind it is the one that knows of the request.
+    #[test]
+    fn a_re_read_begun_before_the_request_does_not_discard_what_was_held_by_failing() {
+        for failing in ["session.show", "tab.list", "pane.attach"] {
+            let (mut phase, mut server) = two_tabs();
+            attachment_of(&mut phase).consecutive_uncommitted_cycles = 2;
+            phase.handle_tree_event(&tab_focused(2));
+            while server.next() != show_session() {}
+            if failing != "session.show" {
+                server.fetch(&mut phase, 2);
+            }
+            if failing == "pane.attach" {
+                server.list(&mut phase, &both_tabs(second_tab()));
+                answer_next(&mut server, &mut phase, failing, refused());
+            }
+            phase.focus_tab(TabId::from_raw(1));
+            phase.type_key(&key("a"));
+            phase.handle_tree_event(&tab_focused(1));
+            answer_next(&mut server, &mut phase, failing, refused());
+            while server.next() != show_session() {}
+            server.show(&mut phase, side_by_side(), 1);
+            assert_eq!(reached(&mut phase, &mut server), [(7, "a".to_owned())]);
+        }
+    }
+
+    /// Something typed that no hold takes, so that a test can read everything sent before it.
+    fn mark(phase: &mut Phase) {
+        let attachment = attachment_of(phase);
+        let stream = attachment.panes[&attachment.current_pane].stream;
+        attachment.writer.send_input(stream, b"mark".to_vec());
+    }
+
+    /// Everything typed so far that reached a pane, and that pane's stream.
+    fn reached(phase: &mut Phase, server: &mut FakeServer) -> Vec<(u32, String)> {
+        mark(phase);
+        let mut all = Vec::new();
+        loop {
+            if let Sent::Typed { stream, bytes } = server.next() {
+                if bytes == b"mark" {
+                    return all;
+                }
+                all.push((stream, String::from_utf8(bytes).expect("text")));
+            }
+        }
+    }
+
+    fn tab_focused(tab: u64) -> TreeEvent {
+        TreeEvent::TabFocused {
+            session: SessionId::from_raw(1),
+            tab: TabId::from_raw(tab),
+            pane: pane(1),
+        }
+    }
+
+    /// Two tabs, the first shown.
+    fn two_tabs() -> (Phase, FakeServer) {
+        let (mut phase, server) = attached(side_by_side(), 1);
+        attachment_of(&mut phase).tabs = both_tabs(second_tab()).to_vec();
+        (phase, server)
+    }
+
+    /// Something that asks for tab 2, the call it sends, and what the server answers.
+    type Ask = (fn(&mut Phase), &'static str, Value);
+
+    /// By a click, by a key, and as a new tab.
+    fn ways_to_ask() -> [Ask; 3] {
+        [
+            (
+                |phase| phase.focus_tab(TabId::from_raw(2)),
+                "tab.focus",
+                Value::Null,
+            ),
+            (
+                |phase| phase.act_on_tabs(TabAction::At(1), false),
+                "tab.focus",
+                Value::Null,
+            ),
+            (
+                Phase::new_tab,
+                "tab.new",
+                json!({ "id": TabId::from_raw(2) }),
+            ),
+        ]
+    }
+
+    /// Answers the oldest call to `method`, reading up to it if need be.
+    fn answer_next(server: &mut FakeServer, phase: &mut Phase, method: &str, response: Response) {
+        while !server.unanswered.iter().any(|(_, sent)| sent == method) {
+            server.next();
+        }
+        server.answer(phase, method, response);
+    }
+
+    #[test]
+    fn what_is_typed_right_after_asking_for_a_tab_reaches_it_in_order() {
+        for (ask, method, answer) in ways_to_ask() {
+            let (mut phase, mut server) = two_tabs();
+            ask(&mut phase);
+            assert!(phase.type_key(&key("a")));
+            phase.paste(Some("b"));
+            phase.send_typed("é".into());
+            assert!(!phase.type_key(&key("cmd-k")), "it means no bytes");
+            phase.handle_tree_event(&tab_focused(2));
+            answer_next(&mut server, &mut phase, method, Response::Ok(answer));
+            phase.type_key(&key("enter"));
+            assert_eq!(reached(&mut phase, &mut server), [], "nothing yet");
+            assert_eq!(shown(&phase).0, 1);
+
+            server.fetch(&mut phase, 2);
+            server.list(&mut phase, &both_tabs(second_tab()));
+            server.attach_next(&mut phase, 3);
+            // The new pane's own modes say what a paste is, not the old one's.
+            let state = attachment_of(&mut phase)
+                .panes
+                .get_mut(&pane(3))
+                .expect("pane 3");
+            let mut pasting = screen(0, vec![line(0)], None);
+            pasting.bracketed_paste = true;
+            apply_update(
+                state,
+                ScreenUpdate::Full {
+                    screen: pasting,
+                    seq: 1,
+                },
+            );
+            server.attach_next(&mut phase, 4);
+            phase.type_key(&key("c"));
+            let expected = ["a\x1b[200~b\x1b[201~é\r", "c"];
+            assert_eq!(
+                reached(&mut phase, &mut server),
+                expected.map(|text| (9, text.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_typed_after_asking_for_the_shown_tab_reaches_it() {
+        let (mut phase, mut server) = two_tabs();
+        phase.focus_tab(TabId::from_raw(1));
+        phase.type_key(&key("a"));
+        phase.handle_tree_event(&tab_focused(1));
+        assert_eq!(reached(&mut phase, &mut server), []);
+        server.show(&mut phase, side_by_side(), 1);
+        assert_eq!(reached(&mut phase, &mut server), [(7, "a".to_owned())]);
+    }
+
+    /// The keyboard is not dead, and none of what was held turns up.
+    fn assert_the_next_key_reaches_the_old_pane(phase: &mut Phase, server: &mut FakeServer) {
+        assert_eq!(shown(phase).0, 1);
+        phase.type_key(&key("z"));
+        assert_eq!(reached(phase, server), [(7, "z".to_owned())]);
+    }
+
+    #[test]
+    fn a_refused_request_discards_what_was_held() {
+        for (ask, method, _) in ways_to_ask() {
+            let (mut phase, mut server) = two_tabs();
+            ask(&mut phase);
+            phase.type_key(&key("a"));
+            answer_next(&mut server, &mut phase, method, refused());
+            assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+        }
+    }
+
+    #[test]
+    fn a_new_tab_the_server_does_not_name_discards_what_was_held() {
+        let (mut phase, mut server) = two_tabs();
+        phase.new_tab();
+        phase.type_key(&key("a"));
+        answer_next(&mut server, &mut phase, "tab.new", done());
+        assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+    }
+
+    /// Either of a re-read's two calls refused, and the panes of the tab asked for refused.
+    #[test]
+    fn a_re_read_that_goes_on_failing_discards_what_was_held() {
+        for refused_call in ["session.show", "tab.list", "pane.attach"] {
+            let (mut phase, mut server) = two_tabs();
+            phase.focus_tab(TabId::from_raw(2));
+            phase.type_key(&key("a"));
+            phase.handle_tree_event(&tab_focused(2));
+            for attempt in 1..=3 {
+                assert!(phase.hold_mut().is_some(), "{refused_call} {attempt}");
+                while server.next() != show_session() {}
+                if refused_call != "session.show" {
+                    server.fetch(&mut phase, 2);
+                }
+                if refused_call == "pane.attach" {
+                    server.list(&mut phase, &both_tabs(second_tab()));
+                    answer_next(&mut server, &mut phase, refused_call, refused());
+                }
+                answer_next(&mut server, &mut phase, refused_call, refused());
+            }
+            assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+        }
+    }
+
+    #[test]
+    fn a_re_read_that_finds_the_session_gone_discards_what_was_held() {
+        for gone_at in ["session.show", "tab.list"] {
+            let (mut phase, mut server) = two_tabs();
+            phase.focus_tab(TabId::from_raw(2));
+            phase.type_key(&key("a"));
+            phase.handle_tree_event(&tab_focused(2));
+            while server.next() != show_session() {}
+            if gone_at == "tab.list" {
+                server.fetch(&mut phase, 2);
+            }
+            let gone = ApiError::new(ErrorCode::NoSuchTarget, "gone");
+            server.answer(&mut phase, gone_at, Response::Error(gone));
+            assert!(attachment_of(&mut phase).session_ended);
+            assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+        }
+    }
+
+    #[test]
+    fn a_re_read_that_finds_another_tab_shown_discards_what_was_held() {
+        let (mut phase, mut server) = two_tabs();
+        phase.focus_tab(TabId::from_raw(2));
+        phase.type_key(&key("a"));
+        phase.handle_tree_event(&tab_focused(1));
+        while server.next() != show_session() {}
+        server.fetch(&mut phase, 1);
+        server.list(&mut phase, &both_tabs(second_tab()));
+        assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+    }
+
+    /// It read which tab is current before the request, even though it asked for the tabs after.
+    #[test]
+    fn a_re_read_begun_before_the_request_does_not_end_the_hold() {
+        let (mut phase, mut server) = two_tabs();
+        phase.handle_tree_event(&tab_focused(1));
+        assert_eq!(server.next(), show_session());
+        phase.focus_tab(TabId::from_raw(2));
+        phase.type_key(&key("a"));
+        phase.handle_tree_event(&tab_focused(2));
+        assert_eq!(reached(&mut phase, &mut server), []);
+        server.fetch(&mut phase, 1);
+        server.list(&mut phase, &both_tabs(second_tab()));
+        phase.type_key(&key("b"));
+        while server.next() != show_session() {}
+        assert_eq!(reached(&mut phase, &mut server), []);
+        server.fetch(&mut phase, 2);
+        server.list(&mut phase, &both_tabs(second_tab()));
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        assert_eq!(reached(&mut phase, &mut server), [(9, "ab".to_owned())]);
+    }
+
+    /// The answer alone brings the re-read that ends the hold.
+    #[test]
+    fn a_hold_ends_even_if_no_event_follows_the_request() {
+        let (mut phase, mut server) = two_tabs();
+        phase.focus_tab(TabId::from_raw(1));
+        phase.type_key(&key("a"));
+        answer_next(&mut server, &mut phase, "tab.focus", done());
+        assert_eq!(server.next(), show_session());
+        server.show(&mut phase, side_by_side(), 1);
+        assert_eq!(reached(&mut phase, &mut server), [(7, "a".to_owned())]);
+    }
+
+    #[test]
+    fn asking_again_starts_an_empty_hold() {
+        let (mut phase, mut server) = two_tabs();
+        phase.new_tab();
+        phase.type_key(&key("a"));
+        phase.act_on_tabs(TabAction::At(0), false);
+        phase.type_key(&key("b"));
+        phase.handle_tree_event(&tab_focused(1));
+        answer_next(&mut server, &mut phase, "tab.new", refused());
+        while server.next() != show_session() {}
+        server.show(&mut phase, side_by_side(), 1);
+        assert_eq!(reached(&mut phase, &mut server), [(7, "b".to_owned())]);
+    }
+
+    #[test]
+    fn a_window_that_hears_no_events_holds_nothing_for_a_tab() {
+        for (ask, ..) in ways_to_ask() {
+            let (mut phase, mut server) = two_tabs();
+            attachment_of(&mut phase).watching = false;
+            ask(&mut phase);
+            assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+        }
+    }
+
+    #[test]
+    fn nothing_acts_on_a_pane_while_a_tab_is_on_its_way() {
+        let (mut phase, mut server) = two_panes_with_history([None, None]);
+        let whole_row = MouseDownEvent {
+            click_count: 3,
+            ..left_press(100.0, 50.0)
+        };
+        phase.press(&whole_row);
+        assert!(phase.text_to_copy().is_some());
+        phase.focus_tab(TabId::from_raw(2));
+        assert_eq!(phase.text_to_copy(), None);
+        let before = scrolled_to(&mut phase);
+        phase.scroll(&wheel(100.0, 3.0, TouchPhase::Moved));
+        assert_eq!(scrolled_to(&mut phase), before);
+        // On the other pane, on this one, and on the gap between them.
+        for x in [450.0, 100.0, 300.0] {
+            assert_eq!(phase.press(&left_press(x, 200.0)), Pressed::default());
+        }
+        assert_eq!(phase.held_divider(), None);
+        assert_eq!(selecting_cell(&phase, 1), None);
+        for action in [
+            PaneAction::Close,
+            PaneAction::Split(Direction::Right),
+            PaneAction::Focus(Direction::Right),
+        ] {
+            assert!(!phase.act(action, false));
+            click(&mut phase, 1, action, 1);
+        }
+        mark(&mut phase);
+        let (calls, _) = server.calls_until_typed();
+        assert!(
+            calls
+                .iter()
+                .all(|(method, _)| method == "tab.focus" || method.ends_with("declare-size")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn asking_for_a_tab_lets_go_of_a_button_and_of_a_border() {
+        let (mut phase, mut server) = two_sized_panes();
+        let mode = reporting(MouseTracking::Normal);
+        attachment_of(&mut phase)
+            .panes
+            .get_mut(&pane(2))
+            .expect("pane 2")
+            .pointer_capture
+            .press(mouse::Button::Left, (10, 5), Some(mode));
+        phase.focus_tab(TabId::from_raw(2));
+        let released = (8, "\x1b[<0;11;6m".to_owned());
+        assert_eq!(reached(&mut phase, &mut server), [released]);
+
+        let (mut phase, _server) = two_sized_panes();
+        phase.press(&left_press(300.0, 200.0));
+        assert!(phase.held_divider().is_some());
+        phase.focus_tab(TabId::from_raw(2));
+        assert_eq!(phase.held_divider(), None);
+        assert_eq!(phase.drag_divider(point(px(350.0), px(200.0)), true), None);
+    }
+
+    /// Text half composed when the tab asked for appears was begun for that tab.
+    #[test]
+    fn text_being_composed_is_kept_for_the_tab_it_was_begun_for() {
+        for (ask, method, answer) in ways_to_ask() {
+            let (mut phase, mut server) = two_tabs();
+            let old_tab = phase.typing_target();
+            ask(&mut phase);
+            let asked = phase.typing_target();
+            assert!(!old_tab.is_still(asked));
+            phase.handle_tree_event(&tab_focused(2));
+            answer_next(&mut server, &mut phase, method, Response::Ok(answer));
+            let named = phase.typing_target();
+            assert!(asked.is_still(named));
+            while server.next() != show_session() {}
+            server.fetch(&mut phase, 2);
+            server.list(&mut phase, &both_tabs(second_tab()));
+            server.attach_next(&mut phase, 3);
+            server.attach_next(&mut phase, 4);
+            assert_eq!(shown(&phase).0, 2);
+            assert!(named.is_still(phase.typing_target()));
+        }
+        let (mut phase, mut server) = two_tabs();
+        phase.new_tab();
+        let asked = phase.typing_target();
+        answer_next(&mut server, &mut phase, "tab.new", refused());
+        assert!(!asked.is_still(phase.typing_target()));
     }
 
     fn said_of(phase: &Phase, id: u64) -> Option<EndReason> {

@@ -5,11 +5,11 @@ program = ["sh", "-c", "printf ONE; exec sleep 1000"]
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 16 }
+expect_palette = { typed = ">", rows = 17 }
 
 [[step]]
 key = "s"
-expect_palette = { typed = ">s", rows = 9 }
+expect_palette = { typed = ">s", rows = 10 }
 
 [[step]]
 key = "p"

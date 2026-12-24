@@ -1,4 +1,4 @@
-//! Asking before something that is running is closed (R37): what opens the question, what answers
+//! Asking before something that is running is closed (R37), or a session is ended (R38): what opens the question, what answers
 //! it, and what is then sent. All of it in a window that draws and dispatches for real, over a
 //! server that answers only when it is told to.
 
@@ -62,11 +62,7 @@ impl Shown<'_> {
 
     /// The title of the question, if one is asked.
     fn question(&mut self) -> Option<String> {
-        self.with(|window, _, _| {
-            let palette = window.phase.palette()?;
-            palette.asks_about()?;
-            palette.shown().map(|(title, _)| title)
-        })
+        self.with(|window, _, _| window.phase.palette()?.asks())
     }
 
     /// Every close sent and not read yet.
@@ -444,4 +440,211 @@ fn backspace_goes_to_the_actions_and_cmd_p_to_the_panes(cx: &mut TestAppContext)
         shown.press("escape", false);
         assert_eq!(shown.closes(), []);
     }
+}
+
+/// "Session: End" run with Return, which is let go of. Session 1 has tab 1 (panes 1 and 2) and
+/// tab 5 (pane 5).
+fn asked_to_end(cx: &mut TestAppContext) -> Shown<'_> {
+    let mut shown = Shown::new(cx);
+    shown.run_end();
+    shown.let_go("enter");
+    assert_eq!(shown.question().as_deref(), Some(END_SESSION));
+    assert_eq!(shown.closes(), [], "nothing is ended by asking");
+    shown.later();
+    shown
+}
+
+const END_SESSION: &str = "End session: session 1";
+
+fn end_of_session(is_forced: bool) -> Sent {
+    close_of("session.close", session(1).to_string(), is_forced)
+}
+
+impl Shown<'_> {
+    fn run_end(&mut self) {
+        self.press("cmd-shift-p", false);
+        self.commit("session: end");
+        self.press("enter", false);
+    }
+
+    /// The server says what is in session 1, by its two tabs. What it is asked for the list
+    /// behind the question is not sent.
+    fn read_session(&mut self, first: &[PaneRecord], second: &[PaneRecord]) {
+        self.forget_the_lists();
+        let tabs = [tab_record(1, side_by_side(), 1), other_tab()];
+        let tabs = serde_json::to_value(tabs).expect("tabs serialise");
+        self.answer("tab.list", Response::Ok(tabs));
+        self.read(first);
+        self.read(second);
+        let is_over = |palette: &Palette| palette.shown().is_some();
+        assert!(self.with(|window, _, _| window.phase.palette().is_some_and(is_over)));
+    }
+
+    /// Leaves unanswered whatever was asked but the last `tab.list`, which is the question's.
+    fn forget_the_lists(&mut self) {
+        self.with(|window, _, _| mark(&mut window.phase));
+        while !matches!(self.server.next(), Sent::Typed { .. }) {}
+        let unanswered = &mut self.server.unanswered;
+        let last = unanswered.iter().rposition(|(_, sent)| sent == "tab.list");
+        let last = unanswered.remove(last.expect("the session's tabs are asked for"));
+        unanswered.clear();
+        unanswered.push(last);
+    }
+}
+
+#[gpui::test]
+fn ending_a_session_asks_with_nothing_running_and_every_way_of_keeping_it_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    let ways: [Way; 5] = [
+        ("Return", |shown| shown.press("enter", false)),
+        ("Escape", |shown| shown.press("escape", false)),
+        ("a click outside", |shown| shown.click(20.0, 300.0, 1)),
+        ("a click on it", |shown| shown.click_at(KEEP, 1)),
+        ("Backspace, then Escape", |shown| {
+            shown.press("backspace", false);
+            assert_eq!(shown.question(), None);
+            assert_eq!(shown.typed().as_deref(), Some(">"));
+            shown.press("escape", false);
+        }),
+    ];
+    for is_read in [false, true] {
+        for (name, way) in ways {
+            let mut shown = asked_to_end(cx);
+            if is_read {
+                shown.read_session(&[shell(1, None), shell(2, None)], &[shell(5, None)]);
+            }
+            assert!(shown.question().is_some(), "{name}");
+            way(&mut shown);
+            assert_eq!(shown.typed(), None, "{name}");
+            assert_eq!(shown.closes(), [], "{name}");
+        }
+    }
+}
+
+/// The question is in the place of the list at once, under the same Return and the same click.
+#[gpui::test]
+fn what_chose_the_end_of_a_session_does_not_answer_it(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.run_end();
+    for _ in 0..3 {
+        shown.press("enter", true);
+        assert!(shown.question().is_some());
+        shown.later();
+    }
+    // Not even once the other answer is selected.
+    shown.press("down", false);
+    shown.press("enter", true);
+    assert!(shown.question().is_some());
+    assert_eq!(shown.closes(), []);
+
+    // By a double click, wherever its second press lands.
+    let mut shown = Shown::new(cx);
+    shown.press("cmd-shift-p", false);
+    shown.commit("session: end");
+    shown.click_at(KEEP, 1);
+    assert_eq!(shown.question().as_deref(), Some(END_SESSION));
+    shown.later();
+    for y in [KEEP, CLOSE_ANYWAY] {
+        shown.click_at(y, 2);
+        assert!(shown.question().is_some());
+    }
+    assert_eq!(shown.closes(), []);
+}
+
+/// Before the reading is in, or once part of it has failed, the question says that programs may
+/// be running.
+#[gpui::test]
+fn ending_a_session_that_may_have_programs_running_is_forced_once(cx: &mut TestAppContext) {
+    let ways: [Way; 4] = [
+        ("before the reading", |_| {}),
+        ("a tab short", |shown| {
+            shown.forget_the_lists();
+            let tabs = [tab_record(1, side_by_side(), 1), other_tab()];
+            let tabs = serde_json::to_value(tabs).expect("tabs serialise");
+            shown.answer("tab.list", Response::Ok(tabs));
+            shown.read(&[shell(1, None), shell(2, None)]);
+        }),
+        ("it failed", |shown| {
+            shown.forget_the_lists();
+            shown.answer("tab.list", refused());
+        }),
+        ("one is", |shown| {
+            shown.read_session(&[shell(1, None)], &[shell(5, Some("vim"))]);
+        }),
+    ];
+    for (name, way) in ways {
+        let mut shown = asked_to_end(cx);
+        way(&mut shown);
+        shown.press("down", false);
+        shown.press("enter", false);
+        shown.press("enter", true);
+        assert_eq!(shown.typed(), None, "{name}");
+        assert_eq!(shown.closes(), [end_of_session(true)], "{name}");
+    }
+}
+
+#[gpui::test]
+fn ending_a_session_after_nothing_is_running_is_not_forced_and_a_refusal_asks_again(
+    cx: &mut TestAppContext,
+) {
+    let mut shown = asked_to_end(cx);
+    shown.read_session(&[shell(1, None), shell(2, None)], &[shell(5, None)]);
+    shown.press("down", false);
+    shown.press("enter", false);
+    assert_eq!(shown.closes(), [end_of_session(false)]);
+
+    // Something has started since. The Return is still down, and "Keep the session" selected.
+    shown.answer("session.close", running());
+    assert_eq!(shown.question().as_deref(), Some(END_SESSION));
+    shown.later();
+    shown.press("enter", true);
+    shown.read_session(&[shell(1, Some("b")), shell(2, None)], &[shell(5, None)]);
+    shown.press("enter", true);
+    assert!(shown.question().is_some());
+    assert_eq!(shown.closes(), [], "still running until that is confirmed");
+    shown.let_go("enter");
+    shown.press("down", false);
+    shown.press("enter", false);
+    assert_eq!(shown.closes(), [end_of_session(true)]);
+    // That one is not waited on: whatever it answers asks nothing.
+    shown.answer("session.close", running());
+    assert_eq!(shown.typed(), None);
+}
+
+/// A list opened after the close was sent keeps its keys.
+#[gpui::test]
+fn a_refused_end_asks_nothing_while_the_palette_is_open(cx: &mut TestAppContext) {
+    let mut shown = asked_to_end(cx);
+    shown.read_session(&[shell(1, None), shell(2, None)], &[shell(5, None)]);
+    shown.press("down", false);
+    shown.press("enter", false);
+    shown.press("cmd-shift-p", false);
+    shown.answer("session.close", running());
+    assert_eq!(shown.question(), None);
+    assert_eq!(shown.typed().as_deref(), Some(">"));
+    shown.press("escape", false);
+    assert_eq!(shown.question(), None, "nor later");
+    assert_eq!(shown.closes(), []);
+}
+
+#[gpui::test]
+fn the_end_of_a_session_is_asked_only_of_the_one_open(cx: &mut TestAppContext) {
+    // Another is on its way.
+    let mut shown = Shown::new(cx);
+    shown.with(|window, _, _| window.phase.show_session(session(2)));
+    shown.run_end();
+    assert_eq!(shown.typed(), None);
+    assert_eq!(shown.closes(), []);
+    // None is open.
+    let mut shown = Shown::of(first_session_ended(&[session_record(2, 2)]), cx);
+    shown.run_end();
+    assert_eq!(shown.typed(), None);
+    // It ends by itself while it is asked about.
+    let mut shown = asked_to_end(cx);
+    shown.event(TreeEvent::SessionClosed { id: session(2) });
+    assert!(shown.question().is_some());
+    shown.event(TreeEvent::SessionClosed { id: session(1) });
+    assert_eq!(shown.typed(), None);
+    assert_eq!(shown.closes(), []);
 }

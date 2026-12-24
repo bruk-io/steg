@@ -19,6 +19,8 @@ pub(crate) enum Action {
     CloseTab,
     /// Make a session and show it. Also once for a press.
     NewSession,
+    /// Ask whether to end the open session.
+    EndSession,
 }
 
 /// Which of the session's tabs a key asks for. None repeats while its key is held.
@@ -87,7 +89,7 @@ const COMMAND_CONTROL: Modifiers = Modifiers {
 /// An action, the key it is bound to, and its title in the palette.
 #[derive(Debug)]
 pub(crate) struct Entry {
-    /// `None` for one that only the palette and a button do.
+    /// `None` for one that only the palette, or it and a button, do.
     key: Option<(Modifiers, &'static str)>,
     pub(crate) action: Action,
     /// What it acts on, then what it does. `None` keeps it out of the palette.
@@ -118,7 +120,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 25] = [
+pub(crate) static TABLE: [Entry; 26] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -137,6 +139,7 @@ pub(crate) static TABLE: [Entry; 25] = [
     listed(COMMAND, "n", Action::NewSession, "Session: New"),
     listed(COMMAND_CONTROL, "up", Action::Session(SessionAction::Previous), "Session: Previous"),
     listed(COMMAND_CONTROL, "down", Action::Session(SessionAction::Next), "Session: Next"),
+    Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
     digit("1", 0),
     digit("2", 1),
     digit("3", 2),
@@ -293,6 +296,7 @@ mod tests {
             ("Session: New", "⌘N"),
             ("Session: Previous", "⌃⌘↑"),
             ("Session: Next", "⌃⌘↓"),
+            ("Session: End", ""),
         ];
         let expected = expected.map(|(title, keys)| {
             let keys = (!keys.is_empty()).then(|| keys.to_owned());

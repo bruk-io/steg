@@ -1,12 +1,21 @@
-//! Closing a pane or a tab that has a program running, and what is decided about it without a
-//! window: what the question says, and whether the close is then sent with force (R37).
+//! Closing a pane or a tab that has a program running, or ending a session, and what is decided
+//! about it without a window: what the question says, and whether the close is then sent with
+//! force (R37, R38).
 //!
 //! The design: `States.dc.html`, "Closing something that is still running", and `App.dc.html`
-//! (`app.pal.step === 'close'`). Which panes are running is the server's knowledge, read after it
-//! has refused the close. What it does not say is never claimed: from an older server a pane may
-//! be neither known to be running nor known not to be.
+//! (`app.pal.step === 'close'`, and `'end'` for a session). Which panes are running is the
+//! server's knowledge, read after it has refused the close, or for a session while it is already
+//! asked about. What it does not say is never claimed: from an older server a pane may be neither
+//! known to be running nor known not to be.
 
-use steg_sdk::{ApiError, ErrorCode, PaneId, PaneRecord, SessionId, Status, TabId, TreeEvent};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use steg_sdk::{
+    ApiError, ErrorCode, PaneId, PaneRecord, SessionId, Status, TabId, TabRecord, TreeEvent,
+};
+
+use crate::client::CallTag;
+use crate::palette::Question;
 
 /// What a pane's program is called when it is its login shell (`PaneRecord::program`).
 const SHELL: &str = "shell";
@@ -18,20 +27,32 @@ const RUNNING: &str = "running";
 /// names must not push the answers out of the box.
 const LONGEST_NAME: usize = 60;
 
-/// What is to be closed: a tab, or one pane of it.
+/// What is to be closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Target {
-    pub(crate) session: SessionId,
-    pub(crate) tab: TabId,
-    pub(crate) pane: Option<PaneId>,
+pub(crate) enum Target {
+    Session(SessionId),
+    Tab {
+        session: SessionId,
+        tab: TabId,
+    },
+    Pane {
+        session: SessionId,
+        tab: TabId,
+        pane: PaneId,
+    },
 }
 
 impl Target {
     /// Whether `event` says that it has gone.
     pub(crate) fn is_closed_by(self, event: &TreeEvent) -> bool {
-        matches!(event, TreeEvent::PaneClosed { id } if Some(*id) == self.pane)
-            || matches!(event, TreeEvent::TabClosed { id } if *id == self.tab)
-            || matches!(event, TreeEvent::SessionClosed { id } if *id == self.session)
+        let (session, tab, pane) = match self {
+            Self::Session(session) => (session, None, None),
+            Self::Tab { session, tab } => (session, Some(tab), None),
+            Self::Pane { session, tab, pane } => (session, Some(tab), Some(pane)),
+        };
+        matches!(event, TreeEvent::PaneClosed { id } if Some(*id) == pane)
+            || matches!(event, TreeEvent::TabClosed { id } if Some(*id) == tab)
+            || matches!(event, TreeEvent::SessionClosed { id } if *id == session)
     }
 }
 
@@ -46,9 +67,10 @@ pub(crate) struct Closing {
 impl Closing {
     /// What the question is about: "Close tab: tests".
     pub(crate) fn title(&self) -> String {
-        let what = match self.target.pane {
-            Some(_) => "Close pane",
-            None => "Close tab",
+        let what = match self.target {
+            Target::Session(_) => "End session",
+            Target::Tab { .. } => "Close tab",
+            Target::Pane { .. } => "Close pane",
         };
         let name = one_line(&self.name);
         if name.is_empty() {
@@ -58,8 +80,32 @@ impl Closing {
         }
     }
 
-    /// What is running in it by `reading`, the answer to `pane.list` for its tab. `None` when it
-    /// has gone, and there is nothing left to ask about.
+    /// The answer that closes nothing.
+    pub(crate) fn keep(&self) -> &'static str {
+        match self.target {
+            Target::Session(_) => "Keep the session",
+            Target::Tab { .. } | Target::Pane { .. } => "Keep it running",
+        }
+    }
+
+    /// The answer that closes it.
+    pub(crate) fn close(&self) -> &'static str {
+        match self.target {
+            Target::Session(_) => "End it",
+            Target::Tab { .. } | Target::Pane { .. } => "Close anyway",
+        }
+    }
+
+    /// What Return does while [`Self::close`] is selected.
+    pub(crate) fn verb(&self) -> &'static str {
+        match self.target {
+            Target::Session(_) => "end",
+            Target::Tab { .. } | Target::Pane { .. } => "close",
+        }
+    }
+
+    /// What is running in a tab or a pane by `reading`, the answer to `pane.list` for the tab.
+    /// `None` when it has gone, and there is nothing left to ask about.
     pub(crate) fn running(&self, reading: &Result<serde_json::Value, ApiError>) -> Option<Running> {
         let panes = match reading {
             Ok(value) => serde_json::from_value::<Vec<PaneRecord>>(value.clone()).ok(),
@@ -67,12 +113,9 @@ impl Closing {
             Err(_) => None,
         };
         let Some(mut panes) = panes else {
-            return Some(Running {
-                names: Vec::new(),
-                may_be_more: true,
-            });
+            return Some(Running::unknown());
         };
-        if let Some(pane) = self.target.pane {
+        if let Target::Pane { pane, .. } = self.target {
             panes.retain(|record| record.id == pane);
             if panes.is_empty() {
                 return None;
@@ -84,9 +127,14 @@ impl Closing {
     /// The question's footer.
     pub(crate) fn words(&self, running: &Running) -> String {
         let Running { names, may_be_more } = running;
+        if let Target::Session(_) = self.target {
+            return count(names.len(), *may_be_more);
+        }
         match (names.as_slice(), may_be_more) {
             ([], false) => "Nothing is running in it now".to_owned(),
-            ([], true) if self.target.pane.is_some() => "A program is still running".to_owned(),
+            ([], true) if matches!(self.target, Target::Pane { .. }) => {
+                "A program is still running".to_owned()
+            }
             ([], true) => "At least one program is still running".to_owned(),
             (names, may_be_more) => {
                 let verb = if running.is_one() { "is" } else { "are" };
@@ -107,6 +155,21 @@ impl Closing {
     }
 }
 
+/// The footer for a session, in which `running` programs are known to be running.
+fn count(running: usize, may_be_more: bool) -> String {
+    let (programs, verb) = if running == 1 {
+        ("program", "is")
+    } else {
+        ("programs", "are")
+    };
+    match (running, may_be_more) {
+        (0, false) => "Nothing is running in it".to_owned(),
+        (0, true) => "Programs may be running in it".to_owned(),
+        (_, false) => format!("{running} {programs} {verb} still running"),
+        (_, true) => format!("At least {running} {programs} {verb} still running"),
+    }
+}
+
 /// What a running program with no title of its own is called.
 const A_PROGRAM: &str = "a program";
 
@@ -120,6 +183,14 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Before anything is read, or when it cannot be.
+    fn unknown() -> Self {
+        Self {
+            names: Vec::new(),
+            may_be_more: true,
+        }
+    }
+
     fn of(panes: &[PaneRecord]) -> Self {
         let running = |record: &&PaneRecord| is_running(record) == Some(true);
         Self {
@@ -139,7 +210,7 @@ impl Running {
     }
 
     /// What closing it anyway does to what is running. Empty when nothing is.
-    pub(crate) fn consequence(&self) -> String {
+    fn consequence(&self) -> String {
         if self.may_be_more {
             "ends everything in it".to_owned()
         } else if self.names.is_empty() {
@@ -147,6 +218,112 @@ impl Running {
         } else {
             format!("ends {}", self.names.join(", "))
         }
+    }
+}
+
+/// What is known of something while it is asked about.
+pub(crate) enum Found {
+    /// A tab or a pane, which was read before the question.
+    Read(Running),
+    /// A session, which is read behind it.
+    Session(Reading),
+}
+
+impl Found {
+    pub(crate) fn running(&self) -> Running {
+        match self {
+            Self::Read(running) => running.clone(),
+            Self::Session(reading) => reading.running(),
+        }
+    }
+
+    /// What is beside the answer that closes it.
+    pub(crate) fn consequence(&self) -> String {
+        match self {
+            Self::Read(running) => running.consequence(),
+            Self::Session(reading) => match reading.tabs {
+                None => String::new(),
+                Some(1) => "closes 1 tab".to_owned(),
+                Some(tabs) => format!("closes {tabs} tabs"),
+            },
+        }
+    }
+}
+
+/// The reading of a session's tabs and of each one's panes. Until all of it is in, and for good
+/// once a part has failed, nothing is claimed of what is running.
+pub(crate) struct Reading {
+    to_ask: VecDeque<Question>,
+    asked: HashMap<CallTag, Question>,
+    /// How many tabs it has, once read.
+    tabs: Option<usize>,
+    panes: Vec<PaneRecord>,
+    has_failed: bool,
+}
+
+impl Reading {
+    pub(crate) fn new(session: SessionId) -> Self {
+        Self {
+            to_ask: VecDeque::from([Question::Tabs(session)]),
+            asked: HashMap::new(),
+            tabs: None,
+            panes: Vec::new(),
+            has_failed: false,
+        }
+    }
+
+    /// How many questions are not answered yet.
+    pub(crate) fn unanswered(&self) -> usize {
+        self.asked.len()
+    }
+
+    pub(crate) fn next_question(&mut self) -> Option<Question> {
+        self.to_ask.pop_front()
+    }
+
+    pub(crate) fn asked(&mut self, tag: CallTag, question: Question) {
+        self.asked.insert(tag, question);
+    }
+
+    /// Takes the answer to the call `tag`, if it is one of its own.
+    pub(crate) fn answered(
+        &mut self,
+        tag: CallTag,
+        result: &Result<serde_json::Value, ApiError>,
+    ) -> bool {
+        let Some(question) = self.asked.remove(&tag) else {
+            return false;
+        };
+        let value = result.as_ref().ok().cloned();
+        let is_read = match question {
+            Question::Tabs(session) => value
+                .and_then(|value| serde_json::from_value::<Vec<TabRecord>>(value).ok())
+                .map(|tabs| {
+                    self.tabs = Some(tabs.len());
+                    let panes = tabs.iter().map(|tab| Question::Panes(session, tab.id));
+                    self.to_ask.extend(panes);
+                }),
+            Question::Panes(..) => value
+                .and_then(|value| serde_json::from_value::<Vec<PaneRecord>>(value).ok())
+                .map(|panes| self.panes.extend(panes)),
+        };
+        self.has_failed |= is_read.is_none();
+        true
+    }
+
+    /// Whether nothing more will be read.
+    pub(crate) fn is_over(&self) -> bool {
+        self.to_ask.is_empty() && self.asked.is_empty()
+    }
+
+    fn running(&self) -> Running {
+        if !self.is_over() || self.has_failed {
+            return Running::unknown();
+        }
+        // A pane moved to another tab between two answers is in both.
+        let mut seen = HashSet::new();
+        let panes = self.panes.iter().filter(|record| seen.insert(record.id));
+        Running::of(&panes.cloned().collect::<Vec<_>>())
     }
 }
 
@@ -199,14 +376,63 @@ mod tests {
     use crate::caption::tests::record;
 
     fn closing(pane: Option<u64>) -> Closing {
+        let (session, tab) = (SessionId::from_raw(1), TabId::from_raw(1));
         Closing {
-            target: Target {
-                session: SessionId::from_raw(1),
-                tab: TabId::from_raw(1),
-                pane: pane.map(PaneId::from_raw),
+            target: match pane.map(PaneId::from_raw) {
+                Some(pane) => Target::Pane { session, tab, pane },
+                None => Target::Tab { session, tab },
             },
             name: "tests".to_owned(),
         }
+    }
+
+    fn ending() -> Closing {
+        Closing {
+            target: Target::Session(SessionId::from_raw(1)),
+            name: "homelab".to_owned(),
+        }
+    }
+
+    /// Answers the next question of `reading`.
+    fn answer(reading: &mut Reading, result: &Result<serde_json::Value, ApiError>) {
+        let question = reading.next_question().expect("a question");
+        reading.asked(1, question);
+        assert!(reading.answered(1, result));
+    }
+
+    /// The reading of a session with a tab for each of `tabs`, which has those panes.
+    fn read(tabs: &[&[PaneRecord]]) -> Reading {
+        let mut reading = Reading::new(SessionId::from_raw(1));
+        let records: Vec<_> = (1..).zip(tabs).map(|(id, _)| tab_record(id)).collect();
+        answer(&mut reading, &Ok(to_value(records).expect("tabs encode")));
+        for panes in tabs {
+            answer(&mut reading, &Ok(to_value(panes).expect("records encode")));
+        }
+        assert!(reading.is_over());
+        reading
+    }
+
+    fn tab_record(id: u64) -> TabRecord {
+        TabRecord {
+            id: TabId::from_raw(id),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: PaneId::from_raw(id),
+            layout: steg_sdk::Layout::Pane(PaneId::from_raw(id)),
+            shown_status: None,
+        }
+    }
+
+    /// The same three as [`said`], for the end of a session.
+    fn said_of(reading: Reading) -> (String, String, bool) {
+        let found = Found::Session(reading);
+        let running = found.running();
+        (
+            ending().words(&running),
+            found.consequence(),
+            running.is_forced(),
+        )
     }
 
     /// A shell with `title` in front of it, or none. As a server says it: a shell with nothing
@@ -393,6 +619,82 @@ mod tests {
             ..closing(Some(1))
         };
         assert_eq!(unread.title(), "Close pane");
+        assert_eq!(ending().title(), "End session: homelab");
+    }
+
+    #[test]
+    fn the_end_of_a_session_counts_what_is_running_in_all_its_tabs() {
+        let yes = Some(true);
+        let vim = shell(1, Some("vim"), yes);
+        let make = marked(shell(2, Some("make"), yes));
+        let idle = shell(3, None, Some(false));
+        let ended = command(4, "make", Some(0), Some(false));
+        let one = words("1 program is still running", "closes 1 tab", true);
+        // Its only pane is a shell without marks that runs a program.
+        let only = std::slice::from_ref(&vim);
+        assert_eq!(said_of(read(&[only])), one);
+        let two = words("2 programs are still running", "closes 2 tabs", true);
+        let tabs = [
+            &[vim.clone(), idle.clone()][..],
+            std::slice::from_ref(&make),
+        ];
+        assert_eq!(said_of(read(&tabs)), two);
+        // Moved from one tab to the other between the two answers.
+        assert_eq!(said_of(read(&[&[make.clone(), vim.clone()], &[make]])), two);
+        let nothing = words("Nothing is running in it", "closes 2 tabs", false);
+        assert_eq!(said_of(read(&[&[idle], &[ended]])), nothing);
+    }
+
+    #[test]
+    fn the_end_of_a_session_on_an_older_server_never_claims_that_nothing_is_running() {
+        let make = marked(shell(1, Some("make"), None));
+        let sleep = command(2, "sleep 100", None, None);
+        let unmarked = shell(3, Some("vim"), None);
+        let idle = shell(4, None, None);
+        let ended = command(5, "make", Some(0), None);
+        let said = |panes: &[PaneRecord]| said_of(read(&[panes]));
+        let is = |footer| words(footer, "closes 1 tab", true);
+        let may_be = is("Programs may be running in it");
+        assert_eq!(said(std::slice::from_ref(&unmarked)), may_be);
+        assert_eq!(said(&[idle.clone(), idle]), may_be);
+        let known = [make, sleep, unmarked];
+        let least = is("At least 1 program is still running");
+        assert_eq!(said(&[known[0].clone(), known[2].clone()]), least);
+        let least = is("At least 2 programs are still running");
+        assert_eq!(said(&known), least);
+        let both = is("2 programs are still running");
+        assert_eq!(said(&known[..2]), both);
+        let nothing = words("Nothing is running in it", "closes 1 tab", false);
+        assert_eq!(said(&[ended]), nothing);
+    }
+
+    #[test]
+    fn a_session_not_read_whole_may_have_programs_running() {
+        let may_be = "Programs may be running in it";
+        let start = || Reading::new(SessionId::from_raw(1));
+        let tabs = Ok(to_value([tab_record(1), tab_record(2)]).expect("tabs encode"));
+        let idle = Ok(to_value([shell(1, None, Some(false))]).expect("a record encodes"));
+        let failures = [
+            Err(ApiError::new(ErrorCode::NoSuchTarget, "")),
+            Ok(serde_json::json!("what")),
+        ];
+        assert_eq!(said_of(start()), words(may_be, "", true));
+        let mut some = start();
+        answer(&mut some, &tabs);
+        answer(&mut some, &idle);
+        assert_eq!(said_of(some), words(may_be, "closes 2 tabs", true));
+        for failure in failures {
+            let mut none = start();
+            answer(&mut none, &failure);
+            assert!(none.is_over());
+            assert_eq!(said_of(none), words(may_be, "", true));
+            let mut part = start();
+            for result in [&tabs, &failure, &idle] {
+                answer(&mut part, result);
+            }
+            assert!(part.is_over());
+            assert_eq!(said_of(part), words(may_be, "closes 2 tabs", true));
+        }
     }
 
     #[test]
@@ -414,5 +716,8 @@ mod tests {
         assert_eq!(gone(Some(1), 1), [true, true, true]);
         assert_eq!(gone(None, 1), [false, true, true]);
         assert_eq!(gone(Some(1), 2), [false; 3]);
+        let ended = |id| events(id).map(|event| ending().target.is_closed_by(&event));
+        assert_eq!(ended(1), [false, false, true]);
+        assert_eq!(ended(2), [false; 3]);
     }
 }

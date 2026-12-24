@@ -10,9 +10,9 @@
 //! changes. `window.rs` sends the calls [`Palette::next_question`] asks for, and is where
 //! everything typed is kept from a pane while one is open.
 //!
-//! It is also where the window asks before it closes something that is running ([`Palette::ask`],
-//! `States.dc.html`, card 05). Its two answers then take the place of the list, and nothing can be
-//! typed. The words are `closing.rs`'s.
+//! It is also where the window asks before it closes something that is running, or ends a session
+//! ([`Palette::ask`], `States.dc.html`, card 05). Its two answers then take the place of the list,
+//! and nothing can be typed. The words are `closing.rs`'s.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,7 +31,7 @@ use steg_ui::organisms;
 
 use crate::actions::{Action, TABLE};
 use crate::client::CallTag;
-use crate::closing::{Closing, Running, Target};
+use crate::closing::{Closing, Found, Reading, Target};
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::{caption, sessions, tabs};
 
@@ -190,7 +190,7 @@ pub(crate) enum Choice {
     Answer(Answer),
 }
 
-/// An answer to whether to close something that is running.
+/// An answer to whether to close something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     Keep,
@@ -202,10 +202,10 @@ pub(crate) enum Answer {
 /// says nothing here of when it was pressed. It is shorter than anyone takes to read and react.
 const UNREAD: Duration = Duration::from_millis(200);
 
-/// Whether to close something that is running.
+/// Whether to close something.
 struct Asking {
     closing: Closing,
-    running: Running,
+    found: Found,
     /// When it was first drawn.
     drawn: Cell<Option<Instant>>,
     /// Whether the last press of the pointer was made in answer to it.
@@ -304,12 +304,12 @@ impl Palette {
         }
     }
 
-    /// Asks whether to close what `closing` names, in which `running` is running. It is asked
-    /// until the palette lists something instead.
-    pub(crate) fn ask(&mut self, closing: Closing, running: Running) {
+    /// Asks whether to close what `closing` names, of which `found` is known. It is asked until
+    /// the palette lists something instead.
+    pub(crate) fn ask(&mut self, closing: Closing, found: Found) {
         self.asking = Some(Asking {
             closing,
-            running,
+            found,
             drawn: Cell::new(None),
             is_pressed: false,
         });
@@ -325,7 +325,7 @@ impl Palette {
     /// any more.
     pub(crate) fn confirm(&mut self) -> Option<(Closing, bool)> {
         let asking = self.asking.take()?;
-        let is_forced = asking.running.is_forced();
+        let is_forced = asking.found.running().is_forced();
         Some((asking.closing, is_forced))
     }
 
@@ -362,17 +362,42 @@ impl Palette {
         self.asking.as_ref().is_none_or(|asking| asking.is_pressed)
     }
 
-    /// The next thing to ask the server, unless `limit` are already unanswered. Nothing while a
-    /// question is in place of the list.
+    /// What is being read of the session it is asked whether to end.
+    fn reading(&self) -> Option<&Reading> {
+        match &self.asking.as_ref()?.found {
+            Found::Session(reading) => Some(reading),
+            Found::Read(_) => None,
+        }
+    }
+
+    fn reading_mut(&mut self) -> Option<&mut Reading> {
+        match &mut self.asking.as_mut()?.found {
+            Found::Session(reading) => Some(reading),
+            Found::Read(_) => None,
+        }
+    }
+
+    /// The next thing to ask the server, unless `limit` are already unanswered. While a question
+    /// is in place of the list, only what that one needs.
     pub(crate) fn next_question(&mut self, limit: usize) -> Option<Question> {
-        if self.asking.is_some() || self.asked.len() >= limit {
+        let unanswered = self.asked.len() + self.reading().map_or(0, Reading::unanswered);
+        if unanswered >= limit {
             return None;
+        }
+        if self.asking.is_some() {
+            return self.reading_mut()?.next_question();
         }
         self.questions.pop_front()
     }
 
+    /// The question [`Self::next_question`] just gave was sent as the call `tag`.
     pub(crate) fn asked(&mut self, tag: CallTag, question: Question) {
-        self.asked.insert(tag, question);
+        match self.reading_mut() {
+            Some(reading) => reading.asked(tag, question),
+            None => {
+                self.asked.insert(tag, question);
+            }
+        }
     }
 
     /// Takes the answer to the call `tag`, if it is one of this palette's. One that was refused or
@@ -382,6 +407,11 @@ impl Palette {
         tag: CallTag,
         result: &Result<serde_json::Value, steg_sdk::ApiError>,
     ) -> bool {
+        if let Some(reading) = self.reading_mut()
+            && reading.answered(tag, result)
+        {
+            return true;
+        }
         let Some(question) = self.asked.remove(&tag) else {
             return false;
         };
@@ -422,10 +452,16 @@ impl Palette {
         &self.typed
     }
 
-    /// What its input says and how many rows are under it, once every one is there that will be.
+    /// What is asked, if anything is.
+    pub(crate) fn asks(&self) -> Option<String> {
+        self.asking.as_ref().map(|asking| asking.closing.title())
+    }
+
+    /// What its input says and how many rows are under it, once all is there that will be.
     pub(crate) fn shown(&self) -> Option<(String, usize)> {
-        if let Some(asking) = &self.asking {
-            return Some((asking.closing.title(), self.row_count()));
+        if let Some(title) = self.asks() {
+            let is_read = self.reading().is_none_or(Reading::is_over);
+            return is_read.then(|| (title, self.row_count()));
         }
         self.is_read()
             .then(|| (self.typed.clone(), self.row_count()))
@@ -486,11 +522,13 @@ impl Palette {
                     .collect()
             }
             Listed::Answers(_) => {
-                let words = self.asking.as_ref();
-                let words = words.map(|asking| asking.closing.words(&asking.running));
+                let asking = self.asking.as_ref();
+                let words = asking.map(|asking| asking.closing.words(&asking.found.running()));
                 // The design has "keep" whichever is selected, but Return then does the other.
-                let does = match self.chosen() {
-                    Some(Choice::Answer(Answer::CloseAnyway)) => "close",
+                let does = match (self.chosen(), asking) {
+                    (Some(Choice::Answer(Answer::CloseAnyway)), Some(asking)) => {
+                        asking.closing.verb()
+                    }
                     _ => "keep",
                 };
                 let hints = [format!("\u{21b5} {does}"), "esc keep".to_owned()];
@@ -747,14 +785,11 @@ where
             draw(place, row.title.to_owned(), choice, kind)
         })),
         Listed::Answers(answers) => list.extend((0..).zip(answers).map(|(place, answer)| {
-            let (title, consequence) = match answer {
-                Answer::Keep => ("Keep it running", String::new()),
-                Answer::CloseAnyway => {
-                    let running = palette.asking.as_ref().map(|asking| &asking.running);
-                    let consequence = running.map(Running::consequence);
-                    ("Close anyway", consequence.unwrap_or_default())
-                }
-            };
+            let said = palette.asking.as_ref().map(|asking| match answer {
+                Answer::Keep => (asking.closing.keep(), String::new()),
+                Answer::CloseAnyway => (asking.closing.close(), asking.found.consequence()),
+            });
+            let (title, consequence) = said.unwrap_or_default();
             let kind = palette_row::Kind::Answer {
                 is_safe: *answer == Answer::Keep,
                 consequence: consequence.into(),
@@ -1016,7 +1051,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 16, "with nothing read yet");
+        assert_eq!(palette.row_count(), 17, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }

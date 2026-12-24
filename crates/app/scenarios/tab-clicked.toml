@@ -1,0 +1,34 @@
+# A click on the second tab, at a point inside it on the bar, shows that tab's pane.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+mouse = "down"
+x = 190.0
+y = 20.0
+confirm = "no-output"
+
+# Held on a tab not yet shown: its pressed fill, and nothing switched.
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "up"
+x = 190.0
+y = 20.0
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 100

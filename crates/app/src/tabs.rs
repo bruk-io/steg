@@ -6,14 +6,22 @@
 //! pane. `App.dc.html`'s top bar holds the tabs in one track, and leaves no gap between the
 //! bar and the panes beyond the bar's own height (`panePad` `0 6px 6px 6px`). Neither says
 //! how far in the track starts under a native title bar: it takes the panes' own gap.
+//!
+//! Two things that track draws are not here: the open session's name ahead of the tabs
+//! (`App.dc.html` `{{openName}}`) and the "+" after them. Nor does either page say what
+//! happens to more tabs than fit at 72px: they are drawn a barful at a time, the one holding
+//! the shown tab, so that no tab moves when one beside it is clicked.
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClickEvent, FocusHandle, IntoElement, Pixels, Size, Window, div, point,
-    prelude::*, px, size,
+    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseButton, Pixels, Size, Window, div,
+    point, prelude::*, px, size,
 };
-use steg_sdk::{PaneId, TabId, TabRecord};
+use steg_sdk::{PaneId, Status, TabId, TabRecord};
+use steg_ui::atoms::status;
 use steg_ui::foundations::{self, Theme};
 use steg_ui::molecules::tab;
 use steg_ui::organisms::bar;
@@ -31,16 +39,74 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
     )
 }
 
+/// The track's own width to share: the window's, less its margins and insets.
+fn track_room(viewport: Pixels) -> Pixels {
+    viewport - foundations::PANE_GAP.resting * 2.0 - foundations::TRACK_LAYOUT.inset * 2.0
+}
+
+/// The places of the tabs drawn out of `count`: all of them, or when they do not fit, the
+/// barful holding the one at `shown`.
+pub(crate) fn barful(viewport: Pixels, count: usize, shown: usize) -> Range<usize> {
+    let gap = foundations::TRACK_LAYOUT.gap;
+    let each = foundations::TAB_WIDTH.min + gap;
+    let fit = ((track_room(viewport) + gap) / each).floor().max(1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a whole number of tabs, at least one, that fit across a window"
+    )]
+    let fit = fit as usize;
+    let start = shown / fit * fit;
+    start..count.min(start + fit)
+}
+
+/// What the pointer did to a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerChange {
+    Over(bool),
+    Held(bool),
+}
+
+/// The tab under the pointer and the one a button is held on.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pointer {
+    hovered: Option<TabId>,
+    held: Option<TabId>,
+}
+
+impl Pointer {
+    /// Takes one change. Leaving a tab clears only that tab: the next one may be entered
+    /// before the last is left.
+    pub(crate) fn apply(&mut self, tab: TabId, change: PointerChange) {
+        let (place, on) = match change {
+            PointerChange::Over(on) => (&mut self.hovered, on),
+            PointerChange::Held(on) => (&mut self.held, on),
+        };
+        if on {
+            *place = Some(tab);
+        } else if *place == Some(tab) {
+            *place = None;
+        }
+    }
+}
+
+/// How a status is drawn in a ring. A program's status carries no progress, and
+/// `App.dc.html`'s ring takes unknown progress as the whole circle when it has ended.
+pub(crate) fn ring(status: Status) -> status::Status {
+    match status {
+        Status::Running => status::Status::RunningUnknown,
+        Status::Finished => status::Status::Done,
+        Status::Failed { .. } => status::Status::Error { progress: 100.0 },
+    }
+}
+
 /// The width of each of `count` tabs in a window `viewport` wide: the usual width, or an
 /// equal share of less, down to the least a tab may be.
 pub(crate) fn tab_width(viewport: Pixels, count: usize) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let widths = foundations::TAB_WIDTH;
     let count = u16::try_from(count.max(1)).map_or(f32::from(u16::MAX), f32::from);
-    let room = viewport
-        - foundations::PANE_GAP.resting * 2.0
-        - track.inset * 2.0
-        - track.gap * (count - 1.0);
+    let room = track_room(viewport) - track.gap * (count - 1.0);
     (room / count).max(widths.min).min(widths.usual)
 }
 
@@ -66,36 +132,67 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 
 /// Draws the bar over the top of the window, `viewport` wide, with `shown` selected. A press
 /// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind.
-pub(crate) fn render<H>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the bar shows, and the two things its tabs report"
+)]
+pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
     shown: TabId,
     programs: &HashMap<PaneId, String>,
+    statuses: &HashMap<PaneId, Status>,
+    pointer: Pointer,
     viewport: Pixels,
     focus_handle: &FocusHandle,
     theme: &Theme,
-    on_click: impl Fn(TabId) -> H,
+    on_click: impl Fn(TabId) -> C,
+    on_pointer: impl Fn(TabId) -> P,
 ) -> impl IntoElement
 where
-    H: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
-    let width = tab_width(viewport, tabs.len());
-    let tabs = tabs
+    let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
+    let drawn = barful(viewport, tabs.len(), place);
+    // Of a full barful even when the last one is not, so the widths hold still.
+    let width = tab_width(viewport, barful(viewport, tabs.len(), 0).len());
+    let tabs = tabs[drawn]
         .iter()
         .map(|record| {
-            tab::render(
-                ("tab", record.id.into_raw()),
-                title(record, programs),
-                record.id == shown,
-                false,
-                false,
-                false,
-                None,
-                width,
-                focus_handle.clone(),
-                theme,
-                on_click(record.id),
-            )
-            .into_any_element()
+            let id = record.id;
+            let report = Rc::new(on_pointer(id));
+            let held = |on: bool| {
+                let report = Rc::clone(&report);
+                move |window: &mut Window, cx: &mut App| {
+                    report(&PointerChange::Held(on), window, cx);
+                }
+            };
+            let (down, up, up_out) = (held(true), held(false), held(false));
+            let over = Rc::clone(&report);
+            div()
+                .id(("tab-pointer", id.into_raw()))
+                .on_hover(move |on, window, cx| over(&PointerChange::Over(*on), window, cx))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| down(window, cx))
+                .on_mouse_up(MouseButton::Left, move |_, window, cx| up(window, cx))
+                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| up_out(window, cx))
+                .child(tab::render(
+                    ("tab", id.into_raw()),
+                    title(record, programs),
+                    id == shown,
+                    pointer.hovered == Some(id),
+                    pointer.held == Some(id),
+                    false,
+                    false,
+                    record
+                        .shown_status
+                        .and_then(|pane| statuses.get(&pane))
+                        .map(|status| ring(*status)),
+                    width,
+                    focus_handle.clone(),
+                    theme,
+                    on_click(id),
+                ))
+                .into_any_element()
         })
         .collect();
     let mut wrapper = div()
@@ -123,9 +220,10 @@ mod tests {
     use std::collections::HashMap;
 
     use gpui::{point, px, size};
-    use steg_sdk::{Layout, PaneId, TabId, TabRecord};
+    use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
+    use steg_ui::atoms::status;
 
-    use super::{chosen, pane_area, tab_width, title};
+    use super::{Pointer, PointerChange, barful, chosen, pane_area, ring, tab_width, title};
     use crate::actions::TabAction;
     use crate::layout::pane_rectangles;
 
@@ -162,6 +260,38 @@ mod tests {
         // 900 less the two gaps, the two insets and nine spaces, shared by ten.
         assert_eq!(tab_width(px(900.0), 10), px(86.6));
         assert_eq!(tab_width(px(900.0), 20), px(72.0));
+    }
+
+    #[test]
+    fn more_tabs_than_fit_are_drawn_a_barful_at_a_time_holding_the_shown_one() {
+        // Eleven tabs of 72px fit in 900px; twelve do not.
+        assert_eq!(barful(px(900.0), 3, 2), 0..3);
+        assert_eq!(barful(px(900.0), 13, 0), 0..11);
+        assert_eq!(barful(px(900.0), 13, 10), 0..11);
+        assert_eq!(barful(px(900.0), 13, 11), 11..13);
+        assert_eq!(barful(px(10.0), 3, 1), 1..2);
+        assert_eq!(barful(px(900.0), 0, 0), 0..0);
+    }
+
+    #[test]
+    fn leaving_one_tab_after_entering_the_next_keeps_the_next_hovered() {
+        let (first, second) = (TabId::from_raw(1), TabId::from_raw(2));
+        let mut pointer = Pointer::default();
+        pointer.apply(first, PointerChange::Over(true));
+        pointer.apply(second, PointerChange::Over(true));
+        pointer.apply(first, PointerChange::Over(false));
+        assert_eq!(pointer.hovered, Some(second));
+        pointer.apply(second, PointerChange::Held(true));
+        pointer.apply(second, PointerChange::Held(false));
+        assert_eq!(pointer.held, None);
+    }
+
+    #[test]
+    fn an_ended_commands_ring_is_whole_and_a_running_ones_progress_is_unknown() {
+        assert_eq!(ring(Status::Running), status::Status::RunningUnknown);
+        assert_eq!(ring(Status::Finished), status::Status::Done);
+        let failed = ring(Status::Failed { exit_code: 1 });
+        assert_eq!(failed, status::Status::Error { progress: 100.0 });
     }
 
     #[test]

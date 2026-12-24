@@ -151,6 +151,15 @@ mod tests {
     }
 
     #[test]
+    fn each_digit_asks_for_the_tab_at_its_place() {
+        for place in 0..9 {
+            let digit = (place + 1).to_string();
+            let asked = Some(Action::Tab(TabAction::At(place)));
+            assert_eq!(pressed(&digit, COMMAND), asked, "Cmd-{digit}");
+        }
+    }
+
+    #[test]
     fn every_binding_asks_for_its_own_action() {
         for (key, modifiers, action) in BINDINGS {
             assert_eq!(pressed(key, modifiers), Some(action), "{key} {modifiers:?}");

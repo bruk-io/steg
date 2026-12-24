@@ -1,0 +1,29 @@
+# Cmd-Shift-] goes to the next tab and Cmd-1 back to the first.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+key = "cmd-}"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+key = "cmd-1"
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+wait_ms = 100

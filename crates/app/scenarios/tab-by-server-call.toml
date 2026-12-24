@@ -1,0 +1,26 @@
+# The tab is changed by a call to the server, as `steg tab focus` does, and the window follows.
+program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+program = ["sh", "-c", "printf TAB-2; exec sleep 1000"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 1 }
+
+[[step]]
+call = "tab.focus"
+[step.params]
+target = "$last_tab"
+
+[[step]]
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 100

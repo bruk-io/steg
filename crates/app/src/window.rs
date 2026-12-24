@@ -7,7 +7,7 @@
 //! doc says why.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::thread::JoinHandle;
@@ -36,7 +36,7 @@ use crate::scrollback::Scrollback;
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
-use crate::tabs;
+use crate::tabs::{self, PointerChange};
 use crate::terminal_element::{self, CursorFadeState, RowCache};
 
 /// Everything this window holds once attached, per pane: the model a background thread
@@ -165,8 +165,15 @@ struct Attachment {
     /// The program of each pane read so far, which names an unlabelled tab. A pane's program
     /// never changes, so none is read twice.
     programs: HashMap<steg_sdk::PaneId, String>,
-    /// `pane.list` calls not answered yet, by the pane whose program each was sent for.
-    program_requests: HashMap<CallTag, steg_sdk::PaneId>,
+    /// The status of each pane that has one, from `pane.list` and then its own event.
+    statuses: HashMap<steg_sdk::PaneId, steg_sdk::Status>,
+    /// `pane.list` calls not answered yet, by the tab each was sent for, and the tabs still to
+    /// be asked for.
+    pane_lists: HashMap<CallTag, steg_sdk::TabId>,
+    pane_list_queue: VecDeque<steg_sdk::TabId>,
+    /// The tab last asked for by a click or a key, until the server's current tab is read
+    /// after that request.
+    asked_tab: Option<(CallTag, steg_sdk::TabId)>,
     /// Streams of panes no longer shown, until the server confirms their detach. What still
     /// arrives on one is ignored.
     detaching: HashSet<u32>,
@@ -234,6 +241,10 @@ struct Attachment {
 /// trips for no gain, so the window stops here and waits for the next real event instead,
 /// which arrives the moment the tree moves again.
 const MAX_CONSECUTIVE_UNCOMMITTED_CYCLES: u8 = 3;
+
+/// How many `pane.list` calls are out at once. A call for every tab of a large session would
+/// overrun the writer's queue, which reads as a lost connection.
+const MAX_PANE_LISTS: usize = 8;
 
 /// Whether a cycle that just ended without committing (a refused attach - `handle_pane_
 /// attach_reply`'s own `any_refused`) should fetch again immediately, or stop and wait for
@@ -473,7 +484,8 @@ impl Phase {
         };
         let target = tab_target(attachment.session_id, tab);
         let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
-        send_call(attachment, "tab.focus", params);
+        let tag = send_call(attachment, "tab.focus", params);
+        attachment.asked_tab = Some((tag, tab));
     }
 
     /// Does what a key asked of the tabs. A held key does it once.
@@ -484,7 +496,16 @@ impl Phase {
         if is_held {
             return;
         }
-        if let Some(tab) = tabs::chosen(&attachment.tabs, attachment.tab_id, action) {
+        // From where the keys before this one lead, which may not be shown yet.
+        let from = attachment.asked_tab.map_or_else(
+            || match &attachment.reconciliation {
+                Reconciliation::AwaitingTabs { current, .. } => *current,
+                Reconciliation::AwaitingAttaches { fresh, .. } => fresh.id,
+                Reconciliation::Idle | Reconciliation::AwaitingSession { .. } => attachment.tab_id,
+            },
+            |(_, tab)| tab,
+        );
+        if let Some(tab) = tabs::chosen(&attachment.tabs, from, action) {
             self.focus_tab(tab);
         }
     }
@@ -622,47 +643,64 @@ fn session_params(attachment: &Attachment) -> Map<String, Value> {
     )])
 }
 
-/// Asks for the panes of each unlabelled tab whose current pane's program is not known or
-/// already asked for.
-fn request_programs(attachment: &mut Attachment) {
-    let unknown: Vec<(steg_sdk::TabId, steg_sdk::PaneId)> = attachment
+/// Asks for the panes of each tab whose title or ring needs them: an unlabelled one whose
+/// current pane's program is not known, or one not `shown` whose status is not.
+fn request_pane_lists(attachment: &mut Attachment, shown: steg_sdk::TabId) {
+    attachment.pane_list_queue = attachment
         .tabs
         .iter()
         .filter(|tab| {
-            tab.label.is_none()
-                && !attachment.programs.contains_key(&tab.current_pane)
-                && !attachment
-                    .program_requests
-                    .values()
-                    .any(|pane| *pane == tab.current_pane)
+            let untitled =
+                tab.label.is_none() && !attachment.programs.contains_key(&tab.current_pane);
+            let unringed = tab.id != shown
+                && tab
+                    .shown_status
+                    .is_some_and(|pane| !attachment.statuses.contains_key(&pane));
+            (untitled || unringed) && !attachment.pane_lists.values().any(|id| *id == tab.id)
         })
-        .map(|tab| (tab.id, tab.current_pane))
+        .map(|tab| tab.id)
         .collect();
-    for (tab, pane) in unknown {
+    send_pane_lists(attachment);
+}
+
+/// Sends queued `pane.list` calls up to the limit.
+fn send_pane_lists(attachment: &mut Attachment) {
+    while attachment.pane_lists.len() < MAX_PANE_LISTS {
+        let Some(tab) = attachment.pane_list_queue.pop_front() else {
+            return;
+        };
         let target = tab_target(attachment.session_id, tab);
         let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
         let tag = send_call(attachment, "pane.list", params);
-        attachment.program_requests.insert(tag, pane);
+        attachment.pane_lists.insert(tag, tab);
     }
 }
 
-/// Keeps the programs a `pane.list` named. True if the pane it was sent for is now known. A
-/// refusal is left there: the next commit asks again.
-fn read_programs(
-    attachment: &mut Attachment,
-    asked_for: steg_sdk::PaneId,
-    result: Result<Value, steg_sdk::ApiError>,
-) -> bool {
+/// Keeps what a `pane.list` said of each pane. True if it could be read. A refusal is left
+/// there: the next commit asks again.
+fn read_panes(attachment: &mut Attachment, result: Result<Value, steg_sdk::ApiError>) -> bool {
     let Some(panes) = result
         .ok()
         .and_then(|value| serde_json::from_value::<Vec<steg_sdk::PaneRecord>>(value).ok())
     else {
         return false;
     };
-    attachment
-        .programs
-        .extend(panes.into_iter().map(|pane| (pane.id, pane.program)));
-    attachment.programs.contains_key(&asked_for)
+    for pane in panes {
+        keep_status(&mut attachment.statuses, pane.id, pane.status);
+        attachment.programs.insert(pane.id, pane.program);
+    }
+    true
+}
+
+fn keep_status(
+    statuses: &mut HashMap<steg_sdk::PaneId, steg_sdk::Status>,
+    pane: steg_sdk::PaneId,
+    status: Option<steg_sdk::Status>,
+) {
+    match status {
+        Some(status) => statuses.insert(pane, status),
+        None => statuses.remove(&pane),
+    };
 }
 
 /// Shows `fresh`, whose panes are all held, in place of the tab shown until now, in one step.
@@ -1130,6 +1168,8 @@ pub struct AppWindow {
     /// The IME's own composition state (TASK-1.121 plan §2) - meaningless before
     /// `Phase::Attached`, harmless either way (nothing reads it until then).
     ime: ImeState,
+    /// What the pointer is doing to the bar's tabs.
+    tab_pointer: tabs::Pointer,
     /// The clock [`CursorFadeState`]'s phase is read from (R8, this intent's own spec):
     /// the shipped app's own default, [`clock::SystemClock`], or - once a scenario
     /// supplies one of its own (task 06) - a scenario-held clock, set once here at
@@ -1181,6 +1221,7 @@ impl AppWindow {
             _startup_task: startup_task,
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
+            tab_pointer: tabs::Pointer::default(),
             clock,
         }
     }
@@ -1446,7 +1487,10 @@ impl AppWindow {
             session_id: attached.session_id,
             tabs: Vec::new(),
             programs: HashMap::new(),
-            program_requests: HashMap::new(),
+            statuses: HashMap::new(),
+            pane_lists: HashMap::new(),
+            pane_list_queue: VecDeque::new(),
+            asked_tab: None,
             detaching: HashSet::new(),
             content: Cell::new(content),
             reconciliation: Reconciliation::Idle,
@@ -1663,8 +1707,18 @@ impl Phase {
     /// names; `on_qualifying_event` whether to start a cycle now or only queue one (the "one
     /// reconciliation at a time" rule). Nothing drawn changes until a cycle completes.
     fn handle_tree_event(&mut self, event: &steg_sdk::TreeEvent) {
+        // A status changes no tab or pane, but it does change which of a tab's panes its
+        // ring reports, and only the server ranks them.
+        let ringed = if let Self::Attached(attachment) = self
+            && let steg_sdk::TreeEvent::PaneStatusChanged { pane, status } = event
+        {
+            keep_status(&mut attachment.statuses, *pane, *status);
+            true
+        } else {
+            false
+        };
         if let Self::Attached(attachment) = self
-            && qualifies_for_reconciliation(event)
+            && (ringed || qualifies_for_reconciliation(event))
             && on_qualifying_event(
                 &attachment.reconciliation,
                 &mut attachment.reconciliation_pending,
@@ -1689,9 +1743,17 @@ impl Phase {
             attachment.undrawn_split = None;
         }
         if let Self::Attached(attachment) = self
-            && let Some(asked_for) = attachment.program_requests.remove(&tag)
+            && attachment.pane_lists.remove(&tag).is_some()
         {
-            return read_programs(attachment, asked_for, result);
+            let read = read_panes(attachment, result);
+            send_pane_lists(attachment);
+            return read;
+        }
+        if let Self::Attached(attachment) = self
+            && result.is_err()
+            && attachment.asked_tab.is_some_and(|(asked, _)| asked == tag)
+        {
+            attachment.asked_tab = None;
         }
         let focus_answered = self.handle_focus_reply(tag, &result);
         self.handle_cycle_reply(tag, result) || focus_answered
@@ -1741,6 +1803,10 @@ impl Phase {
         };
         match current {
             None => {
+                // Read after the request, so it says what the server did with it.
+                if attachment.asked_tab.is_some_and(|(asked, _)| asked < tag) {
+                    attachment.asked_tab = None;
+                }
                 self.handle_session_reply(value);
                 false
             }
@@ -2017,7 +2083,7 @@ impl Phase {
             return false;
         };
         attachment.tabs = tabs;
-        request_programs(attachment);
+        request_pane_lists(attachment, fresh.id);
         if fresh.id != attachment.tab_id {
             switch_tab(attachment, fresh);
             return true;
@@ -2159,16 +2225,20 @@ impl AppWindow {
     }
 
     /// The session's tabs in the bar's order, and the one shown: `None` until the tabs have
-    /// been read and every one has its title. Read-only, for the capture harness.
+    /// been read and every one has its title and ring. Read-only, for the capture harness.
     #[must_use]
     pub fn shown_tabs(&self) -> Option<(Vec<steg_sdk::TabId>, steg_sdk::TabId)> {
         let Phase::Attached(attachment) = &self.phase else {
             return None;
         };
-        let titled = |tab: &steg_sdk::TabRecord| {
-            tab.label.is_some() || attachment.programs.contains_key(&tab.current_pane)
+        let drawn = |tab: &steg_sdk::TabRecord| {
+            (tab.label.is_some() || attachment.programs.contains_key(&tab.current_pane))
+                && (tab.id == attachment.tab_id
+                    || tab
+                        .shown_status
+                        .is_none_or(|pane| attachment.statuses.contains_key(&pane)))
         };
-        (!attachment.tabs.is_empty() && attachment.tabs.iter().all(titled)).then(|| {
+        (!attachment.tabs.is_empty() && attachment.tabs.iter().all(drawn)).then(|| {
             let tabs = attachment.tabs.iter().map(|tab| tab.id).collect();
             (tabs, attachment.tab_id)
         })
@@ -3550,12 +3620,20 @@ impl Render for AppWindow {
                     &attachment.tabs,
                     attachment.tab_id,
                     &attachment.programs,
+                    &attachment.statuses,
+                    self.tab_pointer,
                     window.viewport_size().width,
                     &self.tab_focus,
                     &theme,
                     |tab| {
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                             this.phase.focus_tab(tab);
+                            cx.notify();
+                        })
+                    },
+                    |tab| {
+                        cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
+                            this.tab_pointer.apply(tab, *change);
                             cx.notify();
                         })
                     },
@@ -7103,7 +7181,7 @@ mod reconciliation_cycle_tests {
 #[cfg(test)]
 mod attachment_tests {
     use std::cell::Cell;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
@@ -7115,7 +7193,7 @@ mod attachment_tests {
     use steg_sdk::{
         ApiError, Colour, Connection, Direction, EndReason, ErrorCode, Incoming, Layout,
         MouseFormat, MouseMode, MouseTracking, Orientation, PaneId, Ratio, Response, SessionId,
-        SessionRecord, TabId, TabRecord, TreeEvent, WireRole,
+        SessionRecord, Status, TabId, TabRecord, TreeEvent, WireRole,
     };
 
     use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
@@ -7193,7 +7271,10 @@ mod attachment_tests {
             session_id: SessionId::from_raw(1),
             tabs: Vec::new(),
             programs: HashMap::new(),
-            program_requests: HashMap::new(),
+            statuses: HashMap::new(),
+            pane_lists: HashMap::new(),
+            pane_list_queue: VecDeque::new(),
+            asked_tab: None,
             detaching: HashSet::new(),
             content: Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -8070,6 +8151,123 @@ mod attachment_tests {
             calls.iter().all(|(method, _)| method != "session.show"),
             "{calls:?}"
         );
+    }
+
+    /// A call for each at once would overrun the writer's queue.
+    #[test]
+    fn the_panes_of_many_tabs_are_asked_for_a_few_at_a_time() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        let tabs: Vec<TabRecord> = (1..=100)
+            .map(|id| TabRecord {
+                label: None,
+                ..tab_record(id, side_by_side(), 1 + 2 * id)
+            })
+            .collect();
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
+        server.list(&mut phase, &tabs);
+        let outstanding = |phase: &Phase| {
+            let Phase::Attached(attachment) = phase else {
+                panic!("attached");
+            };
+            (attachment.pane_lists.len(), attachment.pane_list_queue.len())
+        };
+        assert_eq!(outstanding(&phase), (8, 92));
+        while !server.unanswered.iter().any(|(_, m)| m == "pane.list") {
+            server.next();
+        }
+        server.answer(&mut phase, "pane.list", refused());
+        assert_eq!(outstanding(&phase), (8, 91));
+    }
+
+    fn pane_record(id: u64, status: Value) -> Value {
+        json!({
+            "id": pane(id), "label": null, "title": null, "kind": "terminal", "cwd": "/",
+            "program": "shell", "exit_code": null, "status": status,
+        })
+    }
+
+    #[test]
+    fn an_unshown_tabs_status_is_read_and_then_follows_its_event() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        let busy = TabRecord {
+            shown_status: Some(pane(3)),
+            ..second_tab()
+        };
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
+        server.list(&mut phase, &both_tabs(busy.clone()));
+        let asked = json!(target_of(2));
+        assert_eq!(
+            server.next(),
+            Sent::Call(
+                "pane.list".to_owned(),
+                Map::from_iter([("target".to_owned(), asked)])
+            )
+        );
+        let status = |phase: &Phase| {
+            let Phase::Attached(attachment) = phase else {
+                panic!("attached");
+            };
+            attachment.statuses.get(&pane(3)).copied()
+        };
+        let records = json!([pane_record(3, json!("running"))]);
+        server.answer(&mut phase, "pane.list", Response::Ok(records));
+        assert_eq!(status(&phase), Some(Status::Running));
+        phase.handle_tree_event(&TreeEvent::PaneStatusChanged {
+            pane: pane(3),
+            status: Some(Status::Finished),
+        });
+        assert_eq!(status(&phase), Some(Status::Finished));
+        // Which pane the ring reports is the server's to say.
+        while server.next() != show_session() {}
+    }
+
+    #[test]
+    fn two_presses_before_the_first_switch_go_two_tabs_on() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
+        let third = tab_record(3, Layout::Pane(pane(5)), 5);
+        let [first, second] = both_tabs(second_tab());
+        server.list(&mut phase, &[first, second, third]);
+        phase.act_on_tabs(TabAction::Next, false);
+        phase.act_on_tabs(TabAction::Next, false);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        let asked: Vec<_> = calls
+            .into_iter()
+            .filter(|(method, _)| method == "tab.focus")
+            .map(|(_, target)| target)
+            .collect();
+        assert_eq!(asked, [target_of(2), target_of(3)]);
+    }
+
+    /// The other way to a switch: the panes of the closed tab end first.
+    #[test]
+    fn closing_the_shown_tab_shows_the_one_the_server_moves_to() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        end_program(&mut phase, 1);
+        end_program(&mut phase, 2);
+        phase.handle_tree_event(&TreeEvent::TabClosed {
+            id: TabId::from_raw(1),
+        });
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 2);
+        server.list(&mut phase, &[second_tab()]);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        assert_eq!(shown(&phase).0, 2);
+        assert_eq!(held_panes(&phase), [3, 4]);
+        phase.type_key(&key("a"));
+        let (calls, typed_at) = server.calls_until_typed();
+        for id in [1, 2] {
+            assert!(calls.contains(&call_of("pane.detach", pane_target(1, id))));
+        }
+        assert_eq!(typed_at, typed(9, b"a"));
     }
 
     #[test]

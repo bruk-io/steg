@@ -241,7 +241,9 @@ pub fn ring(status: Status, theme: &Theme) -> impl IntoElement {
                     }
                 }
             },
-        )))
+        )
+        // A canvas has no size of its own, and the ring is centred on its bounds.
+        .size_full()))
         .when_some(badge, |this, badge| this.child(badge))
 }
 

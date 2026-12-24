@@ -291,7 +291,7 @@ The footer counts as R37 does: "2 programs are still running", or "Nothing is ru
 
 "End it" follows R37's rule for force: after "Nothing is running in it" the close is sent without it, and a refusal reads the panes and asks again.
 
-Checked by: tests that it asks with nothing running, that keeping sends nothing, and that Return held from the list answers nothing; a test of each footer, from a server that says and from one that does not, among them a session whose only pane is an unmarked shell running a program, one with a marked and an unmarked shell, and one of idle prompts; a test that "End it" after "Nothing is running in it" sends no force, and that a program started since is refused, named by a second question and still running until that is confirmed; a capture-scenario that ends the open session; a still.
+Checked by: tests that it asks with nothing running, that keeping sends nothing, and that Return held from the list answers nothing; a test of each footer, from a server that says and from one that does not, among them a session whose only pane is an unmarked shell running a program, one with a marked and an unmarked shell, and one of idle prompts; a test that "End it" after "Nothing is running in it" sends no force, and that a program started since makes the server refuse, is counted by a second question, and is still running until that is confirmed; a capture-scenario that ends the open session; a still.
 
 ### R39: Typing "?" first lists what the palette can do
 

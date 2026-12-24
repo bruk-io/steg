@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use steg_sdk::Status;
-use zsh::{Client, Home, first_pane, steg_folder, with_zsh, with_zsh_from};
+use zsh::{Home, first_pane, steg_folder, with_zsh, with_zsh_from};
 
 const RUNNING: Option<Status> = Some(Status::Running);
 const FINISHED: Option<Status> = Some(Status::Finished);

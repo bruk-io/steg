@@ -105,10 +105,11 @@ impl Client {
 
     /// The status the next status event gives.
     pub fn next_status(&mut self) -> Option<Status> {
-        match self.next_event(&["pane.status_changed"]) {
-            TreeEvent::PaneStatusChanged { status, .. } => status,
-            other => panic!("asked for a status, got {other:?}"),
-        }
+        let event = self.next_event(&["pane.status_changed"]);
+        let TreeEvent::PaneStatusChanged { status, .. } = event else {
+            panic!("asked for a status, got {event:?}");
+        };
+        status
     }
 
     fn next_event(&mut self, names: &[&str]) -> TreeEvent {

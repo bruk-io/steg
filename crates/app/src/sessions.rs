@@ -66,10 +66,14 @@ pub(crate) fn new_label(sessions: &[SessionRecord]) -> String {
 
 /// The theme a session of this colour is drawn in: the default until its colour is known.
 pub(crate) fn theme(appearance: Appearance, colour: Option<Colour>) -> Theme {
-    let theme = Theme::with_default_session(appearance);
+    let form = |colour, appearance| fill(colour, &Theme::with_default_session(appearance));
     match colour {
-        None => theme,
-        Some(colour) => Theme::new(appearance, fill(colour, &theme)),
+        None => Theme::with_default_session(appearance),
+        Some(colour) => Theme::new(
+            appearance,
+            form(colour, appearance),
+            form(colour, Appearance::Dark),
+        ),
     }
 }
 
@@ -388,6 +392,13 @@ pub(crate) mod tests {
                 assert_eq!(
                     theme(appearance, Some(colour)).session(),
                     wanted,
+                    "{colour:?}"
+                );
+                // The ground is washed with the dark form in both.
+                let washed = super::Theme::new(appearance, wanted, rgb(dark).into());
+                assert_eq!(
+                    theme(appearance, Some(colour)).ground_corner(),
+                    washed.ground_corner(),
                     "{colour:?}"
                 );
             }

@@ -170,7 +170,9 @@ fn strip(active: bool, width: Pixels, theme: &Theme) -> gpui::Div {
     // 2]`), so the ramp's own three stops (violet, pink, orange) are two adjacent
     // two-stop gradients, half the width each, not one three-stop gradient GPUI cannot
     // represent - the same band-by-band technique `status::bar`'s own running fill uses.
-    let backdrop: gpui::AnyElement = if active {
+    //
+    // Any other strip has the pane's own fill, which is see-through, so it is not painted again.
+    let backdrop = active.then(|| {
         let ramp = theme.ramp();
         let half = |from: gpui::Hsla, to: gpui::Hsla| {
             div().flex_grow(1.0).h_full().bg(gpui::linear_gradient(
@@ -185,15 +187,7 @@ fn strip(active: bool, width: Pixels, theme: &Theme) -> gpui::Div {
             .flex()
             .child(half(ramp.stops[0].1, ramp.stops[1].1).rounded_tl(foundations::RADIUS_SURFACE))
             .child(half(ramp.stops[1].1, ramp.stops[2].1).rounded_tr(foundations::RADIUS_SURFACE))
-            .into_any_element()
-    } else {
-        div()
-            .absolute()
-            .inset_0()
-            .rounded_t(foundations::RADIUS_SURFACE)
-            .bg(theme.surface_pane())
-            .into_any_element()
-    };
+    });
     div()
         .relative()
         .h(foundations::PANE_CAPTION)
@@ -201,7 +195,7 @@ fn strip(active: bool, width: Pixels, theme: &Theme) -> gpui::Div {
         .flex()
         .items_center()
         .text_size(foundations::UI_SMALL)
-        .child(backdrop)
+        .children(backdrop)
 }
 
 /// The caption's title.

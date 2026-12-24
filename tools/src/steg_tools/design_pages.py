@@ -618,6 +618,7 @@ _SIZES_FIELDS: dict[str, Position] = {
     "radius.round": DeclaredUnseen('drawn as an unlabelled swatch ("fully round: chips of colour, bars"), no px number and no name at all', expected=dict),
     "status.ring": Checked("sentence_mismatches", expected=dict, recurses=True),
     "scrim": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "wash.layout": DeclaredUnseen("only in App.dc.html's own script block (`ground`), out of scope entirely", expected=dict),
     "row.gap": DeclaredUnseen("only on Layout.dc.html, out of scope entirely", expected=dict),
     "stack.gap": DeclaredUnseen("only on Layout.dc.html, out of scope entirely", expected=dict),
     "track.layout": DeclaredUnseen("only on Layout.dc.html, out of scope entirely", expected=dict),

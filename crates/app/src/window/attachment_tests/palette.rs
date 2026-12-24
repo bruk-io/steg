@@ -24,6 +24,7 @@ use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 mod closing;
 mod colour;
 mod ended;
+mod fills;
 mod find;
 mod strip;
 mod tabs_scroll;

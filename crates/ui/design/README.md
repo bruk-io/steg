@@ -37,7 +37,7 @@ a bare `#`-prefixed hex literal, or the bare string `"session"`. Nothing else.
   `name`, `dark`, `light`, `use`.
 - `colour_aliases` — names that are themselves a reference to one of `colours`
   (`blocked`, `done`, `error`), never a second hex for the same value.
-- `opacities` — named values that are an opacity, not a colour (`faint`). The one with a
+- `opacities` — named values that are an opacity, not a colour (`faint`, `wash`, `wash.pane`, `wash.raised`). The one with a
   single form for light and dark, `icon.quiet`, is under `sizes`.
 - `ramps` — the two named ramps (`ramp`, `ramp.extended`), each an ordered list of
   colour references with a stop percentage.

@@ -24,10 +24,10 @@ pub fn render(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let (background, colour) = match state {
-        State::AtRest => (theme.surface_raised(), theme.text_secondary()),
+        State::AtRest => (theme.fill_raised(), theme.text_secondary()),
         State::UnderPointer => (theme.fill_quiet(), theme.text()),
         State::Pressed => (theme.outline(), theme.text()),
-        State::CannotBeUsed => (theme.surface_raised(), theme.text_muted()),
+        State::CannotBeUsed => (theme.fill_raised(), theme.text_muted()),
     };
     let id = id.into();
     let button = div()

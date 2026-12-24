@@ -31,9 +31,9 @@ pub fn render(
     let (background, text_colour) = if pressed {
         (theme.fill_quiet(), theme.text())
     } else if hovered {
-        (theme.surface_raised(), theme.text())
+        (theme.fill_raised(), theme.text())
     } else {
-        (theme.surface_pane(), theme.text_secondary())
+        (theme.fill_pane(), theme.text_secondary())
     };
     let id = id.into();
     let chip = div()

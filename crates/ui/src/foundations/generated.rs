@@ -335,6 +335,30 @@ impl Theme {
         }
     }
 
+    /// Design name: "wash". How much of the open session's colour, in its dark form, is mixed into surface.ground at the window's top left corner (App.dc.html, `ground`: `mix(c.rail, colours[ses.colour][0], light ? 0.3 : 0.2)`)
+    pub fn wash(&self) -> f32 {
+        match self.appearance {
+            Appearance::Dark => 0.2,
+            Appearance::Light => 0.3,
+        }
+    }
+
+    /// Design name: "wash.pane". White over the wash: a pane that is not active, a session chip (App.dc.html, `c.bg`)
+    pub fn wash_pane(&self) -> f32 {
+        match self.appearance {
+            Appearance::Dark => 0.04,
+            Appearance::Light => 0.5,
+        }
+    }
+
+    /// Design name: "wash.raised". White over the wash: the active pane, the selected tab, buttons (App.dc.html, `c.raised`)
+    pub fn wash_raised(&self) -> f32 {
+        match self.appearance {
+            Appearance::Dark => 0.1,
+            Appearance::Light => 1.0,
+        }
+    }
+
     /// Design name: "tint". The open session's track fill in the top bar
     pub fn tint(&self) -> (Hsla, f32) {
         (self.session, 0.18)
@@ -615,6 +639,20 @@ pub const STATUS_RING: StatusRing = StatusRing {
 };
 
 pub const STATUS_RING_DESCRIPTION: &str = "diameter 16px, thickness 2px";
+
+#[derive(Debug, Clone, Copy)]
+pub struct WashLayout {
+    pub angle: f32,
+    pub plain_from: f32,
+}
+
+/// Design name: "wash.layout". The way the wash fades, in degrees as CSS counts them, and how far along it is plain surface.ground again, in percent (App.dc.html, `ground`: `linear-gradient(135deg, ... 0%, ' + c.rail + ' 75%)`)
+pub const WASH_LAYOUT: WashLayout = WashLayout {
+    angle: 135.0,
+    plain_from: 75.0,
+};
+
+pub const WASH_LAYOUT_DESCRIPTION: &str = "angle 135, plain_from 75";
 
 #[derive(Debug, Clone, Copy)]
 pub struct RowGap {

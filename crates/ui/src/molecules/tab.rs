@@ -76,7 +76,7 @@ pub fn render(
     let title = title.into();
     let (background, text_colour, weight) = if selected {
         (
-            theme.surface_raised(),
+            theme.fill_raised(),
             theme.text(),
             foundations::UI_BODY.weight_selected,
         )

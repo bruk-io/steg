@@ -1,0 +1,51 @@
+# The other half of `mouse-point-pane-padding.toml` (`a-window-to-work-in` task 15, R15): a raw
+# pixel point that reaches a program, and one that reaches nothing. A press well inside the one
+# pane's grid produces the mouse-reporting program's own SGR bytes; a press in the window's own
+# outer margin, in no pane's rectangle (`mouse::pane_at_point`), produces nothing.
+#
+# Geometry: the window is a fixed 900x600 (`main.rs`'s own `open_window` size). With no
+# split at all, the one pane's own grid is inside the pane's rectangle, which is the window
+# inset by `PANE_GAP.resting` (6px) on every edge - from (6, 6) to (894, 594). `x = 2.0` sits
+# inside that 6px margin; `x = 450.0` sits well inside the grid.
+#
+# `program`: the same mouse-reporting technique `mouse-report.toml` already uses - `stty raw
+# -echo` (no tty-driven line editing or local echo), a steady-cursor request (`\e[2 q`,
+# `the-cursor-animates-by-default` task 04's own addition - without it the dissolve would
+# animate during this scenario's own idle waits, for a reason unrelated to what this proves,
+# and the two runs this task diffs byte-identical would not be), SGR extended mouse reports
+# (`\e[?1006h`) and button-event tracking (`\e[?1002h`), then `exec`s into `hexdump` (BSD
+# `hexdump`'s own one-byte-per-line form, `mouse-report.toml`'s own doc on why, not GNU
+# `od`) - a report landing prints visible decimal digits in the still; nothing landing
+# leaves the screen exactly as `stty`'s own raw mode left it.
+program = ["sh", "-c", "stty raw -echo; printf '\\033[2 q\\033[?1006h\\033[?1002h'; exec hexdump -v -e '1/1 \"%u\\n\"'"]
+
+# Settles the mode-enabling printf (the same blind settle wait `scrollback.toml`'s own
+# first step already is, for the same reason).
+[[step]]
+wait_ms = 200
+
+# A point well inside the one pane's own grid - `cell_at_point` resolves any point inside
+# the pane's own bounds to a real cell, not only one landing exactly on a cell's own
+# corner, so this reaches `on_mouse_down`'s own report path the same way a grid-cell step
+# already does.
+[[step]]
+mouse = "down"
+x = 450.0
+y = 300.0
+
+[[step]]
+mouse = "up"
+x = 450.0
+y = 300.0
+
+# The window's own outer margin: `x = 2.0` is left of the one pane's rectangle, which starts at
+# `x = 6.0`. Nothing is claimed and nothing reaches the program - checked over the following
+# `wait_ms` step, never assumed.
+[[step]]
+mouse = "down"
+x = 2.0
+y = 300.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200

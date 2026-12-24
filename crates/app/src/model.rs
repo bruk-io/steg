@@ -45,6 +45,16 @@ pub(crate) fn run_columns(run: &steg_sdk::Run) -> u16 {
     }
 }
 
+/// How many columns one grapheme of `run` spans - `run_columns`'s own per-run total
+/// divided evenly across its graphemes, since a `Run`'s own `style.wide` applies to every
+/// grapheme in it alike (`run_columns`'s own doc: one style, one width, for the whole run).
+pub(crate) fn columns_per_grapheme(run: &steg_sdk::Run) -> u16 {
+    match run.style.wide {
+        Wide::Wide => 2,
+        Wide::Narrow | Wide::SpacerHead | Wide::SpacerTail => 1,
+    }
+}
+
 /// The terminal's drawable state: a grid, its own size as the server last reported it, its
 /// rows and cursor, R4's own four input-mode facts (doc-16; `Screen`'s own doc on each
 /// field), and the pane-wide sequence number of the last update actually applied. `mouse`

@@ -14,23 +14,26 @@ use std::thread::JoinHandle;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, Context, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    App, AsyncWindowContext, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _, Subscription, Task,
     TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
+use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
 
-use crate::client::{self, Client, ClientEvent, Writer};
+use crate::actions::{Action, PaneAction, action_for};
+use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
 use crate::keys;
 use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
-use crate::mouse::{self, Decision, Gesture, PointerCapture};
+use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
 use crate::scrollback::Scrollback;
+use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::terminal_element::{self, CursorFadeState, RowCache};
@@ -78,7 +81,7 @@ struct AttachedState {
     /// at paint time, so a frame's own join (`Scrollback::rows_to_draw`) never clones the
     /// rows it draws (item 7). `handle_client_event`'s `Update` arm calls `Scrollback::
     /// observe_screen` on every update; `on_scroll` moves the anchor; a key press or a
-    /// paste resets it (`send_bytes`, `on_key_down`'s own paste branch). C3 (decided):
+    /// paste resets it (`Phase::send_typed`, `on_key_down`'s own paste branch). C3 (decided):
     /// this is the only place the anchor lives - nothing is added to the server.
     scrollback: Rc<RefCell<Scrollback>>,
     /// The fractional row this task's own wheel/trackpad accumulator (`accumulate_scroll_
@@ -91,6 +94,16 @@ struct AttachedState {
     /// Which button this window's own pointer currently holds down, and whether its press
     /// was reported - `mouse::PointerCapture`'s own doc (task 10's second pull request).
     pointer_capture: PointerCapture,
+    /// The text selected in this pane, if any. Shared with the paint closure like `model`
+    /// and `scrollback`, so the highlight is read at the moment it is drawn.
+    selection: Rc<RefCell<Option<Selection>>>,
+    /// `a-window-to-work-in` task 11's own half of the two-fact removal rule: `true` once
+    /// a fresh layout no longer names this pane, before its own `Ended` has arrived. Kept
+    /// drawn either way; `Ended`'s own arm (`handle_client_event`) is what actually removes
+    /// the entry, the moment it sees this already `true` - never a further reconciliation
+    /// cycle waiting to notice. `false` for the whole of an ordinary attachment's life, the
+    /// same posture `ended` above already has.
+    layout_gone: bool,
 }
 
 /// The one connection this window keeps (decision-5 point 2), shared by every pane
@@ -127,14 +140,9 @@ struct Attachment {
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
     /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
     /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
-    /// recorded here, unread by anything in this file yet, for the reconciliation task
-    /// (11) to decide what the window shows when it is `false` (the server refused the
-    /// subscription, or its reply did not decode - `startup::Attached::watching`'s own
-    /// doc has the two cases). This task carries no behaviour keyed on it at all.
-    #[expect(
-        dead_code,
-        reason = "task 11 is what reads this; nothing does yet, anywhere in this crate"
-    )]
+    /// `false` when the server refused it or its reply did not decode. No
+    /// `ClientEvent::Tree` then ever arrives, so nothing is reconciled: `split_pane` reads
+    /// this, because a window that will never draw its split must not wait for it.
     watching: bool,
     /// The tab-wide size last actually declared (`a-window-to-work-in` task 04) - this
     /// attachment's own half of the resize coalescer [`size::declare_if_changed`] runs,
@@ -144,6 +152,84 @@ struct Attachment {
     /// leaf this window has not yet declared its own size for, so it still needs
     /// declaring on its own schedule, deduplicated the same way, not on every pane's.
     declared_tab_size: Cell<GridSize>,
+    /// The tab's own typed identifier (`a-window-to-work-in` task 11, `startup::Attached`'s
+    /// own new field) - what `qualifies_for_reconciliation` compares a `pane.focused`/
+    /// `tab.focused` event's own `tab` field against, never `tab_target` (a formatted
+    /// string, the wrong type to compare a typed id against - rust.md).
+    tab_id: steg_sdk::TabId,
+    /// The window's own content area in pixels, cached here (`a-window-to-work-in` task
+    /// 11) rather than read from `Window` at reconciliation time: `handle_client_event`
+    /// has no `&mut Window` (the receive task's own `weak.update`, not `update_in` -
+    /// checked directly), and widening it to get one would turn every reconciliation
+    /// decision impure and un-window-less-testable, the opposite of `crates/app/
+    /// CLAUDE.md`'s own rule. Set once here at attach (`apply_startup_result`'s own
+    /// `content`, already computed there) and kept current by every real resize
+    /// (`on_resize`, which already has a `&mut Window` of its own) - never anywhere else,
+    /// so the two can never drift.
+    content: Cell<Bounds<Pixels>>,
+    /// What a reconciliation cycle (`a-window-to-work-in` task 11) is doing right now -
+    /// `Reconciliation::Idle` outside any cycle, the state this field starts and always
+    /// returns to. `reconciliation_pending`, beside it, is the other half of the task's
+    /// own "one reconciliation at a time" rule: set when a qualifying event arrives while
+    /// this is not `Idle`, cleared and acted on the moment this returns to it.
+    reconciliation: Reconciliation,
+    reconciliation_pending: bool,
+    /// Mints this attachment's own [`CallTag`] for every `tab.show`/`pane.attach` a
+    /// reconciliation cycle sends - a plain, strictly increasing counter, never the
+    /// server's own wire id (`client.rs`'s own `CallTag` doc: opaque to that crate,
+    /// chosen by the caller). One counter for the whole attachment, not one per cycle:
+    /// nothing about a tag needs to be low or to reset: client.rs's own `PendingRequests`
+    /// map is keyed by the server's wire id, never by this value, so two different
+    /// cycles' own tags are free to differ by any amount.
+    next_call_tag: Cell<CallTag>,
+    /// How many reconciliation cycles in a row have ended without committing anything
+    /// (review round 2's own finding: a refused attach means the fetched record is stale,
+    /// so the right response is to fetch again at once, not to wait for a further event -
+    /// but a server that keeps refusing must not be hammered forever). Reset to `0` the
+    /// moment a cycle actually commits; checked against [`MAX_CONSECUTIVE_UNCOMMITTED_
+    /// CYCLES`] before each immediate retry.
+    consecutive_uncommitted_cycles: u8,
+    /// R1's own one exception (`a-window-to-work-in` task 06): `Some((tag, pane_id))` for
+    /// the span between a click's or a key's own `pane.focus` (tagged `tag`, through the
+    /// general call path task 29 built) and that request's own reply - during which
+    /// `current_pane_for_display` reads `pane_id` here instead of `Attachment::
+    /// current_pane`, since the latest fetched tree is, for exactly that span, known to be
+    /// stale (the request that will change it has already gone out but not yet been
+    /// answered). Cleared the instant that reply arrives, `Ok` or `Err` alike
+    /// (`handle_focus_reply`), or the instant a reconciliation cycle commits a tab the server
+    /// fetched after this request, or one that no longer has the pane (`settle_focus`) -
+    /// never outlives the one gap it exists to close (R1's own words). On `Attachment`, not a new `AppWindow` field
+    /// (task.md's own word, departed from here): `current_pane_for_display` already takes
+    /// `&Attachment`, and this field's own lifetime - one connection's belief about that
+    /// connection's own tree - is `Attachment`'s, not the window's.
+    unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    /// The last `pane.focus` the server granted, for a reconciliation that commits a tab
+    /// fetched before it (`settle_focus`).
+    granted_focus: Option<(CallTag, steg_sdk::PaneId)>,
+    /// The `pane.split` whose new pane is not drawn yet. The server already has that pane as
+    /// current while this window still shows the old one, so until it is drawn a close or
+    /// another split would act on the wrong pane. Ends when the split is refused, or a tab
+    /// fetched after it is committed.
+    undrawn_split: Option<CallTag>,
+}
+
+/// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
+/// 11, review round 2): one retry already covers the case the orchestrator's own finding
+/// named directly - the fetched record stale by exactly one further change; a second
+/// covers a tree still settling after a short burst of changes (several splits made in
+/// one breath, say); a third failing too means something is refusing persistently, not
+/// momentarily - retrying further would only spend more of the connection's own round
+/// trips for no gain, so the window stops here and waits for the next real event instead,
+/// which arrives the moment the tree moves again.
+const MAX_CONSECUTIVE_UNCOMMITTED_CYCLES: u8 = 3;
+
+/// Whether a cycle that just ended without committing (a refused attach - `handle_pane_
+/// attach_reply`'s own `any_refused`) should fetch again immediately, or stop and wait for
+/// the next real event instead ([`MAX_CONSECUTIVE_UNCOMMITTED_CYCLES`]'s own doc has the
+/// reasoning for the bound itself). Pure, so the bound's own edge - the last immediate
+/// retry, and the first refusal that is not retried - is testable with no socket.
+fn should_retry_immediately(consecutive_uncommitted_cycles: u8) -> bool {
+    consecutive_uncommitted_cycles < MAX_CONSECUTIVE_UNCOMMITTED_CYCLES
 }
 
 /// What the window shows right now (TASK-1.117's plan §3/§6). `Attached` wraps one
@@ -166,6 +252,53 @@ enum Phase {
     Disconnected(String),
 }
 
+/// What a reconciliation cycle (`a-window-to-work-in` task 11) is doing right now -
+/// `Attachment::reconciliation`'s own type. `Idle` outside any cycle; everything else is
+/// one cycle in flight, each step keyed by a [`CallTag`] this attachment itself minted
+/// (`Attachment::next_call_tag`), since `client.rs` leaves that value entirely up to the
+/// caller. The cycle itself is plain data with no decision of its own baked in - every
+/// actual decision (which leaves are new, which panes a fresh layout drops, whether a
+/// second qualifying event starts a cycle or only sets `reconciliation_pending`) is a free
+/// function beside this one, window-less-testable on its own
+/// (`qualifies_for_reconciliation`, `decide_new_leaves_to_attach`, `decide_fresh_layout_
+/// removals`, `on_qualifying_event`) - `Phase`'s own methods are the only code that ever
+/// constructs or matches this enum for real.
+enum Reconciliation {
+    Idle,
+    /// `tab.show` sent, for this attachment's own tab; its own reply not back yet.
+    AwaitingShow {
+        tag: CallTag,
+    },
+    /// The fresh `TabRecord` is in hand; `outstanding` names every leaf it lists that
+    /// `panes` does not yet have an entry for, each with its own `pane.attach` sent and
+    /// not yet answered - this cycle cannot reach `Idle` again until every one of them
+    /// has answered, refused or not (task.md's own per-pane soft skip). Keyed by the
+    /// `CallTag` minted for that one attach, since that is the only thing a matching
+    /// `ClientEvent::Attached` carries back. `any_refused` (review round 2's own finding
+    /// on this task's pull request - a real bug, not a style nit) records whether any one
+    /// of them came back refused: once `true`, `fresh` is stale by definition (the server
+    /// has already moved the tree again) and `commit_reconciliation` must never be called
+    /// with it - see `handle_pane_attach_reply`'s own doc on the all-or-nothing rule this
+    /// exists to enforce.
+    AwaitingAttaches {
+        /// The `tab.show` that fetched `fresh`: a request with a later tag is one the server
+        /// had not seen when it answered.
+        show_tag: CallTag,
+        fresh: steg_sdk::TabRecord,
+        outstanding: HashMap<CallTag, (steg_sdk::PaneId, String)>,
+        any_refused: bool,
+    },
+}
+
+/// What a mouse button going down did: whether it landed in a live pane, which takes it, and
+/// whether to repaint.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pressed {
+    handled: bool,
+    repaint: bool,
+}
+
+/// Input lives here, not on `AppWindow`, so a test drives the real path without a window.
 impl Phase {
     /// The tab's own `current_pane` as of attach (task.md's "Amended 2026-12-21 - every
     /// call site," the "tab's own `current_pane`, renamed to say so" bullet) and the one
@@ -181,8 +314,24 @@ impl Phase {
     fn current_pane_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
         match self {
             Self::Attached(attachment) => {
-                let current = attachment.current_pane;
+                let current = current_pane_for_display(attachment);
                 Some((attachment.panes.get_mut(&current)?, &mut attachment.writer))
+            }
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// The pane holding a pressed button, and the shared writer - where a release or a drag
+    /// goes (R7: a gesture "keeps going to the pane that captured it until release"), even
+    /// if the current pane has changed since the press.
+    fn capturing_pane_and_writer_mut(&mut self) -> Option<(&mut AttachedState, &mut Writer)> {
+        match self {
+            Self::Attached(attachment) => {
+                let capturing = capturing_pane(&attachment.panes)?;
+                Some((
+                    attachment.panes.get_mut(&capturing)?,
+                    &mut attachment.writer,
+                ))
             }
             Self::Connecting | Self::Disconnected(_) => None,
         }
@@ -193,10 +342,254 @@ impl Phase {
     /// check, `bounds_for_range`).
     fn current_pane(&self) -> Option<&AttachedState> {
         match self {
-            Self::Attached(attachment) => attachment.panes.get(&attachment.current_pane),
+            Self::Attached(attachment) => {
+                attachment.panes.get(&current_pane_for_display(attachment))
+            }
             Self::Connecting | Self::Disconnected(_) => None,
         }
     }
+
+    /// A mouse button going down anywhere in the window. `a-window-to-work-in` task 06
+    /// (R7): hit-tests `event.position` against *every* pane's own rectangle
+    /// (`layout::pane_rectangles`, recomputed fresh against `Attachment::layout`/`content`,
+    /// never `AttachedState::last_bounds`, which is the *content-padded* rectangle
+    /// `terminal_element`'s own canvas closure stores, not the gap-separated outer one R7
+    /// means by "a pane's own rectangle"; composing the gap at the window's own edge and
+    /// every split boundary is `pane_rectangles`'s own job already, confirmed directly: a
+    /// point in the gap or the window's own padding falls inside no rectangle, so
+    /// `pane_at_point` answering `None` there needs nothing further from this method).
+    /// `mouse::mouse_down_outcome` then decides, against `current_pane_for_display`'s own
+    /// belief (never `Attachment::current_pane` raw, so a second click on a pane whose own
+    /// `pane.focus` is still outstanding is itself ordinary): a hit on a different pane
+    /// sends `pane.focus` through the general call path (task 29) and is swallowed entirely:
+    /// no mouse report, no selection, no `pointer_capture` press, for either pane,
+    /// task.md's own "two distinct results of one call, never both for one mouse-down"; a
+    /// hit on the already-current pane is exactly today's own handling, unchanged, now
+    /// keyed to that pane's own state instead of `current_pane_and_writer_mut`'s own
+    /// stale-during-the-gap resolution. A hit on a pane that has already ended changes
+    /// nothing either way - never expected to be clicked, but never assumed away - except
+    /// that a left press clears its selection.
+    fn press(&mut self, event: &MouseDownEvent) -> Pressed {
+        let Self::Attached(attachment) = self else {
+            return Pressed::default();
+        };
+        let content = attachment.content.get();
+        let rects = layout::pane_rectangles(&attachment.layout, content);
+        let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
+            return Pressed::default();
+        };
+        let Some(state) = attachment.panes.get_mut(&hit) else {
+            return Pressed::default();
+        };
+        if state.ended.is_some() {
+            return Pressed {
+                handled: false,
+                repaint: press_in_pane(state, event),
+            };
+        }
+        let current = current_pane_for_display(attachment);
+        // The real outcome, decided once and matched on below - `mouse_down_report_bytes`
+        // is called with this same value for *both* arms, so a `Focus` outcome's own
+        // "never reports" (task.md's own "two distinct results of one call, never both")
+        // is this handler's own live behaviour, not a claim about a function production
+        // calls only with an `Ordinary` literal built fresh for the call (which would
+        // leave the `Focus(_) => None` arm unreachable here, and the property unproven).
+        let outcome = mouse::mouse_down_outcome(hit, current);
+
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        let state = panes
+            .get_mut(&hit)
+            .expect("every leaf of the committed layout has a panes entry");
+        let mode = state.model.borrow().mouse();
+        let alternate_screen = state.model.borrow().alternate_screen();
+        // `None` when the clicked pane has never painted (no `last_bounds` yet) or the
+        // point lands outside its content area - feeds only the report path below, never
+        // gates the `Focus` arm's own `pane.focus` send: a pane with no bounds yet can
+        // still be focused, so this must never `return` the whole handler on a missing
+        // cell the way the pre-task-06 `Ordinary`-only body did.
+        let cell = state.last_bounds.get().and_then(|bounds| {
+            metrics::cell_at_point(
+                event.position,
+                bounds,
+                state.metrics.cell_width,
+                state.metrics.line_height,
+            )
+        });
+
+        if let Some(cell) = cell
+            && let Some(bytes) = mouse_down_report_bytes(
+                outcome,
+                mode,
+                alternate_screen,
+                event.button,
+                event.modifiers,
+                cell,
+            )
+        {
+            writer.send_input(state.stream, bytes);
+        }
+
+        let repaint = match outcome {
+            MouseDownOutcome::Focus(pane_id) => {
+                focus_pane(attachment, pane_id);
+                // R1's own text: the belief is set "synchronously inside the same click
+                // handler" - the fill mark (R6) must move this same frame, not wait for
+                // the reply.
+                true
+            }
+            MouseDownOutcome::Ordinary(_) => press_in_pane(state, event),
+        };
+        Pressed {
+            handled: true,
+            repaint,
+        }
+    }
+
+    /// A key typed for the current pane's program. True if the key means any bytes at all, even
+    /// with no pane to send them to, so the caller keeps it from the input method.
+    fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        let bytes = if let Some(state) = self.current_pane() {
+            key_bytes_for_model(
+                &state.model.borrow(),
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+            )
+        } else {
+            keys::key_to_bytes(
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+                false,
+            )
+        };
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        self.send_typed(bytes);
+        true
+    }
+
+    /// Does what a key asked of the current pane, which may have ended: an ended pane can still
+    /// be split, closed or left. `is_held` is a key repeating. Returns whether to repaint.
+    ///
+    /// A move names the pane it goes to, chosen from the layout on screen, rather than a
+    /// direction for the server to resolve against a layout that may already be newer: the
+    /// keys typed next must go where the server puts the focus.
+    fn act(&mut self, action: PaneAction, is_held: bool) -> bool {
+        if is_held && !action.repeats() {
+            return false;
+        }
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let current = current_pane_for_display(attachment);
+        match action {
+            PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_split.is_some() => false,
+            PaneAction::Split(direction) => {
+                split_pane(attachment, current, direction);
+                false
+            }
+            PaneAction::Close => {
+                close_pane(attachment, current);
+                false
+            }
+            PaneAction::Focus(direction) => {
+                let layout = &attachment.layout;
+                let Some(next) = layout
+                    .neighbour(current, direction)
+                    .or_else(|| layout.far_edge_pane(current, direction))
+                else {
+                    return false;
+                };
+                focus_pane(attachment, next);
+                true
+            }
+        }
+    }
+
+    /// Sends `bytes` as input, if attached - a no-op otherwise (there is no writer before
+    /// `Phase::Attached`, and nowhere for a keystroke typed before then to go), and also
+    /// a no-op once the pane has ended (TASK-1.129, AC #2's "sends no further input") -
+    /// covers both the raw key path (`type_key`) and the IME's committed-text path
+    /// (`replace_text_in_range`), the two callers that funnel through here. `Writer::
+    /// disarm` is what actually guarantees nothing reaches the wire either way; this is
+    /// for clarity, not load-bearing on its own.
+    fn send_typed(&mut self, bytes: Vec<u8>) {
+        if let Some((state, writer)) = self.current_pane_and_writer_mut()
+            && state.ended.is_none()
+        {
+            // R3: "typing a key ... returns the view to the live screen first" - every
+            // byte this app ever sends to the program goes through this one function
+            // (the IME's committed-text path included), so this is the one place that
+            // guarantee needs stating once.
+            state.scrollback.borrow_mut().reset();
+            writer.send_input(state.stream, bytes);
+        }
+    }
+}
+
+/// Calls `method` with this connection's next tag, which is returned to match the reply by.
+fn send_call(attachment: &mut Attachment, method: &str, params: Map<String, Value>) -> CallTag {
+    let tag = attachment.next_call_tag.get();
+    attachment.next_call_tag.set(tag + 1);
+    attachment.writer.call(tag, method.to_owned(), params);
+    tag
+}
+
+/// A call's parameters, starting with the pane it acts on. `None` once that pane is gone.
+fn params_for_pane(attachment: &Attachment, pane: steg_sdk::PaneId) -> Option<Map<String, Value>> {
+    let target = attachment.panes.get(&pane)?.pane_target.clone();
+    Some(Map::from_iter([(
+        "target".to_owned(),
+        Value::String(target),
+    )]))
+}
+
+/// Asks for a new pane on `direction`'s side of `pane`. The server makes it current, and the
+/// next reconciliation draws it.
+fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: steg_sdk::Direction) {
+    let Some(mut params) = params_for_pane(attachment, pane) else {
+        return;
+    };
+    let word = match direction {
+        steg_sdk::Direction::Left => "left",
+        steg_sdk::Direction::Right => "right",
+        steg_sdk::Direction::Up => "up",
+        steg_sdk::Direction::Down => "down",
+    };
+    params.insert("direction".to_owned(), Value::String(word.to_owned()));
+    let tag = send_call(attachment, "pane.split", params);
+    if attachment.watching {
+        attachment.undrawn_split = Some(tag);
+    }
+}
+
+/// Asks for `pane` to be closed, never by force: the server refuses while a program is running
+/// in it, and the pane then stays as it was.
+fn close_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    if let Some(params) = params_for_pane(attachment, pane) {
+        send_call(attachment, "pane.close", params);
+    }
+}
+
+/// Asks for `pane` to be current, and treats it as current until the server answers (R1).
+fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    if let Some(params) = params_for_pane(attachment, pane) {
+        let tag = send_call(attachment, "pane.focus", params);
+        attachment.unanswered_focus_request = Some((tag, pane));
+    }
+}
+
+/// Says that the panes of a tab that has gone were closed. A running pane says so itself when
+/// its stream ends; one whose program had already ended hears nothing more. True if any had.
+fn mark_ended_panes_closed(panes: &mut HashMap<steg_sdk::PaneId, AttachedState>) -> bool {
+    let mut any = false;
+    for reason in panes.values_mut().filter_map(|state| state.ended.as_mut()) {
+        *reason = steg_sdk::EndReason::Closed;
+        any = true;
+    }
+    any
 }
 
 /// a-window-to-work-in/26: resolves a stream-borne event's own stream to that pane's
@@ -242,15 +635,200 @@ fn should_replace_phase_on_disconnect<V>(
     panes.is_empty() || !panes.values().all(is_ended)
 }
 
+/// Whether a decoded `TreeEvent` qualifies this attachment for a reconciliation cycle
+/// (`a-window-to-work-in` task 11, task.md's own "What to build"): `pane.created`,
+/// `pane.closed`, `tab.created` and `tab.closed` always do, cheaply and unconditionally -
+/// a fresh `tab.show`-and-diff is idempotent, so reconciling for a tab/pane that was never
+/// this attachment's own costs nothing beyond one round trip that finds no difference.
+/// `pane.focused`/`tab.focused` qualify only when their own `tab` field names the tab
+/// already shown (task.md's own words, literally) - every other variant (a session event,
+/// a cwd/title/bell/status/setting change) never qualifies at all.
+fn qualifies_for_reconciliation(event: &steg_sdk::TreeEvent, tab_id: steg_sdk::TabId) -> bool {
+    match event {
+        steg_sdk::TreeEvent::PaneCreated { .. }
+        | steg_sdk::TreeEvent::PaneClosed { .. }
+        | steg_sdk::TreeEvent::TabCreated { .. }
+        | steg_sdk::TreeEvent::TabClosed { .. } => true,
+        steg_sdk::TreeEvent::PaneFocused { tab, .. }
+        | steg_sdk::TreeEvent::TabFocused { tab, .. } => *tab == tab_id,
+        steg_sdk::TreeEvent::SessionCreated { .. }
+        | steg_sdk::TreeEvent::SessionClosed { .. }
+        | steg_sdk::TreeEvent::SessionFocused { .. }
+        | steg_sdk::TreeEvent::PaneCwdChanged { .. }
+        | steg_sdk::TreeEvent::PaneTitleChanged { .. }
+        | steg_sdk::TreeEvent::PaneBell { .. }
+        | steg_sdk::TreeEvent::PaneExited { .. }
+        | steg_sdk::TreeEvent::PaneStatusChanged { .. }
+        | steg_sdk::TreeEvent::SettingChanged { .. } => false,
+    }
+}
+
+/// Which of a fresh layout's own leaves `panes` has no entry for yet - the ones this
+/// reconciliation cycle must send a `pane.attach` for (task.md's own "attach a pane newly
+/// present"). Generic over `V`, the same window-less-testing reason every other pure
+/// decision here is (`crates/app/CLAUDE.md`).
+fn decide_new_leaves_to_attach<V>(
+    panes: &HashMap<steg_sdk::PaneId, V>,
+    fresh_leaves: &[steg_sdk::PaneId],
+) -> Vec<steg_sdk::PaneId> {
+    fresh_leaves
+        .iter()
+        .copied()
+        .filter(|pane_id| !panes.contains_key(pane_id))
+        .collect()
+}
+
+/// Task 11's own two-fact removal rule, decided here and applied by the caller - never
+/// mutated directly inside this function, so the decision stays testable with no map to
+/// reset between assertions, the same shape [`should_replace_phase_on_disconnect`]
+/// already is. For every pane `fresh_leaves` no longer names: already `ended` (`Ended`
+/// arrived first, the natural-exit case already true today) means both facts are true
+/// now, so it goes in the first `Vec`, to be removed outright; not yet `ended` (the fresh
+/// layout is the *first* of the two facts this time) means it goes in the second, to be
+/// marked `layout_gone` and kept drawn - the second fact for `Ended`'s own arm
+/// (`handle_client_event`) to close later, without waiting for a further cycle. A pane
+/// `fresh_leaves` still names is in neither `Vec`, whatever its own `ended` state reads -
+/// the negative control task.md's own "Done when" names by name.
+fn decide_fresh_layout_removals<V>(
+    panes: &HashMap<steg_sdk::PaneId, V>,
+    fresh_leaves: &[steg_sdk::PaneId],
+    is_ended: impl Fn(&V) -> bool,
+) -> (Vec<steg_sdk::PaneId>, Vec<steg_sdk::PaneId>) {
+    let mut remove_now = Vec::new();
+    let mut mark_layout_gone = Vec::new();
+    for (pane_id, state) in panes {
+        if fresh_leaves.contains(pane_id) {
+            continue;
+        }
+        if is_ended(state) {
+            remove_now.push(*pane_id);
+        } else {
+            mark_layout_gone.push(*pane_id);
+        }
+    }
+    (remove_now, mark_layout_gone)
+}
+
+/// The other half of task.md's own "one reconciliation at a time" rule: whether a newly
+/// qualifying event should start a cycle right now, or only set `pending` for the
+/// current cycle to act on once it finishes (`take_pending_cycle`, beside this). Pure -
+/// no `Writer`, no socket - so the "exactly one more cycle, never two overlapping ones"
+/// case needs none to prove: call this twice while `reconciliation` stays non-`Idle` and
+/// `pending` is set only once, never un-set by the second call.
+fn on_qualifying_event(reconciliation: &Reconciliation, pending: &mut bool) -> bool {
+    if matches!(reconciliation, Reconciliation::Idle) {
+        true
+    } else {
+        *pending = true;
+        false
+    }
+}
+
+/// Reads and clears `reconciliation_pending` in one step - called the moment a cycle
+/// returns to `Reconciliation::Idle`, so a cycle queued behind it starts at once, and
+/// only once, never leaving a stale `true` for some later, unrelated trigger to
+/// misinterpret as its own.
+fn take_pending_cycle(pending: &mut bool) -> bool {
+    std::mem::take(pending)
+}
+
+/// Recomputes every leaf's own rectangle (`layout::pane_rectangles`) against `content`
+/// and redeclares each one's own size, then the tab-wide one - `a-window-to-work-in`
+/// task 04's own call order (`on_resize`'s own doc on why: a pane's own call needs no
+/// tab-wide size to exist first, and a later tab-wide declaration never changes a pane
+/// that already has its own). Pulled out of `on_resize` (`a-window-to-work-in` task 11)
+/// so reconciliation's own completion step calls exactly this, never a second,
+/// separately-worded copy that could drift from a real resize's own order - the one
+/// difference between the two callers is only ever which `layout`/`content` is handed
+/// in, never how either is turned into a declared size. Not generic over `V`
+/// (`AttachedState` is this function's own real target, unlike the pure decision
+/// functions above): `declare_pane_size_if_due`/`size::grid_size` already read concrete
+/// fields (`metrics`, `declared_size`, `stream`, `pane_target`) no toy type needs to
+/// stand in for, and every test of this function's own wire-level effect already needs a
+/// real `Writer` (`writer_and_server()`) regardless.
+fn declare_sizes_for_layout(
+    layout: &steg_sdk::Layout,
+    content: Bounds<Pixels>,
+    panes: &mut HashMap<steg_sdk::PaneId, AttachedState>,
+    writer: &mut Writer,
+    tab_target: &str,
+    declared_tab_size: &Cell<GridSize>,
+    current_pane: steg_sdk::PaneId,
+) {
+    let rects = layout::pane_rectangles(layout, content);
+    for (pane_id, rect) in rects {
+        let Some(state) = panes.get_mut(&pane_id) else {
+            continue;
+        };
+        if state.ended.is_some() {
+            continue;
+        }
+        let padded = size::padded_bounds(
+            rect,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        let computed = size::grid_size(
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
+            f32::from(state.metrics.cell_width),
+            f32::from(state.metrics.line_height),
+        );
+        let Some(next) = size::declare_pane_size_if_due(
+            state.ended.is_some(),
+            state.declared_size.get(),
+            computed,
+        ) else {
+            continue;
+        };
+        state.declared_size.set(next);
+        writer.declare_pane_size(
+            state.stream,
+            state.pane_target.clone(),
+            next.columns,
+            next.rows,
+        );
+    }
+
+    // The tab-wide call, sent last - see this function's own doc. Keyed by a *live*
+    // pane's own stream, preferring `current_pane` when it still qualifies
+    // (`on_resize`'s own doc on why a happens-to-have-ended pane must never be the key).
+    let live_pane_state = panes
+        .get(&current_pane)
+        .filter(|state| state.ended.is_none())
+        .or_else(|| panes.values().find(|state| state.ended.is_none()));
+    if let Some(live_pane_state) = live_pane_state {
+        let live_pane_stream = live_pane_state.stream;
+        let tab_wide_padded = size::padded_bounds(
+            content,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        let tab_wide_computed = size::grid_size(
+            f32::from(tab_wide_padded.size.width),
+            f32::from(tab_wide_padded.size.height),
+            f32::from(live_pane_state.metrics.cell_width),
+            f32::from(live_pane_state.metrics.line_height),
+        );
+        if let Some(next) = size::declare_if_changed(declared_tab_size.get(), tab_wide_computed) {
+            declared_tab_size.set(next);
+            writer.declare_size(
+                live_pane_stream,
+                tab_target.to_owned(),
+                next.columns,
+                next.rows,
+            );
+        }
+    }
+}
+
 /// Ends the one connection's client and writer (a-window-to-work-in/26: there is never
 /// more than one `(Client, Writer)` pair per connection, regardless of how many panes
 /// share it - task 25's own `end_every_attachment`, built against a map of independent
 /// pairs under the belief each pane would get its own connection, is simplified to this
 /// single-pair shape now that belief is settled otherwise). A plain function over the
-/// connection objects themselves, not over [`Attachment`] (which owns a `Task<()>` and a
-/// `Subscription`, neither constructible outside a real window - `crates/app/CLAUDE.md`'s
-/// own rule: what can be decided without a window is a plain function tested without
-/// one), so the window-less test below exercises exactly this and nothing else. `Client::
+/// connection objects themselves, not over [`Attachment`], because it needs nothing else of
+/// one, so the window-less test below exercises exactly this and nothing else. `Client::
 /// stop`/`Writer::stop` each shut their own socket down and join their own thread
 /// (`client.rs`'s own doc on both); calling both is everything `teardown` itself used to
 /// do for the one pair it now always has.
@@ -284,17 +862,82 @@ fn panes_in_layout_order<'a, V>(
 }
 
 /// Which pane is current, for painting (`a-window-to-work-in` task 05, R6's own
-/// provisional form, R1's spec text: "with no third source") - reads `Attachment::
-/// current_pane` directly, as it stood at the last attach or reconciliation.
+/// provisional form; task 06's own upgrade, R1's full rule, in place, per this
+/// function's own doc below - never a second helper): the app's own unanswered focus
+/// request (`Attachment::unanswered_focus_request`) when one is outstanding, since the
+/// latest fetched tree is, for exactly that span, known to be stale; `Attachment::
+/// current_pane` otherwise, as it stood at the last attach or reconciliation - no third
+/// source (R1's own spec text, quoted verbatim in that requirement's own name).
 ///
-/// **The one place to change**, not a second helper to add beside it: once `event.watch`
-/// is decoded (task 10, building now) and this window keeps a live `TabTree`/the app's own
-/// unanswered focus request (task 11), R1's full rule - that field first, this one
-/// otherwise - lands by changing this function's own input type and body, never by adding
-/// a second "which pane is current" source elsewhere; every caller already goes through
-/// this one function.
+/// **The one place to change**, not a second helper to add beside it - every caller
+/// already goes through this one function. The decision itself is `resolve_current_pane`,
+/// below, which takes only the two values it reads - never a second, competing "which pane is
+/// current" source: this is the only caller of it.
 fn current_pane_for_display(attachment: &Attachment) -> steg_sdk::PaneId {
-    attachment.current_pane
+    resolve_current_pane(attachment.unanswered_focus_request, attachment.current_pane)
+}
+
+/// R1's own full rule, decided here: `unanswered_focus_request`'s own pane id when it is
+/// `Some` (task.md's own words: "which pane is current is read from this field instead,
+/// exactly R1's own text"), `current_pane` otherwise. `tag` plays no part in which pane is
+/// current, only in matching the eventual reply (`handle_focus_reply`) - ignored here.
+fn resolve_current_pane(
+    unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    current_pane: steg_sdk::PaneId,
+) -> steg_sdk::PaneId {
+    unanswered_focus_request.map_or(current_pane, |(_, pane_id)| pane_id)
+}
+
+/// Which pane is current once the reply tagged `tag` has arrived, or `None` if that reply
+/// does not answer the outstanding focus request (so nothing changes). A granted focus is
+/// itself the server's word that the clicked pane is now current: falling back to
+/// `current_pane` instead would name the *previous* pane until the next reconciliation, and
+/// the fill and the keys would jump back to it in between. A refusal does fall back.
+fn resolve_focus_reply(
+    unanswered_focus_request: Option<(CallTag, steg_sdk::PaneId)>,
+    current_pane: steg_sdk::PaneId,
+    tag: CallTag,
+    granted: bool,
+) -> Option<steg_sdk::PaneId> {
+    let (awaiting, requested) = unanswered_focus_request?;
+    (awaiting == tag).then_some(if granted { requested } else { current_pane })
+}
+
+/// What a committed tab leaves of the window's own focus requests.
+#[derive(Debug, PartialEq, Eq)]
+struct SettledFocus {
+    unanswered: Option<(CallTag, steg_sdk::PaneId)>,
+    current_pane: steg_sdk::PaneId,
+}
+
+/// Which focus stands once `fresh`, fetched by the `tab.show` tagged `show_tag`, is committed.
+/// Tags count up and the server takes one connection's requests in order, so a focus request
+/// with a later tag is one `fresh` knows nothing of: it stands, answered or not, as long as
+/// its pane is still there (R8). Any other gives way to `fresh` (R1).
+fn settle_focus(
+    unanswered: Option<(CallTag, steg_sdk::PaneId)>,
+    granted: Option<(CallTag, steg_sdk::PaneId)>,
+    show_tag: CallTag,
+    fresh: &steg_sdk::TabRecord,
+) -> SettledFocus {
+    let leaves = fresh.layout.leaves();
+    let stands =
+        |(tag, pane): &(CallTag, steg_sdk::PaneId)| *tag > show_tag && leaves.contains(pane);
+    SettledFocus {
+        unanswered: unanswered.filter(stands),
+        current_pane: granted
+            .filter(stands)
+            .map_or(fresh.current_pane, |(_, pane)| pane),
+    }
+}
+
+/// The pane holding a pressed button, if any - at most one, since one pointer presses one
+/// pane at a time.
+fn capturing_pane(panes: &HashMap<steg_sdk::PaneId, AttachedState>) -> Option<steg_sdk::PaneId> {
+    panes
+        .iter()
+        .find(|(_, state)| state.pointer_capture.is_held())
+        .map(|(pane_id, _)| *pane_id)
 }
 
 /// Whether `pane_id` is the one `current_pane_for_display` names (`a-window-to-work-in`
@@ -421,12 +1064,14 @@ impl AppWindow {
         // reply sharing this same connection.
         let (events, mut receiver) = futures::channel::mpsc::unbounded();
         let pending_pages = client::pending_pages();
+        let pending_requests = client::pending_requests();
         let client = Client::start(
             attached.stream,
             attached.connection,
             attached.shutdown_handle,
             events.clone(),
             pending_pages.clone(),
+            pending_requests.clone(),
             attached.pending_tree_events,
         );
 
@@ -453,6 +1098,7 @@ impl AppWindow {
             writer_connection,
             events,
             pending_pages,
+            pending_requests,
         );
 
         // R2/R3: every pane's own rectangle inside the window's current content area -
@@ -570,6 +1216,8 @@ impl AppWindow {
                     scrollback: Rc::new(RefCell::new(scrollback)),
                     scroll_carry: Cell::new(0.0),
                     pointer_capture: PointerCapture::default(),
+                    selection: Rc::default(),
+                    layout_gone: false,
                 },
             );
         }
@@ -631,6 +1279,15 @@ impl AppWindow {
             panes,
             watching: attached.watching,
             declared_tab_size: Cell::new(tab_wide_size),
+            tab_id: attached.tab_id,
+            content: Cell::new(content),
+            reconciliation: Reconciliation::Idle,
+            reconciliation_pending: false,
+            next_call_tag: Cell::new(0),
+            consecutive_uncommitted_cycles: 0,
+            unanswered_focus_request: None,
+            granted_focus: None,
+            undrawn_split: None,
         }));
         cx.notify();
     }
@@ -661,38 +1318,12 @@ impl AppWindow {
                     eprintln!("unexpected Update for unregistered stream {stream}");
                     return false;
                 };
-                state.model.borrow_mut().apply(update);
-                // `Scrollback::observe_screen` reads the model's own fresh `top_row`/
-                // `oldest_row`/`alternate_screen` on every update - this is the one
-                // call site that keeps it in step with the live screen (module doc on
-                // `Scrollback`'s own fields): an epoch change, `oldest_row` advancing
-                // past the anchor, and the alternate screen all get noticed here, not
-                // reactively from `on_scroll` alone.
-                let model_ref = state.model.borrow();
-                state.scrollback.borrow_mut().observe_screen(
-                    model_ref.top_row(),
-                    model_ref.oldest_row(),
-                    model_ref.alternate_screen(),
-                );
-                let mouse_mode = model_ref.mouse();
-                drop(model_ref);
+                apply_update(state, update);
                 // Round 2's own item 2: a screen update is one of the events that can
                 // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
                 // advancing past the anchor), so it is re-driven here too, not only
                 // after a scroll.
                 drive_fetch(state, &mut attachment.writer);
-                // Task 10's own fix, review round 3 (orchestrator's own decision):
-                // the pane's own mouse mode turning off while a button is held clears
-                // the held state and sends nothing, even if the press was reported -
-                // xterm's own convention does not synthesise a release on a mode
-                // change, it simply stops generating reports from that point on, and
-                // a real release that happens after the mode turned off is never
-                // reported either. Scoped narrowly to the mode going `None` outright,
-                // not every tracking-level change - task.md's own literal wording
-                // ("the pane's mouse mode turns off"), a disclosed scope choice.
-                if mouse_mode.is_none() {
-                    state.pointer_capture.clear();
-                }
                 cx.notify();
                 false
             }
@@ -705,6 +1336,13 @@ impl AppWindow {
             // window closing (`teardown`) ever does.
             ClientEvent::Ended { stream, reason } => {
                 if let Phase::Attached(attachment) = &mut self.phase {
+                    // `a-window-to-work-in` task 11's own half of the two-fact removal
+                    // rule: read before `resolve_ended_stream` removes `stream`'s own
+                    // entry from `streams` below, the only way to still have the pane id
+                    // in hand afterwards to remove it from `panes` outright, if the fresh
+                    // layout already dropped it first (`layout_gone`, set only by a
+                    // reconciliation cycle's own completion step).
+                    let pane_id = attachment.streams.get(&stream).copied();
                     if let Some(state) =
                         resolve_ended_stream(&mut attachment.streams, &mut attachment.panes, stream)
                     {
@@ -720,6 +1358,16 @@ impl AppWindow {
                         // read for every pane on this connection, turning "this pane
                         // ended" into "the connection ended").
                         attachment.writer.disarm(stream);
+                        // Both facts are now true (task 11, task.md's "remove on
+                        // whichever arrives second"): the fresh layout already dropped
+                        // this pane, named here only by what it was already marked with,
+                        // and `Ended` has just arrived too - remove it at once, with no
+                        // further reconciliation cycle needed to notice.
+                        if state.layout_gone
+                            && let Some(pane_id) = pane_id
+                        {
+                            attachment.panes.remove(&pane_id);
+                        }
                     } else {
                         eprintln!("unexpected Ended for unregistered stream {stream}");
                     }
@@ -748,6 +1396,41 @@ impl AppWindow {
                 cx.notify();
                 true
             }
+            ClientEvent::Tree(event) => {
+                self.phase.handle_tree_event(&event);
+                false
+            }
+            ClientEvent::CallReply { tag, result } => {
+                if self.phase.handle_call_reply(tag, result) {
+                    cx.notify();
+                }
+                false
+            }
+            // A run-time `pane.attach`'s own reply - a reconciliation cycle's own second
+            // step, for each leaf `handle_show_reply` found missing from `panes`
+            // (`a-window-to-work-in` task 11). `handle_pane_attach_reply` is the only
+            // code that ever reads `Reconciliation::AwaitingAttaches`.
+            ClientEvent::Attached { tag, result } => {
+                if self
+                    .phase
+                    .handle_pane_attach_reply(tag, result, &self.clock)
+                {
+                    cx.notify();
+                }
+                false
+            }
+            // Task 29's own groundwork, still true after task 11: nothing in this file
+            // calls `Writer::detach` - this task's own removal is two-fact bookkeeping
+            // alone (task.md's own words: "a pane is never removed from `panes` ahead of
+            // its own `Ended` frame"), never a detach the window itself asks for. The
+            // task that switches which tab is shown (`30-follow-the-sessions-current-
+            // tab`) is the one that detaches a tab's own panes on the way out - that is
+            // the first real caller of `Writer::detach`, and the first task that must
+            // give this arm a real body and the refused-detach-rearms-the-writer test
+            // `client.rs`'s own review round 2 left as an obligation here. Placeholder
+            // only, the same shape and the same reason `ClientEvent::Tree` had one task
+            // ago - do not write a handler for an event nothing in this file produces.
+            ClientEvent::Detached { .. } => false,
             // Folds the reply into `Scrollback` (success or refusal either way clears
             // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
             // repaints. A landed, successful reply is one of round 2's own re-drive
@@ -757,9 +1440,6 @@ impl AppWindow {
             // changed, so an immediate re-drive would recompute and reissue the identical
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
-            // Task 10's own groundwork: decoding only, nothing acted on yet. Task 11
-            // replaces this arm with the reconciliation this event exists to drive.
-            ClientEvent::Tree(_) => false,
             ClientEvent::Page { stream, result } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
@@ -772,8 +1452,7 @@ impl AppWindow {
                 };
                 match result {
                     Ok(page) => {
-                        let visible_rows = visible_rows_for(state);
-                        state.scrollback.borrow_mut().apply_page(page, visible_rows);
+                        apply_page_reply(state, page);
                         drive_fetch(state, &mut attachment.writer);
                     }
                     Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
@@ -783,7 +1462,377 @@ impl AppWindow {
             }
         }
     }
+}
 
+/// Following the server's tree: here, like input, so a test drives it without a window. Each
+/// method that can change what is drawn returns whether to repaint.
+impl Phase {
+    /// The one trigger for a reconciliation cycle (`a-window-to-work-in` task 11).
+    /// `qualifies_for_reconciliation` decides whether this event is one of the six task.md
+    /// names; `on_qualifying_event` whether to start a cycle now or only queue one (the "one
+    /// reconciliation at a time" rule). Nothing drawn changes until a cycle completes.
+    fn handle_tree_event(&mut self, event: &steg_sdk::TreeEvent) {
+        if let Self::Attached(attachment) = self
+            && qualifies_for_reconciliation(event, attachment.tab_id)
+            && on_qualifying_event(
+                &attachment.reconciliation,
+                &mut attachment.reconciliation_pending,
+            )
+        {
+            self.begin_reconciliation_cycle();
+        }
+    }
+
+    /// The answer to a `pane.focus` (task 06) or a cycle's `tab.show` (task 11), told apart
+    /// only by the `CallTag` each waits on: every tag comes from the one counter
+    /// `Attachment::next_call_tag`, so at most one handler takes any reply.
+    fn handle_call_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        if let Self::Attached(attachment) = self
+            && attachment.undrawn_split == Some(tag)
+            && result.is_err()
+        {
+            attachment.undrawn_split = None;
+        }
+        let focus_answered = self.handle_focus_reply(tag, &result);
+        self.handle_show_reply(tag, result) || focus_answered
+    }
+
+    /// Starts a reconciliation cycle (`a-window-to-work-in` task 11): mints this
+    /// attachment's own next [`CallTag`] and sends `tab.show` for its own tab, moving
+    /// `reconciliation` to `AwaitingShow`. Called for a new event only by
+    /// `handle_tree_event`, and only once `on_qualifying_event` has already said this attachment is
+    /// `Idle` - never called while a cycle is already in flight.
+    fn begin_reconciliation_cycle(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let tag = attachment.next_call_tag.get();
+        attachment.next_call_tag.set(tag + 1);
+        let mut params = Map::new();
+        params.insert(
+            "target".to_owned(),
+            Value::String(attachment.tab_target.clone()),
+        );
+        attachment.writer.call(tag, "tab.show".to_owned(), params);
+        attachment.reconciliation = Reconciliation::AwaitingShow { tag };
+    }
+
+    /// `tab.show`'s own reply (`a-window-to-work-in` task 11) - ignored outright if `tag`
+    /// does not match `Reconciliation::AwaitingShow`'s own (never this attachment's own
+    /// call, or a stale one from a cycle already finished some other way; today there is
+    /// only ever the one in-flight call this state names, but the check costs nothing and
+    /// stays honest about what it is for). A refusal (the shown tab itself closed, say) or
+    /// a reply that does not decode as a `TabRecord` is a soft, whole-cycle failure - task
+    /// 11's own named limit: nothing recovers the window from its own tab being gone. A tab
+    /// that has gone does mark its ended panes closed (`mark_ended_panes_closed`). Otherwise, diffs the
+    /// fresh layout's own leaves against `panes`: nothing missing completes the cycle at
+    /// once (`commit_reconciliation`); anything missing sends that pane's own
+    /// `pane.attach` and waits (`Reconciliation::AwaitingAttaches`).
+    fn handle_show_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let Reconciliation::AwaitingShow { tag: awaiting } = attachment.reconciliation else {
+            return false;
+        };
+        if awaiting != tag {
+            return false;
+        }
+        let tab_gone =
+            matches!(&result, Err(error) if error.code == steg_sdk::ErrorCode::NoSuchTarget);
+        let fresh = result
+            .ok()
+            .and_then(|value| serde_json::from_value::<steg_sdk::TabRecord>(value).ok());
+        let Some(fresh) = fresh else {
+            attachment.reconciliation = Reconciliation::Idle;
+            let repaint = tab_gone && mark_ended_panes_closed(&mut attachment.panes);
+            self.maybe_start_pending_cycle();
+            return repaint;
+        };
+        let fresh_leaves = fresh.layout.leaves();
+        let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh_leaves);
+        if new_leaves.is_empty() {
+            attachment.reconciliation = Reconciliation::Idle;
+            let repaint = self.commit_reconciliation(fresh, tag);
+            self.maybe_start_pending_cycle();
+            return repaint;
+        }
+        let mut outstanding = HashMap::new();
+        for pane_id in new_leaves {
+            let attach_tag = attachment.next_call_tag.get();
+            attachment.next_call_tag.set(attach_tag + 1);
+            let pane_target = format!("{}.{pane_id}", attachment.tab_target);
+            attachment.writer.attach(attach_tag, pane_target.clone());
+            outstanding.insert(attach_tag, (pane_id, pane_target));
+        }
+        attachment.reconciliation = Reconciliation::AwaitingAttaches {
+            show_tag: tag,
+            fresh,
+            outstanding,
+            any_refused: false,
+        };
+        false
+    }
+
+    /// A `pane.focus` reply, for a click or a key - ignored if it does not answer the outstanding
+    /// request (a later one superseded it, or a reconciliation already discarded the
+    /// belief). Granted or refused, the belief ends here (R1); `resolve_focus_reply` has
+    /// what each leaves current.
+    fn handle_focus_reply(
+        &mut self,
+        tag: CallTag,
+        result: &Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let Some(current) = resolve_focus_reply(
+            attachment.unanswered_focus_request,
+            attachment.current_pane,
+            tag,
+            result.is_ok(),
+        ) else {
+            return false;
+        };
+        attachment.unanswered_focus_request = None;
+        // The clicked pane can have been removed while the request was out.
+        if attachment.panes.contains_key(&current) {
+            if result.is_ok() {
+                attachment.granted_focus = Some((tag, current));
+            }
+            attachment.current_pane = current;
+        }
+        true
+    }
+
+    /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
+    /// outright if `tag` is not one `handle_show_reply` is actually waiting on (not this
+    /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
+    /// `AttachedState` from the attach's own snapshot and registers the stream on the
+    /// writer's own connection too (`Writer::register_stream`, `client.rs`'s own doc on
+    /// why this is a second, explicit step) - inserted into `panes`/`streams` right away,
+    /// whatever this cycle's own fate turns out to be below: its own stream is real and
+    /// already open on the reader's own connection (task 29's own synchronous-open
+    /// design), so it is never left dangling, only possibly *undrawn* until a layout that
+    /// names it is actually committed (this method's own "all or nothing" doc, below).
+    ///
+    /// `Err` is a soft, per-pane skip (task.md's own words: "a pane named by an event but
+    /// already gone by the time its own reply arrives... never a fatal error") - but
+    /// review round 2's own finding, a real bug in the first version of this task: a
+    /// refused attach means the fresh `TabRecord` this cycle fetched is already stale (the
+    /// server has moved the tree again since), so `any_refused` is set here, read by the
+    /// "all or nothing" decision below - never silently dropped as if nothing else about
+    /// this cycle's own fetch were affected by it.
+    ///
+    /// `declared_size` is seeded with the floor, never computed here: this pane's own
+    /// rectangle does not exist against the *old* layout, only the fresh one
+    /// `commit_reconciliation` is about to install - that is where its real size is first
+    /// declared, the same single call site every other pane's own resize already goes
+    /// through, never a second, separately-worded copy of that computation here too.
+    fn handle_pane_attach_reply(
+        &mut self,
+        tag: CallTag,
+        result: Result<steg_sdk::PaneAttached, steg_sdk::ApiError>,
+        clock: &Rc<dyn Clock>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let Reconciliation::AwaitingAttaches {
+            outstanding,
+            any_refused,
+            ..
+        } = &mut attachment.reconciliation
+        else {
+            return false;
+        };
+        let Some((pane_id, pane_target)) = outstanding.remove(&tag) else {
+            return false;
+        };
+        if result.is_err() {
+            *any_refused = true;
+        }
+        if let Ok(attached) = result {
+            // A tab always has at least one pane already attached while a reconciliation
+            // cycle can even be running (doc-15 R94, and this cycle only starts from
+            // `Phase::Attached`) - cloned, never measured again: every pane in one window
+            // shares the one font this window measured once at its own first attach
+            // (`apply_startup_result`'s own doc on `metrics`).
+            let metrics = attachment
+                .panes
+                .values()
+                .next()
+                .expect("a reconciliation cycle only runs while at least one pane is attached")
+                .metrics
+                .clone();
+            let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
+            let row_cache = terminal_element::row_cache();
+            let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(clock));
+            let mut scrollback = Scrollback::new();
+            {
+                let model_ref = model.borrow();
+                scrollback.observe_screen(
+                    model_ref.top_row(),
+                    model_ref.oldest_row(),
+                    model_ref.alternate_screen(),
+                );
+            }
+            attachment.writer.register_stream(attached.stream);
+            attachment.streams.insert(attached.stream, pane_id);
+            attachment.panes.insert(
+                pane_id,
+                AttachedState {
+                    model,
+                    metrics,
+                    row_cache,
+                    cursor_fade,
+                    stream: attached.stream,
+                    pane_target,
+                    declared_size: Cell::new(GridSize {
+                        columns: size::MIN_COLUMNS,
+                        rows: size::MIN_ROWS,
+                    }),
+                    last_bounds: Rc::new(Cell::new(None)),
+                    ended: None,
+                    scrollback: Rc::new(RefCell::new(scrollback)),
+                    scroll_carry: Cell::new(0.0),
+                    pointer_capture: PointerCapture::default(),
+                    selection: Rc::default(),
+                    layout_gone: false,
+                },
+            );
+        }
+
+        let done = matches!(
+            &attachment.reconciliation,
+            Reconciliation::AwaitingAttaches { outstanding, .. } if outstanding.is_empty()
+        );
+        if !done {
+            return false;
+        }
+        let Reconciliation::AwaitingAttaches {
+            show_tag,
+            fresh,
+            any_refused,
+            ..
+        } = std::mem::replace(&mut attachment.reconciliation, Reconciliation::Idle)
+        else {
+            unreachable!("just matched AwaitingAttaches above");
+        };
+        if any_refused {
+            // Review round 2's own "all or nothing" decision: a refused attach means
+            // `fresh` is stale by definition, so it is never committed - `layout`/
+            // `current_pane`/every removal stay exactly as the last successful commit
+            // left them. Every pane this cycle did successfully attach is already in
+            // `panes`/`streams` (above), just not named by any committed layout yet -
+            // the two invariants (every committed leaf has an entry; `current_pane` is
+            // one of them) hold trivially, since nothing committed changed at all.
+            attachment.consecutive_uncommitted_cycles =
+                attachment.consecutive_uncommitted_cycles.saturating_add(1);
+            if should_retry_immediately(attachment.consecutive_uncommitted_cycles) {
+                // The refusal is itself the evidence the tree moved again (task.md's
+                // own decision) - fetch once more without waiting for a further event,
+                // bounded above so a server that keeps refusing is never hammered.
+                self.begin_reconciliation_cycle();
+            } else {
+                self.maybe_start_pending_cycle();
+            }
+            false
+        } else {
+            attachment.consecutive_uncommitted_cycles = 0;
+            let repaint = self.commit_reconciliation(fresh, show_tag);
+            self.maybe_start_pending_cycle();
+            repaint
+        }
+    }
+
+    /// The one place a reconciliation cycle's own fresh `TabRecord` is actually applied
+    /// (`a-window-to-work-in` task 11) - called only once every outstanding `pane.attach`
+    /// has answered **and none of them was refused** (`handle_pane_attach_reply`'s own
+    /// `any_refused`, review round 2's own "all or nothing" decision: a refused attach
+    /// means `fresh` is already stale, so this method is simply never called for that
+    /// cycle at all - nothing here needs to guard against it). `layout`/`panes`/`streams`/
+    /// `current_pane` are always committed together, never mid-cycle (a fresh layout
+    /// naming a leaf `panes` has no entry for yet, however briefly, would make `panes_in_
+    /// layout_order` silently skip it - a split would draw as a gap, not a pane). Applies
+    /// the two-fact removal rule (`decide_fresh_layout_removals`), replaces `layout`,
+    /// moves `current_pane` to the settled value (`settle_focus`) only if it already names a pane in `panes`
+    /// (true by construction now that this only runs when every leaf attached, but kept as
+    /// a guard rather than assumed - the same discipline that found the bug this doc now
+    /// describes) - and redeclares every touched pane's own size, in task 04's own order
+    /// (`declare_sizes_for_layout`). The one place this cycle asks for a repaint:
+    /// nothing drawn changes before this, whatever took to get here.
+    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord, show_tag: CallTag) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let fresh_leaves = fresh.layout.leaves();
+        let settled = settle_focus(
+            attachment.unanswered_focus_request,
+            attachment.granted_focus,
+            show_tag,
+            &fresh,
+        );
+        attachment.unanswered_focus_request = settled.unanswered;
+        attachment.undrawn_split = attachment.undrawn_split.filter(|split| *split > show_tag);
+        let (remove_now, mark_layout_gone) = decide_fresh_layout_removals(
+            &attachment.panes,
+            &fresh_leaves,
+            |state: &AttachedState| state.ended.is_some(),
+        );
+        for pane_id in mark_layout_gone {
+            if let Some(state) = attachment.panes.get_mut(&pane_id) {
+                state.layout_gone = true;
+            }
+        }
+        for pane_id in remove_now {
+            if let Some(state) = attachment.panes.remove(&pane_id) {
+                attachment.streams.remove(&state.stream);
+            }
+        }
+        attachment.layout = fresh.layout;
+        if attachment.panes.contains_key(&settled.current_pane) {
+            attachment.current_pane = settled.current_pane;
+        }
+        let content = attachment.content.get();
+        let tab_target = attachment.tab_target.clone();
+        let current_pane = attachment.current_pane;
+        declare_sizes_for_layout(
+            &attachment.layout,
+            content,
+            &mut attachment.panes,
+            &mut attachment.writer,
+            &tab_target,
+            &attachment.declared_tab_size,
+            current_pane,
+        );
+        true
+    }
+
+    /// The other half of task.md's own "one reconciliation at a time" rule
+    /// (`take_pending_cycle`'s own doc): called the moment a cycle reaches `Idle` again,
+    /// whether by completing or by a soft failure - starts exactly one more cycle if one
+    /// was queued behind it, never more than one regardless of how many qualifying events
+    /// actually arrived while this one ran.
+    fn maybe_start_pending_cycle(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if take_pending_cycle(&mut attachment.reconciliation_pending) {
+            self.begin_reconciliation_cycle();
+        }
+    }
+}
+
+impl AppWindow {
     /// The pane-wide sequence number ([`steg_sdk::ScreenUpdate`]'s own `seq`) of the last
     /// update this window's own model has actually applied - `None` before this window has
     /// attached to anything, `Some(0)` from the moment it attaches until its first real
@@ -846,13 +1895,13 @@ impl AppWindow {
         }
     }
 
-    /// The tab's own `current_pane` as of attach (`task.md`'s own "known interim state" -
-    /// never updated since) - `None` before this window has attached to anything. Exposed
-    /// for the capture harness's own cell-to-pixel resolution below (`pixel_for_cell` now
-    /// needs to be told which pane's grid a cell belongs to): every existing scenario
-    /// attaches exactly one pane, so this is the only one its own mouse steps could ever
-    /// mean, with no new scenario-file field (`a-window-to-work-in` task 03's own pull
-    /// request: a new capability in the capture tool is its own task, not built here).
+    /// The tab's current pane as the server last told this window: at attach, then after each
+    /// reconciliation and each answered focus request. While a focus request is unanswered it
+    /// is still the pane before. `None` before this window has attached to anything.
+    ///
+    /// Exposed, read-only, for the capture harness: its mouse steps name a cell of this pane
+    /// (`pixel_for_cell`), and a key that acts on the tab is confirmed once this agrees with
+    /// the server.
     #[must_use]
     pub fn current_pane_id(&self) -> Option<steg_sdk::PaneId> {
         match &self.phase {
@@ -931,148 +1980,19 @@ impl AppWindow {
         // every split boundary - each pane's own `padded_bounds` call below composes the
         // content padding alone.
         let content = Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size());
-        let rects = layout::pane_rectangles(&attachment.layout, content);
-
-        // `a-window-to-work-in` task 04's own call order, reversed by the owner's own
-        // "Added 2026-12-22" paragraph's own correction (`apply_startup_result`'s own doc
-        // has the reviewer's own finding that made this necessary): **each pane's own
-        // call is sent first**, then the tab-wide one - a pane's own call needs no
-        // tab-wide size to exist, and a later tab-wide declaration never changes a pane
-        // that already has its own, so every pane already correctly sized by the loop
-        // below is untouched by the tab-wide call that follows it.
-        //
-        // Disjoint field borrows through the one `&mut Attachment` above - `panes` and
-        // `writer` are different fields of the same struct, so looking one up mutably and
-        // sending through the other in the same loop iteration borrow-checks exactly the
-        // way `send_bytes`/`on_scroll`/every other writer-touching call site already does
-        // via `Phase::current_pane_and_writer_mut`, which this one call site cannot use
-        // (it needs *every* pane, not the one current one).
-        let Attachment { panes, writer, .. } = &mut **attachment;
-        for (pane_id, rect) in rects {
-            let Some(state) = panes.get_mut(&pane_id) else {
-                continue;
-            };
-            // A cheap skip for a pane nothing will ever read a declaration for again
-            // (TASK-1.129), ahead of computing one - `declare_pane_size_if_due` below also
-            // decides this itself (`ended` is its own first parameter), so a test can
-            // prove "an ended pane is never sent a declaration" with no `gpui::Window` at
-            // all; this `continue` only saves the computation that decision would discard.
-            if state.ended.is_some() {
-                continue;
-            }
-            let padded = size::padded_bounds(
-                rect,
-                terminal_element::CONTENT_PADDING_HORIZONTAL,
-                terminal_element::CONTENT_PADDING_VERTICAL,
-            );
-            let computed = size::grid_size(
-                f32::from(padded.size.width),
-                f32::from(padded.size.height),
-                f32::from(state.metrics.cell_width),
-                f32::from(state.metrics.line_height),
-            );
-            // doc-15 R100, read literally ("cropped"): below the 20x4 floor,
-            // `declare_pane_size_if_due` returns `None` and keeps the last, floor-or-above
-            // size declared - the render path draws only the portion of it that fits this
-            // pane's own, now-smaller rectangle, through the unchanged, bounds-driven crop
-            // mechanism (`metrics::CellMetrics::visible_rows`/`visible_columns`), no
-            // further code of this task's own needed for that half.
-            let Some(next) = size::declare_pane_size_if_due(
-                state.ended.is_some(),
-                state.declared_size.get(),
-                computed,
-            ) else {
-                continue;
-            };
-            state.declared_size.set(next);
-            writer.declare_pane_size(
-                state.stream,
-                state.pane_target.clone(),
-                next.columns,
-                next.rows,
-            );
-            // This task's own rework, replacing reviewer decision 2's unconditional
-            // `Scrollback::end_epoch()` (a departure from the earlier cut, named on this
-            // pull request): whether a declared size change is actually a column-count
-            // change that ends the kernel's own identity epoch is no longer this app's own
-            // guess to make. Task 15 put `top_row`/`oldest_row` on every update, so
-            // `Scrollback::observe_screen` (called from `handle_client_event`'s own
-            // `Update` arm, right after the server's own reply to this size change lands)
-            // detects a real epoch change directly, by comparing `top_row.epoch` - a
-            // row-count-only resize, which never changes the epoch, correctly keeps every
-            // held row instead of discarding them for nothing.
-        }
-
-        // The tab-wide call, sent last (this task's own 2026-12-22 reversal): the
-        // window's whole content area, never any one pane's own rectangle, deduplicated
-        // against its own last-declared size (`Attachment::declared_tab_size`), not any
-        // one pane's. Keyed by a *live* pane's own stream, preferring `current_pane` when
-        // it still qualifies - unlike `apply_startup_result`'s own version of this same
-        // call, which may always use `current_pane` (nothing has ended yet that early in
-        // a fresh attach): `write_loop`'s own per-stream `disarm` check discards a
-        // command keyed by an ended pane's stream with no further consequence, so keying
-        // this tab-wide call (which is not any one pane's own call) to a pane that
-        // happens to have ended would silently stop it for every other, still-live pane
-        // in the tab too, found while fixing this - every pane shares one font, so
-        // whichever live pane answers this also answers the metrics this call needs.
-        // Every pane already above has its own declaration by now, sent first, so this
-        // call changes nothing for any of them - only for a leaf this window has not
-        // (yet) declared its own size for.
-        let live_pane_state = attachment
-            .panes
-            .get(&attachment.current_pane)
-            .filter(|state| state.ended.is_none())
-            .or_else(|| {
-                attachment
-                    .panes
-                    .values()
-                    .find(|state| state.ended.is_none())
-            });
-        if let Some(live_pane_state) = live_pane_state {
-            let live_pane_stream = live_pane_state.stream;
-            let tab_wide_padded = size::padded_bounds(
-                content,
-                terminal_element::CONTENT_PADDING_HORIZONTAL,
-                terminal_element::CONTENT_PADDING_VERTICAL,
-            );
-            let tab_wide_computed = size::grid_size(
-                f32::from(tab_wide_padded.size.width),
-                f32::from(tab_wide_padded.size.height),
-                f32::from(live_pane_state.metrics.cell_width),
-                f32::from(live_pane_state.metrics.line_height),
-            );
-            if let Some(next) =
-                size::declare_if_changed(attachment.declared_tab_size.get(), tab_wide_computed)
-            {
-                attachment.declared_tab_size.set(next);
-                attachment.writer.declare_size(
-                    live_pane_stream,
-                    tab_target,
-                    next.columns,
-                    next.rows,
-                );
-            }
-        }
-    }
-
-    /// Sends `bytes` as input, if attached - a no-op otherwise (there is no writer before
-    /// `Phase::Attached`, and nowhere for a keystroke typed before then to go), and also
-    /// a no-op once the pane has ended (TASK-1.129, AC #2's "sends no further input") -
-    /// covers both `on_key_down`'s own raw key path and the IME's committed-text path
-    /// (`replace_text_in_range`), the two callers that funnel through here. `Writer::
-    /// disarm` is what actually guarantees nothing reaches the wire either way; this is
-    /// for clarity, not load-bearing on its own.
-    fn send_bytes(&mut self, bytes: Vec<u8>) {
-        if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
-            && state.ended.is_none()
-        {
-            // R3: "typing a key ... returns the view to the live screen first" - every
-            // byte this app ever sends to the program goes through this one function
-            // (the IME's committed-text path included), so this is the one place that
-            // guarantee needs stating once.
-            state.scrollback.borrow_mut().reset();
-            writer.send_input(state.stream, bytes);
-        }
+        // `a-window-to-work-in` task 11: cached here for reconciliation's own completion
+        // step, which has no `&mut Window` of its own to read this from directly
+        // (`Attachment::content`'s own doc).
+        attachment.content.set(content);
+        declare_sizes_for_layout(
+            &attachment.layout,
+            content,
+            &mut attachment.panes,
+            &mut attachment.writer,
+            &tab_target,
+            &attachment.declared_tab_size,
+            attachment.current_pane,
+        );
     }
 
     /// The raw key path (TASK-1.121 plan §1): `keys::key_to_bytes` over the keystroke's own
@@ -1093,52 +2013,53 @@ impl AppWindow {
             cx.notify();
         }
         let keystroke = &event.keystroke;
-        if is_paste_keystroke(keystroke) {
-            // The one line that reads the real clipboard - `send_pasted_text` is the
-            // rest, and is what review's own second round asked be testable without one
-            // (its own module-level doc). Consumed either way once recognised as the
-            // gesture, even when the clipboard holds nothing - never falls through to
-            // `key_to_bytes` (which would return `None` for it regardless, `keys.rs`'s
-            // own `modifiers.platform` check) or to the IME path.
-            // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
-            // `Writer::disarm` already makes the send itself a no-op; there is simply
-            // nothing left to paste into.
-            if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
-                && state.ended.is_none()
-            {
-                // R3: "... or pasting returns the view to the live screen first" -
-                // `send_pasted_text` goes straight to `Writer::send_input`, never through
-                // `send_bytes`, so this needs its own call (`send_bytes`'s own doc on the
-                // other one).
-                state.scrollback.borrow_mut().reset();
-                let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-                send_pasted_text_for_model(
-                    writer,
-                    state.stream,
-                    &state.model.borrow(),
-                    clipboard_text.as_deref(),
-                );
+        // A bound key is always consumed, even when there is nothing for it to act on.
+        if let Some(action) = action_for(keystroke) {
+            match action {
+                Action::Copy => {
+                    // The view and the selection stay as they are, and an ended pane's text can
+                    // still be copied.
+                    if let Some(text) = self.phase.current_pane().and_then(text_to_copy) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                Action::Paste => {
+                    // The one line that reads the real clipboard - `send_pasted_text` is the
+                    // rest, and is what review's own second round asked be testable without one
+                    // (its own module-level doc). Consumed either way once recognised as the
+                    // gesture, even when the clipboard holds nothing - never falls through to
+                    // `key_to_bytes` (which would return `None` for it regardless, `keys.rs`'s
+                    // own `modifiers.platform` check) or to the IME path.
+                    // Skips even reading the real clipboard once the pane has ended (TASK-1.129) -
+                    // `Writer::disarm` already makes the send itself a no-op; there is simply
+                    // nothing left to paste into.
+                    if let Some((state, writer)) = self.phase.current_pane_and_writer_mut()
+                        && state.ended.is_none()
+                    {
+                        // R3: "... or pasting returns the view to the live screen first" -
+                        // `send_pasted_text` goes straight to `Writer::send_input`, never through
+                        // `send_typed`, so this needs its own call (`send_typed`'s own doc on the
+                        // other one).
+                        state.scrollback.borrow_mut().reset();
+                        let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
+                        send_pasted_text_for_model(
+                            writer,
+                            state.stream,
+                            &state.model.borrow(),
+                            clipboard_text.as_deref(),
+                        );
+                    }
+                }
+                Action::Pane(action) => {
+                    if self.phase.act(action, event.is_held) {
+                        cx.notify();
+                    }
+                }
             }
             cx.stop_propagation();
             return;
         }
-        let bytes = if let Some(state) = self.phase.current_pane() {
-            key_bytes_for_model(
-                &state.model.borrow(),
-                &keystroke.key,
-                keystroke.key_char.as_deref(),
-                keystroke.modifiers,
-            )
-        } else {
-            keys::key_to_bytes(
-                &keystroke.key,
-                keystroke.key_char.as_deref(),
-                keystroke.modifiers,
-                false,
-            )
-        };
-        if let Some(bytes) = bytes {
-            self.send_bytes(bytes);
+        if self.phase.type_key(keystroke) {
             cx.stop_propagation();
         }
     }
@@ -1174,7 +2095,9 @@ impl AppWindow {
                 // gesture the moment it is this one, the same way `on_key_down` stops
                 // propagation once it has actually mapped a keystroke to something.
                 cx.stop_propagation();
-                if scroll_the_view(state, writer, event, top_row, oldest_row) {
+                let before = view_top(state);
+                let moved = scroll_the_view(state, writer, event, top_row, oldest_row);
+                if follow_view(state, before) || moved {
                     cx.notify();
                 }
             }
@@ -1210,11 +2133,8 @@ impl AppWindow {
         }
     }
 
-    /// A mouse button going down (R5's event half; R6's "select" case, recognised here and
-    /// handed off - task 11's own job to act on). Refuses a press outside the terminal
-    /// grid's own painted margin outright - nothing is reported or selected there, so
-    /// nothing is claimed either (review nit, task 10's second pull request: "do not
-    /// claim presses that land outside the grid when nothing is reported"). Takes
+    /// A mouse button going down (R5's event half; R6's "select" case) - what it does to the
+    /// pane it lands in is [`press_in_pane`]'s. Takes
     /// keyboard focus explicitly, before stopping propagation (the same review's other
     /// half of that nit: gpui's own click-to-focus listener, registered on this same
     /// `track_focus`-ed element, runs *after* this one in the bubble phase's own
@@ -1229,68 +2149,20 @@ impl AppWindow {
     /// captured, and would have gone stale after one repaint regardless. Dropped outright,
     /// not fixed - gpui gives no way to capture a *different* element's hitbox than the
     /// one inserted in the same prepaint, so there was no correct id for this call to
-    /// capture with).
+    /// capture with). The press itself, and which pane it is for, is [`Phase::press`].
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
-            return;
-        };
-        if state.ended.is_some() {
-            return;
+        let pressed = self.phase.press(event);
+        if pressed.handled {
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
         }
-        let Some(bounds) = state.last_bounds.get() else {
-            return;
-        };
-        let Some(cell) = metrics::cell_at_point(
-            event.position,
-            bounds,
-            state.metrics.cell_width,
-            state.metrics.line_height,
-        ) else {
-            return;
-        };
-        window.focus(&self.focus_handle, cx);
-        let mode = state.model.borrow().mouse();
-        let alternate_screen = state.model.borrow().alternate_screen();
-        let decision = mouse::decide(
-            Gesture::Button,
-            mode,
-            alternate_screen,
-            event.modifiers.shift,
-        );
-        let reported = if matches!(decision, Decision::Report) {
-            mode
-        } else {
-            None
-        };
-        if let Some(button) = mouse_button_for_gpui(event.button) {
-            state.pointer_capture.press(button, cell, reported);
-        }
-        cx.stop_propagation();
-        match decision {
-            Decision::Report => {
-                if let Some(mode) = mode
-                    && let Some(bytes) = mouse_report_bytes_for_cell(
-                        mouse::Action::Press,
-                        event.button,
-                        event.modifiers,
-                        cell,
-                        mode,
-                    )
-                {
-                    writer.send_input(state.stream, bytes);
-                }
-            }
-            Decision::Select => handle_select_gesture(),
-            Decision::Scroll | Decision::ArrowKeys => {
-                // `mouse::decide` never returns these for `Gesture::Button` (mouse.rs's
-                // own doc) - kept only because `wildcard_enum_match_arm` forbids a `_`
-                // arm on this shared enum.
-            }
+        if pressed.repaint {
+            cx.notify();
         }
     }
 
@@ -1309,92 +2181,288 @@ impl AppWindow {
     /// held at all" answering the same way. Never stops propagation (orchestrator's own
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
-    pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
+    pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
-        if state.ended.is_some() {
-            return;
+        let effect = release_in_pane(state, event);
+        if let Some(bytes) = effect.report {
+            writer.send_input(state.stream, bytes);
         }
-        let Some(button) = mouse_button_for_gpui(event.button) else {
-            return;
-        };
-        // The clamped cell (`cell_for_captured_event`'s own doc): a release reached
-        // through the window-level listener can land anywhere on screen, even outside
-        // this window entirely - clamped to the nearest edge cell, xterm's own
-        // convention, never refused the way a press is.
-        let cell = cell_for_captured_event(state, event.position);
-        let Some((_, cell, reported)) = state.pointer_capture.release(button, cell) else {
-            return;
-        };
-        if let Some(mode) = reported {
-            if let Some(bytes) = mouse_report_bytes_for_cell(
-                mouse::Action::Release,
-                event.button,
-                event.modifiers,
-                cell,
-                mode,
-            ) {
-                writer.send_input(state.stream, bytes);
-            }
-        } else {
-            handle_select_gesture();
+        if effect.repaint {
+            cx.notify();
         }
     }
 
     /// The pointer moving while a button is held - a drag (R5's event half; R6's "select"
-    /// case, recognised here and handed off). A window-level listener, the same shape and
-    /// for the same reason as `on_mouse_up`'s own doc. Only ever acts for a gesture
-    /// `on_mouse_down` already recognised as this task's own (`PointerCapture::is_held`'s
-    /// own gate) - a plain hover move with no button held is not a gesture R5/R6 says
-    /// anything about at all (`mouse.rs`'s own module doc: no convention exists for
-    /// reporting a button-less drag either). A disclosed behaviour change from this
-    /// task's own first pull request, found while fixing the Important finding: a press
-    /// whose own cell fell outside the terminal grid now returns before ever calling
-    /// `PointerCapture::press` (`on_mouse_down`'s own doc), so a drag that started there
-    /// no longer reports anything even once the pointer moves onto the grid - previously,
-    /// a move was gated only on `event.pressed_button` being `Some`, with no memory of
-    /// where the press itself landed. Never stops propagation, the same reason
-    /// `on_mouse_up` does not.
-    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
+    /// case), decided by [`drag_in_pane`]. A window-level listener, the same shape and for the
+    /// same reason as `on_mouse_up`'s own doc. Only ever acts for a gesture `on_mouse_down`
+    /// already took: a plain hover, or a drag from a press that was refused, does nothing.
+    /// Never stops propagation, the same reason `on_mouse_up` does not.
+    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
-        if state.ended.is_some() || !state.pointer_capture.is_held() {
-            return;
+        let effect = drag_in_pane(state, event);
+        if let Some(bytes) = effect.report {
+            writer.send_input(state.stream, bytes);
         }
-        let Some(button) = event.pressed_button else {
-            return;
-        };
-        let cell = cell_for_captured_event(state, event.position);
-        state.pointer_capture.moved(cell);
-        let mode = state.model.borrow().mouse();
-        let alternate_screen = state.model.borrow().alternate_screen();
-        match mouse::decide(
-            Gesture::Motion,
-            mode,
-            alternate_screen,
-            event.modifiers.shift,
-        ) {
-            Decision::Report => {
-                if let Some(mode) = mode
-                    && let Some(bytes) = mouse_report_bytes_for_cell(
-                        mouse::Action::Drag,
-                        button,
-                        event.modifiers,
-                        cell,
-                        mode,
-                    )
-                {
-                    writer.send_input(state.stream, bytes);
-                }
-            }
-            Decision::Select => handle_select_gesture(),
-            Decision::Scroll | Decision::ArrowKeys => {
-                // `mouse::decide` never returns these for `Gesture::Motion` either.
-            }
+        if effect.repaint {
+            cx.notify();
         }
     }
+}
+
+/// What a drag or a release owes: bytes for the pane's program, and whether to repaint.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GestureEffect {
+    report: Option<Vec<u8>>,
+    repaint: bool,
+}
+
+/// A button going down in a pane that is current, or has ended. Returns whether to repaint.
+///
+/// A left press always clears the pane's selection, even when the press belongs to the
+/// program, and one the app keeps starts a new selection. That one may land in the margin and
+/// takes the nearest drawn cell, so a line can be selected from its very edge. Every other
+/// press outside the grid is refused, as nothing can be reported there.
+fn press_in_pane(state: &mut AttachedState, event: &MouseDownEvent) -> bool {
+    let is_left = event.button == gpui::MouseButton::Left;
+    let cleared = is_left && state.selection.borrow_mut().take().is_some();
+    let Some(bounds) = state.last_bounds.get() else {
+        return cleared;
+    };
+    if state.ended.is_some() {
+        return cleared;
+    }
+    let (mode, alternate_screen) = {
+        let model = state.model.borrow();
+        (model.mouse(), model.alternate_screen())
+    };
+    let decision = mouse::decide(
+        Gesture::Button,
+        mode,
+        alternate_screen,
+        event.modifiers.shift,
+    );
+    let reported = mode.filter(|_| decision == Decision::Report);
+    let selects = is_left && decision == Decision::Select;
+    let cell = if selects {
+        Some(nearest_cell(state, event.position, drawn_rows(state)))
+    } else {
+        metrics::cell_at_point(
+            event.position,
+            bounds,
+            state.metrics.cell_width,
+            state.metrics.line_height,
+        )
+    };
+    let (Some(cell), Some(button)) = (cell, mouse_button_for_gpui(event.button)) else {
+        return cleared;
+    };
+    state.pointer_capture.press(button, cell, reported);
+    if !selects {
+        return cleared;
+    }
+    let selection = Selection::begin(
+        cell_point(state, cell),
+        Granularity::from_click_count(event.click_count),
+        &ScreenRows::new(&state.model.borrow(), &state.scrollback.borrow()),
+    );
+    let begun = selection.is_some();
+    *state.selection.borrow_mut() = selection;
+    cleared || begun
+}
+
+/// The pointer moving with a button held. It follows what the press decided, never the mode
+/// or the Shift key of the moment: a selection stays one if Shift is let go, and a press the
+/// program was told about never turns into one.
+fn drag_in_pane(state: &mut AttachedState, event: &MouseMoveEvent) -> GestureEffect {
+    let Some(button) = event.pressed_button else {
+        // The release never arrived. Without this the wheel would go on moving the selection.
+        if state.pointer_capture.selecting_cell().is_some() {
+            state.pointer_capture.clear();
+            reconcile_selection(state);
+        }
+        return GestureEffect::default();
+    };
+    let cell = cell_for_captured_event(state, event.position);
+    if state.ended.is_some() || !state.pointer_capture.moved(cell) {
+        return GestureEffect::default();
+    }
+    if state.pointer_capture.selecting_cell().is_some() {
+        return GestureEffect {
+            report: None,
+            repaint: extend_selection(state, cell),
+        };
+    }
+    let (mode, alternate_screen) = {
+        let model = state.model.borrow();
+        (model.mouse(), model.alternate_screen())
+    };
+    let decision = mouse::decide(
+        Gesture::Motion,
+        mode,
+        alternate_screen,
+        event.modifiers.shift,
+    );
+    let report = mode
+        .filter(|_| state.pointer_capture.is_reported() && decision == Decision::Report)
+        .and_then(|mode| {
+            mouse_report_bytes_for_cell(mouse::Action::Drag, button, event.modifiers, cell, mode)
+        });
+    GestureEffect {
+        report,
+        repaint: false,
+    }
+}
+
+/// A button coming up. A reported press gets its release, in the mode it went out under; a
+/// selection takes in the last cell and is then finished.
+fn release_in_pane(state: &mut AttachedState, event: &MouseUpEvent) -> GestureEffect {
+    if state.ended.is_some() {
+        return GestureEffect::default();
+    }
+    let Some(button) = mouse_button_for_gpui(event.button) else {
+        return GestureEffect::default();
+    };
+    // The clamped cell (`cell_for_captured_event`'s own doc): a release reached through the
+    // window-level listener can land anywhere on screen, even outside this window entirely.
+    let cell = cell_for_captured_event(state, event.position);
+    let selecting = state.pointer_capture.selecting_cell();
+    // The held button from here on: the one that came up may be named differently.
+    let Some((button, cell, reported)) = state.pointer_capture.release(button, cell) else {
+        return GestureEffect::default();
+    };
+    let repaint = selecting.is_some_and(|last| last != cell) && extend_selection(state, cell);
+    if selecting.is_some() {
+        reconcile_selection(state);
+    }
+    GestureEffect {
+        report: reported.and_then(|mode| {
+            mouse::mouse_report_bytes(
+                mouse::Action::Release,
+                Some(button),
+                event.modifiers,
+                cell.0.saturating_add(1),
+                cell.1.saturating_add(1),
+                mode,
+            )
+        }),
+        repaint,
+    }
+}
+
+/// How many rows the painter has room for (`terminal_element::terminal`), which is what
+/// decides where a scrolled-back view starts. The model's own count before the first paint.
+fn viewport_rows(state: &AttachedState) -> u16 {
+    state.last_bounds.get().map_or_else(
+        || state.model.borrow().row_count(),
+        |bounds| state.metrics.visible_rows(bounds, u16::MAX),
+    )
+}
+
+/// How many rows of text are drawn right now. A scrolled-back view fills the pane, so this can
+/// be more than the grid has, when another client declared a smaller size.
+fn drawn_rows(state: &AttachedState) -> u16 {
+    let viewport = viewport_rows(state);
+    let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    let rows = scrollback.rows_to_draw(model.top_row(), model.rows(), viewport);
+    u16::try_from(rows.len()).map_or(viewport, |drawn| drawn.min(viewport))
+}
+
+/// The row drawn at the top of the pane right now.
+fn view_top(state: &AttachedState) -> steg_sdk::RowId {
+    let top_row = state.model.borrow().top_row();
+    state
+        .scrollback
+        .borrow()
+        .view_top(top_row, viewport_rows(state))
+}
+
+/// The cell of text drawn at a `(column, row)` cell of the screen.
+fn cell_point(state: &AttachedState, (column, row): (u16, u16)) -> CellPoint {
+    let top = view_top(state);
+    CellPoint {
+        row: steg_sdk::RowId {
+            offset: top.offset + u64::from(row),
+            ..top
+        },
+        column,
+    }
+}
+
+/// Takes the pane's selection to the text drawn at `cell`. Returns whether it changed.
+fn extend_selection(state: &AttachedState, cell: (u16, u16)) -> bool {
+    let to = cell_point(state, cell);
+    let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    state
+        .selection
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|selection| selection.extend(to, &ScreenRows::new(&model, &scrollback)))
+}
+
+/// Brings the pane's selection up to date with rows that have changed, and drops it if its
+/// text is gone.
+fn reconcile_selection(state: &AttachedState) {
+    let dragging = state.pointer_capture.selecting_cell().is_some();
+    let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    let screen = ScreenRows::new(&model, &scrollback);
+    let mut selection = state.selection.borrow_mut();
+    if selection
+        .as_mut()
+        .is_some_and(|selection| !selection.observe(&screen, dragging))
+    {
+        *selection = None;
+    }
+}
+
+/// Takes a dragged selection to the text now under a still pointer, if the view has moved
+/// since it started at `before`. Never called for output: that would add lines to a
+/// selection nobody moved. The new view may draw fewer rows, and an end left below them would
+/// take in the next lines of output.
+fn follow_view(state: &AttachedState, before: steg_sdk::RowId) -> bool {
+    view_top(state) != before
+        && state
+            .pointer_capture
+            .selecting_cell()
+            .is_some_and(|(column, row)| {
+                let last = drawn_rows(state).saturating_sub(1);
+                extend_selection(state, (column, row.min(last)))
+            })
+}
+
+/// Folds one screen update into everything that reads the screen. The model goes first,
+/// because the rest compare against what it now holds.
+fn apply_update(state: &mut AttachedState, update: steg_sdk::ScreenUpdate) {
+    state.model.borrow_mut().apply(update);
+    let mouse_mode = {
+        let model = state.model.borrow();
+        // `Scrollback::observe_screen` is kept in step here, on every update: an epoch
+        // change, `oldest_row` advancing past the anchor and the alternate screen all get
+        // noticed as they happen, not from `on_scroll` alone.
+        state.scrollback.borrow_mut().observe_screen(
+            model.top_row(),
+            model.oldest_row(),
+            model.alternate_screen(),
+        );
+        model.mouse()
+    };
+    // Only the mode going `None` outright, not every tracking-level change (task 10).
+    if mouse_mode.is_none() {
+        state.pointer_capture.clear_reported();
+    }
+    reconcile_selection(state);
+}
+
+/// Folds one landed page of history into the scrollback and the selection.
+fn apply_page_reply(state: &mut AttachedState, page: steg_sdk::Page) {
+    let before = view_top(state);
+    let visible_rows = visible_rows_for(state);
+    state.scrollback.borrow_mut().apply_page(page, visible_rows);
+    reconcile_selection(state);
+    follow_view(state, before);
 }
 
 /// Re-drives [`Scrollback::fetch_decision`] and issues the request it returns, if any -
@@ -1640,6 +2708,36 @@ fn wheel_report(
     (Some(bytes), remainder)
 }
 
+/// `on_mouse_down`'s own report-building decision, pulled out pure (`a-window-to-work-in`
+/// task 06, R7's own "never both" property, task.md's own words: "the hit-test's own
+/// `Focus` outcome and an ordinary `MouseEvent` outcome must be two distinct results of
+/// one call, never both for one mouse-down") - a `Focus` outcome answers `None`
+/// structurally, never even consulting `mode`, so no mouse mode a clicked pane's own
+/// program happens to have on can make a focusing click report anything; an `Ordinary`
+/// outcome defers entirely to `mouse::decide`/`mouse_report_bytes_for_cell`, exactly the
+/// computation `on_mouse_down` already made inline before this task.
+fn mouse_down_report_bytes(
+    outcome: MouseDownOutcome,
+    mode: Option<steg_sdk::MouseMode>,
+    alternate_screen: bool,
+    button: gpui::MouseButton,
+    modifiers: Modifiers,
+    cell: (u16, u16),
+) -> Option<Vec<u8>> {
+    match outcome {
+        MouseDownOutcome::Focus(_) => None,
+        MouseDownOutcome::Ordinary(_) => {
+            let decision = mouse::decide(Gesture::Button, mode, alternate_screen, modifiers.shift);
+            if !matches!(decision, Decision::Report) {
+                return None;
+            }
+            mode.and_then(|mode| {
+                mouse_report_bytes_for_cell(mouse::Action::Press, button, modifiers, cell, mode)
+            })
+        }
+    }
+}
+
 /// `on_mouse_down`'s own `gpui::MouseButton` -> `mouse::Button` mapping, R5's event half:
 /// `None` for `gpui::MouseButton::Navigate`, which no publication this task found defines
 /// an xterm byte sequence for (`mouse.rs`'s own module doc on the convention this task
@@ -1658,7 +2756,8 @@ fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
 /// doc) instead of refused the way a press is (`metrics::cell_at_point`) - this task's own
 /// decision: once a button is held, a move or a release can report a real position
 /// anywhere on screen, even outside this window entirely, and xterm's own convention is
-/// to clamp such a gesture to the nearest edge cell, never to drop it. Clamps to
+/// to clamp such a gesture to the nearest edge cell, never to drop it. A selection reaches
+/// every row drawn ([`drawn_rows`]); a gesture the program is told about clamps to
 /// `visible_rows_for(state)` - the viewport's own visible rows, the same bound the
 /// painted grid itself crops to and the ordinary press path's own `bounds.contains`
 /// implicitly caps to - never `Model::row_count()` directly (review nit, task 10's third
@@ -1669,18 +2768,27 @@ fn mouse_button_for_gpui(button: gpui::MouseButton) -> Option<mouse::Button> {
 /// called about before the press that started it, which always requires `last_bounds` to
 /// already be `Some`), kept as an honest fallback rather than a panic.
 fn cell_for_captured_event(state: &AttachedState, position: Point<Pixels>) -> (u16, u16) {
+    let rows = if state.pointer_capture.selecting_cell().is_some() {
+        drawn_rows(state)
+    } else {
+        visible_rows_for(state)
+    };
+    nearest_cell(state, position, rows)
+}
+
+/// The cell of the pane's first `rows` rows that is nearest to `position`.
+fn nearest_cell(state: &AttachedState, position: Point<Pixels>, rows: u16) -> (u16, u16) {
     let Some(bounds) = state.last_bounds.get() else {
         return (0, 0);
     };
     let max_columns = state.metrics.visible_columns(bounds);
-    let max_rows = visible_rows_for(state);
     metrics::cell_at_point_clamped(
         position,
         bounds,
         state.metrics.cell_width,
         state.metrics.line_height,
         max_columns,
-        max_rows,
+        rows,
     )
 }
 
@@ -1760,12 +2868,6 @@ fn force_release_every_pane(
         .collect()
 }
 
-/// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on, or Shift held
-/// regardless of mode. A named seam with nothing behind it yet (task.md: "this step only
-/// has to recognise it and hand off") - task 11 replaces this call, and this function,
-/// with real selection state once it is built.
-fn handle_select_gesture() {}
-
 /// `on_key_down`'s raw key path, joined with where its fourth argument (`application_cursor_
 /// keys`, R10) comes from: `Model`'s own accessor, read at the moment the key is handled,
 /// rather than Step 6's literal `false` placeholder. Pulled out of the handler into its own
@@ -1794,15 +2896,9 @@ fn send_pasted_text_for_model(
     send_pasted_text(writer, stream, clipboard_text, model.bracketed_paste());
 }
 
-/// A plain Cmd-V: the command key and nothing else besides the key itself (not Cmd-Shift-V,
-/// not Cmd-Option-V) - the exact gesture the approved plan names, no more.
-fn is_paste_keystroke(keystroke: &gpui::Keystroke) -> bool {
-    keystroke.key == "v"
-        && keystroke.modifiers.platform
-        && !keystroke.modifiers.control
-        && !keystroke.modifiers.shift
-        && !keystroke.modifiers.alt
-        && !keystroke.modifiers.function
+/// The text Cmd-C hands to the clipboard, or `None` to leave the clipboard as it is.
+fn text_to_copy(state: &AttachedState) -> Option<String> {
+    state.selection.borrow().as_ref()?.text()
 }
 
 /// The standard bracketed-paste end marker (`CSI 201 ~`, DEC private mode 2004) -
@@ -1948,7 +3044,7 @@ impl EntityInputHandler for AppWindow {
         {
             state.cursor_fade.borrow_mut().show_whole();
         }
-        self.send_bytes(bytes);
+        self.phase.send_typed(bytes);
         cx.notify();
     }
 
@@ -2129,6 +3225,7 @@ impl Render for AppWindow {
                             .child(div().flex_1().child(terminal_element::terminal(
                                 Rc::clone(&state.model),
                                 Rc::clone(&state.scrollback),
+                                Rc::clone(&state.selection),
                                 state.metrics.clone(),
                                 terminal_theme,
                                 unfocused_outline_colour,
@@ -2151,6 +3248,7 @@ impl Render for AppWindow {
                         positioned.child(terminal_element::terminal(
                             Rc::clone(&state.model),
                             Rc::clone(&state.scrollback),
+                            Rc::clone(&state.selection),
                             state.metrics.clone(),
                             terminal_theme,
                             unfocused_outline_colour,
@@ -2451,69 +3549,6 @@ mod resolve_stream_tests {
 }
 
 #[cfg(test)]
-mod paste_keystroke_tests {
-    use gpui::Modifiers;
-
-    use super::is_paste_keystroke;
-
-    fn keystroke(key: &str, modifiers: Modifiers) -> gpui::Keystroke {
-        gpui::Keystroke {
-            modifiers,
-            key: key.to_owned(),
-            key_char: None,
-        }
-    }
-
-    #[test]
-    fn a_plain_cmd_v_is_the_paste_keystroke() {
-        let modifiers = Modifiers {
-            platform: true,
-            ..Modifiers::default()
-        };
-        assert!(is_paste_keystroke(&keystroke("v", modifiers)));
-    }
-
-    #[test]
-    fn v_with_no_command_key_is_not_the_paste_keystroke() {
-        assert!(!is_paste_keystroke(&keystroke("v", Modifiers::default())));
-    }
-
-    #[test]
-    fn a_different_key_with_the_command_key_is_not_the_paste_keystroke() {
-        let modifiers = Modifiers {
-            platform: true,
-            ..Modifiers::default()
-        };
-        assert!(!is_paste_keystroke(&keystroke("c", modifiers)));
-    }
-
-    /// Cmd-Shift-V, Cmd-Option-V and the like are a different gesture - the approved
-    /// plan names plain Cmd-V only, no more.
-    #[test]
-    fn cmd_v_with_another_modifier_held_too_is_not_the_paste_keystroke() {
-        for modifiers in [
-            Modifiers {
-                platform: true,
-                shift: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                platform: true,
-                alt: true,
-                ..Modifiers::default()
-            },
-            Modifiers {
-                platform: true,
-                control: true,
-                ..Modifiers::default()
-            },
-        ] {
-            assert!(!is_paste_keystroke(&keystroke("v", modifiers)));
-        }
-    }
-}
-
-#[cfg(test)]
 mod key_bytes_for_model_tests {
     use gpui::Modifiers;
     use steg_sdk::{BlinkRequest, Cursor, CursorShape, RowId, Screen, Size};
@@ -2643,6 +3678,7 @@ mod send_pasted_text_tests {
             writer_connection,
             events,
             crate::client::pending_pages(),
+            crate::client::pending_requests(),
         );
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         server_connection.open_stream(7);
@@ -3150,7 +4186,7 @@ mod force_release_every_pane_tests {
     /// and `pointer_capture` (the two this test actually varies) is a plain, harmless
     /// default, the same shape `startup.rs`'s own `sample_pane_attached` fixture takes for
     /// an analogous reason.
-    fn test_attached_state(stream: u32) -> AttachedState {
+    pub(super) fn test_attached_state(stream: u32) -> AttachedState {
         let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
             rows: Vec::new(),
             cursor: Cursor {
@@ -3195,6 +4231,8 @@ mod force_release_every_pane_tests {
             scrollback: Rc::new(RefCell::new(Scrollback::new())),
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
+            selection: Rc::default(),
+            layout_gone: false,
         }
     }
 
@@ -3254,6 +4292,548 @@ mod force_release_every_pane_tests {
 }
 
 #[cfg(test)]
+mod selection_gesture_tests {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
+    use steg_sdk::{
+        BlinkRequest, CellStyle, Cursor, CursorShape, EndReason, MouseFormat, MouseMode,
+        MouseTracking, Page, Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    };
+
+    use super::force_release_every_pane_tests::test_attached_state;
+    use super::{
+        AttachedState, GestureEffect, apply_page_reply, apply_update, drag_in_pane, follow_view,
+        press_in_pane, release_in_pane, text_to_copy, view_top,
+    };
+
+    /// Where the grid starts in the window, so that there is a margin to press in.
+    const LEFT: f32 = 14.0;
+    const TOP: f32 = 8.0;
+    /// The absolute offset of the live screen's first row at the start of every test.
+    const FIRST: u64 = 100;
+    const ROWS: usize = 5;
+
+    fn id(offset: u64) -> RowId {
+        RowId { epoch: 0, offset }
+    }
+
+    fn row(text: &str) -> Row {
+        vec![Run {
+            text: text.to_owned(),
+            style: CellStyle {
+                fg: None,
+                bg: None,
+                bold: false,
+                italic: false,
+                faint: false,
+                blink: false,
+                inverse: false,
+                invisible: false,
+                strikethrough: false,
+                overline: false,
+                underline: Underline::None,
+                underline_colour: None,
+                wide: Wide::Narrow,
+                link: false,
+            },
+        }]
+    }
+
+    /// What every row holds: two words, and the row's own number, so copied text says which
+    /// row it came from.
+    fn line(offset: u64) -> Row {
+        row(&format!("row {offset} end"))
+    }
+
+    fn screen(top: u64, rows: Vec<Row>, mouse: Option<MouseMode>) -> Screen {
+        Screen {
+            rows,
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(20, 5),
+            mouse,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: id(top),
+            oldest_row: id(0),
+        }
+    }
+
+    /// The screen after output has moved `top` to its first row.
+    fn scrolled_to(state: &mut AttachedState, top: u64) {
+        let mouse = state.model.borrow().mouse();
+        let rows = (top..).take(ROWS).map(line).collect();
+        update(state, screen(top, rows, mouse));
+    }
+
+    fn update(state: &mut AttachedState, screen: Screen) {
+        apply_update(state, ScreenUpdate::Full { screen, seq: 1 });
+    }
+
+    /// A pane of 20 columns and 5 rows, with half a row of space left under the last one.
+    fn pane(mouse: Option<MouseMode>) -> AttachedState {
+        let mut state = test_attached_state(7);
+        state.last_bounds.set(Some(gpui::Bounds::new(
+            point(px(LEFT), px(TOP)),
+            gpui::size(px(20.0 * 8.0), px(5.5 * 16.0)),
+        )));
+        let rows = (FIRST..).take(ROWS).map(line).collect();
+        update(&mut state, screen(FIRST, rows, mouse));
+        state
+    }
+
+    fn reporting(tracking: MouseTracking) -> MouseMode {
+        MouseMode {
+            tracking,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// The middle of a cell.
+    fn at(column: u16, row: u16) -> gpui::Point<gpui::Pixels> {
+        point(
+            px(LEFT + 8.0 * f32::from(column) + 4.0),
+            px(TOP + 16.0 * f32::from(row) + 8.0),
+        )
+    }
+
+    fn down(position: gpui::Point<gpui::Pixels>, click_count: usize) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count,
+            ..MouseDownEvent::default()
+        }
+    }
+
+    fn press(state: &mut AttachedState, column: u16, row: u16) -> bool {
+        press_in_pane(state, &down(at(column, row), 1))
+    }
+
+    fn drag(state: &mut AttachedState, column: u16, row: u16) -> GestureEffect {
+        drag_in_pane(
+            state,
+            &MouseMoveEvent {
+                position: at(column, row),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            },
+        )
+    }
+
+    fn release(state: &mut AttachedState, column: u16, row: u16) -> GestureEffect {
+        release_in_pane(
+            state,
+            &MouseUpEvent {
+                button: MouseButton::Left,
+                position: at(column, row),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+        )
+    }
+
+    fn select_first_word(state: &mut AttachedState) {
+        press(state, 0, 0);
+        drag(state, 2, 0);
+        release(state, 2, 0);
+        assert_eq!(text_to_copy(state).as_deref(), Some("row"));
+    }
+
+    const NOTHING: GestureEffect = GestureEffect {
+        report: None,
+        repaint: false,
+    };
+    const REPAINT: GestureEffect = GestureEffect {
+        report: None,
+        repaint: true,
+    };
+
+    #[test]
+    fn a_drag_goes_on_while_output_scrolls_the_text_it_started_on() {
+        let mut state = pane(None);
+        press(&mut state, 4, 3);
+        scrolled_to(&mut state, FIRST + 2);
+        assert_eq!(drag(&mut state, 2, 2), REPAINT);
+        release(&mut state, 2, 2);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("103 end\nrow"));
+    }
+
+    #[test]
+    fn a_mode_turned_off_forgets_a_reported_press_so_its_drag_does_nothing() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press(&mut state, 1, 1);
+        let rows = (FIRST..).take(ROWS).map(line).collect();
+        update(&mut state, screen(FIRST, rows, None));
+        assert!(!state.pointer_capture.is_held());
+        assert_eq!(drag(&mut state, 5, 1), NOTHING);
+        assert_eq!(text_to_copy(&state), None);
+    }
+
+    #[test]
+    fn one_two_and_three_clicks_select_nothing_a_word_and_a_row() {
+        for (clicks, expected) in [(1, None), (2, Some("101")), (3, Some("row 101 end"))] {
+            let mut state = pane(None);
+            press_in_pane(&mut state, &down(at(5, 1), clicks));
+            assert_eq!(text_to_copy(&state).as_deref(), expected, "{clicks} clicks");
+            release(&mut state, 5, 1);
+            assert_eq!(
+                text_to_copy(&state).as_deref(),
+                expected,
+                "{clicks}, released"
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_beside_the_grid_starts_at_the_nearest_drawn_cell() {
+        let mut state = pane(None);
+        press_in_pane(&mut state, &down(point(px(LEFT - 5.0), px(TOP + 24.0)), 1));
+        drag(&mut state, 2, 1);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+
+        // The strip of half a row under the last one.
+        let below = point(px(LEFT + 4.0), px(TOP + 5.25 * 16.0));
+        press_in_pane(&mut state, &down(below, 1));
+        drag(&mut state, 2, 4);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+        drag(&mut state, 6, 4);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 104"));
+    }
+
+    #[test]
+    fn a_press_the_program_would_get_is_still_refused_beside_the_grid() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press_in_pane(&mut state, &down(point(px(LEFT - 5.0), px(TOP + 24.0)), 1));
+        assert!(!state.pointer_capture.is_held());
+    }
+
+    #[test]
+    fn a_left_press_clears_the_old_selection_and_a_right_or_middle_press_leaves_it() {
+        let mut state = pane(None);
+        select_first_word(&mut state);
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let other = MouseDownEvent {
+                button,
+                ..down(at(5, 1), 1)
+            };
+            assert!(!press_in_pane(&mut state, &other));
+            assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+        }
+        assert!(press(&mut state, 5, 1));
+        assert_eq!(text_to_copy(&state), None);
+    }
+
+    #[test]
+    fn a_left_press_the_program_gets_clears_the_selection_too() {
+        let mut state = pane(None);
+        select_first_word(&mut state);
+        let rows = (FIRST..).take(ROWS).map(line).collect();
+        let mode = Some(reporting(MouseTracking::Button));
+        update(&mut state, screen(FIRST, rows, mode));
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+        assert!(press(&mut state, 5, 1));
+        assert!(state.selection.borrow().is_none());
+    }
+
+    #[test]
+    fn a_left_press_in_an_ended_pane_clears_its_selection_and_starts_none() {
+        let mut state = pane(None);
+        select_first_word(&mut state);
+        state.ended = Some(EndReason::Closed);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+        assert!(press_in_pane(&mut state, &down(at(5, 1), 2)));
+        assert!(state.selection.borrow().is_none());
+        assert!(!state.pointer_capture.is_held());
+    }
+
+    #[test]
+    fn a_shift_press_selects_over_a_reporting_program_even_once_shift_is_let_go() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        let press = MouseDownEvent {
+            modifiers: shift(),
+            ..down(at(0, 0), 1)
+        };
+        press_in_pane(&mut state, &press);
+        assert_eq!(drag(&mut state, 2, 0), REPAINT, "no bytes for the program");
+        assert_eq!(release(&mut state, 2, 0), NOTHING);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+    }
+
+    #[test]
+    fn a_reported_press_never_turns_into_a_selection() {
+        // Mode 1000 reports presses and releases, but no motion.
+        let mut state = pane(Some(reporting(MouseTracking::Normal)));
+        press(&mut state, 0, 0);
+        assert_eq!(drag(&mut state, 5, 1), NOTHING);
+        assert!(state.selection.borrow().is_none());
+        assert_eq!(
+            release(&mut state, 5, 1).report.as_deref(),
+            Some(b"\x1b[<0;6;2m".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_reported_drag_is_sent_once_for_each_cell_it_reaches() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press(&mut state, 0, 0);
+        assert_eq!(
+            drag(&mut state, 5, 1).report.as_deref(),
+            Some(b"\x1b[<32;6;2M".as_slice())
+        );
+        // Every pane's own listener delivers the same move again.
+        assert_eq!(drag(&mut state, 5, 1), NOTHING);
+    }
+
+    #[test]
+    fn a_double_click_stays_one_word_when_output_scrolls_under_a_still_pointer() {
+        let mut state = pane(None);
+        press_in_pane(&mut state, &down(at(5, 4), 2));
+        scrolled_to(&mut state, FIRST + 3);
+        let mut jitter = at(5, 4);
+        jitter.x += px(1.0);
+        let moved = MouseMoveEvent {
+            position: jitter,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(drag_in_pane(&mut state, &moved), NOTHING);
+        assert_eq!(release(&mut state, 5, 4), NOTHING);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("104"));
+    }
+
+    #[test]
+    fn a_release_in_a_new_cell_takes_that_cell_in() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        assert_eq!(release(&mut state, 2, 0), REPAINT);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+    }
+
+    /// What gpui makes of a left button let go with Ctrl held: a right button coming up, and
+    /// no trace of Ctrl.
+    fn release_with_ctrl(state: &mut AttachedState, column: u16, row: u16) -> GestureEffect {
+        release_in_pane(
+            state,
+            &MouseUpEvent {
+                button: MouseButton::Right,
+                position: at(column, row),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn letting_go_with_ctrl_held_finishes_the_selection() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        assert_eq!(release_with_ctrl(&mut state, 2, 0), REPAINT);
+        assert!(!state.pointer_capture.is_held());
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+
+        let mut rows: Vec<Row> = (FIRST..).take(ROWS).map(line).collect();
+        rows[0] = row("overwritten");
+        update(&mut state, screen(FIRST, rows, None));
+        assert!(state.selection.borrow().is_none(), "no drag keeps it alive");
+    }
+
+    #[test]
+    fn letting_go_with_ctrl_held_reports_the_button_that_was_pressed() {
+        let mut state = pane(Some(reporting(MouseTracking::Button)));
+        press(&mut state, 0, 0);
+        assert_eq!(
+            release_with_ctrl(&mut state, 5, 1).report.as_deref(),
+            Some(b"\x1b[<0;6;2m".as_slice())
+        );
+        assert!(!state.pointer_capture.is_held());
+    }
+
+    #[test]
+    fn a_move_with_no_button_down_ends_a_drag_whose_release_was_lost() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        drag(&mut state, 2, 0);
+        let hover = MouseMoveEvent {
+            position: at(9, 3),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(drag_in_pane(&mut state, &hover), NOTHING);
+        assert!(!state.pointer_capture.is_held());
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
+    }
+
+    /// Scrolls the view back by `rows`, as a wheel does.
+    fn scroll_back(state: &AttachedState, rows: i64) {
+        state
+            .scrollback
+            .borrow_mut()
+            .scroll_by(rows, state.model.borrow().top_row(), id(0));
+    }
+
+    /// The reply to a request for the 20 rows above the live screen.
+    fn land_history(state: &mut AttachedState) {
+        let first = FIRST - 20;
+        state.scrollback.borrow_mut().begin_fetch(id(first), 20);
+        let rows = (first..FIRST)
+            .map(|offset| (id(offset), line(offset)))
+            .collect();
+        apply_page_reply(state, Page { rows });
+    }
+
+    #[test]
+    fn a_press_in_a_scrolled_back_view_starts_on_the_row_drawn_there() {
+        let mut state = pane(None);
+        land_history(&mut state);
+        scroll_back(&state, 3);
+        press(&mut state, 0, 1);
+        drag(&mut state, 5, 3);
+        release(&mut state, 5, 3);
+        assert_eq!(
+            text_to_copy(&state).as_deref(),
+            Some("row 98 end\nrow 99 end\nrow 10"),
+            "from a held row into the live screen"
+        );
+    }
+
+    /// A pane with room for 12 rows whose grid is still 5, as when a smaller client declared
+    /// the size last. Scrolled back by `rows`, it draws 12.
+    fn roomy_pane(mouse: Option<MouseMode>, rows: i64) -> AttachedState {
+        let mut state = pane(mouse);
+        state.last_bounds.set(Some(gpui::Bounds::new(
+            point(px(LEFT), px(TOP)),
+            gpui::size(px(20.0 * 8.0), px(12.0 * 16.0)),
+        )));
+        land_history(&mut state);
+        scroll_back(&state, rows);
+        state
+    }
+
+    #[test]
+    fn a_selection_reaches_every_row_drawn_even_below_the_grids_own_height() {
+        let mut state = roomy_pane(None, 15); // rows 85 to 96 are drawn
+        press(&mut state, 0, 8);
+        assert_eq!(drag(&mut state, 2, 9), REPAINT);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 93 end\nrow"));
+        release(&mut state, 5, 10);
+        assert_eq!(
+            text_to_copy(&state).as_deref(),
+            Some("row 93 end\nrow 94 end\nrow 95")
+        );
+    }
+
+    #[test]
+    fn a_reported_drag_stays_on_the_programs_own_grid() {
+        let mut state = roomy_pane(Some(reporting(MouseTracking::Button)), 15);
+        press(&mut state, 0, 0);
+        assert_eq!(
+            drag(&mut state, 5, 9).report.as_deref(),
+            Some(b"\x1b[<32;6;5M".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_view_that_shrinks_under_a_still_pointer_does_not_aim_past_the_last_row() {
+        let mut state = roomy_pane(None, 15);
+        press(&mut state, 0, 10); // row 95
+        let before = view_top(&state);
+        scroll_back(&state, -15); // back to the live screen: 5 rows are drawn
+        assert!(follow_view(&state, before));
+        let reached = text_to_copy(&state);
+        assert_eq!(
+            reached.as_deref().map(|text| text.lines().count()),
+            Some(10)
+        );
+        scrolled_to(&mut state, FIRST + 3);
+        assert_eq!(text_to_copy(&state), reached, "output never extends it");
+    }
+
+    #[test]
+    fn a_wheel_tick_during_a_drag_takes_the_end_with_the_view() {
+        let mut state = pane(None);
+        land_history(&mut state);
+        press(&mut state, 2, 0);
+        let before = view_top(&state);
+        scroll_back(&state, 2);
+        assert!(follow_view(&state, before));
+        assert_eq!(
+            text_to_copy(&state).as_deref(),
+            Some("w 98 end\nrow 99 end\nrow")
+        );
+        assert!(!follow_view(&state, view_top(&state)), "the view is still");
+    }
+
+    #[test]
+    fn a_drag_reaches_history_that_lands_after_the_wheel_moved() {
+        let mut state = pane(None);
+        press(&mut state, 2, 0);
+        let before = view_top(&state);
+        scroll_back(&state, 2);
+        assert!(!follow_view(&state, before), "nothing is held to draw yet");
+        land_history(&mut state);
+        assert_eq!(
+            text_to_copy(&state).as_deref(),
+            Some("w 98 end\nrow 99 end\nrow")
+        );
+    }
+
+    #[test]
+    fn a_finished_selection_follows_scrolling_output_and_ends_when_overwritten() {
+        let mut state = pane(None);
+        press(&mut state, 0, 3);
+        drag(&mut state, 6, 3);
+        release(&mut state, 6, 3);
+        scrolled_to(&mut state, FIRST + 2);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 103"));
+
+        let mut rows: Vec<Row> = (FIRST + 2..).take(ROWS).map(line).collect();
+        rows[1] = row("overwritten");
+        update(&mut state, screen(FIRST + 2, rows, None));
+        assert!(state.selection.borrow().is_none());
+    }
+
+    #[test]
+    fn there_is_nothing_to_copy_without_selected_text() {
+        let mut state = pane(None);
+        assert_eq!(text_to_copy(&state), None, "never selected");
+        press(&mut state, 0, 0);
+        release(&mut state, 0, 0);
+        assert_eq!(text_to_copy(&state), None, "a plain click");
+        press(&mut state, 12, 0);
+        drag(&mut state, 18, 1);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("\nrow 101 end"));
+        press(&mut state, 12, 0);
+        drag(&mut state, 18, 0);
+        assert_eq!(text_to_copy(&state), None, "only blanks");
+    }
+
+    #[test]
+    fn copying_works_once_the_rows_have_scrolled_off_and_the_pane_has_ended() {
+        let mut state = pane(None);
+        press(&mut state, 0, 0);
+        drag(&mut state, 2, 1);
+        release(&mut state, 2, 1);
+        scrolled_to(&mut state, FIRST + 50);
+        state.ended = Some(EndReason::Closed);
+        assert_eq!(text_to_copy(&state).as_deref(), Some("row 100 end\nrow"));
+    }
+}
+
+#[cfg(test)]
 mod end_attachment_tests {
     use std::io::{self, Read};
     use std::os::unix::net::UnixStream;
@@ -3298,15 +4878,17 @@ mod end_attachment_tests {
 
         let (events, _receiver) = futures::channel::mpsc::unbounded();
         let pages = client::pending_pages();
+        let requests = client::pending_requests();
         let app_client = Client::start(
             reader_handle,
             reader_connection,
             shutdown_handle,
             events.clone(),
             pages.clone(),
+            requests.clone(),
             Vec::new(),
         );
-        let writer = Writer::new(app_side, writer_connection, events, pages);
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
         (server_side, app_client, writer)
     }
 
@@ -3374,5 +4956,2516 @@ mod end_attachment_tests {
             peer_sees_shutdown_within(&mut peer),
             "the socket must show the real effect of that stop too"
         );
+    }
+}
+
+#[cfg(test)]
+mod qualifies_for_reconciliation_tests {
+    use steg_sdk::{PaneId, SessionId, TabId, TreeEvent};
+
+    use super::qualifies_for_reconciliation;
+
+    fn tab(raw: u64) -> TabId {
+        TabId::from_raw(raw)
+    }
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn session(raw: u64) -> SessionId {
+        SessionId::from_raw(raw)
+    }
+
+    /// task.md's own words, literally: these four always qualify, whichever tab or pane
+    /// they name - a fresh `tab.show`-and-diff for the wrong tab is cheap and idempotent,
+    /// so there is nothing to filter here at all.
+    #[test]
+    fn pane_created_pane_closed_tab_created_and_tab_closed_always_qualify() {
+        let shown = tab(1);
+        let other = tab(2);
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::PaneCreated {
+                id: pane(9),
+                tab: other,
+                label: None
+            },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::PaneClosed { id: pane(9) },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::TabCreated {
+                id: other,
+                session: session(1),
+                label: None
+            },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::TabClosed { id: other },
+            shown
+        ));
+    }
+
+    /// task.md's own words: `pane.focused`/`tab.focused` qualify only when their own
+    /// `tab` names the tab already shown - the one place this function actually filters.
+    #[test]
+    fn pane_focused_and_tab_focused_qualify_only_for_the_tab_already_shown() {
+        let shown = tab(1);
+        let other = tab(2);
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::PaneFocused {
+                session: session(1),
+                tab: shown,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneFocused {
+                session: session(1),
+                tab: other,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(qualifies_for_reconciliation(
+            &TreeEvent::TabFocused {
+                session: session(1),
+                tab: shown,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::TabFocused {
+                session: session(1),
+                tab: other,
+                pane: pane(1)
+            },
+            shown
+        ));
+    }
+
+    /// Every other `TreeEvent` kind - a session event, a cwd/title/bell/exited/status
+    /// change, a setting change - never qualifies, whatever it names.
+    #[test]
+    fn every_other_event_kind_never_qualifies() {
+        let shown = tab(1);
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SessionCreated {
+                id: session(1),
+                label: None
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SessionClosed { id: session(1) },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SessionFocused {
+                session: session(1),
+                tab: shown,
+                pane: pane(1)
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneCwdChanged {
+                pane: pane(1),
+                cwd: "/".to_owned()
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneTitleChanged {
+                pane: pane(1),
+                title: "x".to_owned()
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneBell { pane: pane(1) },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneExited {
+                pane: pane(1),
+                exit_code: 0
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::PaneStatusChanged {
+                pane: pane(1),
+                status: None
+            },
+            shown
+        ));
+        assert!(!qualifies_for_reconciliation(
+            &TreeEvent::SettingChanged {
+                name: "x".to_owned(),
+                value: "y".to_owned()
+            },
+            shown
+        ));
+    }
+}
+
+#[cfg(test)]
+mod reconciliation_diff_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use steg_sdk::PaneId;
+
+    use super::{decide_fresh_layout_removals, decide_new_leaves_to_attach};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// task.md's own "attach a pane newly present": every fresh leaf `panes` has no
+    /// entry for yet, and only those.
+    #[test]
+    fn leaves_the_fresh_layout_names_but_panes_does_not_have_yet_are_the_ones_to_attach() {
+        let panes: HashMap<PaneId, ()> = HashMap::from([(pane(1), ())]);
+        let fresh_leaves = [pane(1), pane(2), pane(3)];
+        let new_leaves: HashSet<PaneId> = decide_new_leaves_to_attach(&panes, &fresh_leaves)
+            .into_iter()
+            .collect();
+        assert_eq!(new_leaves, HashSet::from([pane(2), pane(3)]));
+    }
+
+    #[test]
+    fn a_pane_already_present_is_never_listed_to_attach_again() {
+        let panes: HashMap<PaneId, ()> = HashMap::from([(pane(1), ())]);
+        let fresh_leaves = [pane(1)];
+        assert_eq!(
+            decide_new_leaves_to_attach(&panes, &fresh_leaves),
+            Vec::<PaneId>::new()
+        );
+    }
+
+    /// The negative control task.md's own "Done when" names by name: a pane the fresh
+    /// layout still names is never removed or marked gone, whatever its own `ended`
+    /// state reads - `true` and `false` both proven here, deliberately, not just one.
+    #[test]
+    fn a_pane_the_fresh_layout_still_names_is_never_removed_whatever_its_own_ended_state_reads() {
+        let panes: HashMap<PaneId, bool> = HashMap::from([(pane(1), true), (pane(2), false)]);
+        let fresh_leaves = [pane(1), pane(2)];
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(&panes, &fresh_leaves, |ended| *ended);
+        assert!(remove_now.is_empty());
+        assert!(mark_layout_gone.is_empty());
+    }
+
+    /// task.md's own first order: `Ended` arrived first (`ended` already `true` by the
+    /// time a fresh layout drops the pane) - both facts are now true, so it is removed
+    /// outright, never merely marked.
+    #[test]
+    fn a_gone_pane_already_ended_is_removed_outright() {
+        let panes: HashMap<PaneId, bool> = HashMap::from([(pane(1), true)]);
+        let fresh_leaves: [PaneId; 0] = [];
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(&panes, &fresh_leaves, |ended| *ended);
+        assert_eq!(remove_now, vec![pane(1)]);
+        assert!(mark_layout_gone.is_empty());
+    }
+
+    /// task.md's own other order: the fresh layout is the *first* of the two facts -
+    /// `ended` is still `false`, so the pane is only marked, kept drawn, never removed
+    /// here (`ClientEvent::Ended`'s own arm is what removes it later, the moment the
+    /// second fact arrives).
+    #[test]
+    fn a_gone_pane_not_yet_ended_is_marked_layout_gone_and_kept_not_removed() {
+        let panes: HashMap<PaneId, bool> = HashMap::from([(pane(1), false)]);
+        let fresh_leaves: [PaneId; 0] = [];
+        let (remove_now, mark_layout_gone) =
+            decide_fresh_layout_removals(&panes, &fresh_leaves, |ended| *ended);
+        assert!(remove_now.is_empty());
+        assert_eq!(mark_layout_gone, vec![pane(1)]);
+    }
+}
+
+#[cfg(test)]
+mod reconciliation_coalescing_tests {
+    use super::{Reconciliation, on_qualifying_event, take_pending_cycle};
+
+    /// task.md's own "one reconciliation at a time": idle, a qualifying event starts a
+    /// cycle at once, and never sets `pending` to do it.
+    #[test]
+    fn a_qualifying_event_while_idle_starts_a_cycle_at_once() {
+        let mut pending = false;
+        assert!(on_qualifying_event(&Reconciliation::Idle, &mut pending));
+        assert!(!pending);
+    }
+
+    /// The property the orchestrator's own "Done when" names: a second qualifying event
+    /// arriving while one is already in flight causes exactly one more cycle, never two
+    /// overlapping ones - proven here with no socket at all, since the decision is pure.
+    #[test]
+    fn a_second_qualifying_event_while_one_is_in_flight_queues_instead_of_starting_a_second_cycle()
+    {
+        let in_flight = Reconciliation::AwaitingShow { tag: 1 };
+        let mut pending = false;
+        assert!(!on_qualifying_event(&in_flight, &mut pending));
+        assert!(
+            pending,
+            "the first event while busy must queue one more cycle"
+        );
+    }
+
+    /// A third, fourth, however many qualifying events arrive while still busy: still
+    /// exactly one pending cycle, never a second one queued behind the first.
+    #[test]
+    fn further_qualifying_events_while_still_busy_never_queue_a_second_pending_cycle() {
+        let in_flight = Reconciliation::AwaitingShow { tag: 1 };
+        let mut pending = false;
+        on_qualifying_event(&in_flight, &mut pending);
+        assert!(!on_qualifying_event(&in_flight, &mut pending));
+        assert!(pending);
+    }
+
+    #[test]
+    fn take_pending_cycle_reads_and_clears_in_one_step() {
+        let mut pending = true;
+        assert!(take_pending_cycle(&mut pending));
+        assert!(!pending);
+        assert!(!take_pending_cycle(&mut pending));
+    }
+}
+
+#[cfg(test)]
+mod retry_bound_tests {
+    use super::{MAX_CONSECUTIVE_UNCOMMITTED_CYCLES, should_retry_immediately};
+
+    /// Review round 2's own retry bound: every count below the bound retries at once.
+    #[test]
+    fn every_count_below_the_bound_retries_immediately() {
+        for count in 0..MAX_CONSECUTIVE_UNCOMMITTED_CYCLES {
+            assert!(
+                should_retry_immediately(count),
+                "{count} consecutive uncommitted cycles must still retry at once"
+            );
+        }
+    }
+
+    /// The bound itself: once reached, the window stops retrying and waits for the next
+    /// real event instead - proven here, not merely asserted, for the exact value and
+    /// the one past it, so a change to the constant alone would not silently widen or
+    /// narrow what this test actually checks.
+    #[test]
+    fn the_bound_itself_and_beyond_do_not_retry() {
+        assert!(!should_retry_immediately(
+            MAX_CONSECUTIVE_UNCOMMITTED_CYCLES
+        ));
+        assert!(!should_retry_immediately(
+            MAX_CONSECUTIVE_UNCOMMITTED_CYCLES + 1
+        ));
+    }
+}
+
+#[cfg(test)]
+mod focus_request_tests {
+    use steg_sdk::PaneId;
+
+    use super::{resolve_current_pane, resolve_focus_reply};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// R1's own full rule (`a-window-to-work-in` task 06): the belief wins over
+    /// `current_pane` whenever one is outstanding - no third source, task.md's own words.
+    #[test]
+    fn the_belief_wins_when_outstanding() {
+        assert_eq!(resolve_current_pane(Some((1, pane(2))), pane(1)), pane(2));
+    }
+
+    /// With nothing outstanding, `current_pane` stands - the ordinary case, true for
+    /// every change made by the CLI, by another window, or by a key (R1's own text).
+    #[test]
+    fn current_pane_stands_with_nothing_outstanding() {
+        assert_eq!(resolve_current_pane(None, pane(1)), pane(1));
+    }
+
+    /// A granted focus leaves the clicked pane current, though the last fetched tree still
+    /// names the old one - or the fill and the keys would jump back until the next fetch.
+    #[test]
+    fn a_granted_focus_leaves_the_clicked_pane_current() {
+        assert_eq!(
+            resolve_focus_reply(Some((7, pane(2))), pane(1), 7, true),
+            Some(pane(2))
+        );
+    }
+
+    #[test]
+    fn a_refused_focus_falls_back_to_the_last_fetched_current_pane() {
+        assert_eq!(
+            resolve_focus_reply(Some((7, pane(2))), pane(1), 7, false),
+            Some(pane(1))
+        );
+    }
+
+    /// Two quick clicks: the first one's reply must not end the second one's belief.
+    #[test]
+    fn a_reply_to_an_earlier_click_changes_nothing() {
+        assert_eq!(
+            resolve_focus_reply(Some((8, pane(3))), pane(1), 7, true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reply_with_nothing_outstanding_changes_nothing() {
+        assert_eq!(resolve_focus_reply(None, pane(1), 7, true), None);
+    }
+}
+
+#[cfg(test)]
+mod mouse_down_report_bytes_tests {
+    use gpui::{Modifiers, MouseButton};
+    use steg_sdk::{MouseFormat, MouseMode, MouseTracking, PaneId};
+
+    use super::{MouseDownOutcome, mouse_down_report_bytes};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn reporting_mode() -> MouseMode {
+        MouseMode {
+            tracking: MouseTracking::Normal,
+            format: MouseFormat::Sgr,
+        }
+    }
+
+    fn no_shift() -> Modifiers {
+        Modifiers::default()
+    }
+
+    /// task.md's own "Done when": a `Focus` outcome never produces mouse-report bytes,
+    /// even when the clicked pane's own program has mouse reporting on - the property
+    /// this function exists to make structurally true, not merely true by coincidence of
+    /// what the test happened to pass in.
+    #[test]
+    fn a_focus_outcome_never_reports_even_with_mouse_reporting_on() {
+        assert_eq!(
+            mouse_down_report_bytes(
+                MouseDownOutcome::Focus(pane(2)),
+                Some(reporting_mode()),
+                false,
+                MouseButton::Left,
+                no_shift(),
+                (3, 4),
+            ),
+            None
+        );
+    }
+
+    /// The negative control task.md's own "Done when" names: with the `Focus`/
+    /// `MouseEvent` distinction removed (every outcome treated as `Ordinary`), the
+    /// clicked pane's own mouse-report bytes appear for the same, otherwise-identical
+    /// input that the test above proves answers `None` - run and posted on this task's
+    /// pull request, not reproduced here (a real negative control changes the code under
+    /// test, which a unit test cannot do to itself).
+    #[test]
+    fn an_ordinary_outcome_with_mouse_reporting_on_does_report() {
+        assert!(
+            mouse_down_report_bytes(
+                MouseDownOutcome::Ordinary(pane(1)),
+                Some(reporting_mode()),
+                false,
+                MouseButton::Left,
+                no_shift(),
+                (3, 4),
+            )
+            .is_some(),
+            "an ordinary click on a pane with mouse reporting on must still report, \
+             proving the test above is actually distinguishing the two outcomes"
+        );
+    }
+
+    /// With no mouse mode at all, neither outcome ever reports - nothing to distinguish
+    /// either way, so this is not where the "never both" property could be hiding.
+    #[test]
+    fn neither_outcome_reports_with_no_mouse_mode() {
+        for outcome in [
+            MouseDownOutcome::Focus(pane(2)),
+            MouseDownOutcome::Ordinary(pane(1)),
+        ] {
+            assert_eq!(
+                mouse_down_report_bytes(
+                    outcome,
+                    None,
+                    false,
+                    MouseButton::Left,
+                    no_shift(),
+                    (3, 4)
+                ),
+                None
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod declare_sizes_for_layout_tests {
+    use std::cell::{Cell, RefCell};
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui::{Bounds, point, px, size};
+    use steg_sdk::{
+        BlinkRequest, Connection, Cursor, CursorShape, Incoming, Layout, Orientation, PaneId,
+        Ratio, RowId, Screen, Size, WireRole,
+    };
+
+    use super::{AttachedState, declare_sizes_for_layout};
+    use crate::client::{self, Writer};
+    use crate::clock::SystemClock;
+    use crate::metrics::CellMetrics;
+    use crate::model::Model;
+    use crate::mouse::PointerCapture;
+    use crate::scrollback::Scrollback;
+    use crate::size::GridSize;
+    use crate::terminal_element;
+
+    /// A real `Writer` over a real socket, the fake server's own peer end - the same
+    /// construction `end_attachment_tests`/`send_pasted_text_tests` already use (this
+    /// file's own established per-module convention, never a shared helper).
+    fn writer_and_server(streams: &[u32]) -> (UnixStream, Connection, Writer) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set a read timeout");
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for &stream in streams {
+            writer_connection.open_stream(stream);
+        }
+        let (events, _receiver) = futures::channel::mpsc::unbounded();
+        let writer = Writer::new(
+            app_side,
+            writer_connection,
+            events,
+            client::pending_pages(),
+            client::pending_requests(),
+        );
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for &stream in streams {
+            server_connection.open_stream(stream);
+        }
+        (server_side, server_connection, writer)
+    }
+
+    fn read_one(server_side: &mut UnixStream, server_connection: &mut Connection) -> Incoming {
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                return incoming;
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side
+                .read(&mut buf)
+                .expect("read what the writer wrote");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// A minimal, real `AttachedState` - the same shape `force_release_every_pane_tests`'s
+    /// own `test_attached_state` already proves constructible with no window at all
+    /// (`crates/app/CLAUDE.md`), widened here to take `declared_size` explicitly: seeded
+    /// away from whatever this test's own content/metrics will actually compute, so a
+    /// declare that happens is never confused with one that would have happened anyway.
+    fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
+        let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        })));
+        AttachedState {
+            model,
+            metrics: CellMetrics {
+                cell_width: px(8.0),
+                line_height: px(16.0),
+                family: "test".into(),
+            },
+            row_cache: terminal_element::row_cache(),
+            cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
+            stream,
+            pane_target: pane_target.to_owned(),
+            declared_size: Cell::new(GridSize {
+                columns: 1,
+                rows: 1,
+            }),
+            last_bounds: Rc::new(Cell::new(None)),
+            ended: None,
+            scrollback: Rc::new(RefCell::new(Scrollback::new())),
+            scroll_carry: Cell::new(0.0),
+            pointer_capture: PointerCapture::default(),
+            selection: Rc::default(),
+            layout_gone: false,
+        }
+    }
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// Task 04's own order (task.md), proven directly against the wire for two panes
+    /// sharing a layout: each pane's own `pane.declare-size` reaches the server exactly
+    /// once, then one `tab.declare-size` - the orchestrator's own "each program resized
+    /// once" read as a count, never a presence check (a double-declare would pass a
+    /// presence check and still be the wrong behaviour).
+    #[test]
+    fn declares_each_pane_exactly_once_then_the_tab_wide_call_exactly_once() {
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server(&[7, 8]);
+        let mut panes = std::collections::HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        let layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+
+        declare_sizes_for_layout(
+            &layout,
+            content,
+            &mut panes,
+            &mut writer,
+            "sess:tab",
+            &declared_tab_size,
+            pane(1),
+        );
+
+        let mut pane_declares = 0;
+        let mut tab_declares = 0;
+        for _ in 0..3 {
+            let Incoming::Request { request, .. } =
+                read_one(&mut server_side, &mut server_connection)
+            else {
+                panic!("expected a request frame");
+            };
+            match request.method.as_str() {
+                "pane.declare-size" => pane_declares += 1,
+                "tab.declare-size" => tab_declares += 1,
+                other => panic!("unexpected method: {other}"),
+            }
+        }
+        assert_eq!(pane_declares, 2, "each pane must be declared exactly once");
+        assert_eq!(
+            tab_declares, 1,
+            "the tab-wide call must be sent exactly once, after every pane's own"
+        );
+    }
+
+    /// A second call with nothing actually different (the same layout, the same
+    /// content) declares nothing further - `size::declare_pane_size_if_due`/`declare_if_
+    /// changed`'s own dedup, already relied on by `on_resize`, carries over unchanged to
+    /// reconciliation's own completion step since this is the same function either way.
+    #[test]
+    fn calling_it_again_with_nothing_changed_declares_nothing_further() {
+        let (mut server_side, mut server_connection, mut writer) = writer_and_server(&[7]);
+        let mut panes = std::collections::HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let layout = Layout::Pane(pane(1));
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+
+        declare_sizes_for_layout(
+            &layout,
+            content,
+            &mut panes,
+            &mut writer,
+            "sess:tab",
+            &declared_tab_size,
+            pane(1),
+        );
+        // Drains the first call's own two frames (one pane, one tab-wide - a single
+        // pane's layout still gets both, `declare_sizes_for_layout`'s own doc).
+        let _ = read_one(&mut server_side, &mut server_connection);
+        let _ = read_one(&mut server_side, &mut server_connection);
+
+        declare_sizes_for_layout(
+            &layout,
+            content,
+            &mut panes,
+            &mut writer,
+            "sess:tab",
+            &declared_tab_size,
+            pane(1),
+        );
+
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "nothing changed, so nothing should be declared a second time"
+        );
+    }
+}
+
+/// `a-window-to-work-in` task 11's own end-to-end proof: the full reconciliation cycle
+/// (`tab.show` through every outstanding `pane.attach` to `declare_sizes_for_layout`),
+/// driven exactly the sequence `begin_reconciliation_cycle`/`handle_show_reply`/
+/// `handle_pane_attach_reply`/`commit_reconciliation` perform, over a real `Client`/
+/// `Writer` pair and a real fake server - but on plain local state instead of
+/// `Attachment`, because those four are `AppWindow` methods that need a real window's
+/// `Context`. (An `Attachment` alone can be built in a test: `attachment_tests`.) This is the
+/// "window-state test with a fake server whose frames are real" the orchestrator asked
+/// for, for each of four scenarios; the sequence itself is the same code reviewed here,
+/// not a second copy of the glue's own logic.
+#[cfg(test)]
+mod reconciliation_cycle_tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::io::{Read, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use futures::channel::mpsc::UnboundedReceiver;
+    use gpui::{Bounds, point, px, size};
+    use serde_json::{Map, Value};
+    use steg_sdk::{
+        BlinkRequest, Connection, Cursor, CursorShape, Incoming, Layout, Orientation, PaneAttached,
+        PaneId, Ratio, Response, RowId, Screen, Size, TabRecord, WireRole,
+    };
+
+    use super::{
+        AttachedState, capturing_pane, decide_fresh_layout_removals, decide_new_leaves_to_attach,
+        declare_sizes_for_layout, resolve_current_pane, resolve_focus_reply, settle_focus,
+    };
+    use crate::client::{self, CallTag, Client, ClientEvent, Writer};
+    use crate::clock::SystemClock;
+    use crate::layout;
+    use crate::metrics::CellMetrics;
+    use crate::model::Model;
+    use crate::mouse::{self, MouseDownOutcome, PointerCapture};
+    use crate::scrollback::Scrollback;
+    use crate::size::{self, GridSize};
+    use crate::terminal_element;
+    use steg_sdk::{ApiError, ErrorCode};
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    /// A real `Client`/`Writer` pair sharing one real events channel, over a real socket
+    /// pair - `end_attachment_tests`'s own `start_pair` discards its own receiver;
+    /// reading these events for real (`handle_show_reply`/`handle_pane_attach_reply`'s
+    /// own job in production) is the entire point here, so this module keeps its own
+    /// copy rather than widen that one.
+    pub(super) fn start_full_pair(
+        streams: &[u32],
+    ) -> (UnixStream, Client, Writer, UnboundedReceiver<ClientEvent>) {
+        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        server_side
+            .set_read_timeout(Some(TIMEOUT))
+            .expect("set a read timeout");
+        let reader_handle = app_side.try_clone().expect("clone for the reader");
+        let shutdown_handle = app_side.try_clone().expect("clone for shutdown");
+
+        let mut reader_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        let mut writer_connection = Connection::new(WireRole::Client, steg_sdk::description());
+        for &stream in streams {
+            reader_connection.open_stream(stream);
+            writer_connection.open_stream(stream);
+        }
+
+        let (events, receiver) = futures::channel::mpsc::unbounded();
+        let pages = client::pending_pages();
+        let requests = client::pending_requests();
+        let app_client = Client::start(
+            reader_handle,
+            reader_connection,
+            shutdown_handle,
+            events.clone(),
+            pages.clone(),
+            requests.clone(),
+            Vec::new(),
+        );
+        let writer = Writer::new(app_side, writer_connection, events, pages, requests);
+        (server_side, app_client, writer, receiver)
+    }
+
+    fn read_request(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+    ) -> (u64, steg_sdk::Request) {
+        loop {
+            if let Some(Incoming::Request { id, request }) = server_connection.poll() {
+                return (id, request);
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side
+                .read(&mut buf)
+                .expect("read what the writer wrote");
+            assert_ne!(n, 0, "the writer's own handle closed with nothing to read");
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// The same shape `client.rs`'s own `wait_for_event` already is - copied, not
+    /// shared, the same per-module convention this file's own test modules already use.
+    fn wait_for_event(
+        events: &mut UnboundedReceiver<ClientEvent>,
+        timeout: Duration,
+    ) -> ClientEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(event) = events.try_recv() {
+                return event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no event arrived within the bound"
+            );
+        }
+    }
+
+    pub(super) fn test_pane(stream: u32, pane_target: &str) -> AttachedState {
+        let model = Rc::new(RefCell::new(Model::from_snapshot(Screen {
+            rows: Vec::new(),
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 24),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        })));
+        AttachedState {
+            model,
+            metrics: CellMetrics {
+                cell_width: px(8.0),
+                line_height: px(16.0),
+                family: "test".into(),
+            },
+            row_cache: terminal_element::row_cache(),
+            cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
+            stream,
+            pane_target: pane_target.to_owned(),
+            declared_size: Cell::new(GridSize {
+                columns: 1,
+                rows: 1,
+            }),
+            last_bounds: Rc::new(Cell::new(None)),
+            ended: None,
+            scrollback: Rc::new(RefCell::new(Scrollback::new())),
+            scroll_carry: Cell::new(0.0),
+            pointer_capture: PointerCapture::default(),
+            selection: Rc::default(),
+            layout_gone: false,
+        }
+    }
+
+    pub(super) fn sample_attached(stream: u32) -> PaneAttached {
+        PaneAttached {
+            stream,
+            snapshot: Screen {
+                rows: Vec::new(),
+                cursor: Cursor {
+                    x: 0,
+                    y: 0,
+                    visible: true,
+                    blinking: false,
+                    blink_request: BlinkRequest::NoRequest,
+                    shape: CursorShape::Block,
+                },
+                size: Size::new(80, 24),
+                mouse: None,
+                bracketed_paste: false,
+                application_cursor_keys: false,
+                alternate_screen: false,
+                top_row: RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+                oldest_row: RowId {
+                    epoch: 0,
+                    offset: 0,
+                },
+            },
+        }
+    }
+
+    /// The tab-wide size a real window would already have declared for `content`, before
+    /// any reconciliation cycle this test goes on to drive - the same computation
+    /// `declare_sizes_for_layout` itself makes (review round 2's own nit: seeding
+    /// `declared_tab_size` with an arbitrary, never-really-declared value makes a cycle
+    /// that changes no window size at all still look like it sends a tab-wide declare,
+    /// an artefact of the test's own setup, not of a real split, close or focus, none of
+    /// which ever change the tab's own content area). `test_pane`'s own metrics
+    /// (`cell_width: 8.0, line_height: 16.0`) are hard-coded here to match, since every
+    /// `AttachedState` these tests build already shares them.
+    fn real_tab_wide_size(content: Bounds<gpui::Pixels>) -> GridSize {
+        let padded = size::padded_bounds(
+            content,
+            terminal_element::CONTENT_PADDING_HORIZONTAL,
+            terminal_element::CONTENT_PADDING_VERTICAL,
+        );
+        size::grid_size(
+            f32::from(padded.size.width),
+            f32::from(padded.size.height),
+            8.0,
+            16.0,
+        )
+    }
+
+    /// Drives one full reconciliation cycle - exactly the sequence `begin_reconciliation_
+    /// cycle` through `commit_reconciliation` perform in production, called here in the
+    /// same order, over the same real `Writer`/fake server - on the plain local state a
+    /// test can actually hold. `fresh` is this cycle's own `tab.show` answer;
+    /// `attach_results` supplies one result per leaf `fresh.layout.leaves()` names that
+    /// `panes` does not have yet (panics if one is missing - a test bug, not a production
+    /// one, the same posture `handle_pane_attach_reply`'s own doc already states for a
+    /// leaf a test fails to answer for).
+    ///
+    /// Review round 2's own "all or nothing" decision: if any attach this cycle sent was
+    /// refused, `fresh` is never committed - `layout`/`current_pane`/every removal stay
+    /// exactly as they were, `consecutive_uncommitted_cycles` increments (the caller's
+    /// own job to check against `should_retry_immediately`/`MAX_CONSECUTIVE_UNCOMMITTED_
+    /// CYCLES` and call this again if it says so, the same way `handle_pane_attach_reply`
+    /// itself does); a pane this cycle *did* successfully attach despite another one's own
+    /// refusal is still inserted into `panes`/`streams` regardless (its own stream is
+    /// real, already open on the reader's side - never left dangling), just not named by
+    /// any committed layout until a later, fully-successful cycle does. Returns whether
+    /// this cycle committed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a test-only replica of five production methods' combined state, never a public signature - splitting it into several calls would only let a test forget one of them"
+    )]
+    fn run_cycle(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+        writer: &mut Writer,
+        events: &mut UnboundedReceiver<ClientEvent>,
+        tab_target: &str,
+        content: Bounds<gpui::Pixels>,
+        streams: &mut HashMap<u32, PaneId>,
+        panes: &mut HashMap<PaneId, AttachedState>,
+        layout: &mut Layout,
+        current_pane: &mut PaneId,
+        declared_tab_size: &Cell<GridSize>,
+        consecutive_uncommitted_cycles: &mut u8,
+        unanswered_focus_request: &mut Option<(CallTag, PaneId)>,
+        fresh: TabRecord,
+        mut attach_results: HashMap<PaneId, Result<PaneAttached, steg_sdk::ApiError>>,
+    ) -> bool {
+        let show_tag: CallTag = 1;
+        let mut params = Map::new();
+        params.insert("target".to_owned(), Value::String(tab_target.to_owned()));
+        writer.call(show_tag, "tab.show".to_owned(), params);
+        let (id, request) = read_request(server_side, server_connection);
+        assert_eq!(request.method, "tab.show");
+        let reply_value = serde_json::to_value(&fresh).expect("TabRecord always serialises");
+        server_side
+            .write_all(&Connection::reply(id, Response::Ok(reply_value)))
+            .expect("write the tab.show reply");
+        let event = wait_for_event(events, TIMEOUT);
+        let ClientEvent::CallReply {
+            tag,
+            result: Ok(value),
+        } = event
+        else {
+            panic!("expected a successful CallReply for tab.show, got {event:?}");
+        };
+        assert_eq!(tag, show_tag);
+        let decoded_fresh: TabRecord =
+            serde_json::from_value(value).expect("the reply decodes as a TabRecord");
+        assert_eq!(
+            decoded_fresh, fresh,
+            "the decoded reply must match what was sent"
+        );
+
+        let fresh_leaves = fresh.layout.leaves();
+        let new_leaves = decide_new_leaves_to_attach(panes, &fresh_leaves);
+        let mut any_refused = false;
+        for (offset, pane_id) in new_leaves.iter().enumerate() {
+            let attach_tag: CallTag = 100 + offset as u64;
+            let pane_target = format!("{tab_target}.{pane_id}");
+            writer.attach(attach_tag, pane_target.clone());
+            let (attach_id, attach_request) = read_request(server_side, server_connection);
+            assert_eq!(attach_request.method, "pane.attach");
+            let result = attach_results
+                .remove(pane_id)
+                .unwrap_or_else(|| panic!("test must supply an attach result for {pane_id}"));
+            match result {
+                Ok(attached) => {
+                    let attach_reply =
+                        serde_json::to_value(&attached).expect("PaneAttached serialises");
+                    server_side
+                        .write_all(&Connection::reply(attach_id, Response::Ok(attach_reply)))
+                        .expect("write the pane.attach reply");
+                    // The fake server's own half of a real attach (the same fix task 29's
+                    // own attach test needed): a real server already has the new stream
+                    // registered on its own accepting connection the moment it replies
+                    // with one - this harness's own `server_connection` needs the same,
+                    // or decoding anything the writer later sends on it would fail on
+                    // this test's own fake server, never the production code this test
+                    // is actually proving.
+                    server_connection.open_stream(attached.stream);
+                    let event = wait_for_event(events, TIMEOUT);
+                    let ClientEvent::Attached {
+                        tag,
+                        result: Ok(got_attached),
+                    } = event
+                    else {
+                        panic!("expected a successful Attached event, got {event:?}");
+                    };
+                    assert_eq!(tag, attach_tag);
+                    writer.register_stream(got_attached.stream);
+                    streams.insert(got_attached.stream, *pane_id);
+                    panes.insert(*pane_id, test_pane(got_attached.stream, &pane_target));
+                }
+                Err(refusal) => {
+                    server_side
+                        .write_all(&Connection::reply(attach_id, Response::Error(refusal)))
+                        .expect("write the pane.attach refusal");
+                    let event = wait_for_event(events, TIMEOUT);
+                    let ClientEvent::Attached {
+                        tag,
+                        result: Err(_),
+                    } = event
+                    else {
+                        panic!("expected a refused Attached event, got {event:?}");
+                    };
+                    assert_eq!(tag, attach_tag);
+                    any_refused = true;
+                }
+            }
+        }
+
+        let committed = if any_refused {
+            *consecutive_uncommitted_cycles = consecutive_uncommitted_cycles.saturating_add(1);
+            false
+        } else {
+            *consecutive_uncommitted_cycles = 0;
+            let settled = settle_focus(*unanswered_focus_request, None, show_tag, &fresh);
+            *unanswered_focus_request = settled.unanswered;
+            let (remove_now, mark_layout_gone) =
+                decide_fresh_layout_removals(panes, &fresh_leaves, |state: &AttachedState| {
+                    state.ended.is_some()
+                });
+            for pane_id in mark_layout_gone {
+                if let Some(state) = panes.get_mut(&pane_id) {
+                    state.layout_gone = true;
+                }
+            }
+            for pane_id in remove_now {
+                if let Some(state) = panes.remove(&pane_id) {
+                    streams.remove(&state.stream);
+                }
+            }
+            *layout = fresh.layout;
+            if panes.contains_key(&settled.current_pane) {
+                *current_pane = settled.current_pane;
+            }
+            declare_sizes_for_layout(
+                layout,
+                content,
+                panes,
+                writer,
+                tab_target,
+                declared_tab_size,
+                *current_pane,
+            );
+            true
+        };
+
+        // Every leaf the committed layout names has an entry in `panes`, and
+        // `current_pane` is one of them - checked here unconditionally, committed or
+        // not, the same as production: an aborted cycle changes nothing committed at
+        // all, so the invariant holds trivially then too (review round 2's own finding:
+        // the first version of this harness checked this only assuming every cycle
+        // commits, which is exactly the assumption that let the bug through).
+        for leaf in layout.leaves() {
+            assert!(
+                panes.contains_key(&leaf),
+                "every leaf of the committed layout must have a panes entry: {leaf} does not"
+            );
+        }
+        assert!(
+            panes.contains_key(current_pane),
+            "current_pane must always name a pane actually in panes"
+        );
+
+        committed
+    }
+
+    fn drain_declare_calls(
+        server_side: &mut UnixStream,
+        server_connection: &mut Connection,
+        count: usize,
+    ) -> Vec<String> {
+        (0..count)
+            .map(|_| read_request(server_side, server_connection).1.method)
+            .collect()
+    }
+
+    /// The Done-when's own functional test, advisor-corrected: proves `Writer` sends to
+    /// the right pane's own target after reconciliation has added a pane that did not
+    /// exist when the window attached - through real **input**, never a declare-size
+    /// (which reaches the wire whether or not `register_stream` ran at all, task 29's own
+    /// finding; only a `Data` frame proves the stream was actually registered).
+    #[test]
+    fn writer_sends_input_to_the_right_target_after_reconciliation_adds_a_pane() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 1,
+            rows: 1,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
+        );
+        assert!(committed);
+
+        // Two declares follow `run_cycle`'s own commit (each pane's own, then the
+        // tab-wide one) - drained before the real proof below, which is the new pane's
+        // own stream, never a declare.
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 3);
+        assert_eq!(
+            methods,
+            vec!["pane.declare-size", "pane.declare-size", "tab.declare-size"]
+        );
+
+        writer.send_input(9, b"hello".to_vec());
+        loop {
+            if let Some(incoming) = server_connection.poll() {
+                assert!(
+                    matches!(&incoming, Incoming::Data { stream: 9, bytes } if bytes == b"hello"),
+                    "expected input on the new pane's own stream, got {incoming:?}"
+                );
+                break;
+            }
+            let mut buf = [0_u8; 65536];
+            let n = server_side.read(&mut buf).expect("read the input");
+            assert_ne!(n, 0);
+            server_connection.receive(&buf[..n]);
+        }
+    }
+
+    /// The orchestrator's own first scenario: `steg pane split` and the new pane
+    /// appears, each program resized once to its true size - the existing pane's own
+    /// rectangle changes too (the tab now has two), so "each" means both, not only the
+    /// new one.
+    ///
+    /// This is also what pins the stills question review round 2 raised: `pane.split`'s
+    /// own dispatch re-focuses the new pane but emits no focus event for it at all
+    /// (task.md's own citation against `crates/server/src/runtime/start.rs`/`events.rs`),
+    /// and this test never sends a `PaneFocused`/`TabFocused` event, only the one cycle
+    /// the `pane.created` event itself causes, and `current_pane` still ends on the new pane
+    /// (`fresh.current_pane`, carried by `tab.show`'s own reply alone). The window learns
+    /// a split's own new focus from that cycle, never from a dedicated focus event - so a
+    /// still taken before that one cycle's own commit lands would show the *old* pane
+    /// still current, not a bug, the capture tool's own known gap (no sound wait for
+    /// reconciliation yet).
+    #[test]
+    fn a_split_attaches_the_new_pane_and_resizes_every_pane_in_the_tab_exactly_once() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        // Review round 2's own nit: a real split never changes the tab's own content
+        // area, so a real window would already have this declared from before the
+        // split - seeded here with the same real value, not an arbitrary one, so the
+        // assertion below reflects what a real split actually sends.
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(2),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
+        );
+        assert!(committed);
+
+        assert_eq!(panes.len(), 2);
+        assert!(streams.contains_key(&9));
+        assert_eq!(current_pane, pane(2), "the split's own refocus wins");
+
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 2);
+        assert_eq!(
+            methods,
+            vec!["pane.declare-size", "pane.declare-size"],
+            "both panes must be resized exactly once; a real split sends no tab-wide \
+             declare at all - the tab's own content area never changes, only how it is \
+             split between panes, and `declared_tab_size` already held the right value"
+        );
+    }
+
+    /// The orchestrator's own second scenario: `steg pane close` of a pane, once its own
+    /// `Ended` has already arrived (the natural-exit case), removes it entirely and
+    /// resizes the one remaining pane exactly once.
+    #[test]
+    fn a_close_after_ended_removes_the_pane_and_resizes_the_remaining_one_exactly_once() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7, 8]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+        server_connection.open_stream(8);
+
+        let mut panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        panes.get_mut(&pane(2)).expect("just inserted").ended = Some(steg_sdk::EndReason::Closed);
+        let mut streams = HashMap::from([(7_u32, pane(1)), (8_u32, pane(2))]);
+        let mut layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        // Same nit as the split test above: a close never changes the tab's own
+        // content area either, only how many panes share it - seeded with the real
+        // value so the assertion below reflects what a real close actually sends.
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Pane(pane(1)),
+            shown_status: None,
+        };
+
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::new(),
+        );
+        assert!(committed);
+
+        assert_eq!(
+            panes.len(),
+            1,
+            "the ended, now-gone pane must be removed entirely"
+        );
+        assert!(!panes.contains_key(&pane(2)));
+        assert!(
+            !streams.contains_key(&8),
+            "its own stream entry must go with it"
+        );
+
+        let methods = drain_declare_calls(&mut server_side, &mut server_connection, 1);
+        assert_eq!(
+            methods,
+            vec!["pane.declare-size"],
+            "the survivor is resized exactly once; a real close sends no tab-wide \
+             declare either, for the same reason a real split does not"
+        );
+    }
+
+    /// The orchestrator's own third scenario: `steg pane focus` of another pane moves
+    /// `current_pane` - the one belief keyboard, mouse and typing route through
+    /// (`current_pane_for_display`) - with no attach or detach at all, same layout.
+    #[test]
+    fn a_focus_moves_current_pane_with_no_attach_or_detach() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7, 8]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+        server_connection.open_stream(8);
+
+        let mut panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        let mut streams = HashMap::from([(7_u32, pane(1)), (8_u32, pane(2))]);
+        let mut layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let mut current_pane = pane(1);
+        let declared_tab_size = Cell::new(GridSize {
+            columns: 40,
+            rows: 24,
+        });
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(2),
+            layout: layout.clone(),
+            shown_status: None,
+        };
+
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::new(),
+        );
+        assert!(committed);
+
+        assert_eq!(current_pane, pane(2));
+        assert_eq!(
+            panes.len(),
+            2,
+            "no attach or detach for a focus-only change"
+        );
+    }
+
+    /// `a-window-to-work-in` task 06's own holding point: a reconciliation cycle that
+    /// commits, for *any* reason, clears a focus request sent before its `tab.show` - never
+    /// only its own `pane.focus` reply. Seeded here with a belief naming a pane entirely
+    /// unrelated to this cycle's own cause (a split elsewhere), to prove the clearing is
+    /// not keyed to what the fresh record happens to say.
+    #[test]
+    fn a_reconciliation_cycle_that_commits_clears_the_focus_belief_for_any_reason() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Pane(pane(1)),
+            shown_status: None,
+        };
+
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        // A belief already outstanding before this cycle starts, for a reason this
+        // cycle's own cause (whatever triggered it) knows nothing about: `run_cycle`'s own
+        // `tab.show` is tagged 1.
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = Some((0, pane(1)));
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::new(),
+        );
+
+        assert!(committed);
+        assert_eq!(
+            unanswered_focus_request, None,
+            "a committed cycle must clear the belief, whatever it was"
+        );
+    }
+
+    /// The orchestrator's own fourth scenario: a second split straight after the first
+    /// never leaves the window half-updated - two cycles run one after the other (never
+    /// concurrently; the coalescing rule that guarantees that is `reconciliation_
+    /// coalescing_tests`'s own proof, not repeated here), and the state after both
+    /// reflects only the second, final layout - never the first's own, briefly correct,
+    /// intermediate one.
+    #[test]
+    fn a_second_split_straight_after_the_first_ends_on_the_final_layout_never_an_intermediate() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+
+        let first_split = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(2),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            first_split,
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
+        );
+        assert!(committed);
+        // Two pane declares, no tab-wide one (the same real-split shape the dedicated
+        // split test above proves) - drained here only to clear the wire before the
+        // second cycle, not re-asserted.
+        let _ = drain_declare_calls(&mut server_side, &mut server_connection, 2);
+
+        let second_split = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(3),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(333).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Split {
+                    orientation: Orientation::Vertical,
+                    ratio: Ratio::new(500).expect("a valid ratio"),
+                    first: Box::new(Layout::Pane(pane(2))),
+                    second: Box::new(Layout::Pane(pane(3))),
+                }),
+            },
+            shown_status: None,
+        };
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            second_split,
+            HashMap::from([(pane(3), Ok(sample_attached(10)))]),
+        );
+        assert!(committed);
+
+        assert_eq!(panes.len(), 3, "only the final layout's own three panes");
+        assert_eq!(
+            current_pane,
+            pane(3),
+            "the final layout's own current_pane, not the first's"
+        );
+        assert!(streams.contains_key(&9));
+        assert!(streams.contains_key(&10));
+    }
+
+    /// Review round 2's own Important finding, a real bug: the fresh record names a new
+    /// pane as current; that pane's own attach is refused (it is already gone); the pane
+    /// that *was* current is also gone from the fresh layout, already `ended` (the
+    /// two-fact rule's own "remove outright" case). Committing anyway would leave a
+    /// layout naming a leaf `panes` has no entry for (the refused new pane) and
+    /// `current_pane` naming nothing at all (the old one, just removed) - exactly the two
+    /// invariants `run_cycle` itself asserts after every call, with no further cycle to
+    /// repair either one. The fix: the refusal means `fresh` is stale, so none of it - not
+    /// the removal either - is committed; the old, consistent state is kept untouched.
+    ///
+    /// Negative control (posted on this task's pull request): a scratch edit making
+    /// `run_cycle` commit unconditionally, the same way the first version of this task
+    /// did, fails this exact test - `layout` ends up naming the refused pane with no
+    /// entry, `current_pane` ends up naming the removed one, and `run_cycle`'s own
+    /// invariant assertions at the end of the very same call catch both at once.
+    #[test]
+    fn a_refused_new_current_pane_together_with_the_old_ones_removal_commits_neither() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let old_current = pane(1);
+        let mut panes = HashMap::from([(old_current, test_pane(7, "sess:tab.1"))]);
+        panes.get_mut(&old_current).expect("just inserted").ended =
+            Some(steg_sdk::EndReason::Closed);
+        let mut streams = HashMap::from([(7_u32, old_current)]);
+        let mut layout = Layout::Pane(old_current);
+        let mut current_pane = old_current;
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+
+        let new_current = pane(2);
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: new_current,
+            layout: Layout::Pane(new_current),
+            shown_status: None,
+        };
+
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::from([(
+                new_current,
+                Err(steg_sdk::ApiError::new(
+                    steg_sdk::ErrorCode::NoSuchTarget,
+                    "already gone",
+                )),
+            )]),
+        );
+
+        assert!(!committed, "a refused attach must never commit the cycle");
+        assert_eq!(layout, Layout::Pane(old_current), "the old layout stands");
+        assert_eq!(current_pane, old_current, "the old current_pane stands");
+        assert!(
+            panes.contains_key(&old_current),
+            "the old current pane must not be removed by a cycle that did not commit"
+        );
+        assert_eq!(consecutive_uncommitted_cycles, 1);
+    }
+
+    /// The orchestrator's own other named case: a refused attach alone, nothing else
+    /// about the tree changed - the state is untouched, and the very next cycle (run
+    /// again here, simulating the immediate retry `handle_pane_attach_reply` itself
+    /// drives) converges once the same pane answers successfully instead.
+    #[test]
+    fn a_refused_attach_alone_leaves_state_untouched_and_the_next_cycle_converges() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let mut panes = HashMap::from([(pane(1), test_pane(7, "sess:tab.1"))]);
+        let mut streams = HashMap::from([(7_u32, pane(1))]);
+        let mut layout = Layout::Pane(pane(1));
+        let mut current_pane = pane(1);
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let declared_tab_size = Cell::new(real_tab_wide_size(content));
+        let mut consecutive_uncommitted_cycles = 0_u8;
+        let mut unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+
+        let fresh = TabRecord {
+            id: steg_sdk::TabId::from_raw(1),
+            label: None,
+            title: None,
+            position: 1,
+            current_pane: pane(1),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio: Ratio::new(500).expect("a valid ratio"),
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+            shown_status: None,
+        };
+
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh.clone(),
+            HashMap::from([(
+                pane(2),
+                Err(steg_sdk::ApiError::new(
+                    steg_sdk::ErrorCode::NoSuchTarget,
+                    "already gone",
+                )),
+            )]),
+        );
+        assert!(!committed);
+        assert_eq!(layout, Layout::Pane(pane(1)), "nothing else changed either");
+        assert_eq!(current_pane, pane(1));
+        assert_eq!(panes.len(), 1);
+        assert_eq!(consecutive_uncommitted_cycles, 1);
+
+        // Immediate retry, same tree, this time pane 2 actually answers.
+        let committed = run_cycle(
+            &mut server_side,
+            &mut server_connection,
+            &mut writer,
+            &mut events,
+            "sess:tab",
+            content,
+            &mut streams,
+            &mut panes,
+            &mut layout,
+            &mut current_pane,
+            &declared_tab_size,
+            &mut consecutive_uncommitted_cycles,
+            &mut unanswered_focus_request,
+            fresh,
+            HashMap::from([(pane(2), Ok(sample_attached(9)))]),
+        );
+        assert!(committed, "the retry converges once the attach succeeds");
+        assert_eq!(
+            consecutive_uncommitted_cycles, 0,
+            "a commit resets the count"
+        );
+        assert_eq!(panes.len(), 2);
+        assert!(streams.contains_key(&9));
+    }
+
+    /// The *wire shape* of `a-window-to-work-in` task 06's own click-focus flow, over a
+    /// real `Writer`/`Client` pair and a real fake server, driven through the same real
+    /// decision functions `on_mouse_down` itself calls (`layout::pane_rectangles`,
+    /// `mouse::pane_at_point`, `mouse::mouse_down_outcome`): a hit on a different pane
+    /// really sends a `pane.focus` request through the general call path (task 29) with
+    /// the right target, a real reply really clears the belief (`resolve_focus_reply`,
+    /// the same function `handle_focus_reply` calls) - in place of the capture-scenario
+    /// still the task's own "Done when" asks for: task 15 (`capture-arbitrary-point`)
+    /// blocks that (this pull request's own departures have the full reasoning, confirmed
+    /// directly against `sampler.rs`'s own `cell_position`, which only ever targets the
+    /// *current* pane). The swallow claim itself - that a `Focus` outcome never produces
+    /// mouse-report bytes - is `mouse_down_report_bytes_tests`'s own job, proven there
+    /// against the same function `on_mouse_down` actually calls with the real outcome;
+    /// this test's own "nothing else reaches the wire" assertion below only confirms this
+    /// test's own hand-driven call sequence did not itself send a second thing, which is
+    /// not evidence about `on_mouse_down`'s own behaviour.
+    #[test]
+    fn a_click_on_a_different_pane_sends_pane_focus_through_the_general_call_path() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7, 8]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+        server_connection.open_stream(8);
+
+        let panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        let layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0)));
+        let unanswered_focus_request: Option<(CallTag, PaneId)> = None;
+        let current = resolve_current_pane(unanswered_focus_request, pane(1));
+
+        // The real hit-test and outcome decision, called for real.
+        let rects = layout::pane_rectangles(&layout, content);
+        let (_, pane_2_rect) = rects
+            .iter()
+            .find(|(id, _)| *id == pane(2))
+            .expect("pane 2 has a rectangle");
+        let hit_point = gpui::point(
+            pane_2_rect.origin.x + pane_2_rect.size.width * 0.5,
+            pane_2_rect.origin.y + pane_2_rect.size.height * 0.5,
+        );
+        let hit = mouse::pane_at_point(hit_point, &rects).expect("the point lands inside pane 2");
+        assert_eq!(hit, pane(2));
+        let outcome = mouse::mouse_down_outcome(hit, current);
+        assert_eq!(outcome, MouseDownOutcome::Focus(pane(2)));
+
+        // `on_mouse_down`'s own Focus branch: send `pane.focus` through the general call
+        // path (task 29), nothing else.
+        let MouseDownOutcome::Focus(pane_id) = outcome else {
+            unreachable!("already asserted Focus above")
+        };
+        let pane_target = panes[&pane_id].pane_target.clone();
+        let tag: CallTag = 1;
+        let mut params = Map::new();
+        params.insert("target".to_owned(), Value::String(pane_target.clone()));
+        writer.call(tag, "pane.focus".to_owned(), params);
+
+        let (id, request) = read_request(&mut server_side, &mut server_connection);
+        assert_eq!(request.method, "pane.focus");
+        assert_eq!(
+            request.params.get("target").and_then(Value::as_str),
+            Some(pane_target.as_str())
+        );
+
+        // This test's own driving code sent exactly one thing - confirms nothing else
+        // is sitting on the wire waiting to be read, not that `on_mouse_down` itself
+        // would never send more (`mouse_down_report_bytes_tests` carries that claim,
+        // against the real function).
+        server_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set a short read timeout");
+        let mut buf = [0_u8; 64];
+        assert!(
+            matches!(
+                server_side.read(&mut buf),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "this test's own call sequence sent nothing beyond the one pane.focus request"
+        );
+
+        // The reply, and `handle_focus_reply`'s own decision function clearing the
+        // field.
+        server_side
+            .write_all(&Connection::reply(id, Response::Ok(Value::Null)))
+            .expect("write the pane.focus reply");
+        let event = wait_for_event(&mut events, TIMEOUT);
+        let ClientEvent::CallReply { tag: got_tag, .. } = event else {
+            panic!("expected a CallReply for pane.focus, got {event:?}");
+        };
+        assert_eq!(got_tag, tag);
+        assert_eq!(
+            resolve_focus_reply(Some((tag, pane_id)), pane(1), got_tag, true),
+            Some(pane(2))
+        );
+    }
+
+    /// The coordinator's own holding point: a refusal clears the field too, and the
+    /// window falls back to the server's truth - proven over the real wire, the refusal
+    /// a real `pane.focus` call can actually answer with.
+    #[test]
+    fn a_refused_pane_focus_clears_the_belief_and_falls_back_to_the_servers_truth() {
+        let (mut server_side, _client, mut writer, mut events) = start_full_pair(&[7]);
+        let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
+        server_connection.open_stream(7);
+
+        let tag: CallTag = 1;
+        let mut params = Map::new();
+        params.insert("target".to_owned(), Value::String("sess:tab.2".to_owned()));
+        writer.call(tag, "pane.focus".to_owned(), params);
+        let (id, request) = read_request(&mut server_side, &mut server_connection);
+        assert_eq!(request.method, "pane.focus");
+
+        let refusal = ApiError::new(ErrorCode::NoSuchTarget, "already gone");
+        server_side
+            .write_all(&Connection::reply(id, Response::Error(refusal)))
+            .expect("write the refusal");
+        let event = wait_for_event(&mut events, TIMEOUT);
+        let ClientEvent::CallReply {
+            tag: got_tag,
+            result: Err(_),
+        } = event
+        else {
+            panic!("expected a refused CallReply, got {event:?}");
+        };
+        assert_eq!(got_tag, tag);
+
+        assert_eq!(
+            resolve_focus_reply(Some((tag, pane(2))), pane(1), got_tag, false),
+            Some(pane(1)),
+            "a refusal must fall back to the server's own current pane"
+        );
+    }
+
+    /// A release or a drag goes to the pane that took the press, whichever pane is current
+    /// by then - otherwise that pane's program sees a press that is never released.
+    #[test]
+    fn a_gesture_belongs_to_the_pane_that_took_the_press() {
+        let mut panes = HashMap::from([
+            (pane(1), test_pane(7, "sess:tab.1")),
+            (pane(2), test_pane(8, "sess:tab.2")),
+        ]);
+        assert_eq!(capturing_pane(&panes), None);
+        panes
+            .get_mut(&pane(2))
+            .expect("pane 2")
+            .pointer_capture
+            .press(mouse::Button::Left, (1, 1), None);
+        assert_eq!(capturing_pane(&panes), Some(pane(2)));
+    }
+}
+
+/// Tests over a whole, real [`Attachment`]: what the window holds once connected, with a fake
+/// server on the other end of a socket pair and no window.
+#[cfg(test)]
+mod attachment_tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use futures::channel::mpsc::UnboundedReceiver;
+    use gpui::{Bounds, Keystroke, MouseButton, MouseDownEvent, Subscription, Task, point, px};
+    use serde_json::{Map, Value, json};
+    use steg_sdk::{
+        ApiError, Connection, Direction, EndReason, ErrorCode, Incoming, Layout, Orientation,
+        PaneId, Ratio, Response, SessionId, TabId, TabRecord, TreeEvent, WireRole,
+    };
+
+    use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
+    use super::{
+        AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
+    };
+    use crate::actions::PaneAction;
+    use crate::client::{Client, ClientEvent, Writer};
+    use crate::clock::{Clock, SystemClock};
+    use crate::size::{self, GridSize};
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn split(orientation: Orientation, first: Layout, second: Layout) -> Layout {
+        Layout::Split {
+            orientation,
+            ratio: Ratio::new(500).expect("a valid ratio"),
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn test_attachment(
+        client: Client,
+        writer: Writer,
+        layout: Layout,
+        panes: HashMap<PaneId, AttachedState>,
+        current_pane: PaneId,
+    ) -> Attachment {
+        Attachment {
+            client,
+            writer,
+            _receive_task: Task::ready(()),
+            _resize_subscription: Subscription::new(|| {}),
+            tab_target: "sess:tab".to_owned(),
+            layout,
+            current_pane,
+            streams: panes
+                .iter()
+                .map(|(id, state)| (state.stream, *id))
+                .collect(),
+            panes,
+            watching: true,
+            declared_tab_size: Cell::new(GridSize {
+                columns: size::MIN_COLUMNS,
+                rows: size::MIN_ROWS,
+            }),
+            tab_id: TabId::from_raw(1),
+            content: Cell::new(Bounds::new(
+                point(px(0.0), px(0.0)),
+                gpui::size(px(600.0), px(400.0)),
+            )),
+            reconciliation: Reconciliation::Idle,
+            reconciliation_pending: false,
+            next_call_tag: Cell::new(1),
+            consecutive_uncommitted_cycles: 0,
+            unanswered_focus_request: None,
+            granted_focus: None,
+            undrawn_split: None,
+        }
+    }
+
+    /// The server's end of the connection. It answers only when a test says so, so whatever the
+    /// window does before that it does with the request still outstanding.
+    struct FakeServer {
+        socket: UnixStream,
+        connection: Connection,
+        unanswered: Vec<(u64, String)>,
+        events: UnboundedReceiver<ClientEvent>,
+    }
+
+    /// One thing the window sent.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Call(String, Map<String, Value>),
+        Typed { stream: u32, bytes: Vec<u8> },
+    }
+
+    impl FakeServer {
+        /// The next frame of any kind, so a test sees one it did not expect.
+        fn next(&mut self) -> Sent {
+            loop {
+                if let Some(incoming) = self.connection.poll() {
+                    if let Incoming::Request { id, request } = incoming {
+                        self.unanswered.push((id, request.method.clone()));
+                        return Sent::Call(request.method, request.params);
+                    }
+                    if let Incoming::Data { stream, bytes } = incoming {
+                        return Sent::Typed { stream, bytes };
+                    }
+                    panic!("the window sent something that is neither a call nor input");
+                }
+                let mut buf = [0_u8; 65536];
+                let n = self.socket.read(&mut buf).expect("read what the app sent");
+                assert_ne!(n, 0, "the connection closed with nothing to read");
+                self.connection.receive(&buf[..n]);
+            }
+        }
+
+        /// The next thing typed, past any calls sent before it.
+        fn next_typed(&mut self) -> Sent {
+            loop {
+                let sent = self.next();
+                if matches!(sent, Sent::Typed { .. }) {
+                    return sent;
+                }
+            }
+        }
+
+        /// Answers the oldest call to `method` read so far, and lets the window act on it.
+        fn answer(&mut self, phase: &mut Phase, method: &str, response: Response) {
+            let index = self
+                .unanswered
+                .iter()
+                .position(|(_, waiting)| waiting == method)
+                .expect("a call to answer");
+            let (id, _) = self.unanswered.remove(index);
+            self.socket
+                .write_all(&Connection::reply(id, response))
+                .expect("write the answer");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let event = loop {
+                if let Ok(event) = self.events.try_recv() {
+                    break event;
+                }
+                assert!(Instant::now() < deadline, "the answer never arrived");
+                std::thread::yield_now();
+            };
+            match event {
+                ClientEvent::CallReply { tag, result } => {
+                    phase.handle_call_reply(tag, result);
+                }
+                ClientEvent::Attached { tag, result } => {
+                    let clock: Rc<dyn Clock> = Rc::new(SystemClock);
+                    phase.handle_pane_attach_reply(tag, result, &clock);
+                }
+                ClientEvent::Update { .. }
+                | ClientEvent::Ended { .. }
+                | ClientEvent::Page { .. }
+                | ClientEvent::Detached { .. }
+                | ClientEvent::Tree(_)
+                | ClientEvent::Disconnected => panic!("expected an answer to a call"),
+            }
+        }
+
+        /// Answers the oldest `tab.show`.
+        fn show(&mut self, phase: &mut Phase, layout: Layout, current: u64) {
+            let tab = TabRecord {
+                id: TabId::from_raw(1),
+                label: None,
+                title: None,
+                position: 1,
+                current_pane: pane(current),
+                layout,
+                shown_status: None,
+            };
+            let tab = serde_json::to_value(tab).expect("a tab serialises");
+            self.answer(phase, "tab.show", Response::Ok(tab));
+        }
+
+        /// Answers the oldest `pane.attach`, for pane `id`.
+        fn attach(&mut self, phase: &mut Phase, id: u64) {
+            let stream = u32::try_from(id).expect("a small id") + 6;
+            self.connection.open_stream(stream);
+            let pane = serde_json::to_value(sample_attached(stream)).expect("a pane serialises");
+            self.answer(phase, "pane.attach", Response::Ok(pane));
+        }
+    }
+
+    fn created(id: u64) -> TreeEvent {
+        TreeEvent::PaneCreated {
+            id: pane(id),
+            tab: TabId::from_raw(1),
+            label: None,
+        }
+    }
+
+    fn focused(id: u64) -> TreeEvent {
+        TreeEvent::PaneFocused {
+            session: SessionId::from_raw(1),
+            tab: TabId::from_raw(1),
+            pane: pane(id),
+        }
+    }
+
+    fn done() -> Response {
+        Response::Ok(Value::Null)
+    }
+
+    fn refused() -> Response {
+        Response::Error(ApiError::new(ErrorCode::BadRequest, "refused"))
+    }
+
+    fn show_tab() -> Sent {
+        let target = Map::from_iter([("target".to_owned(), json!("sess:tab"))]);
+        Sent::Call("tab.show".to_owned(), target)
+    }
+
+    /// Panes 1, 2 and 3, left to right.
+    fn row() -> Layout {
+        split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(1)),
+            split(
+                Orientation::Horizontal,
+                Layout::Pane(pane(2)),
+                Layout::Pane(pane(3)),
+            ),
+        )
+    }
+
+    /// A window's state attached to every pane of `layout`: pane `n` is on stream `n + 6`, so
+    /// that a pane id can never pass for a stream.
+    fn attached(layout: Layout, current: u64) -> (Phase, FakeServer) {
+        let leaves = layout.leaves();
+        let stream = |id: PaneId| u32::try_from(id.into_raw()).expect("a small id") + 6;
+        let streams: Vec<u32> = leaves.iter().map(|id| stream(*id)).collect();
+        let (socket, client, writer, events) = start_full_pair(&streams);
+        let mut connection = Connection::new(WireRole::Server, steg_sdk::description());
+        for stream in streams {
+            connection.open_stream(stream);
+        }
+        let panes = leaves
+            .into_iter()
+            .map(|id| (id, test_pane(stream(id), &format!("sess:tab.{id}"))))
+            .collect();
+        let attachment = test_attachment(client, writer, layout, panes, pane(current));
+        (
+            Phase::Attached(Box::new(attachment)),
+            FakeServer {
+                socket,
+                connection,
+                unanswered: Vec::new(),
+                events,
+            },
+        )
+    }
+
+    fn side_by_side() -> Layout {
+        split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(1)),
+            Layout::Pane(pane(2)),
+        )
+    }
+
+    /// The only parameter most calls carry: the pane they act on.
+    fn call_on(method: &str, id: u64) -> Sent {
+        let target = json!(format!("sess:tab.{}", pane(id)));
+        Sent::Call(
+            method.to_owned(),
+            Map::from_iter([("target".to_owned(), target)]),
+        )
+    }
+
+    fn typed(stream: u32, bytes: &[u8]) -> Sent {
+        Sent::Typed {
+            stream,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn key(source: &'static str) -> Keystroke {
+        Keystroke::parse(source)
+            .expect("a valid key")
+            .with_simulated_ime()
+    }
+
+    /// R8: the click's own answer has not come, and the last fetched tree still names pane 1.
+    #[test]
+    fn a_key_typed_straight_after_a_click_goes_to_the_clicked_pane() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        let pressed = phase.press(&MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(450.0), px(200.0)),
+            click_count: 1,
+            ..MouseDownEvent::default()
+        });
+        assert_eq!(
+            pressed,
+            Pressed {
+                handled: true,
+                repaint: true
+            }
+        );
+        assert!(phase.type_key(&key("a")));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), typed(8, b"a"));
+    }
+
+    #[test]
+    fn a_key_typed_straight_after_a_move_goes_to_the_pane_moved_to() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        assert!(phase.act(PaneAction::Focus(Direction::Right), false));
+        assert!(phase.type_key(&key("a")));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), typed(8, b"a"));
+    }
+
+    #[test]
+    fn a_second_move_starts_from_the_first_ones_pane_before_any_answer() {
+        let (mut phase, mut server) = attached(row(), 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), call_on("pane.focus", 3));
+    }
+
+    /// R8: the tab was fetched for the first move, before the server had seen the second.
+    #[test]
+    fn a_tab_fetched_before_a_move_does_not_undo_it() {
+        let (mut phase, mut server) = attached(row(), 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        phase.handle_tree_event(&focused(2));
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 3));
+
+        server.answer(&mut phase, "pane.focus", done());
+        server.show(&mut phase, row(), 2);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(9, b"a"));
+
+        server.answer(&mut phase, "pane.focus", done());
+        phase.type_key(&key("b"));
+        assert_eq!(server.next_typed(), typed(9, b"b"));
+    }
+
+    /// The move is answered while the fetched tab waits for its new pane to attach.
+    #[test]
+    fn a_tab_fetched_before_a_move_does_not_undo_it_once_answered() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&created(3));
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.show(&mut phase, row(), 3);
+        assert_eq!(server.next(), call_on("pane.attach", 3));
+        server.answer(&mut phase, "pane.focus", done());
+        server.attach(&mut phase, 3);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(8, b"a"));
+    }
+
+    #[test]
+    fn a_refused_move_falls_back_to_the_tab_fetched_meanwhile() {
+        let (mut phase, mut server) = attached(row(), 1);
+        phase.handle_tree_event(&focused(3));
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.show(&mut phase, row(), 3);
+        server.answer(&mut phase, "pane.focus", refused());
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(9, b"a"));
+    }
+
+    #[test]
+    fn a_move_to_a_pane_the_fetched_tab_has_lost_is_dropped() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&TreeEvent::PaneClosed { id: pane(2) });
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(7, b"a"));
+    }
+
+    /// Another client's later change still wins over an answered move.
+    #[test]
+    fn a_tab_fetched_after_a_move_is_followed() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        server.answer(&mut phase, "pane.focus", done());
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_tab());
+        server.show(&mut phase, side_by_side(), 1);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next_typed(), typed(7, b"a"));
+    }
+
+    /// Cmd-D then Cmd-W must never close the pane that was split: the tab fetched here is
+    /// older than the split, so it does not end the wait either.
+    #[test]
+    fn a_close_or_a_split_waits_for_the_last_split_to_be_drawn() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        phase.handle_tree_event(&focused(1));
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.handle_tree_event(&created(2));
+        assert_eq!(server.next(), show_tab());
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
+        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        server.answer(&mut phase, "pane.split", done());
+        phase.act(PaneAction::Close, false);
+        phase.act(PaneAction::Split(Direction::Down), false);
+
+        while server.next() != show_tab() {}
+        server.show(&mut phase, side_by_side(), 2);
+        assert_eq!(server.next(), call_on("pane.attach", 2));
+        server.attach(&mut phase, 2);
+        phase.act(PaneAction::Close, false);
+        loop {
+            let Sent::Call(method, params) = server.next() else {
+                panic!("nothing was typed");
+            };
+            if method == "pane.close" {
+                assert_eq!(Sent::Call(method, params), call_on("pane.close", 2));
+                break;
+            }
+        }
+    }
+
+    /// Closing a tab's last pane closes the tab. One whose program had already ended gets no
+    /// second end frame, so the refused `tab.show` is all that says it has gone.
+    #[test]
+    fn closing_an_ended_last_pane_says_it_was_closed() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        end_program(&mut phase, 1);
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 1));
+        server.answer(&mut phase, "pane.close", done());
+        phase.handle_tree_event(&TreeEvent::TabClosed {
+            id: TabId::from_raw(1),
+        });
+        assert_eq!(server.next(), show_tab());
+        let gone = ApiError::new(ErrorCode::NoSuchTarget, "no such tab");
+        server.answer(&mut phase, "tab.show", Response::Error(gone));
+        assert_eq!(ended(&phase, 1), Some(EndReason::Closed));
+    }
+
+    /// Only a tab that is gone means its panes are.
+    #[test]
+    fn a_tab_show_refused_for_another_reason_leaves_an_ended_pane_as_it_was() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        end_program(&mut phase, 1);
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_tab());
+        server.answer(&mut phase, "tab.show", refused());
+        let exited = EndReason::ProgramExited { exit_code: 0 };
+        assert_eq!(ended(&phase, 1), Some(exited));
+    }
+
+    fn end_program(phase: &mut Phase, id: u64) {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        let state = attachment.panes.get_mut(&pane(id)).expect("the pane");
+        state.ended = Some(EndReason::ProgramExited { exit_code: 0 });
+    }
+
+    fn ended(phase: &Phase, id: u64) -> Option<EndReason> {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        attachment.panes[&pane(id)].ended
+    }
+
+    #[test]
+    fn a_refused_split_leaves_its_pane_free_to_close() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.act(PaneAction::Split(Direction::Right), false);
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
+        server.answer(&mut phase, "pane.split", refused());
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 1));
+    }
+
+    /// With no events, no split is ever drawn: waiting for one would stop the keys for good.
+    #[test]
+    fn a_window_that_hears_of_no_changes_does_not_wait_for_its_split() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        if let Phase::Attached(attachment) = &mut phase {
+            attachment.watching = false;
+        }
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.act(PaneAction::Close, false);
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
+        assert_eq!(server.next(), call_on("pane.close", 1));
+    }
+
+    /// Pane 1 beside pane 2 over pane 3, from every pane in every direction. A pane with none
+    /// that way, even round the far edge, sends nothing and stays current.
+    #[test]
+    fn a_move_goes_to_the_neighbour_or_round_to_the_far_edge() {
+        for (from, direction, to) in [
+            (1, Direction::Left, Some(2)),
+            (1, Direction::Right, Some(2)),
+            (1, Direction::Up, None),
+            (1, Direction::Down, None),
+            (2, Direction::Left, Some(1)),
+            (2, Direction::Right, Some(1)),
+            (2, Direction::Up, Some(3)),
+            (2, Direction::Down, Some(3)),
+            (3, Direction::Left, Some(1)),
+            (3, Direction::Right, Some(1)),
+            (3, Direction::Up, Some(2)),
+            (3, Direction::Down, Some(2)),
+        ] {
+            let layout = split(
+                Orientation::Horizontal,
+                Layout::Pane(pane(1)),
+                split(
+                    Orientation::Vertical,
+                    Layout::Pane(pane(2)),
+                    Layout::Pane(pane(3)),
+                ),
+            );
+            let (mut phase, mut server) = attached(layout, from);
+            let moved = phase.act(PaneAction::Focus(direction), false);
+            assert_eq!(moved, to.is_some(), "{direction:?} from {from}");
+            // What is typed next is the first thing to arrive when no call was sent.
+            phase.type_key(&key("a"));
+            if let Some(to) = to {
+                assert_eq!(server.next(), call_on("pane.focus", to));
+            }
+            let current = to.unwrap_or(from);
+            let stream = u32::try_from(current).expect("a small id") + 6;
+            assert_eq!(
+                server.next(),
+                typed(stream, b"a"),
+                "{direction:?} from {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_names_the_current_pane_and_the_side_the_new_one_goes() {
+        for (direction, word) in [(Direction::Right, "right"), (Direction::Down, "down")] {
+            let (mut phase, mut server) = attached(side_by_side(), 2);
+            assert!(!phase.act(PaneAction::Split(direction), false));
+            let mut params = Map::new();
+            params.insert("target".to_owned(), json!(format!("sess:tab.{}", pane(2))));
+            params.insert("direction".to_owned(), json!(word));
+            assert_eq!(server.next(), Sent::Call("pane.split".to_owned(), params));
+        }
+    }
+
+    /// The target is the only parameter: `force` is never sent, so a running program is safe.
+    #[test]
+    fn a_close_names_the_current_pane_and_never_forces() {
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        assert!(!phase.act(PaneAction::Close, false));
+        assert_eq!(server.next(), call_on("pane.close", 2));
+    }
+
+    #[test]
+    fn a_held_key_repeats_a_move_but_never_a_split_or_a_close() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.act(PaneAction::Split(Direction::Right), true);
+        phase.act(PaneAction::Split(Direction::Down), true);
+        phase.act(PaneAction::Close, true);
+        phase.act(PaneAction::Focus(Direction::Right), true);
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+    }
+
+    #[test]
+    fn a_pane_whose_program_has_ended_can_still_be_closed() {
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        if let Phase::Attached(attachment) = &mut phase {
+            let ended = attachment.panes.get_mut(&pane(2)).expect("pane 2");
+            ended.ended = Some(EndReason::ProgramExited { exit_code: 0 });
+            attachment.writer.disarm(ended.stream);
+        }
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), call_on("pane.close", 2));
+    }
+
+    #[test]
+    fn the_pane_asked_for_is_current_until_the_server_answers() {
+        let (_server_side, client, writer, _events) = start_full_pair(&[7, 8]);
+        let mut attachment = test_attachment(
+            client,
+            writer,
+            side_by_side(),
+            HashMap::from([
+                (pane(1), test_pane(7, "sess:tab.1")),
+                (pane(2), test_pane(8, "sess:tab.2")),
+            ]),
+            pane(1),
+        );
+        assert_eq!(current_pane_for_display(&attachment), pane(1));
+        attachment.unanswered_focus_request = Some((1, pane(2)));
+        assert_eq!(current_pane_for_display(&attachment), pane(2));
     }
 }

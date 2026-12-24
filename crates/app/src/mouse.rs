@@ -46,8 +46,8 @@
 // this attribute itself starts failing") is gone - every item in this module is reachable
 // in the plain, non-test build too.
 
-use gpui::Modifiers;
-use steg_sdk::{MouseFormat, MouseMode, MouseTracking};
+use gpui::{Bounds, Modifiers, Pixels, Point};
+use steg_sdk::{MouseFormat, MouseMode, MouseTracking, PaneId};
 
 /// What happened to a button (or, for [`Action::Drag`], what happened while one was held).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +131,9 @@ pub(crate) enum Decision {
     /// instead (R6): the alternate screen's own case, which has no scrollback of its own
     /// to move into.
     ArrowKeys,
-    /// Task 11's own case to act on (R6/R7): a drag with no mouse reporting on for this
-    /// gesture, or Shift held regardless of mode. This task only recognises it and hands
-    /// off - `window.rs`'s own named seam, which does nothing yet.
+    /// Selects text in the app itself (R6/R7): a button or a drag with no mouse reporting on
+    /// for this gesture, or Shift held regardless of mode. Only a left press's answer starts
+    /// a selection (`window.rs`'s `press_in_pane`); the moves after it follow the press.
     Select,
 }
 
@@ -195,8 +195,8 @@ fn reports(gesture: Gesture, mode: Option<MouseMode>) -> bool {
 /// real release event to encode from, must still match the format the press itself went
 /// out in, never whatever the live mode happens to be by the time it fires - which may by
 /// then be `None`, or a different format, entirely); `None` if `mouse::decide` answered
-/// "select" for the press, which this struct still tracks (for `PointerCapture::release`'s
-/// own hand-off to task 11), but never manufactures a report for.
+/// "select" for the press, which this struct still tracks (a left one is a selection being
+/// dragged, [`PointerCapture::selecting_cell`]), but never manufactures a report for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
     button: Button,
@@ -241,12 +241,13 @@ impl PointerCapture {
     }
 
     /// The pointer moved to `cell` while a button is held - updates the last known cell
-    /// [`force_release`](Self::force_release) reports from if nothing else ever does. A
-    /// no-op if nothing is held.
-    pub(crate) fn moved(&mut self, cell: (u16, u16)) {
-        if let Some(held) = &mut self.held {
-            held.cell = cell;
-        }
+    /// [`force_release`](Self::force_release) reports from if nothing else ever does. Returns
+    /// whether the cell changed: every pane registers a window-level move listener, so one
+    /// real move arrives once per pane, and only the first may act. `false` if nothing is held.
+    pub(crate) fn moved(&mut self, cell: (u16, u16)) -> bool {
+        self.held
+            .as_mut()
+            .is_some_and(|held| std::mem::replace(&mut held.cell, cell) != cell)
     }
 
     /// A button came up at `cell` - `Some((button, cell, reported))` if `button` matches
@@ -255,13 +256,18 @@ impl PointerCapture {
     /// the held one (xterm's own single-tracked-button convention, struct doc: an
     /// unrelated button's own release while a different one is held is not this struct's
     /// to clear - this and "release with nothing held" answer the same way, on purpose).
+    ///
+    /// One mismatch is a real release: gpui turns a left button let go with Ctrl held into a
+    /// right one, so a right release ends a held left press. A right button really pressed in
+    /// this pane would have replaced the left one already.
     pub(crate) fn release(
         &mut self,
         button: Button,
         cell: (u16, u16),
     ) -> Option<(Button, (u16, u16), Option<MouseMode>)> {
         let held = self.held?;
-        if held.button != button {
+        let left_with_ctrl = held.button == Button::Left && button == Button::Right;
+        if held.button != button && !left_with_ctrl {
             return None;
         }
         self.held = None;
@@ -279,8 +285,8 @@ impl PointerCapture {
     /// with nothing new pressed in between answers `None` - `window.rs`'s own
     /// at-most-once property, since `render` calls this on every render while the window
     /// stays inactive. The *only* trigger this answers a release for: the pane's own
-    /// mouse mode turning off or the pane ending use [`clear`](Self::clear) instead,
-    /// which never sends anything (orchestrator's own decision, task 10's review round
+    /// mouse mode turning off or the pane ending use [`clear_reported`](Self::clear_reported)
+    /// and [`clear`](Self::clear) instead, which never send anything (orchestrator's own decision, task 10's review round
     /// 3: xterm does not synthesise a release on a mode change, and there is nothing to
     /// send to once the pane has ended).
     pub(crate) fn force_release(&mut self) -> Option<(Button, (u16, u16), MouseMode)> {
@@ -289,19 +295,40 @@ impl PointerCapture {
     }
 
     /// Clears whatever is held, sending nothing regardless of whether it was reported -
-    /// used when the pane's own mouse mode turns off or the pane ends while a button is
-    /// held (orchestrator's own decision, task 10's review round 3): unlike
-    /// [`force_release`](Self::force_release), which still answers a release for the
-    /// window merely losing active status (the program is still there, still potentially
-    /// mid-drag), these two triggers never get one - xterm's own convention does not
-    /// synthesise a release on a mode change, and there is nothing left to send to once
-    /// the pane has ended either.
+    /// used when the pane ends while a button is held (orchestrator's own decision, task
+    /// 10's review round 3): unlike [`force_release`](Self::force_release), which still
+    /// answers a release for the window merely losing active status (the program is still
+    /// there, still potentially mid-drag), there is nothing left to send to once the pane
+    /// has ended.
     pub(crate) fn clear(&mut self) {
         self.held = None;
     }
 
-    /// Whether a button is currently held at all - `window.rs`'s own gate for whether a
-    /// move has anything to update.
+    /// The pane's own mouse mode turned off: forgets a reported press, sending nothing -
+    /// xterm's own convention does not synthesise a release on a mode change. A press the app
+    /// kept for itself stays held, because the mode is off for the whole of an ordinary
+    /// selection and output must not end the drag.
+    pub(crate) fn clear_reported(&mut self) {
+        if self.is_reported() {
+            self.held = None;
+        }
+    }
+
+    /// Whether a button is held whose press was reported to the pane's program.
+    pub(crate) fn is_reported(&self) -> bool {
+        self.held.is_some_and(|held| held.reported.is_some())
+    }
+
+    /// The pointer's last cell while it is dragging out a selection: the left button, held
+    /// since a press the app kept for itself.
+    pub(crate) fn selecting_cell(&self) -> Option<(u16, u16)> {
+        self.held
+            .filter(|held| held.button == Button::Left && held.reported.is_none())
+            .map(|held| held.cell)
+    }
+
+    /// Whether a button is currently held at all - how `window.rs` finds the pane a drag or
+    /// a release belongs to.
     pub(crate) fn is_held(&self) -> bool {
         self.held.is_some()
     }
@@ -428,6 +455,61 @@ fn legacy_bytes(
         plus_32(u32::from(column)),
         plus_32(u32::from(row)),
     ])
+}
+
+/// Which pane's own rectangle `point` falls inside, if any (`a-window-to-work-in` task 06,
+/// R7's own hit-test) - a pure function over `rects` (`crate::layout::pane_rectangles`'s
+/// own output, the caller's job to compute fresh against the current layout, never a
+/// stale or cached rectangle - this function itself has no opinion on where `rects` came
+/// from). `None` for a point in the gap between two panes or the window's own padding
+/// (`PANE_GAP.resting`, already consumed once per split boundary and once at the window's
+/// own edge by `pane_rectangles` itself, confirmed directly: "the two children's facing
+/// edges sit exactly one gap apart" - so a point exactly in that gap is outside every
+/// rectangle `pane_rectangles` returns, with nothing further this function needs to
+/// exclude on its own) - R7's own "a click outside every pane's rectangle changes
+/// nothing." The first match wins, but `rects` is never expected to have two entries
+/// whose own rectangles overlap (`pane_rectangles`'s own tree-walk never produces that).
+#[must_use]
+pub(crate) fn pane_at_point(
+    point: Point<Pixels>,
+    rects: &[(PaneId, Bounds<Pixels>)],
+) -> Option<PaneId> {
+    rects
+        .iter()
+        .find(|(_, rect)| rect.contains(&point))
+        .map(|(pane_id, _)| *pane_id)
+}
+
+/// What a mouse-down's own hit (R7's own `pane_at_point`) should do, decided once and
+/// never both for the same press (`a-window-to-work-in` task 06, task.md's own words: "The
+/// hit-test's own `Focus` outcome and an ordinary `MouseEvent` outcome must be two
+/// distinct results of one call, never both for one mouse-down"). A hit on the pane
+/// already believed current (`window.rs`'s own `current_pane_for_display`) is ordinary -
+/// the server already agrees, nothing to ask it; any other hit is a focus change, and is
+/// the one case this crate swallows (R7's own spec text, "delivered to neither a
+/// mouse-reporting program nor a selection").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseDownOutcome {
+    /// `hit` is not the pane already believed current - send `pane.focus`, swallow the
+    /// gesture, never a mouse report or a selection for it.
+    Focus(PaneId),
+    /// `hit` is already the pane believed current - handled exactly as before this task,
+    /// mouse-report or scroll-start, R5/R6's own already-built machinery.
+    Ordinary(PaneId),
+}
+
+/// Decides [`MouseDownOutcome`] for `hit` against `current` (`current_pane_for_display`'s
+/// own answer at the moment of the click - the belief, never `Attachment::current_pane`
+/// directly, so a second click on a pane whose own `pane.focus` is still outstanding is
+/// itself ordinary, not a second redundant request). Pure, so the "never both" property
+/// (task.md's own words) and its own negative control need no window or socket.
+#[must_use]
+pub(crate) fn mouse_down_outcome(hit: PaneId, current: PaneId) -> MouseDownOutcome {
+    if hit == current {
+        MouseDownOutcome::Ordinary(hit)
+    } else {
+        MouseDownOutcome::Focus(hit)
+    }
 }
 
 #[cfg(test)]
@@ -1239,6 +1321,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_mode_turning_off_forgets_a_reported_press_and_keeps_one_the_app_kept() {
+        let mut capture = PointerCapture::default();
+        capture.press(Button::Left, (3, 3), Some(sgr_mode()));
+        capture.clear_reported();
+        assert!(!capture.is_held());
+
+        capture.press(Button::Left, (3, 3), None);
+        capture.clear_reported();
+        assert_eq!(capture.selecting_cell(), Some((3, 3)));
+    }
+
+    #[test]
+    fn only_a_left_press_the_app_kept_is_selecting() {
+        let mut capture = PointerCapture::default();
+        assert_eq!(capture.selecting_cell(), None);
+        capture.press(Button::Left, (3, 3), Some(sgr_mode()));
+        assert_eq!(capture.selecting_cell(), None);
+        capture.press(Button::Right, (3, 3), None);
+        assert_eq!(capture.selecting_cell(), None);
+        capture.press(Button::Left, (3, 3), None);
+        assert_eq!(capture.selecting_cell(), Some((3, 3)));
+    }
+
+    #[test]
+    fn a_move_counts_only_when_it_reaches_another_cell_with_a_button_held() {
+        let mut capture = PointerCapture::default();
+        assert!(!capture.moved((1, 1)), "nothing is held");
+        capture.press(Button::Left, (3, 3), None);
+        assert!(!capture.moved((3, 3)));
+        assert!(capture.moved((4, 3)));
+        assert!(!capture.moved((4, 3)));
+        assert_eq!(capture.selecting_cell(), Some((4, 3)));
+    }
+
     /// The same `clear` call `window.rs` makes when the pane ends - there is nothing left
     /// to send to either way, reported or not.
     #[test]
@@ -1296,5 +1413,57 @@ mod tests {
     fn force_release_with_nothing_held_sends_nothing() {
         let mut capture = PointerCapture::default();
         assert_eq!(capture.force_release(), None);
+    }
+
+    fn pane(raw: u64) -> PaneId {
+        PaneId::from_raw(raw)
+    }
+
+    fn rect(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(
+            gpui::point(gpui::px(left), gpui::px(top)),
+            gpui::size(gpui::px(width), gpui::px(height)),
+        )
+    }
+
+    fn point(x: f32, y: f32) -> Point<Pixels> {
+        gpui::point(gpui::px(x), gpui::px(y))
+    }
+
+    /// `a-window-to-work-in` task 06's own "Done when": a small set of rectangles,
+    /// including the gap between them and the window's own padding, both answering
+    /// `None`.
+    #[test]
+    fn pane_at_point_finds_the_rectangle_a_point_falls_inside_or_none_for_the_gap_and_padding() {
+        let rects = vec![
+            (pane(1), rect(10.0, 10.0, 100.0, 100.0)),
+            (pane(2), rect(120.0, 10.0, 100.0, 100.0)),
+        ];
+
+        assert_eq!(pane_at_point(point(50.0, 50.0), &rects), Some(pane(1)));
+        assert_eq!(pane_at_point(point(150.0, 50.0), &rects), Some(pane(2)));
+        // The gap between the two rectangles (110.0 to 120.0 on this axis).
+        assert_eq!(pane_at_point(point(115.0, 50.0), &rects), None);
+        // The window's own padding, outside every rectangle (left of pane 1's own edge).
+        assert_eq!(pane_at_point(point(2.0, 50.0), &rects), None);
+    }
+
+    #[test]
+    fn pane_at_point_with_no_rects_at_all_is_none() {
+        assert_eq!(pane_at_point(point(0.0, 0.0), &[]), None);
+    }
+
+    /// A hit on the pane already believed current is ordinary; any other hit is a focus
+    /// change - task.md's own "two distinct results of one call."
+    #[test]
+    fn mouse_down_outcome_is_ordinary_for_the_current_pane_and_focus_for_any_other() {
+        assert_eq!(
+            mouse_down_outcome(pane(1), pane(1)),
+            MouseDownOutcome::Ordinary(pane(1))
+        );
+        assert_eq!(
+            mouse_down_outcome(pane(2), pane(1)),
+            MouseDownOutcome::Focus(pane(2))
+        );
     }
 }

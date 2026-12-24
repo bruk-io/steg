@@ -84,6 +84,25 @@ impl Theme {
 
 impl Global for Theme {}
 
+impl Theme {
+    /// Fully transparent - not a value the design names (there is no "transparent" row
+    /// in `crates/ui/design/foundations.json`), but a component still needs to spell "no
+    /// fill at all" somehow (`a-window-to-work-in` task 12's own first use: a tab at
+    /// rest). A `Theme` method, not a free function, for the same reason `session`/
+    /// `focus_ring_colour` are: `check-foundations-public-surface` (`tools/src/
+    /// steg_tools/foundations_public_surface.py`, part of `just check`) refuses a `pub
+    /// fn` outside `impl Theme` whose declared return type is `Hsla` (R123) - this method
+    /// satisfies that the same way those two already do, and lives in `foundations`
+    /// (`crates/ui/src/foundations/**`, `check-ui-colours`'s own one exempt path) rather
+    /// than a component calling `gpui::transparent_black()` directly, which `check-ui-
+    /// colours` correctly refuses as a colour literal outside foundations (R120, caught
+    /// by this task's own first run of that check against this exact line, before this
+    /// method existed).
+    pub fn transparent(&self) -> Hsla {
+        gpui::transparent_black()
+    }
+}
+
 /// `Hsla` -> `"#rrggbb"`, for display only (the gallery's own swatches) - the
 /// standard HSL-to-RGB conversion, run backwards on a colour a `Theme` already
 /// resolved. Takes a colour, returns text about it; doesn't hand out a colour, so

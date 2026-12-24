@@ -23,15 +23,18 @@ use gpui::{
     Window, WindowBounds, WindowOptions, div, linear_color_stop, linear_gradient, prelude::*, px,
     size,
 };
+use steg_ui::atoms::status::Status;
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP_DESCRIPTION,
     OVERLAY_LAYOUT_DESCRIPTION, PALETTE_DESCRIPTION, PALETTE_INPUT, PANE_CAPTION_DESCRIPTION,
     PANE_GAP_DESCRIPTION, RADIUS_INNER, RADIUS_ROUND, RADIUS_SURFACE, RADIUS_TRACK,
     ROW_GAP_DESCRIPTION, SPACE, SPLIT_LAYOUT_DESCRIPTION, STACK_GAP_DESCRIPTION,
-    STATUS_RING_DESCRIPTION, TAB_WIDTH_DESCRIPTION, TERMINAL_DESCRIPTION, TRACK_LAYOUT_DESCRIPTION,
-    Theme, UI_BODY, UI_LABEL, UI_SMALL,
+    STATUS_RING_DESCRIPTION, TAB_WIDTH, TAB_WIDTH_DESCRIPTION, TERMINAL_DESCRIPTION,
+    TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL,
 };
+use steg_ui::molecules::{pane_caption, tab};
+use steg_ui::organisms::bar;
 
 /// Read the gallery's initial appearance from `STEG_GALLERY_THEME` ("light" or "dark",
 /// any case). Anything else, including unset, is light - `just capture-gallery` sets
@@ -286,6 +289,425 @@ fn terminal_theme_row(
         )
 }
 
+/// One demo cell: `content`, then its own label beneath, the same vertical shape
+/// `colour_swatch` already gives a colour - a component wants the same treatment, not a
+/// different one invented for this section.
+fn labeled(label: impl Into<String>, content: impl IntoElement, muted: Hsla) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(4.0))
+        .child(content)
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(muted)
+                .child(label.into()),
+        )
+}
+
+/// Every state `project/Molecules.dc.html`'s own "Tab" story draws (its own "States"
+/// section, read directly) - `a-window-to-work-in` task 12's own pull request names each
+/// one against that story's own label, so a reviewer can line this row up against the
+/// artifact page by page.
+fn tab_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl IntoElement + use<> {
+    struct Entry {
+        label: &'static str,
+        title: &'static str,
+        selected: bool,
+        hovered: bool,
+        pressed: bool,
+        focus_ring: bool,
+        status: Option<Status>,
+        width: Pixels,
+    }
+    let entries = [
+        Entry {
+            label: "at rest",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: None,
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "under the pointer",
+            title: "tests",
+            selected: false,
+            hovered: true,
+            pressed: false,
+            focus_ring: false,
+            status: None,
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "pressed",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: true,
+            focus_ring: false,
+            status: None,
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "keyboard focus",
+            title: "tests",
+            selected: false,
+            hovered: true,
+            pressed: false,
+            focus_ring: true,
+            status: None,
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "selected",
+            title: "tests",
+            selected: true,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: None,
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "selected, under the pointer",
+            title: "tests",
+            selected: true,
+            hovered: true,
+            pressed: false,
+            focus_ring: false,
+            status: None,
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "with a status",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Running { progress: 62.0 }),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "with a status, under the pointer",
+            title: "tests",
+            selected: false,
+            hovered: true,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Running { progress: 62.0 }),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "blocked",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Blocked { progress: 40.0 }),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "done",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Done),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "error",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Error { progress: 80.0 }),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "running, progress unknown",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::RunningUnknown),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "a bell rang",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Bell),
+            width: TAB_WIDTH.usual,
+        },
+        // `project/Molecules.dc.html`'s own "Tab" story, Sizes table, read directly:
+        // three rows, 72/120/240px, each with a status ring so the slot's own width
+        // budget is visible alongside the title's own truncation point.
+        Entry {
+            label: "compact (72px): the least a tab may be",
+            title: "integration-tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Running { progress: 62.0 }),
+            width: TAB_WIDTH.min,
+        },
+        Entry {
+            label: "regular (120px): the default",
+            title: "tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Running { progress: 62.0 }),
+            width: TAB_WIDTH.usual,
+        },
+        Entry {
+            label: "full (up to 240px): when the title needs it",
+            title: "integration-tests",
+            selected: false,
+            hovered: false,
+            pressed: false,
+            focus_ring: false,
+            status: Some(Status::Running { progress: 62.0 }),
+            width: TAB_WIDTH.max,
+        },
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(12.0))
+        .children(entries.into_iter().enumerate().map(|(index, entry)| {
+            let id = format!("gallery-tab-{index}");
+            labeled(
+                entry.label,
+                tab::render(
+                    id,
+                    entry.title,
+                    entry.selected,
+                    entry.hovered,
+                    entry.pressed,
+                    entry.focus_ring,
+                    entry.status,
+                    entry.width,
+                    cx.focus_handle(),
+                    theme,
+                    |_, _, _| {},
+                ),
+                muted,
+            )
+        }))
+}
+
+/// Every state `project/Molecules.dc.html`'s own "Pane caption" story draws, its own
+/// "Try it"/"Stories" sections read directly, plus the one state the design itself never
+/// draws: an active caption with its own controls hidden (`pane_caption`'s own module
+/// doc, top, on why `show_controls` exists and what the design is silent on) - labelled
+/// here exactly as that, not presented as something the artifact shows.
+fn pane_caption_gallery(
+    theme: &Theme,
+    muted: Hsla,
+    cx: &mut Context<Gallery>,
+) -> impl IntoElement + use<> {
+    struct Entry {
+        label: &'static str,
+        directory: Option<&'static str>,
+        active: bool,
+        status: Option<Status>,
+        show_controls: bool,
+        width: Pixels,
+    }
+    let full = px(400.0);
+    let entries = [
+        Entry {
+            label: "active",
+            directory: Some("~/src/steg"),
+            active: true,
+            status: None,
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "not active, quiet",
+            directory: Some("~/src/steg"),
+            active: false,
+            status: None,
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "running, 62%",
+            directory: Some("steg-kernel"),
+            active: false,
+            status: Some(Status::Running { progress: 62.0 }),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "active and running, 62%",
+            directory: Some("steg-kernel"),
+            active: true,
+            status: Some(Status::Running { progress: 62.0 }),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "running, progress unknown",
+            directory: Some("~/src/steg"),
+            active: false,
+            status: Some(Status::RunningUnknown),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "waiting for you, at 40%",
+            directory: Some("~/src/pluto"),
+            active: false,
+            status: Some(Status::Blocked { progress: 40.0 }),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "finished, not yet looked at",
+            directory: Some("~/src/steg"),
+            active: false,
+            status: Some(Status::Done),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "failed, at 80%",
+            directory: Some("~/src/steg"),
+            active: false,
+            status: Some(Status::Error { progress: 80.0 }),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "a bell rang",
+            directory: Some("~/src/steg"),
+            active: false,
+            status: Some(Status::Bell),
+            show_controls: true,
+            width: full,
+        },
+        Entry {
+            label: "full (360px+): title, directory, status, four buttons",
+            directory: Some("steg-kernel"),
+            active: true,
+            status: Some(Status::Running { progress: 62.0 }),
+            show_controls: true,
+            width: px(400.0),
+        },
+        Entry {
+            label: "regular (<360px): drops the directory",
+            directory: Some("steg-kernel"),
+            active: true,
+            status: Some(Status::Running { progress: 62.0 }),
+            show_controls: true,
+            width: px(330.0),
+        },
+        Entry {
+            label: "narrow (<260px): drops the status bar too",
+            directory: Some("steg-kernel"),
+            active: true,
+            status: Some(Status::Running { progress: 62.0 }),
+            show_controls: true,
+            width: px(240.0),
+        },
+        Entry {
+            label: "compact (<200px): title and close only",
+            directory: Some("steg-kernel"),
+            active: true,
+            status: Some(Status::Running { progress: 62.0 }),
+            show_controls: true,
+            width: px(160.0),
+        },
+        Entry {
+            label: "active, no controls - not drawn by the design; plan step 11's own \"no control is drawn before it works\"",
+            directory: Some("~/src/steg"),
+            active: true,
+            status: None,
+            show_controls: false,
+            width: full,
+        },
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .children(entries.into_iter().enumerate().map(|(index, entry)| {
+            let id = format!("gallery-caption-{index}");
+            labeled(
+                entry.label,
+                pane_caption::render(
+                    id,
+                    if entry.status.is_some() {
+                        "cargo test"
+                    } else {
+                        "zsh"
+                    },
+                    entry.directory.map(Into::into),
+                    entry.active,
+                    entry.status,
+                    entry.show_controls,
+                    entry.width,
+                    cx.focus_handle(),
+                    theme,
+                    |_, _, _| {},
+                ),
+                muted,
+            )
+        }))
+}
+
+/// The bar organism: a track of tabs, `project/Molecules.dc.html`'s own "Tab" story's own
+/// "Try it" demo - the first real export `organisms/mod.rs` gains (this task's own plan
+/// step 10 text).
+fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElement + use<'a> {
+    let tabs = [
+        ("shell", true, None),
+        ("tests", false, Some(Status::Running { progress: 62.0 })),
+        ("agent", false, Some(Status::Blocked { progress: 40.0 })),
+        ("build", false, Some(Status::Done)),
+    ];
+    let elements = tabs
+        .into_iter()
+        .enumerate()
+        .map(|(index, (title, selected, status))| {
+            tab::render(
+                format!("gallery-bar-tab-{index}"),
+                title,
+                selected,
+                false,
+                false,
+                false,
+                status,
+                TAB_WIDTH.usual,
+                cx.focus_handle(),
+                theme,
+                |_, _, _| {},
+            )
+            .into_any_element()
+        })
+        .collect();
+    bar::render(elements, theme)
+}
+
 struct Gallery {
     theme: Theme,
     focus_handle: FocusHandle,
@@ -324,7 +746,7 @@ impl Focusable for Gallery {
 }
 
 impl Render for Gallery {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let border = theme.outline();
         let text = theme.text();
@@ -426,6 +848,10 @@ impl Render for Gallery {
         // window's edge (team lead's review of the first capture found exactly that,
         // with three unconstrained columns) - this makes it a layout invariant, not
         // something only re-checked by eye each time.
+        let tabs = tab_gallery(theme, muted, cx);
+        let pane_captions = pane_caption_gallery(theme, muted, cx);
+        let bar = bar_gallery(theme, cx);
+
         let other_values = other_named_values(theme);
         let column_size = other_values.len().div_ceil(5);
         let other_column_width = px(220.0);
@@ -455,7 +881,7 @@ impl Render for Gallery {
         div()
             .id("gallery-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(_cx.listener(Self::on_key_down))
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -482,6 +908,9 @@ impl Render for Gallery {
                 terminal_themes,
             ))
             .child(section("Other named values", muted, other))
+            .child(section("Tab", muted, tabs))
+            .child(section("Pane caption", muted, pane_captions))
+            .child(section("Bar", muted, bar))
     }
 }
 

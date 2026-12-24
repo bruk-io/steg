@@ -372,11 +372,17 @@ fn main() {
         &mut targets,
     );
 
-    if scenario.stills {
+    if scenario.recording {
         println!(
             "capture-scenario: wrote {} stills and a {}-frame recording for {name:?} to {}",
             scenario.steps.len(),
             frame_count,
+            out_dir.display()
+        );
+    } else if scenario.stills {
+        println!(
+            "capture-scenario: wrote {} stills for {name:?} to {}",
+            scenario.steps.len(),
             out_dir.display()
         );
     } else {

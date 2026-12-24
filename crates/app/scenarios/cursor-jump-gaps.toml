@@ -6,6 +6,7 @@
 # `red` under column 20 in both. The last row starts with a gap: an absolute move (CHA
 # `ESC[21G`, counted from 1) puts `x` under column 20 too. The cursor is steady so the
 # still does not depend on where a dissolve had got to.
+recording = true
 program = ["sh", "-c", "printf '\\033[2 q'; printf '0123456789012345678901234567890\\r\\n'; printf 'a          b        \\033[31mred\\033[0m typed\\r\\n'; printf 'a\\033[10Cb\\033[8C\\033[31mred\\033[0m moved\\r\\n'; printf '\\033[21Gx\\r\\n'; exec sleep 1000"]
 
 [[step]]

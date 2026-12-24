@@ -1246,7 +1246,7 @@ pub fn run(
         }
     }
 
-    if scenario.stills {
+    if scenario.recording {
         write_gif(out_dir, &frames, scenario.interval);
     }
     frames.len()
@@ -1315,7 +1315,9 @@ fn write_gif(out_dir: &Path, frames: &[RgbaImage], interval: Duration) {
     let file =
         std::fs::File::create(&path).unwrap_or_else(|error| panic!("create {path:?}: {error}"));
     let writer = std::io::BufWriter::new(file);
-    let mut encoder = GifEncoder::new(writer);
+    // Speed 10 of 30: the default, 1, is many times slower on a frame of over 256 colours and
+    // no better to look at here.
+    let mut encoder = GifEncoder::new_with_speed(writer, 10);
     let delay = Delay::from_saturating_duration(interval);
     let gif_frames = frames
         .iter()

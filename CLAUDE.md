@@ -10,6 +10,19 @@ The product's spec documents (`docs/spec/`, `doc-1` the overview) and decision r
 
 Releases are defined in the overview spec (`doc-1`, section 6): M1 Local daily driver, M2 Extendable, M3 Remote and shared. M1 is reached through two stopping points, M1a Works from the command line and then M1b A window to work in, and the rest of M1 follows them. Each stopping point is one intent, written when it is reached: `works-from-the-command-line` is the first. Work them in that order.
 
+## How much process
+
+Size each task before starting it, and use no more than this:
+
+| Size | What it is | Agents | Budget |
+|---|---|---|---|
+| Small | A fix, tooling, or a one-crate change that draws nothing new | None | 30 min |
+| Medium (the usual) | One visible feature, mostly in one crate | A builder at most, and one reviewer that only reads | 75 min |
+| Large | Crosses server and app, or adds ordering between requests | Planner, attacker, builder, two reviewers | 2 h |
+
+One process builds at a time. There is no separate QA agent. No agent waits by sleeping. At
+twice the budget, stop and tell the owner.
+
 ## Commands
 
 Run project commands through `just`, never cargo directly; `just` lists them.

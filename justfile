@@ -144,6 +144,9 @@ test-tools:
 # -client cases) should not build for an ordinary `cargo build -p steg`, so without this run
 # `server_start.rs` (AC #1-#6) would never execute under `just check` either.
 #
+# Each run with a fixture feature on names only the test files that need the feature. The rest
+# of the suite has already run, without it, on the line above.
+#
 # `packages` defaults to all six, so a plain `just check-packages` (what `check` itself calls,
 # and what a builder types) builds and tests exactly what it always has (R2, byte for byte) -
 # `check-affected` (R3) is the only caller that ever passes a narrower list, space-separated,
@@ -162,12 +165,12 @@ check-packages packages="steg-sdk steg-kernel steg-server steg steg-ui steg-app"
             {{quiet}} "test (steg-sdk, local-socket)" -- cargo test -p steg-sdk --features local-socket
         fi
         if [ "$pkg" = steg-server ]; then
-            {{quiet}} "test (steg-server, race-fixture)" -- cargo test -p steg-server --features race-fixture
-            {{quiet}} "test (steg-server, pty-race-fixture)" -- cargo test -p steg-server --features pty-race-fixture
-            {{quiet}} "test (steg-server, accept-backoff-fixture)" -- cargo test -p steg-server --features accept-backoff-fixture
+            {{quiet}} "test (steg-server, race-fixture)" -- cargo test -p steg-server --features race-fixture --test race
+            {{quiet}} "test (steg-server, pty-race-fixture)" -- cargo test -p steg-server --features pty-race-fixture --test openpty_race
+            {{quiet}} "test (steg-server, accept-backoff-fixture)" -- cargo test -p steg-server --features accept-backoff-fixture --test accept_backoff
         fi
         if [ "$pkg" = steg ]; then
-            {{quiet}} "test (steg, fixtures)" -- cargo test -p steg --features fixtures
+            {{quiet}} "test (steg, fixtures)" -- cargo test -p steg --features fixtures --test server_start --test login_environment --test idle_stop
         fi
     done
 

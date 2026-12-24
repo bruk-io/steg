@@ -13,5 +13,6 @@ Applies to code in crates/app.
   says which page is the source for what. Do not invent a colour, a size or a motion.
 - `crates/app/src/main.rs` cannot open a window in a test run, so what can be decided without a
   window is a plain function tested without one.
-- A pull request that changes what the app draws shows an image of the result, and a recording
-  when the change is motion or a sequence (`.claude/skills/testing/SKILL.md`).
+- A pull request that changes what the app draws shows one to five stills of the result, and a
+  recording only when the change is motion. Run only the capture scenarios the change can affect
+  (`.claude/skills/testing/SKILL.md`).

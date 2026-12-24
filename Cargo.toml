@@ -45,6 +45,17 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [patch.crates-io]
 ghostty-vt = { path = "third_party/ghostty-vt-patched" }
 
+# The capture tool's picture encoding is unusably slow unoptimised. These are dependencies only,
+# so optimising them in a development build costs one rebuild and no debugging of our own code.
+[profile.dev.package]
+image = { opt-level = 3 }
+gif = { opt-level = 3 }
+color_quant = { opt-level = 3 }
+weezl = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+
 [workspace.lints.clippy]
 unwrap_used = "deny"
 missing_errors_doc = "deny"

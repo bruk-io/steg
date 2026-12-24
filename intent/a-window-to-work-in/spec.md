@@ -258,7 +258,7 @@ Checked by: a test for each kind of input with the palette open and the server s
 
 It opens the palette with ">" typed; typing ">" first in an open one does the same, and Backspace over it returns to R34's list. An action is named by what it acts on, then what it does, with its shortcut beside it: "Pane: Split right", Cmd-D. Typing narrows by title.
 
-Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, renaming, moving the bar, settings and plugins. Each joins with the work that builds it.
+Listed: everything with a shortcut, except the nine that pick a tab by number, which R34 covers. "Tab: Close" is listed too, with no shortcut beside it because it has none; it closes the current tab, as the tab's own close button does. An action the window cannot do yet is not listed: filling the tab, renaming, moving the bar, plugins, and every setting but the theme (R61). Each joins with the work that builds it.
 
 Running one closes the palette and does exactly what its shortcut or button does, to the current pane or tab.
 
@@ -469,6 +469,32 @@ So the wash shows through the panes, behind their text. It changes with the sess
 
 Checked by: a unit test of the values for each colour in light and in dark; a unit test of the contrast where the wash is strongest, for each colour: at least 7:1 for the terminal's default text and 4.3:1 for the design's secondary text; stills of the five colours in light and in dark, with two panes.
 
+### R60: The window follows the server's `appearance` setting
+
+`appearance` is already a setting of the server: `system`, `light` or `dark`, `system` by default (`crates/sdk/src/setting.rs`; doc-10 R24). Nothing in the app reads it yet. With `light` or `dark` the whole window is drawn so, terminal colours included (R26), whatever macOS does. With `system` it follows macOS, as today.
+
+- **It applies at once** in every open window of that server, whoever changed it: `steg setting set appearance --value dark`, `steg setting unset appearance`, or the palette (R61).
+- **On opening**, the window reads it before it draws its first pane. Until then it follows macOS. If the connection is lost, it keeps the last value.
+- **It lasts** until the server stops, as every setting does (decision-9). No file is written.
+- **An older server** that does not know the setting, or a value this app does not know, counts as `system`, and the window opens as today.
+
+Checked by: a unit test of each value under a light and a dark macOS, an unknown value included; window tests that an event changes the window, that one arriving during the opening is not lost, that a change of macOS does nothing while pinned and is followed again after `unset`, and that a refused read still opens the window; a capture-scenario that sets it from outside the window, with stills before and after.
+
+### R61: Cmd-comma opens the palette at the settings, and "Settings: Theme" chooses light, dark or macOS's own
+
+Cmd-comma opens the palette with ">settings" typed (`project/States.dc.html`, "Settings"). In an open palette it does the same, as Shift-Cmd-P does with ">". "Settings: Theme" is one of R36's actions, with its value at the far end where others have a shortcut: "follows macOS", "light" or "dark". It is the only setting for now, and is there with no session open too.
+
+Choosing it keeps the palette open on a second step, which works as R58's does:
+
+- **The input** shows "Settings: Theme" as a chip, then what is typed.
+- **The rows** are "Follows macOS", "Light" and "Dark", with "current" at the far end of the one in force. The first is selected. Typing narrows them by name.
+- **Nothing matches:** "No theme matches "x"", then "There are three: follows macOS, light, dark."
+- **The footer, Backspace, Escape, the wait for the server's answer and the words for a refusal** are R58's.
+
+Return or a click sets `appearance` on the server. The window changes when the server has answered, even if that server sends no event for it. R35 holds throughout.
+
+Checked by: unit tests of Cmd-comma, the row and its value, the three choices, the match and the words; window tests of a choice by key and by click, of a refusal, of a server that answers but sends no event, of a change from the command line during the step, and that no key reaches a pane; a capture-scenario that chooses Light in a dark window, with a `setting.show` readback; stills of the row and the step, in light and in dark.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -568,6 +594,22 @@ Two slices, each usable alone: choose a colour, from the command line and the wi
 - **The ground:** drawn once, behind everything. The translucent fills are for drawing only: whatever computes with a pane's background, such as inverse text or the letter under the cursor, keeps the opaque value.
 
 Decided by an Opus agent for the owner: extending this intent; `--colour` now, where doc-2 had it later, since the window needs the same call; one event for label and colour, so a session renamed from the command line shows at once too; the palette waiting for the server's answer, where the mock closes at once, so that a refusal is seen; the words for a refusal; and the wash at the mock's own strength. The mock has it on by default, though the design still calls it "being explored".
+
+### The theme (R60, R61)
+
+One slice, in the app only: the server already keeps `appearance`, answers `setting.show` and `setting.set`, and sends `setting.changed` to every client that watches (`crates/server/src/runtime/events.rs`).
+
+- **Reading:** once at the opening, after `event.watch`, so that a change in between is in the events that follow (`crates/app/src/startup.rs`). A refusal is not an error. After that the window takes the value from `setting.changed`, which it ignores today, and from its own successful `setting.set`.
+- **Drawing:** the window keeps what macOS says and what the setting says apart, and works out light or dark from both. `appearance` in `crates/app/src/window.rs` is the one place everything is drawn from.
+- **The palette:** the step is another beside the colour's (`Step`, `crates/app/src/palette.rs`), and Cmd-comma joins the keys that open it (`opened_by`).
+
+Decided by an Opus agent for the owner:
+
+- extending this intent;
+- the theme alone, of the four rows the design draws. The bar's position and the terminal font are not built, and the config file is M2 (doc-10);
+- "Follows macOS" sends `system`, and does not clear the setting, so that it still means that once a config file can say otherwise;
+- the rows' order, "current", and the words when nothing matches, on which the design is silent;
+- the palette waiting for the server's answer, as for a colour.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -780,7 +822,7 @@ Found while writing R27, and unchanged by it. The app draws default text, the ba
 - **Cmd-Return, "open beside":** the design says it opens the chosen pane beside the current one. A pane is in one tab, so it would have to move out of its own, and nothing says whether that is meant. Proposed: leave it out until it is.
 - **"Needs you" holds only failed panes.** Waiting for a person needs the status protocol, in M2 (decision-7).
 - **Two sizes are used unconfirmed:** 40px kept clear in a window under 720px wide, and a height of at most 60% of the window (doc-10, "not yet confirmed").
-- **Settings and renaming** are later work, on top of R36. Find is now R41 to R44.
+- **Renaming, and every setting but the theme** (R61), are later work, on top of R36. Find is now R41 to R44.
 
 ### C-find: What find leaves out
 - owner: Bruk
@@ -831,6 +873,12 @@ The headless capture tool draws no macOS window: no lights, no moving, no double
 - **Whether it is too strong**, or shows bands on a real screen. It is a slice of its own, so it can be left out or made fainter without touching R57 and R58. The design's other candidate, the ramp's three colours at 16% and 24%, is not built.
 - **Muted text is harder to read near the top left.** Worked out from the design's values, in dark it falls as low as 2.9:1 at the very corner of an active pane there (green), and secondary text to 4.4:1. Default text stays above 8:1. A fainter wash is the remedy, and the design's to choose.
 - **A setting to turn it off** is not offered: "flat" is a control of the mock itself.
+
+### C-theme: What the theme leaves out
+- owner: Bruk
+
+- **What macOS draws itself**, such as the window's three lights, keeps the system's look while the window is pinned to the other one. The capture tool cannot show it, so look at it by hand.
+- **It is forgotten when the server stops**, until the config file exists (M2).
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

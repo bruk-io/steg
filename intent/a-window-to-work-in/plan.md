@@ -152,6 +152,11 @@ kind: plan
 - crates/app/scenarios/session-colour-dark.toml (new)
 - crates/app/scenarios/session-wash.toml (new)
 - crates/app/scenarios/session-wash-dark.toml (new)
+- crates/app/src/window/attachment_tests/palette/theme.rs (new)
+- crates/app/scenarios/theme.toml (new)
+- crates/app/scenarios/theme-dark.toml (new)
+- crates/app/scenarios/theme-by-server-call.toml (new)
+- crates/app/scenarios/palette-actions-listed.toml
 - docs/spec/doc-8 - Spec-server-and-sessions.md
 - docs/spec/doc-10 - Spec-app.md
 
@@ -826,9 +831,42 @@ The empty window is violet; "connecting" and "disconnected" keep the plain groun
 
 Proof: a unit test of the ground and fills for each colour, light and dark. A unit test of contrast at the very corner, for each colour, on the ground and on both fills: at least 7:1 for the terminal's default text, 4.3:1 for secondary text and **2.9:1 for muted text**. A unit test that the terminal and the caption paint no fill of their own. Stills of `session-wash.toml` and `session-wash-dark.toml`: two panes in each of the five colours, and one with the palette open. One still sampled in the middle of each pane matches the fill painted once. `just check`, then the owner's app is rebuilt.
 
+### Step 44: The theme, from the palette or the command line
+- delivers: R60, R61
+
+Needs nothing that is not on `main`. App and steg-ui only: the server already answers `setting.show` and `setting.set`, and sends `setting.changed` to every client that watches.
+
+**Reading it.** `startup.rs` calls `setting.show` for `appearance` after `event.watch` and before it attaches to a pane. A refusal, or a value that is none of the three, is `system`; only a lost connection stops the opening, as for every other call there. Events that arrive meanwhile are kept already, and are applied after the value read.
+
+**Drawing it.** `AppWindow` keeps two things: what macOS says, and what the setting says. Light or dark comes from both, in one function, and everything is drawn from its answer as now. The setting is the window's, not the attachment's, so it outlives a lost connection.
+
+**Changing it.** `setting.changed` for `appearance` sets it. So does the answer to the window's own `setting.set`, for a server that sends no event, but only if no such event came after the request: otherwise a change made elsewhere in between would be undone. The window keeps that call's tag, not the palette, so it holds when Escape closed the palette first.
+
+**The palette.**
+
+- **Cmd-comma** joins `opened_by`: it opens the palette with ">settings" typed, or starts an open one afresh.
+- **"Settings: Theme…"** comes last in `TABLE`, after "Session: End", where `project/App.dc.html` has it (`actions`). It has no key; its value is the row's `hint`, "follows macOS", "dark" or "light". It works with no session open.
+- **The step** is a third beside the close's and the colour's. What it shares with the colour's (waiting, a refusal, its footer) is shared, not copied. "current" moves if the setting changes during the step.
+- **The words for a refusal** differ from the colour's in one code: `NoSuchTarget` means the server does not know the setting, so it is "needs a newer server", as `BadRequest` is, and the palette stays.
+
+**steg-ui.** The step's rows are the colour's without a swatch, in the same weight (`project/App.dc.html`, `row`: 600 unless given), with "current" at the far end.
+
+What the design says was read on every page that draws it: `App.dc.html` (`app.pal.step === 'theme'`, `actions`, `pal.hints`), `States.dc.html` ("Settings"), `Organisms.dc.html` ("Command palette", "follow-up step"), `Molecules.dc.html` ("Palette row", "Palette input") and `Storyboards.dc.html` ("Help and settings"). They differ in two places. The footer is R61's choice. The action is "Settings: Theme…" in `App.dc.html` and has no "…" in `States.dc.html`; R61 takes the first, as "Session: Set colour…" does.
+
+Proof:
+
+- **Unit:** light or dark for each value under each macOS look, an unknown value included; in `palette.rs`, Cmd-comma, the row and its value, the three choices, the match, the words, Backspace and each refusal.
+- **Window** (`attachment_tests/palette/theme.rs`): an event changes what is drawn; one that arrived during the opening is not lost; a change of macOS does nothing while pinned and is followed after `unset`; a choice by key and by click; two quick Returns send one request; a refusal; an answer with no event, also after Escape; an event between the request and its answer, which stands; a change from outside during the step; no session open; no key reaching a pane.
+- **Opening:** a test in `startup.rs` that a refused `setting.show` still opens the window, as `system`.
+- **Stills:** `theme.toml` and `theme-dark.toml` show the row, the step, nothing matching, and the window after a choice, with a `setting.show` readback. `theme-by-server-call.toml` sets and unsets it from outside, with a still of each.
+
+The new action adds a row to every list of actions, so the counts in the scenarios that list them change: `palette-actions.toml`, `palette-actions-listed.toml`, `palette-help.toml`, `session-colour.toml`, `session-end.toml`, `session-wash.toml` and the dark ones. They are run again to see that they pass; their stills are not posted.
+
+`just check`, then the owner's app is rebuilt. Their server need not be restarted.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41 and 42 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41, 42 and 44 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -849,7 +887,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 28 is the riskiest of the palette's:** an input path that does not ask whether it is open types into a shell unseen. The list in the step is every one found; a test covers each.
 - **A close can end more than the question named.** What starts between the reading and "Close anyway" is ended too when something else was named as running. R37 rules out only the case where nothing was.
 - **Step 28 changes every still that shows the bar**, by one button. Only the scenarios the change is about are run again.
-- **C-palette** keeps "open beside", waiting for a person, settings and renaming out, and has two sizes the owner has not confirmed.
+- **C-palette** keeps "open beside", waiting for a person, renaming and every setting but the theme out, and has two sizes the owner has not confirmed.
 - **Step 35 is the riskiest of find's:** as with Step 28, one input path that does not ask types into a shell unseen, and here the pane under the field can change by itself. The field is asked about in the same functions as the palette, and each has a test.
 - **An owner's running server may be older than the app.** Find then says "needs a newer server" until that server is restarted, which ends what runs in it.
 - **`RowRef` relies on what the engine's reference holds** (a page, an x and a y), and an unchecked column would read out of bounds. Hence the refusal and its test. A new engine version must be checked against it.
@@ -863,6 +901,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 42 needs a new server.** One left running from before says "needs a newer server" until it is restarted, which ends what runs in it.
 - **Step 43 changes every still.** Only the scenarios it names are run again.
 - **Step 43's look is for the owner to judge (C-colour):** muted text near the top left, and bands. It can be undone alone.
+- **Step 44: what macOS draws itself keeps the system's look** in a pinned window (C-theme). The capture tool cannot show it.
 
 ## Proof
 
@@ -926,3 +965,5 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R57**: Step 42's server, sdk and command-line tests, and its window test of the event.
 - **R58**: Step 42's tests in `palette.rs` and `window.rs`, and the stills of `session-colour.toml` and `session-colour-dark.toml`.
 - **R59**: Step 43's tests of the values, of contrast and of a fill painted once, and the stills of `session-wash.toml` and `session-wash-dark.toml`.
+- **R60**: Step 44's unit tests of light or dark, its window tests of the event, the opening and macOS changing, and the stills of `theme-by-server-call.toml`.
+- **R61**: Step 44's tests in `palette.rs` and `attachment_tests/palette/theme.rs`, and the stills of `theme.toml` and `theme-dark.toml`.

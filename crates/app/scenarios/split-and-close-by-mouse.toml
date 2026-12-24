@@ -2,7 +2,7 @@
 # Each step is checked against the server's own `tab.show` and the pane the window holds as
 # current, which is named by its place in the tab.
 #
-# A caption's buttons are 24px, 8px apart, the last ending 8px from the pane's edge: split
+# A caption's buttons are 24px and touch, the last ending 8px from the pane's edge: split
 # right, split down, close. Pane 1 runs a program, which a close must ask about.
 #
 # Every pane is a real zsh with only this `.zshrc`, in a folder that is the same on every run.
@@ -23,7 +23,7 @@ key = "enter"
 # Split right, from pane 1.
 [[step]]
 mouse = "move"
-x = 810.0
+x = 826.0
 y = 55.0
 expect_tab = { panes = 1, current = 1 }
 
@@ -32,32 +32,32 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 810.0
+x = 826.0
 y = 55.0
 expect_tab = { panes = 1, current = 1 }
 
 [[step]]
 mouse = "up"
-x = 810.0
+x = 826.0
 y = 55.0
 expect_tab = { panes = 2, current = 2 }
 
 # Split down, from pane 2.
 [[step]]
 mouse = "move"
-x = 842.0
+x = 850.0
 y = 55.0
 expect_tab = { panes = 2, current = 2 }
 
 [[step]]
 mouse = "down"
-x = 842.0
+x = 850.0
 y = 55.0
 expect_tab = { panes = 2, current = 2 }
 
 [[step]]
 mouse = "up"
-x = 842.0
+x = 850.0
 y = 55.0
 expect_tab = { panes = 3, current = 3 }
 

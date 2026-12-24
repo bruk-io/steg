@@ -155,7 +155,11 @@ pub fn render(
             STATUS_BAR_WIDTH,
         )));
     }
-    row.children(controls)
+    // One group, its buttons touching (`project/App.dc.html`, the `span` round "Split right" to
+    // "Close pane": `display: flex; align-items: center`, with no gap).
+    row.when(!controls.is_empty(), |row| {
+        row.child(div().flex_none().flex().items_center().children(controls))
+    })
 }
 
 /// The empty strip and what is behind it.

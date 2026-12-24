@@ -37,6 +37,10 @@ use crate::foundations::{self, Theme};
 /// "Bar, on top").
 pub const CHIP_GAP: Pixels = px(6.0);
 
+/// The space between the bar's last button and the window's right edge
+/// (`project/App.dc.html`, `aria-label="Sessions and tabs"`: `padding: 0 10px 0 0`).
+pub const END_PADDING: Pixels = foundations::SPACE[4];
+
 /// The space either side of the open session's name (the same card).
 pub const NAME_PADDING: Pixels = px(12.0);
 

@@ -879,7 +879,14 @@ where
     }
     let input = match &palette.asking {
         Some(asking) => palette_input::render_step(asking.closing.title(), theme),
-        None => palette_input::render(palette.typed.clone(), PLACEHOLDER, theme),
+        None => {
+            // Only the ">" is muted: `States.dc.html`, card 04, draws the "?" at full strength.
+            let (mark, typed) = match palette.typed_for_actions() {
+                Some(typed) => (Some(ACTIONS.to_string().into()), typed),
+                None => (None, palette.typed.as_str()),
+            };
+            palette_input::render(mark, typed.to_owned(), PLACEHOLDER, theme)
+        }
     };
     organisms::palette::render(
         input,

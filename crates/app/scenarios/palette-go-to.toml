@@ -48,13 +48,13 @@ wait_ms = 300
 
 [[step]]
 mouse = "down"
-x = 879.0
+x = 875.0
 y = 20.0
 expect_palette = false
 
 [[step]]
 mouse = "up"
-x = 879.0
+x = 875.0
 y = 20.0
 expect_palette = { typed = "", rows = 3 }
 

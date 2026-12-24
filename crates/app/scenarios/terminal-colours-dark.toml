@@ -1,0 +1,34 @@
+# `terminal-colours-light.toml`'s program in a dark window: the sixteen are the design's "steg
+# dark", and the colours the program chose for itself are as they are in the light one.
+appearance = "dark"
+program = ["sh", "-c", '''
+name() {
+  case $1 in
+    0) echo 'black         ' ;; 1) echo 'red           ' ;; 2) echo 'green         ' ;;
+    3) echo 'yellow        ' ;; 4) echo 'blue          ' ;; 5) echo 'magenta       ' ;;
+    6) echo 'cyan          ' ;; 7) echo 'white         ' ;; 8) echo 'bright black  ' ;;
+    9) echo 'bright red    ' ;; 10) echo 'bright green  ' ;; 11) echo 'bright yellow ' ;;
+    12) echo 'bright blue   ' ;; 13) echo 'bright magenta' ;; 14) echo 'bright cyan   ' ;;
+    15) echo 'bright white  ' ;;
+  esac
+}
+# As text, as a background, inverse, and as an underline under default text.
+line() { printf '\033[38;5;%sm%s\033[0m |\033[48;5;%sm        \033[0m| \033[7;38;5;%sm inverse \033[0m \033[4:3;58:5:%sm%s\033[0m\n' "$1" "$2" "$1" "$1" "$1" underline; }
+i=0
+while [ $i -lt 16 ]; do line $i "$(name $i)"; i=$((i + 1)); done
+printf '\n\033[38;2;224;112;26m24-bit        \033[0m |\033[48;2;224;112;26m        \033[0m|\n'
+line 99 'one of the 240'
+read _
+# Red from here on is the program's own orange, the text above included.
+printf '\033]4;1;rgb:e0/70/1a\033\\'
+cat
+''']
+
+[[step]]
+wait_ms = 600
+
+[[step]]
+key = "enter"
+
+[[step]]
+wait_ms = 300

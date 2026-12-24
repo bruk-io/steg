@@ -53,7 +53,7 @@ use gpui::{
     Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
 };
 use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, RowId, Run, Underline};
-use steg_ui::foundations::TerminalTheme;
+use steg_ui::foundations::{AnsiColours, TerminalTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::AppWindow;
@@ -436,7 +436,7 @@ fn paint_grid(
             }
             let text_run = to_text_run(run, theme, &metrics.family);
             if text_run.len != 0 {
-                let key = run_key(index, column, run);
+                let key = run_key(index, column, run, &text_run);
                 let per_grapheme_width = columns_per_grapheme(run);
                 let cached = row_cache.borrow_mut().painted(key, || {
                     shape_and_check_run(
@@ -1096,10 +1096,41 @@ fn paint_glyphs(
     }
 }
 
+/// The colour to draw: the theme's own when it is one of the sixteen, which is what makes a
+/// window follow light and dark, and otherwise the RGB the program chose. `None` is the
+/// default colour.
+fn drawn_colour(sent: Option<Rgb>, ansi: Option<u8>, theme: &TerminalTheme) -> Option<Hsla> {
+    ansi.and_then(|number| ansi_colour(number, &theme.ansi))
+        .or_else(|| sent.map(rgb_to_hsla))
+}
+
+/// `None` above 15, which no server sends.
+fn ansi_colour(number: u8, ansi: &AnsiColours) -> Option<Hsla> {
+    Some(match number {
+        0 => ansi.black,
+        1 => ansi.red,
+        2 => ansi.green,
+        3 => ansi.yellow,
+        4 => ansi.blue,
+        5 => ansi.magenta,
+        6 => ansi.cyan,
+        7 => ansi.white,
+        8 => ansi.bright_black,
+        9 => ansi.bright_red,
+        10 => ansi.bright_green,
+        11 => ansi.bright_yellow,
+        12 => ansi.bright_blue,
+        13 => ansi.bright_magenta,
+        14 => ansi.bright_cyan,
+        15 => ansi.bright_white,
+        _ => return None,
+    })
+}
+
 fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
     let style = &run.style;
-    let mut fg = style.fg.map(rgb_to_hsla).unwrap_or(theme.fg);
-    let mut bg = style.bg.map(rgb_to_hsla);
+    let mut fg = drawn_colour(style.fg, style.fg_ansi, theme).unwrap_or(theme.fg);
+    let mut bg = drawn_colour(style.bg, style.bg_ansi, theme);
     if style.inverse {
         let swapped_bg = fg;
         fg = bg.unwrap_or(theme.bg);
@@ -1110,10 +1141,12 @@ fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
     } else if style.faint {
         fg = fg.opacity(0.5);
     }
+    let underline_colour =
+        drawn_colour(style.underline_colour, style.underline_ansi, theme).unwrap_or(fg);
     let underline = match style.underline {
         Underline::None => None,
         Underline::Curly => Some(UnderlineStyle {
-            color: Some(style.underline_colour.map(rgb_to_hsla).unwrap_or(fg)),
+            color: Some(underline_colour),
             thickness: px(1.0),
             wavy: true,
         }),
@@ -1123,7 +1156,7 @@ fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
         // telling apart (TASK-1.117's plan §2).
         Underline::Single | Underline::Double | Underline::Dotted | Underline::Dashed => {
             Some(UnderlineStyle {
-                color: Some(style.underline_colour.map(rgb_to_hsla).unwrap_or(fg)),
+                color: Some(underline_colour),
                 thickness: px(1.0),
                 wavy: false,
             })
@@ -1179,19 +1212,16 @@ fn shape_text(window: &mut Window, text: &str, run: TextRun) -> ShapedLine {
         .shape_line(text, font_size, &[run], None)
 }
 
-fn run_key(row: usize, column: u16, run: &Run) -> u64 {
+/// `drawn` is `run` as [`to_text_run`] resolved it. Its colours are what is hashed, never the
+/// RGB that was sent: a shaped line keeps the colours it was shaped with, so one shaped in a
+/// light window must not be found again in a dark one.
+fn run_key(row: usize, column: u16, run: &Run, drawn: &TextRun) -> u64 {
     let mut hasher = DefaultHasher::new();
     row.hash(&mut hasher);
     column.hash(&mut hasher);
     run.text.hash(&mut hasher);
-    run.style
-        .fg
-        .map(|rgb| (rgb.r, rgb.g, rgb.b))
-        .hash(&mut hasher);
-    run.style
-        .bg
-        .map(|rgb| (rgb.r, rgb.g, rgb.b))
-        .hash(&mut hasher);
+    drawn.color.hash(&mut hasher);
+    drawn.background_color.hash(&mut hasher);
     run.style.bold.hash(&mut hasher);
     run.style.italic.hash(&mut hasher);
     run.style.inverse.hash(&mut hasher);
@@ -1202,9 +1232,9 @@ fn run_key(row: usize, column: u16, run: &Run) -> u64 {
     // Review nit, fixed: a real stale-cache bug without this - two runs identical except
     // for underline colour collided on the same key, and the first one shaped won on a
     // cache hit, painting the wrong colour.
-    run.style
-        .underline_colour
-        .map(|rgb| (rgb.r, rgb.g, rgb.b))
+    drawn
+        .underline
+        .and_then(|underline| underline.color)
         .hash(&mut hasher);
     // Review nit, fixed: without this, the key relied on an unstated invariant (identical
     // text always carries the same east-asian-width classification, so no two cache
@@ -1587,7 +1617,7 @@ fn paint_cursor_glyph_reveal(
         underline: None,
         strikethrough: None,
     };
-    let key = cursor_glyph_key(cursor.y, cursor.x, grapheme);
+    let key = cursor_glyph_key(cursor.y, cursor.x, grapheme, theme.bg);
     let cached = row_cache.borrow_mut().painted(key, || {
         CachedRun::Whole(Box::new(shape_text(window, grapheme, text_run)))
     });
@@ -1624,15 +1654,16 @@ fn paint_cursor_glyph_reveal(
 
 /// A cache key for the cursor's own ground-coloured glyph reveal (AC#4) - distinct from
 /// [`run_key`]'s own hashing (no style fields: the colour painted here is always the
-/// ground, never the run's own), salted so it cannot land in the same part of the key
+/// ground, never the run's own, and `ground` differs between light and dark), salted so it cannot land in the same part of the key
 /// space as an ordinary run by construction, rather than by the same luck every other
 /// entry in this shared cache already relies on.
-fn cursor_glyph_key(row: u16, column: u16, grapheme: &str) -> u64 {
+fn cursor_glyph_key(row: u16, column: u16, grapheme: &str, ground: Hsla) -> u64 {
     let mut hasher = DefaultHasher::new();
     "cursor-glyph-reveal".hash(&mut hasher);
     row.hash(&mut hasher);
     column.hash(&mut hasher);
     grapheme.hash(&mut hasher);
+    ground.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1823,7 +1854,142 @@ mod tests {
             underline_colour: None,
             wide: steg_sdk::Wide::Narrow,
             link: false,
+            fg_ansi: None,
+            bg_ansi: None,
+            underline_ansi: None,
         }
+    }
+
+    fn light() -> TerminalTheme {
+        steg_ui::foundations::steg_light(gpui::black())
+    }
+
+    fn dark() -> TerminalTheme {
+        steg_ui::foundations::steg_dark(gpui::black())
+    }
+
+    fn drawn_in(run: &Run, theme: &TerminalTheme) -> TextRun {
+        to_text_run(run, theme, "Menlo")
+    }
+
+    fn key_in(run: &Run, theme: &TerminalTheme) -> u64 {
+        run_key(0, 0, run, &drawn_in(run, theme))
+    }
+
+    // --- the sixteen terminal colours ---------------------------------------------------
+
+    /// What an older app draws for a numbered colour. No theme holds it.
+    const SENT: Rgb = Rgb { r: 1, g: 2, b: 3 };
+
+    fn run_with(style: CellStyle) -> Run {
+        Run {
+            text: "hi".to_owned(),
+            style,
+        }
+    }
+
+    /// Text, background and underline all in one of the sixteen.
+    fn numbered(number: u8) -> CellStyle {
+        CellStyle {
+            fg: Some(SENT),
+            bg: Some(SENT),
+            underline_colour: Some(SENT),
+            fg_ansi: Some(number),
+            bg_ansi: Some(number),
+            underline_ansi: Some(number),
+            ..style()
+        }
+    }
+
+    /// `project/Details.dc.html`, boards 01 "steg dark" and 02 "steg light", in the order the
+    /// boards give them.
+    const DESIGN_DARK: [u32; 16] = [
+        0x2c2a33, 0xff8a80, 0x6fd3a0, 0xffc25e, 0x6fb1ff, 0xf277b5, 0x6fd0e0, 0xb0aeb9, 0x6f6d7a,
+        0xffb0a8, 0x9be5bf, 0xffd78f, 0xb6ceff, 0xf8a5cf, 0xa3e3ee, 0xecebee,
+    ];
+    const DESIGN_LIGHT: [u32; 16] = [
+        0x1b1a1f, 0xbf2c27, 0x14734a, 0x8f5300, 0x2463c9, 0xd6408c, 0x0f6f80, 0x63616b, 0x4f4d57,
+        0xd9443e, 0x1f8f5e, 0xa86a10, 0x3d6fe0, 0xe0559c, 0x1b8799, 0x8b8993,
+    ];
+
+    #[test]
+    fn each_of_the_sixteen_is_drawn_in_the_designs_colour_for_the_appearance() {
+        for (theme, design) in [(light(), DESIGN_LIGHT), (dark(), DESIGN_DARK)] {
+            for (number, hex) in (0_u8..).zip(design) {
+                let expected: Hsla = gpui::rgb(hex).into();
+                let drawn = drawn_in(&run_with(numbered(number)), &theme);
+                assert_eq!(drawn.color, expected, "text {number}");
+                assert_eq!(
+                    drawn.background_color,
+                    Some(expected),
+                    "background {number}"
+                );
+                assert_eq!(
+                    drawn.underline.unwrap().color,
+                    Some(expected),
+                    "underline {number}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_swaps_the_themes_own_colours() {
+        for theme in [light(), dark()] {
+            let inverse = CellStyle {
+                inverse: true,
+                bg_ansi: Some(4),
+                ..numbered(1)
+            };
+            let drawn = drawn_in(&run_with(inverse), &theme);
+            assert_eq!(drawn.color, theme.ansi.blue);
+            assert_eq!(drawn.background_color, Some(theme.ansi.red));
+        }
+    }
+
+    #[test]
+    fn a_colour_with_no_number_is_drawn_as_it_was_sent() {
+        let by_value = CellStyle {
+            fg_ansi: None,
+            bg_ansi: None,
+            underline_ansi: None,
+            ..numbered(0)
+        };
+        // A number above fifteen is not one of the sixteen.
+        for style in [by_value, numbered(16)] {
+            for theme in [light(), dark()] {
+                let drawn = drawn_in(&run_with(style.clone()), &theme);
+                assert_eq!(drawn.color, rgb_to_hsla(SENT));
+                assert_eq!(drawn.background_color, Some(rgb_to_hsla(SENT)));
+                assert_eq!(drawn.underline.unwrap().color, Some(rgb_to_hsla(SENT)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_shaped_in_light_is_not_reused_in_dark() {
+        let only = |change: fn(&mut CellStyle)| {
+            // Text given by value, so only the changed colour differs between the two.
+            let mut style = CellStyle {
+                fg: Some(SENT),
+                ..style()
+            };
+            change(&mut style);
+            run_with(style)
+        };
+        for (what, run) in [
+            ("text", only(|style| style.fg_ansi = Some(1))),
+            ("background", only(|style| style.bg_ansi = Some(1))),
+            ("underline", only(|style| style.underline_ansi = Some(1))),
+            ("default text", only(|style| style.fg = None)),
+        ] {
+            assert_ne!(key_in(&run, &light()), key_in(&run, &dark()), "{what}");
+        }
+        let by_value = run_with(CellStyle {
+            fg: Some(SENT),
+            ..style()
+        });
+        assert_eq!(key_in(&by_value, &light()), key_in(&by_value, &dark()));
     }
 
     /// Review nit, fixed: two runs identical except for `underline_colour` must not share
@@ -1847,7 +2013,7 @@ mod tests {
                 ..style()
             },
         };
-        assert_ne!(run_key(0, 0, &run_red), run_key(0, 0, &run_blue));
+        assert_ne!(key_in(&run_red, &light()), key_in(&run_blue, &light()));
     }
 
     #[test]
@@ -1860,7 +2026,7 @@ mod tests {
                 ..style()
             },
         };
-        assert_eq!(run_key(0, 0, &run), run_key(0, 0, &run.clone()));
+        assert_eq!(key_in(&run, &light()), key_in(&run.clone(), &light()));
     }
 
     // --- every_glyph_sits_on_its_own_column (AC#3): not unit-tested, and why ------------
@@ -2597,7 +2763,19 @@ mod tests {
             text: "e".to_owned(),
             style: style(),
         };
-        assert_ne!(cursor_glyph_key(0, 1, "e"), run_key(0, 1, &run));
+        let theme = light();
+        assert_ne!(
+            cursor_glyph_key(0, 1, "e", theme.bg),
+            run_key(0, 1, &run, &to_text_run(&run, &theme, "Menlo"))
+        );
+    }
+
+    #[test]
+    fn a_cursor_glyph_shaped_in_light_is_not_reused_in_dark() {
+        assert_ne!(
+            cursor_glyph_key(0, 1, "e", light().bg),
+            cursor_glyph_key(0, 1, "e", dark().bg)
+        );
     }
 
     // --- CursorFadeState::show_whole (AC#2): no window at all ---------------------------

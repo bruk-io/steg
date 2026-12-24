@@ -896,6 +896,9 @@ mod tests {
             underline_colour: None,
             wide: Wide::Narrow,
             link: false,
+            fg_ansi: None,
+            bg_ansi: None,
+            underline_ansi: None,
         }
     }
 

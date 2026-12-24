@@ -1,0 +1,52 @@
+# Cmd-comma and "Settings: Theme…" (`a-window-to-work-in` task 63, R61): the row, the step, narrowed,
+# with nothing that matches, and the window once dark is chosen.
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 1 }
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Theme", rows = 3 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "d"
+expect_palette = { typed = "Settings: Theme d", rows = 1 }
+
+[[step]]
+key = "a"
+expect_palette = { typed = "Settings: Theme da", rows = 1 }
+
+[[step]]
+key = "x"
+expect_palette = { typed = "Settings: Theme dax", rows = 0 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "Settings: Theme da", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+# The run's log has the reply: the setting is "dark".
+[[step]]
+call = "setting.show"
+[step.params]
+target = "appearance"
+
+[[step]]
+wait_ms = 300

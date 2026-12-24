@@ -66,6 +66,7 @@ pub(crate) fn meaning(keystroke: &Keystroke, is_held: bool, is_composing: bool) 
         | palette::Key::Paste
         | palette::Key::Clear
         | palette::Key::Actions
+        | palette::Key::Settings
         | palette::Key::Nothing => Key::Nothing,
     }
 }

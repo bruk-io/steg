@@ -1,0 +1,24 @@
+# The theme is pinned and let go by calls to the server, as `steg setting set appearance --value dark`
+# and `steg setting unset appearance` do, and the window follows (`a-window-to-work-in` task 63, R60).
+# macOS is light here.
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+call = "setting.set"
+[step.params]
+target = "appearance"
+value = "dark"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+call = "setting.unset"
+[step.params]
+target = "appearance"
+
+[[step]]
+wait_ms = 300

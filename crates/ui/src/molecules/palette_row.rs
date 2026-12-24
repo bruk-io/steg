@@ -37,9 +37,12 @@ pub enum Kind {
         keys: Option<SharedString>,
         hint: SharedString,
     },
-    /// A colour to choose, starting with its swatch, in the weight of a place. `note` is at the far
-    /// end (`project/Organisms.dc.html`, card 05, "follow-up step").
-    Colour { colour: Hsla, note: SharedString },
+    /// Something to choose at a follow-up step, in the weight of a place, and `note` at the far end
+    /// (`project/Organisms.dc.html`, card 05, "follow-up step"). A colour starts with its swatch.
+    Choice {
+        swatch: Option<Hsla>,
+        note: SharedString,
+    },
     /// An answer to a question. What it does is at the far end. Only the safe one is in the weight
     /// of a place, selected or not (`project/App.dc.html`, `app.pal.step === 'close'`).
     Answer {
@@ -78,10 +81,10 @@ pub fn render(
         }
         // The card gives an action the weight of plain text.
         Kind::Action { keys, hint } => (None, weights.weight, SharedString::default(), keys, hint),
-        Kind::Colour { colour, note } => {
-            let lead = swatch::render(colour).into_any_element();
+        Kind::Choice { swatch, note } => {
+            let lead = swatch.map(|colour| swatch::render(colour).into_any_element());
             let weight = weights.weight_selected;
-            (Some(lead), weight, SharedString::default(), None, note)
+            (lead, weight, SharedString::default(), None, note)
         }
         Kind::Answer {
             is_safe,

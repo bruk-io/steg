@@ -15,8 +15,9 @@
 //! and nothing can be typed. The words are `closing.rs`'s.
 //!
 //! And it is where a colour is chosen for the open session ([`Palette::ask_colour`],
-//! `Organisms.dc.html`, "follow-up step"). Where the mock closes at once, this waits for the server,
-//! so that a refusal is seen.
+//! `Organisms.dc.html`, "follow-up step"), and the theme of every window
+//! ([`Palette::ask_theme`], `App.dc.html`, `app.pal.step === 'theme'`). Where the mock closes at
+//! once, this waits for the server, so that a refusal is seen.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,6 +41,7 @@ use crate::actions::{Action, TABLE};
 use crate::client::CallTag;
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::theme_setting::ThemeSetting;
 use crate::{caption, sessions, tabs};
 
 /// What the palette's input says while it is empty (`App.dc.html`, `pal.placeholder`).
@@ -50,6 +52,9 @@ pub(crate) const KEYS: &str = "\u{2318}P";
 
 /// What is typed first to list the actions.
 const ACTIONS: char = '>';
+
+/// What Cmd-comma types after that (`App.dc.html`, "Settings (Cmd+,)").
+const SETTINGS: &str = "settings";
 
 /// What is typed first to list the modes.
 const HELP: char = '?';
@@ -94,16 +99,14 @@ const MODES: [ModeRow; 3] = [
 ];
 
 /// What `keystroke` means to the palette if it is one that opens it, and starts an open one
-/// afresh. Neither is in `actions.rs`: they act on nothing behind the palette.
+/// afresh. None is in `actions.rs`: they act on nothing behind the palette.
 pub(crate) fn opened_by(keystroke: &Keystroke) -> Option<Key> {
-    if keystroke.key != "p" {
-        None
-    } else if keystroke.modifiers == Modifiers::command() {
-        Some(Key::Clear)
-    } else if keystroke.modifiers == Modifiers::command_shift() {
-        Some(Key::Actions)
-    } else {
-        None
+    let is_command = keystroke.modifiers == Modifiers::command();
+    match keystroke.key.as_str() {
+        "p" if is_command => Some(Key::Clear),
+        "p" if keystroke.modifiers == Modifiers::command_shift() => Some(Key::Actions),
+        "," if is_command => Some(Key::Settings),
+        _ => None,
     }
 }
 
@@ -121,6 +124,8 @@ pub(crate) enum Key {
     Clear,
     /// Lists the actions, with nothing typed after the ">".
     Actions,
+    /// Lists the settings, which are actions too.
+    Settings,
     /// Ends what an input method is composing, and nothing else.
     EndComposition,
     /// The input method's: it gives back text, or starts composing. The only one to pass on.
@@ -241,6 +246,8 @@ pub(crate) enum Choice {
     Answer(Answer),
     /// Give it to the session.
     Colour(Colour),
+    /// Set it on the server.
+    Theme(ThemeSetting),
 }
 
 /// An answer to whether to close something.
@@ -277,6 +284,9 @@ const COLOURS: [(Colour, &str); 5] = [
 /// What the step that chooses a colour is called in the input (`App.dc.html`, `pal.chip`).
 const SET_COLOUR: &str = "Session: Set colour";
 
+/// The same of the step that chooses a theme (`App.dc.html`, `app.pal.step === 'theme'`).
+const SET_THEME: &str = "Settings: Theme";
+
 /// Choosing a colour for `session`, which is `current` now.
 struct Colouring {
     session: SessionId,
@@ -284,7 +294,7 @@ struct Colouring {
     sent: Sent,
 }
 
-/// What has become of the colour chosen.
+/// What has become of the colour or the theme chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sent {
     /// None has been, yet.
@@ -295,9 +305,9 @@ enum Sent {
     Refused(&'static str),
 }
 
-/// What the palette does once the server has answered about a colour.
+/// What the palette does once the server has answered about what was chosen at a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Coloured {
+pub(crate) enum Answered {
     /// It is done, or there is no such session any more.
     Close,
     /// It says why not, and another can be chosen.
@@ -308,6 +318,27 @@ pub(crate) enum Coloured {
 enum Step {
     Close(Asking),
     Colour(Colouring),
+    /// Choosing a theme. Which it is now is the window's to know.
+    Theme(Sent),
+}
+
+impl Step {
+    /// What has become of what was chosen, at a step that sends it and waits.
+    fn sent(&self) -> Option<Sent> {
+        match self {
+            Self::Colour(colouring) => Some(colouring.sent),
+            Self::Theme(sent) => Some(*sent),
+            Self::Close(_) => None,
+        }
+    }
+
+    fn sent_mut(&mut self) -> Option<&mut Sent> {
+        match self {
+            Self::Colour(colouring) => Some(&mut colouring.sent),
+            Self::Theme(sent) => Some(sent),
+            Self::Close(_) => None,
+        }
+    }
 }
 
 /// What is in the list, by what is typed first.
@@ -319,6 +350,7 @@ enum Listed {
     /// The answers to a question, which nothing typed narrows.
     Answers([Answer; 2]),
     Colours(Vec<ColourRow>),
+    Themes(Vec<ThemeSetting>),
 }
 
 /// One action in the list.
@@ -344,6 +376,7 @@ impl Listed {
             Self::Modes => MODES.iter().map(|row| Choice::Mode(row.mode)).collect(),
             Self::Answers(answers) => answers.map(Choice::Answer).to_vec(),
             Self::Colours(rows) => rows.iter().map(|row| Choice::Colour(row.colour)).collect(),
+            Self::Themes(rows) => rows.iter().copied().map(Choice::Theme).collect(),
         }
     }
 
@@ -356,7 +389,11 @@ impl Listed {
                 let needs_you = listing.needs_you.len();
                 place + 1 + usize::from(needs_you > 0 && place >= needs_you)
             }
-            Self::Actions(_) | Self::Modes | Self::Answers(_) | Self::Colours(_) => place,
+            Self::Actions(_)
+            | Self::Modes
+            | Self::Answers(_)
+            | Self::Colours(_)
+            | Self::Themes(_) => place,
         }
     }
 }
@@ -436,31 +473,37 @@ impl Palette {
         self.retype(String::new());
     }
 
+    /// Asks what the theme is to be, until the palette lists something else instead.
+    pub(crate) fn ask_theme(&mut self) {
+        self.step = Some(Step::Theme(Sent::Not));
+        self.retype(String::new());
+    }
+
     fn asking(&self) -> Option<&Asking> {
         match &self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_)) | None => None,
+            Some(Step::Colour(_) | Step::Theme(_)) | None => None,
         }
     }
 
     fn asking_mut(&mut self) -> Option<&mut Asking> {
         match &mut self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_)) | None => None,
+            Some(Step::Colour(_) | Step::Theme(_)) | None => None,
         }
     }
 
     fn colouring(&self) -> Option<&Colouring> {
         match &self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_)) | None => None,
+            Some(Step::Close(_) | Step::Theme(_)) | None => None,
         }
     }
 
     fn colouring_mut(&mut self) -> Option<&mut Colouring> {
         match &mut self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_)) | None => None,
+            Some(Step::Close(_) | Step::Theme(_)) | None => None,
         }
     }
 
@@ -469,39 +512,46 @@ impl Palette {
         self.colouring().map(|colouring| colouring.session)
     }
 
-    /// The colour chosen was sent as the call `tag`. Until that is answered nothing is typed,
-    /// selected or chosen.
-    pub(crate) fn colour_sent(&mut self, tag: CallTag) {
-        if let Some(colouring) = self.colouring_mut() {
-            colouring.sent = Sent::Waiting(tag);
+    /// The colour or the theme chosen was sent as the call `tag`. Until that is answered nothing is
+    /// typed, selected or chosen.
+    pub(crate) fn choice_sent(&mut self, tag: CallTag) {
+        if let Some(sent) = self.step.as_mut().and_then(Step::sent_mut) {
+            *sent = Sent::Waiting(tag);
         }
     }
 
-    /// Takes the answer to the call `tag`, if it is about the colour chosen.
-    pub(crate) fn colour_answered(
+    /// Takes the answer to the call `tag`, if it is about the colour or the theme chosen.
+    pub(crate) fn choice_answered(
         &mut self,
         tag: CallTag,
         result: &Result<serde_json::Value, ApiError>,
-    ) -> Option<Coloured> {
-        let colouring = self.colouring_mut()?;
-        if colouring.sent != Sent::Waiting(tag) {
+    ) -> Option<Answered> {
+        let step = self.step.as_mut()?;
+        if step.sent() != Some(Sent::Waiting(tag)) {
             return None;
         }
-        let words = match result {
-            Ok(_) => return Some(Coloured::Close),
-            Err(error) if error.code == ErrorCode::NoSuchTarget => return Some(Coloured::Close),
-            // Every word sent is one of the five, so it is the parameter that is not known.
-            Err(error) if error.code == ErrorCode::BadRequest => "needs a newer server",
+        let words = match result.as_ref().map_err(|error| error.code) {
+            Ok(_) => return Some(Answered::Close),
+            // Of a theme, the server does not know the setting.
+            Err(ErrorCode::NoSuchTarget) if matches!(step, Step::Colour(_)) => {
+                return Some(Answered::Close);
+            }
+            // Every word sent is one it lists, so it is the parameter that is not known.
+            Err(ErrorCode::BadRequest | ErrorCode::NoSuchTarget) => "needs a newer server",
             Err(_) => "could not set it",
         };
-        colouring.sent = Sent::Refused(words);
-        Some(Coloured::Stay)
+        *step.sent_mut()? = Sent::Refused(words);
+        Some(Answered::Stay)
     }
 
-    /// Whether it waits for the server to say that a colour is set.
+    /// What has become of what was chosen, at a step that sends it and waits.
+    fn sent(&self) -> Option<Sent> {
+        self.step.as_ref().and_then(Step::sent)
+    }
+
+    /// Whether it waits for the server to say that what was chosen is set.
     fn is_waiting(&self) -> bool {
-        let sent = self.colouring().map(|colouring| colouring.sent);
-        matches!(sent, Some(Sent::Waiting(_)))
+        matches!(self.sent(), Some(Sent::Waiting(_)))
     }
 
     /// Whether text goes anywhere in it.
@@ -514,7 +564,7 @@ impl Palette {
         match &self.step {
             Some(Step::Close(asking)) => asking.closing.target.is_closed_by(event),
             Some(Step::Colour(colouring)) => Target::Session(colouring.session).is_closed_by(event),
-            None => false,
+            Some(Step::Theme(_)) | None => false,
         }
     }
 
@@ -674,13 +724,22 @@ impl Palette {
             let is_read = self.reading().is_none_or(Reading::is_over);
             return is_read.then(|| (title, self.row_count()));
         }
-        if self.colouring().is_some() {
-            let says = format!("{SET_COLOUR} {}", self.typed);
+        if let Some(chip) = self.chip() {
+            let says = format!("{chip} {}", self.typed);
             let said = (says.trim_end().to_owned(), self.row_count());
             return (!self.is_waiting()).then_some(said);
         }
         self.is_read()
             .then(|| (self.typed.clone(), self.row_count()))
+    }
+
+    /// What a step that is typed in is called in the input.
+    fn chip(&self) -> Option<&'static str> {
+        match self.step {
+            Some(Step::Colour(_)) => Some(SET_COLOUR),
+            Some(Step::Theme(_)) => Some(SET_THEME),
+            Some(Step::Close(_)) | None => None,
+        }
     }
 
     fn mode(&self) -> Mode {
@@ -717,11 +776,21 @@ impl Palette {
     /// What to say in place of the list when it has nothing in it, and what to try next. Nothing
     /// is said of a list that is still being read, which may yet have some.
     pub(crate) fn nothing_matches(&self) -> Option<(String, &'static str)> {
-        if self.colouring().is_some() {
-            return Some((
-                format!("No colour matches \"{}\"", self.typed.trim()),
-                "There are five: violet, pink, orange, blue, green.",
-            ));
+        let typed = self.typed.trim();
+        match self.step {
+            Some(Step::Colour(_)) => {
+                return Some((
+                    format!("No colour matches \"{typed}\""),
+                    "There are five: violet, pink, orange, blue, green.",
+                ));
+            }
+            Some(Step::Theme(_)) => {
+                return Some((
+                    format!("No theme matches \"{typed}\""),
+                    "There are three: follows macOS, dark and light.",
+                ));
+            }
+            Some(Step::Close(_)) | None => {}
         }
         if let Some(typed) = self.typed_for_actions() {
             return Some((
@@ -763,13 +832,13 @@ impl Palette {
                     .flatten()
                     .collect()
             }
-            Listed::Colours(rows) => {
-                let refused = match self.colouring().map(|colouring| colouring.sent) {
+            Listed::Colours(_) | Listed::Themes(_) => {
+                let refused = match self.sent() {
                     Some(Sent::Refused(words)) => Some(words),
                     Some(Sent::Not | Sent::Waiting(_)) | None => None,
                 };
                 let first = refused.unwrap_or("Step 2 of 2");
-                let set = (!rows.is_empty()).then_some("\u{21b5} set");
+                let set = (!listed.choices().is_empty()).then_some("\u{21b5} set");
                 let hints = [Some(first), set, Some("esc cancel")];
                 hints.into_iter().flatten().map(str::to_owned).collect()
             }
@@ -803,6 +872,12 @@ impl Palette {
                 });
                 let matching = rows.filter(|row| row.title.to_lowercase().contains(&wanted));
                 return Listed::Colours(matching.collect());
+            }
+            Some(Step::Theme(_)) => {
+                let wanted = self.wanted();
+                let matches = |row: &ThemeSetting| row.title().to_lowercase().contains(&wanted);
+                let rows = ThemeSetting::ALL.into_iter().filter(matches);
+                return Listed::Themes(rows.collect());
             }
             None => {}
         }
@@ -968,6 +1043,12 @@ impl Palette {
         });
     }
 
+    /// Lists the settings, as if ">settings" had been typed.
+    pub(crate) fn list_settings(&mut self) {
+        self.list(Mode::Actions);
+        self.insert(SETTINGS);
+    }
+
     fn retype(&mut self, typed: String) {
         self.typed = typed;
         self.selected = None;
@@ -983,12 +1064,33 @@ pub(crate) enum Click {
     Row(Choice),
 }
 
-/// Draws the palette over a window `viewport` large. `motion` is asked how each ring moves.
+/// What the row of `action` says at the far end, in place of a shortcut: the value of a setting.
+fn value_of(action: Action, theme_setting: ThemeSetting) -> &'static str {
+    if action == Action::SetTheme {
+        theme_setting.words()
+    } else {
+        ""
+    }
+}
+
+/// What the row of a choice says at the far end.
+fn note(is_current: bool) -> &'static str {
+    if is_current { "current" } else { "" }
+}
+
+/// The window the palette is drawn over.
+pub(crate) struct Behind<'a> {
+    pub(crate) viewport: Size<Pixels>,
+    pub(crate) theme: &'a Theme,
+    /// The setting `theme` follows.
+    pub(crate) theme_setting: ThemeSetting,
+}
+
+/// Draws the palette. `motion` is asked how each ring moves.
 pub(crate) fn render<C, P>(
     palette: &Palette,
     pointer: Pointer<Choice>,
-    viewport: Size<Pixels>,
-    theme: &Theme,
+    behind: Behind<'_>,
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
     on_pointer: impl Fn(Choice) -> P,
@@ -997,6 +1099,11 @@ where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
+    let Behind {
+        viewport,
+        theme,
+        theme_setting,
+    } = behind;
     let listed = palette.listed();
     let selected = palette.chosen();
     let draw = |id: u64, title: String, choice: Choice, kind: palette_row::Kind| {
@@ -1015,6 +1122,7 @@ where
             Choice::Mode(_) => ("palette-mode", "palette-mode-pointer"),
             Choice::Answer(_) => ("palette-answer", "palette-answer-pointer"),
             Choice::Colour(_) => ("palette-colour", "palette-colour-pointer"),
+            Choice::Theme(_) => ("palette-theme", "palette-theme-pointer"),
         };
         watched(
             (around, id),
@@ -1049,7 +1157,7 @@ where
         Listed::Actions(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
             let kind = palette_row::Kind::Action {
                 keys: row.keys.clone().map(Into::into),
-                hint: "".into(),
+                hint: value_of(row.action, theme_setting).into(),
             };
             let choice = Choice::Action(row.action);
             draw(place, row.title.to_owned(), choice, kind)
@@ -1062,12 +1170,19 @@ where
             draw(place, row.title.to_owned(), Choice::Mode(row.mode), kind)
         })),
         Listed::Colours(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
-            let kind = palette_row::Kind::Colour {
-                colour: sessions::fill(row.colour, theme),
-                note: if row.is_current { "current" } else { "" }.into(),
+            let kind = palette_row::Kind::Choice {
+                swatch: Some(sessions::fill(row.colour, theme)),
+                note: note(row.is_current).into(),
             };
             let choice = Choice::Colour(row.colour);
             draw(place, row.title.to_owned(), choice, kind)
+        })),
+        Listed::Themes(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
+            let kind = palette_row::Kind::Choice {
+                swatch: None,
+                note: note(*row == theme_setting).into(),
+            };
+            draw(place, row.title().to_owned(), Choice::Theme(*row), kind)
         })),
         Listed::Answers(answers) => list.extend((0..).zip(answers).map(|(place, answer)| {
             let said = palette.asking().map(|asking| match answer {
@@ -1087,12 +1202,10 @@ where
     {
         list.push(empty_result::render(words, Some(hint.into()), theme).into_any_element());
     }
-    let input = match &palette.step {
-        Some(Step::Close(asking)) => palette_input::render_step(asking.closing.title(), "", theme),
-        Some(Step::Colour(_)) => {
-            palette_input::render_step(SET_COLOUR, palette.typed.clone(), theme)
-        }
-        None => {
+    let input = match (palette.asks(), palette.chip()) {
+        (Some(title), _) => palette_input::render_step(title, "", theme),
+        (None, Some(chip)) => palette_input::render_step(chip, palette.typed.clone(), theme),
+        (None, None) => {
             // Only the ">" is muted: `States.dc.html`, card 04, draws the "?" at full strength.
             let (mark, typed) = match palette.typed_for_actions() {
                 Some(typed) => (Some(ACTIONS.to_string().into()), typed),
@@ -1225,7 +1338,8 @@ pub(crate) mod tests {
             other @ (Choice::Action(_)
             | Choice::Mode(_)
             | Choice::Answer(_)
-            | Choice::Colour(_)) => {
+            | Choice::Colour(_)
+            | Choice::Theme(_)) => {
                 panic!("{other:?} is not a pane")
             }
         }
@@ -1341,7 +1455,11 @@ pub(crate) mod tests {
     fn titles(palette: &Palette) -> Vec<&'static str> {
         match palette.listed() {
             Listed::Actions(rows) => rows.iter().map(|row| row.title).collect(),
-            Listed::Panes(_) | Listed::Modes | Listed::Answers(_) | Listed::Colours(_) => {
+            Listed::Panes(_)
+            | Listed::Modes
+            | Listed::Answers(_)
+            | Listed::Colours(_)
+            | Listed::Themes(_) => {
                 panic!("the actions are not listed")
             }
         }
@@ -1351,7 +1469,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 19, "with nothing read yet");
+        assert_eq!(palette.row_count(), 20, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1381,7 +1499,7 @@ pub(crate) mod tests {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..20 {
+        for _ in 0..21 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1418,7 +1536,11 @@ pub(crate) mod tests {
                 let rows = rows.iter();
                 rows.map(|row| (row.title, row.is_current)).collect()
             }
-            Listed::Panes(_) | Listed::Actions(_) | Listed::Modes | Listed::Answers(_) => {
+            Listed::Panes(_)
+            | Listed::Actions(_)
+            | Listed::Modes
+            | Listed::Answers(_)
+            | Listed::Themes(_) => {
                 panic!("the colours are not listed")
             }
         }
@@ -1487,7 +1609,7 @@ pub(crate) mod tests {
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 19);
+            assert_eq!(palette.row_count(), 20);
         }
     }
 
@@ -1499,7 +1621,7 @@ pub(crate) mod tests {
         ] {
             let mut palette = colouring();
             palette.insert("e");
-            palette.colour_sent(7);
+            palette.choice_sent(7);
             let chosen = palette.chosen();
             palette.insert("n");
             palette.paste("n");
@@ -1513,15 +1635,102 @@ pub(crate) mod tests {
             assert_eq!(palette.shown(), None);
 
             let refused = Err(ApiError::new(code, ""));
-            assert_eq!(palette.colour_answered(8, &refused), None);
-            let stays = Some(Coloured::Stay);
-            assert_eq!(palette.colour_answered(7, &refused), stays);
-            assert_eq!(palette.colour_answered(7, &refused), None, "once");
+            assert_eq!(palette.choice_answered(8, &refused), None);
+            let stays = Some(Answered::Stay);
+            assert_eq!(palette.choice_answered(7, &refused), stays);
+            assert_eq!(palette.choice_answered(7, &refused), None, "once");
             assert_eq!(palette.footer(&palette.listed())[0], words);
             assert!(palette.lists(chosen.expect("a colour")));
             // Until another is sent.
-            palette.colour_sent(9);
+            palette.choice_sent(9);
             assert_eq!(palette.footer(&palette.listed())[0], "Step 2 of 2");
+        }
+    }
+
+    fn theming() -> Palette {
+        let mut palette = opened(&[], 1);
+        palette.list_settings();
+        palette.ask_theme();
+        palette
+    }
+
+    #[test]
+    fn the_settings_are_one_action_with_its_value_and_need_nothing_read() {
+        let mut palette = opened(&[], 1);
+        for before in ["zz", ">split", "?"] {
+            palette.list(Mode::GoTo);
+            palette.insert(before);
+            palette.list_settings();
+            assert_eq!(palette.typed(), ">settings");
+            assert_eq!(titles(&palette), ["Settings: Theme…"]);
+        }
+        let expected = "1 action, \u{21b5} run, \u{232b} on > to go to";
+        assert_eq!(palette.footer(&palette.listed()).join(", "), expected);
+        for (setting, words) in [
+            (ThemeSetting::FollowsMacos, "follows macOS"),
+            (ThemeSetting::Dark, "dark"),
+            (ThemeSetting::Light, "light"),
+        ] {
+            assert_eq!(value_of(Action::SetTheme, setting), words);
+            assert_eq!(value_of(Action::EndSession, setting), "");
+        }
+    }
+
+    #[test]
+    fn the_step_for_a_theme_lists_the_three_and_typing_narrows_them() {
+        let mut palette = theming();
+        let names = |palette: &Palette| match palette.listed() {
+            Listed::Themes(rows) => rows.into_iter().map(ThemeSetting::title).collect(),
+            Listed::Panes(_)
+            | Listed::Actions(_)
+            | Listed::Modes
+            | Listed::Answers(_)
+            | Listed::Colours(_) => Vec::new(),
+        };
+        let footer = |palette: &Palette| palette.footer(&palette.listed()).join(", ");
+        assert_eq!(names(&palette), ["Follows macOS", "Dark", "Light"]);
+        assert_eq!(palette.shown(), Some((SET_THEME.to_owned(), 3)));
+        assert_eq!(palette.next_question(8), None, "it needs no list");
+        for setting in ThemeSetting::ALL {
+            assert_eq!(palette.chosen(), Some(Choice::Theme(setting)));
+            palette.step(true);
+        }
+        palette.insert(" MAC");
+        assert_eq!(names(&palette), ["Follows macOS"]);
+        assert_eq!(footer(&palette), "Step 2 of 2, \u{21b5} set, esc cancel");
+        palette.insert("x ");
+        let (words, hint) = palette.nothing_matches().expect("words");
+        assert_eq!(words, "No theme matches \"MACx\"");
+        assert_eq!(hint, "There are three: follows macOS, dark and light.");
+        assert_eq!(footer(&palette), "Step 2 of 2, esc cancel");
+        assert_eq!(palette.chosen(), None);
+        for _ in 0.." MACx ".len() {
+            palette.backspace();
+        }
+        assert_eq!(names(&palette).len(), 3);
+        palette.backspace();
+        assert_eq!((palette.typed(), palette.row_count()), (">", 20));
+    }
+
+    /// Unlike a colour's, for which there may be no such session.
+    #[test]
+    fn a_server_that_does_not_know_the_setting_is_an_older_one() {
+        for (code, words) in [
+            (ErrorCode::BadRequest, "needs a newer server"),
+            (ErrorCode::NoSuchTarget, "needs a newer server"),
+            (ErrorCode::EngineFailed, "could not set it"),
+        ] {
+            let mut palette = theming();
+            palette.choice_sent(7);
+            palette.list_settings();
+            assert_eq!(palette.shown(), None, "it waits");
+            let refused = Err(ApiError::new(code, ""));
+            let stays = Some(Answered::Stay);
+            assert_eq!(palette.choice_answered(7, &refused), stays);
+            assert_eq!(palette.footer(&palette.listed())[0], words);
+            palette.choice_sent(8);
+            let done = palette.choice_answered(8, &Ok(Value::Null));
+            assert_eq!(done, Some(Answered::Close));
         }
     }
 
@@ -1610,6 +1819,9 @@ pub(crate) mod tests {
             ("cmd-v", Key::Paste),
             ("cmd-p", Key::Clear),
             ("cmd-shift-p", Key::Actions),
+            ("cmd-,", Key::Settings),
+            ("cmd-shift-,", Key::Nothing),
+            (",", Key::Text(",".to_owned())),
             ("ctrl-cmd-p", Key::Nothing),
             (">", Key::Text(">".to_owned())),
             ("/", Key::Text("/".to_owned())),
@@ -1624,7 +1836,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(of(text), expected, "{text}");
         }
-        for text in ["enter", "escape", "cmd-v", "cmd-p", "cmd-shift-p"] {
+        for text in ["enter", "escape", "cmd-v", "cmd-p", "cmd-shift-p", "cmd-,"] {
             assert_eq!(meaning(&key(text), true, false), Key::Nothing, "{text}");
         }
         for text in ["a", "up", "backspace"] {

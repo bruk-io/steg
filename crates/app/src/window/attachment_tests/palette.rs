@@ -18,6 +18,7 @@ use crate::scrolls::Scrolls;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
+use crate::theme_setting::ThemeSetting;
 use crate::tooltip::{Places, Tooltips};
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
@@ -28,6 +29,7 @@ mod fills;
 mod find;
 mod strip;
 mod tabs_scroll;
+mod theme;
 mod tooltip;
 
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
@@ -585,7 +587,8 @@ impl<'a> Shown<'a> {
                 phase,
                 focus_handle,
                 tab_focus: cx.focus_handle(),
-                appearance: steg_ui::foundations::Appearance::Dark,
+                macos: steg_ui::foundations::Appearance::Dark,
+                theme_setting: ThemeSetting::default(),
                 startup_thread: None,
                 startup_shutdown: Arc::new(Mutex::new(Slot::Pending)),
                 _startup_task: Task::ready(()),
@@ -1037,14 +1040,16 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
         ("Session: Previous", "cmd-ctrl-up"),
         ("Session: Next", "cmd-ctrl-down"),
     ];
-    // "Session: End" and "Session: Set colour…" have neither, and ask before they do anything:
-    // `closing.rs` and `colour.rs` here. "Pane: Find…" sends nothing: `find.rs` here.
+    // "Session: End", "Session: Set colour…" and "Settings: Theme…" have neither, and ask before
+    // they do anything: `closing.rs`, `colour.rs` and `theme.rs` here. "Pane: Find…" sends nothing:
+    // `find.rs` here.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
     let titles: Vec<_> = titles
         .filter(|title| {
             let elsewhere = [
                 "Session: End",
                 "Session: Set colour\u{2026}",
+                "Settings: Theme\u{2026}",
                 "Pane: Find\u{2026}",
             ];
             !elsewhere.contains(title)
@@ -1090,12 +1095,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(19));
+    assert_eq!(count(&mut shown), Some(20));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(19));
+    assert_eq!(count(&mut shown), Some(20));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

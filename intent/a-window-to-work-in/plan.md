@@ -49,6 +49,22 @@ kind: plan
 - crates/server/src/runtime/input.rs
 - crates/app/scenarios/terminal-colours-light.toml (new)
 - crates/app/scenarios/terminal-colours-dark.toml (new)
+- crates/app/src/tabs.rs
+- crates/app/src/caption.rs
+- crates/app/src/sessions.rs (new)
+- crates/app/src/empty.rs (new)
+- crates/app/src/lib.rs
+- crates/app/examples/capture_scenario/calls.rs
+- crates/app/scenarios/sessions-at-rest.toml (new)
+- crates/app/scenarios/sessions-short-of-room.toml (new)
+- crates/app/scenarios/session-switch.toml (new)
+- crates/app/scenarios/session-new.toml (new)
+- crates/app/scenarios/session-ended.toml (new)
+- crates/ui/src/molecules/session_chip.rs (new)
+- crates/ui/src/atoms/button.rs (new)
+- crates/ui/src/atoms/key_cap.rs (new)
+- crates/ui/src/atoms/mod.rs
+- crates/ui/gallery/main.rs
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -370,9 +386,75 @@ Tests:
 
 Pictures: `terminal-colours-light.toml` and `terminal-colours-dark.toml`, the same program in each: the sixteen as text and as background, one 24-bit colour, one of the 240 and one changed with OSC 4. `just test`, then `just check`.
 
+### Step 24: What is typed right after switching tabs goes to the new tab
+- delivers: R8
+
+`focus_tab` and `new_tab` (`crates/app/src/window.rs`) change nothing here until the server answers, so keys typed in between go to the old tab. The hold that R30 needs covers this too, for little more, so it is built here first, where it can be used at once.
+
+- **The hold:** `Attachment` gains one optional value: what was asked for, the request's tag, and what was typed since. It keeps keystrokes, pasted text and committed input-method text as they came, not as bytes, because a pane's own modes decide the bytes. `type_key`, `send_typed` and the paste arm of `on_key_down` add to it instead of sending.
+- **While it is there** a pane's keys, caption buttons, dividers, presses and wheel do nothing. A button already held is let go first (`force_release_every_pane`), and a drag ends. The tab keys and the bar still work; a new request starts an empty hold.
+- **It ends** when a re-read begun after the request is committed. If the tab asked for is then shown, everything held is sent in order to its current pane. If another is, it is discarded.
+- **It must always end**, or the keyboard is dead. So it is also discarded when the request is refused, and when `abandon_cycle` stops retrying. Where `watching` is false no re-read follows a tab request, so nothing is held for one.
+- **A re-read that is refused:** `handle_cycle_reply`'s error arm goes to `Idle` by itself today, past `abandon_cycle`, and would leave the hold in place. `NoSuchTarget`, which here means the open session is gone, still marks its panes closed, and now discards the hold. Any other error goes through `abandon_cycle`.
+
+Splitting a pane has the same gap and is left alone: see Risks.
+
+Proof: tests beside the ones for tab switching in `window.rs`, with no reply between asking and typing, for a click, a key and Cmd-T: nothing goes to the old pane and all of it reaches the new one in order, a paste between two keys included; asking for the shown tab sends it there; a refused request, and a re-read refused with another error until the retries stop, each discard it, and the next key reaches the old pane; a re-read refused with `NoSuchTarget` discards it too. `tab-by-key.toml` and `tab-new-by-key.toml` still pass. `just test`.
+
+### Step 25: See every session and switch between them
+- delivers: R29, R30, R31
+
+Needs Step 24's hold.
+
+**Following every session**
+
+- `startup.rs`: `event.watch` asks for `all`, and `Attached` carries the `session.list` it already reads.
+- A cycle asks `session.list` where it asked `session.show`, for the session wanted: the one asked for, else the open one. `Reconciliation` carries that session's id. A cycle that ends with another session wanted lets go what it attached and runs again.
+- `session.created` and `session.closed` start a cycle. An event naming another session does not, nor does a status from a pane not in `Attachment::tabs`; neither repaints. `caption::apply` still keeps those panes' records true, for when their session is opened.
+
+**Switching**
+
+- Asking sets Step 24's hold for a session and starts a cycle, or queues one behind the cycle under way. It does both whatever `watching` says: this cycle is the window's own and waits for no event, so without the hold keys would reach the old session. `switch_tab` takes the session too, and sets `session_id`, the tabs and every target in its one step. No `*.focus` is sent.
+- A switch fails when the session asked for is not in the list, when its `tab.list` is refused with `NoSuchTarget` (it ended in between), or when `abandon_cycle` stops retrying, any other error included. All three take one path: the hold is discarded, the request is forgotten, and a cycle starts for the open session. That cycle is what finds out if the open session ended meanwhile.
+- `handle_cycle_reply`'s error arm therefore looks at which session its cycle was for. Panes are marked closed, and `session_ended` set, only when the **open** session is the one gone: missing from `session.list`, or `NoSuchTarget` to its own `tab.list`. The session asked for ending never touches the old one's live panes.
+- Keys: Cmd-Ctrl-Up for the previous session, Cmd-Ctrl-Down for the next, round at the ends, never repeating. Arrows arrive the same whatever the keyboard layout; Cmd-Option-arrows already move between panes.
+
+**Drawing**
+
+- `sessions.rs` holds what is decided without a window: a session's name (its label, else its position), which is previous and next, and which chips are drawn and at what length.
+- `steg-ui` gains the session chip (`project/Molecules.dc.html`, "Session chip"). The open name is the track's first item, 12px either side at weight 600 (`project/App.dc.html`, `{{openName}}`). `track_room` in `tabs.rs` loses the measured width of the name and the chips.
+- A name is cut with an ellipsis at `tab.width`'s 240px. The design gives no limit, and one long label would fill the bar.
+- The frame's `Theme` is made with `Theme::new` from the open session's colour, one of five `Theme` methods.
+
+**Capture tool:** `"$last_session"` as a call's target, and `expect_shown_session = { sessions, shown }`, which waits as `expect_shown_tab` does.
+
+Proof: unit tests of `sessions.rs` and of the five colours in light and dark; in `window.rs`, R30's tests for a click and a key, two switches in a row, a cycle in flight for the old session, no focus request sent, and events of another session starting nothing. Each way a switch fails has its own: not in the list; `NoSuchTarget` to `tab.list`; another error until the retries stop. In each the old panes are not marked closed, what was held goes nowhere, and the next key reaches the old pane. One more has the open session gone, and its panes are marked closed. R30's test for a click runs with `watching` false as well. Stills from `sessions-at-rest.toml` (one session, then three, then one closed, by calls), `sessions-short-of-room.toml`, and `session-switch.toml` (click a chip, a key at once with no `wait_ms`, back by key). `just check`.
+
+### Step 26: Make a session from the window
+- delivers: R32
+
+Needs Step 25. Cmd-N and a "+" after the last chip (`icon_button`, as for a new tab) send `session.new` with the first `scratch-<n>` no session has, and start a hold. The reply's id is then asked for as in Step 25, keeping what was typed. A refusal discards it. While one is unanswered, another does nothing, so two are never given one name.
+
+`an_unlisted_cmd_key_does_nothing` in `actions.rs` uses Cmd-N as its example and takes another key.
+
+Proof: unit tests of the name chosen, of typing straight after Cmd-N, and of a refusal; `session-new.toml`, by key and by click, with `expect_shown_session` and `stills = false`, since it runs the login shell. The picture of the "+" is `sessions-at-rest.toml`'s.
+
+### Step 27: When the open session ends, the window says so
+- delivers: R33
+
+Needs Step 26.
+
+- A cycle that finds no open session, and none asked for, drops its panes and tabs and keeps its name. With a switch under way the window waits for it: if it succeeds nothing is said, and **if it fails, Step 25's re-read finds the old session gone and this state is shown, never a dead pane**.
+- **The panic:** `handle_pane_attach_reply` takes the font's measurements from a pane already held, and panics when there is none. They move to `Attachment`, measured once at the first attach, and `smallest_pane` reads them there too.
+- With no session open, only Cmd-N, "New session", the "+", the chips and the session keys act. Next goes to the first session, previous to the last. Opening one starts a hold; anything else typed goes nowhere.
+- `empty.rs` draws it: R33's words, by whether any session is left, and the button. `steg-ui` gains the button and the key cap (`project/Atoms.dc.html`, cards 03 and 04). The track is not drawn; the chips and the "+" stay.
+- `session_ended` stays for a lost connection only.
+
+Proof: tests that a typed key and Cmd-T send nothing here; that opening a session from here attaches it, which panics without the move; that a session ending mid-switch gives the new session, or this state when the switch then fails. Stills from `session-ended.toml`: others left, then none left, by calls. "New session" is clicked in `session-new.toml`. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. Steps 11, 17, 18, 19, 20 and 22 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. Steps 11, 17, 18, 19, 20, 22 and 24 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -386,6 +468,10 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **C-sequencing and C-selection (the spec's own concerns; overtaken: Steps 1-9's built parts are on `main`, and selection is now built before Step 11): Steps 1-9 cannot be parallelised, and `a-terminal-to-use-every-day`'s own selection task (not yet built) lands after this whole plan, on top of several panes from the start.** Named here as a heads-up for that task's own plan, not something this one has to solve.
 - **Step 21 can cost a person their configuration, the worst thing in this plan that could happen quietly.** With `ZDOTDIR` pointing at a folder with no `.zshenv`, zsh skips every file of theirs and says nothing. Hence the check before every pane, the fallback to a plain start, and the comparison test. Left over: an `/etc/zshenv` that sets `ZDOTDIR` conditionally from another file it reads.
 - **Step 23 makes a screen's message larger.** A live screen, unlike a page, is not trimmed to `PAGE_REPLY_BUDGET`. The worst case, every cell its own run with every field filled, reaches `MAX_PAYLOAD` at about 22,000 cells, not 26,000. Ordinary screens are far below either. Found while planning and not changed here.
+- **Steps 24 and 25 can leave the keyboard dead**, if a hold is never ended. It is the riskiest thing in the session steps. Every way a request can finish ends it, and each has a test.
+- **Watching every session means more events.** A busy program in a session nobody is looking at must cost this window no re-read and no repaint. Step 25 tests both.
+- **C-sessions** keeps four things out, among them a rename from the command line showing only at the next re-read.
+- **Splitting has Step 24's gap too:** what is typed between Cmd-D and the new pane being drawn goes to the old pane. Found while planning and not changed here; the hold would cover it.
 
 ## Proof
 
@@ -397,6 +483,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R6**: Step 5's unit test of the per-pane fill function and its capture-scenario still.
 - **R7**: Step 6's window-less hit-test unit tests and its capture-scenario still/mouse-report assertion.
 - **R8**: Step 11's test of a click followed at once by a key.
+- **R8, across a tab switch**: Step 24's tests.
 - **R9**: Step 18's unit test and still.
 - **R10**: Step 9's window-less tests, and Step 12's before/after stills using Step 8's own mid-scenario-mutation step.
 - **R11**: Step 8's own fixture, run twice and diffed byte-identical.
@@ -417,3 +504,8 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R26**: Step 23's kernel and app tests, its negative control, and the light and dark stills.
 - **R27**: Step 23's kernel tests for 24-bit colours, the 240, OSC 4 and OSC 104, and the same stills.
 - **R28**: Step 22's parser tests and its light and dark stills.
+- **R29**: Step 25's unit tests of names and widths, and the stills of one, three, after a close, and short of room.
+- **R30**: Step 25's tests with no reply between asking and typing, and `session-switch.toml`.
+- **R31**: Step 25's test of the five colours, and `session-switch.toml`'s stills.
+- **R32**: Step 26's tests and `session-new.toml`.
+- **R33**: Step 27's tests and `session-ended.toml`'s stills.

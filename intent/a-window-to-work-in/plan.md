@@ -44,6 +44,11 @@ kind: plan
 - crates/server/src/lib.rs
 - crates/server/src/runtime/start.rs
 - crates/server/tests/zsh.rs (new)
+- crates/sdk/src/screen.rs
+- crates/kernel/src/terminal.rs
+- crates/server/src/runtime/input.rs
+- crates/app/scenarios/terminal-colours-light.toml (new)
+- crates/app/scenarios/terminal-colours-dark.toml (new)
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -333,9 +338,41 @@ Unit tests in `zsh.rs`: each reason to add nothing, the conditional `/etc/zshenv
 
 Pictures: `typed-command-status.toml`, with a `.zshrc` that sets a prompt and an alias. Stills of the caption running, finished and failed after typed commands, the alias's output in view, and of an unselected tab's ring. `just test -p steg-server`, then `just check`.
 
+### Step 22: The headless capture tool draws a scenario in dark
+- delivers: R28
+
+A scenario may say `appearance = "dark"` or `"light"`; without it, light, as now. GPUI's test platform always answers light (`window_appearance`, `gpui/src/platform/test/platform.rs`), so `AppWindow::new` takes one more parameter, a function that reads the appearance from the window, beside `reduce_motion`. Both places in `window.rs` that read it, at construction and in the change observer, go through it. `main.rs` passes the system's own; the tool passes the scenario's.
+
+Proof: parser tests for dark, light, absent and an unknown word; a still of `caption-shown` in each, the dark one from a local edit that is not committed; `caption-shown` as committed still gives the same still as before. `just test -p steg-app`.
+
+### Step 23: The sixteen terminal colours are the design's, in light and in dark
+- delivers: R26, R27
+
+Needs Step 22, for its pictures. One task: the three crates change together, and no part shows anything alone.
+
+- **sdk:** `CellStyle` gains `fg_ansi`, `bg_ansi` and `underline_ansi`, each `Option<u8>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`. The RGB fields stay as they are, always filled. A number above 15 is treated as absent.
+- **kernel:** `resolved_cell_style` also takes the engine's default palette (`default_color_palette`) and gives a number only for an index below 16 whose current entry equals its default. `screen`, `changes_since` and `page` all go through it. Runs still join only when the whole style is equal, so a number and the same colour by value do not join.
+- **app:** one pure function turns a colour, its number and the theme into what is drawn; `to_text_run` uses it for all three. `run_key` hashes the colours as resolved, the default text colour included, in place of the RGB it was sent.
+- **server:** no behaviour changes. `heavy_style()` (`runtime/input.rs`) fills the three fields.
+
+**`MAX_PAGE_ROWS` stays 128.** The three fields add about 52 bytes to a run that fills every field, so the 322 bytes in its doc become about 374, and a full page of such runs crosses `MAX_PAYLOAD` at about 175 columns, not 203. `PAGE_REPLY_BUDGET` already trims by bytes. The task measures the number again and corrects the doc.
+
+**Limits, stated and not fixed:**
+
+- History the app has already fetched is not fetched again when a program uses OSC 4 or OSC 104. Those rows keep the colours they came with until they are dropped and asked for again. That is so today for OSC 4. The live screen is right at once.
+- Blank cells after a row's last character are not sent (`push_cell` and `finish_row`), so a coloured background there is not drawn. This predates the slice. The scenario puts a character after every coloured blank it wants seen.
+
+Tests:
+
+- **sdk:** a style with no number fields, written out as JSON the way an older server sends it, decodes to no numbers; a style with numbers decodes in a copy of today's `CellStyle` kept in the test, standing for an older app, with the RGB intact; no numbers means no new keys.
+- **kernel:** numbers 0, 7, 8 and 15 for text, background and underline, live and in a page; index 16 and up and a 24-bit colour give RGB only; OSC 4 on a colour already on the screen drops the number and gives the program's colour, and OSC 104 brings the number back.
+- **app:** each of the sixteen, light and dark; inverse; a style with no number draws its RGB; the same run has a different key in light and in dark, and so does one in the default text colour. Negative control, on the pull request: with the key built from the sent RGB again, that test fails.
+
+Pictures: `terminal-colours-light.toml` and `terminal-colours-dark.toml`, the same program in each: the sixteen as text and as background, one 24-bit colour, one of the 240 and one changed with OSC 4. `just test`, then `just check`.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. Steps 11, 17, 18, 19 and 20 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. Steps 11, 17, 18, 19, 20 and 22 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -348,6 +385,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **C-click's two orchestrator-made decisions (the focusing click is swallowed; the wheel follows the pointer) are Bruk's to overturn.** Steps 6 and the wheel half of it are built to those decisions; if either is overturned after this plan is accepted, only that one step's own hit-test outcome needs to change, not the rectangle or attachment machinery around it.
 - **C-sequencing and C-selection (the spec's own concerns; overtaken: Steps 1-9's built parts are on `main`, and selection is now built before Step 11): Steps 1-9 cannot be parallelised, and `a-terminal-to-use-every-day`'s own selection task (not yet built) lands after this whole plan, on top of several panes from the start.** Named here as a heads-up for that task's own plan, not something this one has to solve.
 - **Step 21 can cost a person their configuration, the worst thing in this plan that could happen quietly.** With `ZDOTDIR` pointing at a folder with no `.zshenv`, zsh skips every file of theirs and says nothing. Hence the check before every pane, the fallback to a plain start, and the comparison test. Left over: an `/etc/zshenv` that sets `ZDOTDIR` conditionally from another file it reads.
+- **Step 23 makes a screen's message larger.** A live screen, unlike a page, is not trimmed to `PAGE_REPLY_BUDGET`. The worst case, every cell its own run with every field filled, reaches `MAX_PAYLOAD` at about 22,000 cells, not 26,000. Ordinary screens are far below either. Found while planning and not changed here.
 
 ## Proof
 
@@ -376,3 +414,6 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R23**: Step 19's window-less functional test, with its own negative control.
 - **R24**: Step 21's status-event tests in `crates/server/tests/zsh.rs`, Ctrl-Z included, and the `typed-command-status` stills.
 - **R25**: Step 21's comparison, login-shell and failed-write tests in the same file, its unit tests, and the still showing the prompt, the alias and the status together.
+- **R26**: Step 23's kernel and app tests, its negative control, and the light and dark stills.
+- **R27**: Step 23's kernel tests for 24-bit colours, the 240, OSC 4 and OSC 104, and the same stills.
+- **R28**: Step 22's parser tests and its light and dark stills.

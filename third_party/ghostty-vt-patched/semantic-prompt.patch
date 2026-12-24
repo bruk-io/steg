@@ -1,6 +1,6 @@
 --- ghostty-vt-0.8.0+ghostty.1.4.0-main.83fb956/src/terminal.rs (pristine, from crates.io)
 +++ third_party/ghostty-vt-patched/src/terminal.rs (this repository)
-@@ -1,6 +1,16 @@
+@@ -1,6 +1,17 @@
  //! Types and functions around terminal state management.
  //!
  //! Adapted from libghostty-vt 0.2.2 (MIT OR Apache-2.0).
@@ -9,15 +9,16 @@
 +//! (Apache License 2.0, Section 4(b): "You must cause any modified files
 +//! to carry prominent notices stating that You changed the files" - this
 +//! is that notice). The change wires `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`
-+//! as a new `Event::SemanticPrompt` variant (TASK-1.79, steg); every other
-+//! file in this crate is unmodified. See `../../README.md` (this
-+//! directory's own, not the crate's) for the exact diff, how to
-+//! re-verify it against a pristine copy, and the procedure for dropping
-+//! this patch once upstream carries the same change.
++//! as a new `Event::SemanticPrompt` variant (TASK-1.79, steg).
++//! `screen.rs` is the only other changed file in this crate. See
++//! `../../README.md` (this directory's own, not the crate's) for the
++//! exact diffs, how to re-verify them against a pristine copy, and the
++//! procedure for dropping this patch once upstream carries the same
++//! change.
  
  use std::{
      ffi::c_void,
-@@ -981,6 +991,13 @@
+@@ -981,6 +992,13 @@
              cb_progress_report
          );
          install!(RENDER_HOLD, ffi::TerminalRenderHoldFn, cb_render_hold);
@@ -31,10 +32,12 @@
          Ok(())
      }
  }
-@@ -1045,6 +1062,41 @@
+@@ -1043,6 +1061,41 @@
+     let shared = unsafe { shared_from_userdata(ud) };
+     let pwd = unsafe { string_from_terminal(t, Data::PWD) };
      shared.events.push(Event::PwdChanged(pwd));
- }
- 
++}
++
 +// steg patch (TASK-1.79): wires `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`,
 +// following `cb_pwd_changed`'s own shape above.
 +unsafe extern "C" fn cb_semantic_prompt(
@@ -68,12 +71,10 @@
 +        has_exit_code: event.has_exit_code,
 +        exit_code: event.exit_code,
 +    }));
-+}
-+
+ }
+ 
  unsafe extern "C" fn cb_enquiry(_t: ffi::Terminal, ud: *mut c_void) -> ffi::String {
-     let shared = unsafe { shared_from_userdata(ud) };
-     match &shared.enquiry {
-@@ -1251,8 +1303,45 @@
+@@ -1251,8 +1304,45 @@
      /// Synchronized output (mode 2026) began (`true`) or ended (`false`).
      /// See [`Terminal::set_render_hold`].
      RenderHold(bool),

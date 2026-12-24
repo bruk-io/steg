@@ -4,8 +4,8 @@ Three separate things live here. The first two are for two separate network surf
 `ghostty-vt-sys`'s build otherwise reaches at build time (doc-16 open question; R92;
 decision-3) - both needed for AC #1: the workspace has to build with the network
 unavailable. The third, `ghostty-vt-patched/` (TASK-1.79), is a different kind of
-entry: not a network surface closed, but a small patch to the safe `ghostty-vt` crate
-itself, carried here until upstream wires the same thing.
+entry: not a network surface closed, but two small patches to the safe `ghostty-vt` crate
+itself, carried here until upstream has the same things.
 
 Committed size, measured with `du -sh` on this tree (not the "~54 MB" an earlier draft of this
 file and the task's own notes stated - that number double-counted a stray copy, see `ghostty/`
@@ -127,9 +127,13 @@ built on top of it) does not surface OSC 133's `D` step (a command's exit code) 
 in its public API, even though `ghostty-vt-sys` carries it
 (`GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`) - checked by reading `ghostty-vt`'s own
 `terminal.rs` in full, not by its absence from a search. TASK-1.79 needs it (doc-9 R14),
-so this is a small, one-file patch to that crate, carried here as a vendored `path`
+so this is a small patch to that crate, carried here as a vendored `path`
 dependency (workspace root `Cargo.toml`'s `[patch.crates-io]`) rather than consumed
 straight from crates.io.
+
+Nor can its references step along a row: every cell is found again from the top of the
+scrollback. Finding text in a pane reads whole rows (`a-window-to-work-in` R44), so a
+second small patch adds that. Two files are changed, one by each patch.
 
 **Provenance**, read from the primary sources, not assumed:
 - Crate: `ghostty-vt`, version `0.8.0+ghostty.1.4.0-main.83fb956`, licence Apache-2.0
@@ -175,9 +179,10 @@ straight from crates.io.
   `ghostty-vt-zig-deps/` sections for no benefit to the one gap this patch closes, so
   this stays on 0.8.0. A later upgrade is a separate, unrelated piece of work.
 
-**The patch**, `semantic-prompt.patch` (unified diff, `src/terminal.rs` only - the
-crate's one other file-level difference, `Cargo.toml`, is confirmed byte-identical to
-the registry's own normalized copy): wires
+`Cargo.toml` is byte-identical to the registry's own normalized copy; the two files below
+are the only ones changed.
+
+**The first patch**, `semantic-prompt.patch` (unified diff, `src/terminal.rs` only): wires
 `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT` as a new `Event::SemanticPrompt` variant,
 following the crate's own existing per-callback pattern (`cb_pwd_changed`) to the
 letter - one more `install!(...)` line, one more `unsafe extern "C" fn`, reading three
@@ -186,39 +191,72 @@ pushing an owned event. `command`/`error` (the C struct's other two, string-type
 fields) are left out entirely: nothing in steg reads them, and leaving them out means
 this patch never has to reason about their FFI string ownership at all.
 
-Adds no unsafe code to any of steg's own crates: `ghostty-vt` is a dependency, not a
+**The second patch**, `row-ref.patch` (unified diff, `src/screen.rs` only): adds
+`RowRef`. `RowRef::new` makes one `grid_ref` for a row and keeps the terminal's width and
+borrow; `at_column` gives the `GridRef` of a column of it, changing only `x`, and
+`Error::InvalidValue` for a column at or past the width.
+
+That check is the safety. The engine's reference is a page, an `x` and a `y`
+(`CGridRef`, `ghostty/src/terminal/c/grid_ref.zig`) and holds no width; the engine only
+asserts the column (`getRowAndCell`, `page.zig`), which a release build leaves out. The
+terminal's width alone is not enough: a reflow that failed part way can leave a page
+narrower than the terminal (`PageList.pin`, `PageList.zig`). So the one lookup is of the
+row's last column, which `pin` refuses on such a page, and every column below the width is
+then inside it. A new engine version must be checked against all three before this patch is
+carried over to it.
+
+The patch has no `unsafe` of its own, but it is what the crate's `unsafe` reads rely on.
+
+The rest is about both patches. They add no unsafe code to any of steg's own crates: `ghostty-vt` is a dependency, not a
 workspace member (`Cargo.toml`'s `[workspace] members` list does not name it), so none
 of this repository's own lints - `undocumented_unsafe_blocks`,
 `crates/kernel/clippy.toml`'s I/O bans, `crates/kernel/src/lib.rs`'s
 `#![forbid(unsafe_code)]` - apply to it, the same as they don't today for the unpatched
-crate, which already does plenty of unsafe FFI work throughout this exact file. The
-patch's own four lines of `unsafe` (`shared_from_userdata(ud)`, already used by every
+crate, which already does plenty of unsafe FFI work throughout these files. The
+first patch's own four lines of `unsafe` (`shared_from_userdata(ud)`, already used by every
 other callback in the file; `&*event`, the same shape `cb_clipboard_write`'s `&*write`
 already uses) carry a `// SAFETY:` comment following that crate's own convention.
 
-**The changed-file notice** (Apache License 2.0, section 4: "You must cause any
-modified files to carry prominent notices stating that You changed the files") is at
-the top of `ghostty-vt-patched/src/terminal.rs` itself, naming what changed and
-pointing back here.
+**The changed-file notices** (Apache License 2.0, section 4: "You must cause any
+modified files to carry prominent notices stating that You changed the files") are at
+the top of `ghostty-vt-patched/src/terminal.rs` and `ghostty-vt-patched/src/screen.rs`
+themselves, each naming what changed in it and pointing back here.
 
-**Re-verifying the patch is exactly what it claims, mechanically, not by reading it**:
+**Re-verifying the patches are exactly what they claim, mechanically, not by reading them**,
+from the repository's root. Cargo never downloads a crate that is replaced by a path, so a
+machine that has only built steg has no pristine copy in its registry; step 1 gets one.
 ```sh
-# 1. A fresh pristine copy differs from the vendored one only by the
-#    registry-only files (expected, never vendored) and src/terminal.rs:
-diff -rq ~/.cargo/registry/src/*/ghostty-vt-0.8.0+ghostty.1.4.0-main.83fb956 \
-         third_party/ghostty-vt-patched
+# 1. The pristine crate as crates.io serves it. The checksum is the one in
+#    crates.io's own index (https://index.crates.io/gh/os/ghostty-vt):
+name=ghostty-vt-0.8.0+ghostty.1.4.0-main.83fb956
+pristine=$(mktemp -d)
+curl -sSfL -o "$pristine/$name.crate" "https://static.crates.io/crates/ghostty-vt/$name.crate"
+echo "a293a2cc510ce39728e04c35e0dd7797bacb60944fa26c2d3d5f7297529c50a4  $pristine/$name.crate" | shasum -a 256 -c
+tar xzf "$pristine/$name.crate" -C "$pristine"
 
-# 2. Applying the committed patch to a fresh pristine copy reproduces the
-#    vendored file byte for byte:
-cp ~/.cargo/registry/src/*/ghostty-vt-0.8.0+ghostty.1.4.0-main.83fb956/src/terminal.rs /tmp/reverify.rs
-patch -p0 /tmp/reverify.rs < third_party/ghostty-vt-patched/semantic-prompt.patch
-diff -u /tmp/reverify.rs third_party/ghostty-vt-patched/src/terminal.rs  # empty output
+# 2. It differs from the vendored copy only by the registry-only files
+#    (never vendored), the two patch files, and the two changed files,
+#    src/screen.rs and src/terminal.rs:
+diff -rq "$pristine/$name" third_party/ghostty-vt-patched
+
+# 3. Each committed patch, applied to its pristine file, gives the vendored
+#    file byte for byte. Both diffs are empty:
+patch "$pristine/$name/src/terminal.rs" < third_party/ghostty-vt-patched/semantic-prompt.patch
+diff -u "$pristine/$name/src/terminal.rs" third_party/ghostty-vt-patched/src/terminal.rs
+patch "$pristine/$name/src/screen.rs" < third_party/ghostty-vt-patched/row-ref.patch
+diff -u "$pristine/$name/src/screen.rs" third_party/ghostty-vt-patched/src/screen.rs
 ```
-Both ran clean while building this task.
 
-**Dropping this patch, once upstream wires the same callback**: bump `crates/kernel/
-Cargo.toml`'s `ghostty-vt` pin past whatever version does; delete this directory and
-the workspace root `Cargo.toml`'s `[patch.crates-io]` entry; update
+**Dropping the patches, once upstream has the same things**: this directory and the
+workspace root `Cargo.toml`'s `[patch.crates-io]` entry go only when neither patch is
+needed; bump `crates/kernel/Cargo.toml`'s `ghostty-vt` pin then. While one is still needed,
+delete only the other's `.patch` file, restore its source file from the pristine crate, and
+correct the notice in the file that stays changed.
+
+`row-ref.patch` can go once upstream has a reference that steps along a row with the column
+checked, or a row's cells in one call. `crates/kernel/src/find.rs` is its only user.
+
+For `semantic-prompt.patch`, once upstream wires the same callback, update
 `crates/kernel/src/terminal.rs`'s `command_mark_from` to read the real
 `ghostty_vt::terminal::Event`'s new variant (its exact shape is not guaranteed to match
 this patch's `SemanticPromptEvent`/`SemanticPromptKind` - that function is the one

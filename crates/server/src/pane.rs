@@ -57,7 +57,8 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
 use steg_sdk::{
-    EndReason, Frame, MAX_PAYLOAD, Page, PaneId, RowId, Screen, ScreenUpdate, Size, encode_frame,
+    EndReason, FindPosition, Found, Frame, MAX_PAYLOAD, Page, PaneId, RowId, Screen, ScreenUpdate,
+    Size, encode_frame,
 };
 
 use crate::error::Error;
@@ -115,6 +116,11 @@ pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// (`crates/server/src/runtime/input.rs`) is the caller, in a different
 /// module.
 pub(crate) const PAGE_TIMEOUT: Duration = CAPTURE_TIMEOUT;
+
+/// How long [`FindSender::find`] waits for the pane's worker thread. One part takes
+/// milliseconds; the rest is for a worker busy with something ahead of it, as with
+/// [`CAPTURE_TIMEOUT`].
+pub(crate) const FIND_TIMEOUT: Duration = CAPTURE_TIMEOUT;
 
 /// How often [`spawn_relay`] polls `portable_pty::Child::try_wait` while
 /// waiting to reap a run that the pty's own end-of-file has not yet
@@ -525,6 +531,17 @@ enum PaneCommand {
         /// Where the page (or an engine failure) is sent back.
         reply: Sender<Result<Page, Error>>,
     },
+    /// Searches one part of the terminal for a text and answers through this channel
+    /// (`pane.find`). Read-only and answered whether or not a program runs, as
+    /// [`PaneCommand::Page`] is.
+    Find {
+        /// What to find.
+        text: String,
+        /// Where to search before, or from the newest row.
+        before: Option<FindPosition>,
+        /// Where what was found (or an engine failure) is sent back.
+        reply: Sender<Result<Found, Error>>,
+    },
     /// Resume with a freshly spawned program (a restart): the pieces
     /// [`SpawnedProgram`] splits apart, already spawned on the caller's
     /// thread by [`PaneHandle::restart`] - which also starts the new run
@@ -784,6 +801,12 @@ impl PaneHandle {
     /// on the server.
     pub(crate) fn page_sender(&self) -> PageSender {
         PageSender(self.commands.clone())
+    }
+
+    /// A handle onto just this pane's command channel, for `pane.find`, cloned under
+    /// `Runtime`'s lock and used without it, as [`PaneHandle::page_sender`]'s is.
+    pub(crate) fn find_sender(&self) -> FindSender {
+        FindSender(self.commands.clone())
     }
 
     /// Hands an already-registered attachment the `Outbound` it sends
@@ -1106,6 +1129,40 @@ impl PageSender {
     }
 }
 
+/// A handle onto one pane's command channel, for `pane.find`
+/// ([`PaneHandle::find_sender`]).
+#[derive(Clone)]
+pub(crate) struct FindSender(Sender<PaneCommand>);
+
+impl FindSender {
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneGone`] if the pane's worker thread is no
+    /// longer there, [`Error::Timeout`] if it did not answer within
+    /// `timeout`, or whatever the terminal itself failed with.
+    pub(crate) fn find(
+        &self,
+        text: String,
+        before: Option<FindPosition>,
+        timeout: Duration,
+    ) -> Result<Found, Error> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.0
+            .send(PaneCommand::Find {
+                text,
+                before,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::PaneGone)?;
+        reply_rx
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => Error::Timeout,
+                RecvTimeoutError::Disconnected => Error::PaneGone,
+            })?
+    }
+}
+
 /// Renders a pane's terminal to plain text (TASK-1.139, `pane.capture`): the current screen
 /// alone, or - with `scrollback` - everything the terminal is keeping ([`Terminal::text`]),
 /// in one read, so there is no seam between scrollback and screen to get wrong.
@@ -1342,6 +1399,13 @@ fn worker_loop(
                 reply,
             } => {
                 let _ = reply.send(terminal.page(first, max_rows).map_err(Error::from));
+            }
+            PaneCommand::Find {
+                text,
+                before,
+                reply,
+            } => {
+                let _ = reply.send(terminal.find(&text, before).map_err(Error::from));
             }
             PaneCommand::Resume {
                 writer,

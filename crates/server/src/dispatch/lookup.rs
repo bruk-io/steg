@@ -367,6 +367,7 @@ pub(crate) const DEFAULTABLE_METHODS: &[(&str, bool)] = &[
     ("pane.send", false),
     ("pane.capture", true),
     ("pane.page", true),
+    ("pane.find", true),
     ("event.watch", true),
     ("pane.wait", true),
     ("pane.attach", true),

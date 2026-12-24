@@ -62,13 +62,14 @@ use ghostty_vt::style::{
 use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, PointSpace};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
-    BlinkRequest, CellStyle, Cursor, CursorShape, MouseFormat, MouseMode, MouseTracking, Page, Rgb,
-    Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    BlinkRequest, CellStyle, Cursor, CursorShape, FindPosition, Found, MouseFormat, MouseMode,
+    MouseTracking, Page, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
 };
 
 use crate::byte_scan::find_byte;
 use crate::cursor_blink_request::CursorBlinkRequest;
 use crate::error::Error;
+use crate::find;
 
 /// A terminal: ghostty's VT engine, plus the facts the kernel reports that
 /// the engine does not hold across calls (`cwd`, `title`).
@@ -1214,6 +1215,37 @@ impl Terminal {
         Ok(Page { rows })
     }
 
+    /// Searches one part of the terminal for `text`, scrollback and the active area alike,
+    /// from just before `before` towards older rows, or from the newest row without one.
+    ///
+    /// Case is ignored. Every place the text begins counts, overlapping or not, and belongs
+    /// to the part it begins in, so asking again from each answer's `next` finds each match
+    /// once. How much one part reads does not depend on how much is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report its size or which screen is
+    /// active, or could not read a cell.
+    pub fn find(&self, text: &str, before: Option<FindPosition>) -> Result<Found, Error> {
+        if self.alternate_screen()? {
+            return Ok(Found::AlternateScreen);
+        }
+        if text.is_empty() {
+            return Ok(Found::Matches {
+                matches: Vec::new(),
+                next: None,
+            });
+        }
+        let part = find::find_part(
+            &self.engine,
+            self.oldest_row(),
+            text,
+            before,
+            find::PART_CELLS,
+        )?;
+        Ok(part.found)
+    }
+
     /// Builds one row's attribute runs for [`Terminal::page`], cell by
     /// cell through the engine's point-lookup API rather than the
     /// render-state path [`Terminal::screen`] uses (that path only ever
@@ -1889,7 +1921,7 @@ fn ansi_number(color: StyleColor, palettes: &Palettes) -> Option<u8> {
 /// ([`Terminal::build_page_row`]), growing the buffer once if the first,
 /// fixed-size try is too small - the same grow-and-retry shape
 /// [`Terminal::link_at`] already uses for a hyperlink's address.
-fn graphemes_at(grid_ref: &ghostty_vt::screen::GridRef<'_>) -> Result<String, Error> {
+pub(crate) fn graphemes_at(grid_ref: &ghostty_vt::screen::GridRef<'_>) -> Result<String, Error> {
     let mut buf = [' '; 8];
     match grid_ref.graphemes(&mut buf) {
         Ok(n) => Ok(buf[..n].iter().collect()),

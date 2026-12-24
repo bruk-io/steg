@@ -21,6 +21,7 @@ mod client;
 mod colour;
 mod cursor_blink_request;
 mod error;
+mod find;
 mod ids;
 mod label;
 mod moment;

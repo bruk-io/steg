@@ -33,11 +33,11 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d01b134c
 # and `crates/app` reference this through `serde_json.workspace = true`.
 serde_json = { version = "1", features = ["preserve_order"] }
 
-# TASK-1.79: carries a small patch to the safe `ghostty-vt` crate (wiring
-# `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`, which the unpatched 0.8.0 does
-# not surface) until upstream does the same. `third_party/ghostty-vt-
-# patched/` holds the exact patch, how to re-verify it against a pristine
-# copy, and the procedure for dropping this entry. The patched crate's own
+# TASK-1.79: carries two small patches to the safe `ghostty-vt` crate
+# (wiring `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`, which the unpatched 0.8.0
+# does not surface, and `RowRef`, which steps along a row) until upstream
+# does the same. `third_party/README.md` has the patches, how to re-verify
+# them against a pristine copy, and the procedure for dropping this entry. The patched crate's own
 # `Cargo.toml` keeps the same name and version as the one it replaces
 # (crates/kernel/Cargo.toml pins the exact version this patches), so
 # nothing else in the workspace - `boundaries.toml`, `deny.toml` - needs a

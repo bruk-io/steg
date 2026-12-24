@@ -29,6 +29,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
+use crate::atoms::fill;
 use crate::atoms::status::{self, Motion, Status};
 use crate::foundations::{self, Theme};
 
@@ -124,8 +125,9 @@ pub fn render(
     } else {
         div().w(SLOT).h(SLOT).into_any_element()
     };
+    let id = id.into();
     let tab = div()
-        .id(id.into())
+        .id(id.clone())
         .track_focus(&focus_handle)
         .cursor_pointer()
         .on_click(on_click)
@@ -137,7 +139,6 @@ pub fn render(
         .pl(PADDING_START)
         .pr(PADDING_END)
         .rounded(foundations::RADIUS_INNER)
-        .bg(background)
         .text_color(text_colour)
         .font_weight(gpui::FontWeight(weight))
         // The real, live keyboard-focus ring: a border drawn on the tab's own box, no
@@ -160,6 +161,7 @@ pub fn render(
                 .child(title),
         )
         .child(slot);
+    let tab = fill::fading(id, tab, background);
     // The still picture's own keyboard-focus ring (`foundations::FOCUS_RING`): a padded,
     // bordered wrapper outside the tab's own box, matching the artifact's own "keyboard
     // focus" story exactly (padding `focus_ring.offset`, a `focus_ring.width`-wide border

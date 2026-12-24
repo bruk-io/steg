@@ -13,7 +13,7 @@ mod generated;
 
 pub use generated::*;
 
-use gpui::{Global, Hsla};
+use gpui::{Global, Hsla, Rgba};
 
 /// Which of the design's two forms a light/dark-paired value takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +129,27 @@ pub fn hex_of(colour: Hsla) -> String {
     format!("#{:02x}{:02x}{:02x}", to_byte(r1), to_byte(g1), to_byte(b1))
 }
 
+/// The colour `part` of the way from one to the other. Each is weighed by its alpha, as CSS does,
+/// so that a fill coming from nothing is its own colour all the way and not a darker one.
+pub(crate) fn mix(from: Hsla, to: Hsla, part: f32) -> Hsla {
+    let (from, to) = (Rgba::from(from), Rgba::from(to));
+    let between = |from: f32, to: f32| from + (to - from) * part;
+    let a = between(from.a, to.a);
+    let channel = |one: f32, other: f32| {
+        if a > 0.0 {
+            between(one * from.a, other * to.a) / a
+        } else {
+            0.0
+        }
+    };
+    Hsla::from(Rgba {
+        r: channel(from.r, to.r),
+        g: channel(from.g, to.g),
+        b: channel(from.b, to.b),
+        a,
+    })
+}
+
 /// `cx.theme()` - the one spelling a component uses to reach the theme in force (R123),
 /// never `cx.global::<Theme>()` directly (both work; this is the crate's own
 /// convention, documented once here rather than repeated at every call site).
@@ -200,6 +221,15 @@ mod tests {
         assert_eq!(light.session(), light.ramp_1_violet());
         assert_eq!(dark.appearance(), Appearance::Dark);
         assert_eq!(light.appearance(), Appearance::Light);
+    }
+
+    #[test]
+    fn a_fill_from_nothing_keeps_its_own_colour_and_only_grows_stronger() {
+        let theme = Theme::with_default_session(Appearance::Dark);
+        let to = theme.surface_raised();
+        let half = mix(theme.transparent(), to, 0.5);
+        assert!((half.a - to.a / 2.0).abs() < 0.001);
+        assert!((half.l - to.l).abs() < 0.001, "{half:?} of {to:?}");
     }
 
     #[test]

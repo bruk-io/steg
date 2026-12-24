@@ -5,8 +5,9 @@
 //! The state is given, not tracked here, for the reason [`crate::molecules::tab`] gives. The
 //! card's keyboard focus is not drawn, since nothing needs it yet.
 
-use gpui::{IntoElement, Pixels, div, prelude::*, px, relative};
+use gpui::{ElementId, IntoElement, Pixels, div, prelude::*, px, relative};
 
+use crate::atoms::fill;
 use crate::foundations::Theme;
 
 /// The pill's thickness and length (`.lv-pill{width:4px;height:28px;border-radius:999px}`).
@@ -30,7 +31,12 @@ pub enum State {
 }
 
 /// Draws the pill in the middle of whatever space it is given.
-pub fn render(direction: Direction, state: State, theme: &Theme) -> impl IntoElement {
+pub fn render(
+    id: impl Into<ElementId>,
+    direction: Direction,
+    state: State,
+    theme: &Theme,
+) -> impl IntoElement {
     let colour = match state {
         State::AtRest => theme.transparent(),
         State::UnderPointer => theme.outline(),
@@ -46,12 +52,9 @@ pub fn render(direction: Direction, state: State, theme: &Theme) -> impl IntoEle
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .flex_none()
-                .w(width)
-                .h(height)
-                .rounded_full()
-                .bg(colour),
-        )
+        .child(fill::fading(
+            id,
+            div().flex_none().w(width).h(height).rounded_full(),
+            colour,
+        ))
 }

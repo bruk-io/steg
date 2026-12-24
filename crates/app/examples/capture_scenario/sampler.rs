@@ -122,6 +122,15 @@ fn tick(drawing: &mut Drawing<'_>, interval: Duration, frames: &mut Vec<RgbaImag
     drawing.clock.advance(interval);
     drawing.cx.advance_clock(interval);
     drawing.cx.run_until_parked();
+    // An unshown window is never told that the display wants a frame, which is what a fading
+    // fill (`steg_ui::atoms::fill`) waits for.
+    drawing
+        .cx
+        .update_window(drawing.window, |_, window, cx| {
+            window.simulate_next_frame(cx);
+        })
+        .expect("the headless window is still open");
+    drawing.cx.run_until_parked();
     let frame = drawing
         .cx
         .capture_screenshot(drawing.window)

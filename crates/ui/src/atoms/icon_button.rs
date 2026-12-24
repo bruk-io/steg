@@ -8,6 +8,7 @@
 
 use gpui::{App, ClickEvent, ElementId, IntoElement, Pixels, Window, div, prelude::*};
 
+use crate::atoms::fill;
 use crate::atoms::icon::{self, IconKind};
 use crate::foundations::{self, Theme};
 
@@ -64,8 +65,9 @@ pub fn render(
         State::Pressed => (theme.fill_quiet(), theme.text()),
         State::CannotBeUsed => (theme.transparent(), theme.text_muted()),
     };
-    div()
-        .id(id.into())
+    let id = id.into();
+    let button = div()
+        .id(id.clone())
         .when(state != State::CannotBeUsed, |button| {
             button.cursor_pointer().on_click(on_click)
         })
@@ -75,6 +77,6 @@ pub fn render(
         .items_center()
         .justify_center()
         .rounded(foundations::RADIUS_INNER)
-        .bg(background)
-        .child(icon::render(kind, icon_size(kind), colour))
+        .child(icon::render(kind, icon_size(kind), colour));
+    fill::fading(id, button, background)
 }

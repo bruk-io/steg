@@ -936,8 +936,8 @@ fn gallery_palette_row(
     palette_row::render(id, title, kind, state, theme, |_, _, _| {})
 }
 
-/// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, and
-/// with nothing that matches.
+/// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, with
+/// nothing that matches, and asking (`project/States.dc.html`, card 05).
 fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let input = |typed| palette_input::render(typed, "Go to a session, tab or pane", theme);
     let failed = Some(Status::Error { progress: 100.0 });
@@ -974,17 +974,39 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let hint = Some("Type > to run an action instead.".into());
     let nothing =
         vec![empty_result::render("Nothing matches \"zz\"", hint, theme).into_any_element()];
+    let answer = |title: &'static str, is_safe, consequence: &'static str, state| {
+        let kind = palette_row::Kind::Answer {
+            is_safe,
+            consequence: consequence.into(),
+        };
+        palette_row::render(title, title, kind, state, theme, |_, _, _| {}).into_any_element()
+    };
+    let answers = vec![
+        answer("Keep it running", true, "", palette_row::State::Selected),
+        answer(
+            "Close anyway",
+            false,
+            "ends cargo test",
+            palette_row::State::AtRest,
+        ),
+    ];
+    let still_running = ["cargo test is still running", "\u{21b5} keep", "esc keep"].as_slice();
     let go_to = ["\u{21b5} go to", "> actions"].as_slice();
     let run = ["2 actions", "\u{21b5} run", "\u{232b} on > to go to"].as_slice();
     let window = size(px(560.0), px(420.0));
     let drawn = [
-        ("", rows, go_to),
-        (">tab", actions, run),
-        ("zz", nothing, go_to),
+        (input(""), rows, go_to),
+        (input(">tab"), actions, run),
+        (input("zz"), nothing, go_to),
+        (
+            palette_input::render_step("Close tab: tests", theme),
+            answers,
+            still_running,
+        ),
     ];
-    let drawn = drawn.map(|(typed, list, footer)| {
+    let drawn = drawn.map(|(input, list, footer)| {
         let drawn = palette::render(
-            input(typed),
+            input,
             list,
             &gpui::ScrollHandle::new(),
             footer.iter().copied().map(Into::into),

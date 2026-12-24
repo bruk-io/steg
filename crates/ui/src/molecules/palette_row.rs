@@ -2,8 +2,8 @@
 //! place starts with an icon and an action with its title, so that no row is out of line with the
 //! others of its list.
 //!
-//! The state is given, for the reason [`crate::molecules::tab`] gives. The card's choice, and its
-//! action from a plugin, are not drawn, since nothing needs them yet.
+//! The state is given, for the reason [`crate::molecules::tab`] gives. The card's
+//! action from a plugin, and the swatch of its choice, are not drawn, since nothing needs them yet.
 
 use gpui::{App, ClickEvent, ElementId, FontWeight, SharedString, Window};
 use gpui::{div, prelude::*, px};
@@ -32,6 +32,12 @@ pub enum Kind {
     },
     /// Its shortcut, if it has one, is in a cap at the far end.
     Action { keys: Option<SharedString> },
+    /// An answer to a question. What it does is at the far end. Only the safe one is in the weight
+    /// of a place, selected or not (`project/App.dc.html`, `app.pal.step === 'close'`).
+    Answer {
+        is_safe: bool,
+        consequence: SharedString,
+    },
 }
 
 /// Draws a row called `title`.
@@ -67,6 +73,17 @@ pub fn render(
         Kind::Action { keys } => {
             let nothing = SharedString::default();
             (None, weights.weight, nothing.clone(), keys, nothing)
+        }
+        Kind::Answer {
+            is_safe,
+            consequence,
+        } => {
+            let weight = if is_safe {
+                weights.weight_selected
+            } else {
+                weights.weight
+            };
+            (None, weight, SharedString::default(), None, consequence)
         }
     };
     div()

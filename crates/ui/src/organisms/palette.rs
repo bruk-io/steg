@@ -54,7 +54,9 @@ pub fn render(
     let footer = footer.into_iter().enumerate();
     let footer = footer.map(|(place, part)| {
         div()
-            .when(place == 0, |part| part.flex_grow(1.0))
+            // A sentence too long for one line goes on to the next, and the hints stay whole.
+            .when(place == 0, |part| part.flex_1().min_w(px(0.0)))
+            .when(place > 0, |part| part.flex_none().whitespace_nowrap())
             .child(part)
     });
     let footer = div()

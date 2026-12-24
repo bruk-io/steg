@@ -1,7 +1,6 @@
 //! Palette input: "Where the palette is typed into" (`project/Molecules.dc.html`, card 06). It
 //! draws what has been typed and takes no input itself: the caller has the keyboard. The caret is
-//! always at the end, and does not blink. The card's chip for a follow-up step is not drawn, since
-//! nothing needs it yet.
+//! always at the end, and does not blink. In a follow-up step it says, in a chip, what is asked about.
 
 use gpui::{Pixels, SharedString, div, prelude::*, px};
 
@@ -26,14 +25,7 @@ pub fn render(
     theme: &Theme,
 ) -> gpui::Div {
     let typed: SharedString = typed.into();
-    let (icon_size, gap) = ICON;
-    let (around, below) = PADDING;
-    let caret = div()
-        .flex_none()
-        .w(CARET.0)
-        .h(CARET.1)
-        .ml(px(1.0))
-        .bg(theme.session());
+    let caret = caret(theme);
     let text = if typed.is_empty() {
         let placeholder = div()
             .ml(px(4.0))
@@ -50,6 +42,38 @@ pub fn render(
             .child(typed);
         div().child(typed).child(caret)
     };
+    around(None, text, theme)
+}
+
+/// Draws the input of a follow-up step, which asks about `step`. Nothing is typed in it.
+pub fn render_step(step: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+    // The card's "follow-up step": `padding: 3px 10px; white-space: nowrap`.
+    let chip = div()
+        .min_w(px(0.0))
+        .truncate()
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(foundations::RADIUS_INNER)
+        .bg(theme.fill_quiet())
+        .text_size(foundations::UI_BODY.size)
+        .text_color(theme.text_secondary())
+        .child(step.into());
+    around(Some(chip), div().child(caret(theme)), theme)
+}
+
+fn caret(theme: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .w(CARET.0)
+        .h(CARET.1)
+        .ml(px(1.0))
+        .bg(theme.session())
+}
+
+/// The icon, `chip` and `text`, and the key that closes the palette.
+fn around(chip: Option<gpui::Div>, text: gpui::Div, theme: &Theme) -> gpui::Div {
+    let (icon_size, gap) = ICON;
+    let (around, below) = PADDING;
     div()
         .flex_none()
         .flex()
@@ -63,6 +87,7 @@ pub fn render(
             icon_size,
             theme.text_muted(),
         ))
+        .children(chip)
         .child(
             text.flex_1()
                 .min_w(px(0.0))

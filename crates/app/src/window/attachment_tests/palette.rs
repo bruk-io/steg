@@ -18,6 +18,8 @@ use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
+mod closing;
+
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
 /// (panes 3 and 4).
 fn window() -> (Phase, FakeServer) {

@@ -3,7 +3,7 @@
 #
 # A pane opened by key runs the real login shell, so no picture is written.
 #
-# Pane 1 runs a program, which a plain close must refuse.
+# Pane 1 runs a program, which a close must ask about.
 stills = false
 program = ["sh", "-c", "printf PANE-1; exec sleep 1000"]
 
@@ -23,11 +23,17 @@ expect_tab = { panes = 3, current = 2 }
 key = "cmd-alt-left"
 expect_tab = { panes = 3, current = 1 }
 
-# Refused: a program is running in pane 1. The unchanged tab matches at once, so it is the next
-# step that proves it: the server answers this key first, and still has three panes after.
+# Asked about, and kept: a program is running in pane 1.
 [[step]]
 key = "cmd-w"
-expect_tab = { panes = 3, current = 1 }
+expect_palette = { typed = "Close pane: sh -c printf PANE-1; exec sleep 1000", rows = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "escape"
+expect_palette = false
 
 [[step]]
 key = "cmd-alt-right"

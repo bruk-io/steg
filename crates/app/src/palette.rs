@@ -9,8 +9,14 @@
 //! The list of panes is what the server said since the palette was opened, and does not follow later
 //! changes. `window.rs` sends the calls [`Palette::next_question`] asks for, and is where
 //! everything typed is kept from a pane while one is open.
+//!
+//! It is also where the window asks before it closes something that is running ([`Palette::ask`],
+//! `States.dc.html`, card 05). Its two answers then take the place of the list, and nothing can be
+//! typed. The words are `closing.rs`'s.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClickEvent, IntoElement, Keystroke, Modifiers, Pixels, ScrollHandle, Size, Window,
@@ -25,6 +31,7 @@ use steg_ui::organisms;
 
 use crate::actions::{Action, TABLE};
 use crate::client::CallTag;
+use crate::closing::{Closing, Running, Target};
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::{caption, sessions, tabs};
 
@@ -179,12 +186,38 @@ pub(crate) enum Choice {
     Pane(PaneId),
     /// Do it.
     Action(Action),
+    /// Answer what is asked.
+    Answer(Answer),
+}
+
+/// An answer to whether to close something that is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Keep,
+    CloseAnyway,
+}
+
+/// How long a question must have been drawn before anything answers it. What was pressed before
+/// that was not pressed in answer to it: macOS may still have it queued behind the drawing, and
+/// says nothing here of when it was pressed. It is shorter than anyone takes to read and react.
+const UNREAD: Duration = Duration::from_millis(200);
+
+/// Whether to close something that is running.
+struct Asking {
+    closing: Closing,
+    running: Running,
+    /// When it was first drawn.
+    drawn: Cell<Option<Instant>>,
+    /// Whether the last press of the pointer was made in answer to it.
+    is_pressed: bool,
 }
 
 /// What is in the list, by what is typed first.
 enum Listed {
     Panes(Listing),
     Actions(Vec<ActionRow>),
+    /// The answers to a question, which nothing typed narrows.
+    Answers([Answer; 2]),
 }
 
 /// One action in the list.
@@ -200,6 +233,7 @@ impl Listed {
         match self {
             Self::Panes(listing) => listing.rows().map(|row| Choice::Pane(row.pane)).collect(),
             Self::Actions(rows) => rows.iter().map(|row| Choice::Action(row.action)).collect(),
+            Self::Answers(answers) => answers.map(Choice::Answer).to_vec(),
         }
     }
 
@@ -212,7 +246,7 @@ impl Listed {
                 let needs_you = listing.needs_you.len();
                 place + 1 + usize::from(needs_you > 0 && place >= needs_you)
             }
-            Self::Actions(_) => place,
+            Self::Actions(_) | Self::Answers(_) => place,
         }
     }
 }
@@ -240,6 +274,8 @@ pub(crate) struct Palette {
     /// What is still to be asked, and what has been and is not answered.
     questions: VecDeque<Question>,
     asked: HashMap<CallTag, Question>,
+    /// What is asked in place of the list, if anything is.
+    asking: Option<Asking>,
     scroll: ScrollHandle,
 }
 
@@ -263,13 +299,73 @@ impl Palette {
             home,
             read: Vec::new(),
             asked: HashMap::new(),
+            asking: None,
             scroll: ScrollHandle::new(),
         }
     }
 
-    /// The next thing to ask the server, unless `limit` are already unanswered.
+    /// Asks whether to close what `closing` names, in which `running` is running. It is asked
+    /// until the palette lists something instead.
+    pub(crate) fn ask(&mut self, closing: Closing, running: Running) {
+        self.asking = Some(Asking {
+            closing,
+            running,
+            drawn: Cell::new(None),
+            is_pressed: false,
+        });
+        self.selected = None;
+    }
+
+    /// What it is asked whether to close.
+    pub(crate) fn asks_about(&self) -> Option<Target> {
+        self.asking.as_ref().map(|asking| asking.closing.target)
+    }
+
+    /// What is to be closed and whether by force, once that has been confirmed. Nothing is asked
+    /// any more.
+    pub(crate) fn confirm(&mut self) -> Option<(Closing, bool)> {
+        let asking = self.asking.take()?;
+        let is_forced = asking.running.is_forced();
+        Some((asking.closing, is_forced))
+    }
+
+    /// It is being drawn, at `now`.
+    pub(crate) fn is_drawn(&self, now: Instant) {
+        if let Some(asking) = &self.asking
+            && asking.drawn.get().is_none()
+        {
+            asking.drawn.set(Some(now));
+        }
+    }
+
+    /// Whether what is pressed at `now` is for it. For a question, only once it can have been
+    /// seen ([`UNREAD`]).
+    pub(crate) fn hears(&self, now: Instant) -> bool {
+        self.asking.as_ref().is_none_or(|asking| {
+            let drawn = asking.drawn.get();
+            drawn.is_some_and(|drawn| now.saturating_duration_since(drawn) >= UNREAD)
+        })
+    }
+
+    /// The pointer's button goes down at `now`. A click is counted from its press: one that began
+    /// before the question could be seen does not answer it, however late it ends, and neither
+    /// does the rest of a double click.
+    pub(crate) fn pressed(&mut self, now: Instant, click_count: usize) {
+        let is_heard = self.hears(now) && click_count <= 1;
+        if let Some(asking) = &mut self.asking {
+            asking.is_pressed = is_heard;
+        }
+    }
+
+    /// Whether a click that ends now is for it.
+    pub(crate) fn hears_click(&self) -> bool {
+        self.asking.as_ref().is_none_or(|asking| asking.is_pressed)
+    }
+
+    /// The next thing to ask the server, unless `limit` are already unanswered. Nothing while a
+    /// question is in place of the list.
     pub(crate) fn next_question(&mut self, limit: usize) -> Option<Question> {
-        if self.asked.len() >= limit {
+        if self.asking.is_some() || self.asked.len() >= limit {
             return None;
         }
         self.questions.pop_front()
@@ -321,8 +417,18 @@ impl Palette {
         self.questions.is_empty() && self.asked.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn typed(&self) -> &str {
         &self.typed
+    }
+
+    /// What its input says and how many rows are under it, once every one is there that will be.
+    pub(crate) fn shown(&self) -> Option<(String, usize)> {
+        if let Some(asking) = &self.asking {
+            return Some((asking.closing.title(), self.row_count()));
+        }
+        self.is_read()
+            .then(|| (self.typed.clone(), self.row_count()))
     }
 
     /// What was typed after the ">", if the actions are listed.
@@ -379,10 +485,24 @@ impl Palette {
                     .flatten()
                     .collect()
             }
+            Listed::Answers(_) => {
+                let words = self.asking.as_ref();
+                let words = words.map(|asking| asking.closing.words(&asking.running));
+                // The design has "keep" whichever is selected, but Return then does the other.
+                let does = match self.chosen() {
+                    Some(Choice::Answer(Answer::CloseAnyway)) => "close",
+                    _ => "keep",
+                };
+                let hints = [format!("\u{21b5} {does}"), "esc keep".to_owned()];
+                words.into_iter().chain(hints).collect()
+            }
         }
     }
 
     fn listed(&self) -> Listed {
+        if self.asking.is_some() {
+            return Listed::Answers([Answer::Keep, Answer::CloseAnyway]);
+        }
         if self.typed_for_actions().is_none() {
             return Listed::Panes(self.listing());
         }
@@ -467,6 +587,11 @@ impl Palette {
         choices.iter().position(is_selected).unwrap_or(0)
     }
 
+    /// Whether there is a row for `choice`.
+    pub(crate) fn lists(&self, choice: Choice) -> bool {
+        self.listed().choices().contains(&choice)
+    }
+
     /// The row Return chooses, if there is one.
     pub(crate) fn chosen(&self) -> Option<Choice> {
         let choices = self.listed().choices();
@@ -492,7 +617,11 @@ impl Palette {
     }
 
     /// Adds `text` at the end of what is typed, without anything in it that is not to be seen.
+    /// Nothing can be typed at a question.
     pub(crate) fn insert(&mut self, text: &str) {
+        if self.asking.is_some() {
+            return;
+        }
         let mut typed = std::mem::take(&mut self.typed);
         typed.extend(text.chars().filter(|c| !c.is_control()));
         self.retype(typed);
@@ -503,7 +632,13 @@ impl Palette {
         self.insert(text.lines().next().unwrap_or_default());
     }
 
+    /// At a question it goes back to the actions, as from any step (`Molecules.dc.html`, card 06),
+    /// and what was asked about stays.
     pub(crate) fn backspace(&mut self) {
+        if self.asking.is_some() {
+            self.list_actions();
+            return;
+        }
         let mut typed = std::mem::take(&mut self.typed);
         typed.pop();
         self.retype(typed);
@@ -519,6 +654,7 @@ impl Palette {
     }
 
     fn retype(&mut self, typed: String) {
+        self.asking = None;
         self.typed = typed;
         self.selected = None;
         self.scroll.scroll_to_item(0);
@@ -571,6 +707,7 @@ where
         let (row, around) = match choice {
             Choice::Pane(_) => ("palette-row", "palette-pointer"),
             Choice::Action(_) => ("palette-action", "palette-action-pointer"),
+            Choice::Answer(_) => ("palette-answer", "palette-answer-pointer"),
         };
         watched(
             (around, id),
@@ -609,14 +746,33 @@ where
             let choice = Choice::Action(row.action);
             draw(place, row.title.to_owned(), choice, kind)
         })),
+        Listed::Answers(answers) => list.extend((0..).zip(answers).map(|(place, answer)| {
+            let (title, consequence) = match answer {
+                Answer::Keep => ("Keep it running", String::new()),
+                Answer::CloseAnyway => {
+                    let running = palette.asking.as_ref().map(|asking| &asking.running);
+                    let consequence = running.map(Running::consequence);
+                    ("Close anyway", consequence.unwrap_or_default())
+                }
+            };
+            let kind = palette_row::Kind::Answer {
+                is_safe: *answer == Answer::Keep,
+                consequence: consequence.into(),
+            };
+            draw(place, title.to_owned(), Choice::Answer(*answer), kind)
+        })),
     }
     if list.is_empty()
         && let Some((words, hint)) = palette.nothing_matches()
     {
         list.push(empty_result::render(words, Some(hint.into()), theme).into_any_element());
     }
+    let input = match &palette.asking {
+        Some(asking) => palette_input::render_step(asking.closing.title(), theme),
+        None => palette_input::render(palette.typed.clone(), PLACEHOLDER, theme),
+    };
     organisms::palette::render(
-        palette_input::render(palette.typed.clone(), PLACEHOLDER, theme),
+        input,
         list,
         &palette.scroll,
         palette.footer(&listed).into_iter().map(Into::into),
@@ -736,7 +892,9 @@ pub(crate) mod tests {
     fn chosen(palette: &Palette) -> Option<u64> {
         match palette.chosen()? {
             Choice::Pane(pane) => Some(pane.into_raw()),
-            Choice::Action(action) => panic!("{action:?} is not a pane"),
+            other @ (Choice::Action(_) | Choice::Answer(_)) => {
+                panic!("{other:?} is not a pane")
+            }
         }
     }
 
@@ -850,7 +1008,7 @@ pub(crate) mod tests {
     fn titles(palette: &Palette) -> Vec<&'static str> {
         match palette.listed() {
             Listed::Actions(rows) => rows.iter().map(|row| row.title).collect(),
-            Listed::Panes(_) => panic!("the panes are listed"),
+            Listed::Panes(_) | Listed::Answers(_) => panic!("the actions are not listed"),
         }
     }
 

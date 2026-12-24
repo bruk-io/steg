@@ -29,7 +29,7 @@ futures = "0.3"
 # Reads the Reduce Motion setting (NSWorkspace, `src/accessibility.rs`) and the height of the
 # window's own close button (`src/traffic_lights.rs`), which gpui does not.
 # The version gpui_macos already resolves, so it adds no crate.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAppearance", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSTextInputContext", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAppearance", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSScreen", "NSTextInputContext", "NSView", "NSWindow", "NSWorkspace"] }
 # Only for `MainThreadMarker`, which `NSTextInputContext` asks for. The version `objc2-app-kit`
 # already resolves to.
 objc2 = { version = "0.6", default-features = false }

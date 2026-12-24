@@ -201,11 +201,13 @@ When the tabs would go below 120px, every chip shortens to its first two letters
 
 Checked by: unit tests of the names and widths; stills with one session, with three, and short of room; a still before and after a `session.new` and a `session.close` made mid-scenario.
 
-### R30: Clicking a chip shows that session in the window
+### R30: Clicking a chip, or a key for the previous or next session, shows that session in the window
 
-The window shows that session's current tab and pane, and keys go there. The session left behind becomes a chip and keeps running. Nothing on the server's focus changes and no other window moves: which session a window shows is the window's own (doc-15 R87, R88). If the switch fails, the window stays as it was.
+The window shows that session's current tab and pane. The keys go through the sessions in the server's order and round at the ends, counting from the session last asked for; the plan picks the letters, with Cmd held (Q2). The session left behind becomes a chip and keeps running. Nothing on the server's focus changes and no other window moves: which session a window shows is the window's own (doc-15 R87, R88).
 
-Checked by: a capture-scenario that clicks a chip, types, and clicks back, with the first session's output still there; a test that a switch sends no focus request; a test of a session that ends mid-switch.
+**Between asking and the new session being drawn**, the old one is still on screen but nothing reaches it (R8's rule). What is typed or pasted is held, and sent in order to the new session's current pane once it is drawn. A key or a click that acts on a pane or a tab does nothing. Asking for another session, or for the one still shown, discards what was held for the first. If the switch fails, the window stays on the old session, what was held is discarded, never sent there, and the keys typed after that go to it as before.
+
+Checked by: a test that clicks a chip and types at once, with no server reply in between: nothing is written to the old pane, and the keys arrive in the new one in order; the same with the key in place of the click; the same with a switch that fails, where the held keys reach neither and the next key reaches the old pane; a capture-scenario with a `key` step straight after the `mouse` step and no `wait_ms`, then a switch back by key, with the first session's output still there; a test that a switch sends no focus request.
 
 ### R31: The open session is drawn in its own colour
 
@@ -215,9 +217,9 @@ Checked by: a unit test of the five colours in light and in dark; R30's stills, 
 
 ### R32: A person can make a session from the window
 
-A "+" after the last chip, and Cmd-N, make a session and show it (`project/App.dc.html`, `aria-label="New session"`; `project/States.dc.html`, "Empty window", for the key). It is labelled `scratch-1`, or the next number not in use: the design's own mock names them so. Holding Cmd-N makes one.
+A "+" after the last chip, and Cmd-N, make a session and show it (`project/App.dc.html`, `aria-label="New session"`; `project/States.dc.html`, "Empty window", for the key). It is labelled `scratch-1`, or the next number not in use: the design's own mock names them so. Holding Cmd-N makes one. What is typed before it is drawn is held for it, as in R30, and discarded if it cannot be made.
 
-Checked by: capture-scenarios for the key and the click, each with a `session.list` readback; a unit test of the number chosen.
+Checked by: capture-scenarios for the key and the click, each with a `session.list` readback; a test that types straight after Cmd-N; a unit test of the number chosen.
 
 ### R33: When the open session ends, the window says so and offers what to do next
 
@@ -226,9 +228,9 @@ It does not jump to another session (`project/States.dc.html`, "Empty window"). 
 - others remain: "<name> has ended", "Its last tab was closed. Nothing else is open in this window.", and their chips to click;
 - none remain: "No sessions yet", "A session is a group of tabs that keeps running when you close this window."
 
-Both have a "New session" button showing Cmd-N. The design's "Cmd-P to go to anything" is left out until there is a palette. Today the last pane stays, with "the pane was closed" under it.
+Both have a "New session" button showing Cmd-N. Typing goes nowhere: with no session open there is no pane to take it. Only Cmd-N and R30's keys act, next going to the first session and previous to the last. The design's "Cmd-P to go to anything" is left out until there is a palette. Today the last pane stays, with "the pane was closed" under it.
 
-Checked by: stills of both, and one showing a new session made from there.
+Checked by: a test that a key typed here is sent to no pane; stills of both, and one showing a new session made from there.
 
 ## Design
 
@@ -240,11 +242,12 @@ All of it is in the app and `steg-ui`; the server and the wire do not change.
 
 - **Hearing of other sessions:** the window's `event.watch` asks for `all` instead of the one session (`crates/app/src/startup.rs`). `session.created` and `session.closed` then reach it. Events that name another session's tabs or panes are ignored; one that names no session costs at most a re-read.
 - **Reading them:** the re-read that follows an event (`Reconciliation`, `crates/app/src/window.rs`) asks `session.list` where it asked `session.show`. One reply then holds every name, colour and current tab, and says whether the open session is still there.
-- **Switching:** a tab switch already attaches the new panes, swaps everything in one step and then lets the old ones go (`switch_tab`). A session switch is the same with another session's tab.
+- **Switching:** a tab switch already attaches the new panes, swaps everything in one step and then lets the old ones go (`switch_tab`). A session switch is the same with another session's tab. Unlike it, the window knows at once which session was asked for, and holds typing until the swap.
+- **For the plan, a panic to remove:** `handle_pane_attach_reply` (`crates/app/src/window.rs`) copies the font's measurements from a pane already held, and panics when there is none. Opening a session from the empty window (R33) reaches it with none, so the measurements must be kept with the window. A test opens a session from there.
 - **Colour:** `Theme::new` already takes a session colour; the window passes the open session's.
 - **steg-ui:** a session chip (new) and a button with a key cap (new), each in the slice that first uses it.
 
-Decided by an Opus agent for the owner: extending this intent instead of opening another; the order above; a position for a session with no label; `scratch-<n>`; no key for switching, since the design gives none and leaves it to the palette; and the four limits in C-sessions.
+Decided by an Opus agent for the owner: extending this intent instead of opening another; the order above; a position for a session with no label; `scratch-<n>`; typing held during a switch and not dropped, so that none is lost when it succeeds; and the four limits in C-sessions.
 
 ### The terminal's colours (R26, R27, R28)
 

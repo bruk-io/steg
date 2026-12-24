@@ -57,7 +57,7 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
 
 /// doc-8 R38's M1 events: session, tab and pane created, closed and
 /// focused; terminal working directory, title, bell, exit and program
-/// status changed. Fourteen records; TASK-1.46 fills in behaviour, not
+/// status changed; a session's label or colour changed. Fifteen records; TASK-1.46 fills in behaviour, not
 /// this list. `setting.changed` and `tab.layout_changed` were added later
 /// and are not among R38's own M1 names; doc-14 ("Pane layout") asks for
 /// the second.
@@ -84,6 +84,16 @@ pub(super) fn events() -> Vec<Event> {
             name: "session.closed".into(),
             summary: "A session ended, and with it every tab and pane in it".into(),
             fields: vec![field("id", ValueKind::Text, "The session's identifier")],
+            since: VERSION,
+        },
+        Event {
+            name: "session.changed".into(),
+            summary: "A session's label or colour changed".into(),
+            fields: vec![
+                field("id", ValueKind::Text, "The session's identifier"),
+                field("label", ValueKind::Text, "Its label now, if it has one"),
+                field("colour", super::session::colour(), "Its colour now"),
+            ],
             since: VERSION,
         },
         Event {

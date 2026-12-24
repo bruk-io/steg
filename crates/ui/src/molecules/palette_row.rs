@@ -3,15 +3,16 @@
 //! others of its list.
 //!
 //! The state is given, for the reason [`crate::molecules::tab`] gives. The card's
-//! action from a plugin, and the swatch of its choice, are not drawn, since nothing needs them yet.
+//! action from a plugin is not drawn, since nothing needs it yet.
 
-use gpui::{App, ClickEvent, ElementId, FontWeight, IntoElement, SharedString, Window};
+use gpui::{App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString, Window};
 use gpui::{div, prelude::*, px};
 
 use crate::atoms::fill;
 use crate::atoms::icon::{self, IconKind};
 use crate::atoms::key_cap;
 use crate::atoms::status::{self, Motion, Status};
+use crate::atoms::swatch;
 use crate::foundations::{self, Theme};
 
 /// How a row stands.
@@ -36,6 +37,9 @@ pub enum Kind {
         keys: Option<SharedString>,
         hint: SharedString,
     },
+    /// A colour to choose, starting with its swatch, in the weight of a place. `note` is at the far
+    /// end (`project/Organisms.dc.html`, card 05, "follow-up step").
+    Colour { colour: Hsla, note: SharedString },
     /// An answer to a question. What it does is at the far end. Only the safe one is in the weight
     /// of a place, selected or not (`project/App.dc.html`, `app.pal.step === 'close'`).
     Answer {
@@ -74,6 +78,11 @@ pub fn render(
         }
         // The card gives an action the weight of plain text.
         Kind::Action { keys, hint } => (None, weights.weight, SharedString::default(), keys, hint),
+        Kind::Colour { colour, note } => {
+            let lead = swatch::render(colour).into_any_element();
+            let weight = weights.weight_selected;
+            (Some(lead), weight, SharedString::default(), None, note)
+        }
         Kind::Answer {
             is_safe,
             consequence,

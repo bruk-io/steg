@@ -1544,7 +1544,7 @@ impl Phase {
     /// on everything typed and clicked is the palette's. A button or a border still held is let
     /// go. Nothing happens once the connection is lost, as there is then nowhere to go.
     fn open_palette(&mut self) {
-        self.open_palette_at(None);
+        self.open_palette_at(|_| {});
     }
 
     /// Asks whether to end the open session, whatever is running in it, and reads what that is
@@ -1563,11 +1563,28 @@ impl Phase {
             name: record.map(sessions::name).unwrap_or_default(),
         };
         let found = Found::Session(Reading::new(session));
-        self.open_palette_at(Some((closing, found)));
+        self.open_palette_at(|palette| palette.ask(closing, found));
     }
 
-    /// Opens the palette, at `question` if there is one: what to close, and what is known of it.
-    fn open_palette_at(&mut self, question: Option<(Closing, Found)>) {
+    /// Asks which colour the open session is to have. Nothing while none is open or another is on
+    /// its way.
+    fn ask_session_colour(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let session = attachment.session_id;
+        let record = attachment.sessions.iter().find(|open| open.id == session);
+        let Some(colour) = record.map(|record| record.colour) else {
+            return;
+        };
+        if !may_act_on_tabs(attachment) {
+            return;
+        }
+        self.open_palette_at(|palette| palette.ask_colour(session, colour));
+    }
+
+    /// Opens the palette once `ask` has made it ask something, if it does.
+    fn open_palette_at(&mut self, ask: impl FnOnce(&mut Palette)) {
         let Self::Attached(attachment) = self else {
             return;
         };
@@ -1586,9 +1603,7 @@ impl Phase {
             current,
             attachment.home.clone(),
         );
-        if let Some((closing, found)) = question {
-            palette.ask(closing, found);
-        }
+        ask(&mut palette);
         attachment.palette = Some(palette);
         spend_key(attachment);
         send_palette_questions(attachment);
@@ -1669,6 +1684,28 @@ impl Phase {
                 self.palette_mut()?.list(mode);
                 None
             }
+            palette::Choice::Colour(colour) => {
+                self.send_colour(colour);
+                None
+            }
+        }
+    }
+
+    /// Asks the server to give the session the palette asks about `colour`. The palette closes when
+    /// that is done.
+    fn send_colour(&mut self, colour: steg_sdk::Colour) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let asked_about = attachment.palette.as_ref();
+        let Some(session) = asked_about.and_then(Palette::session_to_colour) else {
+            return;
+        };
+        let mut params = session_params(session);
+        params.insert("colour".to_owned(), serde_json::json!(colour));
+        let tag = send_call(attachment, "session.set", params);
+        if let Some(palette) = &mut attachment.palette {
+            palette.colour_sent(tag);
         }
     }
 
@@ -2092,6 +2129,7 @@ fn note_rerun(attachment: &mut Attachment, event: &steg_sdk::TreeEvent) {
         }
         steg_sdk::TreeEvent::SessionCreated { .. }
         | steg_sdk::TreeEvent::SessionClosed { .. }
+        | steg_sdk::TreeEvent::SessionChanged { .. }
         | steg_sdk::TreeEvent::SessionFocused { .. }
         | steg_sdk::TreeEvent::TabCreated { .. }
         | steg_sdk::TreeEvent::TabClosed { .. }
@@ -2484,15 +2522,15 @@ fn should_replace_phase_on_disconnect<V>(
     panes.is_empty() || !panes.values().all(is_ended)
 }
 
-/// Whether a tree event may have changed what the window shows: which sessions there are, which
-/// tabs the session followed has, which is current, or the current tab's panes. A focus counts
+/// Whether a tree event may have changed what the window shows: which sessions there are, what each
+/// is called, the open one's colour, which tabs the session followed has, which is current, or the current tab's panes. A focus counts
 /// for any tab of it, since either kind moves the current tab. Another session's tabs and
 /// panes are not shown, so nothing that happens to them counts.
 fn qualifies_for_reconciliation(attachment: &Attachment, event: &steg_sdk::TreeEvent) -> bool {
     match event {
-        steg_sdk::TreeEvent::SessionCreated { .. } | steg_sdk::TreeEvent::SessionClosed { .. } => {
-            true
-        }
+        steg_sdk::TreeEvent::SessionCreated { .. }
+        | steg_sdk::TreeEvent::SessionClosed { .. }
+        | steg_sdk::TreeEvent::SessionChanged { .. } => true,
         steg_sdk::TreeEvent::TabCreated { session, .. }
         | steg_sdk::TreeEvent::TabFocused { session, .. }
         | steg_sdk::TreeEvent::PaneFocused { session, .. } => {
@@ -3841,11 +3879,15 @@ impl Phase {
             let (PendingClose::Sent(closing) | PendingClose::Refused(closing)) = close;
             !closing.target.is_closed_by(event)
         });
-        let asked_about = attachment.palette.as_ref().and_then(Palette::asks_about);
-        let is_moot = asked_about.is_some_and(|target| target.is_closed_by(event));
-        if is_moot && attachment.palette.take().is_some() {
+        let is_moot = |palette: &mut Palette| palette.is_moot(event);
+        if attachment.palette.take_if(is_moot).is_some() {
             spend_key(attachment);
             repaint = true;
+        }
+        if let steg_sdk::TreeEvent::SessionChanged { id, colour, .. } = event
+            && let Some(palette) = &mut attachment.palette
+        {
+            repaint |= palette.session_changed(*id, *colour);
         }
         if qualifies_for_reconciliation(attachment, event)
             && on_qualifying_event(
@@ -3935,6 +3977,16 @@ impl Phase {
         if let Some(is_asked) = self.handle_close_reply(tag, &result) {
             return is_asked;
         }
+        if let Some(coloured) = self
+            .palette_mut()
+            .and_then(|palette| palette.colour_answered(tag, &result))
+        {
+            match coloured {
+                palette::Coloured::Close => self.close_palette(),
+                palette::Coloured::Stay => {}
+            }
+            return true;
+        }
         if let Self::Attached(attachment) = self
             && let Some(palette) = &mut attachment.palette
             && palette.answered(tag, &result)
@@ -3996,7 +4048,7 @@ impl Phase {
                     // Read behind the question, as when it was first asked.
                     Target::Session(session) => {
                         let found = Found::Session(Reading::new(session));
-                        self.open_palette_at(Some((closing, found)));
+                        self.open_palette_at(|palette| palette.ask(closing, found));
                         Some(true)
                     }
                     Target::Tab { session, tab } | Target::Pane { session, tab, .. } => {
@@ -4014,7 +4066,7 @@ impl Phase {
                 let running = closing.running(result);
                 let is_asked = running.is_some();
                 if let Some(running) = running {
-                    self.open_palette_at(Some((closing, Found::Read(running))));
+                    self.open_palette_at(|palette| palette.ask(closing, Found::Read(running)));
                 }
                 Some(is_asked)
             }
@@ -5034,7 +5086,11 @@ impl AppWindow {
                 self.minding_composition(|this| this.phase.act_on_sessions(action, is_held));
                 cx.notify();
             }
-            Action::NewTab | Action::CloseTab | Action::NewSession | Action::EndSession
+            Action::NewTab
+            | Action::CloseTab
+            | Action::NewSession
+            | Action::SetSessionColour
+            | Action::EndSession
                 if is_held => {}
             Action::NewTab => {
                 self.minding_composition(|this| this.phase.new_tab());
@@ -5046,6 +5102,10 @@ impl AppWindow {
             }
             Action::EndSession => {
                 self.minding_composition(|this| this.phase.ask_to_end_session());
+                cx.notify();
+            }
+            Action::SetSessionColour => {
+                self.minding_composition(|this| this.phase.ask_session_colour());
                 cx.notify();
             }
             Action::NewSession => {
@@ -5093,9 +5153,9 @@ impl AppWindow {
         }
         let is_composing = self.ime.marked_range_utf16().is_some();
         match palette::meaning(&event.keystroke, event.is_held, is_composing) {
-            // At a question there is nothing to compose.
+            // Where nothing can be typed there is nothing to compose.
             palette::Key::ForInputMethod => {
-                if self.phase.palette().and_then(Palette::asks_about).is_none() {
+                if self.phase.palette().is_some_and(Palette::takes_text) {
                     return;
                 }
             }

@@ -16,7 +16,7 @@ expect_palette = { typed = "?", rows = 3 }
 
 [[step]]
 key = "enter"
-expect_palette = { typed = ">", rows = 18 }
+expect_palette = { typed = ">", rows = 19 }
 
 [[step]]
 key = "backspace"

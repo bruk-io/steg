@@ -199,7 +199,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 - A flag that takes a value always takes one. `--flag value` and `--flag=value` both work.
 - Flags may come before or after the target. A bare `--` ends the flags.
 - A flag means the same thing on every command that has it.
-- A property is a flag named after the property, accepted by `set` and `unset`, and listed per noun in section 8: `--label`, `--zoomed` and `--no-zoomed`, and in M2 `--colour`.
+- A property is a flag named after the property, accepted by `set` and `unset`, and listed per noun in section 8: `--label`, `--zoomed` and `--no-zoomed`. `--colour` is accepted only by `set`, since a session always has a colour.
 - The only short flags are `-h`, `-q` and `-v`.
 
 ### Flags every command has
@@ -289,7 +289,8 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `session new` | none | `--label`, `--cwd`, `--focus`, and a program after `--` |
 | `session close` | session | `--force` if programs are running |
 | `session move` | session | `--position` |
-| `session set`, `session unset` | session | `--label` |
+| `session set` | session | `--label`, and `--colour`: violet, pink, orange, blue or green. If either is refused, neither is applied |
+| `session unset` | session | `--label` |
 | `session focus` | session | A request to a client to show it; `--client` when more than one window is connected |
 | `tab list` | session | The tabs of that session |
 | `tab show` | tab | |
@@ -331,7 +332,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `version` | none | Not an API method; no server |
 | `completion` | shell | Not an API method; no server |
 
-Later releases add `config check`, `config reload`, `plugin list`, `action list`, `action run`, `status list`, `session set --colour`, promoting a pane's status to its tab (TASK-1.30), and the `host` noun.
+Later releases add `config check`, `config reload`, `plugin list`, `action list`, `action run`, `status list`, promoting a pane's status to its tab (TASK-1.30), and the `host` noun.
 
 Showing a file in a pane (R63 to R68, M2) adds no verb: `pane split --file <path>` runs the viewer the configuration maps to that file's type; `--tab` puts it in a new tab; `--no-focus` is the default when `--file` is given; `--reuse`, the default, prints the identifier of a pane in the same tab that already shows that file and leaves it alone; `pane set --file <path>` replaces a viewer's content; `--file -` reads the content from standard input, with `--type <name>` naming its type. `--file` and a program after `--` together are status 2.
 

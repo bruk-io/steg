@@ -22,6 +22,7 @@ use crate::tooltip::{Places, Tooltips};
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 mod closing;
+mod colour;
 mod ended;
 mod find;
 mod strip;
@@ -1035,11 +1036,18 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
         ("Session: Previous", "cmd-ctrl-up"),
         ("Session: Next", "cmd-ctrl-down"),
     ];
-    // "Session: End" has neither, and asks before it does anything: `closing.rs` here. "Pane: Find…"
-    // sends nothing: `find.rs` here.
+    // "Session: End" and "Session: Set colour…" have neither, and ask before they do anything:
+    // `closing.rs` and `colour.rs` here. "Pane: Find…" sends nothing: `find.rs` here.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
     let titles: Vec<_> = titles
-        .filter(|title| !["Session: End", "Pane: Find\u{2026}"].contains(title))
+        .filter(|title| {
+            let elsewhere = [
+                "Session: End",
+                "Session: Set colour\u{2026}",
+                "Pane: Find\u{2026}",
+            ];
+            !elsewhere.contains(title)
+        })
         .collect();
     assert_eq!(rows.map(|(title, _)| title).to_vec(), titles);
     // Starts with what doing nothing leaves, so a row that does nothing is found too.
@@ -1081,12 +1089,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(18));
+    assert_eq!(count(&mut shown), Some(19));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(18));
+    assert_eq!(count(&mut shown), Some(19));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

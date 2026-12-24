@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use gpui::{FontWeight, Pixels, SharedString, TextRun, Window, px};
+use gpui::{FontWeight, Hsla, Pixels, SharedString, TextRun, Window, px};
 use steg_sdk::{Colour, SessionId, SessionRecord};
 use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::session_chip;
@@ -67,15 +67,21 @@ pub(crate) fn new_label(sessions: &[SessionRecord]) -> String {
 /// The theme a session of this colour is drawn in: the default until its colour is known.
 pub(crate) fn theme(appearance: Appearance, colour: Option<Colour>) -> Theme {
     let theme = Theme::with_default_session(appearance);
-    let session = match colour {
-        None => return theme,
-        Some(Colour::Violet) => theme.ramp_1_violet(),
-        Some(Colour::Pink) => theme.ramp_2_pink(),
-        Some(Colour::Orange) => theme.ramp_4_orange(),
-        Some(Colour::Blue) => theme.session_blue(),
-        Some(Colour::Green) => theme.ramp_6_green(),
-    };
-    Theme::new(appearance, session)
+    match colour {
+        None => theme,
+        Some(colour) => Theme::new(appearance, fill(colour, &theme)),
+    }
+}
+
+/// `colour` as it is drawn in this theme's appearance, whichever session the theme is of.
+pub(crate) fn fill(colour: Colour, theme: &Theme) -> Hsla {
+    match colour {
+        Colour::Violet => theme.ramp_1_violet(),
+        Colour::Pink => theme.ramp_2_pink(),
+        Colour::Orange => theme.ramp_4_orange(),
+        Colour::Blue => theme.session_blue(),
+        Colour::Green => theme.ramp_6_green(),
+    }
 }
 
 /// A session that is not open, with the widths of its chip.

@@ -344,6 +344,49 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
     }
 }
 
+/// What of a session `session.changed` tells of.
+#[derive(PartialEq)]
+pub(super) struct Shown {
+    id: SessionId,
+    label: Option<String>,
+    colour: steg_sdk::Colour,
+}
+
+fn shown(state: &State, id: SessionId) -> Option<Shown> {
+    let session = state.tree.session(id)?;
+    Some(Shown {
+        id,
+        label: session.label().map(str::to_owned),
+        colour: session.colour(),
+    })
+}
+
+/// The session `request` is about to change the label or the colour of, as it is before that.
+pub(super) fn session_to_be_changed(
+    state: &State,
+    context: &Context,
+    request: &Request,
+) -> Option<Shown> {
+    if !matches!(request.method.as_str(), "session.set" | "session.unset") {
+        return None;
+    }
+    let id = dispatch::target_session(&state.tree, context, request).ok()?;
+    shown(state, id)
+}
+
+/// Emits `session.changed` if the session is not now as it was `before`.
+pub(super) fn emit_session_changed_event(state: &State, before: &Shown) {
+    let Some(now) = shown(state, before.id).filter(|now| now != before) else {
+        return;
+    };
+    let event = steg_sdk::TreeEvent::SessionChanged {
+        id: now.id,
+        label: now.label,
+        colour: now.colour,
+    };
+    broadcast(state, &event, now.id);
+}
+
 /// Emits `setting.changed` (this task's own §6) for `"setting.set"`/
 /// `"setting.unset"`: the setting's name comes from `resolved.params`'s
 /// own `target` (both methods require it, already validated by the time

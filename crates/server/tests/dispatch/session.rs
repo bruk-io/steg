@@ -201,6 +201,76 @@ fn session_set_and_unset_change_and_clear_the_label() {
     );
 }
 
+fn set(
+    tree: &mut steg_kernel::Tree,
+    context: &steg_server::Context,
+    api: &Description,
+    params: Vec<(&str, serde_json::Value)>,
+) -> steg_sdk::Response {
+    let request = request("session.set", params);
+    dispatch(
+        tree,
+        &mut Settings::new(),
+        api,
+        context,
+        &request,
+        moment(0),
+    )
+}
+
+#[test]
+fn session_set_gives_a_session_each_of_the_five_colours() {
+    let (mut tree, context, api) = fresh();
+    for colour in ["pink", "orange", "blue", "green", "violet"] {
+        ok(set(
+            &mut tree,
+            &context,
+            &api,
+            vec![("colour", json!(colour))],
+        ));
+        let shown = ok(dispatch(
+            &mut tree,
+            &mut Settings::new(),
+            &api,
+            &context,
+            &request("session.show", vec![]),
+            moment(0),
+        ));
+        assert_eq!(shown["colour"], colour);
+        assert_eq!(shown["label"], json!(null), "the label is left as it was");
+    }
+}
+
+/// Two sessions may have the same colour, and one refused property leaves the other as it was.
+#[test]
+fn session_set_applies_neither_when_the_label_or_the_colour_is_refused() {
+    let (mut tree, context, api) = fresh();
+    let other = tree.new_session(None).unwrap();
+    let target = ("target", json!(other.to_string()));
+    let good = vec![
+        target.clone(),
+        ("label", json!("work")),
+        ("colour", json!("violet")),
+    ];
+    ok(set(&mut tree, &context, &api, good));
+    for (label, colour) in [("a/b", "green"), ("play", "red"), ("play", "Pink")] {
+        let params = vec![
+            target.clone(),
+            ("label", json!(label)),
+            ("colour", json!(colour)),
+        ];
+        let error = err(set(&mut tree, &context, &api, params));
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        let session = tree.session(other).unwrap();
+        assert_eq!(session.label(), Some("work"), "{label} {colour}");
+        assert_eq!(
+            session.colour(),
+            steg_sdk::Colour::Violet,
+            "{label} {colour}"
+        );
+    }
+}
+
 #[test]
 fn session_show_with_an_unknown_target_is_no_such_target() {
     let (mut tree, context, api) = fresh();

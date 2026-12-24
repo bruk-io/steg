@@ -15,6 +15,13 @@
 //! task's own pull request. If the design later draws a caption hover state, the prop
 //! belongs here then, built from what the design actually shows.
 //!
+//! It takes no click and no focus either: the pane it belongs to is what a press focuses, the
+//! caption included (`project/App.dc.html`, the `onClick` of the pane's own `section`).
+//!
+//! Its corners are square. The story draws the strip on its own with 8px corners, but both
+//! pages that draw it in a pane do not (`project/Organisms.dc.html`, "Pane": `border-radius:
+//! 0`; `project/App.dc.html`), and a pane is the only place it goes.
+//!
 //! # The one state the design does not draw
 //!
 //! Decided by the orchestrator standing in for the owner, on this task's own pull request:
@@ -28,10 +35,7 @@
 //! the design itself does not**, labelled as such in the gallery rather than presented as
 //! something the artifact shows.
 
-use gpui::{
-    App, ClickEvent, ElementId, FocusHandle, IntoElement, Pixels, SharedString, Window, div,
-    prelude::*, px,
-};
+use gpui::{IntoElement, Pixels, SharedString, div, prelude::*, px};
 
 use crate::atoms::icon::{self, IconKind};
 use crate::atoms::status::{self, Status};
@@ -82,24 +86,14 @@ const CONTROLS: [IconKind; 4] = [
 /// literal, not yet an exported foundations value).
 const STATUS_BAR_WIDTH: Pixels = px(120.0);
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is this molecule's own distinct prop, named in the artifact's \
-              own prop table (`project/Molecules.dc.html`'s own \"Pane caption\" story) - \
-              the same shape `tab::render` and `terminal_element::terminal` already have \
-              precedent for in this workspace"
-)]
 pub fn render(
-    id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     directory: Option<SharedString>,
     active: bool,
     status: Option<Status>,
     show_controls: bool,
     width: Pixels,
-    focus_handle: FocusHandle,
     theme: &Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let breakpoint = breakpoint(width);
     let controls_shown = active && show_controls;
@@ -130,7 +124,6 @@ pub fn render(
         div()
             .absolute()
             .inset_0()
-            .rounded(foundations::RADIUS_INNER)
             .flex()
             .child(half(ramp.stops[0].1, ramp.stops[1].1))
             .child(half(ramp.stops[1].1, ramp.stops[2].1))
@@ -139,15 +132,10 @@ pub fn render(
         div()
             .absolute()
             .inset_0()
-            .rounded(foundations::RADIUS_INNER)
             .bg(theme.surface_pane())
             .into_any_element()
     };
     let mut row = div()
-        .id(id.into())
-        .track_focus(&focus_handle)
-        .cursor_pointer()
-        .on_click(on_click)
         .relative()
         .h(foundations::PANE_CAPTION)
         .w(width)
@@ -156,23 +144,24 @@ pub fn render(
         .gap(px(8.0))
         .pl(px(left_pad))
         .pr(px(right_pad))
+        .text_size(foundations::UI_SMALL)
         .child(backdrop)
         .child(
             div()
                 .text_color(theme.text())
                 .font_weight(gpui::FontWeight(foundations::UI_BODY.weight_selected))
-                .flex_shrink_0()
+                .min_w(px(0.0))
+                .truncate()
                 .child(title.into()),
         );
     if matches!(breakpoint, Breakpoint::Full) {
         if let Some(directory) = directory {
             row = row.child(
                 div()
-                    .flex_grow(1.0)
+                    // Takes only what the title leaves: "Dropped first: the directory".
+                    .flex_1()
                     .min_w(px(0.0))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
+                    .truncate()
                     .text_color(theme.text_secondary())
                     .child(directory),
             );
@@ -185,7 +174,11 @@ pub fn render(
     if matches!(breakpoint, Breakpoint::Full | Breakpoint::Regular)
         && let Some(status) = status
     {
-        row = row.child(status::bar(status, theme, STATUS_BAR_WIDTH));
+        row = row.child(
+            div()
+                .flex_none()
+                .child(status::bar(status, theme, STATUS_BAR_WIDTH)),
+        );
     }
     if controls_shown {
         let shown: &[IconKind] = if matches!(breakpoint, Breakpoint::Compact) {
@@ -209,6 +202,7 @@ pub fn render(
             };
             row = row.child(
                 div()
+                    .flex_none()
                     .w(px(24.0))
                     .h(px(24.0))
                     .flex()

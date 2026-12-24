@@ -22,8 +22,10 @@ use gpui::{
 };
 use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
+use steg_ui::molecules::pane_caption;
 
 use crate::actions::{Action, PaneAction, TabAction, action_for};
+use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::ime::{self, ImeState};
@@ -162,11 +164,9 @@ struct Attachment {
     session_id: steg_sdk::SessionId,
     /// The session's tabs as the last committed cycle fetched them, in the server's order.
     tabs: Vec<steg_sdk::TabRecord>,
-    /// The program of each pane read so far, which names an unlabelled tab. A pane's program
-    /// never changes, so none is read twice.
-    programs: HashMap<steg_sdk::PaneId, String>,
-    /// The status of each pane that has one, from `pane.list` and then its own event.
-    statuses: HashMap<steg_sdk::PaneId, steg_sdk::Status>,
+    /// What each pane read so far runs, where, and how it stands, for its caption and its tab:
+    /// from `event.watch`'s snapshot or `pane.list`, and then its own events.
+    records: HashMap<steg_sdk::PaneId, steg_sdk::PaneRecord>,
     /// `pane.list` calls not answered yet, by the tab each was sent for, and the tabs still to
     /// be asked for.
     pane_lists: HashMap<CallTag, steg_sdk::TabId>,
@@ -412,6 +412,9 @@ impl Phase {
         let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
             return Pressed::default();
         };
+        let on_caption = rects.iter().any(|(id, rect)| {
+            *id == hit && !caption::below_caption(*rect).contains(&event.position)
+        });
         let Some(state) = attachment.panes.get_mut(&hit) else {
             return Pressed::default();
         };
@@ -471,6 +474,9 @@ impl Phase {
                 // the reply.
                 true
             }
+            // The caption of the pane already current is not its margin: no selection starts
+            // there.
+            MouseDownOutcome::Ordinary(_) if on_caption => false,
             MouseDownOutcome::Ordinary(_) => press_in_pane(state, event),
         };
         Pressed {
@@ -670,24 +676,48 @@ fn session_params(attachment: &Attachment) -> Map<String, Value> {
     )])
 }
 
-/// Asks for the panes of each tab whose title or ring needs them: an unlabelled one whose
-/// current pane's program is not known, or one not `shown` whose status is not.
+/// Asks for the panes of each tab whose title, ring or captions need them: an unlabelled one
+/// whose current pane is not known, one not `shown` whose status is not, or the one `shown`
+/// when any of its panes is not. That one is asked for even while an earlier answer is on its
+/// way, which may be from before the pane was made.
 fn request_pane_lists(attachment: &mut Attachment, shown: steg_sdk::TabId) {
     attachment.pane_list_queue = attachment
         .tabs
         .iter()
         .filter(|tab| {
             let untitled =
-                tab.label.is_none() && !attachment.programs.contains_key(&tab.current_pane);
+                tab.label.is_none() && !attachment.records.contains_key(&tab.current_pane);
             let unringed = tab.id != shown
                 && tab
                     .shown_status
-                    .is_some_and(|pane| !attachment.statuses.contains_key(&pane));
-            (untitled || unringed) && !attachment.pane_lists.values().any(|id| *id == tab.id)
+                    .is_some_and(|pane| !has_status(&attachment.records, pane));
+            let uncaptioned = tab.id == shown && !all_read(&attachment.records, &tab.layout);
+            uncaptioned
+                || (untitled || unringed) && !attachment.pane_lists.values().any(|id| *id == tab.id)
         })
         .map(|tab| tab.id)
         .collect();
     send_pane_lists(attachment);
+}
+
+fn has_status(
+    records: &HashMap<steg_sdk::PaneId, steg_sdk::PaneRecord>,
+    pane: steg_sdk::PaneId,
+) -> bool {
+    records
+        .get(&pane)
+        .is_some_and(|record| record.status.is_some())
+}
+
+/// Whether every pane of `layout` has a record to caption it from.
+fn all_read(
+    records: &HashMap<steg_sdk::PaneId, steg_sdk::PaneRecord>,
+    layout: &steg_sdk::Layout,
+) -> bool {
+    layout
+        .leaves()
+        .iter()
+        .all(|pane| records.contains_key(pane))
 }
 
 /// Sends queued `pane.list` calls up to the limit.
@@ -712,22 +742,9 @@ fn read_panes(attachment: &mut Attachment, result: Result<Value, steg_sdk::ApiEr
     else {
         return false;
     };
-    for pane in panes {
-        keep_status(&mut attachment.statuses, pane.id, pane.status);
-        attachment.programs.insert(pane.id, pane.program);
-    }
+    let read = panes.into_iter().map(|pane| (pane.id, pane));
+    attachment.records.extend(read);
     true
-}
-
-fn keep_status(
-    statuses: &mut HashMap<steg_sdk::PaneId, steg_sdk::Status>,
-    pane: steg_sdk::PaneId,
-    status: Option<steg_sdk::Status>,
-) {
-    match status {
-        Some(status) => statuses.insert(pane, status),
-        None => statuses.remove(&pane),
-    };
 }
 
 /// Shows `fresh`, whose panes are all held, in place of the tab shown until now, in one step.
@@ -998,11 +1015,7 @@ fn declare_sizes_for_layout(
         if state.ended.is_some() {
             continue;
         }
-        let padded = size::padded_bounds(
-            rect,
-            terminal_element::CONTENT_PADDING_HORIZONTAL,
-            terminal_element::CONTENT_PADDING_VERTICAL,
-        );
+        let padded = caption::grid_bounds(rect);
         let computed = size::grid_size(
             f32::from(padded.size.width),
             f32::from(padded.size.height),
@@ -1207,6 +1220,8 @@ pub struct AppWindow {
     ime: ImeState,
     /// What the pointer is doing to the bar's tabs.
     tab_pointer: tabs::Pointer,
+    /// The home folder, which a caption writes as `~`.
+    home: Option<String>,
     /// The clock [`CursorFadeState`]'s phase is read from (R8, this intent's own spec):
     /// the shipped app's own default, [`clock::SystemClock`], or - once a scenario
     /// supplies one of its own (task 06) - a scenario-held clock, set once here at
@@ -1259,6 +1274,7 @@ impl AppWindow {
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
             tab_pointer: tabs::Pointer::default(),
+            home: std::env::var("HOME").ok(),
             clock,
         }
     }
@@ -1401,11 +1417,7 @@ impl AppWindow {
             // declared for this pane, so there is no prior, floor-or-above size to hold
             // instead - a deliberate choice, not a gap (`size.rs`'s own `MIN_COLUMNS`/
             // `MIN_ROWS` doc).
-            let padded = size::padded_bounds(
-                rect,
-                terminal_element::CONTENT_PADDING_HORIZONTAL,
-                terminal_element::CONTENT_PADDING_VERTICAL,
-            );
+            let padded = caption::grid_bounds(rect);
             let declared_size = size::grid_size(
                 f32::from(padded.size.width),
                 f32::from(padded.size.height),
@@ -1523,8 +1535,11 @@ impl AppWindow {
             tab_id: attached.tab_id,
             session_id: attached.session_id,
             tabs: Vec::new(),
-            programs: HashMap::new(),
-            statuses: HashMap::new(),
+            records: attached
+                .pane_records
+                .into_iter()
+                .map(|record| (record.id, record))
+                .collect(),
             pane_lists: HashMap::new(),
             pane_list_queue: VecDeque::new(),
             asked_tab: None,
@@ -1629,7 +1644,9 @@ impl AppWindow {
                 true
             }
             ClientEvent::Tree(event) => {
-                self.phase.handle_tree_event(&event);
+                if self.phase.handle_tree_event(&event) {
+                    cx.notify();
+                }
                 false
             }
             ClientEvent::CallReply { tag, result } => {
@@ -1746,20 +1763,16 @@ impl Phase {
     /// The one trigger for a reconciliation cycle (`a-window-to-work-in` task 11).
     /// `qualifies_for_reconciliation` decides whether this event is one of the six task.md
     /// names; `on_qualifying_event` whether to start a cycle now or only queue one (the "one
-    /// reconciliation at a time" rule). Nothing drawn changes until a cycle completes.
-    fn handle_tree_event(&mut self, event: &steg_sdk::TreeEvent) {
+    /// reconciliation at a time" rule). Until a cycle completes only a caption changes, by the
+    /// pane's own event. True if one did.
+    fn handle_tree_event(&mut self, event: &steg_sdk::TreeEvent) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let change = caption::apply(&mut attachment.records, event);
         // A status changes no tab or pane, but it does change which of a tab's panes its
         // ring reports, and only the server ranks them.
-        let ringed = if let Self::Attached(attachment) = self
-            && let steg_sdk::TreeEvent::PaneStatusChanged { pane, status } = event
-        {
-            keep_status(&mut attachment.statuses, *pane, *status);
-            true
-        } else {
-            false
-        };
-        if let Self::Attached(attachment) = self
-            && (ringed || qualifies_for_reconciliation(event))
+        if (change == caption::Change::Status || qualifies_for_reconciliation(event))
             && on_qualifying_event(
                 &attachment.reconciliation,
                 &mut attachment.reconciliation_pending,
@@ -1767,6 +1780,7 @@ impl Phase {
         {
             self.begin_reconciliation_cycle();
         }
+        change != caption::Change::Nothing
     }
 
     /// The answer to a `pane.focus` or to one of a cycle's two calls, told apart
@@ -2268,18 +2282,21 @@ impl AppWindow {
     }
 
     /// The session's tabs in the bar's order, and the one shown: `None` until the tabs have
-    /// been read and every one has its title and ring. Read-only, for the capture harness.
+    /// been read and every one has its title and ring, and every pane
+    /// shown its caption. Read-only, for the capture harness.
     #[must_use]
     pub fn shown_tabs(&self) -> Option<(Vec<steg_sdk::TabId>, steg_sdk::TabId)> {
         let Phase::Attached(attachment) = &self.phase else {
             return None;
         };
         let drawn = |tab: &steg_sdk::TabRecord| {
-            (tab.label.is_some() || attachment.programs.contains_key(&tab.current_pane))
-                && (tab.id == attachment.tab_id
-                    || tab
-                        .shown_status
-                        .is_none_or(|pane| attachment.statuses.contains_key(&pane)))
+            if tab.id == attachment.tab_id {
+                return all_read(&attachment.records, &tab.layout);
+            }
+            (tab.label.is_some() || attachment.records.contains_key(&tab.current_pane))
+                && tab
+                    .shown_status
+                    .is_none_or(|pane| has_status(&attachment.records, pane))
         };
         (!attachment.tabs.is_empty() && attachment.tabs.iter().all(drawn)).then(|| {
             let tabs = attachment.tabs.iter().map(|tab| tab.id).collect();
@@ -3607,65 +3624,70 @@ impl Render for AppWindow {
                         .top(rect.origin.y)
                         .w(rect.size.width)
                         .h(rect.size.height);
-                    // TASK-1.129: when `ended` is `None` (the ordinary case, for the whole
-                    // of this attachment's life until its pane ends, if ever), this branch
-                    // is unchanged from before this task - same chain, same arguments, no
-                    // wrapping flex container - on purpose: an advisor review of this
-                    // task's own plan named the risk of a flex-column wrapper shrinking the
-                    // terminal by a row's worth of space on *every* window, ended or not,
-                    // which neither this task's own tests nor a live run it is not allowed
-                    // to perform would catch.
-                    let pane_element = if let Some(reason) = end_to_say(attachment, state) {
-                        positioned
-                            .flex()
-                            .flex_col()
-                            .child(div().flex_1().child(terminal_element::terminal(
-                                Rc::clone(&state.model),
-                                Rc::clone(&state.scrollback),
-                                Rc::clone(&state.selection),
-                                state.metrics.clone(),
-                                terminal_theme,
-                                unfocused_outline_colour,
-                                Rc::clone(&state.row_cache),
-                                self.focus_handle.clone(),
-                                cx.entity(),
-                                Rc::clone(&state.last_bounds),
-                                Rc::clone(&state.cursor_fade),
-                                state.ended.is_some(),
-                                pane_focused,
-                            )))
-                            .child(
+                    let caption::CaptionProps {
+                        title,
+                        directory,
+                        status,
+                        active,
+                    } = caption::caption_props(
+                        attachment.records.get(&pane_id),
+                        pane_focused,
+                        self.home.as_deref(),
+                    );
+                    let strip = pane_caption::render(
+                        title,
+                        directory.map(Into::into),
+                        active,
+                        status,
+                        false,
+                        rect.size.width,
+                        &theme,
+                    );
+                    let terminal = terminal_element::terminal(
+                        Rc::clone(&state.model),
+                        Rc::clone(&state.scrollback),
+                        Rc::clone(&state.selection),
+                        state.metrics.clone(),
+                        terminal_theme,
+                        unfocused_outline_colour,
+                        Rc::clone(&state.row_cache),
+                        self.focus_handle.clone(),
+                        cx.entity(),
+                        Rc::clone(&state.last_bounds),
+                        Rc::clone(&state.cursor_fade),
+                        state.ended.is_some(),
+                        pane_focused,
+                    );
+                    // The strip is see-through, so the pane's own fill goes behind it. What is
+                    // left under it is `caption::below_caption`, less the words of an ended
+                    // pane.
+                    let pane_element = positioned
+                        .bg(if pane_focused {
+                            theme.surface_raised()
+                        } else {
+                            theme.surface_pane()
+                        })
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_none().child(strip))
+                        .child(div().flex_1().min_h(px(0.0)).child(terminal))
+                        .when_some(end_to_say(attachment, state), |pane, reason| {
+                            pane.child(
                                 div()
                                     .flex_none()
                                     .bg(theme.surface_ground())
                                     .text_color(theme.text())
                                     .child(describe_end(reason)),
                             )
-                    } else {
-                        positioned.child(terminal_element::terminal(
-                            Rc::clone(&state.model),
-                            Rc::clone(&state.scrollback),
-                            Rc::clone(&state.selection),
-                            state.metrics.clone(),
-                            terminal_theme,
-                            unfocused_outline_colour,
-                            Rc::clone(&state.row_cache),
-                            self.focus_handle.clone(),
-                            cx.entity(),
-                            Rc::clone(&state.last_bounds),
-                            Rc::clone(&state.cursor_fade),
-                            state.ended.is_some(),
-                            pane_focused,
-                        ))
-                    };
+                        });
                     container = container.child(pane_element);
                 }
                 // Drawn before the tabs are known, so the panes never move.
                 container.child(tabs::render(
                     &attachment.tabs,
                     attachment.tab_id,
-                    &attachment.programs,
-                    &attachment.statuses,
+                    &attachment.records,
                     self.tab_pointer,
                     window.viewport_size().width,
                     &self.tab_focus,
@@ -7298,6 +7320,10 @@ mod attachment_tests {
         panes: HashMap<PaneId, AttachedState>,
         current_pane: PaneId,
     ) -> Attachment {
+        let records = panes
+            .keys()
+            .map(|id| (*id, crate::caption::tests::record(id.into_raw(), "shell")))
+            .collect();
         Attachment {
             client,
             writer,
@@ -7319,8 +7345,7 @@ mod attachment_tests {
             tab_id: TabId::from_raw(1),
             session_id: SessionId::from_raw(1),
             tabs: Vec::new(),
-            programs: HashMap::new(),
-            statuses: HashMap::new(),
+            records,
             pane_lists: HashMap::new(),
             pane_list_queue: VecDeque::new(),
             asked_tab: None,
@@ -7615,6 +7640,87 @@ mod attachment_tests {
         assert!(phase.type_key(&key("a")));
         assert_eq!(server.next(), call_on("pane.focus", 2));
         assert_eq!(server.next(), typed(8, b"a"));
+    }
+
+    fn left_press(x: f32, y: f32) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(x), px(y)),
+            click_count: 1,
+            ..MouseDownEvent::default()
+        }
+    }
+
+    /// As painting a pane does: its cells start under its caption.
+    fn paint(phase: &mut Phase, id: u64) {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        let rects = crate::layout::pane_rectangles(&attachment.layout, attachment.content.get());
+        let (_, rect) = rects
+            .iter()
+            .find(|(leaf, _)| *leaf == pane(id))
+            .expect("a pane of the layout");
+        let state = &attachment.panes[&pane(id)];
+        state
+            .last_bounds
+            .set(Some(crate::caption::grid_bounds(*rect)));
+    }
+
+    fn selecting_cell(phase: &Phase, id: u64) -> Option<(u16, u16)> {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        attachment.panes[&pane(id)].pointer_capture.selecting_cell()
+    }
+
+    #[test]
+    fn a_press_on_the_current_panes_caption_starts_no_selection() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        paint(&mut phase, 1);
+        let pressed = phase.press(&left_press(100.0, 20.0));
+        assert_eq!((pressed.handled, pressed.repaint), (true, false));
+        assert_eq!(selecting_cell(&phase, 1), None);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
+    }
+
+    #[test]
+    fn a_press_on_another_panes_caption_focuses_that_pane() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.press(&left_press(450.0, 20.0));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+    }
+
+    /// The one already on its way may have been answered before the pane was made.
+    #[test]
+    fn a_new_panes_caption_is_asked_for_even_while_an_answer_is_awaited() {
+        let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
+        if let Phase::Attached(attachment) = &mut phase {
+            attachment.pane_lists.insert(99, TabId::from_raw(1));
+        }
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.show(&mut phase, side_by_side(), 1);
+        server.attach_next(&mut phase, 2);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        assert!(
+            calls.contains(&call_of("pane.list", target_of(1))),
+            "{calls:?}"
+        );
+    }
+
+    /// Only a status can change what a tab's ring reports, so only it fetches the tabs again.
+    #[test]
+    fn a_title_or_folder_event_repaints_and_asks_the_server_nothing() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        assert!(phase.handle_tree_event(&TreeEvent::PaneTitleChanged {
+            pane: pane(2),
+            title: "vim".to_owned(),
+        }));
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
     }
 
     #[test]
@@ -8264,7 +8370,7 @@ mod attachment_tests {
             let Phase::Attached(attachment) = phase else {
                 panic!("attached");
             };
-            attachment.statuses.get(&pane(3)).copied()
+            attachment.records.get(&pane(3))?.status
         };
         let records = json!([pane_record(3, json!("running"))]);
         server.answer(&mut phase, "pane.list", Response::Ok(records));
@@ -8328,13 +8434,13 @@ mod attachment_tests {
         let (mut phase, mut server) = attached(side_by_side(), 1);
         let unlabelled = TabRecord {
             label: None,
-            ..tab_record(1, side_by_side(), 1)
+            ..second_tab()
         };
         for _ in 0..2 {
             phase.handle_tree_event(&focused(1));
             while server.next() != show_session() {}
             server.fetch(&mut phase, 1);
-            server.list(&mut phase, std::slice::from_ref(&unlabelled));
+            server.list(&mut phase, &both_tabs(unlabelled.clone()));
         }
         phase.type_key(&key("a"));
         let (calls, _) = server.calls_until_typed();
@@ -8346,7 +8452,7 @@ mod attachment_tests {
         assert_eq!(asked, 0, "{calls:?}");
 
         let record = json!([{
-            "id": pane(1), "label": null, "title": null, "kind": "terminal", "cwd": "/",
+            "id": pane(3), "label": null, "title": null, "kind": "terminal", "cwd": "/",
             "program": "shell", "exit_code": null,
         }]);
         server.answer(&mut phase, "pane.list", Response::Ok(record));
@@ -8354,7 +8460,7 @@ mod attachment_tests {
             panic!("attached");
         };
         assert_eq!(
-            crate::tabs::title(&unlabelled, &attachment.programs),
+            crate::tabs::title(&unlabelled, &attachment.records),
             "shell"
         );
     }

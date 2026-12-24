@@ -1,0 +1,279 @@
+//! The strip along the top of a pane, and what is decided about it without a window.
+//!
+//! The design: `Tokens.dc.html` names `pane.caption` (30px high). `App.dc.html` draws it
+//! inside every pane, one that was never split included, over the pane's own fill, and starts
+//! the terminal's padding below it. `Molecules.dc.html` ("Pane caption") says what it shows:
+//! the running program, a path, and the status its tab's ring would show.
+
+use std::collections::HashMap;
+
+use gpui::{Bounds, Pixels, point, px, size};
+use steg_sdk::{PaneId, PaneRecord, Status, TreeEvent};
+use steg_ui::atoms::status;
+use steg_ui::foundations;
+
+use crate::size::padded_bounds;
+use crate::tabs;
+use crate::terminal_element::{CONTENT_PADDING_HORIZONTAL, CONTENT_PADDING_VERTICAL};
+
+/// What a pane's caption shows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CaptionProps {
+    pub(crate) title: String,
+    pub(crate) directory: Option<String>,
+    pub(crate) status: Option<status::Status>,
+    pub(crate) active: bool,
+}
+
+/// The caption of a pane, blank until its record has been read.
+pub(crate) fn caption_props(
+    record: Option<&PaneRecord>,
+    active: bool,
+    home: Option<&str>,
+) -> CaptionProps {
+    let Some(record) = record else {
+        return CaptionProps {
+            title: String::new(),
+            directory: None,
+            status: None,
+            active,
+        };
+    };
+    let title = record.title.as_ref().filter(|title| !title.is_empty());
+    CaptionProps {
+        title: title.unwrap_or(&record.program).clone(),
+        directory: (!record.cwd.is_empty()).then(|| short_path(&record.cwd, home)),
+        status: record.status.map(tabs::ring),
+        active,
+    }
+}
+
+/// `path` as the design writes one: `~` for the home folder (`~/src/steg`).
+fn short_path(path: &str, home: Option<&str>) -> String {
+    let below = home
+        .map(|home| home.trim_end_matches('/'))
+        .filter(|home| !home.is_empty())
+        .and_then(|home| path.strip_prefix(home))
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    below.map_or_else(|| path.to_owned(), |rest| format!("~{rest}"))
+}
+
+/// The part of a pane's rectangle its terminal is drawn in: all of it under the caption.
+pub(crate) fn below_caption(pane: Bounds<Pixels>) -> Bounds<Pixels> {
+    let caption = foundations::PANE_CAPTION.min(pane.size.height);
+    Bounds::new(
+        point(pane.origin.x, pane.origin.y + caption),
+        size(pane.size.width, (pane.size.height - caption).max(px(0.0))),
+    )
+}
+
+/// The rectangle a pane's cells are drawn in: under its caption, inside the terminal's padding.
+pub(crate) fn grid_bounds(pane: Bounds<Pixels>) -> Bounds<Pixels> {
+    padded_bounds(
+        below_caption(pane),
+        CONTENT_PADDING_HORIZONTAL,
+        CONTENT_PADDING_VERTICAL,
+    )
+}
+
+/// What an event changed in the panes' records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Nothing,
+    /// A title or a folder.
+    Words,
+    /// A status, which can also change what a tab's ring reports.
+    Status,
+}
+
+/// Takes an event about one pane into its record. Of a pane whose record has not been read it
+/// keeps nothing: the record says as much when it comes.
+pub(crate) fn apply(records: &mut HashMap<PaneId, PaneRecord>, event: &TreeEvent) -> Change {
+    let mut change = |pane: &PaneId, kind: Change, to: &dyn Fn(&mut PaneRecord)| {
+        if let Some(record) = records.get_mut(pane) {
+            to(record);
+        }
+        kind
+    };
+    match event {
+        TreeEvent::PaneTitleChanged { pane, title } => change(pane, Change::Words, &|record| {
+            record.title = Some(title.clone());
+        }),
+        TreeEvent::PaneCwdChanged { pane, cwd } => change(pane, Change::Words, &|record| {
+            record.cwd.clone_from(cwd);
+        }),
+        TreeEvent::PaneStatusChanged { pane, status } => {
+            change(pane, Change::Status, &|record| record.status = *status)
+        }
+        // The server sends no status event for a pane whose own program ends.
+        TreeEvent::PaneExited { pane, exit_code } => change(pane, Change::Status, &|record| {
+            record.exit_code = Some(*exit_code);
+            record.status = Some(match *exit_code {
+                0 => Status::Finished,
+                exit_code => Status::Failed { exit_code },
+            });
+        }),
+        TreeEvent::SessionCreated { .. }
+        | TreeEvent::SessionClosed { .. }
+        | TreeEvent::SessionFocused { .. }
+        | TreeEvent::TabCreated { .. }
+        | TreeEvent::TabClosed { .. }
+        | TreeEvent::TabFocused { .. }
+        | TreeEvent::PaneCreated { .. }
+        | TreeEvent::PaneClosed { .. }
+        | TreeEvent::PaneFocused { .. }
+        | TreeEvent::PaneBell { .. }
+        | TreeEvent::SettingChanged { .. } => Change::Nothing,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::HashMap;
+
+    use gpui::{Bounds, point, px, size};
+    use steg_sdk::{PaneId, PaneKind, PaneRecord, Status, TreeEvent};
+    use steg_ui::atoms::status;
+
+    use super::{Change, apply, below_caption, caption_props, grid_bounds, short_path};
+    use crate::metrics::cell_at_point;
+
+    const HOME: Option<&str> = Some("/home/sam");
+
+    pub(crate) fn record(id: u64, program: &str) -> PaneRecord {
+        PaneRecord {
+            id: PaneId::from_raw(id),
+            label: None,
+            title: None,
+            kind: PaneKind::Terminal,
+            cwd: "/home/sam/src".to_owned(),
+            program: program.to_owned(),
+            exit_code: None,
+            program_status: None,
+            status: None,
+            size: None,
+            name: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_caption_shows_the_program_the_folder_and_the_status() {
+        let running = PaneRecord {
+            status: Some(Status::Running),
+            ..record(1, "cargo test")
+        };
+        let props = caption_props(Some(&running), true, HOME);
+        assert_eq!(props.title, "cargo test");
+        assert_eq!(props.directory.as_deref(), Some("~/src"));
+        assert_eq!(props.status, Some(status::Status::RunningUnknown));
+        assert!(props.active);
+        let idle = caption_props(Some(&record(1, "shell")), false, HOME);
+        assert_eq!(idle.status, None);
+        assert!(!idle.active);
+    }
+
+    #[test]
+    fn a_title_the_program_set_stands_in_for_its_name_and_an_empty_one_does_not() {
+        let titled = |title: &str| PaneRecord {
+            title: Some(title.to_owned()),
+            ..record(1, "shell")
+        };
+        let title = |record: &PaneRecord| caption_props(Some(record), true, HOME).title;
+        assert_eq!(title(&titled("vim notes")), "vim notes");
+        assert_eq!(title(&titled("")), "shell");
+    }
+
+    #[test]
+    fn a_pane_whose_record_is_not_read_yet_has_a_blank_caption() {
+        let props = caption_props(None, true, HOME);
+        assert_eq!((props.title.as_str(), props.directory), ("", None));
+        assert_eq!(props.status, None);
+    }
+
+    #[test]
+    fn only_the_home_folder_itself_and_what_is_in_it_are_shortened() {
+        assert_eq!(short_path("/home/sam", HOME), "~");
+        assert_eq!(short_path("/home/sam/src/steg", HOME), "~/src/steg");
+        assert_eq!(short_path("/home/samantha", HOME), "/home/samantha");
+        assert_eq!(short_path("/tmp", HOME), "/tmp");
+        assert_eq!(short_path("/tmp", None), "/tmp");
+        assert_eq!(short_path("/tmp", Some("/")), "/tmp");
+        assert_eq!(short_path("/home/sam/src", Some("/home/sam/")), "~/src");
+    }
+
+    #[test]
+    fn the_terminal_has_what_the_caption_leaves_and_never_less_than_nothing() {
+        let pane = |height: f32| Bounds::new(point(px(6.0), px(40.0)), size(px(200.0), px(height)));
+        let below = below_caption(pane(110.0));
+        assert_eq!(below.origin, point(px(6.0), px(70.0)));
+        assert_eq!(below.size, size(px(200.0), px(80.0)));
+        assert_eq!(below.bottom_right(), pane(110.0).bottom_right());
+        assert_eq!(below_caption(pane(10.0)).size.height, px(0.0));
+    }
+
+    /// The pane starts at y 40; 30px of caption and 8px of padding put its first row at 78,
+    /// and 14px of padding its first column at 20. Cells are 8 by 16 here.
+    #[test]
+    fn a_point_below_the_caption_is_in_the_cell_drawn_there() {
+        let grid = grid_bounds(Bounds::new(
+            point(px(6.0), px(40.0)),
+            size(px(200.0), px(110.0)),
+        ));
+        let cell = |x: f32, y: f32| cell_at_point(point(px(x), px(y)), grid, px(8.0), px(16.0));
+        assert_eq!(cell(21.0, 79.0), Some((0, 0)));
+        assert_eq!(cell(37.0, 95.0), Some((2, 1)));
+        assert_eq!(cell(37.0, 60.0), None, "on the caption");
+    }
+
+    #[test]
+    fn an_event_changes_its_own_panes_record_and_no_other() {
+        let pane = PaneId::from_raw(1);
+        let mut records =
+            HashMap::from([1, 2].map(|id| (PaneId::from_raw(id), record(id, "shell"))));
+        let events = [
+            (
+                TreeEvent::PaneTitleChanged {
+                    pane,
+                    title: "vim".to_owned(),
+                },
+                Change::Words,
+            ),
+            (
+                TreeEvent::PaneCwdChanged {
+                    pane,
+                    cwd: "/tmp".to_owned(),
+                },
+                Change::Words,
+            ),
+            (
+                TreeEvent::PaneStatusChanged {
+                    pane,
+                    status: Some(Status::Running),
+                },
+                Change::Status,
+            ),
+            (TreeEvent::PaneBell { pane }, Change::Nothing),
+        ];
+        for (event, change) in events {
+            assert_eq!(apply(&mut records, &event), change, "{event:?}");
+        }
+        let changed = &records[&pane];
+        assert_eq!(changed.title.as_deref(), Some("vim"));
+        assert_eq!(changed.cwd, "/tmp");
+        assert_eq!(changed.status, Some(Status::Running));
+        assert_eq!(records[&PaneId::from_raw(2)], record(2, "shell"));
+    }
+
+    #[test]
+    fn a_program_that_ends_leaves_finished_or_failed_by_its_exit_code() {
+        let pane = PaneId::from_raw(1);
+        let mut records = HashMap::from([(pane, record(1, "make"))]);
+        let mut ended = |exit_code| {
+            let event = TreeEvent::PaneExited { pane, exit_code };
+            assert_eq!(apply(&mut records, &event), Change::Status);
+            records[&pane].status
+        };
+        assert_eq!(ended(0), Some(Status::Finished));
+        assert_eq!(ended(3), Some(Status::Failed { exit_code: 3 }));
+    }
+}

@@ -144,6 +144,9 @@ pub struct Attached {
     /// as every other call here - this field is only ever read once that already
     /// succeeded.
     pub watching: bool,
+    /// Every pane of the session as that reply described it, for the captions of the first
+    /// frame. Empty when `watching` is false.
+    pub pane_records: Vec<steg_sdk::PaneRecord>,
     /// Every tree event this connection actually received while `attach_over`'s own
     /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
     /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
@@ -430,16 +433,21 @@ fn attach_over(
             | Incoming::Malformed(_) => None,
         },
     )?;
-    let watching = match watch_response {
+    let snapshot = match watch_response {
         // Refused (an old server, or any future error): best-effort, not fatal.
-        Response::Error(_) => false,
-        // Decoded, then discarded either way - this task's own "What to build": "nothing
-        // yet acts on it". Task 11 reconciles through `tab.show`, not this snapshot. A
-        // decode failure here (a reply shape this build's own `TreeSnapshot` cannot
+        Response::Error(_) => None,
+        // Only its panes are kept: the tabs are reconciled through `tab.list`. A decode failure here (a reply shape this build's own `TreeSnapshot` cannot
         // parse, not covered by `PaneRecord::name`'s own `#[serde(default)]` alone) is
         // the same best-effort outcome as a refusal, never a reason to fail the attach.
-        Response::Ok(value) => serde_json::from_value::<steg_sdk::TreeSnapshot>(value).is_ok(),
+        Response::Ok(value) => serde_json::from_value::<steg_sdk::TreeSnapshot>(value).ok(),
     };
+    let watching = snapshot.is_some();
+    let pane_records = snapshot
+        .into_iter()
+        .flat_map(|tree| tree.sessions)
+        .flat_map(|session| session.tabs)
+        .flat_map(|tab| tab.panes)
+        .collect();
 
     let tabs = ok_value(call(
         &mut stream,
@@ -565,6 +573,7 @@ fn attach_over(
         layout,
         panes,
         watching,
+        pane_records,
         pending_tree_events,
     })
 }

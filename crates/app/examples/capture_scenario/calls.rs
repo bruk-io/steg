@@ -19,64 +19,105 @@ pub fn ok_or_panic(response: Response, context: &str, method: &str) -> Value {
     }
 }
 
-/// Substitutes a call's own `target` parameter, resolved fresh for each call: `"$tab"` is this
-/// run's own tab (`tab_target`, already the new, colon-separated grammar every method's own
-/// target needs); `"$last_pane"` is the pane the most recent call (a `[[setup]]` entry or a
+/// What a scenario's `$` targets stand for, carried from `[[setup]]` into the timeline.
+pub struct Targets {
+    /// The session's id.
+    pub session: String,
+    /// The first tab, as `session:tab`: the one the harness's own connection watches.
+    pub tab: String,
+    /// The pane the last `pane.split` made, else the first tab's one pane.
+    pub last_pane: String,
+    /// The tab the last `tab.new` made, else the first.
+    pub last_tab: String,
+}
+
+/// Substitutes a call's own `target` parameter, resolved fresh for each call: `"$session"` is
+/// this run's session; `"$tab"` is its first tab; `"$last_tab"` is the tab last made;
+/// `"$last_pane"` is the pane the most recent call (a `[[setup]]` entry or a
 /// mid-scenario `Step::Call` alike - `last_pane_id` is carried from one into the other,
 /// `main.rs`'s own doc on why) resolved or created, or the tab's one original pane before any
 /// call has run, in that same grammar's own `[session:]tab.pane` form. Any other string passes
 /// through unchanged - a call naming a real id directly, not a substitution, is not this
 /// function's concern to validate; the server is.
-pub fn substitute_target(target: &str, tab_target: &str, last_pane_id: &str) -> String {
+pub fn substitute_target(target: &str, targets: &Targets) -> String {
     match target {
-        "$tab" => tab_target.to_string(),
-        "$last_pane" => format!("{tab_target}.{last_pane_id}"),
+        "$session" => targets.session.clone(),
+        "$tab" => targets.tab.clone(),
+        "$last_tab" => format!("{}:{}", targets.session, targets.last_tab),
+        "$last_pane" => format!("{}.{}", targets.tab, targets.last_pane),
         other => other.to_string(),
     }
 }
 
-/// `pane.split`'s own reply, read directly (confirmed against the real server, never assumed):
-/// `Returns::Identifier`'s wire form for a call that creates a pane is `{"id": "<hex>"}`, an
-/// object, never a bare string - the only shape this function reads, which is why a call that
-/// does not create a pane (`pane.focus`, `pane.close`, ...) simply leaves `last_pane_id`
-/// unchanged rather than needing its own case here.
-pub fn update_last_pane_id_from_reply(result: &Value, last_pane_id: &mut String) {
-    if let Some(new_pane_id) = result.get("id").and_then(Value::as_str) {
-        *last_pane_id = new_pane_id.to_string();
+/// Keeps what a call made: `pane.split` and `tab.new` each reply `{"id": "<hex>"}`. Any other
+/// method leaves the targets as they were.
+pub fn update_targets_from_reply(method: &str, result: &Value, targets: &mut Targets) {
+    let made = match method {
+        "pane.split" => &mut targets.last_pane,
+        "tab.new" => &mut targets.last_tab,
+        _ => return,
+    };
+    if let Some(id) = result.get("id").and_then(Value::as_str) {
+        *made = id.to_string();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::substitute_target;
+    use serde_json::json;
 
-    /// `"$tab"` substitutes to this run's own tab target, not the pane one.
-    #[test]
-    fn dollar_tab_substitutes_to_the_tab_target() {
-        assert_eq!(
-            substitute_target("$tab", "session:tab", "pane"),
-            "session:tab"
-        );
+    use super::{Targets, substitute_target, update_targets_from_reply};
+
+    fn targets() -> Targets {
+        Targets {
+            session: "session".to_string(),
+            tab: "session:tab".to_string(),
+            last_pane: "pane".to_string(),
+            last_tab: "tab".to_string(),
+        }
     }
 
-    /// The other half of the same pair (R6's own "a branch... has its own test"):
-    /// `"$last_pane"` substitutes to the tab target joined with the last pane's own id, not
-    /// the bare tab target `"$tab"` already proves above.
     #[test]
-    fn dollar_last_pane_substitutes_to_the_tab_target_joined_with_the_last_pane_id() {
-        assert_eq!(
-            substitute_target("$last_pane", "session:tab", "pane"),
-            "session:tab.pane"
-        );
+    fn each_dollar_target_stands_for_its_own_thing() {
+        let mut targets = targets();
+        targets.last_tab = "other".to_string();
+        for (from, to) in [
+            ("$session", "session"),
+            ("$tab", "session:tab"),
+            ("$last_tab", "session:other"),
+            ("$last_pane", "session:tab.pane"),
+        ] {
+            assert_eq!(substitute_target(from, &targets), to);
+        }
     }
 
-    /// Any other string - a scenario naming a real id directly, not one of the two
-    /// substitution forms - passes through unchanged, not silently replaced.
+    /// A scenario naming a real id directly passes through unchanged.
     #[test]
     fn any_other_target_passes_through_unchanged() {
         assert_eq!(
-            substitute_target("session:tab.some-real-pane-id", "session:tab", "pane"),
+            substitute_target("session:tab.some-real-pane-id", &targets()),
             "session:tab.some-real-pane-id"
+        );
+    }
+
+    /// A new tab's id must never pass for a pane's.
+    #[test]
+    fn only_a_split_sets_the_last_pane_and_only_a_new_tab_the_last_tab() {
+        let mut targets = targets();
+        update_targets_from_reply("tab.new", &json!({"id": "t2"}), &mut targets);
+        assert_eq!(
+            (targets.last_pane.as_str(), targets.last_tab.as_str()),
+            ("pane", "t2")
+        );
+        update_targets_from_reply("pane.split", &json!({"id": "p2"}), &mut targets);
+        assert_eq!(
+            (targets.last_pane.as_str(), targets.last_tab.as_str()),
+            ("p2", "t2")
+        );
+        update_targets_from_reply("pane.focus", &json!({"id": "x"}), &mut targets);
+        assert_eq!(
+            (targets.last_pane.as_str(), targets.last_tab.as_str()),
+            ("p2", "t2")
         );
     }
 }

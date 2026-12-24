@@ -100,6 +100,22 @@ pub enum Step {
     /// follow it with one that does change something: by the time that one has landed, over
     /// the same connection, the earlier one has been answered.
     KeyForTab { key: String, expected: TabShape },
+    /// [`Step::KeyForTab`] for a key that moves between tabs, confirmed as
+    /// [`Step::ExpectShownTab`] is.
+    KeyForShownTab { key: String, expected: ShownTab },
+    /// [`Step::MouseForTab`] for a gesture that changes the tab shown, such as a click on the
+    /// tab bar, confirmed as [`Step::ExpectShownTab`] is.
+    MouseForShownTab {
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        shift: bool,
+        expected: ShownTab,
+    },
+    /// Waits until the session has this many tabs with this one current, and the window's bar,
+    /// shown tab and current pane agree with the server, its panes at their asked sizes.
+    ExpectShownTab(ShownTab),
     /// A quiet wait: nothing sent, for this long on the scenario's own clock - sampled at
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
     /// own fixed-interval mechanism independently of any key.
@@ -276,6 +292,15 @@ pub struct TabShape {
     pub current: usize,
 }
 
+/// What `expect_shown_tab` names: how many tabs the session has, and which one is shown,
+/// counting from one along the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownTab {
+    pub tabs: usize,
+    pub shown: usize,
+}
+
 /// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
 /// `steg_app::mouse`'s own `Action`/`Button` (private to that crate, R11: no surface only
 /// for a tool) and never `gpui::MouseButton` directly in the TOML (R1: the scenario format
@@ -374,6 +399,10 @@ enum RawStep {
         key: String,
         expect_tab: TabShape,
     },
+    KeyForShownTab {
+        key: String,
+        expect_shown_tab: ShownTab,
+    },
     Wait {
         wait_ms: u64,
     },
@@ -465,6 +494,19 @@ enum RawStep {
     ExpectPaneCount {
         expect_pane_count: usize,
     },
+    MousePointForShownTab {
+        mouse: RawMouseAction,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: RawMouseButton,
+        #[serde(default)]
+        shift: bool,
+        expect_shown_tab: ShownTab,
+    },
+    ExpectShownTab {
+        expect_shown_tab: ShownTab,
+    },
 }
 
 /// `confirm`'s own two spellings in the TOML ([`Confirm`]'s own doc) - almost every key
@@ -554,6 +596,29 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
             key,
             expected: expect_tab,
         },
+        RawStep::KeyForShownTab {
+            key,
+            expect_shown_tab,
+        } => Step::KeyForShownTab {
+            key,
+            expected: expect_shown_tab,
+        },
+        RawStep::MousePointForShownTab {
+            mouse,
+            x,
+            y,
+            button,
+            shift,
+            expect_shown_tab,
+        } => Step::MouseForShownTab {
+            action: mouse_action_from_raw(mouse),
+            x,
+            y,
+            button: mouse_button_from_raw(button),
+            shift,
+            expected: expect_shown_tab,
+        },
+        RawStep::ExpectShownTab { expect_shown_tab } => Step::ExpectShownTab(expect_shown_tab),
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
         RawStep::Focus { focus } => Step::Focus(focus),
@@ -825,6 +890,26 @@ mod tests {
         Confirm, MouseAction, MouseAt, MouseButton, RawFile, RawSetupCall, RawStep, Step, TabShape,
         api_call_from_raw, setup_call_from_raw, step_from_raw,
     };
+
+    /// `expect_shown_tab` alone, on a key and on a raw point each parse to their own step,
+    /// and it is refused beside another confirmation.
+    #[test]
+    fn expect_shown_tab_parses_alone_on_a_key_and_on_a_point() {
+        let parse = |text: &str| {
+            toml::from_str::<RawStep>(text).map(|raw| step_from_raw(raw).expect("sendable"))
+        };
+        let tabs = "expect_shown_tab = { tabs = 2, shown = 1 }";
+        assert!(matches!(parse(tabs), Ok(Step::ExpectShownTab(_))));
+        assert!(matches!(
+            parse(&format!("key = \"cmd-1\"\n{tabs}")),
+            Ok(Step::KeyForShownTab { .. })
+        ));
+        assert!(matches!(
+            parse(&format!("mouse = \"up\"\nx = 1.0\ny = 2.0\n{tabs}")),
+            Ok(Step::MouseForShownTab { .. })
+        ));
+        assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{tabs}")).is_err());
+    }
 
     /// A `[[setup]]` table naming `call` plus its own flat parameters parses, through
     /// [`RawSetupCall`] and [`setup_call_from_raw`], to the right [`super::ApiCall`] -

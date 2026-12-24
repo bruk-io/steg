@@ -2158,6 +2158,39 @@ impl AppWindow {
         }
     }
 
+    /// The session's tabs in the bar's order, and the one shown: `None` until the tabs have
+    /// been read and every one has its title. Read-only, for the capture harness.
+    #[must_use]
+    pub fn shown_tabs(&self) -> Option<(Vec<steg_sdk::TabId>, steg_sdk::TabId)> {
+        let Phase::Attached(attachment) = &self.phase else {
+            return None;
+        };
+        let titled = |tab: &steg_sdk::TabRecord| {
+            tab.label.is_some() || attachment.programs.contains_key(&tab.current_pane)
+        };
+        (!attachment.tabs.is_empty() && attachment.tabs.iter().all(titled)).then(|| {
+            let tabs = attachment.tabs.iter().map(|tab| tab.id).collect();
+            (tabs, attachment.tab_id)
+        })
+    }
+
+    /// Whether every running pane drawn has the size last asked for it, so that a picture
+    /// taken now shows no pane part way through a resize. Read-only, for the capture harness.
+    #[must_use]
+    pub fn panes_settled(&self) -> bool {
+        let Phase::Attached(attachment) = &self.phase else {
+            return false;
+        };
+        attachment.layout.leaves().iter().all(|pane_id| {
+            attachment.panes.get(pane_id).is_some_and(|state| {
+                let declared = state.declared_size.get();
+                state.ended.is_some()
+                    || state.model.borrow().size()
+                        == steg_sdk::Size::new(declared.columns, declared.rows)
+            })
+        })
+    }
+
     /// The pixel point at the top-left of grid cell `(column, row)` of `pane_id`'s own
     /// grid, in this window's own coordinate space - `None` before that pane's first
     /// paint (`last_bounds`'s own doc), before this window has attached to anything, or

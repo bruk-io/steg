@@ -29,6 +29,7 @@ use crate::actions::{Action, PaneAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
+use crate::divider::{self, Divider, Drag};
 use crate::ime::{self, ImeState};
 use crate::keys;
 use crate::layout;
@@ -236,6 +237,9 @@ struct Attachment {
     /// Whether the session shown has ended, so that no tab or pane will take the place of
     /// the ones drawn.
     session_ended: bool,
+    /// The divider being dragged, until the server has it where it was left. `layout` stays
+    /// what the server last told of: what is drawn is [`drawn_layout`].
+    drag: Option<Drag>,
 }
 
 /// The bound on `Attachment::consecutive_uncommitted_cycles` (`a-window-to-work-in` task
@@ -410,7 +414,27 @@ impl Phase {
             return Pressed::default();
         };
         let content = attachment.content.get();
-        let rects = layout::pane_rectangles(&attachment.layout, content);
+        // No other button does anything while a border is held.
+        if attachment.drag.is_some_and(|drag| drag.is_held) {
+            return Pressed {
+                handled: true,
+                repaint: false,
+            };
+        }
+        let layout = drawn_layout(attachment);
+        if let Some(place) = divider::place_at(&layout::dividers(&layout, content), event.position)
+        {
+            // Without events there would be no telling where the server put the border.
+            let takes_hold = event.button == gpui::MouseButton::Left && attachment.watching;
+            if takes_hold {
+                take_hold(attachment, &place, event);
+            }
+            return Pressed {
+                handled: true,
+                repaint: takes_hold,
+            };
+        }
+        let rects = layout::pane_rectangles(&layout, content);
         let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
             return Pressed::default();
         };
@@ -489,6 +513,39 @@ impl Phase {
         Pressed {
             handled: true,
             repaint,
+        }
+    }
+
+    /// The pointer moving, or its button coming up when `is_held` is false, while a border is
+    /// held. `None` if none is, and otherwise whether to repaint.
+    fn drag_divider(&mut self, position: Point<Pixels>, is_held: bool) -> Option<bool> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        let mut drag = attachment.drag.filter(|drag| drag.is_held)?;
+        let moved = drag.follow(
+            &attachment.layout,
+            &layout::dividers(&attachment.layout, attachment.content.get()),
+            attachment.declared_tab_size.get(),
+            smallest_pane(attachment),
+            position,
+        );
+        drag.is_held = is_held;
+        attachment.drag = Some(drag);
+        if moved || !is_held {
+            drive_drag(attachment);
+        }
+        Some(moved || !is_held)
+    }
+
+    /// The border held, if one is.
+    fn held_divider(&self) -> Option<Divider> {
+        match self {
+            Self::Attached(attachment) => attachment
+                .drag
+                .filter(|drag| drag.is_held)
+                .map(|drag| drag.divider),
+            Self::Connecting | Self::Disconnected(_) => None,
         }
     }
 
@@ -649,6 +706,89 @@ impl Phase {
     }
 }
 
+/// The layout the panes are drawn in: the server's, with a border being dragged where the
+/// pointer has it.
+fn drawn_layout(attachment: &Attachment) -> steg_sdk::Layout {
+    attachment
+        .drag
+        .and_then(|drag| drag.divider.placed_in(&attachment.layout, drag.wanted))
+        .unwrap_or_else(|| attachment.layout.clone())
+}
+
+/// The smallest a pane may be dragged to, from the size of a cell.
+fn smallest_pane(attachment: &Attachment) -> gpui::Size<Pixels> {
+    let grid = attachment.panes.values().next().map(|state| {
+        let chrome = caption::around_the_grid();
+        size(
+            state.metrics.cell_width * f32::from(size::MIN_COLUMNS) + chrome.width,
+            state.metrics.line_height * f32::from(size::MIN_ROWS) + chrome.height,
+        )
+    });
+    divider::smallest_pane(grid.unwrap_or_default())
+}
+
+/// A left press on a divider: the first takes hold of it, the second of a double click makes
+/// its two sides equal.
+fn take_hold(attachment: &mut Attachment, place: &divider::Place, event: &MouseDownEvent) {
+    let mut drag = Drag::begin(place, event.position, attachment.drag);
+    if event.click_count >= 2 {
+        drag.is_held = false;
+        drag.even_out(
+            &attachment.layout,
+            &layout::dividers(&attachment.layout, attachment.content.get()),
+            attachment.declared_tab_size.get(),
+            smallest_pane(attachment),
+        );
+    }
+    attachment.drag = Some(drag);
+    drive_drag(attachment);
+}
+
+/// Does what a drag still owes: gives the panes the sizes they are drawn at, and asks the server
+/// to move the border there. Nothing while an earlier request is out, whose answer comes back
+/// here, so there is never more than one and the last one is for where the border was left.
+/// Returns whether what is drawn may have changed.
+fn drive_drag(attachment: &mut Attachment) -> bool {
+    let Some(drag) = attachment.drag else {
+        return false;
+    };
+    let next = drag.next(&attachment.layout, attachment.declared_tab_size.get());
+    match next {
+        divider::Next::Wait => return false,
+        divider::Next::GiveUp => attachment.drag = None,
+        divider::Next::Rest if !drag.is_held => attachment.drag = None,
+        divider::Next::Rest | divider::Next::Ask(_) => {}
+    }
+    declare_drawn_sizes(attachment);
+    if let divider::Next::Ask(by) = next {
+        let Some(mut params) = params_for_pane(attachment, drag.divider.before) else {
+            attachment.drag = None;
+            return true;
+        };
+        let direction = direction_word(drag.divider.direction()).to_owned();
+        params.insert("direction".to_owned(), Value::String(direction));
+        params.insert("by".to_owned(), Value::from(by));
+        let tag = send_call(attachment, "pane.resize", params);
+        if let Some(drag) = &mut attachment.drag {
+            drag.sent(tag);
+        }
+    }
+    true
+}
+
+/// Gives every pane, and the tab, the size it is drawn at.
+fn declare_drawn_sizes(attachment: &mut Attachment) {
+    declare_sizes_for_layout(
+        &drawn_layout(attachment),
+        attachment.content.get(),
+        &mut attachment.panes,
+        &mut attachment.writer,
+        &attachment.tab_target,
+        &attachment.declared_tab_size,
+        attachment.current_pane,
+    );
+}
+
 /// Calls `method` with this connection's next tag, which is returned to match the reply by.
 fn send_call(attachment: &mut Attachment, method: &str, params: Map<String, Value>) -> CallTag {
     let tag = attachment.next_call_tag.get();
@@ -672,16 +812,20 @@ fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: st
     let Some(mut params) = params_for_pane(attachment, pane) else {
         return;
     };
-    let word = match direction {
+    let word = direction_word(direction).to_owned();
+    params.insert("direction".to_owned(), Value::String(word));
+    let tag = send_call(attachment, "pane.split", params);
+    if attachment.watching {
+        attachment.undrawn_pane = Some(tag);
+    }
+}
+
+fn direction_word(direction: steg_sdk::Direction) -> &'static str {
+    match direction {
         steg_sdk::Direction::Left => "left",
         steg_sdk::Direction::Right => "right",
         steg_sdk::Direction::Up => "up",
         steg_sdk::Direction::Down => "down",
-    };
-    params.insert("direction".to_owned(), Value::String(word.to_owned()));
-    let tag = send_call(attachment, "pane.split", params);
-    if attachment.watching {
-        attachment.undrawn_pane = Some(tag);
     }
 }
 
@@ -797,6 +941,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     attachment.unanswered_focus_request = None;
     attachment.granted_focus = None;
     attachment.undrawn_pane = None;
+    attachment.drag = None;
     // The new tab has been told no size, whatever the old one was.
     attachment.declared_tab_size.set(GridSize {
         columns: 0,
@@ -928,6 +1073,7 @@ fn qualifies_for_reconciliation(event: &steg_sdk::TreeEvent) -> bool {
         steg_sdk::TreeEvent::SessionCreated { .. }
         | steg_sdk::TreeEvent::SessionClosed { .. }
         | steg_sdk::TreeEvent::SessionFocused { .. }
+        | steg_sdk::TreeEvent::TabLayoutChanged { .. }
         | steg_sdk::TreeEvent::PaneCwdChanged { .. }
         | steg_sdk::TreeEvent::PaneTitleChanged { .. }
         | steg_sdk::TreeEvent::PaneBell { .. }
@@ -935,6 +1081,21 @@ fn qualifies_for_reconciliation(event: &steg_sdk::TreeEvent) -> bool {
         | steg_sdk::TreeEvent::PaneStatusChanged { .. }
         | steg_sdk::TreeEvent::SettingChanged { .. } => false,
     }
+}
+
+/// Takes `layout` into `held`, the layout of the tab `held_by`, if it is that tab's and only
+/// borders differ. Returns whether it did.
+fn take_borders(
+    tab: steg_sdk::TabId,
+    layout: &steg_sdk::Layout,
+    held_by: steg_sdk::TabId,
+    held: &mut steg_sdk::Layout,
+) -> bool {
+    let is_same = tab == held_by && layout.leaves() == held.leaves();
+    if is_same {
+        held.clone_from(layout);
+    }
+    is_same
 }
 
 /// Which of a fresh layout's own leaves `panes` has no entry for yet - the ones this
@@ -1244,6 +1405,9 @@ pub struct AppWindow {
     tab_pointer: Pointer<tabs::Spot>,
     /// What the pointer is doing to the buttons in the panes' captions.
     caption_pointer: Pointer<caption::Button>,
+    /// What the pointer is doing to the gaps between panes. Whether one is held is the drag's to
+    /// say.
+    divider_pointer: Pointer<Divider>,
     /// The home folder, which a caption writes as `~`.
     home: Option<String>,
     /// The clock [`CursorFadeState`]'s phase is read from (R8, this intent's own spec):
@@ -1305,6 +1469,7 @@ impl AppWindow {
             ime: ImeState::default(),
             tab_pointer: Pointer::default(),
             caption_pointer: Pointer::default(),
+            divider_pointer: Pointer::default(),
             home: std::env::var("HOME").ok(),
             status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
@@ -1586,6 +1751,7 @@ impl AppWindow {
             granted_focus: None,
             undrawn_pane: None,
             session_ended: false,
+            drag: None,
         }));
         // Reads the session's tabs, and catches a change made while attaching.
         self.phase.begin_reconciliation_cycle();
@@ -1802,6 +1968,9 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
+        if let steg_sdk::TreeEvent::TabLayoutChanged { tab, layout } = event {
+            return self.handle_layout_changed(*tab, layout);
+        }
         let change = caption::apply(&mut attachment.records, event);
         // A status changes no tab or pane, but it does change which of a tab's panes its
         // ring reports, and only the server ranks them.
@@ -1814,6 +1983,55 @@ impl Phase {
             self.begin_reconciliation_cycle();
         }
         change != caption::Change::Nothing
+    }
+
+    /// The borders of a tab's panes moved, by this window or another client. The event has the
+    /// layout whole, so nothing is fetched: a drag elsewhere sends many of these. A layout with
+    /// other panes than the ones shown is a change this window has yet to fetch, and leaves it
+    /// to that. What a fetch already under way has read may be older than this, so another
+    /// follows it.
+    fn handle_layout_changed(&mut self, tab: steg_sdk::TabId, layout: &steg_sdk::Layout) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if !matches!(attachment.reconciliation, Reconciliation::Idle) {
+            attachment.reconciliation_pending = true;
+        }
+        if let Reconciliation::AwaitingAttaches { fresh, .. } = &mut attachment.reconciliation {
+            take_borders(tab, layout, fresh.id, &mut fresh.layout);
+        }
+        for record in &mut attachment.tabs {
+            take_borders(tab, layout, record.id, &mut record.layout);
+        }
+        if !take_borders(tab, layout, attachment.tab_id, &mut attachment.layout) {
+            return false;
+        }
+        if attachment.drag.is_some() {
+            drive_drag(attachment);
+        } else {
+            declare_drawn_sizes(attachment);
+        }
+        true
+    }
+
+    /// The answer to a `pane.resize`. Granted, the event before it said where the border is now.
+    /// Refused, the border goes back to where the server has it.
+    fn handle_resize_reply(&mut self, tag: CallTag, granted: bool) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let Some(drag) = &mut attachment.drag else {
+            return false;
+        };
+        if !drag.answered(tag) {
+            return false;
+        }
+        if granted {
+            return drive_drag(attachment);
+        }
+        attachment.drag = None;
+        declare_drawn_sizes(attachment);
+        true
     }
 
     /// The answer to a `pane.focus` or to one of a cycle's two calls, told apart
@@ -1842,6 +2060,9 @@ impl Phase {
             && attachment.asked_tab.is_some_and(|(asked, _)| asked == tag)
         {
             attachment.asked_tab = None;
+        }
+        if self.handle_resize_reply(tag, result.is_ok()) {
+            return true;
         }
         let focus_answered = self.handle_focus_reply(tag, &result);
         self.handle_cycle_reply(tag, result) || focus_answered
@@ -2206,18 +2427,12 @@ impl Phase {
         if attachment.panes.contains_key(&settled.current_pane) {
             attachment.current_pane = settled.current_pane;
         }
-        let content = attachment.content.get();
-        let tab_target = attachment.tab_target.clone();
-        let current_pane = attachment.current_pane;
-        declare_sizes_for_layout(
-            &attachment.layout,
-            content,
-            &mut attachment.panes,
-            &mut attachment.writer,
-            &tab_target,
-            &attachment.declared_tab_size,
-            current_pane,
-        );
+        // One whose panes have changed is no longer there to drag.
+        attachment.drag = attachment
+            .drag
+            .filter(|drag| drag.divider.ratio_in(&attachment.layout).is_some());
+        declare_drawn_sizes(attachment);
+        drive_drag(attachment);
         true
     }
 
@@ -2418,7 +2633,6 @@ impl AppWindow {
         let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
-        let tab_target = attachment.tab_target.clone();
         // R2/R3, the same composition `apply_startup_result` uses: `PANE_GAP.resting` is
         // consumed entirely by `pane_rectangles`, both at the window's own edge and at
         // every split boundary - each pane's own `padded_bounds` call below composes the
@@ -2428,15 +2642,7 @@ impl AppWindow {
         // step, which has no `&mut Window` of its own to read this from directly
         // (`Attachment::content`'s own doc).
         attachment.content.set(content);
-        declare_sizes_for_layout(
-            &attachment.layout,
-            content,
-            &mut attachment.panes,
-            &mut attachment.writer,
-            &tab_target,
-            &attachment.declared_tab_size,
-            attachment.current_pane,
-        );
+        declare_drawn_sizes(attachment);
     }
 
     /// The raw key path (TASK-1.121 plan §1): `keys::key_to_bytes` over the keystroke's own
@@ -2629,6 +2835,13 @@ impl AppWindow {
     /// decision: a window-level listener has no sibling element-level one left to race
     /// against for this event type any more, so there is nothing to claim exclusively).
     pub(crate) fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.phase.held_divider().is_some() {
+            if event.button == gpui::MouseButton::Left {
+                self.phase.drag_divider(event.position, false);
+                cx.notify();
+            }
+            return;
+        }
         let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
@@ -2647,6 +2860,14 @@ impl AppWindow {
     /// already took: a plain hover, or a drag from a press that was refused, does nothing.
     /// Never stops propagation, the same reason `on_mouse_up` does not.
     pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // With no button down the release never arrived, and the border stays where it is.
+        let is_held = event.pressed_button == Some(gpui::MouseButton::Left);
+        if let Some(repaint) = self.phase.drag_divider(event.position, is_held) {
+            if repaint {
+                cx.notify();
+            }
+            return;
+        }
         let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
@@ -3645,8 +3866,9 @@ impl Render for AppWindow {
                 let motion = self
                     .status_motion
                     .frame(&attachment.records, cx.reduce_motion());
+                let layout = drawn_layout(attachment);
                 for (pane_id, rect, state) in
-                    panes_in_layout_order(&attachment.layout, content, &attachment.panes)
+                    panes_in_layout_order(&layout, content, &attachment.panes)
                 {
                     // `a-window-to-work-in` task 05 (R6): whether this pane is the one
                     // `current_pane_for_display` names - the fill (`terminal_element::
@@ -3753,6 +3975,26 @@ impl Render for AppWindow {
                         .child(div().flex_1().min_h(px(0.0)).child(terminal));
                     container = container.child(pane_element);
                 }
+                let places = layout::dividers(&layout, content);
+                self.divider_pointer
+                    .retain(|divider| places.iter().any(|place| place.divider == divider));
+                let held = self.phase.held_divider();
+                // The outer split's last, over the ones inside it, as a press finds it first.
+                for place in places.iter().rev() {
+                    container = container.child(divider::handle(
+                        place,
+                        self.divider_pointer,
+                        held,
+                        &theme,
+                        cx.listener({
+                            let divider = place.divider;
+                            move |this: &mut Self, change: &PointerChange, _, cx| {
+                                this.divider_pointer.apply(divider, *change);
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                }
                 // Drawn before the tabs are known, so the panes never move.
                 let container = container.child(tabs::render(
                     &attachment.tabs,
@@ -3780,6 +4022,7 @@ impl Render for AppWindow {
                         })
                     },
                 ));
+                let container = container.children(held.map(divider::cover));
                 let moving = motion.is_moving();
                 self.status_motion
                     .drive(moving, cx, |this| &mut this.status_motion);
@@ -3817,6 +4060,7 @@ pub fn run() {
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
+                window_min_size: Some(divider::smallest_window()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("steg".into()),
                     ..Default::default()
@@ -7352,7 +7596,7 @@ mod attachment_tests {
     use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
-        declare_sizes_for_layout, end_to_say,
+        declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
     };
     use crate::actions::{PaneAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
@@ -7444,6 +7688,7 @@ mod attachment_tests {
             granted_focus: None,
             undrawn_pane: None,
             session_ended: false,
+            drag: None,
         }
     }
 
@@ -8712,5 +8957,262 @@ mod attachment_tests {
         }
         phase.handle_ended(7, EndReason::Closed);
         assert_eq!(said_of(&phase, 1), Some(EndReason::Closed));
+    }
+
+    /// Two panes side by side in a 600px window, told their sizes, with the gap at 300px.
+    fn two_sized_panes() -> (Phase, FakeServer) {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        paint(&mut phase, 1);
+        paint(&mut phase, 2);
+        declare_drawn_sizes(attachment_of(&mut phase));
+        resizes_sent(&mut phase, &mut server);
+        (phase, server)
+    }
+
+    fn attachment_of(phase: &mut Phase) -> &mut Attachment {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        attachment
+    }
+
+    /// The `by` of every `pane.resize` sent so far, with whatever else was sent read past.
+    fn resizes_sent(phase: &mut Phase, server: &mut FakeServer) -> Vec<i64> {
+        phase.send_typed(b"mark".to_vec());
+        let mut sent = Vec::new();
+        loop {
+            match server.next() {
+                Sent::Call(method, params) if method == "pane.resize" => {
+                    assert_eq!(params["target"], json!(pane_target(1, 1)));
+                    assert_eq!(params["direction"], json!("right"));
+                    sent.push(params["by"].as_i64().expect("a whole number"));
+                }
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => return sent,
+            }
+        }
+    }
+
+    /// Does the resize as the server would: the event, and then the answer.
+    fn grant(phase: &mut Phase, server: &mut FakeServer, by: i64) {
+        let attachment = attachment_of(phase);
+        let columns = attachment.declared_tab_size.get().columns;
+        let first = i64::from(ratio_of(&attachment.layout).first_cells(columns)) + by;
+        let first = u16::try_from(first).expect("a place inside the tab");
+        let moved = borders_moved(Ratio::at_cell(first, columns));
+        phase.handle_tree_event(&moved);
+        server.answer(phase, "pane.resize", done());
+    }
+
+    fn borders_moved(ratio: Ratio) -> TreeEvent {
+        TreeEvent::TabLayoutChanged {
+            tab: TabId::from_raw(1),
+            layout: Layout::Split {
+                orientation: Orientation::Horizontal,
+                ratio,
+                first: Box::new(Layout::Pane(pane(1))),
+                second: Box::new(Layout::Pane(pane(2))),
+            },
+        }
+    }
+
+    fn ratio_of(layout: &Layout) -> Ratio {
+        let Layout::Split { ratio, .. } = layout else {
+            panic!("a split");
+        };
+        *ratio
+    }
+
+    /// Where the gap is drawn, across the window.
+    fn gap_at(phase: &mut Phase) -> f32 {
+        let attachment = attachment_of(phase);
+        let drawn = super::drawn_layout(attachment);
+        let places = crate::layout::dividers(&drawn, attachment.content.get());
+        f32::from(places[0].grab.center().x)
+    }
+
+    fn assert_sizes_match_what_is_drawn(phase: &mut Phase) {
+        let attachment = attachment_of(phase);
+        let drawn = super::drawn_layout(attachment);
+        for (id, rect) in crate::layout::pane_rectangles(&drawn, attachment.content.get()) {
+            let state = &attachment.panes[&id];
+            let grid = crate::caption::grid_bounds(rect);
+            let fits = size::grid_size(
+                f32::from(grid.size.width),
+                f32::from(grid.size.height),
+                f32::from(state.metrics.cell_width),
+                f32::from(state.metrics.line_height),
+            );
+            assert_eq!(state.declared_size.get(), fits, "pane {id}");
+        }
+    }
+
+    fn drag_to(phase: &mut Phase, x: f32, is_held: bool) {
+        assert!(
+            phase
+                .drag_divider(point(px(x), px(200.0)), is_held)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_fast_drag_asks_for_one_move_at_a_time_and_ends_where_it_was_let_go() {
+        let (mut phase, mut server) = two_sized_panes();
+        let pressed = phase.press(&left_press(300.0, 200.0));
+        assert!(pressed.handled);
+        for x in 301..=380_u16 {
+            drag_to(&mut phase, f32::from(x), true);
+        }
+        let first = resizes_sent(&mut phase, &mut server);
+        assert_eq!(first.len(), 1, "one request, however far the pointer went");
+        assert!((gap_at(&mut phase) - 380.0).abs() < 8.0, "drawn at once");
+        grant(&mut phase, &mut server, first[0]);
+        let second = resizes_sent(&mut phase, &mut server);
+        assert_eq!(second.len(), 1, "then straight to where the pointer is");
+        for x in (250..380_u16).rev() {
+            drag_to(&mut phase, f32::from(x), true);
+        }
+        drag_to(&mut phase, 240.0, false);
+        assert!(resizes_sent(&mut phase, &mut server).is_empty());
+        grant(&mut phase, &mut server, second[0]);
+        let last = resizes_sent(&mut phase, &mut server);
+        assert_eq!(last.len(), 1);
+        assert!(last[0] < 0, "back past where it began");
+        grant(&mut phase, &mut server, last[0]);
+        assert!(resizes_sent(&mut phase, &mut server).is_empty());
+        assert_eq!(
+            attachment_of(&mut phase).drag,
+            None,
+            "nothing is left to ask"
+        );
+        assert!((gap_at(&mut phase) - 240.0).abs() < 8.0);
+        assert_sizes_match_what_is_drawn(&mut phase);
+    }
+
+    #[test]
+    fn a_drag_past_the_smallest_pane_stops_there() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.press(&left_press(300.0, 200.0));
+        drag_to(&mut phase, 2000.0, false);
+        let sent = resizes_sent(&mut phase, &mut server);
+        grant(&mut phase, &mut server, sent[0]);
+        // The right pane is 200px wide or a little more, up to 594px, and the gap 6px.
+        let gap = gap_at(&mut phase);
+        assert!(gap <= 391.0 && gap > 382.0, "{gap}");
+        assert_sizes_match_what_is_drawn(&mut phase);
+    }
+
+    #[test]
+    fn a_press_on_a_gap_reaches_no_pane() {
+        let (mut phase, mut server) = two_sized_panes();
+        // Three pixels into the other pane, where the gap is still grabbed.
+        for button in [MouseButton::Right, MouseButton::Middle, MouseButton::Left] {
+            let press = MouseDownEvent {
+                button,
+                ..left_press(305.0, 200.0)
+            };
+            assert!(phase.press(&press).handled);
+            let is_held = phase.held_divider().is_some();
+            assert_eq!(is_held, button == MouseButton::Left);
+        }
+        // Nor does another button while it is held, wherever the pointer is.
+        phase.press(&MouseDownEvent {
+            button: MouseButton::Right,
+            ..left_press(500.0, 200.0)
+        });
+        drag_to(&mut phase, 305.0, false);
+        for id in [1, 2] {
+            let state = &attachment_of(&mut phase).panes[&pane(id)];
+            assert!(!state.pointer_capture.is_held());
+            assert!(state.selection.borrow().is_none());
+        }
+        assert_eq!(attachment_of(&mut phase).unanswered_focus_request, None);
+        assert!(resizes_sent(&mut phase, &mut server).is_empty());
+    }
+
+    #[test]
+    fn a_double_click_on_a_gap_makes_its_sides_equal() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.handle_tree_event(&borders_moved(Ratio::new(400).expect("a ratio")));
+        let gap = gap_at(&mut phase);
+        assert!(gap < 250.0);
+        phase.press(&left_press(gap, 200.0));
+        drag_to(&mut phase, gap, false);
+        phase.press(&MouseDownEvent {
+            click_count: 2,
+            ..left_press(gap, 200.0)
+        });
+        let sent = resizes_sent(&mut phase, &mut server);
+        grant(&mut phase, &mut server, sent[0]);
+        assert_eq!(gap_at(&mut phase), 300.0);
+        assert_eq!(attachment_of(&mut phase).drag, None);
+    }
+
+    #[test]
+    fn a_refused_resize_puts_the_border_back() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.press(&left_press(300.0, 200.0));
+        drag_to(&mut phase, 360.0, true);
+        assert_eq!(resizes_sent(&mut phase, &mut server).len(), 1);
+        server.answer(&mut phase, "pane.resize", refused());
+        assert_eq!(gap_at(&mut phase), 300.0);
+        assert_sizes_match_what_is_drawn(&mut phase);
+    }
+
+    #[test]
+    fn a_server_that_never_moves_the_border_is_not_asked_for_ever() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.press(&left_press(300.0, 200.0));
+        drag_to(&mut phase, 360.0, false);
+        for _ in 0..3 {
+            assert_eq!(resizes_sent(&mut phase, &mut server).len(), 1);
+            server.answer(&mut phase, "pane.resize", done());
+        }
+        assert!(resizes_sent(&mut phase, &mut server).is_empty());
+        assert_eq!(gap_at(&mut phase), 300.0);
+    }
+
+    #[test]
+    fn a_border_moved_elsewhere_moves_here_without_a_fetch() {
+        let (mut phase, mut server) = two_sized_panes();
+        assert!(phase.handle_tree_event(&borders_moved(Ratio::new(600).expect("a ratio"))));
+        assert_sizes_match_what_is_drawn(&mut phase);
+        let mut sizes = 0;
+        phase.send_typed(b"mark".to_vec());
+        while let Sent::Call(method, _) = server.next() {
+            assert_eq!(method, "pane.declare-size");
+            sizes += 1;
+        }
+        assert_eq!(sizes, 2);
+        let other = TreeEvent::TabLayoutChanged {
+            tab: TabId::from_raw(2),
+            layout: side_by_side(),
+        };
+        assert!(!phase.handle_tree_event(&other), "a tab that is not shown");
+    }
+
+    /// Another client's move can reach this window before the list the server read ahead of it.
+    #[test]
+    fn a_border_moved_during_a_fetch_is_fetched_again() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        phase.handle_tree_event(&borders_moved(Ratio::new(600).expect("a ratio")));
+        resizes_sent(&mut phase, &mut server);
+        server.fetch(&mut phase, 1);
+        server.list(&mut phase, &[tab_record(1, side_by_side(), 1)]);
+        assert_eq!(gap_at(&mut phase), 300.0, "as the older list has it");
+        while server.next() != show_session() {}
+    }
+
+    #[test]
+    fn a_pane_closed_beside_a_held_border_ends_the_drag() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.press(&left_press(300.0, 200.0));
+        drag_to(&mut phase, 360.0, true);
+        phase.handle_tree_event(&focused(1));
+        resizes_sent(&mut phase, &mut server);
+        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        assert_eq!(phase.drag_divider(point(px(300.0), px(200.0)), true), None);
     }
 }

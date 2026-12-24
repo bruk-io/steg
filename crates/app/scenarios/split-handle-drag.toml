@@ -1,0 +1,73 @@
+# Dragging the gap between two panes (`a-window-to-work-in` task 37, R18). The window is 900px
+# wide, so the gap is at 450px, and each step's `share` is read back from the server's `tab.show`.
+#
+# Both programs ask for the mouse and print every byte they are sent, so a press or a move that
+# reached one would show as numbers under its name.
+program = ["bash", "-c", "stty raw -echo; printf '\\033[2 q\\033[?1006h\\033[?1002hLEFT\\r\\n'; exec hexdump -v -e '1/1 \"%u\\r\\n\"'"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["bash", "-c", "stty raw -echo; printf '\\033[2 q\\033[?1006h\\033[?1002hRIGHT\\r\\n'; exec hexdump -v -e '1/1 \"%u\\r\\n\"'"]
+
+[[step]]
+wait_ms = 500
+
+# At rest, then under the pointer, 5px from the gap's middle: grabbed across 12px.
+[[step]]
+mouse = "move"
+x = 455.0
+y = 300.0
+expect_tab = { panes = 2, current = 1, share = 500 }
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "down"
+x = 455.0
+y = 300.0
+expect_tab = { panes = 2, current = 1, share = 500 }
+
+# Held, over the left pane.
+[[step]]
+mouse = "move"
+x = 320.0
+y = 200.0
+expect_tab = { panes = 2, current = 1, share = 352 }
+
+[[step]]
+wait_ms = 100
+
+# Past the smallest pane.
+[[step]]
+mouse = "move"
+x = 20.0
+y = 200.0
+expect_tab = { panes = 2, current = 1, share = 235 }
+
+[[step]]
+mouse = "up"
+x = 20.0
+y = 200.0
+expect_tab = { panes = 2, current = 1, share = 235 }
+
+# From another client, back to the right: the window hears of it and redraws.
+[[step]]
+call = "pane.resize"
+[step.params]
+target = "$last_pane"
+direction = "left"
+by = -20
+
+[[step]]
+wait_ms = 300
+
+# The pointer elsewhere, with every program at the size it is drawn at.
+[[step]]
+mouse = "move"
+x = 700.0
+y = 20.0
+expect_tab = { panes = 2, current = 1, share = 415 }

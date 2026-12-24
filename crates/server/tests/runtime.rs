@@ -1710,7 +1710,7 @@ fn a_pane_being_forced_is_unreachable_by_another_request_meanwhile() {
 /// that can name a pane: a plain `pane.close` (no `--force`), `pane.
 /// split` (names an existing pane as its own source - the review's own
 /// nit), `pane.swap`, `pane.move`, `pane.set`, `pane.unset`, `pane.
-/// focus`. `pane.resize`/`pane.send`/`pane.capture`/`pane.wait` are left
+/// focus`. `pane.send`/`pane.capture`/`pane.wait` are left
 /// out - not implemented yet (`dispatch/pane.rs`'s own `not_implemented_
 /// yet` arms), so there is nothing here to prove unreachable. One
 /// parameterised test, not seven separate ones, so a failure names the

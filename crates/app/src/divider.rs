@@ -1,0 +1,465 @@
+//! Dragging the gap between two panes: which split a point in a gap belongs to, the ratio a
+//! drag asks for, and what is still to be asked of the server. No window and no socket here.
+//!
+//! The design: `Molecules.dc.html` ("Split handle") has the gap "drawn 6px wide, grabbed across
+//! 12px", and a double click that "makes the two sides equal". `Organisms.dc.html` ("Pane
+//! layout") has the drag stop at the smallest pane, "200px wide and 110px high".
+//!
+//! While a border is held its panes are drawn where the pointer has it, at once. The server is
+//! asked for one move at a time, always to where the pointer is by then, so a fast drag skips
+//! places instead of queueing them. The programs are given their new sizes at the same pace.
+
+use gpui::{
+    AnyElement, App, Bounds, CursorStyle, Pixels, Point, Size, Window, div, prelude::*, px, size,
+};
+use steg_sdk::{Direction, Layout, Orientation, PaneId, Ratio};
+use steg_ui::foundations::{NAV_TOP, PANE_GAP, Theme};
+use steg_ui::molecules::split_handle;
+
+use crate::client::CallTag;
+use crate::pointer::{Pointer, PointerChange};
+use crate::size::GridSize;
+
+/// The smallest a pane may be drawn (`Organisms.dc.html`, "Pane layout", "smallest pane").
+const SMALLEST_PANE: Size<Pixels> = size(px(200.0), px(110.0));
+
+/// How many times the server is asked for one place before the border is left where the server
+/// has it: once is enough, unless another client moves the border or gives the tab another size.
+const MAX_TRIES: u8 = 3;
+
+/// The smallest window: one pane at its smallest, the gap round it and the bar.
+pub(crate) fn smallest_window() -> Size<Pixels> {
+    let gap = PANE_GAP.resting;
+    size(
+        SMALLEST_PANE.width + gap * 2.0,
+        NAV_TOP.height + SMALLEST_PANE.height + gap,
+    )
+}
+
+/// The smallest a pane may be dragged to: the design's size, or a larger one where `grid`, the
+/// room the smallest terminal takes with everything round it, is larger.
+pub(crate) fn smallest_pane(grid: Size<Pixels>) -> Size<Pixels> {
+    grid.map(|side| side.ceil()).max(&SMALLEST_PANE)
+}
+
+/// A split, named by the panes on each side of its gap: the last one before it and the first
+/// one after. A pane made or closed beside the gap makes it another divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Divider {
+    pub(crate) before: PaneId,
+    pub(crate) after: PaneId,
+    pub(crate) orientation: Orientation,
+}
+
+impl Divider {
+    /// The side of [`Self::before`] this divider is on.
+    pub(crate) fn direction(self) -> Direction {
+        match self.orientation {
+            Orientation::Horizontal => Direction::Right,
+            Orientation::Vertical => Direction::Down,
+        }
+    }
+
+    /// This divider's ratio in `layout`, if it is still there.
+    pub(crate) fn ratio_in(self, layout: &Layout) -> Option<Ratio> {
+        match layout.bordering_split(self.before, self.direction())? {
+            Layout::Split { ratio, second, .. } if second.leaves().first() == Some(&self.after) => {
+                Some(*ratio)
+            }
+            Layout::Split { .. } | Layout::Pane(_) => None,
+        }
+    }
+
+    /// `layout` with this divider at `ratio`, if it is still there.
+    pub(crate) fn placed_in(self, layout: &Layout, ratio: Ratio) -> Option<Layout> {
+        self.ratio_in(layout)?;
+        let mut placed = layout.clone();
+        match placed.bordering_split_mut(self.before, self.direction())? {
+            Layout::Split { ratio: held, .. } => *held = ratio,
+            Layout::Pane(_) => return None,
+        }
+        Some(placed)
+    }
+
+    /// How many cells this divider's two sides share, in a tab `tab` large.
+    fn cells(self, layout: &Layout, tab: GridSize) -> Option<u16> {
+        let tab = steg_sdk::Size::new(tab.columns, tab.rows);
+        let shared = layout.inherited_size(self.before, self.direction(), tab)?;
+        Some(match self.orientation {
+            Orientation::Horizontal => shared.columns(),
+            Orientation::Vertical => shared.rows(),
+        })
+    }
+
+    fn along(self, point: Point<Pixels>) -> f32 {
+        f32::from(match self.orientation {
+            Orientation::Horizontal => point.x,
+            Orientation::Vertical => point.y,
+        })
+    }
+}
+
+/// Where a divider is on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) divider: Divider,
+    /// Where it is grabbed: 12px across the gap, and as long as the gap.
+    pub(crate) grab: Bounds<Pixels>,
+    /// How many pixels its two sides and the gap share.
+    pub(crate) extent: f32,
+    pub(crate) ratio: Ratio,
+}
+
+/// The place whose grab area has `point` in it. Where one gap meets another the outer split
+/// wins, as it is the one drawn through.
+pub(crate) fn place_at(places: &[Place], point: Point<Pixels>) -> Option<Place> {
+    places
+        .iter()
+        .find(|place| place.grab.contains(&point))
+        .copied()
+}
+
+/// The least `layout` can be along `orientation` with every pane at least `smallest`. A split
+/// inside keeps its ratio, so its larger share is what holds the smaller one to its least.
+fn least_extent(layout: &Layout, orientation: Orientation, smallest: Size<Pixels>) -> f32 {
+    match layout {
+        Layout::Pane(_) => f32::from(match orientation {
+            Orientation::Horizontal => smallest.width,
+            Orientation::Vertical => smallest.height,
+        }),
+        Layout::Split {
+            orientation: own,
+            ratio,
+            first,
+            second,
+        } => {
+            let first = least_extent(first, orientation, smallest);
+            let second = least_extent(second, orientation, smallest);
+            if *own != orientation {
+                return first.max(second);
+            }
+            let half_gap = f32::from(PANE_GAP.resting) / 2.0;
+            let share = fraction(*ratio);
+            ((first + half_gap) / share).max((second + half_gap) / (1.0 - share))
+        }
+    }
+}
+
+fn fraction(ratio: Ratio) -> f32 {
+    f32::from(ratio.permille()) / 1000.0
+}
+
+/// The ratios a divider may be dragged between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Limits {
+    least: f32,
+    most: f32,
+}
+
+fn limits(layout: &Layout, place: &Place, smallest: Size<Pixels>) -> Option<Limits> {
+    let Divider {
+        before,
+        orientation,
+        ..
+    } = place.divider;
+    let split = layout.bordering_split(before, place.divider.direction())?;
+    let Layout::Split { first, second, .. } = split else {
+        return None;
+    };
+    let half_gap = f32::from(PANE_GAP.resting) / 2.0;
+    let share = |side| (least_extent(side, orientation, smallest) + half_gap) / place.extent;
+    Some(Limits {
+        least: share(first),
+        most: 1.0 - share(second),
+    })
+}
+
+/// The ratio `delta_px` from `start`, in a split `total_px` long whose sides share `cells`
+/// cells, on a cell's edge and inside `limits`: past one, the last cell before it, as
+/// `Tree::resize_pane` stops at its own floor. `start` when nothing fits between the limits.
+fn ratio_from_drag(
+    start: Ratio,
+    delta_px: f32,
+    total_px: f32,
+    cells: u16,
+    limits: Limits,
+) -> Ratio {
+    let asked = (fraction(start) + delta_px / total_px).clamp(0.0, 1.0);
+    (0..=cells)
+        .map(|cell| Ratio::at_cell(cell, cells))
+        .filter(|ratio| (limits.least..=limits.most).contains(&fraction(*ratio)))
+        .min_by(|a, b| {
+            let distance = |ratio: &Ratio| (fraction(*ratio) - asked).abs();
+            distance(a).total_cmp(&distance(b))
+        })
+        .unwrap_or(start)
+}
+
+/// A divider being dragged, or let go of while the server has yet to put it where it was left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Drag {
+    pub(crate) divider: Divider,
+    /// Its ratio and the pointer's place when the button went down.
+    from: (Ratio, f32),
+    /// Where it is drawn, and what the server is asked for.
+    pub(crate) wanted: Ratio,
+    pub(crate) is_held: bool,
+    /// The request the server has not answered yet.
+    asked: Option<CallTag>,
+    tries: u8,
+}
+
+/// What is left to do about a drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Nothing until the server has answered.
+    Wait,
+    /// Ask for the border to move by this many cells.
+    Ask(i64),
+    /// The server has the border where it is drawn.
+    Rest,
+    /// The border is no longer there, or the server will not have it where it is drawn.
+    GiveUp,
+}
+
+impl Drag {
+    /// Takes hold of the divider at `place`. A request already out for an earlier drag is still
+    /// waited for.
+    pub(crate) fn begin(place: &Place, point: Point<Pixels>, earlier: Option<Self>) -> Self {
+        Self {
+            divider: place.divider,
+            from: (place.ratio, place.divider.along(point)),
+            wanted: place.ratio,
+            is_held: true,
+            asked: earlier.and_then(|drag| drag.asked),
+            tries: 0,
+        }
+    }
+
+    /// Follows the pointer to `point`. Returns whether the border moved.
+    pub(crate) fn follow(
+        &mut self,
+        layout: &Layout,
+        places: &[Place],
+        tab: GridSize,
+        smallest: Size<Pixels>,
+        point: Point<Pixels>,
+    ) -> bool {
+        let (start, pressed_at) = self.from;
+        let delta = self.divider.along(point) - pressed_at;
+        self.place(layout, places, tab, smallest, start, delta)
+    }
+
+    /// Makes the two sides equal, or as near to it as the smallest pane allows.
+    pub(crate) fn even_out(
+        &mut self,
+        layout: &Layout,
+        places: &[Place],
+        tab: GridSize,
+        smallest: Size<Pixels>,
+    ) -> bool {
+        self.place(layout, places, tab, smallest, Ratio::at_cell(1, 2), 0.0)
+    }
+
+    fn place(
+        &mut self,
+        layout: &Layout,
+        places: &[Place],
+        tab: GridSize,
+        smallest: Size<Pixels>,
+        start: Ratio,
+        delta: f32,
+    ) -> bool {
+        let Some(place) = places.iter().find(|place| place.divider == self.divider) else {
+            return false;
+        };
+        let (Some(cells), Some(limits)) = (
+            self.divider.cells(layout, tab),
+            limits(layout, place, smallest),
+        ) else {
+            return false;
+        };
+        let mut wanted = ratio_from_drag(start, delta, place.extent, cells, limits);
+        // Another ratio for the cell it is on already is no move.
+        if wanted.first_cells(cells) == place.ratio.first_cells(cells) {
+            wanted = place.ratio;
+        }
+        let moved = wanted != self.wanted;
+        if moved {
+            self.wanted = wanted;
+            self.tries = 0;
+        }
+        moved
+    }
+
+    /// What to do now, given the `layout` the server last told of.
+    pub(crate) fn next(&self, layout: &Layout, tab: GridSize) -> Next {
+        let (Some(now), Some(cells)) = (
+            self.divider.ratio_in(layout),
+            self.divider.cells(layout, tab),
+        ) else {
+            return Next::GiveUp;
+        };
+        if self.asked.is_some() {
+            return Next::Wait;
+        }
+        match i64::from(self.wanted.first_cells(cells)) - i64::from(now.first_cells(cells)) {
+            0 => Next::Rest,
+            _ if self.tries >= MAX_TRIES => Next::GiveUp,
+            by => Next::Ask(by),
+        }
+    }
+
+    /// Notes that `tag` has gone out for [`Next::Ask`].
+    pub(crate) fn sent(&mut self, tag: CallTag) {
+        self.asked = Some(tag);
+        self.tries += 1;
+    }
+
+    /// Whether `tag` was this drag's own request, which is then no longer waited for.
+    pub(crate) fn answered(&mut self, tag: CallTag) -> bool {
+        self.asked.take_if(|asked| *asked == tag).is_some()
+    }
+}
+
+/// Draws the handle at `place`. It only says when the pointer is over it: a press is found by
+/// [`place_at`], before any pane is looked for.
+pub(crate) fn handle(
+    place: &Place,
+    pointer: Pointer<Divider>,
+    held: Option<Divider>,
+    theme: &Theme,
+    on_pointer: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let Place { divider, grab, .. } = place;
+    let state = if held == Some(*divider) {
+        split_handle::State::Dragged
+    } else if held.is_none() && pointer.is_over(*divider) {
+        split_handle::State::UnderPointer
+    } else {
+        split_handle::State::AtRest
+    };
+    let (name, direction) = match divider.orientation {
+        Orientation::Horizontal => ("divider-across", split_handle::Direction::Across),
+        Orientation::Vertical => ("divider-down", split_handle::Direction::Down),
+    };
+    div()
+        .id((name, divider.before.into_raw()))
+        .absolute()
+        .left(grab.origin.x)
+        .top(grab.origin.y)
+        .w(grab.size.width)
+        .h(grab.size.height)
+        .cursor(cursor(*divider))
+        .on_hover(move |on, window, cx| on_pointer(&PointerChange::Over(*on), window, cx))
+        .child(split_handle::render(direction, state, theme))
+        .into_any_element()
+}
+
+/// Covers the window while `divider` is held, so that the pointer keeps its shape wherever it
+/// goes and nothing under it answers.
+pub(crate) fn cover(divider: Divider) -> AnyElement {
+    div()
+        .absolute()
+        .size_full()
+        .occlude()
+        .cursor(cursor(divider))
+        .into_any_element()
+}
+
+fn cursor(divider: Divider) -> CursorStyle {
+    match divider.orientation {
+        Orientation::Horizontal => CursorStyle::ResizeColumn,
+        Orientation::Vertical => CursorStyle::ResizeRow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, point, px, size};
+    use steg_sdk::{Layout, Orientation, PaneId, Ratio};
+
+    use super::{Limits, place_at, ratio_from_drag};
+    use crate::layout::{dividers, pane_rectangles};
+
+    fn split(orientation: Orientation, permille: u16, first: Layout, second: Layout) -> Layout {
+        Layout::Split {
+            orientation,
+            ratio: Ratio::new(permille).expect("a valid ratio"),
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn pane(id: u64) -> Layout {
+        Layout::Pane(PaneId::from_raw(id))
+    }
+
+    #[test]
+    fn a_drag_moves_the_ratio_by_its_share_and_stops_at_the_limits() {
+        let half = Ratio::new(500).expect("a half");
+        let limits = Limits {
+            least: 0.25,
+            most: 0.75,
+        };
+        let dragged = |delta| ratio_from_drag(half, delta, 800.0, 100, limits).permille();
+        assert_eq!(dragged(0.0), 500);
+        assert_eq!(dragged(80.0), 600);
+        assert_eq!(dragged(-120.0), 350);
+        // To the nearest cell, 8px each.
+        assert_eq!(dragged(83.0), 600);
+        assert_eq!(dragged(85.0), 610);
+        assert_eq!(dragged(390.0), 750);
+        assert_eq!(ratio_from_drag(half, 0.0, 800.0, 71, limits), half);
+        assert_eq!(dragged(-9000.0), 250);
+        // With no room for both sides at their smallest, nothing moves.
+        let none = Limits {
+            least: 0.6,
+            most: 0.4,
+        };
+        assert_eq!(ratio_from_drag(half, 80.0, 800.0, 100, none), half);
+    }
+
+    /// 1 beside 2 over 3, with 3 itself beside 4: three splits, three gaps.
+    #[test]
+    fn a_point_in_a_gap_finds_the_split_that_made_it() {
+        let across = Orientation::Horizontal;
+        let layout = split(
+            across,
+            500,
+            pane(1),
+            split(
+                Orientation::Vertical,
+                500,
+                pane(2),
+                split(across, 400, pane(3), pane(4)),
+            ),
+        );
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(800.0)));
+        let places = dividers(&layout, content);
+        let rects = pane_rectangles(&layout, content);
+        let rect = |id: u64| {
+            let id = PaneId::from_raw(id);
+            let found = rects.iter().find(|(pane, _)| *pane == id);
+            found.expect("a pane of the layout").1
+        };
+        let found = |x, y| {
+            place_at(&places, point(x, y)).map(|place| {
+                let divider = place.divider;
+                (divider.before.into_raw(), divider.after.into_raw())
+            })
+        };
+        let right_of = |id| rect(id).right() + px(3.0);
+        assert_eq!(found(right_of(1), px(100.0)), Some((1, 2)));
+        assert_eq!(found(right_of(1), px(700.0)), Some((1, 2)));
+        assert_eq!(found(px(800.0), rect(2).bottom() + px(3.0)), Some((2, 3)));
+        assert_eq!(found(right_of(3), px(700.0)), Some((3, 4)));
+        assert_eq!(found(right_of(3), px(100.0)), None);
+        // Grabbed across 12px, so 3px into the pane on either side.
+        assert_eq!(found(rect(1).right() - px(2.9), px(100.0)), Some((1, 2)));
+        assert_eq!(found(rect(1).right() - px(3.1), px(100.0)), None);
+        for place in &places {
+            assert_eq!(place.divider.ratio_in(&layout), Some(place.ratio));
+        }
+    }
+}

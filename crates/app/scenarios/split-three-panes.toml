@@ -12,8 +12,8 @@
 # ratio, OR an extent that does not divide evenly" - and only the second is reachable today.
 # `pane.split` takes no ratio parameter at all (`crates/sdk/src/description/methods/
 # pane.rs`'s own params list, read directly: `target`/`direction`/`cwd`/`label`/`focus`/
-# `program`, every split landing at the kernel's own fixed 1:1), and `pane.resize` - the only
-# other API method that could move a boundary off 1:1 - refuses every call with `ApiError {
+# `program`, every split landing at the kernel's own fixed 1:1), and when this was written `pane.resize` - the only
+# other API method that could move a boundary off 1:1 - refused every call with `ApiError {
 # code: NotImplementedYet, message: "waiting on TASK-1.110... Tree::resize_pane takes a
 # ratio, not a cell delta, and Tab::size() can be unknown" }` (checked directly against the
 # real server, not assumed from reading the method list alone). An uneven *ratio* is

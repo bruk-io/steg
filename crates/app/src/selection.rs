@@ -1,0 +1,831 @@
+//! What text is selected in one pane: how a selection grows, when it is dropped, and the
+//! text it copies (task a-terminal-to-use-every-day/11-app-selection-and-copy). No gpui type
+//! appears here, so all of it is tested without a window.
+//!
+//! A selection is anchored to [`RowId`]s, not to positions on screen, so it stays on its text
+//! while output scrolls, and one mechanism serves the live screen and scrollback.
+//!
+//! It keeps its own copy of the rows it covers. A view following the live screen never
+//! fetches scrollback, so a selected row that scrolls off could not be read again. The
+//! highlight and the copied text both come from that copy, so they cannot disagree.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use steg_sdk::{Row, RowId};
+use unicode_segmentation::UnicodeSegmentation as _;
+
+use crate::model::{Model, columns_per_grapheme, run_columns};
+use crate::scrollback::Scrollback;
+
+/// The characters that end a word, besides whitespace and box drawing.
+const WORD_DELIMITERS: &str = "'\"`|:;,()[]{}<>$";
+
+/// One cell, named by its row's own identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CellPoint {
+    pub(crate) row: RowId,
+    pub(crate) column: u16,
+}
+
+/// The unit a selection grows by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Granularity {
+    Cell,
+    Word,
+    Line,
+}
+
+impl Granularity {
+    pub(crate) fn from_click_count(count: usize) -> Self {
+        match count {
+            0 | 1 => Self::Cell,
+            2 => Self::Word,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// A stretch of cells across one or more rows. `end.row` is the last row in it, and
+/// `end.column` is exclusive; `u16::MAX` there means "to the end of the row".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    start: CellPoint,
+    end: CellPoint,
+}
+
+impl Span {
+    fn on_row(row: RowId, columns: Range<u16>) -> Self {
+        Self {
+            start: CellPoint {
+                row,
+                column: columns.start,
+            },
+            end: CellPoint {
+                row,
+                column: columns.end,
+            },
+        }
+    }
+
+    fn joined_with(self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
+    }
+
+    /// The columns this covers on `row`, or `None` if it does not reach that row.
+    fn columns_on(&self, row: RowId) -> Option<Range<u16>> {
+        if row < self.start.row || row > self.end.row {
+            return None;
+        }
+        let start = if row == self.start.row {
+            self.start.column
+        } else {
+            0
+        };
+        let end = if row == self.end.row {
+            self.end.column
+        } else {
+            u16::MAX
+        };
+        Some(start..end)
+    }
+}
+
+/// Every row that can be read right now: the live grid, and the scrollback held above it.
+pub(crate) struct ScreenRows<'a> {
+    pub(crate) top_row: RowId,
+    pub(crate) oldest_row: RowId,
+    pub(crate) alternate_screen: bool,
+    pub(crate) live: &'a [Row],
+    pub(crate) held: &'a Scrollback,
+}
+
+impl<'a> ScreenRows<'a> {
+    pub(crate) fn new(model: &'a Model, held: &'a Scrollback) -> Self {
+        Self {
+            top_row: model.top_row(),
+            oldest_row: model.oldest_row(),
+            alternate_screen: model.alternate_screen(),
+            live: model.rows(),
+            held,
+        }
+    }
+
+    fn row(&self, id: RowId) -> Option<&'a Row> {
+        self.held.row_at(id, self.top_row, self.live)
+    }
+
+    fn live_rows(&self) -> impl Iterator<Item = (RowId, &'a Row)> {
+        let top_row = self.top_row;
+        (top_row.offset..)
+            .zip(self.live)
+            .map(move |(offset, row)| (RowId { offset, ..top_row }, row))
+    }
+
+    /// Whether `id` belongs on the live grid but past its end.
+    fn is_past_the_grid(&self, id: RowId) -> bool {
+        id >= self.top_row && self.row(id).is_none()
+    }
+}
+
+/// One pane's selection.
+pub(crate) struct Selection {
+    granularity: Granularity,
+    /// The unit under the press. It stays selected however far the pointer goes.
+    origin: Span,
+    /// The cell the pointer last asked to reach, which `range` may stop short of.
+    target: CellPoint,
+    /// What is really selected.
+    range: Span,
+    /// Whether the pointer has ever taken `range` past `origin`. A plain click has not, and
+    /// so selects nothing.
+    dragged: bool,
+    alternate_screen: bool,
+    /// Every row in `range`. During a drag, also every live row seen since the press, so the
+    /// pointer can still reach the ones that have scrolled off.
+    rows: BTreeMap<RowId, Row>,
+}
+
+impl Selection {
+    /// Starts a selection at a press. `None` if the pressed row cannot be read.
+    pub(crate) fn begin(
+        at: CellPoint,
+        granularity: Granularity,
+        screen: &ScreenRows<'_>,
+    ) -> Option<Self> {
+        let pressed = screen.row(at.row)?;
+        let origin = Span::on_row(at.row, unit_at(pressed, at.column, granularity));
+        let mut rows: BTreeMap<RowId, Row> = screen
+            .live_rows()
+            .map(|(id, row)| (id, row.clone()))
+            .collect();
+        rows.insert(at.row, pressed.clone());
+        Some(Self {
+            granularity,
+            origin,
+            target: at,
+            range: origin,
+            dragged: false,
+            alternate_screen: screen.alternate_screen,
+            rows,
+        })
+    }
+
+    /// Moves the end to the cell the pointer reached. Returns whether what is selected
+    /// changed.
+    pub(crate) fn extend(&mut self, to: CellPoint, screen: &ScreenRows<'_>) -> bool {
+        let before = (self.range, self.dragged);
+        self.target = to;
+        self.reach_for_target(screen);
+        self.dragged |= self.range != self.origin;
+        (self.range, self.dragged) != before
+    }
+
+    /// Folds in a changed screen or a landed page. `false` means the selection is over and
+    /// the caller must drop it.
+    pub(crate) fn observe(&mut self, screen: &ScreenRows<'_>, dragging: bool) -> bool {
+        if self.range.start.row.epoch != screen.top_row.epoch
+            || self.alternate_screen != screen.alternate_screen
+            || self.range.start.row < screen.oldest_row
+            || screen.is_past_the_grid(self.range.end.row)
+        {
+            return false;
+        }
+        if dragging {
+            for (id, row) in screen.live_rows() {
+                self.refresh(id, row);
+            }
+            self.rows = self.rows.split_off(&screen.oldest_row);
+            // The target is an absolute row, so output scrolling under a still pointer does
+            // not move the end, and a hole that has since filled is crossed.
+            self.reach_for_target(screen);
+            return true;
+        }
+        self.is_selecting() && self.selected_text_is_unchanged(screen)
+    }
+
+    /// The columns to highlight on `row`, if any of it is selected.
+    pub(crate) fn columns_on(&self, row: RowId) -> Option<Range<u16>> {
+        if !self.is_selecting() {
+            return None;
+        }
+        let columns = self.range.columns_on(row)?;
+        Some(whole_cells(self.rows.get(&row)?, columns))
+    }
+
+    /// The text to copy, or `None` when there is nothing but blanks to copy.
+    pub(crate) fn text(&self) -> Option<String> {
+        if !self.is_selecting() {
+            return None;
+        }
+        let lines: Vec<String> = self
+            .rows
+            .iter()
+            .filter_map(|(id, row)| Some(text_in(row, self.range.columns_on(*id)?)))
+            .collect();
+        lines
+            .iter()
+            .any(|line| !line.trim().is_empty())
+            .then(|| lines.join("\n"))
+    }
+
+    fn is_selecting(&self) -> bool {
+        self.dragged || self.granularity != Granularity::Cell
+    }
+
+    /// A finished selection lasts while its own text does. Only that text is
+    /// compared, so a new colour, or an edit beside it on the same row, does not end it.
+    fn selected_text_is_unchanged(&mut self, screen: &ScreenRows<'_>) -> bool {
+        let range = self.range;
+        self.rows.retain(|id, _| range.columns_on(*id).is_some());
+        for (id, copy) in &mut self.rows {
+            // Whole rows first: almost always equal, and it builds no strings.
+            if let Some(now) = screen.row(*id)
+                && now != copy
+                && let Some(columns) = range.columns_on(*id)
+            {
+                if text_in(now, columns.clone()) != text_in(copy, columns) {
+                    return false;
+                }
+                copy.clone_from(now);
+            }
+        }
+        true
+    }
+
+    /// Sets `range` from `origin` towards `target`, stopping at the first row that can be
+    /// neither read nor remembered. Going on past it would copy text with a line missing.
+    fn reach_for_target(&mut self, screen: &ScreenRows<'_>) {
+        let from = self.origin.start.row;
+        let to = self.target.row;
+        if from.epoch != to.epoch {
+            return;
+        }
+        let mut reached = from;
+        self.remember(from, screen);
+        while reached != to {
+            let offset = if to > reached {
+                reached.offset + 1
+            } else {
+                reached.offset - 1
+            };
+            let next = RowId { offset, ..reached };
+            if !self.remember(next, screen) {
+                break;
+            }
+            reached = next;
+        }
+        let columns = match self.rows.get(&reached) {
+            Some(row) if reached == to => unit_at(row, self.target.column, self.granularity),
+            // Stopped short: take the rest of the last row reached, down to its end or up to
+            // its first column.
+            _ if to > reached => 0..u16::MAX,
+            _ => 0..1,
+        };
+        self.range = self.origin.joined_with(Span::on_row(reached, columns));
+    }
+
+    /// Brings the copy of `id` up to date if the row can be read. Returns whether there is a
+    /// copy at all.
+    fn remember(&mut self, id: RowId, screen: &ScreenRows<'_>) -> bool {
+        match screen.row(id) {
+            Some(row) => {
+                self.refresh(id, row);
+                true
+            }
+            None => self.rows.contains_key(&id),
+        }
+    }
+
+    fn refresh(&mut self, id: RowId, row: &Row) {
+        if self.rows.get(&id) != Some(row) {
+            self.rows.insert(id, row.clone());
+        }
+    }
+}
+
+/// Each grapheme of `row` with the columns it covers, counted the way the painter counts them.
+fn cells(row: &Row) -> impl Iterator<Item = (Range<u16>, &str)> {
+    let mut run_start = 0_u16;
+    row.iter().flat_map(move |run| {
+        let width = columns_per_grapheme(run);
+        let mut start = run_start;
+        run_start = run_start.saturating_add(run_columns(run));
+        run.text.graphemes(true).map(move |grapheme| {
+            let columns = start..start.saturating_add(width);
+            start = columns.end;
+            (columns, grapheme)
+        })
+    })
+}
+
+fn overlap(a: &Range<u16>, b: &Range<u16>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// `columns`, widened so that neither end cuts a wide character in half.
+fn whole_cells(row: &Row, columns: Range<u16>) -> Range<u16> {
+    cells(row)
+        .filter(|(cell, _)| overlap(cell, &columns))
+        .fold(columns.clone(), |whole, (cell, _)| {
+            whole.start.min(cell.start)..whole.end.max(cell.end)
+        })
+}
+
+/// The columns of the unit under `column`. A delimiter, a blank or a cell past the end of the
+/// text is a unit by itself.
+fn unit_at(row: &Row, column: u16, granularity: Granularity) -> Range<u16> {
+    let cell = whole_cells(row, column..column.saturating_add(1));
+    match granularity {
+        Granularity::Cell => cell,
+        Granularity::Line => 0..u16::MAX,
+        Granularity::Word => {
+            let mut word: Option<Range<u16>> = None;
+            for (columns, grapheme) in cells(row) {
+                if is_in_a_word(grapheme) {
+                    let start = word.map_or(columns.start, |word| word.start);
+                    word = Some(start..columns.end);
+                } else if word.as_ref().is_some_and(|word| overlap(word, &cell)) {
+                    break;
+                } else {
+                    word = None;
+                }
+            }
+            word.filter(|word| overlap(word, &cell)).unwrap_or(cell)
+        }
+    }
+}
+
+fn is_in_a_word(grapheme: &str) -> bool {
+    !grapheme.chars().any(|character| {
+        character.is_whitespace()
+            || ('\u{2500}'..='\u{257f}').contains(&character)
+            || WORD_DELIMITERS.contains(character)
+    })
+}
+
+/// The text of every character `columns` touches, without trailing blanks: a terminal row does
+/// not say whether those were ever written.
+fn text_in(row: &Row, columns: Range<u16>) -> String {
+    let mut text: String = cells(row)
+        .filter(|(cell, _)| overlap(cell, &columns))
+        .map(|(_, grapheme)| grapheme)
+        .collect();
+    text.truncate(text.trim_end().len());
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use steg_sdk::{CellStyle, Page, Rgb, Run, Underline, Wide};
+
+    use super::*;
+
+    const TOP: u64 = 100;
+
+    fn id(offset: u64) -> RowId {
+        RowId { epoch: 0, offset }
+    }
+
+    fn at(offset: u64, column: u16) -> CellPoint {
+        CellPoint {
+            row: id(offset),
+            column,
+        }
+    }
+
+    fn run(text: &str, wide: Wide) -> Run {
+        Run {
+            text: text.to_owned(),
+            style: CellStyle {
+                fg: None,
+                bg: None,
+                bold: false,
+                italic: false,
+                faint: false,
+                blink: false,
+                inverse: false,
+                invisible: false,
+                strikethrough: false,
+                overline: false,
+                underline: Underline::None,
+                underline_colour: None,
+                wide,
+                link: false,
+            },
+        }
+    }
+
+    fn row(text: &str) -> Row {
+        vec![run(text, Wide::Narrow)]
+    }
+
+    /// `a好b`: `好` covers columns 1 and 2.
+    fn wide_row() -> Row {
+        vec![
+            run("a", Wide::Narrow),
+            run("好", Wide::Wide),
+            run("b", Wide::Narrow),
+        ]
+    }
+
+    /// A pane as the window sees it, with a real [`Scrollback`] behind it.
+    struct Pane {
+        top_row: RowId,
+        oldest_row: RowId,
+        alternate_screen: bool,
+        live: Vec<Row>,
+        held: Scrollback,
+    }
+
+    impl Pane {
+        fn new(live: Vec<Row>) -> Self {
+            let mut held = Scrollback::new();
+            held.observe_screen(id(TOP), id(0), false);
+            Self {
+                top_row: id(TOP),
+                oldest_row: id(0),
+                alternate_screen: false,
+                live,
+                held,
+            }
+        }
+
+        fn showing(lines: &[&str]) -> Self {
+            Self::new(lines.iter().map(|line| row(line)).collect())
+        }
+
+        fn rows(&self) -> ScreenRows<'_> {
+            ScreenRows {
+                top_row: self.top_row,
+                oldest_row: self.oldest_row,
+                alternate_screen: self.alternate_screen,
+                live: &self.live,
+                held: &self.held,
+            }
+        }
+
+        /// One update that prints `lines` at the bottom, moving everything up.
+        fn print(&mut self, lines: &[&str]) {
+            let height = self.live.len();
+            self.live.extend(lines.iter().map(|line| row(line)));
+            self.live.drain(..self.live.len() - height);
+            self.top_row.offset += u64::try_from(lines.len()).unwrap();
+            self.held
+                .observe_screen(self.top_row, self.oldest_row, self.alternate_screen);
+        }
+
+        /// A page of history lands, starting at `first`.
+        fn land_page(&mut self, first: u64, lines: &[&str]) {
+            self.held
+                .begin_fetch(id(first), u16::try_from(lines.len()).unwrap());
+            let rows = (first..)
+                .map(id)
+                .zip(lines.iter().map(|line| row(line)))
+                .collect();
+            self.held.apply_page(Page { rows }, 24);
+        }
+
+        fn press(&self, at: CellPoint, clicks: usize) -> Selection {
+            Selection::begin(at, Granularity::from_click_count(clicks), &self.rows()).unwrap()
+        }
+
+        /// A whole gesture: press, move, and the release that ends the drag.
+        fn drag(&self, from: CellPoint, to: CellPoint, clicks: usize) -> Selection {
+            let mut selection = self.press(from, clicks);
+            selection.extend(to, &self.rows());
+            assert!(selection.observe(&self.rows(), false));
+            selection
+        }
+
+        fn dragged_text(&self, from: CellPoint, to: CellPoint, clicks: usize) -> String {
+            self.drag(from, to, clicks).text().unwrap()
+        }
+    }
+
+    /// Each highlighted row in `offsets`, with the columns the painter is given for it.
+    fn highlighted(selection: &Selection, offsets: Range<u64>) -> Vec<(u64, Range<u16>)> {
+        offsets
+            .filter_map(|offset| Some((offset, selection.columns_on(id(offset))?)))
+            .collect()
+    }
+
+    // --- Gestures ----------------------------------------------------------------------------
+
+    #[test]
+    fn click_counts_choose_the_cell_the_word_or_the_line() {
+        let chosen = [0, 1, 2, 3, 4].map(Granularity::from_click_count);
+        assert_eq!(
+            chosen,
+            [
+                Granularity::Cell,
+                Granularity::Cell,
+                Granularity::Word,
+                Granularity::Line,
+                Granularity::Line,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_covers_both_end_cells_in_either_direction() {
+        let pane = Pane::showing(&["hello", "world"]);
+        assert_eq!(pane.dragged_text(at(100, 1), at(100, 3), 1), "ell");
+        assert_eq!(pane.dragged_text(at(100, 3), at(100, 1), 1), "ell");
+        assert_eq!(pane.dragged_text(at(100, 3), at(101, 1), 1), "lo\nwo");
+        assert_eq!(pane.dragged_text(at(101, 1), at(100, 3), 1), "lo\nwo");
+    }
+
+    #[test]
+    fn dragging_back_to_the_press_leaves_its_cell_selected() {
+        let pane = Pane::showing(&["hello"]);
+        let mut selection = pane.press(at(100, 1), 1);
+        assert!(selection.extend(at(100, 3), &pane.rows()));
+        assert!(selection.extend(at(100, 1), &pane.rows()));
+        assert_eq!(selection.text().as_deref(), Some("e"));
+        assert!(
+            !selection.extend(at(100, 1), &pane.rows()),
+            "nothing changed, so nothing needs repainting"
+        );
+    }
+
+    #[test]
+    fn a_press_with_no_move_selects_nothing_and_ends_on_release() {
+        let pane = Pane::showing(&["hello"]);
+        let mut selection = pane.press(at(100, 1), 1);
+        assert_eq!(selection.text(), None);
+        assert_eq!(selection.columns_on(id(100)), None);
+        assert!(selection.observe(&pane.rows(), true), "the button is held");
+        assert_eq!(selection.text(), None);
+        assert!(!selection.observe(&pane.rows(), false));
+    }
+
+    #[test]
+    fn a_press_on_a_row_that_cannot_be_read_starts_nothing() {
+        let pane = Pane::showing(&["hello"]);
+        for offset in [99, 101] {
+            assert!(Selection::begin(at(offset, 0), Granularity::Cell, &pane.rows()).is_none());
+        }
+    }
+
+    #[test]
+    fn rows_are_trimmed_and_joined_and_a_blank_row_between_them_is_kept() {
+        let pane = Pane::new(vec![row("ab   "), Vec::new(), row("cd")]);
+        let selection = pane.drag(at(100, 1), at(102, 0), 1);
+        assert_eq!(selection.text().as_deref(), Some("b\n\nc"));
+        assert_eq!(
+            highlighted(&selection, 99..104),
+            [(100, 1..u16::MAX), (101, 0..u16::MAX), (102, 0..1)]
+        );
+    }
+
+    #[test]
+    fn a_selection_of_blanks_has_no_text_to_copy() {
+        let pane = Pane::new(vec![row("a    b"), Vec::new()]);
+        assert_eq!(pane.drag(at(100, 1), at(100, 3), 1).text(), None);
+        assert_eq!(pane.drag(at(101, 0), at(101, 9), 1).text(), None);
+    }
+
+    #[test]
+    fn a_wide_character_is_taken_whole_and_once_from_either_half() {
+        let pane = Pane::new(vec![wide_row()]);
+        for half in [1, 2] {
+            let ending = pane.drag(at(100, 0), at(100, half), 1);
+            assert_eq!(ending.text().as_deref(), Some("a好"));
+            assert_eq!(ending.columns_on(id(100)), Some(0..3));
+
+            let starting = pane.drag(at(100, half), at(100, 3), 1);
+            assert_eq!(starting.text().as_deref(), Some("好b"));
+            assert_eq!(starting.columns_on(id(100)), Some(1..4));
+        }
+        assert_eq!(pane.dragged_text(at(100, 3), at(100, 4), 1), "b");
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_or_the_one_cell_that_is_not_in_a_word() {
+        let line = row("ls src/a-b.rs:12");
+        for (column, unit) in [
+            (0, 0..2),
+            (1, 0..2),
+            (2, 2..3),
+            (3, 3..13),
+            (8, 3..13),
+            (12, 3..13),
+            (13, 13..14),
+            (14, 14..16),
+            (15, 14..16),
+            (16, 16..17),
+            (40, 40..41),
+        ] {
+            assert_eq!(
+                unit_at(&line, column, Granularity::Word),
+                unit,
+                "column {column}"
+            );
+        }
+        assert_eq!(unit_at(&Vec::new(), 3, Granularity::Word), 3..4);
+        assert_eq!(unit_at(&wide_row(), 2, Granularity::Word), 0..4);
+    }
+
+    #[test]
+    fn every_delimiter_and_box_drawing_character_ends_a_word() {
+        for delimiter in WORD_DELIMITERS
+            .chars()
+            .chain(['\u{2500}', '\u{257f}', '\t'])
+        {
+            let line = row(&format!("a{delimiter}b"));
+            assert_eq!(
+                unit_at(&line, 0, Granularity::Word),
+                0..1,
+                "{delimiter:?} did not end the word"
+            );
+        }
+        for inside in "-_./~@#%&=+*?!\\".chars() {
+            let line = row(&format!("a{inside}b"));
+            assert_eq!(
+                unit_at(&line, 0, Granularity::Word),
+                0..3,
+                "{inside:?} ended the word"
+            );
+        }
+    }
+
+    #[test]
+    fn a_double_click_dragged_either_way_keeps_both_words_whole() {
+        let pane = Pane::showing(&["one two three"]);
+        let selection = pane.drag(at(100, 5), at(100, 1), 2);
+        assert_eq!(selection.text().as_deref(), Some("one two"));
+        assert_eq!(pane.dragged_text(at(100, 5), at(100, 9), 2), "two three");
+    }
+
+    #[test]
+    fn a_triple_click_takes_the_row_and_dragging_adds_whole_rows() {
+        let pane = Pane::showing(&["one", "two", "three"]);
+        let mut selection = pane.press(at(101, 1), 3);
+        assert_eq!(selection.text().as_deref(), Some("two"));
+        assert_eq!(selection.columns_on(id(101)), Some(0..u16::MAX));
+        selection.extend(at(100, 2), &pane.rows());
+        assert_eq!(selection.text().as_deref(), Some("one\ntwo"));
+        selection.extend(at(102, 0), &pane.rows());
+        assert_eq!(selection.text().as_deref(), Some("two\nthree"));
+    }
+
+    // --- A finished selection ----------------------------------------------------------------
+
+    #[test]
+    fn a_finished_selection_follows_its_text_when_output_scrolls() {
+        let mut pane = Pane::showing(&["0", "1", "2", "3", "4", "5", "pick me", "7"]);
+        let mut selection = pane.drag(at(106, 0), at(106, 3), 1);
+        pane.print(&["8", "9", "10", "11", "12"]);
+        assert!(selection.observe(&pane.rows(), false));
+        assert_eq!(selection.text().as_deref(), Some("pick"));
+        assert_eq!(highlighted(&selection, 100..115), [(106, 0..4)]);
+    }
+
+    #[test]
+    fn a_finished_selection_that_scrolled_off_still_has_its_text() {
+        let mut pane = Pane::showing(&["pick me", "1"]);
+        let mut selection = pane.drag(at(100, 0), at(101, 0), 1);
+        pane.print(&["2", "3", "4"]);
+        assert!(
+            pane.rows().row(id(100)).is_none(),
+            "it cannot be read again"
+        );
+        assert!(selection.observe(&pane.rows(), false));
+        assert_eq!(selection.text().as_deref(), Some("pick me\n1"));
+    }
+
+    #[test]
+    fn a_finished_selection_survives_changes_that_leave_its_text_alone() {
+        let mut pane = Pane::showing(&["pick me", "other"]);
+        let mut selection = pane.drag(at(100, 0), at(100, 3), 1);
+
+        pane.live[0] = row("pick me now");
+        pane.live[1] = row("changed");
+        assert!(selection.observe(&pane.rows(), false), "text beside it");
+
+        let mut coloured = run("pi", Wide::Narrow);
+        coloured.style.fg = Some(Rgb { r: 255, g: 0, b: 0 });
+        pane.live[0] = vec![coloured, run("ck me", Wide::Narrow)];
+        assert!(selection.observe(&pane.rows(), false), "only a colour");
+        assert_eq!(selection.text().as_deref(), Some("pick"));
+    }
+
+    #[test]
+    fn text_added_past_the_blank_end_of_a_selection_leaves_it() {
+        // The kernel sends no trailing blanks, so the new text turns them into real spaces.
+        let mut pane = Pane::showing(&["ab"]);
+        let mut selection = pane.drag(at(100, 0), at(100, 5), 1);
+        pane.live[0] = row("ab        x");
+        assert!(selection.observe(&pane.rows(), false));
+        assert_eq!(selection.text().as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn a_changed_letter_ends_a_finished_selection_and_refreshes_a_held_one() {
+        let mut pane = Pane::showing(&["pick me"]);
+        let mut finished = pane.drag(at(100, 0), at(100, 3), 1);
+        let mut held = pane.drag(at(100, 0), at(100, 3), 1);
+        pane.live[0] = row("pack me");
+        assert!(!finished.observe(&pane.rows(), false));
+        assert!(held.observe(&pane.rows(), true));
+        assert_eq!(held.text().as_deref(), Some("pack"));
+    }
+
+    #[test]
+    fn a_page_that_brings_different_text_ends_a_finished_selection() {
+        let mut pane = Pane::showing(&["pick me", "1"]);
+        let mut selection = pane.drag(at(100, 0), at(100, 3), 1);
+        pane.print(&["2"]);
+        pane.land_page(100, &["pick me"]);
+        assert!(selection.observe(&pane.rows(), false), "the same text");
+        pane.land_page(100, &["pack me"]);
+        assert!(!selection.observe(&pane.rows(), false));
+    }
+
+    // --- What always ends one ----------------------------------------------------------------
+
+    #[test]
+    fn a_selection_whose_rows_are_gone_ends_whether_or_not_it_is_being_dragged() {
+        type Change = fn(&mut Pane);
+        let cases: [(&str, Change); 4] = [
+            ("a new epoch", |pane| {
+                pane.top_row.epoch = 1;
+                pane.oldest_row.epoch = 1;
+            }),
+            ("the alternate screen", |pane| pane.alternate_screen = true),
+            ("its first row pruned", |pane| pane.oldest_row = id(101)),
+            ("the grid ends above its last row", |pane| {
+                pane.live.truncate(1);
+            }),
+        ];
+        for dragging in [false, true] {
+            for (what, change) in cases {
+                let mut pane = Pane::showing(&["one", "two", "three"]);
+                let mut selection = pane.drag(at(100, 0), at(101, 1), 1);
+                assert!(selection.observe(&pane.rows(), dragging));
+                change(&mut pane);
+                assert!(
+                    !selection.observe(&pane.rows(), dragging),
+                    "{what}, dragging: {dragging}"
+                );
+            }
+        }
+    }
+
+    // --- Drags across history and output -----------------------------------------------------
+
+    #[test]
+    fn a_drag_from_the_live_screen_into_scrollback_takes_both() {
+        let mut pane = Pane::showing(&["live 0", "live 1"]);
+        pane.land_page(97, &["held 7", "held 8", "held 9"]);
+        let text = "8\nheld 9\nlive";
+        assert_eq!(pane.dragged_text(at(100, 3), at(98, 5), 1), text);
+        assert_eq!(pane.dragged_text(at(98, 5), at(100, 3), 1), text);
+    }
+
+    #[test]
+    fn a_drag_up_to_a_hole_stops_at_the_start_of_the_row_below_it() {
+        let mut pane = Pane::showing(&["live 0"]);
+        pane.land_page(99, &["held 9"]);
+        let selection = pane.drag(at(100, 3), at(90, 5), 1);
+        assert_eq!(selection.text().as_deref(), Some("held 9\nlive"));
+    }
+
+    #[test]
+    fn rows_that_scroll_past_during_a_drag_are_all_selected() {
+        let mut pane = Pane::showing(&["0", "1", "2"]);
+        let mut selection = pane.press(at(100, 0), 1);
+        for lines in [["3", "4"], ["5", "6"]] {
+            pane.print(&lines);
+            assert!(selection.observe(&pane.rows(), true));
+            assert_eq!(selection.text(), None, "the pointer has not moved");
+        }
+        selection.extend(at(106, 0), &pane.rows());
+        assert_eq!(selection.text().as_deref(), Some("0\n1\n2\n3\n4\n5\n6"));
+    }
+
+    #[test]
+    fn a_drag_stops_at_a_hole_and_goes_on_by_itself_once_history_fills_it() {
+        let mut pane = Pane::showing(&["0", "1"]);
+        let mut selection = pane.press(at(100, 0), 1);
+        // One update skips rows 102 and 103 entirely.
+        pane.print(&["2", "3", "4", "5"]);
+        assert!(selection.observe(&pane.rows(), true));
+
+        selection.extend(at(105, 0), &pane.rows());
+        assert_eq!(selection.text().as_deref(), Some("0\n1"));
+        assert_eq!(
+            highlighted(&selection, 99..107),
+            [(100, 0..u16::MAX), (101, 0..u16::MAX)],
+            "the highlight ends where the text does"
+        );
+
+        pane.land_page(102, &["2", "3"]);
+        assert!(selection.observe(&pane.rows(), true));
+        assert_eq!(selection.text().as_deref(), Some("0\n1\n2\n3\n4\n5"));
+    }
+}

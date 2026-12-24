@@ -12,6 +12,7 @@
 //! `AppWindow::last_applied_seq` says why.
 
 mod accessibility;
+mod actions;
 mod client;
 pub mod clock;
 mod ime;
@@ -21,6 +22,7 @@ mod metrics;
 mod model;
 mod mouse;
 mod scrollback;
+mod selection;
 mod size;
 mod startup;
 mod terminal_element;

@@ -1,0 +1,55 @@
+# Shift selects text over a program that asked for the mouse, and the program hears nothing
+# of it (`a-terminal-to-use-every-day` task 11).
+#
+# `program`: the decoder from `mouse-release-outside-grid.toml`. It turns on button-motion
+# tracking and SGR reports (modes 1002 and 1006), then prints one line for each report.
+program = ["bash", "-c", "for i in $(seq 1 10); do echo \"line $i of text\"; done; stty raw -echo; printf '\\033[2 q\\033[?1006h\\033[?1002h'; exec perl -e '$|=1; binmode STDIN; my $buf = \"\"; while (sysread(STDIN, my $chunk, 1)) { $buf .= $chunk; if ($buf =~ /\\x1b\\[<(\\d+);(\\d+);(\\d+)([Mm])$/) { my $label = $4 eq \"M\" ? ($1 & 32 ? \"DRAG\" : \"PRESS\") : \"RELEASE\"; print \"$label col=$2 row=$3\\r\\n\"; $buf = \"\"; } $buf = substr($buf, -32) if length($buf) > 64; }'"]
+
+[[step]]
+wait_ms = 500
+
+# A Shift-drag. Each `no-output` is checked over the wait after it: a report would print.
+[[step]]
+mouse = "down"
+column = 5
+row = 2
+shift = true
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+# Shift is let go here, and the gesture is still the app's own.
+[[step]]
+mouse = "move"
+column = 8
+row = 5
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "up"
+column = 8
+row = 5
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+# A plain press belongs to the program, and clears the highlight.
+[[step]]
+mouse = "down"
+column = 20
+row = 8
+
+[[step]]
+mouse = "move"
+column = 22
+row = 8
+
+[[step]]
+mouse = "up"
+column = 22
+row = 8

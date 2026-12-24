@@ -1,0 +1,67 @@
+# A mouse step at a raw pixel point outside any pane's grid (`a-window-to-work-in` task 15, R15):
+# a press and a drag in the right pane's padding, which no grid cell can name.
+#
+# Geometry, in the window's own 900x600: two panes side by side, 6px (`PANE_GAP.resting`) from
+# the edges and from each other, so the left one spans x 6..447 and the right one 453..894. A
+# pane's grid is inset a further 14px left and right and 8px top and bottom
+# (`terminal_element::CONTENT_PADDING_HORIZONTAL`/`VERTICAL`), so the right grid starts at x 467.
+# x = 460 is in the right pane and outside its grid.
+#
+# The left pane starts current. The press at x = 460 is confirmed by the tab itself: the right
+# pane, the second of two, must become current in the server and in the window, so the step
+# fails if the event did not reach the pane drawn there. The drag then starts in the same
+# padding of the now current pane and ends inside its grid, which selects text: the still after
+# the release shows the highlight. Neither program asks for mouse reports.
+program = ["sh", "-c", "printf '\\033[2 qLEFT PANE'; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf '\\033[2 qRIGHT PANE'; exec sleep 1000"]
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "down"
+x = 460.0
+y = 300.0
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+mouse = "up"
+x = 460.0
+y = 300.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "down"
+x = 460.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "move"
+x = 520.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "up"
+x = 520.0
+y = 20.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200

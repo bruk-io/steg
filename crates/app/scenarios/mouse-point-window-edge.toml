@@ -1,19 +1,12 @@
-# `a-window-to-work-in` task 15's own proof (R15, this task's own "Done when"): a mouse
-# step addressed by a raw pixel point, not a grid cell, dispatched through the same real
-# `Window::dispatch_event`/`on_mouse_down`/`on_mouse_up` path the grid-cell form already
-# uses ([`scenario::Step::Mouse`]'s own doc on `MouseAt::Point`). Two points in one pane
-# prove both directions: a point well inside the pane's own grid (reached the same way a
-# cell would be) produces the mouse-reporting program's own SGR bytes, and a point in the
-# window's own outer margin - outside every pane's grid - produces nothing at all,
-# `on_mouse_down`'s own documented refusal ("outside the terminal grid's own painted
-# margin... nothing is reported or selected there", `crates/app/src/window.rs`), confirmed
-# here through this new step kind directly, not only read about.
+# The other half of `mouse-point-pane-padding.toml` (`a-window-to-work-in` task 15, R15): a raw
+# pixel point that reaches a program, and one that reaches nothing. A press well inside the one
+# pane's grid produces the mouse-reporting program's own SGR bytes; a press in the window's own
+# outer margin, in no pane's rectangle (`mouse::pane_at_point`), produces nothing.
 #
 # Geometry: the window is a fixed 900x600 (`main.rs`'s own `open_window` size). With no
-# split at all, the one pane's own grid is the whole content rectangle, inset by
-# `PANE_GAP.resting` (6px, `crates/ui/src/foundations/generated.rs`) on every edge
-# (`crates/app/src/layout.rs`'s own single-leaf case) - from (6, 6) to (894, 594). `x = 2.0`
-# sits inside that 6px margin, strictly outside the grid; `x = 450.0` sits well inside it.
+# split at all, the one pane's own grid is inside the pane's rectangle, which is the window
+# inset by `PANE_GAP.resting` (6px) on every edge - from (6, 6) to (894, 594). `x = 2.0` sits
+# inside that 6px margin; `x = 450.0` sits well inside the grid.
 #
 # `program`: the same mouse-reporting technique `mouse-report.toml` already uses - `stty raw
 # -echo` (no tty-driven line editing or local echo), a steady-cursor request (`\e[2 q`,
@@ -29,7 +22,7 @@ program = ["sh", "-c", "stty raw -echo; printf '\\033[2 q\\033[?1006h\\033[?1002
 # Settles the mode-enabling printf (the same blind settle wait `scrollback.toml`'s own
 # first step already is, for the same reason).
 [[step]]
-wait_ms = 500
+wait_ms = 200
 
 # A point well inside the one pane's own grid - `cell_at_point` resolves any point inside
 # the pane's own bounds to a real cell, not only one landing exactly on a cell's own
@@ -45,11 +38,9 @@ mouse = "up"
 x = 450.0
 y = 300.0
 
-# The window's own outer margin: `x = 2.0` is inside the 6px gap between the window's own
-# left edge and the one pane's grid (which starts at `x = 6.0`) - outside every pane's
-# grid. `on_mouse_down`'s own margin refusal returns before claiming anything, so nothing
-# reaches this pane's own mouse-reporting program - checked over the following `wait_ms`
-# step, never assumed.
+# The window's own outer margin: `x = 2.0` is left of the one pane's rectangle, which starts at
+# `x = 6.0`. Nothing is claimed and nothing reaches the program - checked over the following
+# `wait_ms` step, never assumed.
 [[step]]
 mouse = "down"
 x = 2.0
@@ -57,4 +48,4 @@ y = 300.0
 confirm = "no-output"
 
 [[step]]
-wait_ms = 500
+wait_ms = 200

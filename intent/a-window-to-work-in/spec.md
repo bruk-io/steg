@@ -339,6 +339,30 @@ A new method, `pane.find`, takes a pane, a text and where to start, and searches
 
 Checked by: server tests of a match in scrollback, on the live screen, across a wrap, across two parts, beside wide characters, after combining marks and in another case, one where changing case changes a letter's length among them, each found exactly once and at its right columns; of a pane whose program has ended; and of rows gone and the alternate screen.
 
+### R45: The window has one strip at its top, holding the traffic lights and the bar
+
+No title bar is drawn above the bar. The bar stays 40px high, with macOS's own close, minimise and zoom buttons at its left, centred on its height, and the track, or the first chip when no session is open, starting 86px from the window's edge. That is `project/App.dc.html`'s top bar (`aria-label="Sessions and tabs"`): 14px, three 12px lights 8px apart, 14px, then the bar's 6px gap. The panes start where the bar ends, as now. While the window is connecting or disconnected the strip is there with the lights and no tabs.
+
+Checked by: a unit test of where the track starts; stills with a session open and with none, showing the room; the lights by hand (C-title-bar).
+
+### R46: Empty bar moves the window, and a double click on it does what macOS is set to do
+
+Empty bar is all of the strip but its tabs, chips and buttons, so the open session's name is part of it. Dragging it moves the window. Double-clicking it does what System Settings has for a window's title bar: zoom, fill, minimise or nothing. Both also work while connecting or disconnected. A press that starts on a tab, a chip or a button never moves the window, however far it is dragged, and two quick clicks there never zoom it. A press on empty bar takes no keyboard focus and reaches no program. While the palette is open its scrim covers the bar, and a press there closes the palette, as elsewhere.
+
+Checked by: tests, with the window's move replaced by a record of being asked, of a drag and a double click begun on empty bar, on the name and on each kind of control, attached and not; the movement itself by hand (C-title-bar).
+
+### R47: In full screen the bar starts at the window's edge
+
+There are no lights in the strip, so no room is left for them: the track starts 6px in, as it does today. Leaving full screen brings back the lights and their room.
+
+Checked by: a unit test of the layout in both states, and one that a window that changes state is drawn with the other; the change itself by hand (C-title-bar).
+
+### R48: The tabs that fit are whole and can be clicked, down to the smallest window
+
+The room for the lights comes out of what the tabs and chips share, and R29's order holds: chips shorten before a tab goes below 120px. The smallest window becomes 346px wide, from 212px, so that it holds the lights, a 72px name, one tab at 72px and the three buttons. When a longer name would push those out, the name is cut with an ellipsis, to no less than 72px.
+
+Checked by: unit tests that nothing in the bar passes the window's right edge, at 346px and at 900px, with a short and a 240px name, one tab and many, in and out of full screen; the existing scenarios that click in the bar, with their points moved.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -385,6 +409,17 @@ This delivers the find part of doc-9 R17. One slice a person can use, with a sma
 - **steg-ui:** the pane caption gains its searching state (`crates/ui/src/molecules/pane_caption.rs`). The glass is already in the icon set; the down chevron is added if it is not.
 
 Decided by an Opus agent for the owner: extending this intent; starting from the last match at or above the bottom of the view, where the design's mock starts from the first of all; the limit of 1,000 on each side of it; the field opening in the pane that stays when a switch fails; the words "searching", "search failed", "not in full-screen programs" and "needs a newer server", on which the design is silent; a shortcut or a click elsewhere closing the field, and the field following a pane that changes by itself; the server keeping nothing between requests; and what C-find leaves out.
+
+### One strip at the top (R45 to R48)
+
+Read in GPUI at the pinned commit (`crates/gpui/src/platform.rs`, `crates/gpui_macos/src/window.rs`):
+
+- **The window** (`run`, `crates/app/src/window.rs`) opens with `appears_transparent`, a `traffic_light_position` and `app_owns_titlebar_drag`. The first runs the content under the title bar and hides its text; the title "steg" stays for macOS's own lists. The last stops macOS from moving the window itself, a tab dragged included, and from delaying clicks near the top.
+- **So the app moves it:** `Window::start_window_move` on the first movement after a press on empty bar, and `Window::titlebar_double_click`, which reads the person's setting. Zed's own title bar does the same; it is GPL, so nothing is copied from it.
+- **`crates/app/src/tabs.rs`** has the strip's left edge as a value of `Window::is_fullscreen`, read at each draw, since a change of state resizes the window. `Pointer<Spot>` already knows whether a control is under the pointer.
+- **`placeholder`** (`window.rs`) gains the empty strip; without it a disconnected window could not be moved. `smallest_window` (`crates/app/src/divider.rs`) gains the width.
+
+Decided by an Opus agent for the owner: the name as empty bar; the palette's scrim over the bar; the 346px and the cut name, on which the design is silent; and full screen starting 6px in, on which it is silent too.
 
 ### The terminal's colours (R26, R27, R28)
 
@@ -610,6 +645,16 @@ Each can be a later slice; none is needed to find something.
 - **Matching case, whole words and patterns:** the design draws no control for them.
 - **Moving within the typed text:** it is edited at its end only, as the palette's is.
 - **Searching every pane at once.** The design says search belongs to one pane.
+
+### C-title-bar: What only a person can check
+- owner: Bruk
+
+The headless capture tool draws no macOS window: no lights, no moving, no double click and no full screen. GPUI's test window also panics when asked to move. After the build is installed, check by hand:
+
+- the lights are centred in the strip, clear of the track, and work. macOS draws them in its own size, not the design's 12px;
+- dragging empty bar and the name moves the window, and dragging a tab does not;
+- a double click on empty bar does what System Settings says;
+- entering and leaving full screen, with no gap left and no lights over the tabs afterwards. With the pointer at the top of a full screen, macOS slides its own menu bar and lights in, which may cover the tabs until it leaves.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

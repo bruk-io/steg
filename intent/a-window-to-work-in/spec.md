@@ -173,7 +173,40 @@ The same files run, in the same order, once each, with the same `ZDOTDIR` (unset
 
 Checked by: a functional test that starts the same throwaway configuration with and without steg's part and compares what each records - the order `.zshenv` and `.zshrc` ran, `ZDOTDIR`, `HISTFILE`, an alias and the prompt - once with no `ZDOTDIR`, and once with a `.zshenv` that sets one; a test that a shell still reads its `.zshrc` when steg's part cannot be written; and a still showing a prompt and an alias from a `.zshrc` beside the status, so a person can see both at once. In their own pane a person sees their own prompt and aliases, and `echo $ZDOTDIR` prints what it prints in any other terminal.
 
+### R26: The sixteen terminal colours are the design's, in a light window and in a dark one
+
+Text, background or underline that a program gives one of the sixteen colours is drawn with that colour's value from the design: "steg dark" in a dark window, "steg light" in a light one (`project/Details.dc.html`, boards 01 and 02; `ansi` in `crates/ui/src/foundations/generated.rs` already holds the same 32 values). When the window changes between light and dark, everything in it changes, scrolled-back output included, with nothing sent by the server. A light and a dark window on the same pane are both right.
+
+Checked by: a kernel test that a cell keeps its colour's number, on the live screen and in a page of scrollback; app tests that one run resolves to the light and the dark value for foreground, background and underline, inverse included, and that a run shaped in one appearance is not reused in the other; stills of the sixteen colours in light and in dark (R28).
+
+### R27: A colour a program sets for itself is drawn as the program set it
+
+This covers a 24-bit colour, one of the 240 colours above the sixteen, and one of the sixteen that the program has changed with OSC 4. After OSC 104 puts a changed colour back, it is the design's again. The design is silent on the 240, so they stay the standard ones.
+
+Checked by: kernel tests for each case, OSC 4 on a colour already on the screen among them; the stills for R26 also show a 24-bit colour and one of the 240, the same in light and in dark.
+
+### R28: The headless capture tool draws a scenario in dark when the scenario asks
+
+It can only draw light today: GPUI's test platform always answers light, and its `set_window_appearance` does nothing. R26 cannot be shown without this. A scenario that does not ask is drawn in light, as now.
+
+Checked by: a parser test; a still of one scenario in light and in dark; an existing scenario's stills unchanged.
+
 ## Design
+
+### The terminal's colours (R26, R27, R28)
+
+Today the server turns every colour number into RGB with the engine's own palette (`resolve_style_color`, `crates/kernel/src/terminal.rs`), and nothing ever sets that palette. The app cannot tell a red the program chose by number from one it chose by value.
+
+**The app resolves the sixteen; the server resolves everything else.** The server cannot do it, because a screen is shared and one window may be light while another is dark.
+
+- **sdk:** `CellStyle` gains three optional fields, the number (0 to 15) of the foreground, background and underline colour. They are left out when empty and default to none (`.claude/rules/sdk.md`), so an older app and an older server both still work and show the colours they show today.
+- **kernel:** the RGB is still always sent, so a client still never needs a palette (decision-2 section 3); the number is extra. It is sent only while that entry of the engine's current palette equals the engine's default, which is how an OSC 4 change is told apart. Live rows and scrollback pages share the one function.
+- **app:** `to_text_run` uses the theme's `ansi` value when there is a number, and the RGB when there is not. `run_key` includes the resolved colours, or a cached line would keep the old appearance.
+- **Capture tool:** a scenario says `appearance = "dark"`. It is passed to `AppWindow` the way `reduce_motion` already is; the shipped app keeps following the system.
+
+**Limit, accepted:** a program that uses OSC 4 to set an entry to exactly the engine's default value gets the design's colour instead. The engine's bindings do not say which entries were set.
+
+Decided by an Opus agent for the owner: resolving the sixteen in the app, keeping the RGB beside the number, leaving the 240 alone, the limit above, and teaching the capture tool dark first.
 
 ### The shell's half of a typed command's status (R24, R25)
 
@@ -191,7 +224,7 @@ Decided by an Opus agent for the owner: this way of loading, zsh only, no off sw
 
 ### Lineage: requirements in force this spec touches
 
-Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R25 above carries a `- replaces:` line, because none of them ends a requirement in force:
+Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R28 above carries a `- replaces:` line, because none of them ends a requirement in force:
 
 - **doc-10 R20** ("A window shows a session switcher, the current session's tabs, and the current tab's panes. More than one window can be open.") - not replaced. R2 and R14 begin delivering the "current tab's panes" and "current session's tabs" parts of it; the session switcher and more than one window are untouched by this spec and remain open for later work (area of concern C-windows).
 - **doc-10 R28/R29** ("Every action can be bound to a key... a key that is not bound reaches the terminal unchanged.") - not replaced. R17, R18 and R20 begin delivering R28 for the actions this intent's own outcome names; R8 keeps R29's own guarantee, since the action-dispatch layer this spec adds only ever intercepts a bound key, never an unbound one (confirmed by design: the new layer sits above `key_to_bytes`, which is unchanged and still reached whenever no binding matches).
@@ -229,6 +262,8 @@ Checked against the intents that already built the pieces, rather than designed 
 - New organism(s) under `crates/ui/src/organisms/`: whichever doc-17's own level test assigns the pane grid and the bar to (R12) - not pre-decided here.
 - `crates/app/examples/capture_scenario/scenario.rs` and `sampler.rs`: the two new step kinds (R11, R15).
 - `crates/server/src/runtime/start.rs`, with a new module and the zsh file it carries: the shell's half (R24, R25).
+- `crates/sdk/src/screen.rs`, `crates/kernel/src/terminal.rs`, `crates/app/src/terminal_element.rs`: the colour numbers, sent and drawn (R26, R27).
+- `crates/app/src/window.rs` and `crates/app/examples/capture_scenario/`: drawing a scenario in dark (R28).
 
 ### Order of work
 
@@ -238,7 +273,7 @@ R1-R11 (which tab and pane the window shows and how that stays true; every pane 
 
 | Constraint | Met by |
 |---|---|
-| The stopping points "divide M1's work; they add no requirement and move none out of M1". | This spec adds no new requirement number to the product's own numbering (R1-R131); R1-R25 above are this intent's own, beginning delivery of doc-10/doc-15 requirements already in force (Lineage, above), never adding to or moving anything out of M1's own list (doc-1 section 6). |
+| The stopping points "divide M1's work; they add no requirement and move none out of M1". | This spec adds no new requirement number to the product's own numbering (R1-R131); R1-R28 above are this intent's own, beginning delivery of doc-10/doc-15 requirements already in force (Lineage, above), never adding to or moving anything out of M1's own list (doc-1 section 6). |
 | The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none. | This spec cites doc-1, doc-2, doc-10, doc-15, doc-17, decision-5, decision-7, decision-8, decision-10, decision-11, and the sibling intents' own specs, and rewrites none of their text (Lineage). |
 | The app's design is the Design artifact (decision-10), and its components are built on GPUI directly, in a package of their own (decision-11). | Every visual fact this spec's requirements state (R3, R6, R12-R14, R19, R21) is read directly from the artifact and cited to the page and story it came from; R12 builds the new caption and tab molecules in `steg-ui`, on GPUI, per doc-17's own rules. |
 | GPUI comes from Zed's own repository at one pinned commit. The `gpui-pre` republish is a fallback only Bruk can choose. | Nothing in this spec's design touches the GPUI pin (`crates/app/CLAUDE.md`'s own rule: changing it is its own change). |
@@ -345,6 +380,11 @@ doc-1 section 6's own release table names "the empty window and ended programs" 
 - owner: Bruk
 
 Named under R3. The artifact states this rule plainly (a 1px outline on every surface, 2px in the session colour on the active pane, under macOS's own Increase Contrast setting), but nothing in `crates/app/src/accessibility.rs` reads that system setting today - its one existing read, for Reduce Motion, is still a stub (`reduce_motion_enabled()`, TASK-1.63). Building a real read for Increase Contrast is the same shape of work, not something R3's own gap-and-rectangle mechanism needs in order to be true in ordinary mode.
+
+### C-program-colours: A program cannot set or ask for the terminal's own text and background colours
+- owner: Bruk
+
+Found while writing R27, and unchanged by it. The app draws default text, the background and the cursor from its theme, so a program that sets them (OSC 10, 11 and 12) changes nothing. Nothing in the server sends the engine's replies back to a program either, so one that asks for the background, to choose its own light or dark colours, gets no answer. An answer needs a rule for a pane shown in a light and a dark window at once. Proposed: a slice of its own.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

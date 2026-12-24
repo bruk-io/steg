@@ -57,7 +57,9 @@ impl Button {
 
 /// Where the buttons are in the frame drawn last. Each says so itself as it is drawn.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Places(Rc<RefCell<Vec<(Button, Bounds<Pixels>)>>>);
+pub(crate) struct Places(Rc<RefCell<Vec<Place>>>);
+
+type Place = (Button, Bounds<Pixels>);
 
 impl Places {
     /// Forgets them all, for the next frame to say.

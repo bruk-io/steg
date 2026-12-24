@@ -136,6 +136,10 @@ fn action_of(kind: IconKind, pane: PaneId) -> Option<(&'static str, PaneAction, 
 /// Draws the button for `kind` in `pane`'s caption, if there is one. A split that does not fit
 /// is drawn muted ("A split that would make either half smaller is refused, and the split
 /// button goes muted", `Organisms.dc.html`, card 04). No press on a button reaches the pane.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the button is, how it stands, and the two things it reports"
+)]
 pub(crate) fn button<C, P>(
     kind: IconKind,
     pane: PaneId,

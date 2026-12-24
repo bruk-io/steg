@@ -531,7 +531,7 @@ fn tooltip_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
         let button = icon_button::render(
             format!("gallery-tooltip-{label}"),
             IconKind::SplitVertical,
-            ICON_BUTTON.pane_header,
+            pane_caption::CONTROL_SIZE,
             icon_button::State::UnderPointer,
             theme,
             |_, _, _| {},
@@ -1268,6 +1268,7 @@ impl Render for Gallery {
                 muted,
                 icon_button_gallery(theme, muted),
             ))
+            .child(section("Tooltip", muted, tooltip_gallery(theme, muted)))
             .child(section("Button", muted, button_gallery(theme, muted)))
             .child(section("Tab", muted, tabs))
             .child(section("Session chip", muted, chips))

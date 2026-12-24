@@ -114,9 +114,12 @@ fn every_kind_of_input_is_the_fields_or_nobodys() {
     }
 }
 
+/// Its name, what it does, and the first call it sends.
+type Shortcut = (&'static str, fn(&mut Phase), &'static str);
+
 #[test]
 fn a_shortcut_or_a_click_elsewhere_closes_it_and_does_what_it_does() {
-    let ways: [(&str, fn(&mut Phase), &str); 10] = [
+    let ways: [Shortcut; 10] = [
         (
             "split",
             |phase| {

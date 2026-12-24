@@ -173,12 +173,11 @@ pub enum Step {
     /// the same `wait::wait_for_pane_output`/`sampler::wait_for_model_seq` pair a
     /// `Step::Key` already is (`sampler::run`'s own doc on this step's arm).
     PaneInput(String),
-    /// A mouse press, release or drag-step at grid cell `(column, row)` (task 10's own
-    /// addition, R5/R6's event half), with `button` held and `shift` the one modifier
-    /// task 10's own decision function reads. Dispatched through `Window::dispatch_event`,
-    /// the same mechanism every other step above uses, at the real pixel position
-    /// `AppWindow::pixel_for_cell` reports for that cell (that method's own doc) - never a
-    /// fixed point, so a scenario naming a cell actually lands there, through the app's own
+    /// A mouse press, release or drag-step, with `button` held and `shift` the one
+    /// modifier task 10's own decision function reads. Dispatched through `Window::
+    /// dispatch_event`, the same mechanism every other step above uses, at the real pixel
+    /// position `at` resolves to ([`MouseAt`]'s own doc) - never a fixed point for the grid-
+    /// cell form, so a scenario naming a cell actually lands there, through the app's own
     /// real `on_mouse_down`/`on_mouse_up`/`on_mouse_move` handlers, never a back door
     /// straight into `mouse::decide`.
     ///
@@ -187,11 +186,17 @@ pub enum Step {
     /// program bytes it echoes back (`Confirm::SeqAdvances`, almost always right here); one
     /// that decides "select" instead sends nothing at all yet (task 11's own job, not built
     /// here), the same shape a key with no mapped effect has, so a scenario demonstrating
-    /// that case says `Confirm::NoOutput` and is checked the same way.
+    /// that case says `Confirm::NoOutput` and is checked the same way. A raw-point press
+    /// (`a-window-to-work-in` task 15, R15) is the scenario author's own claim in the same way,
+    /// never guessed by this step kind from where the point happens to be; one that acts on the
+    /// tab is a [`Step::MouseForTab`] instead.
     Mouse {
         action: MouseAction,
-        column: u16,
-        row: u16,
+        /// Where this gesture lands - a grid cell or a raw pixel point ([`MouseAt`]'s own
+        /// doc). One field, one enum, not two optional pairs: both named or neither would
+        /// be representable with four plain fields, which this type refuses to allow
+        /// (`.claude/rules/rust.md`'s "illegal states should not be representable").
+        at: MouseAt,
         button: MouseButton,
         shift: bool,
         confirm: Confirm,
@@ -218,6 +223,19 @@ pub enum Step {
     /// in hand - the same reasoning that makes a bounded `Step::ExpectPaneCount` right after
     /// one still correct rather than racing it.
     Call(ApiCall),
+    /// A mouse gesture at a raw pixel point that acts on the tab rather than on a program, such
+    /// as a click that focuses another pane. Confirmed as [`Step::KeyForTab`] is, by the tab
+    /// taking the shape named and the window's own current pane agreeing, so the next frame is
+    /// sampled only once the request the gesture made has been answered. It exists for the point
+    /// form alone, where what is under the pointer is what the scenario is asserting about.
+    MouseForTab {
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        shift: bool,
+        expected: TabShape,
+    },
     /// `a-window-to-work-in` task 09's own addition: a declarative, server-side assertion - the
     /// scenario author's own literal expected pane count for the one tab this harness ever
     /// runs, checked by a fresh `pane.list` over the wait connection (never inferred from how
@@ -228,6 +246,25 @@ pub enum Step {
     /// always resolve on its first pass - a condition genuinely checked, never merely assumed
     /// to already hold.
     ExpectPaneCount(usize),
+}
+
+/// Where a [`Step::Mouse`] lands - `a-window-to-work-in` task 15's own addition (R15):
+/// a sibling form of the step's own address, kept as a two-case enum rather than a third
+/// optional pair of fields on [`Step::Mouse`] itself, so "both named" and "neither named"
+/// are both unrepresentable (`.claude/rules/rust.md`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MouseAt {
+    /// Task 10's own original form: a grid cell of the window's current pane, resolved to a
+    /// real pixel position through `AppWindow::pixel_for_cell` (`sampler::cell_position`'s own
+    /// doc).
+    Cell { column: u16, row: u16 },
+    /// A raw point in the window's own logical pixels, dispatched exactly where named, with no
+    /// pane or grid looked up - the only way to address a part of the window no pane's grid
+    /// covers: the gap between two panes, the window's own outer margin, a pane's padding, or
+    /// (once drawn) a tab, a caption button or the split handle. What is there decides what
+    /// happens: a press in the gap or the margin reaches nothing, and one in another pane's
+    /// padding focuses that pane (`AppWindow::on_mouse_down`).
+    Point { x: f32, y: f32 },
 }
 
 /// What a [`Step::KeyForTab`] leaves: how many panes the tab has, and which one is current,
@@ -301,11 +338,13 @@ struct RawSetupCall {
 /// with `expect_tab = { panes = N, current = N }`, `wait_ms = ...`, `text = "..."`, `focus =
 /// true`/`focus = false`, `scroll = N` (optionally with `report = true`), `pane_input = "..."`,
 /// `mouse = "down"`/`"up"`/`"move"` with `column`/`row` and optionally
-/// `button`/`shift`/`confirm`, `call = "..."` with an optional `[step.params]` table
-/// (`a-window-to-work-in` task 09's own addition), or `expect_pane_count = N` (that same task's
-/// own second addition) - exactly one of the eleven, never more than one and never none -
-/// `untagged` picks the matching shape by which field is present, so a scenario author's
-/// mistake (two, or neither) is a parse error naming the step, not a silently wrong one.
+/// `button`/`shift`/`confirm`, the same `mouse` with `x`/`y` instead of `column`/`row` and
+/// optionally `confirm` or `expect_tab` (`a-window-to-work-in` task 15, R15), `call = "..."`
+/// with an optional `[step.params]` table (`a-window-to-work-in` task 09's own addition), or
+/// `expect_pane_count = N` (that same task's own second addition) - exactly one of these,
+/// never more than one and never none - `untagged` picks the matching shape by which field is
+/// present, so a scenario author's mistake (two, or neither) is a parse error naming the step,
+/// not a silently wrong one.
 ///
 /// `deny_unknown_fields` on the enum itself (task 09's own addition, confirmed directly
 /// against this crate's own `toml`/`serde` versions before relying on it, not assumed from
@@ -317,7 +356,10 @@ struct RawSetupCall {
 /// together with its own optional `confirm`) still parses, while one naming a field that
 /// does not belong to the variant `untagged` is trying no longer does - re-confirmed below
 /// for `scroll`/`pane_input`/`mouse` specifically, not only inherited by extension from
-/// `key`/`wait_ms`.
+/// `key`/`wait_ms`, and for `mouse`/`x`/`y` against `mouse`/`column`/`row` specifically
+/// (task 15's own addition: the two mouse forms share one TOML key, `mouse`, told apart only
+/// by which of `column`/`row` or `x`/`y` the rest of the table names - confirmed directly
+/// below, not assumed from the shared-key forms above already working).
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum RawStep {
@@ -356,7 +398,7 @@ enum RawStep {
     PaneInput {
         pane_input: String,
     },
-    /// Task 10's own addition ([`Step::Mouse`]'s own doc).
+    /// Task 10's own addition ([`Step::Mouse`]'s own doc): the grid-cell form.
     Mouse {
         mouse: RawMouseAction,
         column: u16,
@@ -367,6 +409,39 @@ enum RawStep {
         shift: bool,
         #[serde(default)]
         confirm: RawConfirm,
+    },
+    /// `a-window-to-work-in` task 15's own addition (R15, [`MouseAt::Point`]'s own doc): the
+    /// same gesture's raw-pixel-point form - a sibling `RawStep` variant, never a third
+    /// optional pair of fields added to the variant above, so every existing scenario naming
+    /// `column`/`row` keeps parsing exactly as it always has, through the variant above,
+    /// unchanged (the task's own "keeps the existing grid-cell form's own callers
+    /// unchanged"). Both variants share the TOML key `mouse` (naming which of the three
+    /// gestures, [`RawMouseAction`]'s own doc) - `untagged` tells them apart by which of
+    /// `column`/`row` or `x`/`y` the rest of the table names, the same mechanism that
+    /// already tells `Key` and `Wait` apart above; a table naming neither pair, or both,
+    /// matches no variant at all and is refused (confirmed directly below, not assumed).
+    MousePoint {
+        mouse: RawMouseAction,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: RawMouseButton,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        confirm: RawConfirm,
+    },
+    /// [`Step::MouseForTab`]'s own shape, apart from `MousePoint` so that `deny_unknown_fields`
+    /// refuses a step naming both `expect_tab` and `confirm`.
+    MousePointForTab {
+        mouse: RawMouseAction,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: RawMouseButton,
+        #[serde(default)]
+        shift: bool,
+        expect_tab: TabShape,
     },
     /// `a-window-to-work-in` task 09's own addition ([`Step::Call`]'s own doc): `params` is a
     /// named, nested table (`[step.params]`), never flattened alongside `call` the way a
@@ -437,6 +512,26 @@ fn confirm_from_raw(raw: RawConfirm) -> Confirm {
     }
 }
 
+/// `RawMouseAction` -> `MouseAction`, shared by `RawStep::Mouse` and `RawStep::MousePoint`
+/// (`a-window-to-work-in` task 15's own addition: the same conversion, by the same code,
+/// never a second copy for the point form's own raw shape).
+fn mouse_action_from_raw(raw: RawMouseAction) -> MouseAction {
+    match raw {
+        RawMouseAction::Down => MouseAction::Down,
+        RawMouseAction::Up => MouseAction::Up,
+        RawMouseAction::Move => MouseAction::Move,
+    }
+}
+
+/// `RawMouseButton` -> `MouseButton`, shared the same way `mouse_action_from_raw` is.
+fn mouse_button_from_raw(raw: RawMouseButton) -> MouseButton {
+    match raw {
+        RawMouseButton::Left => MouseButton::Left,
+        RawMouseButton::Right => MouseButton::Right,
+        RawMouseButton::Middle => MouseButton::Middle,
+    }
+}
+
 /// Converts one parsed `[[step]]` into its [`Step`] value - pulled out of [`Scenario::load`]
 /// so it has its own unit tests independent of reading a scenario file at all (`load`'s own
 /// path-carrying checks, such as an empty `text` step, stay in `load` itself, over the
@@ -480,22 +575,42 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
             shift,
             confirm,
         } => Step::Mouse {
-            action: match mouse {
-                RawMouseAction::Down => MouseAction::Down,
-                RawMouseAction::Up => MouseAction::Up,
-                RawMouseAction::Move => MouseAction::Move,
-            },
-            column,
-            row,
-            button: match button {
-                RawMouseButton::Left => MouseButton::Left,
-                RawMouseButton::Right => MouseButton::Right,
-                RawMouseButton::Middle => MouseButton::Middle,
-            },
+            action: mouse_action_from_raw(mouse),
+            at: MouseAt::Cell { column, row },
+            button: mouse_button_from_raw(button),
+            shift,
+            confirm: confirm_from_raw(confirm),
+        },
+        RawStep::MousePoint {
+            mouse,
+            x,
+            y,
+            button,
+            shift,
+            confirm,
+        } => Step::Mouse {
+            action: mouse_action_from_raw(mouse),
+            at: MouseAt::Point { x, y },
+            button: mouse_button_from_raw(button),
             shift,
             confirm: confirm_from_raw(confirm),
         },
         RawStep::Call { call, params } => Step::Call(api_call_from_raw(call, params)?),
+        RawStep::MousePointForTab {
+            mouse,
+            x,
+            y,
+            button,
+            shift,
+            expect_tab,
+        } => Step::MouseForTab {
+            action: mouse_action_from_raw(mouse),
+            x,
+            y,
+            button: mouse_button_from_raw(button),
+            shift,
+            expected: expect_tab,
+        },
         RawStep::ExpectPaneCount { expect_pane_count } => Step::ExpectPaneCount(expect_pane_count),
     })
 }
@@ -707,7 +822,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Confirm, MouseAction, MouseButton, RawFile, RawSetupCall, RawStep, Step, TabShape,
+        Confirm, MouseAction, MouseAt, MouseButton, RawFile, RawSetupCall, RawStep, Step, TabShape,
         api_call_from_raw, setup_call_from_raw, step_from_raw,
     };
 
@@ -1047,8 +1162,7 @@ mod tests {
             step_from_raw(raw).unwrap(),
             Step::Mouse {
                 action: MouseAction::Down,
-                column: 5,
-                row: 3,
+                at: MouseAt::Cell { column: 5, row: 3 },
                 button: MouseButton::Left,
                 shift: false,
                 confirm: Confirm::SeqAdvances,
@@ -1100,8 +1214,7 @@ mod tests {
             step_from_raw(raw).unwrap(),
             Step::Mouse {
                 action: MouseAction::Down,
-                column: 7,
-                row: 2,
+                at: MouseAt::Cell { column: 7, row: 2 },
                 button: MouseButton::Right,
                 shift: true,
                 confirm: Confirm::NoOutput,
@@ -1120,6 +1233,179 @@ mod tests {
             result.is_err(),
             "a step naming mouse alongside another variant's own field should be refused, \
              not silently parsed as one of them with the other field ignored"
+        );
+    }
+
+    // --- `a-window-to-work-in` task 15's own addition (R15): `mouse` with `x`/`y` -----------
+
+    /// `mouse = "down"` with `x`/`y` parses to the right [`Step::Mouse`] value, with
+    /// [`MouseAt::Point`] rather than [`MouseAt::Cell`] - the discriminator this whole
+    /// addition rests on, confirmed directly rather than assumed from the cell form above
+    /// already working (`RawStep`'s own doc on why this needed its own probe).
+    #[test]
+    fn mouse_point_down_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("mouse = \"down\"\nx = 450.0\ny = 300.0\n")
+            .expect("a bare mouse-point-down step with x/y");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Mouse {
+                action: MouseAction::Down,
+                at: MouseAt::Point { x, y },
+                button: MouseButton::Left,
+                shift: false,
+                confirm: Confirm::SeqAdvances,
+            } if x == 450.0 && y == 300.0
+        ));
+    }
+
+    /// The existing grid-cell form keeps parsing to [`MouseAt::Cell`] exactly as it always
+    /// has - a regression guard for every scenario written before this task, run beside the
+    /// point form's own new test above rather than only trusted from the shared `Mouse`
+    /// variant being otherwise untouched.
+    #[test]
+    fn mouse_cell_down_still_parses_to_the_cell_form() {
+        let raw: RawStep = toml::from_str("mouse = \"down\"\ncolumn = 5\nrow = 3\n")
+            .expect("a bare mouse-cell-down step with column/row");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Mouse {
+                at: MouseAt::Cell { column: 5, row: 3 },
+                ..
+            }
+        ));
+    }
+
+    /// `mouse = "up"` with `x`/`y` parses to the opposite action - R6's own "a branch... has
+    /// its own test", the same pair the cell form's own `mouse_up_parses_to_the_right_step`
+    /// already proves for its own variant.
+    #[test]
+    fn mouse_point_up_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("mouse = \"up\"\nx = 1.0\ny = 1.0\n")
+            .expect("a bare mouse-point-up step with x/y");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Mouse {
+                action: MouseAction::Up,
+                at: MouseAt::Point { .. },
+                ..
+            }
+        ));
+    }
+
+    /// `mouse = "move"` with `x`/`y` parses to the third action - the point form's own drag.
+    #[test]
+    fn mouse_point_move_parses_to_the_right_step() {
+        let raw: RawStep = toml::from_str("mouse = \"move\"\nx = 1.0\ny = 1.0\n")
+            .expect("a bare mouse-point-move step with x/y");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Mouse {
+                action: MouseAction::Move,
+                at: MouseAt::Point { .. },
+                ..
+            }
+        ));
+    }
+
+    /// Every optional field named explicitly on the point form - `button = "right"`,
+    /// `shift = true`, `confirm = "no-output"` - all parse to their own non-default value,
+    /// the same pair of properties the cell form's own equivalent test already proves.
+    #[test]
+    fn mouse_point_steps_own_optional_fields_all_parse_to_their_named_value() {
+        let raw: RawStep = toml::from_str(
+            "mouse = \"down\"\nx = 7.0\ny = 2.0\nbutton = \"right\"\nshift = true\n\
+             confirm = \"no-output\"\n",
+        )
+        .expect("a mouse-point step naming every optional field");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::Mouse {
+                action: MouseAction::Down,
+                at: MouseAt::Point { x, y },
+                button: MouseButton::Right,
+                shift: true,
+                confirm: Confirm::NoOutput,
+            } if x == 7.0 && y == 2.0
+        ));
+    }
+
+    /// A `[[step]]` naming `mouse` with `x`/`y` alongside another variant's own field (never
+    /// `column`/`row` - that pairing is its own, separate refusal below) is refused - the
+    /// point form's own version of `step_naming_mouse_and_another_field_is_refused`.
+    #[test]
+    fn step_naming_mouse_point_and_another_field_is_refused() {
+        let result: Result<RawStep, _> =
+            toml::from_str("mouse = \"down\"\nx = 1.0\ny = 1.0\nfocus = true\n");
+        assert!(
+            result.is_err(),
+            "a step naming mouse/x/y alongside another variant's own field should be \
+             refused, not silently parsed as one of them with the other field ignored"
+        );
+    }
+
+    /// A point step naming `expect_tab` is confirmed by the tab, not by pane output.
+    #[test]
+    fn a_mouse_point_with_expect_tab_parses_to_a_gesture_confirmed_by_the_tab() {
+        let raw: RawStep = toml::from_str(
+            "mouse = \"down\"\nx = 460.0\ny = 300.0\nexpect_tab = { panes = 2, current = 2 }\n",
+        )
+        .expect("a mouse-point step naming `expect_tab`");
+        assert!(matches!(
+            step_from_raw(raw).unwrap(),
+            Step::MouseForTab {
+                action: MouseAction::Down,
+                button: MouseButton::Left,
+                shift: false,
+                expected: TabShape {
+                    panes: 2,
+                    current: 2
+                },
+                ..
+            }
+        ));
+    }
+
+    /// The two say how the same gesture is confirmed, and `expect_tab` belongs to the point
+    /// form alone.
+    #[test]
+    fn a_mouse_step_with_a_misplaced_expect_tab_is_refused() {
+        for text in [
+            "mouse = \"down\"\nx = 1.0\ny = 1.0\nconfirm = \"no-output\"\n\
+             expect_tab = { panes = 2, current = 2 }\n",
+            "mouse = \"down\"\ncolumn = 1\nrow = 1\nexpect_tab = { panes = 2, current = 2 }\n",
+        ] {
+            let result: Result<RawStep, _> = toml::from_str(text);
+            assert!(result.is_err(), "{text:?} should be refused");
+        }
+    }
+
+    /// A `[[step]]` naming both address forms at once - `column`/`row` *and* `x`/`y` - is
+    /// refused rather than silently resolved to one of them: `deny_unknown_fields` applies
+    /// to each variant in turn (`RawStep`'s own doc), so the cell variant sees `x`/`y` as
+    /// unknown and the point variant sees `column`/`row` as unknown, and neither accepts
+    /// the table - confirmed directly, the exact case the task's own design (`MouseAt` as
+    /// one enum, never two optional pairs on one struct) exists to make unrepresentable.
+    #[test]
+    fn step_naming_both_cell_and_point_fields_is_refused() {
+        let result: Result<RawStep, _> =
+            toml::from_str("mouse = \"down\"\ncolumn = 1\nrow = 1\nx = 1.0\ny = 1.0\n");
+        assert!(
+            result.is_err(),
+            "a step naming column/row together with x/y should be refused, not silently \
+             resolved to one address form with the other ignored"
+        );
+    }
+
+    /// A `[[step]]` naming `mouse` with neither address form - no `column`/`row` and no
+    /// `x`/`y` - is refused: both existing mouse variants require their own pair, so a bare
+    /// `mouse = "down"` matches neither.
+    #[test]
+    fn step_naming_mouse_with_neither_address_form_is_refused() {
+        let result: Result<RawStep, _> = toml::from_str("mouse = \"down\"\n");
+        assert!(
+            result.is_err(),
+            "a step naming mouse with neither column/row nor x/y should be refused, not \
+             parsed to some default point or cell"
         );
     }
 

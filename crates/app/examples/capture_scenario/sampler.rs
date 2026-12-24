@@ -347,19 +347,36 @@ fn cell_position(drawing: &mut Drawing<'_>, column: u16, row: u16) -> gpui::Poin
         })
 }
 
-/// Dispatches a mouse button press at grid cell `(column, row)` through gpui's own,
-/// always-public `Window::dispatch_event(PlatformInput::MouseDown(MouseDownEvent { .. }),
-/// cx)` - the same mechanism [`dispatch`]/[`dispatch_scroll`] are, never OS-level input
-/// injection (R1), so this reaches `AppWindow::on_mouse_down` exactly the way a real click
-/// would, never a back door straight into `mouse::decide`.
+/// Resolves a [`crate::scenario::MouseAt`] to a real pixel position - [`cell_position`] for
+/// the grid-cell form, unchanged; a raw point (`a-window-to-work-in` task 15's own
+/// addition, R15) dispatched exactly where named, with no pane, grid or window-metrics
+/// lookup involved at all - never routed back through `pixel_for_cell`, which only ever
+/// answers for a cell inside one named pane's own grid and could not address a point
+/// outside every pane's grid in the first place (`MouseAt::Point`'s own doc on why this
+/// form exists).
+fn mouse_position(
+    drawing: &mut Drawing<'_>,
+    at: crate::scenario::MouseAt,
+) -> gpui::Point<gpui::Pixels> {
+    match at {
+        crate::scenario::MouseAt::Cell { column, row } => cell_position(drawing, column, row),
+        crate::scenario::MouseAt::Point { x, y } => gpui::point(gpui::px(x), gpui::px(y)),
+    }
+}
+
+/// Dispatches a mouse button press at `position` through gpui's own, always-public
+/// `Window::dispatch_event(PlatformInput::MouseDown(MouseDownEvent { .. }), cx)` - the same
+/// mechanism [`dispatch`]/[`dispatch_scroll`] are, never OS-level input injection (R1), so
+/// this reaches `AppWindow::on_mouse_down` exactly the way a real click would, never a back
+/// door straight into `mouse::decide`. `position` is resolved by the caller
+/// ([`mouse_position`]'s own doc) - either form of [`crate::scenario::MouseAt`] ends up
+/// here as the identical, real `gpui::Point<Pixels>` a genuine pointer event would carry.
 fn dispatch_mouse_down(
     drawing: &mut Drawing<'_>,
-    column: u16,
-    row: u16,
+    position: gpui::Point<gpui::Pixels>,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
-    let position = cell_position(drawing, column, row);
     let event = MouseDownEvent {
         button: gpui_mouse_button(button),
         position,
@@ -381,12 +398,10 @@ fn dispatch_mouse_down(
 /// [`dispatch_mouse_down`]'s own sibling for a release.
 fn dispatch_mouse_up(
     drawing: &mut Drawing<'_>,
-    column: u16,
-    row: u16,
+    position: gpui::Point<gpui::Pixels>,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
-    let position = cell_position(drawing, column, row);
     let event = MouseUpEvent {
         button: gpui_mouse_button(button),
         position,
@@ -410,12 +425,10 @@ fn dispatch_mouse_up(
 /// Move`'s own doc on why this is the only move this harness simulates).
 fn dispatch_mouse_move(
     drawing: &mut Drawing<'_>,
-    column: u16,
-    row: u16,
+    position: gpui::Point<gpui::Pixels>,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
-    let position = cell_position(drawing, column, row);
     let event = MouseMoveEvent {
         position,
         pressed_button: Some(gpui_mouse_button(button)),
@@ -435,18 +448,22 @@ fn dispatch_mouse_move(
 /// Dispatches one [`crate::scenario::MouseAction`] through whichever of [`dispatch_mouse_
 /// down`]/[`dispatch_mouse_up`]/[`dispatch_mouse_move`] it names - the one place `Step::
 /// Mouse`'s own two confirm arms (`run`'s own match, below) share the dispatch itself.
+/// `at` is resolved to a real pixel position once, here, through [`mouse_position`], before
+/// either gesture is dispatched (`a-window-to-work-in` task 15's own addition, R15: the one
+/// change this task makes to this function's own shape, keeping every grid-cell caller's
+/// own behaviour unchanged).
 fn dispatch_mouse(
     drawing: &mut Drawing<'_>,
     action: MouseAction,
-    column: u16,
-    row: u16,
+    at: crate::scenario::MouseAt,
     button: crate::scenario::MouseButton,
     shift: bool,
 ) {
+    let position = mouse_position(drawing, at);
     match action {
-        MouseAction::Down => dispatch_mouse_down(drawing, column, row, button, shift),
-        MouseAction::Up => dispatch_mouse_up(drawing, column, row, button, shift),
-        MouseAction::Move => dispatch_mouse_move(drawing, column, row, button, shift),
+        MouseAction::Down => dispatch_mouse_down(drawing, position, button, shift),
+        MouseAction::Up => dispatch_mouse_up(drawing, position, button, shift),
+        MouseAction::Move => dispatch_mouse_move(drawing, position, button, shift),
     }
 }
 
@@ -586,6 +603,59 @@ fn shape_of(tab: &TabRecord) -> TabShape {
     TabShape {
         panes: leaves.len(),
         current: current.map_or(0, |index| index + 1),
+    }
+}
+
+/// Waits (bounded) for the server's own `tab.show` to have the shape `expected` and for the
+/// window's current pane to agree with it, then prints the two numbers.
+///
+/// # Panics
+/// If they do not within [`TAB_CONFIRM_BOUND`], or the server goes away first.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a distinct piece of the harness's own state, as on `run`"
+)]
+fn wait_for_tab_shape(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    tab_target: &str,
+    expected: TabShape,
+    step: &str,
+) {
+    let mut params = serde_json::Map::new();
+    params.insert("target".to_string(), serde_json::json!(tab_target));
+    let deadline = Instant::now() + TAB_CONFIRM_BOUND;
+    loop {
+        // Turns the window's executor before the server is asked, and again after, so a
+        // request the key or the gesture made is never left waiting on this loop.
+        drawing.cx.run_until_parked();
+        let response = wait::call(
+            wait_stream,
+            wait_connection,
+            wait_attachment,
+            last_seq,
+            "tab.show",
+            params.clone(),
+        );
+        let tab: TabRecord = serde_json::from_value(calls::ok_or_panic(response, step, "tab.show"))
+            .expect("tab.show's reply is a TabRecord");
+        let server = shape_of(&tab);
+        let window_agrees = window_current_pane(drawing) == Some(tab.current_pane);
+        if server == expected && window_agrees {
+            // Only the two numbers: a pane may be running the real login shell.
+            println!("{step}: {} panes, current {}", server.panes, server.current);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{step}: expected {expected:?}, but after {TAB_CONFIRM_BOUND:?} the server has \
+             {server:?} and the window's current pane {} the server's",
+            if window_agrees { "is" } else { "is not" }
+        );
+        std::thread::sleep(MODEL_POLL_INTERVAL);
     }
 }
 
@@ -734,39 +804,40 @@ pub fn run(
                 let step = format!("step {index} ({key:?})");
                 wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
                 dispatch(drawing, key);
-                let mut params = serde_json::Map::new();
-                params.insert("target".to_string(), serde_json::json!(tab_target));
-                let deadline = Instant::now() + TAB_CONFIRM_BOUND;
-                loop {
-                    // Turns the window's executor before the server is asked, and again after,
-                    // so a request the key made is never left waiting on this loop.
-                    drawing.cx.run_until_parked();
-                    let response = wait::call(
-                        wait_stream,
-                        wait_connection,
-                        wait_attachment,
-                        last_seq,
-                        "tab.show",
-                        params.clone(),
-                    );
-                    let tab: TabRecord =
-                        serde_json::from_value(calls::ok_or_panic(response, &step, "tab.show"))
-                            .expect("tab.show's reply is a TabRecord");
-                    let server = shape_of(&tab);
-                    let window_agrees = window_current_pane(drawing) == Some(tab.current_pane);
-                    if server == *expected && window_agrees {
-                        // Only the two numbers: a pane may be running the real login shell.
-                        println!("{step}: {} panes, current {}", server.panes, server.current);
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "{step}: expected {expected:?}, but after {TAB_CONFIRM_BOUND:?} the \
-                         server has {server:?} and the window's current pane {} the server's",
-                        if window_agrees { "is" } else { "is not" }
-                    );
-                    std::thread::sleep(MODEL_POLL_INTERVAL);
-                }
+                wait_for_tab_shape(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    tab_target,
+                    *expected,
+                    &step,
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::MouseForTab {
+                action,
+                x,
+                y,
+                button,
+                shift,
+                expected,
+            } => {
+                let step = format!("step {index} (mouse {action:?} at ({x}, {y}))");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                let at = crate::scenario::MouseAt::Point { x: *x, y: *y };
+                dispatch_mouse(drawing, *action, at, *button, *shift);
+                wait_for_tab_shape(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    tab_target,
+                    *expected,
+                    &step,
+                );
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::Wait(duration) => {
@@ -941,8 +1012,7 @@ pub fn run(
             }
             Step::Mouse {
                 action,
-                column,
-                row,
+                at,
                 button,
                 shift,
                 confirm: Confirm::SeqAdvances,
@@ -954,7 +1024,7 @@ pub fn run(
                 // stale, dispatch, wait for the server to have sent it, then for this
                 // window's own model to have applied it, then exactly one tick.
                 wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
-                dispatch_mouse(drawing, *action, *column, *row, *button, *shift);
+                dispatch_mouse(drawing, *action, *at, *button, *shift);
                 let target_seq = wait::wait_for_pane_output(
                     wait_stream,
                     wait_connection,
@@ -968,14 +1038,13 @@ pub fn run(
                     wait_stream,
                     wait_connection,
                     target_seq,
-                    &format!("step {index} (mouse {action:?} at ({column}, {row}))"),
+                    &format!("step {index} (mouse {action:?} at {at:?})"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::Mouse {
                 action,
-                column,
-                row,
+                at,
                 button,
                 shift,
                 confirm: Confirm::NoOutput,
@@ -984,7 +1053,9 @@ pub fn run(
                 // mirrors: task 11 is not built, so `mouse::decide`'s own "select" answer
                 // sends nothing at all yet - confirmed caught up first, then a baseline,
                 // then the dispatch, then the quiet wait this scenario's own `Step::Wait`
-                // checks the claim against.
+                // checks the claim against. A raw point that reaches no program
+                // (`a-window-to-work-in` task 15, R15), in the gap or the window's margin,
+                // lands on this same arm: nothing is in flight to confirm there either.
                 wait_for_model_seq(
                     drawing,
                     wait_stream,
@@ -993,7 +1064,7 @@ pub fn run(
                     &format!("step {index} (catching up before a no-output mouse gesture)"),
                 );
                 let baseline = model_seq(drawing);
-                dispatch_mouse(drawing, *action, *column, *row, *button, *shift);
+                dispatch_mouse(drawing, *action, *at, *button, *shift);
                 let frame = tick(drawing, scenario.interval, &mut frames);
                 pending_no_output_check = Some((index, baseline));
                 frame

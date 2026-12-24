@@ -72,9 +72,7 @@ fn parse_direction(word: &str) -> Direction {
 /// Builds the `PaneRecord` for `pane`, in the tab `tab_id` names, as of
 /// `now` (AC #2; TASK-1.89) - pure, since `Program`/`ProgramStatus`/
 /// `Status` already live on the kernel's own `Pane`
-/// (`crates/kernel/src/pane.rs`), not behind a `PaneHandle`. `title` is
-/// always `None` (`PaneRecord`'s own doc: that needs the terminal's live
-/// OSC title, which is I/O this function does not reach). `size` is
+/// (`crates/kernel/src/pane.rs`), not behind a `PaneHandle`. `size` is
 /// `None` whenever the tab holds no declared size yet (R91) -
 /// `pane_size` below reads `Tree::tab_layout`/`Tab::size` the same way
 /// `tab::record_for` reads `tab_layout` for `TabRecord.layout`.
@@ -87,13 +85,9 @@ pub(super) fn record_for(
     PaneRecord {
         id: pane.id(),
         label: pane.label().map(str::to_string),
-        title: None,
+        title: title_of(pane),
         kind: pane.kind(),
-        cwd: pane
-            .program()
-            .map(Program::cwd)
-            .unwrap_or_default()
-            .to_string(),
+        cwd: pane.cwd().unwrap_or_default().to_string(),
         program: pane.program().map(program_text).unwrap_or_default(),
         exit_code: match pane.program_status() {
             Some(ProgramStatus::Ended { exit_code }) => Some(exit_code),
@@ -104,6 +98,14 @@ pub(super) fn record_for(
         size: pane_size(tree, tab_id, pane.id()),
         name: pane.name().to_string(),
     }
+}
+
+/// What a pane is showing: what is in front in it, or else its own program. A record and
+/// `pane.title_changed` both say this, so the two agree.
+pub(crate) fn title_of(pane: &Pane) -> Option<String> {
+    pane.title()
+        .map(str::to_owned)
+        .or_else(|| pane.program().map(program_text))
 }
 
 /// A pane's own effective terminal size in whole cells

@@ -132,6 +132,10 @@ impl Tab {
         self.panes.iter().find(|pane| pane.id() == id)
     }
 
+    pub(crate) fn panes_mut(&mut self) -> &mut [Pane] {
+        &mut self.panes
+    }
+
     /// The pane with this id, if this tab holds it.
     pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
         self.panes.iter_mut().find(|pane| pane.id() == id)

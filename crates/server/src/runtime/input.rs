@@ -397,7 +397,7 @@ impl Runtime {
     /// inconsistency here except not fail the bytes over it.
     pub(crate) fn send_input(&self, client: ClientId, pane: PaneId, bytes: Vec<u8>) {
         let mut state = self.lock();
-        if let Ok(Some(change)) = state.tree.note_input(client, pane) {
+        if let Some(change) = super::events::note_input_locked(&mut state, client, pane) {
             apply_size_changed_locked(&mut state, &change);
         }
         if let Some(handle) = state.panes.get(&pane) {

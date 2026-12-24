@@ -155,6 +155,10 @@ pub struct Pane {
     program: Option<Program>,
     program_status: Option<ProgramStatus>,
     status: Option<StatusRecord>,
+    /// What is in front in its terminal, when that is not simply its own program.
+    title: Option<String>,
+    /// The folder it is in now, once that has been seen to differ from where it started.
+    cwd: Option<String>,
 }
 
 impl Pane {
@@ -167,6 +171,8 @@ impl Pane {
             program: None,
             program_status: None,
             status: None,
+            title: None,
+            cwd: None,
         }
     }
 
@@ -226,6 +232,37 @@ impl Pane {
     #[must_use]
     pub const fn program(&self) -> Option<&Program> {
         self.program.as_ref()
+    }
+
+    /// What is in front in this pane's terminal, as the server last saw it (doc-9 R16): a
+    /// title a program set, or the name of what a shell is running. `None` when it is this
+    /// pane's own program, which [`Pane::program`] describes.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// The folder this pane is in (doc-9 R16): where the server last saw it, or else where its
+    /// program was started. `None` only while [`Pane::program`] is.
+    #[must_use]
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd
+            .as_deref()
+            .or_else(|| self.program.as_ref().map(Program::cwd))
+    }
+
+    /// True if that is a change.
+    pub(crate) fn note_title(&mut self, title: Option<String>) -> bool {
+        let changed = self.title != title;
+        self.title = title;
+        changed
+    }
+
+    /// True if that is a change.
+    pub(crate) fn note_cwd(&mut self, cwd: String) -> bool {
+        let changed = self.cwd() != Some(cwd.as_str());
+        self.cwd = Some(cwd);
+        changed
     }
 
     /// The one clock-free fact about this pane's program right now (doc-15
@@ -317,6 +354,15 @@ impl Pane {
         ) {
             self.status = None;
         }
+    }
+
+    /// Drops a `Finished` status [`Pane::status`] no longer reports. True if there was one.
+    pub(crate) fn expire_status(&mut self, now: Moment) -> bool {
+        let expired = self.status.is_some() && self.status(now).is_none();
+        if expired {
+            self.status = None;
+        }
+        expired
     }
 
     /// Whether this pane's program ending should close the pane outright

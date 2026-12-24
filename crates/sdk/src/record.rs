@@ -76,28 +76,23 @@ pub struct ClientRecord {
 /// declares, so `--json`'s promise of the API's own field names holds
 /// without a second list.
 ///
-/// `title` is always `None` here: it needs the terminal's own live OSC
-/// title, which lives behind a `PaneHandle` (I/O) this record's own
-/// builder (`crates/server/src/dispatch/pane.rs`) does not reach -
-/// declared in the description for the task that does, not fabricated
-/// here. Read fresh from the tree at the moment of the request, like
-/// every other field here: nothing caches it and nothing polls for it to
-/// change.
+/// Read fresh from the tree at the moment of the request; `pane.title_changed`,
+/// `pane.cwd_changed` and `pane.status_changed` say when `title`, `cwd` and
+/// `status` stop being true.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneRecord {
     /// The pane's full identifier.
     pub id: PaneId,
     /// Its label, if it has one.
     pub label: Option<String>,
-    /// Its title, if it has one. Always `None` until a later task wires
-    /// the terminal's own live title through.
+    /// What is in front in it (doc-9 R16): the title a program set while in
+    /// front, or the name of what its shell is running, or else the same as
+    /// [`PaneRecord::program`]. `None` only while it has no program.
     pub title: Option<String>,
     /// What kind of thing it runs. Every pane is a terminal in M1 (R12).
     pub kind: PaneKind,
-    /// Its program's working directory, as the program *started* in it
-    /// (`crate::Program::cwd`) - not the live directory a real OSC 7
-    /// reports, which is a different, I/O-backed value this record never
-    /// reaches.
+    /// The folder it is in now (doc-9 R16), which starts as the one its program
+    /// was started in.
     pub cwd: String,
     /// What runs in it: `"shell"`, or the given command and its
     /// arguments, space-separated.

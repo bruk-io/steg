@@ -34,7 +34,7 @@ fn pane_show_returns_the_panes_record() {
     assert_eq!(value["exit_code"], Value::Null);
     assert_eq!(value["program_status"], json!("running"));
     assert_eq!(value["status"], json!("running"));
-    assert_eq!(value["title"], Value::Null);
+    assert_eq!(value["title"], value["program"]);
 }
 
 /// `names-for-panes-nobody-named` R10: `pane.show`'s and `pane.list`'s own

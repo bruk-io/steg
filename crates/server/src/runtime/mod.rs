@@ -11,7 +11,7 @@
 //! needs the launcher and the pane handles `dispatch` never sees.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -233,7 +233,19 @@ impl Runtime {
         let drain = thread::Builder::new()
             .name("steg-runtime-drain".to_string())
             .spawn(move || {
-                for event in events_rx {
+                let mut next_expiry = None;
+                loop {
+                    let event = match next_expiry {
+                        None => match events_rx.recv() {
+                            Ok(event) => Some(event),
+                            Err(_) => return,
+                        },
+                        Some(wait) => match events_rx.recv_timeout(wait) {
+                            Ok(event) => Some(event),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        },
+                    };
                     let mut state = drain_state.lock().unwrap_or_else(|poisoned| {
                         // A pane's own worker thread panicking must not
                         // make the drain thread itself unable to make
@@ -246,7 +258,11 @@ impl Runtime {
                         // should take.
                         poisoned.into_inner()
                     });
-                    apply_event_locked(&mut state, event);
+                    if let Some(event) = event {
+                        apply_event_locked(&mut state, event);
+                    }
+                    let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+                    next_expiry = events::expire_statuses_locked(&mut state, now);
                 }
             })
             .expect("spawning the one drain thread at construction");

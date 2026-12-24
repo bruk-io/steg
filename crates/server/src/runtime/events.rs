@@ -3,7 +3,7 @@
 //! task's own list - the one real cross-cutting concern left once the
 //! others are split out).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use steg_kernel::{CommandEnded, CommandOutputStarted, ExitOutcome, Moment};
 use steg_sdk::{Connection, PaneId, Request, SessionId};
@@ -22,18 +22,57 @@ use crate::pane::PaneEvent;
 /// §5's own documented race) - there is no subscriber whose filter could
 /// meaningfully match it at that point anyway.
 fn emit_pane_status_changed(state: &State, pane: PaneId, status: Option<steg_sdk::Status>) {
-    let Some(scope) = state
-        .tree
-        .tab_of_pane(pane)
-        .map(|tab| session_owning_tab(&state.tree, tab))
-    else {
+    emit_pane_event(
+        state,
+        pane,
+        &steg_sdk::TreeEvent::PaneStatusChanged { pane, status },
+    );
+}
+
+fn emit_pane_event(state: &State, pane: PaneId, event: &steg_sdk::TreeEvent) {
+    let Some(tab) = state.tree.tab_of_pane(pane) else {
         return;
     };
-    broadcast(
-        state,
-        &steg_sdk::TreeEvent::PaneStatusChanged { pane, status },
-        scope,
-    );
+    broadcast(state, event, session_owning_tab(&state.tree, tab));
+}
+
+/// Tells subscribers about every status whose time has passed by `now`, and returns how long
+/// until the next one's does. The drain thread calls this after each event and then waits that
+/// long for another: only an event it applies can start such a status, so it never has to look
+/// at a clock in between.
+pub(super) fn expire_statuses_locked(state: &mut State, now: Moment) -> Option<Duration> {
+    for pane in state.tree.expire_statuses(now) {
+        emit_pane_status_changed(state, pane, None);
+    }
+    let deadline = state.tree.next_status_deadline(now)?;
+    Some(deadline.since_origin().saturating_sub(now.since_origin()))
+}
+
+/// Ends `pane`'s status because `client` typed in it (R83), and says so if there was one.
+pub(super) fn note_input_locked(
+    state: &mut State,
+    client: steg_sdk::ClientId,
+    pane: PaneId,
+) -> Option<steg_kernel::SizeChanged> {
+    let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+    let before = status_of(state, pane, now);
+    let change = state.tree.note_input(client, pane).ok().flatten();
+    let after = status_of(state, pane, now);
+    if before != after {
+        emit_pane_status_changed(state, pane, after);
+    }
+    change
+}
+
+fn status_of(state: &State, pane: PaneId, now: Moment) -> Option<steg_sdk::Status> {
+    pane_in(&state.tree, pane)?.status(now)
+}
+
+fn pane_in(tree: &steg_kernel::Tree, pane: PaneId) -> Option<&steg_kernel::Pane> {
+    tree.sessions()
+        .iter()
+        .flat_map(steg_kernel::Session::tabs)
+        .find_map(|tab| tab.pane(pane))
 }
 
 /// `tab.focus`/`pane.focus` (§5 of this task's own plan): emits the whole
@@ -275,6 +314,21 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
                 ),
             }
         }
+        // An error here is a pane that has closed since, with nobody left to tell.
+        PaneEvent::TitleChanged { pane, title } => {
+            if state.tree.note_title(pane, title) == Ok(true)
+                && let Some(title) = pane_in(&state.tree, pane).and_then(dispatch::title_of)
+            {
+                let event = steg_sdk::TreeEvent::PaneTitleChanged { pane, title };
+                emit_pane_event(state, pane, &event);
+            }
+        }
+        PaneEvent::CwdChanged { pane, cwd } => {
+            if state.tree.note_cwd(pane, cwd.clone()) == Ok(true) {
+                let event = steg_sdk::TreeEvent::PaneCwdChanged { pane, cwd };
+                emit_pane_event(state, pane, &event);
+            }
+        }
         PaneEvent::OpenRetried { .. } => {
             // Observability only (TASK-1.112): no kernel state changes -
             // a retried-but-eventually-successful open is not a program
@@ -395,7 +449,7 @@ mod tests {
     use steg_kernel::Moment;
     use steg_sdk::{ClientId, Program, ProgramStatus, Status, TreeEvent};
 
-    use super::{State, apply_event_locked, broadcast};
+    use super::{State, apply_event_locked, broadcast, expire_statuses_locked};
     use crate::outbound::{Outbound, spawn_writer};
     use crate::pane::PaneEvent;
     use crate::pty::RealLauncher;
@@ -691,6 +745,39 @@ mod tests {
                 status: Some(Status::Finished)
             }
         );
+
+        outbound.close();
+        run_bounded(
+            "the writer thread to end",
+            Duration::from_secs(5),
+            move || writer.join().unwrap(),
+        );
+    }
+
+    /// R83's ten minutes, and that they are said to be over exactly once.
+    #[test]
+    fn a_finished_status_that_runs_out_emits_pane_status_changed() {
+        let (mut state, pane) = fresh_state_with_one_pane();
+        apply_event_locked(&mut state, PaneEvent::Exited { pane, exit_code: 0 });
+        let everything = Filter {
+            name: None,
+            session: None,
+        };
+        let (mut stream, outbound, writer) = register_test_subscriber(&mut state, Some(everything));
+        let mut connection =
+            steg_sdk::Connection::new(steg_sdk::WireRole::Client, steg_sdk::description());
+
+        let now = moment_now(&state);
+        let wait = expire_statuses_locked(&mut state, now).expect("a deadline to wait for");
+        assert!(wait > Duration::from_secs(590) && wait <= Duration::from_secs(600));
+        assert_eq!(expire_statuses_locked(&mut state, now.plus(wait)), None);
+        assert_eq!(expire_statuses_locked(&mut state, now.plus(wait)), None);
+
+        assert_eq!(
+            read_one_event(&mut stream, &mut connection),
+            TreeEvent::PaneStatusChanged { pane, status: None }
+        );
+        assert_nothing_arrives_within(&mut stream, Duration::from_millis(50));
 
         outbound.close();
         run_bounded(

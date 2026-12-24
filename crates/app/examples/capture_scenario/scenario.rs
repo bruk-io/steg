@@ -218,6 +218,15 @@ pub enum Step {
     /// Waits until the palette is open, has been told of every pane, and says this, or, for
     /// `None`, until it is closed.
     ExpectPalette(Option<ShownPalette>),
+    /// [`Step::KeyForShownTab`] for a key typed in the find field, or one that opens or closes it,
+    /// confirmed as [`Step::ExpectFind`] is.
+    KeyForFind {
+        key: String,
+        expected: Option<ShownFind>,
+    },
+    /// Waits until the find field is open, has finished searching, has the rows it went to, and
+    /// says this, or, for `None`, until it is closed.
+    ExpectFind(Option<ShownFind>),
     /// A quiet wait: nothing sent, for this long on the scenario's own clock - sampled at
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
     /// own fixed-interval mechanism independently of any key.
@@ -426,6 +435,14 @@ pub struct ShownPalette {
     pub rows: usize,
 }
 
+/// What `expect_find` names: what is typed in the find field, and what it says of what it found.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownFind {
+    pub typed: String,
+    pub count: String,
+}
+
 /// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
 /// `steg_app::mouse`'s own `Action`/`Button` (private to that crate, R11: no surface only
 /// for a tool) and never `gpui::MouseButton` directly in the TOML (R1: the scenario format
@@ -544,6 +561,10 @@ enum RawStep {
     KeyForPalette {
         key: String,
         expect_palette: RawPalette,
+    },
+    KeyForFind {
+        key: String,
+        expect_find: RawFind,
     },
     Wait {
         wait_ms: u64,
@@ -675,6 +696,27 @@ enum RawStep {
     ExpectPalette {
         expect_palette: RawPalette,
     },
+    ExpectFind {
+        expect_find: RawFind,
+    },
+}
+
+/// `expect_find`: what an open one says, or `false` for a closed one.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum RawFind {
+    Open(ShownFind),
+    IsOpen(bool),
+}
+
+fn find_from_raw(raw: RawFind) -> Result<Option<ShownFind>, String> {
+    match raw {
+        RawFind::Open(shown) => Ok(Some(shown)),
+        RawFind::IsOpen(false) => Ok(None),
+        RawFind::IsOpen(true) => {
+            Err("expect_find is false, or says what is typed and what the count says".to_owned())
+        }
+    }
 }
 
 /// `expect_palette`: what an open one says, or `false` for a closed one.
@@ -849,6 +891,11 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
         RawStep::ExpectPalette { expect_palette } => {
             Step::ExpectPalette(palette_from_raw(expect_palette)?)
         }
+        RawStep::KeyForFind { key, expect_find } => Step::KeyForFind {
+            key,
+            expected: find_from_raw(expect_find)?,
+        },
+        RawStep::ExpectFind { expect_find } => Step::ExpectFind(find_from_raw(expect_find)?),
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
         RawStep::Focus { focus } => Step::Focus(focus),
@@ -1240,6 +1287,25 @@ mod tests {
                 ..
             })
         ));
+        assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{open}")).is_err());
+    }
+
+    #[test]
+    fn expect_find_parses_alone_and_on_a_key() {
+        let parse = |text: &str| {
+            let raw = toml::from_str::<RawStep>(text).map_err(|error| error.to_string());
+            raw.and_then(step_from_raw)
+        };
+        let open = "expect_find = { typed = \"a\", count = \"1 of 2\" }";
+        assert!(matches!(
+            parse(open),
+            Ok(Step::ExpectFind(Some(shown))) if shown.typed == "a" && shown.count == "1 of 2"
+        ));
+        assert!(matches!(
+            parse("key = \"escape\"\nexpect_find = false"),
+            Ok(Step::KeyForFind { expected: None, .. })
+        ));
+        assert!(parse("expect_find = true").is_err());
         assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{open}")).is_err());
     }
 

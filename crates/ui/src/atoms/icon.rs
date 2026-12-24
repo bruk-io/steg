@@ -43,6 +43,9 @@ pub enum IconKind {
     Search,
     /// A pane at 35% strength with a prompt in it.
     Pane,
+    /// Two strokes pointing down: "Open" (the same page), and "Next match"
+    /// (`project/States.dc.html`, "Search in a pane").
+    ChevronDown,
 }
 
 /// A rounded rectangle at the glyph's own 16-unit coordinates, scaled by `scale` (the
@@ -225,5 +228,12 @@ pub fn render(kind: IconKind, size: Pixels, colour: Hsla) -> impl IntoElement {
         IconKind::Command => command(size, colour).into_any_element(),
         IconKind::Search => search(size, colour).into_any_element(),
         IconKind::Pane => pane(size, colour).into_any_element(),
+        IconKind::ChevronDown => stroked(
+            size,
+            colour,
+            2.0,
+            vec![[(3.5, 6.0), (8.0, 10.5)], [(8.0, 10.5), (12.5, 6.0)]],
+        )
+        .into_any_element(),
     }
 }

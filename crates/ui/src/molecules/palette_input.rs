@@ -61,7 +61,7 @@ pub fn render_step(step: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
     around(Some(chip), div().child(caret(theme)), theme)
 }
 
-fn caret(theme: &Theme) -> gpui::Div {
+pub(super) fn caret(theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
         .w(CARET.0)

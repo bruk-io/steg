@@ -19,6 +19,7 @@ pub mod clock;
 mod closing;
 mod divider;
 mod empty;
+mod find;
 mod ime;
 mod input_method;
 mod keys;

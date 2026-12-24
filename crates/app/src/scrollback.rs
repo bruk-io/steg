@@ -164,6 +164,19 @@ struct InFlight {
     /// The epoch `first` belongs to, read at the moment the request was decided on - not
     /// necessarily the epoch this struct is in by the time the reply arrives.
     epoch: u64,
+    purpose: Purpose,
+}
+
+/// What the rows a request brings are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// To go with the rows held, which they touch.
+    Extend,
+    /// To take the place of the rows held, which are nowhere near the view
+    /// ([`Scrollback::show`]).
+    Replace,
+    /// Nothing any more: the view has gone elsewhere since.
+    Discard,
 }
 
 /// Fetched scrollback rows, keyed by their own absolute identity (doc-9 R15), and the
@@ -209,6 +222,11 @@ pub(crate) struct Scrollback {
     /// observe_screen`) - a floor that just moved makes stale any continuation computed
     /// against the old one.
     continuation: Option<(RowId, u16)>,
+    /// Whether [`Scrollback::continuation`] is instead the page around a view that has jumped,
+    /// whose rows take the place of those held.
+    is_jumping: bool,
+    /// Where the view was before a jump, which is what is drawn until its rows have come.
+    leaving: Option<Anchor>,
 }
 
 impl Scrollback {
@@ -223,6 +241,8 @@ impl Scrollback {
             in_flight: None,
             last_empty: None,
             continuation: None,
+            is_jumping: false,
+            leaving: None,
         }
     }
 
@@ -267,14 +287,14 @@ impl Scrollback {
     ) {
         self.alternate_screen = alternate_screen;
         if alternate_screen {
-            self.anchor = Anchor::Live;
+            self.follow_live();
             // It may have been empty only because this screen was already up.
             self.last_empty = None;
             return;
         }
         if self.epoch.is_some_and(|epoch| epoch != top_row.epoch) {
             self.rows.clear();
-            self.anchor = Anchor::Live;
+            self.follow_live();
             self.last_empty = None;
             self.continuation = None;
         }
@@ -298,7 +318,7 @@ impl Scrollback {
         if let Anchor::At(id) = self.anchor
             && id.offset >= top_row.offset
         {
-            self.anchor = Anchor::Live;
+            self.follow_live();
         }
     }
 
@@ -318,7 +338,7 @@ impl Scrollback {
     /// The absolute row drawn at the top of the viewport: `top_row` while following the live
     /// screen, or when the anchor is from another epoch, else [`Scrollback::drawn_anchor`].
     pub(crate) fn view_top(&self, top_row: RowId, visible_rows: u16) -> RowId {
-        match self.anchor {
+        match self.leaving.unwrap_or(self.anchor) {
             Anchor::At(wanted) if wanted.epoch == top_row.epoch => {
                 self.drawn_anchor(wanted, top_row, visible_rows)
             }
@@ -362,7 +382,92 @@ impl Scrollback {
     /// the person scrolls back, unlike an epoch change, which must drop them
     /// (`observe_screen`'s own doc).
     pub(crate) fn reset(&mut self) {
+        self.follow_live();
+    }
+
+    /// Follows the live screen, and gives up a jump that has not landed.
+    fn follow_live(&mut self) {
         self.anchor = Anchor::Live;
+        self.give_up_jump();
+    }
+
+    fn give_up_jump(&mut self) {
+        self.leaving = None;
+        if std::mem::take(&mut self.is_jumping) {
+            self.continuation = None;
+        }
+        if let Some(in_flight) = &mut self.in_flight
+            && in_flight.purpose == Purpose::Replace
+        {
+            in_flight.purpose = Purpose::Discard;
+        }
+    }
+
+    /// Brings `row` into view, with it in the middle if it was not there already. Returns whether
+    /// the view is to move. When the rows wanted do not touch those held, the next request is for
+    /// the page around them, however far that is.
+    pub(crate) fn show(
+        &mut self,
+        row: RowId,
+        top_row: RowId,
+        oldest_row: RowId,
+        visible_rows: u16,
+    ) -> bool {
+        let visible = u64::from(visible_rows);
+        let is_shown = match self.anchor {
+            Anchor::Live => row.offset >= top_row.offset,
+            Anchor::At(top) => (top.offset..top.offset + visible).contains(&row.offset),
+        };
+        if is_shown {
+            return false;
+        }
+        let first = row
+            .offset
+            .saturating_sub(visible / 2)
+            .max(oldest_row.offset);
+        // The live screen shows a row of its own without one having to come from the server.
+        if row.offset.max(first) >= top_row.offset {
+            self.follow_live();
+            return true;
+        }
+        let before = self.leaving.unwrap_or(self.anchor);
+        self.anchor = Anchor::At(RowId {
+            offset: first,
+            ..top_row
+        });
+        // What is held, or else what is on its way, reaches from here to here. With neither, the
+        // rows just above the live screen are what is asked for first.
+        let held = self.rows.keys().next().zip(self.rows.keys().next_back());
+        let (from, to) = match (self.in_flight, held) {
+            (Some(in_flight), _) if in_flight.purpose == Purpose::Replace => {
+                (in_flight.first.offset, in_flight.target_end.offset)
+            }
+            (_, Some((oldest, newest))) => (oldest.offset, newest.offset + 1),
+            (_, None) => (top_row.offset, top_row.offset),
+        };
+        if first <= to && first + visible >= from {
+            if self.is_jumping {
+                self.give_up_jump();
+            }
+            return true;
+        }
+        self.last_empty = None;
+        if let Some(in_flight) = &mut self.in_flight {
+            in_flight.purpose = Purpose::Discard;
+        }
+        let size = u64::from(request_size(visible_rows));
+        let first = first
+            .saturating_sub(size.saturating_sub(visible) / 2)
+            .max(oldest_row.offset);
+        let count = bounded_u16(top_row.offset - first, request_size(visible_rows));
+        let first = RowId {
+            offset: first,
+            ..top_row
+        };
+        self.continuation = Some((first, count));
+        self.is_jumping = true;
+        self.leaving = Some(before);
+        true
     }
 
     /// Moves the anchor by `delta_rows` (positive further back into history, negative
@@ -393,6 +498,18 @@ impl Scrollback {
             })
         };
         let changed = resulting != self.anchor;
+        // Rows left from a jump are too far from here to be read towards a page at a time.
+        let is_too_far = |newest: &RowId| newest.offset + u64::from(MAX_PAGE_ROWS) < new_offset;
+        if self.anchor == Anchor::Live && self.rows.keys().next_back().is_some_and(is_too_far) {
+            self.rows.clear();
+            self.continuation = None;
+            if let Some(in_flight) = &mut self.in_flight {
+                in_flight.purpose = Purpose::Discard;
+            }
+        }
+        if resulting == Anchor::Live {
+            self.follow_live();
+        }
         self.anchor = resulting;
         changed
     }
@@ -422,6 +539,11 @@ impl Scrollback {
     /// ask for, it is now in flight, not still owed.
     pub(crate) fn begin_fetch(&mut self, first: RowId, count: u16) {
         self.continuation = None;
+        let purpose = if std::mem::take(&mut self.is_jumping) {
+            Purpose::Replace
+        } else {
+            Purpose::Extend
+        };
         self.in_flight = Some(InFlight {
             first,
             target_end: RowId {
@@ -429,6 +551,7 @@ impl Scrollback {
                 offset: first.offset + u64::from(count),
             },
             epoch: first.epoch,
+            purpose,
         });
     }
 
@@ -437,7 +560,15 @@ impl Scrollback {
     /// this app's own bug, say) is retryable, so nothing else about this struct's state
     /// changes.
     pub(crate) fn fail_fetch(&mut self) {
-        self.in_flight = None;
+        let Some(in_flight) = self.in_flight.take() else {
+            return;
+        };
+        // Of a jump nothing else says what was wanted.
+        if in_flight.purpose == Purpose::Replace && Some(in_flight.epoch) == self.epoch {
+            let count = in_flight.target_end.offset - in_flight.first.offset;
+            self.continuation = Some((in_flight.first, bounded_u16(count, MAX_PAGE_ROWS)));
+            self.is_jumping = true;
+        }
     }
 
     /// Folds a page reply in, keyed by each row's own absolute identity - overwriting
@@ -486,8 +617,11 @@ impl Scrollback {
         let Some(in_flight) = self.in_flight.take() else {
             return;
         };
-        if Some(in_flight.epoch) != self.epoch {
+        if Some(in_flight.epoch) != self.epoch || in_flight.purpose == Purpose::Discard {
             return;
+        }
+        if in_flight.purpose == Purpose::Replace {
+            self.leaving = None;
         }
         if page.rows.is_empty() {
             if self.alternate_screen {
@@ -499,6 +633,9 @@ impl Scrollback {
                 self.last_empty = Some(in_flight.first);
             }
             return;
+        }
+        if in_flight.purpose == Purpose::Replace {
+            self.rows.clear();
         }
         let before = self.rows.len();
         let last_received = page.rows.last().map(|(id, _)| *id);
@@ -679,7 +816,8 @@ impl Scrollback {
         visible_rows: u16,
     ) -> Vec<&'a Row> {
         // Following the live screen draws all of it, whatever `visible_rows` says.
-        if !matches!(self.anchor, Anchor::At(wanted) if wanted.epoch == top_row.epoch) {
+        let drawn = self.leaving.unwrap_or(self.anchor);
+        if !matches!(drawn, Anchor::At(wanted) if wanted.epoch == top_row.epoch) {
             return live.iter().collect();
         }
         let top = self.view_top(top_row, visible_rows);
@@ -1230,6 +1368,116 @@ mod tests {
             Some(&sample_row("row 0")),
             "reset keeps whatever was already held - only an epoch change drops it"
         );
+    }
+
+    const TOP: u64 = 9000;
+
+    /// Asks for what the view needs in a pane with [`TOP`] rows of history, and answers it whole.
+    /// Returns the first row asked for.
+    fn land(scrollback: &mut Scrollback) -> u64 {
+        let (first, count) = scrollback
+            .fetch_decision(row_id(0, TOP), row_id(0, 0), 24)
+            .expect("a request");
+        scrollback.begin_fetch(first, count);
+        scrollback.apply_page(page_of(first.offset, count), 24);
+        first.offset
+    }
+
+    fn page_of(first: u64, count: u16) -> Page {
+        let rows = (first..).take(usize::from(count));
+        Page {
+            rows: rows
+                .map(|offset| (row_id(0, offset), sample_row(&format!("row {offset}"))))
+                .collect(),
+        }
+    }
+
+    fn show(scrollback: &mut Scrollback, row: u64) -> bool {
+        scrollback.show(row_id(0, row), row_id(0, TOP), row_id(0, 0), 24)
+    }
+
+    fn top_drawn(scrollback: &Scrollback) -> u64 {
+        scrollback.view_top(row_id(0, TOP), 24).offset
+    }
+
+    #[test]
+    fn a_row_thousands_back_is_drawn_in_the_middle_after_one_answer() {
+        let mut scrollback = seeded_from(TOP - 50, 50);
+        scrollback.scroll_by(10, row_id(0, TOP), row_id(0, 0));
+        assert!(show(&mut scrollback, 2000));
+        // What was drawn stays until then.
+        assert_eq!(top_drawn(&scrollback), TOP - 10);
+        land(&mut scrollback);
+        assert_eq!(top_drawn(&scrollback), 1988);
+        let live = vec![sample_row("live"); 24];
+        let drawn = scrollback.rows_to_draw(row_id(0, TOP), &live, 24);
+        assert_eq!(drawn.len(), 24);
+        assert_eq!(drawn[12], &sample_row("row 2000"));
+        // One that is in view moves nothing, and one just past it is read on from there.
+        assert!(!show(&mut scrollback, 1995));
+        assert!(show(&mut scrollback, 2030));
+        assert_eq!(land(&mut scrollback), 2024);
+        assert_eq!(top_drawn(&scrollback), 2018);
+    }
+
+    #[test]
+    fn a_jump_to_the_live_screen_and_to_the_oldest_row_stop_at_the_ends() {
+        let mut scrollback = seeded_from(TOP - 50, 50);
+        show(&mut scrollback, 3);
+        assert_eq!(land(&mut scrollback), 0);
+        assert_eq!(top_drawn(&scrollback), 0);
+        assert!(show(&mut scrollback, TOP + 5));
+        assert!(!scrollback.is_scrolled(row_id(0, TOP), 24));
+        assert!(!show(&mut scrollback, TOP));
+        // From the live screen, which stays drawn until the rows come.
+        assert!(show(&mut scrollback, 5000));
+        assert!(!scrollback.is_scrolled(row_id(0, TOP), 24));
+        land(&mut scrollback);
+        assert_eq!(top_drawn(&scrollback), 4988);
+    }
+
+    #[test]
+    fn a_page_asked_for_before_a_jump_is_not_mixed_with_the_ones_after_it() {
+        let mut scrollback = seeded_from(TOP - 50, 50);
+        show(&mut scrollback, 5000);
+        let (first, count) = scrollback
+            .fetch_decision(row_id(0, TOP), row_id(0, 0), 24)
+            .expect("a request");
+        scrollback.begin_fetch(first, count);
+        // Two more steps before it lands: one within it, and one away from it.
+        assert!(show(&mut scrollback, 5020));
+        assert!(show(&mut scrollback, 1000));
+        scrollback.apply_page(page_of(first.offset, count), 24);
+        assert_eq!(scrollback.row(first), None);
+        land(&mut scrollback);
+        assert_eq!(top_drawn(&scrollback), 988);
+        assert_eq!(scrollback.rows.len(), 48);
+    }
+
+    #[test]
+    fn a_page_that_a_jump_is_refused_is_asked_for_again() {
+        let mut scrollback = seeded_from(TOP - 50, 50);
+        show(&mut scrollback, 5000);
+        let ask =
+            |scrollback: &Scrollback| scrollback.fetch_decision(row_id(0, TOP), row_id(0, 0), 24);
+        let asked = ask(&scrollback).expect("a request");
+        scrollback.begin_fetch(asked.0, asked.1);
+        scrollback.fail_fetch();
+        assert_eq!(ask(&scrollback), Some(asked));
+    }
+
+    /// Reading from the match towards the live screen a page at a time would take a request for
+    /// every fifty rows between them, and draw the match meanwhile.
+    #[test]
+    fn scrolling_back_after_a_jump_and_a_return_starts_from_the_live_screen() {
+        let mut scrollback = seeded_from(TOP - 50, 50);
+        show(&mut scrollback, 5000);
+        land(&mut scrollback);
+        scrollback.reset();
+        scrollback.scroll_by(3, row_id(0, TOP), row_id(0, 0));
+        assert!(!scrollback.is_scrolled(row_id(0, TOP), 24));
+        assert_eq!(land(&mut scrollback), TOP - 48);
+        assert_eq!(top_drawn(&scrollback), TOP - 3);
     }
 
     #[test]

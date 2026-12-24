@@ -52,7 +52,9 @@ use gpui::{
     ParentElement as _, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Styled as _,
     Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px,
 };
-use steg_sdk::{BlinkRequest, CellStyle, Cursor, CursorShape, Rgb, Row, RowId, Run, Underline};
+use steg_sdk::{
+    BlinkRequest, CellStyle, Cursor, CursorShape, FindMatch, Rgb, Row, RowId, Run, Underline,
+};
 use steg_ui::foundations::{AnsiColours, TerminalTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -187,6 +189,67 @@ fn pane_background(pane_focused: bool, theme: &TerminalTheme) -> Hsla {
     }
 }
 
+/// The matches to draw over the grid, and in what colours (`project/States.dc.html`, "Search in a
+/// pane").
+pub(crate) struct Highlights {
+    /// Each match, and whether it is the current one.
+    pub(crate) matches: Vec<(FindMatch, bool)>,
+    pub(crate) fill: Hsla,
+    pub(crate) current_fill: Hsla,
+    /// The colour of the current one's text.
+    pub(crate) current_text: Hsla,
+}
+
+/// The part of a match that is on one row of what is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatchSpan {
+    row: u16,
+    columns: Range<u16>,
+    is_current: bool,
+}
+
+/// Where `matches` are in `row_count` rows drawn from `view_top` down, of a grid `columns` wide.
+/// The current one is last, so that it is over any it overlaps.
+fn match_spans(
+    matches: &[(FindMatch, bool)],
+    view_top: RowId,
+    row_count: usize,
+    columns: u16,
+) -> Vec<MatchSpan> {
+    let mut spans: Vec<MatchSpan> = Vec::new();
+    for (index, offset) in (view_top.offset..).take(row_count).enumerate() {
+        let id = RowId { offset, ..view_top };
+        let Ok(row) = u16::try_from(index) else {
+            break;
+        };
+        for (found, is_current) in matches {
+            if id < found.start.row || id > found.end.row {
+                continue;
+            }
+            let from = if id == found.start.row {
+                found.start.column
+            } else {
+                0
+            };
+            let to = if id == found.end.row {
+                found.end.column
+            } else {
+                columns
+            };
+            spans.extend(visible_span(from..to, columns).map(|columns| MatchSpan {
+                row,
+                columns,
+                is_current: *is_current,
+            }));
+        }
+    }
+    spans.sort_by_key(|span| span.is_current);
+    spans
+}
+
+/// The corners of a match (the same card: `border-radius: 3px`).
+const MATCH_RADIUS: Pixels = px(3.0);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct, named input the grid, the input handler and the \
@@ -197,6 +260,7 @@ pub(crate) fn terminal(
     model: Rc<RefCell<Model>>,
     scrollback: Rc<RefCell<Scrollback>>,
     selection: Rc<RefCell<Option<Selection>>>,
+    highlights: Option<Highlights>,
     metrics: CellMetrics,
     theme: TerminalTheme,
     unfocused_outline_colour: Hsla,
@@ -296,12 +360,25 @@ pub(crate) fn terminal(
                         scrollback_ref.view_top(model_ref.top_row(), viewport_rows),
                         rows.len(),
                     );
+                    let mut found = highlights.as_ref().map_or_else(Vec::new, |highlights| {
+                        match_spans(
+                            &highlights.matches,
+                            scrollback_ref.view_top(model_ref.top_row(), viewport_rows),
+                            rows.len(),
+                            model_ref.size().columns(),
+                        )
+                    });
                     let scrolled = scrollback_ref.is_scrolled(model_ref.top_row(), viewport_rows);
                     let end = end_words
                         .as_ref()
                         .filter(|_| !scrolled && viewport_rows > 0)
                         .map(|words| (words, place_end_words(output_rows(&rows), viewport_rows)));
                     let hidden = end.map_or(0, |(_, place)| place.hidden_rows);
+                    found.retain_mut(|span| {
+                        let row = span.row.checked_sub(hidden);
+                        span.row = row.unwrap_or_default();
+                        row.is_some()
+                    });
                     // Starts above the pane by the rows hidden there, so a point still maps to
                     // the row drawn under it.
                     let hidden_height = metrics.line_height * f32::from(hidden);
@@ -312,6 +389,9 @@ pub(crate) fn terminal(
                     paint_grid(
                         &rows[usize::from(hidden)..],
                         &selected[usize::from(hidden)..],
+                        highlights
+                            .as_ref()
+                            .map(|highlights| (highlights, &found[..])),
                         &metrics,
                         &theme,
                         &row_cache,
@@ -395,8 +475,10 @@ pub fn cursor_fade_state(clock: Rc<dyn Clock>) -> Rc<RefCell<CursorFadeState>> {
 /// with no call to the writer").
 ///
 /// Painted in three passes over the whole grid: run backgrounds, then the highlight over
-/// `selected` (each row's selected columns), then glyphs. `theme.selection` is opaque, so it
-/// must cover a cell's own background and must not cover its text.
+/// `selected` (each row's selected columns) and the matches `found`, then glyphs.
+/// `theme.selection` is opaque, so it must cover a cell's own background and must not cover its
+/// text. The current match goes over the glyphs, with its own text painted again in the colour
+/// that is for it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the grid, what is selected on it and the window's own paint handles are \
@@ -405,6 +487,7 @@ pub fn cursor_fade_state(clock: Rc<dyn Clock>) -> Rc<RefCell<CursorFadeState>> {
 fn paint_grid(
     rows: &[&Row],
     selected: &[Option<Range<u16>>],
+    found: Option<(&Highlights, &[MatchSpan])>,
     metrics: &CellMetrics,
     theme: &TerminalTheme,
     row_cache: &Rc<RefCell<RowCache>>,
@@ -420,6 +503,9 @@ fn paint_grid(
     let visible_rows = metrics.visible_rows(bounds, row_count);
     let visible_columns = metrics.visible_columns(bounds);
     let mut runs: Vec<(CachedRun, RunPlacement)> = Vec::new();
+    // Those with text in the current match, in its colour.
+    let mut current_runs: Vec<(CachedRun, RunPlacement)> = Vec::new();
+    let spans = found.map_or(&[][..], |(_, spans)| spans);
 
     for (index, row) in rows.iter().enumerate().take(usize::from(visible_rows)) {
         #[expect(
@@ -436,6 +522,15 @@ fn paint_grid(
             }
             let text_run = to_text_run(run, theme, &metrics.family);
             if text_run.len != 0 {
+                let is_in_current = spans.iter().any(|span| {
+                    span.is_current
+                        && span.row == row_index
+                        && span.columns.start < column.saturating_add(width)
+                        && column < span.columns.end
+                });
+                let recoloured = found
+                    .filter(|_| is_in_current)
+                    .map(|(highlights, _)| in_colour(&text_run, highlights.current_text));
                 let key = run_key(index, column, run, &text_run);
                 let per_grapheme_width = columns_per_grapheme(run);
                 let cached = row_cache.borrow_mut().painted(key, || {
@@ -447,11 +542,12 @@ fn paint_grid(
                         per_grapheme_width,
                     )
                 });
-                let placement = RunPlacement {
+                let place = || RunPlacement {
                     start_column: column,
                     columns_per_grapheme: per_grapheme_width,
                     row: row_index,
                 };
+                let placement = place();
                 paint_cached_run(
                     &cached,
                     &placement,
@@ -461,6 +557,19 @@ fn paint_grid(
                         paint_background(line, origin, metrics.line_height, window, cx);
                     },
                 );
+                if let Some(text_run) = recoloured {
+                    let key = run_key(index, column, run, &text_run);
+                    let cached = row_cache.borrow_mut().painted(key, || {
+                        shape_and_check_run(
+                            window,
+                            &run.text,
+                            text_run,
+                            metrics.cell_width,
+                            per_grapheme_width,
+                        )
+                    });
+                    current_runs.push((cached, place()));
+                }
                 runs.push((cached, placement));
             }
             column = column.saturating_add(width);
@@ -487,10 +596,67 @@ fn paint_grid(
         }
     }
 
+    let cells = |span: &MatchSpan| {
+        let columns = visible_span(span.columns.clone(), visible_columns)?;
+        let origin = cell_origin(
+            bounds.origin,
+            metrics.cell_width,
+            metrics.line_height,
+            columns.start,
+            span.row,
+        );
+        let width = metrics.cell_width * f32::from(columns.end - columns.start);
+        (span.row < visible_rows)
+            .then(|| Bounds::new(origin, gpui::size(width, metrics.line_height)))
+    };
+    if let Some((highlights, spans)) = found {
+        let others = spans.iter().filter(|span| !span.is_current);
+        for cells in others.filter_map(cells) {
+            window.paint_quad(fill(cells, highlights.fill).corner_radii(MATCH_RADIUS));
+        }
+    }
+
     for (cached, placement) in &runs {
         paint_cached_run(cached, placement, bounds.origin, metrics, |line, origin| {
             paint_glyphs(line, origin, metrics.line_height, window, cx);
         });
+    }
+
+    if let Some((highlights, spans)) = found {
+        let current = spans.iter().filter(|span| span.is_current);
+        for (row, cells) in current.filter_map(|span| Some((span.row, cells(span)?))) {
+            window.paint_quad(fill(cells, highlights.current_fill).corner_radii(MATCH_RADIUS));
+            let on_row = current_runs.iter().filter(|(_, run)| run.row == row);
+            window.with_content_mask(Some(ContentMask { bounds: cells }), |window| {
+                for (cached, placement) in on_row {
+                    paint_cached_run(cached, placement, bounds.origin, metrics, |line, origin| {
+                        paint_glyphs(line, origin, metrics.line_height, window, cx);
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// `run` with its text and lines in `colour`. Text that is not to be seen stays so.
+fn in_colour(run: &TextRun, colour: Hsla) -> TextRun {
+    let colour = if run.color.a == 0.0 {
+        run.color
+    } else {
+        colour
+    };
+    TextRun {
+        color: colour,
+        background_color: None,
+        underline: run.underline.map(|line| UnderlineStyle {
+            color: Some(colour),
+            ..line
+        }),
+        strikethrough: run.strikethrough.map(|line| StrikethroughStyle {
+            color: Some(colour),
+            ..line
+        }),
+        ..run.clone()
     }
 }
 
@@ -1695,7 +1861,79 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    use steg_sdk::FindPosition;
+
     use crate::selection::{CellPoint, Granularity, ScreenRows};
+
+    #[test]
+    fn a_match_covers_its_cells_on_each_row_it_runs_over() {
+        let at = |offset, column| FindPosition {
+            row: RowId { epoch: 1, offset },
+            column,
+        };
+        let matches = [
+            (
+                FindMatch {
+                    start: at(11, 8),
+                    end: at(13, 2),
+                },
+                true,
+            ),
+            (
+                FindMatch {
+                    start: at(12, 3),
+                    end: at(12, 5),
+                },
+                false,
+            ),
+            // Begins above what is drawn, and ends at the very start of a row.
+            (
+                FindMatch {
+                    start: at(9, 4),
+                    end: at(10, 0),
+                },
+                false,
+            ),
+        ];
+        let view_top = RowId {
+            epoch: 1,
+            offset: 10,
+        };
+        let spans = match_spans(&matches, view_top, 3, 10);
+        let spans: Vec<_> = spans
+            .into_iter()
+            .map(|span| (span.row, span.columns, span.is_current))
+            .collect();
+        // The current one last, to be over the other; its last row is below the view.
+        assert_eq!(
+            spans,
+            [(2, 3..5, false), (1, 8..10, true), (2, 0..10, true)]
+        );
+        let other_epoch = RowId {
+            epoch: 2,
+            ..view_top
+        };
+        assert_eq!(match_spans(&matches, other_epoch, 3, 10), []);
+    }
+
+    #[test]
+    fn hidden_text_in_the_current_match_stays_hidden() {
+        let theme = steg_ui::foundations::steg_dark(gpui::red());
+        let ground = gpui::blue();
+        let recoloured = |style| {
+            let run = Run {
+                text: "secret".to_owned(),
+                style,
+            };
+            in_colour(&to_text_run(&run, &theme, "Menlo"), ground).color
+        };
+        assert_eq!(recoloured(style()), ground);
+        let invisible = CellStyle {
+            invisible: true,
+            ..style()
+        };
+        assert!(recoloured(invisible).a == 0.0);
+    }
 
     // --- pane_background / cursor_paint_plan together (`a-window-to-work-in` task 05,
     // --- R6): the per-pane paint-plan logic, with no window at all - the one place

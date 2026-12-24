@@ -5,7 +5,7 @@ program = ["sh", "-c", "printf ONE; exec sleep 1000"]
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 17 }
+expect_palette = { typed = ">", rows = 18 }
 
 [[step]]
 key = "s"

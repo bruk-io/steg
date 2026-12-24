@@ -44,7 +44,8 @@ fn icon_size(kind: IconKind) -> Pixels {
         | IconKind::Plus
         | IconKind::Command
         | IconKind::Search
-        | IconKind::Pane => px(16.0),
+        | IconKind::Pane
+        | IconKind::ChevronDown => px(16.0),
     }
 }
 

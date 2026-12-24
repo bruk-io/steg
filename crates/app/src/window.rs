@@ -267,6 +267,23 @@ enum Typed {
     Committed(Vec<u8>),
 }
 
+impl Typed {
+    /// What this means to the program in the pane `model` is of.
+    fn into_bytes(self, model: &Model) -> Vec<u8> {
+        match self {
+            Self::Key(keystroke) => key_bytes_for_model(
+                model,
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                keystroke.modifiers,
+            )
+            .unwrap_or_default(),
+            Self::Paste(text) => pasted_bytes(&text, model.bracketed_paste()),
+            Self::Committed(bytes) => bytes,
+        }
+    }
+}
+
 /// Where what is typed now will go.
 #[derive(Clone, Copy)]
 struct TypingTarget {
@@ -2325,6 +2342,7 @@ impl Phase {
 
     /// Ends the hold once a cycle that `began` after its request has committed: what was typed
     /// goes, in order, to the tab asked for if that is the one now shown, and otherwise nowhere.
+    /// It is sent as one: the writer's queue is short, and a full one reads as a lost connection.
     fn settle_hold(&mut self, began: CallTag) {
         let Self::Attached(attachment) = self else {
             return;
@@ -2335,14 +2353,18 @@ impl Phase {
         if hold.wanted != Some(attachment.tab_id) {
             return;
         }
-        for typed in hold.typed {
-            match typed {
-                Typed::Key(keystroke) => {
-                    self.type_key(&keystroke);
-                }
-                Typed::Paste(text) => self.paste(Some(&text)),
-                Typed::Committed(bytes) => self.send_typed(bytes),
-            }
+        let Some(state) = self.current_pane() else {
+            return;
+        };
+        let bytes: Vec<u8> = {
+            let model = state.model.borrow();
+            hold.typed
+                .into_iter()
+                .flat_map(|typed| typed.into_bytes(&model))
+                .collect()
+        };
+        if !bytes.is_empty() {
+            self.send_typed(bytes);
         }
     }
 
@@ -2391,7 +2413,7 @@ impl Phase {
                 return repaint;
             }
             Err(_) => {
-                self.abandon_cycle();
+                self.abandon_cycle(current.map_or(tag, |(began, _)| began));
                 return false;
             }
         };
@@ -2413,7 +2435,7 @@ impl Phase {
             return;
         };
         let Ok(session) = serde_json::from_value::<steg_sdk::SessionRecord>(value) else {
-            self.abandon_cycle();
+            self.abandon_cycle(began);
             return;
         };
         let params = session_params(attachment);
@@ -2444,7 +2466,7 @@ impl Phase {
                 Some((tabs, fresh))
             });
         let Some((tabs, fresh)) = found else {
-            self.abandon_cycle();
+            self.abandon_cycle(began);
             return false;
         };
         let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh.layout.leaves());
@@ -2478,8 +2500,9 @@ impl Phase {
     }
 
     /// Ends a cycle that committed nothing: what it read was stale or unreadable, so it
-    /// fetches again at once, a bounded number of times.
-    fn abandon_cycle(&mut self) {
+    /// fetches again at once, a bounded number of times. A hold for a request made since the cycle
+    /// `began` stands: the request's own re-read is still to come.
+    fn abandon_cycle(&mut self, began: CallTag) {
         let Self::Attached(attachment) = self else {
             return;
         };
@@ -2489,7 +2512,7 @@ impl Phase {
         if should_retry_immediately(attachment.consecutive_uncommitted_cycles) {
             self.begin_reconciliation_cycle();
         } else {
-            attachment.hold = None;
+            attachment.hold.take_if(|hold| hold.tag < began);
             self.maybe_start_pending_cycle();
         }
     }
@@ -2652,7 +2675,7 @@ impl Phase {
             if fresh.id != attachment.tab_id {
                 drop_panes(attachment, &attached);
             }
-            self.abandon_cycle();
+            self.abandon_cycle(began);
             false
         } else {
             attachment.consecutive_uncommitted_cycles = 0;
@@ -3860,11 +3883,19 @@ fn send_pasted_text(
     clipboard_text: Option<&str>,
     bracketed_paste: bool,
 ) {
-    let Some(text) = clipboard_text.filter(|text| !text.is_empty()) else {
-        return;
-    };
+    let bytes = pasted_bytes(clipboard_text.unwrap_or_default(), bracketed_paste);
+    if !bytes.is_empty() {
+        writer.send_input(stream, bytes);
+    }
+}
+
+/// The bytes a paste of `text` sends: none, and no markers either, for an empty one.
+fn pasted_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec::new();
+    }
     let text = wrap_bracketed_paste(text, bracketed_paste);
-    writer.send_input(stream, ime::normalize_line_endings(&text).into_bytes());
+    ime::normalize_line_endings(&text).into_bytes()
 }
 
 impl EntityInputHandler for AppWindow {
@@ -9147,6 +9178,49 @@ mod attachment_tests {
         assert_eq!(server.next(), typed(7, b"a"));
     }
 
+    /// A stalled server and a key repeating: more than the writer's queue and the socket hold
+    /// between them, which would read as a lost connection if each key were sent by itself.
+    #[test]
+    fn a_long_hold_reaches_its_tab_whole() {
+        let (mut phase, mut server) = two_tabs();
+        phase.focus_tab(TabId::from_raw(1));
+        for _ in 0..3000 {
+            phase.type_key(&key("a"));
+        }
+        phase.paste(Some("b"));
+        phase.type_key(&key("c"));
+        phase.handle_tree_event(&tab_focused(1));
+        while server.next() != show_session() {}
+        server.show(&mut phase, side_by_side(), 1);
+        let whole = "a".repeat(3000) + "bc";
+        assert_eq!(reached(&mut phase, &mut server), [(7, whole)]);
+    }
+
+    /// The re-read queued behind it is the one that knows of the request.
+    #[test]
+    fn a_re_read_begun_before_the_request_does_not_discard_what_was_held_by_failing() {
+        for failing in ["session.show", "tab.list", "pane.attach"] {
+            let (mut phase, mut server) = two_tabs();
+            attachment_of(&mut phase).consecutive_uncommitted_cycles = 2;
+            phase.handle_tree_event(&tab_focused(2));
+            while server.next() != show_session() {}
+            if failing != "session.show" {
+                server.fetch(&mut phase, 2);
+            }
+            if failing == "pane.attach" {
+                server.list(&mut phase, &both_tabs(second_tab()));
+                answer_next(&mut server, &mut phase, failing, refused());
+            }
+            phase.focus_tab(TabId::from_raw(1));
+            phase.type_key(&key("a"));
+            phase.handle_tree_event(&tab_focused(1));
+            answer_next(&mut server, &mut phase, failing, refused());
+            while server.next() != show_session() {}
+            server.show(&mut phase, side_by_side(), 1);
+            assert_eq!(reached(&mut phase, &mut server), [(7, "a".to_owned())]);
+        }
+    }
+
     /// Something typed that no hold takes, so that a test can read everything sent before it.
     fn mark(phase: &mut Phase) {
         let attachment = attachment_of(phase);
@@ -9249,7 +9323,7 @@ mod attachment_tests {
             );
             server.attach_next(&mut phase, 4);
             phase.type_key(&key("c"));
-            let expected = ["a", "\x1b[200~b\x1b[201~", "é", "\r", "c"];
+            let expected = ["a\x1b[200~b\x1b[201~é\r", "c"];
             assert_eq!(
                 reached(&mut phase, &mut server),
                 expected.map(|text| (9, text.to_owned()))
@@ -9368,8 +9442,7 @@ mod attachment_tests {
         server.list(&mut phase, &both_tabs(second_tab()));
         server.attach_next(&mut phase, 3);
         server.attach_next(&mut phase, 4);
-        let both = ["a", "b"].map(|text| (9, text.to_owned()));
-        assert_eq!(reached(&mut phase, &mut server), both);
+        assert_eq!(reached(&mut phase, &mut server), [(9, "ab".to_owned())]);
     }
 
     /// The answer alone brings the re-read that ends the hold.

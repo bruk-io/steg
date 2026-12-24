@@ -734,10 +734,9 @@ mod tests {
     /// `pane.resize`, `pane.close` and a swap, each driven through
     /// `Runtime::handle`, with both the terminal and the pty checked
     /// after each - and that the test would actually fail without the
-    /// general step. `pane.resize` is still `not_implemented_yet`
-    /// (TASK-1.42's own gap, not this task's to build), so this covers
-    /// `pane.split` (both directions), `pane.close` and `pane.swap`, the
-    /// three of the four this task's own dispatch arms serve.
+    /// general step. This covers `pane.split` (both directions),
+    /// `pane.close` and `pane.swap`; `pane.resize` came later and is
+    /// covered in `tests/pane_declare_size.rs`.
     ///
     /// Every probe pane runs a tight polling loop (`while :; do stty
     /// size; sleep 0.05; done`), not a `SIGWINCH` trap: a signal-based

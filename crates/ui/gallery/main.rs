@@ -1007,7 +1007,7 @@ impl Render for Gallery {
 fn main() {
     let appearance = appearance_from_env(std::env::var("STEG_GALLERY_THEME").ok().as_deref());
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = WindowBounds::centered(size(px(1240.0), px(1078.0)), cx);
+        let bounds = WindowBounds::centered(size(px(1240.0), px(1190.0)), cx);
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),

@@ -5,8 +5,8 @@ use steg_sdk::{ApiError, Direction, PaneKind, PaneRecord, Program, ProgramStatus
 
 use super::outcome::Outcome;
 use super::{
-    Context, bad_request, find_tab, map_kernel_error, not_implemented_yet, param_bool,
-    param_present, param_str, resolve_pane_str, target_pane, target_tab,
+    Context, bad_request, find_tab, map_kernel_error, param_bool, param_present, param_str,
+    resolve_pane_str, target_pane, target_tab,
 };
 
 /// Every `pane.*` method this module matches on, checked against

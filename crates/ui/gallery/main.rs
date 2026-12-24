@@ -30,12 +30,12 @@ use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
     OVERLAY_LAYOUT_DESCRIPTION, PALETTE_DESCRIPTION, PALETTE_INPUT, PANE_CAPTION_DESCRIPTION,
-    PANE_GAP_DESCRIPTION, RADIUS_INNER, RADIUS_ROUND, RADIUS_SURFACE, RADIUS_TRACK,
+    PANE_GAP, PANE_GAP_DESCRIPTION, RADIUS_INNER, RADIUS_ROUND, RADIUS_SURFACE, RADIUS_TRACK,
     ROW_GAP_DESCRIPTION, SPACE, SPLIT_LAYOUT_DESCRIPTION, STACK_GAP_DESCRIPTION,
     STATUS_RING_DESCRIPTION, TAB_WIDTH, TAB_WIDTH_DESCRIPTION, TERMINAL_DESCRIPTION,
     TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL,
 };
-use steg_ui::molecules::{pane_caption, tab};
+use steg_ui::molecules::{pane_caption, split_handle, tab};
 use steg_ui::organisms::bar;
 
 /// Read the gallery's initial appearance from `STEG_GALLERY_THEME` ("light" or "dark",
@@ -543,6 +543,44 @@ fn icon_button_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement {
         }))
 }
 
+/// The states of `project/Molecules.dc.html`'s "Split handle" that are built, each way, between
+/// two areas at the card's own sizes.
+fn split_handle_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
+    let states = [
+        ("at rest", split_handle::State::AtRest),
+        ("under the pointer", split_handle::State::UnderPointer),
+        ("while dragging", split_handle::State::Dragged),
+    ];
+    let area = |colour| div().flex_1().rounded(RADIUS_TRACK).bg(colour);
+    let (raised, pane) = (theme.surface_raised(), theme.surface_pane());
+    let gap = PANE_GAP.resting;
+    div()
+        .flex()
+        .gap(px(12.0))
+        .children(states.map(|(label, state)| {
+            let across = split_handle::render(split_handle::Direction::Across, state, theme);
+            let down = split_handle::render(split_handle::Direction::Down, state, theme);
+            let card = || div().w(px(150.0)).h(px(64.0)).flex();
+            let drawn = div()
+                .flex()
+                .gap(px(12.0))
+                .child(
+                    card()
+                        .child(area(raised))
+                        .child(div().w(gap).h_full().child(across))
+                        .child(area(pane)),
+                )
+                .child(
+                    card()
+                        .flex_col()
+                        .child(area(raised))
+                        .child(div().h(gap).w_full().child(down))
+                        .child(area(pane)),
+                );
+            labeled(label, drawn, muted)
+        }))
+}
+
 /// Every state `project/Molecules.dc.html`'s own "Pane caption" story draws, its own
 /// "Try it"/"Stories" sections read directly, plus the one state the design itself never
 /// draws: an active caption with its own controls hidden (`pane_caption`'s own module
@@ -957,6 +995,11 @@ impl Render for Gallery {
             ))
             .child(section("Tab", muted, tabs))
             .child(section("Pane caption", muted, pane_captions))
+            .child(section(
+                "Split handle",
+                muted,
+                split_handle_gallery(theme, muted),
+            ))
             .child(section("Bar", muted, bar))
     }
 }

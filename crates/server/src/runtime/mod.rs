@@ -5,8 +5,8 @@
 //!
 //! [`crate::dispatch::dispatch`] stays exactly as it already is - a plain
 //! function over `&mut Tree`, no I/O in its signature - for every method
-//! except `session.new`/`tab.new`/`pane.split`, the only three that need
-//! a real process started. Those three are intercepted here, *before*
+//! except `session.new`/`tab.new`/`pane.split`/`pane.start`, the only four
+//! that need a real process started. Those four are intercepted here, *before*
 //! falling through to the pure `dispatch`, because starting a program
 //! needs the launcher and the pane handles `dispatch` never sees.
 
@@ -39,7 +39,10 @@ mod testing;
 mod tree;
 mod wait;
 
-use events::{apply_event_locked, broadcast, emit_focus_event, emit_setting_changed_event};
+use events::{
+    apply_event_locked, broadcast, emit_focus_event, emit_pane_event, emit_pane_status_changed,
+    emit_setting_changed_event, pane_in,
+};
 use input::{apply_size_changed_locked, reapply_every_sized_tab};
 
 pub(crate) use attach::Attaching;
@@ -285,7 +288,7 @@ impl Runtime {
 
     /// The one entry point a connection's request reaches (TASK-1.44/1.45
     /// will call this once a socket exists). For every method except the
-    /// three that start a real program, this delegates straight to the
+    /// four that start a real program, this delegates straight to the
     /// existing, unchanged [`dispatch::dispatch`] - `dispatch` itself
     /// never touches the launcher or a `PaneHandle`.
     #[must_use]
@@ -322,6 +325,7 @@ impl Runtime {
             "pane.close" | "tab.close" | "session.close" => {
                 self.close_and_dispatch(description, context, &resolved)
             }
+            "pane.start" => self.run_again(description, context, &resolved),
             "pane.list" | "pane.show" => self.read_panes(description, context, &resolved),
             "pane.resize" => self.resize_and_dispatch(description, context, &resolved),
             "pane.move" => self.move_and_dispatch(description, context, &resolved),

@@ -48,8 +48,9 @@
 //! `RunGate`'s own doc for why, and `spawn_relay`'s for how the reap
 //! itself is done without ever blocking inside that lock.
 
+use std::convert::Infallible;
 use std::io::{Read, Write};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -564,6 +565,10 @@ enum PaneCommand {
         /// this when it is greater than `1`, the same as [`start`] does
         /// for a pane's first run.
         open_attempts: u32,
+        /// Where the new run starts.
+        folder: String,
+        /// The size its pseudo-terminal was opened at.
+        size: (u16, u16),
     },
     /// End the worker thread, without touching whatever is running
     /// (`PaneHandle::shutdown`'s own long-named gap: this alone does not
@@ -616,8 +621,9 @@ enum PaneCommand {
         stream: u32,
         /// Where the pane's current screen is sent back, alongside the
         /// [`AttachmentId`] this worker itself mints for it - the caller's
-        /// own handle on this attachment for every later `Arm`/`Detach`.
-        reply: Sender<Result<(AttachmentId, Screen), Error>>,
+        /// own handle on this attachment for every later `Arm`/`Detach` - and
+        /// the number of the run that screen is of.
+        reply: Sender<Result<(AttachmentId, Screen, u64), Error>>,
     },
     /// Hands an already-registered attachment the `Outbound` it sends
     /// updates to, once the caller has queued the attach reply and opened
@@ -682,6 +688,14 @@ pub struct PaneHandle {
     launcher: Arc<dyn ProgramLauncher>,
     worker: thread::JoinHandle<()>,
     gate: Arc<RunGate>,
+    /// The size the terminal was last given, whether or not a program was running in it.
+    size: Mutex<(u16, u16)>,
+}
+
+/// A new run whose program has been spawned, and whose relay waits for `hold` to go.
+struct StartedRun {
+    resume: PaneCommand,
+    hold: Sender<Infallible>,
 }
 
 impl PaneHandle {
@@ -709,7 +723,14 @@ impl PaneHandle {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.commands
             .send(PaneCommand::Resize(cols, rows))
-            .map_err(|_| Error::PaneGone)
+            .map_err(|_| Error::PaneGone)?;
+        *self.size.lock().unwrap_or_else(PoisonError::into_inner) = (cols, rows);
+        Ok(())
+    }
+
+    /// The size of the pane's own terminal, which is the size to run a program in it at.
+    pub(crate) fn size(&self) -> (u16, u16) {
+        *self.size.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Reads the pane's current screen (TASK-1.47 attaches here).
@@ -862,16 +883,24 @@ impl PaneHandle {
     /// Runs the pane's program again (R97): a new pseudo-terminal and a
     /// new process, spawned synchronously on this call - a bad command is
     /// a plain `Err` right here - but the *same* `Terminal`, which keeps
-    /// what it already printed. The caller is responsible for having
-    /// already asked the kernel (`steg_kernel::Tree::restart_program`)
-    /// first; this is only the server's half.
+    /// what it already printed and is otherwise as new ([`Terminal::
+    /// start_again`]). This is only the server's half: the caller has seen
+    /// that the pane has ended, and tells the kernel
+    /// (`steg_kernel::Tree::restart_program`) once this has worked.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Pty`] if the new pseudo-terminal could not be
     /// opened or the program could not be spawned, or [`Error::PaneGone`]
-    /// if the pane's worker thread is no longer there.
+    /// if the pane's worker thread is no longer there, in which case the new
+    /// program has been ended again.
     pub fn restart(&self, spec: LaunchSpec) -> Result<(), Error> {
+        let run = self.start_run(spec)?;
+        self.resume(run)
+    }
+
+    /// Spawns the new run's program and its relay, which reads nothing yet.
+    fn start_run(&self, spec: LaunchSpec) -> Result<StartedRun, Error> {
         let spawned = self.launcher.spawn(&spec)?;
         // Starts the new run on the shared `RunGate` *before* `Resume` is
         // even sent - synchronously, on this caller's own thread, the
@@ -886,21 +915,44 @@ impl PaneHandle {
         let generation = self
             .gate
             .begin_run(spawned.child.process_id(), spawned.foreground_pgid);
+        let (hold, held) = mpsc::channel();
         let relay_handle = spawn_relay(
             spawned.reader,
             spawned.child,
             self.commands.clone(),
             Arc::clone(&self.gate),
             generation,
+            held,
         );
-        self.commands
-            .send(PaneCommand::Resume {
+        Ok(StartedRun {
+            resume: PaneCommand::Resume {
                 writer: spawned.writer,
                 resize: spawned.resize,
                 relay_handle,
                 open_attempts: spawned.open_attempts,
-            })
-            .map_err(|_| Error::PaneGone)
+                folder: spec.cwd,
+                size: spec.size,
+            },
+            hold,
+        })
+    }
+
+    /// Tells the worker of the new run, and only then lets its relay go. A quick program's exit
+    /// must reach the worker after `Resume`, which would otherwise mark a dead program as
+    /// running for good.
+    fn resume(&self, run: StartedRun) -> Result<(), Error> {
+        let StartedRun { resume, hold } = run;
+        let sent = self.commands.send(resume);
+        drop(hold);
+        let Err(mpsc::SendError(resume)) = sent else {
+            return Ok(());
+        };
+        // The worker is gone, so nothing would ever read this program or end it.
+        self.gate.signal_if_alive(Signal::SIGKILL);
+        if let PaneCommand::Resume { relay_handle, .. } = resume {
+            let _ = join_with_bound(relay_handle, RELAY_JOIN_TIMEOUT);
+        }
+        Err(Error::PaneGone)
     }
 
     /// Ends the pane's worker thread. Whatever is currently running loses
@@ -1015,7 +1067,7 @@ impl PaneHandle {
 fn send_attach(
     commands: &Sender<PaneCommand>,
     stream: u32,
-) -> Result<(AttachmentId, Screen), Error> {
+) -> Result<(AttachmentId, Screen, u64), Error> {
     let (reply_tx, reply_rx) = mpsc::channel();
     commands
         .send(PaneCommand::Attach {
@@ -1043,7 +1095,7 @@ impl AttachSender {
     /// longer there, or whatever the terminal itself failed with - the
     /// same errors [`PaneHandle::attach`] gives, since this sends the
     /// identical command to the identical channel.
-    pub(crate) fn attach(&self, stream: u32) -> Result<(AttachmentId, Screen), Error> {
+    pub(crate) fn attach(&self, stream: u32) -> Result<(AttachmentId, Screen, u64), Error> {
         send_attach(&self.0, stream)
     }
 }
@@ -1234,6 +1286,8 @@ pub fn start(
         commands_tx.clone(),
         Arc::clone(&gate),
         generation,
+        // The worker starts out knowing of this run, so there is nothing to wait for.
+        mpsc::channel().1,
     );
 
     let initial = Running {
@@ -1266,6 +1320,7 @@ pub fn start(
         launcher,
         worker,
         gate,
+        size: Mutex::new((cols, rows)),
     })
 }
 
@@ -1313,6 +1368,8 @@ fn worker_loop(
         return;
     };
     let mut current = initial;
+    // Which run `current` is, or was the last: counted from 1, as the kernel counts them.
+    let mut run: u64 = 1;
     // Set only while an `AwaitExit` is waiting for the current run to
     // actually end (TASK-1.78 §1) - `None` the rest of the time,
     // including whenever nothing is running at all.
@@ -1412,6 +1469,8 @@ fn worker_loop(
                 resize,
                 relay_handle,
                 open_attempts,
+                folder,
+                size: (cols, rows),
             } => {
                 // The shared `RunGate` was already started by
                 // `PaneHandle::restart`, synchronously, before this was
@@ -1421,9 +1480,11 @@ fn worker_loop(
                     resize,
                     relay_handle,
                 });
+                run += 1;
+                terminal.start_again(cols, rows);
+                front = Front::new(folder);
                 // A pane does not spontaneously un-end, but a restart
-                // (TASK-1.128; test-only today - no production API calls
-                // this) does: without this, `ended` would permanently
+                // (TASK-1.128) does: without this, `ended` would permanently
                 // poison every future `Attach`/`Arm` on this pane, even
                 // after a real, successful new run.
                 ended = None;
@@ -1546,7 +1607,7 @@ fn worker_loop(
                             },
                             last_told_size: screen.size,
                         });
-                        Ok((id, screen))
+                        Ok((id, screen, run))
                     }
                     Err(error) => Err(error),
                 };
@@ -1922,15 +1983,19 @@ fn drain_command_marks(
 /// `spikes/task-1.2-wire-protocol/probe-server/src/pty.rs`'s own reader
 /// thread, except for the reap itself (below) - `generation` is the value
 /// [`RunGate::begin_run`] gave this run's own spawn, carried here so this
-/// thread can mark it dead once it is sure, never a stale run's own.
+/// thread can mark it dead once it is sure, never a stale run's own. It does
+/// nothing until the other end of `held` has gone ([`PaneHandle::resume`]).
 fn spawn_relay(
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     commands: Sender<PaneCommand>,
     gate: Arc<RunGate>,
     generation: u64,
+    held: Receiver<Infallible>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        // Nothing is ever sent: this returns once the other end has gone.
+        let _ = held.recv();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match reader.read(&mut buf) {
@@ -2115,7 +2180,14 @@ mod tests {
         let gate = std::sync::Arc::new(super::RunGate::new());
         let generation = gate.begin_run(spawned.child.process_id(), spawned.foreground_pgid);
 
-        let relay = spawn_relay(spawned.reader, spawned.child, tx, gate, generation);
+        let relay = spawn_relay(
+            spawned.reader,
+            spawned.child,
+            tx,
+            gate,
+            generation,
+            mpsc::channel().1,
+        );
         drop(rx); // the pane's worker is "gone" before the program ends
 
         assert!(
@@ -2557,6 +2629,45 @@ mod ending_tests {
             .expect("the new run's own exit, not the old one's (already consumed above)");
         assert!(handle.await_exit(EVENT_TIMEOUT));
         assert!(handle.settle_worker(EVENT_TIMEOUT));
+        assert!(handle.join_worker(EVENT_TIMEOUT));
+    }
+
+    /// A program that has ended before the worker hears of its run: its exit must still come
+    /// after `Resume`, or the pane is taken to be running for good (`a-window-to-work-in`
+    /// R50). Here the new run's `Resume` is held back until its program is long gone.
+    #[test]
+    fn an_exit_is_never_heard_of_before_the_run_it_ends() {
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(
+            real_spec(vec!["true"]),
+            steg_sdk::PaneId::from_raw(6),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            TEST_TICK,
+        )
+        .unwrap();
+        events_rx.recv_timeout(EVENT_TIMEOUT).unwrap();
+
+        let run = handle.start_run(real_spec(vec!["true"])).unwrap();
+        // With nothing holding the relay, the exit is recorded and queued within this.
+        assert!(
+            !handle.await_exit(Duration::from_millis(500)),
+            "the relay did not wait for `Resume`"
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "the worker heard of an exit before the run"
+        );
+        handle.resume(run).unwrap();
+
+        events_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("the second run's own exit");
+        // Answered at once by a worker that knows nothing is running, and otherwise never.
+        assert!(
+            handle.settle_worker(EVENT_TIMEOUT),
+            "the worker takes a dead program to be running"
+        );
         assert!(handle.join_worker(EVENT_TIMEOUT));
     }
 
@@ -3584,7 +3695,7 @@ mod attach_tests {
         // Nothing has been sent yet - deterministically blank, no race to
         // synchronise with.
         let stream = 7;
-        let (attachment_id, attached_screen) = handle.attach_sender().attach(stream).unwrap();
+        let (attachment_id, attached_screen, _) = handle.attach_sender().attach(stream).unwrap();
         assert!(
             screen_text(&attached_screen).trim().is_empty(),
             "nothing was written yet: {:?}",
@@ -3653,7 +3764,7 @@ mod attach_tests {
         .unwrap();
 
         let stream = 3;
-        let (attachment_id, _) = handle.attach_sender().attach(stream).unwrap();
+        let (attachment_id, _, _) = handle.attach_sender().attach(stream).unwrap();
 
         handle.send_input(b"before arm\n".to_vec()).unwrap();
         // Lets the worker's own tick (1ms) run several times over with
@@ -3692,7 +3803,7 @@ mod attach_tests {
         )
         .unwrap();
         let stream = 9;
-        let (attachment_id, _) = handle.attach_sender().attach(stream).unwrap();
+        let (attachment_id, _, _) = handle.attach_sender().attach(stream).unwrap();
         let frames = FramePair::new();
         handle
             .arm(attachment_id, Arc::clone(&frames.outbound))
@@ -3723,7 +3834,7 @@ mod attach_tests {
         .unwrap();
 
         let stream = 13;
-        let (attachment_id, attached_screen) = handle.attach_sender().attach(stream).unwrap();
+        let (attachment_id, attached_screen, _) = handle.attach_sender().attach(stream).unwrap();
         let mut frames = FramePair::new();
         frames.outbound.open_stream(stream);
         handle
@@ -3794,7 +3905,7 @@ mod attach_tests {
         .unwrap();
 
         let stream = 17;
-        let (attachment_id, _) = handle.attach_sender().attach(stream).unwrap();
+        let (attachment_id, _, _) = handle.attach_sender().attach(stream).unwrap();
         let mut frames = FramePair::new();
         frames.outbound.open_stream(stream);
         handle
@@ -3864,7 +3975,7 @@ mod attach_tests {
         assert!(matches!(event, PaneEvent::Exited { exit_code: 0, .. }));
 
         let stream = 19;
-        let (attachment_id, _snapshot) = handle.attach_sender().attach(stream).unwrap();
+        let (attachment_id, _snapshot, _) = handle.attach_sender().attach(stream).unwrap();
         let mut frames = FramePair::new();
         frames.outbound.open_stream(stream);
         handle

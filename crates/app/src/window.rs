@@ -8558,6 +8558,7 @@ mod reconciliation_cycle_tests {
     pub(super) fn sample_attached(stream: u32) -> PaneAttached {
         PaneAttached {
             stream,
+            run: None,
             snapshot: Screen {
                 rows: Vec::new(),
                 cursor: Cursor {

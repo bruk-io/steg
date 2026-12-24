@@ -159,6 +159,36 @@ pub(super) fn pane_methods() -> Vec<Method> {
             since: VERSION,
         },
         Method {
+            name: method("pane", "start"),
+            summary: "Run a pane's command again, once it has ended".into(),
+            details: "The same command, in the directory the pane was started in and at the \
+                      size it has now. What it printed before stays, and what it prints next \
+                      starts on a line of its own under that. Refused while its program is \
+                      running. A pane's runs are numbered from 1, and `run` is the number of \
+                      the one whose ending was seen, which the reply to `pane.attach` gives: \
+                      with it, two requests made for one ending run the command once."
+                .into(),
+            params: vec![
+                target("The pane whose program has ended. Defaults to the current pane"),
+                flag(
+                    "run",
+                    ValueKind::Integer,
+                    false,
+                    "Refuse if this is not the pane's latest run",
+                ),
+            ],
+            returns: Returns::Nothing,
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
+                ErrorCode::ProgramRunning,
+                ErrorCode::ProgramFailed,
+            ],
+            follows: Follows::Nothing,
+            since: VERSION,
+        },
+        Method {
             name: method("pane", "move"),
             summary: "Move a pane to another tab".into(),
             details: String::new(),
@@ -559,7 +589,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "attach"),
             summary: "Opens a stream to the pane's screen".into(),
-            details: "The reply is the stream's id and its opening snapshot; updates that \
+            details: "The reply is the stream's id, its opening snapshot and `run`, the number \
+                      of the run it shows, counted from 1; updates that \
                       follow arrive on that stream, not as this call's own output. The last \
                       update the stream ever carries is `Ended`, sent once the pane's program \
                       exits or the pane itself is closed, after which the stream is closed on \

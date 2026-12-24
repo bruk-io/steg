@@ -405,6 +405,7 @@ fn every_nothing_or_identifier_returning_method_matches_its_declared_shape() {
             ],
             "pane.split" => vec![("direction", json!("right"))],
             "pane.send" => vec![("text", json!("hi"))],
+            "pane.start" => vec![("run", json!(1))],
             "setting.set" => vec![("target", json!("appearance")), ("value", json!("light"))],
             "setting.unset" => vec![("target", json!("appearance"))],
             // TASK-1.88: always `Ok(null)` regardless of `on_demand` -

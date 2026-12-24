@@ -154,6 +154,8 @@ pub struct Pane {
     kind: PaneKind,
     program: Option<Program>,
     program_status: Option<ProgramStatus>,
+    /// Which run of its program this is, counted from 1. 0 until the first.
+    run: u64,
     status: Option<StatusRecord>,
     /// What is in front in its terminal, when that is not simply its own program.
     title: Option<String>,
@@ -170,6 +172,7 @@ impl Pane {
             kind,
             program: None,
             program_status: None,
+            run: 0,
             status: None,
             title: None,
             cwd: None,
@@ -272,6 +275,13 @@ impl Pane {
     #[must_use]
     pub const fn program_status(&self) -> Option<ProgramStatus> {
         self.program_status
+    }
+
+    /// Which run of its program is the latest, counted from 1 (`a-window-to-work-in` R52). The
+    /// pane's own thread in the server counts the same way, and tells whoever attaches.
+    #[must_use]
+    pub const fn run(&self) -> u64 {
+        self.run
     }
 
     /// This pane's status as doc-11/decision-7 define it, as of `now`:
@@ -395,6 +405,7 @@ impl Pane {
         }
         self.program = Some(program);
         self.program_status = Some(ProgramStatus::Running);
+        self.run = 1;
         // `closes_on_exit` reads `self.program`, just set above - order
         // is load-bearing.
         self.status = if self.closes_on_exit() {
@@ -497,7 +508,8 @@ impl Pane {
     /// Runs this pane's program again, in the same directory, with the same
     /// arguments (R97) — the stored [`Program`] is untouched, only
     /// [`ProgramStatus`] moves back to `Running`, and the status (doc-11)
-    /// moves back to `Running` too, stamped with `tick`.
+    /// moves back to `Running` too, stamped with `tick`. The title and the folder go, since
+    /// the run before was what they were seen of.
     ///
     /// # Errors
     ///
@@ -514,6 +526,9 @@ impl Pane {
             return Err(Error::ShellCannotRestart(self.id));
         }
         self.program_status = Some(ProgramStatus::Running);
+        self.run += 1;
+        self.title = None;
+        self.cwd = None;
         self.status = Some(StatusRecord {
             kind: StatusKind::Running,
             tick,
@@ -684,6 +699,25 @@ mod tests {
         assert_eq!(pane.program_status(), Some(ProgramStatus::Running));
         assert_eq!(pane.status(moment(0)), Some(Status::Running));
         assert_eq!(pane.program(), Some(&command()));
+    }
+
+    #[test]
+    fn runs_are_counted_from_1_and_a_new_one_has_no_title_or_folder_of_the_last() {
+        let mut pane = Pane::new(PaneId::from_raw(1), PaneKind::Terminal);
+        assert_eq!(pane.run(), 0);
+        pane.start_program(command(), 0).unwrap();
+        let started_in = pane.cwd().map(str::to_owned);
+        assert_eq!(pane.run(), 1);
+        pane.note_title(Some("busy".to_owned()));
+        pane.note_cwd("/elsewhere".to_owned());
+        assert!(pane.restart(1).is_err());
+        assert_eq!((pane.run(), pane.title()), (1, Some("busy")));
+
+        pane.record_exit(0, moment(0), 1).unwrap();
+        pane.restart(2).unwrap();
+        assert_eq!(pane.run(), 2);
+        assert_eq!(pane.title(), None);
+        assert_eq!(pane.cwd().map(str::to_owned), started_in);
     }
 
     #[test]

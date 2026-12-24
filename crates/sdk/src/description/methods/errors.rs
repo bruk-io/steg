@@ -24,7 +24,10 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
         },
         ErrorRecord {
             code: ErrorCode::ProgramRunning,
-            summary: "A program is still running and --force was not given".into(),
+            summary:
+                "A program is still running and --force was not given, or the pane has been run \
+                      again since the run named"
+                    .into(),
             exit_status: 1,
         },
         ErrorRecord {

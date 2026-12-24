@@ -227,6 +227,21 @@ pub struct Terminal {
     command_marks: Vec<CommandMark>,
 }
 
+/// Puts right what a program can have changed on the screen that is up: DECSTR for the margins,
+/// character sets, style and saved cursor, among others, then what that leaves, which is a
+/// link, the keyboard protocol's stack, and text still marked as a shell's prompt.
+const SCREEN_AS_NEW: &[u8] = b"\x1b[!p\x1b]8;;\x1b\\\x1b[<99u\x1b[=0u\x1b]133;C\x1b\\";
+
+/// Every mode the engine has that a new terminal has off, but for those of the alternate
+/// screen. Mode 40 comes before 3, which resizes the terminal while 40 is on.
+const DEC_MODES_OFF: &[u16] = &[
+    40, 3, 1, 4, 5, 6, 8, 9, 12, 45, 66, 67, 69, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016,
+    1039, 1045, 2004, 2026, 2031, 2033, 2048, 5522,
+];
+
+/// Every mode the engine has that a new terminal has on.
+const DEC_MODES_ON: &[u16] = &[7, 25, 1007, 1035, 1036, 2027];
+
 /// [`Terminal::prune_anchor`]'s own payload: the tracked reference, plus
 /// the one anchored row's own absolute identity, fixed the moment it is
 /// set. A row's identity never changes once assigned - only its
@@ -1433,6 +1448,69 @@ impl Terminal {
         result
     }
 
+    /// Makes this as a new terminal is, but for what it is keeping, for another program to run
+    /// in (`a-window-to-work-in` R50): nothing the last one set is left, and the cursor is on
+    /// the first empty line under what that one printed.
+    ///
+    /// [`Engine::reset`] would clear the screen and the scrollback too. So this writes the
+    /// sequences a program would, through [`Terminal::write`], which keeps count of the rows.
+    /// `cols` and `rows` are the size it should have, which a program can also have changed.
+    pub fn start_again(&mut self, cols: u16, rows: u16) {
+        // CAN, which ends whatever sequence the program was in the middle of.
+        let mut bytes = b"\x18".to_vec();
+        // The alternate screen keeps a state of its own from one use to the next.
+        bytes.extend_from_slice(b"\x1b[?1049h");
+        bytes.extend_from_slice(SCREEN_AS_NEW);
+        // Each of the ways in has a mode of its own, which leaving by another does not end.
+        bytes.extend_from_slice(b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1048l");
+        bytes.extend_from_slice(SCREEN_AS_NEW);
+        for mode in DEC_MODES_OFF {
+            bytes.extend_from_slice(format!("\x1b[?{mode}l").as_bytes());
+        }
+        for mode in DEC_MODES_ON {
+            bytes.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+        }
+        bytes.extend_from_slice(b"\x1b[2l\x1b[4l\x1b[20l\x1b[12h");
+        // The palette, the three colours, and the tab stops.
+        bytes.extend_from_slice(b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
+        bytes.extend_from_slice(b"\x1b[?5W");
+        self.write(&bytes);
+        if self.current_size().ok() != Some(Size::new(cols, rows)) {
+            let _ = self.resize(cols, rows);
+        }
+
+        let used = self.rows_drawn_on().unwrap_or(rows);
+        self.write(
+            if used < rows {
+                format!("\x1b[{};1H", used + 1)
+            } else {
+                format!("\x1b[{rows};1H\r\n")
+            }
+            .as_bytes(),
+        );
+
+        self.title.clear();
+        self.cwd = None;
+        self.reported = Reported::default();
+        self.command_marks.clear();
+        self.blink_request = CursorBlinkRequest::new();
+    }
+
+    /// How many rows of the active area reach down to the last one with something on it, by
+    /// the rule the window places an ended program's words by (`output_rows` in
+    /// `crates/app/src/terminal_element.rs`): text, or a background.
+    fn rows_drawn_on(&self) -> Result<u16, Error> {
+        let page = self.page(self.top_row()?, self.rows()?)?;
+        let drawn =
+            |run: &Run| !run.text.trim().is_empty() || run.style.bg.is_some() || run.style.inverse;
+        let used = page
+            .rows
+            .iter()
+            .rposition(|(_, row)| row.iter().any(drawn))
+            .map_or(0, |last| last + 1);
+        Ok(u16::try_from(used).unwrap_or(u16::MAX))
+    }
+
     /// The terminal's width in columns.
     ///
     /// # Errors
@@ -2113,7 +2191,7 @@ mod tests {
     use ghostty_vt::screen::Screen as EngineScreen;
     use ghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
 
-    use super::{CommandMark, CursorShape, Reported, Terminal};
+    use super::{CommandMark, CursorShape, DEC_MODES_OFF, DEC_MODES_ON, Reported, Terminal};
 
     /// A small, self-contained, deterministic generator for the
     /// differential and property tests below (task 16's own standing
@@ -2164,6 +2242,199 @@ mod tests {
     }
 
     // --- OSC 133 command marks (doc-9 R14; TASK-1.79) -----------------------
+
+    /// The text of every row kept, without the blanks that end it.
+    fn lines(terminal: &Terminal) -> Vec<String> {
+        let text = terminal.text().unwrap();
+        let mut lines: Vec<String> = text.lines().map(|line| line.trim_end().into()).collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// What a program can leave set that a reader of the engine can see, on the screen that is
+    /// up.
+    fn left_set(terminal: &Terminal) -> String {
+        use ghostty_vt::terminal::{Mode, ModeKind};
+        let engine = &terminal.engine;
+        let dec = [DEC_MODES_OFF, DEC_MODES_ON, &[47, 1047, 1048, 1049]].concat();
+        let on: Vec<u16> = dec
+            .into_iter()
+            .map(|mode| Mode::new(mode, ModeKind::Dec))
+            .chain([2, 4, 12, 20].map(|mode| Mode::new(mode, ModeKind::Ansi)))
+            .filter(|mode| engine.mode(*mode).unwrap())
+            .map(Mode::value)
+            .collect();
+        format!(
+            "{on:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            engine.active_screen().unwrap(),
+            engine.kitty_keyboard_flags().unwrap(),
+            engine.cursor_style().unwrap(),
+            engine.is_vt_ground().unwrap(),
+            engine.fg_color().unwrap(),
+            engine.bg_color().unwrap(),
+            engine.cursor_color().unwrap(),
+            engine.color_palette().unwrap().0 == engine.default_color_palette().unwrap().0,
+            (terminal.title(), terminal.cwd(), terminal.reported),
+        )
+    }
+
+    /// Both screens after the same output, which shows what cannot be read: margins, character
+    /// sets, tab stops, the saved cursor and a link.
+    fn assert_as_new(mut again: Terminal, what: &str) {
+        let mut new = Terminal::new(20, 6, 100).unwrap();
+        assert_eq!(left_set(&again), left_set(&new), "{what}");
+        assert!(again.take_command_marks().is_empty(), "{what}");
+        for screen in ["", "\x1b[?1049h"] {
+            // From the top of an empty screen, so that only what was left set can differ.
+            let start = format!("{screen}\x1b[2J\x1b[H");
+            let output = "a\tb\r\nqqq\x0eqqq\x0f\x1b[9;9Hlow\r\nnext\x1b8home\r\n\r\n\
+                          wide enough to wrap at the edge";
+            for terminal in [&mut again, &mut new] {
+                terminal.write(start.as_bytes());
+                assert!(terminal.engine.is_vt_ground().unwrap());
+            }
+            assert_eq!(left_set(&again), left_set(&new), "{what}, {screen:?}");
+            again.write(output.as_bytes());
+            new.write(output.as_bytes());
+            let (again, new) = (again.screen().unwrap(), new.screen().unwrap());
+            assert_eq!(again.rows, new.rows, "{what}, {screen:?}");
+            assert_eq!(again.cursor, new.cursor, "{what}, {screen:?}");
+            assert_eq!(again.mouse, new.mouse, "{what}, {screen:?}");
+        }
+    }
+
+    #[test]
+    fn started_again_a_terminal_is_as_new_whatever_was_left_set() {
+        let every_mode_flipped: String = DEC_MODES_OFF
+            .iter()
+            .filter(|mode| ![40, 3].contains(*mode))
+            .map(|mode| format!("\x1b[?{mode}h"))
+            .chain(DEC_MODES_ON.iter().map(|mode| format!("\x1b[?{mode}l")))
+            .chain(["\x1b[2h\x1b[4h\x1b[20h\x1b[12l".to_owned()])
+            .collect();
+        let the_rest = "\x1b[2;4r\x1b[?69h\x1b[3;9s\x1b(0\x1b)0\x0e\x1b[1;4;31;42m\x1b[5 q\
+                        \x1b[>5u\x1b[>9u\x1b[3g\x1b[2;3H\x1b7\x1b]8;;https://a.b\x1b\\\
+                        \x1b]4;1;#123456\x1b\\\x1b]10;#111111\x1b\\\x1b]11;#222222\x1b\\\
+                        \x1b]12;#333333\x1b\\\x1b]2;title\x1b\\\x1b]7;file:///tmp\x1b\\\
+                        \x1b]133;A\x1b\\\x1b[?25l";
+        for (what, left) in [
+            ("nothing", String::new()),
+            ("modes", every_mode_flipped.clone()),
+            ("the rest", the_rest.to_owned()),
+            (
+                "on the alternate screen",
+                format!("\x1b[?1049h{every_mode_flipped}{the_rest}"),
+            ),
+            ("by mode 47", format!("\x1b[?47h{the_rest}")),
+            ("by mode 1047", format!("\x1b[?1047h{the_rest}")),
+            (
+                "left behind there",
+                format!("\x1b[?1049h{the_rest}\x1b[?1049l"),
+            ),
+            ("in CSI", "\x1b[1;2".to_owned()),
+            ("in an escape", "\x1b".to_owned()),
+            ("in a title", "\x1b]2;half".to_owned()),
+            ("in a link", "\x1b]8;;https://a.b".to_owned()),
+            ("in a mark", "\x1b]133;C".to_owned()),
+            ("in DCS", "\x1bP$qm".to_owned()),
+            ("in APC", "\x1b_Gf=24".to_owned()),
+            (
+                "all, in a sequence",
+                format!("\x1b[?1049h{every_mode_flipped}{the_rest}\x1b[4"),
+            ),
+        ] {
+            let mut terminal = Terminal::new(20, 6, 100).unwrap();
+            terminal.write(left.as_bytes());
+            terminal.start_again(20, 6);
+            assert_as_new(terminal, what);
+        }
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+        terminal.write(b"\xe2\x82");
+        terminal.start_again(20, 6);
+        assert_as_new(terminal, "in a character");
+    }
+
+    #[test]
+    fn started_again_a_terminal_has_the_size_it_should_whatever_a_program_made_it() {
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+        terminal.write(b"\x1b[?40h\x1b[?3h");
+        assert_eq!(terminal.cols().unwrap(), 132);
+        terminal.start_again(20, 6);
+        assert_eq!(
+            (terminal.cols().unwrap(), terminal.rows().unwrap()),
+            (20, 6)
+        );
+        assert_as_new(terminal, "132 columns");
+    }
+
+    #[test]
+    fn output_after_starting_again_is_on_the_first_empty_line_under_the_old() {
+        for (before, after) in [
+            ("", vec!["new"]),
+            ("one\r\n", vec!["one", "new"]),
+            ("one", vec!["one", "new"]),
+            ("one\r\n\r\n\r\n", vec!["one", "new"]),
+            // The cursor was left above the last of the output.
+            ("one\r\ntwo\x1b[H", vec!["one", "two", "new"]),
+            ("1\r\n2\r\n3\r\n4", vec!["1", "2", "3", "4", "new"]),
+            (
+                "1\r\n2\r\n3\r\n4\r\n5",
+                vec!["1", "2", "3", "4", "5", "new"],
+            ),
+            // With a region set, the bottom row does not scroll by itself.
+            ("1\r\n2\r\n3\r\n4\x1b[1;2r", vec!["1", "2", "3", "4", "new"]),
+            // What a program drew on the alternate screen goes, as when it leaves by itself.
+            ("one\r\n\x1b[?1049hdrawn", vec!["one", "new"]),
+            // A row with a background is not empty.
+            ("one\r\n\x1b[41m  ", vec!["one", "", "new"]),
+        ] {
+            let mut terminal = Terminal::new(10, 4, 100).unwrap();
+            terminal.write(before.as_bytes());
+            terminal.start_again(10, 4);
+            terminal.write(b"new");
+            assert_eq!(lines(&terminal), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn starting_again_keeps_every_rows_identity() {
+        let mut terminal = Terminal::new(20, 4, 100).unwrap();
+        for i in 0..30 {
+            terminal.write(line_feed_bytes(i).as_bytes());
+        }
+        let oldest = terminal.oldest_row();
+        let before = terminal.page(oldest, 30).unwrap();
+        terminal.write(b"\x1b[?1049h");
+        terminal.start_again(20, 4);
+        terminal.write(b"new\r\n");
+        assert_eq!(terminal.page(oldest, 30).unwrap(), before);
+    }
+
+    #[test]
+    fn a_client_is_told_what_starting_again_changed() {
+        let mut terminal = Terminal::new(10, 4, 100).unwrap();
+        terminal.write(b"one\x1b[?1049h\x1b[?1000h\x1b[?25l");
+        let ScreenUpdate::Full { seq, .. } = terminal.changes_since(None).unwrap() else {
+            panic!("the first is a whole screen");
+        };
+        terminal.start_again(10, 4);
+        let (alternate_screen, mouse, cursor) = match terminal.changes_since(Some(seq)).unwrap() {
+            ScreenUpdate::Full { screen, .. } => {
+                (screen.alternate_screen, screen.mouse, screen.cursor)
+            }
+            ScreenUpdate::Delta {
+                alternate_screen,
+                mouse,
+                cursor,
+                ..
+            } => (alternate_screen, mouse, cursor),
+            ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. } => panic!("it changed"),
+        };
+        assert!(!alternate_screen && mouse.is_none() && cursor.visible);
+        assert_eq!((cursor.x, cursor.y), (0, 1));
+    }
 
     #[test]
     fn output_started_mark_on_osc_133_c() {

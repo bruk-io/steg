@@ -344,7 +344,8 @@ pub enum ErrorCode {
     NoSuchTarget,
     /// The target matched more than one thing. R10: never a guess.
     AmbiguousTarget,
-    /// A program is still running and `--force` was not given.
+    /// A program is still running and `--force` was not given, or the pane has been run again
+    /// since the run a `pane.start` named.
     ProgramRunning,
     /// Nothing is currently running in the pane (the mirror of
     /// [`ErrorCode::ProgramRunning`], TASK-1.90 - doc-2's own "`pane send`
@@ -365,7 +366,7 @@ pub enum ErrorCode {
     /// The terminal engine (`ghostty-vt`) failed.
     EngineFailed,
     /// The program could not be started: the OS refused to spawn it (for
-    /// instance, the command does not exist).
+    /// instance, the command does not exist), or its starting directory is gone.
     ProgramFailed,
     /// A wait reached its own timeout before the condition was met
     /// (TASK-1.140 - `pane.wait`'s own `--timeout`).

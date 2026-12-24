@@ -19,6 +19,7 @@ pub(super) const HANDLED: &[(&str, &str)] = &[
     ("pane", "show"),
     ("pane", "split"),
     ("pane", "close"),
+    ("pane", "start"),
     ("pane", "move"),
     ("pane", "set"),
     ("pane", "unset"),
@@ -43,6 +44,7 @@ pub(super) fn dispatch(
         "show" => show(tree, context, request, now),
         "split" => split(tree, context, request),
         "close" => close(tree, context, request),
+        "start" => start(tree, context, request),
         "move" => move_(tree, context, request),
         "set" => set(tree, context, request),
         "unset" => unset(tree, context, request),
@@ -421,6 +423,31 @@ fn capture(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome,
 fn page(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     target_pane(tree, context, request)?;
     Ok(Outcome::Nothing)
+}
+
+/// `pane.start`'s half that needs no pane: the target, and that the run is a number.
+/// `Runtime::run_again` does the rest, and does not come here.
+fn start(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
+    target_pane(tree, context, request)?;
+    start_request(request)?;
+    Ok(Outcome::Nothing)
+}
+
+/// The run a `pane.start` request names, if it names one.
+///
+/// # Errors
+///
+/// [`ErrorCode::BadRequest`](steg_sdk::ErrorCode::BadRequest) for a number no run can have.
+pub(crate) fn start_request(request: &Request) -> Result<Option<u64>, ApiError> {
+    if !param_present(request, "run") {
+        return Ok(None);
+    }
+    match param_u64(request, "run") {
+        Some(run) if run > 0 => Ok(Some(run)),
+        _ => Err(bad_request(
+            "run must be 1 or more: runs are counted from 1",
+        )),
+    }
 }
 
 /// `pane.find`'s half that needs no pane: the target, and that what is asked is well formed.

@@ -449,6 +449,10 @@ pub struct PaneAttached {
     /// The pane's screen at the exact moment this attachment was
     /// registered - the point the updates that follow resume from.
     pub snapshot: Screen,
+    /// Which run of the pane's program the snapshot shows, counted from 1: what `pane.start`
+    /// takes as `run`. `None` from a server too old to number them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
 
 /// The absolute identity of a row: assigned once, by the server, and never
@@ -1213,6 +1217,7 @@ mod tests {
         let attached = PaneAttached {
             stream: 9,
             snapshot: sample_screen(),
+            run: Some(2),
         };
         round_trips(&attached);
 
@@ -1226,5 +1231,19 @@ mod tests {
         );
         assert_eq!(object.get("stream").unwrap(), 9);
         assert!(object.contains_key("snapshot"));
+        assert_eq!(object.get("run").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_pane_attached_from_a_server_that_does_not_number_runs_still_reads() {
+        let mut value = serde_json::to_value(PaneAttached {
+            stream: 9,
+            snapshot: sample_screen(),
+            run: Some(2),
+        })
+        .unwrap();
+        value.as_object_mut().unwrap().remove("run");
+        let attached: PaneAttached = serde_json::from_value(value).unwrap();
+        assert_eq!(attached.run, None);
     }
 }

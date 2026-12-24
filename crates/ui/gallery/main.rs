@@ -964,6 +964,7 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let action = |title: &'static str, keys: Option<&'static str>, state| {
         let kind = palette_row::Kind::Action {
             keys: keys.map(Into::into),
+            hint: "".into(),
         };
         palette_row::render(title, title, kind, state, theme, |_, _, _| {}).into_any_element()
     };
@@ -991,7 +992,7 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
         ),
     ];
     let still_running = ["cargo test is still running", "\u{21b5} keep", "esc keep"].as_slice();
-    let go_to = ["\u{21b5} go to", "> actions"].as_slice();
+    let go_to = ["\u{21b5} go to", "> actions", "? help"].as_slice();
     let run = ["2 actions", "\u{21b5} run", "\u{232b} on > to go to"].as_slice();
     let window = size(px(560.0), px(420.0));
     let drawn = [

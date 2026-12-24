@@ -1,0 +1,43 @@
+# "?" typed first lists the palette's three modes. Return on each leads to it, and Backspace to the
+# panes.
+program = ["sh", "-c", "printf '\\033]2;notes\\007ONE '; exec sleep 1000"]
+
+[[step]]
+key = "cmd-p"
+expect_palette = { typed = "", rows = 1 }
+
+[[step]]
+key = "?"
+expect_palette = { typed = "?", rows = 3 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = "?", rows = 3 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = ">", rows = 17 }
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "", rows = 1 }
+
+[[step]]
+key = "?"
+expect_palette = { typed = "?", rows = 3 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "", rows = 1 }
+
+[[step]]
+key = "?"
+expect_palette = { typed = "?", rows = 3 }
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "", rows = 1 }
+
+[[step]]
+key = "escape"
+expect_palette = false

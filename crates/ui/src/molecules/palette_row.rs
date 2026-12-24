@@ -30,8 +30,11 @@ pub enum Kind {
         place: SharedString,
         folder: SharedString,
     },
-    /// Its shortcut, if it has one, is in a cap at the far end.
-    Action { keys: Option<SharedString> },
+    /// Its shortcut, if it has one, is in a cap at the far end, and `hint` after that.
+    Action {
+        keys: Option<SharedString>,
+        hint: SharedString,
+    },
     /// An answer to a question. What it does is at the far end. Only the safe one is in the weight
     /// of a place, selected or not (`project/App.dc.html`, `app.pal.step === 'close'`).
     Answer {
@@ -70,10 +73,7 @@ pub fn render(
             (Some(lead), weights.weight_selected, place, None, folder)
         }
         // The card gives an action the weight of plain text.
-        Kind::Action { keys } => {
-            let nothing = SharedString::default();
-            (None, weights.weight, nothing.clone(), keys, nothing)
-        }
+        Kind::Action { keys, hint } => (None, weights.weight, SharedString::default(), keys, hint),
         Kind::Answer {
             is_safe,
             consequence,

@@ -42,7 +42,9 @@ use steg_app::AppWindow;
 use steg_sdk::{Connection, Layout, PaneId, SessionRecord, TabRecord};
 
 use crate::calls;
-use crate::scenario::{Confirm, MouseAction, Scenario, ShownSession, ShownTab, Step, TabShape};
+use crate::scenario::{
+    Confirm, MouseAction, Scenario, ShownPalette, ShownSession, ShownTab, Step, TabShape,
+};
 use crate::wait;
 
 /// How long [`wait_for_pane_count`] waits, in total, before failing the run loudly (R3, R6) -
@@ -882,6 +884,41 @@ fn wait_for_shown_session(
     }
 }
 
+/// Waits (bounded) until the window's palette is as `expected` says, with the panes behind it at
+/// their asked sizes, then prints what it says.
+///
+/// # Panics
+/// If that is not so within [`TAB_CONFIRM_BOUND`], or the server goes away first.
+fn wait_for_palette(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    expected: Option<&ShownPalette>,
+    step: &str,
+) {
+    let deadline = Instant::now() + TAB_CONFIRM_BOUND;
+    let wanted = Some(expected.map(|shown| (shown.typed.clone(), shown.rows)));
+    loop {
+        drawing.cx.run_until_parked();
+        let (palette, settled) = drawing
+            .typed_window
+            .update(drawing.cx, |view, _window, _cx| {
+                (view.shown_palette(), view.panes_settled())
+            })
+            .expect("the headless window is still open");
+        if palette == wanted && settled {
+            println!("{step}: {expected:?}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{step}: expected {wanted:?}, but after {TAB_CONFIRM_BOUND:?} it is {palette:?}"
+        );
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
+        std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
 /// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
 /// [`Keystroke::parse_with_os`] expects.
 ///
@@ -1166,6 +1203,35 @@ pub fn run(
                     *expected,
                     &format!("step {index} (expect_shown_session)"),
                 );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::KeyForPalette { key, expected } => {
+                let step = format!("step {index} ({key:?})");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                dispatch(drawing, key);
+                let expected = expected.as_ref();
+                wait_for_palette(drawing, wait_stream, wait_connection, expected, &step);
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::MouseForPalette {
+                action,
+                x,
+                y,
+                expected,
+            } => {
+                let step = format!("step {index} (mouse {action:?} at ({x}, {y}))");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                let at = crate::scenario::MouseAt::Point { x: *x, y: *y };
+                let button = crate::scenario::MouseButton::Left;
+                dispatch_mouse(drawing, *action, at, button, false);
+                let expected = expected.as_ref();
+                wait_for_palette(drawing, wait_stream, wait_connection, expected, &step);
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::ExpectPalette(expected) => {
+                let step = format!("step {index} (expect_palette)");
+                let expected = expected.as_ref();
+                wait_for_palette(drawing, wait_stream, wait_connection, expected, &step);
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::Wait(duration) => {

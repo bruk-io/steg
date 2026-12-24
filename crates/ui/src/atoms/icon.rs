@@ -36,12 +36,19 @@ pub enum IconKind {
     Close,
     /// Two crossed strokes: "New tab, new session." (`project/IconSet.dc.html`).
     Plus,
+    /// A square with a loop at each corner, the command key's own sign: "Command palette" (the
+    /// same page, as are the two below).
+    Command,
+    /// A circle and a handle.
+    Search,
+    /// A pane at 35% strength with a prompt in it.
+    Pane,
 }
 
 /// A rounded rectangle at the glyph's own 16-unit coordinates, scaled by `scale` (the
 /// caller's own pixel size divided by 16) - the two bars of [`IconKind::SplitVertical`] and
 /// [`IconKind::SplitHorizontal`] are each one of these, nothing more.
-fn bar(x: f32, y: f32, w: f32, h: f32, scale: f32, colour: Hsla, dim: bool) -> impl IntoElement {
+fn bar(x: f32, y: f32, w: f32, h: f32, scale: f32, colour: Hsla, dim: bool) -> gpui::Div {
     div()
         .absolute()
         .left(px(x * scale))
@@ -72,19 +79,19 @@ fn split(size: Pixels, colour: Hsla, vertical: bool) -> impl IntoElement {
     div().relative().w(size).h(size).child(dim).child(solid)
 }
 
-/// [`IconKind::Close`]/[`IconKind::Expand`]/[`IconKind::Plus`]: a handful of straight strokes, painted through
+/// A handful of straight strokes `width` thick, painted through
 /// `canvas` the same way `terminal_element::terminal` already paints this crate's one other
 /// vector shape (that function's own doc on why `canvas` and not a styled `div`) - round
 /// caps and joins, matching the artifact's own `stroke-linecap="round" stroke-linejoin=
-/// "round"`, stroke width 2 in the glyph's own 16-unit space. GPUI strokes a path with square
+/// "round"`, `width` in the glyph's own 16-unit space. GPUI strokes a path with square
 /// ends and exports no way to ask for round ones, so each end gets a disc as wide as the line.
-fn stroked(size: Pixels, colour: Hsla, segments: Vec<[(f32, f32); 2]>) -> impl IntoElement {
+fn stroked(size: Pixels, colour: Hsla, width: f32, segments: Vec<[(f32, f32); 2]>) -> gpui::Div {
     div().w(size).h(size).child(canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
             let scale = bounds.size.width.as_f32() / 16.0;
             let to_point = |(x, y): (f32, f32)| bounds.origin + point(px(x * scale), px(y * scale));
-            let mut builder = gpui::PathBuilder::stroke(px(2.0 * scale));
+            let mut builder = gpui::PathBuilder::stroke(px(width * scale));
             for [from, to] in &segments {
                 builder.move_to(to_point(*from));
                 builder.line_to(to_point(*to));
@@ -92,7 +99,7 @@ fn stroked(size: Pixels, colour: Hsla, segments: Vec<[(f32, f32); 2]>) -> impl I
             if let Ok(path) = builder.build() {
                 window.paint_path(path, colour);
             }
-            let radius = px(scale);
+            let radius = px(width * scale / 2.0);
             for end in segments.iter().flatten() {
                 let corner = to_point(*end) - point(radius, radius);
                 let disc = Bounds::new(corner, gpui::size(radius * 2.0, radius * 2.0));
@@ -100,6 +107,79 @@ fn stroked(size: Pixels, colour: Hsla, segments: Vec<[(f32, f32); 2]>) -> impl I
             }
         },
     ))
+}
+
+/// [`IconKind::Command`]: `M6 6h4v4H6z` and, at each corner, a loop of radius 1.5 from one side
+/// of the square round to the other, all 1.5 thick. Each part is closed, so it has no ends to
+/// round.
+fn command(size: Pixels, colour: Hsla) -> gpui::Div {
+    // Where each loop starts at a corner, and where its arc runs from and to.
+    const LOOPS: [[(f32, f32); 3]; 4] = [
+        [(6.0, 6.0), (4.5, 6.0), (6.0, 4.5)],
+        [(10.0, 6.0), (10.0, 4.5), (11.5, 6.0)],
+        [(10.0, 10.0), (11.5, 10.0), (10.0, 11.5)],
+        [(6.0, 10.0), (6.0, 11.5), (4.5, 10.0)],
+    ];
+    div().w(size).h(size).child(canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let scale = bounds.size.width.as_f32() / 16.0;
+            let at = |(x, y): (f32, f32)| bounds.origin + point(px(x * scale), px(y * scale));
+            let mut builder = gpui::PathBuilder::stroke(px(1.5 * scale));
+            builder.move_to(at((6.0, 6.0)));
+            for corner in [(10.0, 6.0), (10.0, 10.0), (6.0, 10.0)] {
+                builder.line_to(at(corner));
+            }
+            builder.close();
+            let radius = px(1.5 * scale);
+            for [corner, from, to] in LOOPS {
+                builder.move_to(at(corner));
+                builder.line_to(at(from));
+                builder.arc_to(point(radius, radius), px(0.0), true, true, at(to));
+                builder.close();
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, colour);
+            }
+        },
+    ))
+}
+
+/// [`IconKind::Search`]: a circle of radius 4 about (7, 7) and a handle, both 2 thick.
+fn search(size: Pixels, colour: Hsla) -> gpui::Div {
+    let scale = size.as_f32() / 16.0;
+    let handle = stroked(size, colour, 2.0, vec![[(10.2, 10.2), (13.5, 13.5)]]);
+    div()
+        .relative()
+        .w(size)
+        .h(size)
+        .child(
+            div()
+                .absolute()
+                .left(px(2.0 * scale))
+                .top(px(2.0 * scale))
+                .size(px(10.0 * scale))
+                .rounded_full()
+                .border(px(2.0 * scale))
+                .border_color(colour),
+        )
+        .child(handle.absolute())
+}
+
+/// [`IconKind::Pane`]: a rounded rectangle at 35% strength, and a prompt 1.75 thick over it.
+fn pane(size: Pixels, colour: Hsla) -> gpui::Div {
+    let scale = size.as_f32() / 16.0;
+    let prompt = vec![
+        [(4.5, 6.0), (7.0, 8.0)],
+        [(7.0, 8.0), (4.5, 10.0)],
+        [(8.75, 10.25), (11.5, 10.25)],
+    ];
+    div()
+        .relative()
+        .w(size)
+        .h(size)
+        .child(bar(1.5, 2.5, 13.0, 11.0, scale, colour, true).rounded(px(3.0 * scale)))
+        .child(stroked(size, colour, 1.75, prompt).absolute())
 }
 
 /// Draws `kind` at `size` (square) in `colour` - the one entry point every caller of this
@@ -117,6 +197,7 @@ pub fn render(kind: IconKind, size: Pixels, colour: Hsla) -> impl IntoElement {
         IconKind::Expand => stroked(
             size,
             colour,
+            2.0,
             vec![
                 [(9.5, 3.5), (12.5, 3.5)],
                 [(12.5, 3.5), (12.5, 6.5)],
@@ -130,14 +211,19 @@ pub fn render(kind: IconKind, size: Pixels, colour: Hsla) -> impl IntoElement {
         IconKind::Close => stroked(
             size,
             colour,
+            2.0,
             vec![[(4.5, 4.5), (11.5, 11.5)], [(11.5, 4.5), (4.5, 11.5)]],
         )
         .into_any_element(),
         IconKind::Plus => stroked(
             size,
             colour,
+            2.0,
             vec![[(8.0, 3.5), (8.0, 12.5)], [(3.5, 8.0), (12.5, 8.0)]],
         )
         .into_any_element(),
+        IconKind::Command => command(size, colour).into_any_element(),
+        IconKind::Search => search(size, colour).into_any_element(),
+        IconKind::Pane => pane(size, colour).into_any_element(),
     }
 }

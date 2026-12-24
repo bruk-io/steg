@@ -105,7 +105,11 @@ fn action_of(kind: IconKind) -> Option<(&'static str, PaneAction)> {
         IconKind::SplitVertical => Some(("split-right", PaneAction::Split(Direction::Right))),
         IconKind::SplitHorizontal => Some(("split-down", PaneAction::Split(Direction::Down))),
         IconKind::Close => Some(("close-pane", PaneAction::Close)),
-        IconKind::Expand | IconKind::Plus => None,
+        IconKind::Expand
+        | IconKind::Plus
+        | IconKind::Command
+        | IconKind::Search
+        | IconKind::Pane => None,
     }
 }
 

@@ -1,0 +1,92 @@
+# Cmd-P lists every pane, part of another session's name leaves its own, and Return goes there: the
+# "b" typed next is echoed in it. Then by click: the button at the bar's right end, nothing that
+# matches, and a click outside.
+program = ["sh", "-c", "printf '\\033]2;notes\\007ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "build"
+cwd = "/usr/local"
+program = ["sh", "-c", "printf '\\033]2;make\\007'; exit 2"]
+
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+cwd = "/var/log"
+program = ["sh", "-c", "printf '\\033]2;journal\\007TWO '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+key = "cmd-p"
+expect_palette = { typed = "", rows = 3 }
+
+[[step]]
+key = "l"
+expect_palette = { typed = "l", rows = 3 }
+
+[[step]]
+key = "a"
+expect_palette = { typed = "la", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_shown_session = { sessions = 2, shown = 2 }
+
+[[step]]
+key = "b"
+expect_shown_session = { sessions = 2, shown = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+mouse = "down"
+x = 879.0
+y = 20.0
+expect_palette = false
+
+[[step]]
+mouse = "up"
+x = 879.0
+y = 20.0
+expect_palette = { typed = "", rows = 3 }
+
+[[step]]
+key = "z"
+expect_palette = { typed = "z", rows = 0 }
+
+[[step]]
+mouse = "down"
+x = 60.0
+y = 500.0
+expect_palette = { typed = "z", rows = 0 }
+
+[[step]]
+mouse = "up"
+x = 60.0
+y = 500.0
+expect_palette = false
+
+# Back by a click on the first row under "Recent", whose pane was the last one used.
+[[step]]
+key = "cmd-p"
+expect_palette = { typed = "", rows = 3 }
+
+[[step]]
+mouse = "down"
+x = 300.0
+y = 303.0
+expect_palette = { typed = "", rows = 3 }
+
+[[step]]
+mouse = "up"
+x = 300.0
+y = 303.0
+expect_shown_session = { sessions = 2, shown = 1 }

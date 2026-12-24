@@ -2,7 +2,7 @@
 //! happened, and the one thing to do next.
 //!
 //! The design: `States.dc.html` ("Empty window") has the words and `App.dc.html` (`{{empty.on}}`)
-//! the sizes. Its "Cmd-P to go to anything" is left out, as there is no palette yet.
+//! the sizes.
 
 use gpui::{
     App, ClickEvent, ElementInputHandler, Entity, FocusHandle, FontWeight, IntoElement, Window,
@@ -12,6 +12,7 @@ use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::{button, icon_button};
 use steg_ui::foundations::{self, Theme};
 
+use crate::palette;
 use crate::pointer::{PointerChange, watched};
 use crate::window::AppWindow;
 
@@ -97,6 +98,12 @@ pub(crate) fn render(
                 on_click,
             ),
         )))
+        .child(
+            div()
+                .text_size(foundations::UI_SMALL)
+                .text_color(theme.text_muted())
+                .child(format!("{} to go to anything", palette::KEYS)),
+        )
 }
 
 #[cfg(test)]

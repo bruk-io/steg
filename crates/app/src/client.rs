@@ -141,15 +141,14 @@ pub enum ClientEvent {
     /// description's own event kinds for this session reaches here, `setting.changed`
     /// among them (`event.watch`'s own doc: broadcast to every subscriber regardless of
     /// session, the one event not scoped to this subscription's own session at all).
-    /// Decoded here, acted on nowhere in this task, since a later task is what reads
-    /// `setting.changed` for anything, same as every other variant here.
+    /// Decoded here and acted on in `window.rs`, which reads the theme from `setting.changed`
+    /// (`Phase::theme_told_by`).
     ///
     /// `a-window-to-work-in` task 11 is the first real reader: `window.rs`'s own
     /// `handle_client_event`, which decides whether a decoded event qualifies this
     /// attachment for a reconciliation cycle (`qualifies_for_reconciliation`) - the six
     /// kinds task 11's own task.md names; every other variant here still reaches that
-    /// match arm and is still ignored there, the same posture this crate already has for
-    /// `setting.changed`, named above.
+    /// match arm and is still ignored there.
     Tree(TreeEvent),
     /// The connection ended - a clean EOF, a write that failed, this task's own writer
     /// queue filling up behind a peer that never reads (`Writer`'s own module doc), or a

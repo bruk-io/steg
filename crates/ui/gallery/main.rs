@@ -987,7 +987,8 @@ fn gallery_palette_row(
 }
 
 /// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, with
-/// nothing that matches, asking (`project/States.dc.html`, card 05), and choosing a colour.
+/// nothing that matches, asking (`project/States.dc.html`, card 05), and choosing a colour or a
+/// theme (`project/App.dc.html`, `app.pal.step`).
 fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let input =
         |mark, typed| palette_input::render(mark, typed, "Go to a session, tab or pane", theme);
@@ -1042,14 +1043,25 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
             palette_row::State::AtRest,
         ),
     ];
-    let colour = |title: &'static str, colour, note: &'static str, state| {
-        let kind = palette_row::Kind::Colour {
-            colour,
+    let choice = |title: &'static str, swatch, note: &'static str, state| {
+        let kind = palette_row::Kind::Choice {
+            swatch,
             note: note.into(),
         };
         palette_row::render(title, title, kind, state, theme, |_, _, _| {}).into_any_element()
     };
     let at_rest = palette_row::State::AtRest;
+    let colour = |title, colour, note, state| choice(title, Some(colour), note, state);
+    let themes = vec![
+        choice(
+            "Follows macOS",
+            None,
+            "current",
+            palette_row::State::Selected,
+        ),
+        choice("Dark", None, "", at_rest),
+        choice("Light", None, "", at_rest),
+    ];
     let colours = vec![
         colour("Violet", theme.ramp_1_violet(), "current", at_rest),
         colour(
@@ -1079,6 +1091,11 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
         (
             palette_input::render_step("Session: Set colour", "", theme),
             colours,
+            set,
+        ),
+        (
+            palette_input::render_step("Settings: Theme", "", theme),
+            themes,
             set,
         ),
     ];

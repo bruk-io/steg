@@ -41,6 +41,7 @@ mod status_motion;
 mod strip;
 mod tabs;
 mod terminal_element;
+mod theme_setting;
 mod tooltip;
 mod traffic_lights;
 mod window;

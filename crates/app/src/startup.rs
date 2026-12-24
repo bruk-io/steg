@@ -50,10 +50,12 @@ use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
-    SessionId, TabId, TabRecord, TreeEvent, WireRole, connect, description, parse_server_hello,
+    SessionId, SettingRecord, TabId, TabRecord, TreeEvent, WireRole, connect, description,
+    parse_server_hello,
 };
 
 use crate::client::ClientEvent;
+use crate::theme_setting::{self, ThemeSetting};
 
 /// The label every session this app makes or finds carries (TASK-1.117's plan §"For the
 /// engineer" point 5): plain, and distinguishable from anything a person or script makes
@@ -149,6 +151,9 @@ pub struct Attached {
     /// Every pane of every session as that reply described it, for the captions of the first
     /// frame. Empty when `watching` is false.
     pub pane_records: Vec<steg_sdk::PaneRecord>,
+    /// The server's `appearance` setting as it was after `event.watch`: a later change is among
+    /// the events.
+    pub theme_setting: ThemeSetting,
     /// Every tree event this connection actually received while `attach_over`'s own
     /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
     /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
@@ -453,6 +458,22 @@ fn attach_over(
         .flat_map(|tab| tab.panes)
         .collect();
 
+    let setting = call(
+        &mut stream,
+        &mut connection,
+        &mut pending_tree_events,
+        "setting.show",
+        params(&[("target", json!(theme_setting::NAME))]),
+    )?;
+    let theme_setting = match setting {
+        Response::Ok(value) => serde_json::from_value::<SettingRecord>(value).ok(),
+        // A server that does not know it.
+        Response::Error(_) => None,
+    };
+    let theme_setting = theme_setting
+        .map(|record| ThemeSetting::from_wire(&record.value))
+        .unwrap_or_default();
+
     let tabs = ok_value(call(
         &mut stream,
         &mut connection,
@@ -581,6 +602,7 @@ fn attach_over(
         panes,
         watching,
         pane_records,
+        theme_setting,
         pending_tree_events,
     })
 }
@@ -958,6 +980,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The server's answer about the `appearance` setting, which follows every `event.watch`.
+    fn answer_setting(server_side: &mut UnixStream, server_connection: &mut Connection) {
+        let record = json!({"name": "appearance", "value": "system", "default": "system"});
+        answer_one(server_side, server_connection, "setting.show", record);
     }
 
     /// The hello handshake's own server half - not a `Control` frame, so `answer_one`
@@ -1561,6 +1589,7 @@ mod tests {
             "event.watch",
             sample_tree_snapshot_value(),
         );
+        answer_setting(&mut server_side, &mut server_connection);
         answer_one(
             &mut server_side,
             &mut server_connection,
@@ -1592,6 +1621,13 @@ mod tests {
     fn attach_fully_with_event_watch_answered_by(
         answer_event_watch: impl FnOnce(&mut UnixStream, &mut Connection, u64),
     ) -> Result<Attached, StartupError> {
+        attach_fully(answer_event_watch, answer_setting)
+    }
+
+    fn attach_fully(
+        answer_event_watch: impl FnOnce(&mut UnixStream, &mut Connection, u64),
+        answer_setting: impl FnOnce(&mut UnixStream, &mut Connection),
+    ) -> Result<Attached, StartupError> {
         let (client_side, mut server_side) = bounded_pair();
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
@@ -1610,6 +1646,7 @@ mod tests {
         let (id, _params) =
             read_one_request(&mut server_side, &mut server_connection, "event.watch");
         answer_event_watch(&mut server_side, &mut server_connection, id);
+        answer_setting(&mut server_side, &mut server_connection);
         answer_one(
             &mut server_side,
             &mut server_connection,
@@ -1712,6 +1749,65 @@ mod tests {
         assert_attached_with_watching(result, true);
     }
 
+    /// Opens with a working subscription and this answer to `setting.show`.
+    fn attach_with_setting(answer: Response) -> Attached {
+        let attached = attach_fully(
+            |server_side, _connection, id| {
+                let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
+                server_side.write_all(&bytes).expect("write the reply");
+            },
+            |server_side, connection| {
+                let (id, params) = read_one_request(server_side, connection, "setting.show");
+                assert_eq!(params.get("target"), Some(&json!("appearance")));
+                // Somebody changes it before the answer is read.
+                let changed = TreeEvent::SettingChanged {
+                    name: "appearance".to_owned(),
+                    value: "light".to_owned(),
+                };
+                let (name, body) = changed.to_wire();
+                server_side
+                    .write_all(&Connection::emit_event(&name, body))
+                    .expect("write the event");
+                server_side
+                    .write_all(&Connection::reply(id, answer))
+                    .expect("write the reply");
+            },
+        );
+        attached.expect("the window opens")
+    }
+
+    #[test]
+    fn the_theme_setting_is_read_and_a_server_that_refuses_it_counts_as_following_macos() {
+        let shown = |value: &str| {
+            Response::Ok(json!({"name": "appearance", "value": value, "default": "system"}))
+        };
+        let refused = |code| Response::Error(steg_sdk::ApiError::new(code, "refused"));
+        for (answer, expected) in [
+            (shown("dark"), ThemeSetting::Dark),
+            (shown("system"), ThemeSetting::FollowsMacos),
+            (shown("sepia"), ThemeSetting::FollowsMacos),
+            (Response::Ok(json!("dark")), ThemeSetting::FollowsMacos),
+            (
+                refused(steg_sdk::ErrorCode::BadRequest),
+                ThemeSetting::FollowsMacos,
+            ),
+            (
+                refused(steg_sdk::ErrorCode::NoSuchTarget),
+                ThemeSetting::FollowsMacos,
+            ),
+        ] {
+            let attached = attach_with_setting(answer);
+            assert_eq!(attached.theme_setting, expected);
+            // Kept for the window, which applies it after that.
+            let kept = &attached.pending_tree_events;
+            assert!(
+                matches!(&kept[..], [ClientEvent::Tree(event)]
+                    if ThemeSetting::told_by(event) == Some(ThemeSetting::Light)),
+                "{kept:?}"
+            );
+        }
+    }
+
     /// Review finding 2: a tree event broadcast while `attach_over`'s own remaining calls
     /// are still running is buffered, in arrival order, decoded or skipped by the same
     /// rule `client.rs`'s own `drain` applies to the reader's own events - never lost.
@@ -1750,6 +1846,7 @@ mod tests {
             "event.watch",
             sample_tree_snapshot_value(),
         );
+        answer_setting(&mut server_side, &mut server_connection);
 
         let first_event = TreeEvent::PaneBell { pane: pane(1) };
         let (name, body) = first_event.to_wire();
@@ -1845,6 +1942,7 @@ mod tests {
             "event.watch",
             sample_tree_snapshot_with_a_pane_missing_name_value(),
         );
+        answer_setting(&mut server_side, &mut server_connection);
         answer_one(
             &mut server_side,
             &mut server_connection,
@@ -1924,6 +2022,7 @@ mod tests {
             "event.watch",
             sample_tree_snapshot_value(),
         );
+        answer_setting(&mut server_side, &mut server_connection);
         answer_one(
             &mut server_side,
             &mut server_connection,
@@ -2155,6 +2254,7 @@ mod tests {
             "event.watch",
             sample_tree_snapshot_value(),
         );
+        answer_setting(&mut server_side, &mut server_connection);
         answer_one(
             &mut server_side,
             &mut server_connection,

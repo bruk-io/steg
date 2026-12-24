@@ -1,0 +1,52 @@
+# `theme.toml` in a dark window, where light is chosen.
+appearance = "dark"
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 1 }
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Theme", rows = 3 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "l"
+expect_palette = { typed = "Settings: Theme l", rows = 2 }
+
+[[step]]
+key = "i"
+expect_palette = { typed = "Settings: Theme li", rows = 1 }
+
+[[step]]
+key = "x"
+expect_palette = { typed = "Settings: Theme lix", rows = 0 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "Settings: Theme li", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+# The run's log has the reply: the setting is "light".
+[[step]]
+call = "setting.show"
+[step.params]
+target = "appearance"
+
+[[step]]
+wait_ms = 300

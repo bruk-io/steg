@@ -25,6 +25,8 @@ pub(crate) enum Action {
     SetSessionColour,
     /// Ask whether to end the open session.
     EndSession,
+    /// Ask whether the window is to be dark, light or the same as macOS.
+    SetTheme,
 }
 
 /// Which of the session's tabs a key asks for. None repeats while its key is held.
@@ -124,7 +126,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 28] = [
+pub(crate) static TABLE: [Entry; 29] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -146,6 +148,7 @@ pub(crate) static TABLE: [Entry; 28] = [
     listed(COMMAND_CONTROL, "down", Action::Session(SessionAction::Next), "Session: Next"),
     Entry { key: None, action: Action::SetSessionColour, title: Some("Session: Set colour\u{2026}") },
     Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
+    Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
     digit("1", 0),
     digit("2", 1),
     digit("3", 2),
@@ -312,6 +315,7 @@ mod tests {
             ("Session: Next", "⌃⌘↓"),
             ("Session: Set colour…", ""),
             ("Session: End", ""),
+            ("Settings: Theme…", ""),
         ];
         let expected = expected.map(|(title, keys)| {
             let keys = (!keys.is_empty()).then(|| keys.to_owned());

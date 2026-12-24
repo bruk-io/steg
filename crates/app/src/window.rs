@@ -57,6 +57,7 @@ use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
 use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
+use crate::theme_setting::{self, ThemeSetting};
 use crate::tooltip::{self, Moment, Places, Tooltips};
 use crate::traffic_lights;
 
@@ -236,6 +237,8 @@ struct Attachment {
     find_call: Option<CallTag>,
     /// The closes asked for and not settled, by the call each waits on.
     closes: HashMap<CallTag, PendingClose>,
+    /// The themes asked for and not answered yet. Not the palette's, which may close first.
+    themes_sent: HashMap<CallTag, ThemeSetting>,
     /// The panes whose typed text no Return has ended yet.
     lines: OpenLines,
     /// The `pane.start` calls not answered yet, by the pane and the run whose ending was seen.
@@ -1583,6 +1586,11 @@ impl Phase {
         self.open_palette_at(|palette| palette.ask_colour(session, colour));
     }
 
+    /// Asks what the theme is to be. It needs no open session.
+    fn ask_theme(&mut self) {
+        self.open_palette_at(Palette::ask_theme);
+    }
+
     /// Opens the palette once `ask` has made it ask something, if it does.
     fn open_palette_at(&mut self, ask: impl FnOnce(&mut Palette)) {
         let Self::Attached(attachment) = self else {
@@ -1628,6 +1636,7 @@ impl Phase {
             palette::Key::Down => palette.step(true),
             palette::Key::Clear => palette.list(palette::Mode::GoTo),
             palette::Key::Actions => palette.list(palette::Mode::Actions),
+            palette::Key::Settings => palette.list_settings(),
             palette::Key::Close => self.close_palette(),
             palette::Key::Choose => {
                 let choice = palette.chosen()?;
@@ -1688,6 +1697,10 @@ impl Phase {
                 self.send_colour(colour);
                 None
             }
+            palette::Choice::Theme(setting) => {
+                self.send_theme(setting);
+                None
+            }
         }
     }
 
@@ -1705,7 +1718,50 @@ impl Phase {
         params.insert("colour".to_owned(), serde_json::json!(colour));
         let tag = send_call(attachment, "session.set", params);
         if let Some(palette) = &mut attachment.palette {
-            palette.colour_sent(tag);
+            palette.choice_sent(tag);
+        }
+    }
+
+    /// Asks the server to make `setting` the theme of every window. The palette closes when that is
+    /// done.
+    fn send_theme(&mut self, setting: ThemeSetting) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let params = Map::from_iter([
+            ("target".to_owned(), serde_json::json!(theme_setting::NAME)),
+            ("value".to_owned(), serde_json::json!(setting.to_wire())),
+        ]);
+        let tag = send_call(attachment, "setting.set", params);
+        attachment.themes_sent.insert(tag, setting);
+        if let Some(palette) = &mut attachment.palette {
+            palette.choice_sent(tag);
+        }
+    }
+
+    /// What `event`, which the window has just heard, says the theme setting is now. The requests
+    /// not answered yet no longer say: the last of them may be older than this.
+    fn theme_told_by(&mut self, event: &ClientEvent) -> Option<ThemeSetting> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        match event {
+            ClientEvent::Tree(event) => {
+                let told = ThemeSetting::told_by(event)?;
+                attachment.themes_sent.clear();
+                Some(told)
+            }
+            // A server that sends no event for it.
+            ClientEvent::CallReply { tag, result } => {
+                let sent = attachment.themes_sent.remove(tag)?;
+                result.is_ok().then_some(sent)
+            }
+            ClientEvent::Update { .. }
+            | ClientEvent::Ended { .. }
+            | ClientEvent::Attached { .. }
+            | ClientEvent::Detached { .. }
+            | ClientEvent::Page { .. }
+            | ClientEvent::Disconnected => None,
         }
     }
 
@@ -2917,7 +2973,10 @@ pub struct AppWindow {
     focus_handle: FocusHandle,
     /// The tabs' own focus handle, which a press is kept from ever focusing.
     tab_focus: FocusHandle,
-    appearance: Appearance,
+    /// Whether macOS is light or dark.
+    macos: Appearance,
+    /// The server's setting, which may say otherwise. It outlives the connection.
+    theme_setting: ThemeSetting,
     /// Joined as soon as [`startup::spawn`]'s own oneshot resolves, or by
     /// `on_window_should_close` if the window closes first - either way, before the
     /// window's own lifetime ends (TASK-1.117's plan: every thread started is joined on
@@ -3024,7 +3083,7 @@ impl AppWindow {
             let weak = weak.clone();
             move |window, cx| {
                 let _ = weak.update(cx, |this: &mut Self, cx| {
-                    this.appearance = appearance_from(read_appearance(window));
+                    this.macos = appearance_from(read_appearance(window));
                     cx.notify();
                 });
             }
@@ -3042,7 +3101,8 @@ impl AppWindow {
             phase: Phase::Connecting,
             focus_handle,
             tab_focus: cx.focus_handle(),
-            appearance: appearance_from(read_appearance(window)),
+            macos: appearance_from(read_appearance(window)),
+            theme_setting: ThemeSetting::default(),
             startup_thread: Some(startup_thread),
             startup_shutdown,
             _startup_task: startup_task,
@@ -3306,6 +3366,8 @@ impl AppWindow {
             }
         };
 
+        self.theme_setting = attached.theme_setting;
+
         // The font's own shaped metrics are one value for the whole window (no per-pane
         // font settings exist yet) - measured once and cloned into every pane's own
         // `AttachedState` below.
@@ -3561,6 +3623,7 @@ impl AppWindow {
             find: None,
             find_call: None,
             closes: HashMap::new(),
+            themes_sent: HashMap::new(),
             lines: OpenLines::default(),
             starts: HashMap::new(),
             reran: HashMap::new(),
@@ -3640,6 +3703,10 @@ impl AppWindow {
     }
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
+        if let Some(setting) = self.phase.theme_told_by(&event) {
+            self.theme_setting = setting;
+            cx.notify();
+        }
         match event {
             ClientEvent::Update { stream, update } => {
                 if self.phase.handle_update(stream, update) {
@@ -3977,13 +4044,13 @@ impl Phase {
         if let Some(is_asked) = self.handle_close_reply(tag, &result) {
             return is_asked;
         }
-        if let Some(coloured) = self
+        if let Some(answered) = self
             .palette_mut()
-            .and_then(|palette| palette.colour_answered(tag, &result))
+            .and_then(|palette| palette.choice_answered(tag, &result))
         {
-            match coloured {
-                palette::Coloured::Close => self.close_palette(),
-                palette::Coloured::Stay => {}
+            match answered {
+                palette::Answered::Close => self.close_palette(),
+                palette::Answered::Stay => {}
             }
             return true;
         }
@@ -5091,6 +5158,7 @@ impl AppWindow {
             | Action::NewSession
             | Action::SetSessionColour
             | Action::EndSession
+            | Action::SetTheme
                 if is_held => {}
             Action::NewTab => {
                 self.minding_composition(|this| this.phase.new_tab());
@@ -5106,6 +5174,10 @@ impl AppWindow {
             }
             Action::SetSessionColour => {
                 self.minding_composition(|this| this.phase.ask_session_colour());
+                cx.notify();
+            }
+            Action::SetTheme => {
+                self.minding_composition(|this| this.phase.ask_theme());
                 cx.notify();
             }
             Action::NewSession => {
@@ -5172,6 +5244,7 @@ impl AppWindow {
             | palette::Key::Close
             | palette::Key::Clear
             | palette::Key::Actions
+            | palette::Key::Settings
             | palette::Key::Nothing) => {
                 let action = self.minding_composition(|this| this.phase.press_palette_key(key));
                 if let Some(action) = action {
@@ -6253,7 +6326,7 @@ impl Render for AppWindow {
             Phase::Connecting | Phase::Disconnected(_) => None,
         };
         let theme = Rc::new(sessions::theme(
-            self.appearance,
+            self.theme_setting.appearance(self.macos),
             open.map(|session| session.colour),
         ));
         self.drawn_full_screen = window.is_fullscreen();
@@ -6289,7 +6362,7 @@ impl Render for AppWindow {
                 // The unfocused (and program-requested `BlockHollow`) cursor's outline
                 // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
                 // outline otherwise"), read from this same `theme` - built once, above, for
-                // this frame's `self.appearance` - so the session colour `terminal_theme`
+                // this frame's light or dark - so the session colour `terminal_theme`
                 // carries and this outline colour can never disagree with each other.
                 let unfocused_outline_colour = theme.text_secondary();
                 // Task 10's own addition: `.on_mouse_down` takes one `gpui::MouseButton`
@@ -6631,8 +6704,11 @@ impl Render for AppWindow {
                     palette::render(
                         palette,
                         self.palette_pointer,
-                        window.viewport_size(),
-                        &theme,
+                        palette::Behind {
+                            viewport: window.viewport_size(),
+                            theme: &theme,
+                            theme_setting: self.theme_setting,
+                        },
                         |pane, status| motion.ring(pane, status),
                         |click| {
                             cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
@@ -10320,6 +10396,7 @@ mod attachment_tests {
             find: None,
             find_call: None,
             closes: HashMap::new(),
+            themes_sent: HashMap::new(),
             lines: OpenLines::default(),
             starts: HashMap::new(),
             reran: HashMap::new(),

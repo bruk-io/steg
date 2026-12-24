@@ -1,0 +1,47 @@
+# Cmd-F, "error": four lines of the 400 say it twice, the first of them far back in the scrollback.
+# Return from the last one goes round to it, Shift-Return back, and Escape closes the field there.
+program = [
+    "sh",
+    "-c",
+    "i=1; while [ $i -le 400 ]; do case $((i % 97)) in 0) echo \"error $i: see the error log\";; *) echo \"step $i ok\";; esac; i=$((i + 1)); done; printf '\\033[2 q'; exec sleep 1000",
+]
+
+[[step]]
+key = "cmd-f"
+expect_find = { typed = "", count = "" }
+
+[[step]]
+key = "e"
+expect_find = { typed = "e", count = "416 of 416" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "er", count = "8 of 8" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "err", count = "8 of 8" }
+
+[[step]]
+key = "o"
+expect_find = { typed = "erro", count = "8 of 8" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "error", count = "8 of 8" }
+
+[[step]]
+key = "enter"
+expect_find = { typed = "error", count = "1 of 8" }
+
+[[step]]
+key = "shift-enter"
+expect_find = { typed = "error", count = "8 of 8" }
+
+[[step]]
+key = "shift-enter"
+expect_find = { typed = "error", count = "7 of 8" }
+
+[[step]]
+key = "escape"
+expect_find = false

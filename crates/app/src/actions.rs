@@ -10,6 +10,8 @@ use steg_sdk::Direction;
 pub(crate) enum Action {
     Copy,
     Paste,
+    /// Open the field that finds text in the current pane, or empty an open one.
+    Find,
     Pane(PaneAction),
     Tab(TabAction),
     Session(SessionAction),
@@ -120,7 +122,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 26] = [
+pub(crate) static TABLE: [Entry; 27] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -130,6 +132,7 @@ pub(crate) static TABLE: [Entry; 26] = [
     listed(COMMAND_OPTION, "down", Action::Pane(PaneAction::Focus(Direction::Down)), "Pane: Go down"),
     listed(COMMAND, "c", Action::Copy, "Pane: Copy"),
     listed(COMMAND, "v", Action::Paste, "Pane: Paste"),
+    listed(COMMAND, "f", Action::Find, "Pane: Find\u{2026}"),
     listed(COMMAND, "t", Action::NewTab, "Tab: New"),
     Entry { key: None, action: Action::CloseTab, title: Some("Tab: Close") },
     // Cmd-Shift-[ and Cmd-Shift-]: macOS gives the shifted character, with shift already
@@ -195,7 +198,7 @@ mod tests {
         TABLE, TabAction, action_for,
     };
 
-    const BINDINGS: [(&str, Modifiers, Action); 17] = [
+    const BINDINGS: [(&str, Modifiers, Action); 18] = [
         (
             "up",
             COMMAND_CONTROL,
@@ -214,6 +217,7 @@ mod tests {
         ("n", COMMAND, Action::NewSession),
         ("c", COMMAND, Action::Copy),
         ("v", COMMAND, Action::Paste),
+        ("f", COMMAND, Action::Find),
         (
             "d",
             COMMAND,
@@ -289,6 +293,7 @@ mod tests {
             ("Pane: Go down", "⌥⌘↓"),
             ("Pane: Copy", "⌘C"),
             ("Pane: Paste", "⌘V"),
+            ("Pane: Find…", "⌘F"),
             ("Tab: New", "⌘T"),
             ("Tab: Close", ""),
             ("Tab: Previous", "⇧⌘["),

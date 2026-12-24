@@ -4,7 +4,7 @@ program = ["sh", "-c", "printf '\\033]2;notes\\007ONE '; exec sleep 1000"]
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 17 }
+expect_palette = { typed = ">", rows = 18 }
 
 [[step]]
 key = "s"
@@ -20,7 +20,7 @@ expect_palette = { typed = ">spz", rows = 0 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 17 }
+expect_palette = { typed = ">", rows = 18 }
 
 [[step]]
 key = "backspace"
@@ -28,7 +28,7 @@ expect_palette = { typed = "", rows = 1 }
 
 [[step]]
 key = ">"
-expect_palette = { typed = ">", rows = 17 }
+expect_palette = { typed = ">", rows = 18 }
 
 [[step]]
 key = "escape"

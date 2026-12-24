@@ -109,7 +109,8 @@ fn action_of(kind: IconKind) -> Option<(&'static str, PaneAction)> {
         | IconKind::Plus
         | IconKind::Command
         | IconKind::Search
-        | IconKind::Pane => None,
+        | IconKind::Pane
+        | IconKind::ChevronDown => None,
     }
 }
 
@@ -131,26 +132,47 @@ where
 {
     let (name, action) = action_of(kind)?;
     let button = Button { pane, action };
+    let id = (name, pane.into_raw());
     let state = match action {
         PaneAction::Split(direction) if !split_fits(direction) => icon_button::State::CannotBeUsed,
         PaneAction::Split(_) | PaneAction::Close | PaneAction::Focus(_) => pointer.state(button),
     };
-    let id = pane.into_raw();
-    let drawn = icon_button::render(
-        (name, id),
+    Some(control(
+        id,
         kind,
-        CONTROL_SIZE,
         state,
         theme,
         on_click(button),
-    );
-    let mut wrapper = div()
-        .flex_none()
-        .child(watched((name, id), on_pointer(button), drawn));
+        on_pointer(button),
+    ))
+}
+
+/// Draws a button beside the find field.
+pub(crate) fn find_button(
+    name: &'static str,
+    kind: IconKind,
+    state: icon_button::State,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_pointer: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    control((name, 0), kind, state, theme, on_click, on_pointer)
+}
+
+fn control(
+    id: (&'static str, u64),
+    kind: IconKind,
+    state: icon_button::State,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_pointer: impl Fn(&PointerChange, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let drawn = icon_button::render(id, kind, CONTROL_SIZE, state, theme, on_click);
+    let mut wrapper = div().flex_none().child(watched(id, on_pointer, drawn));
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
-    Some(wrapper.into_any_element())
+    wrapper.into_any_element()
 }
 
 /// Takes an event about one pane into its record, and returns the pane whose title, folder or

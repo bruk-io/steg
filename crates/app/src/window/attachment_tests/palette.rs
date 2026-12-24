@@ -19,6 +19,7 @@ use crate::status_motion::StatusMotion;
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 mod closing;
+mod find;
 
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
 /// (panes 3 and 4).
@@ -582,6 +583,7 @@ impl<'a> Shown<'a> {
                 caption_pointer: Pointer::default(),
                 divider_pointer: Pointer::default(),
                 palette_pointer: Pointer::default(),
+                find_pointer: Pointer::default(),
                 composition_dropped: false,
                 palette_scrolled: None,
                 status_motion: StatusMotion::new(Rc::clone(&clock)),
@@ -1009,9 +1011,12 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
         ("Session: Previous", "cmd-ctrl-up"),
         ("Session: Next", "cmd-ctrl-down"),
     ];
-    // "Session: End" has neither, and asks before it does anything: `closing.rs` here.
+    // "Session: End" has neither, and asks before it does anything: `closing.rs` here. "Pane: Find…"
+    // sends nothing: `find.rs` here.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
-    let titles: Vec<_> = titles.filter(|title| *title != "Session: End").collect();
+    let titles: Vec<_> = titles
+        .filter(|title| !["Session: End", "Pane: Find\u{2026}"].contains(title))
+        .collect();
     assert_eq!(rows.map(|(title, _)| title).to_vec(), titles);
     // Starts with what doing nothing leaves, so a row that does nothing is found too.
     let mut all = vec![done_in(&mut shown_among_many(cx))];
@@ -1052,12 +1057,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(17));
+    assert_eq!(count(&mut shown), Some(18));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(17));
+    assert_eq!(count(&mut shown), Some(18));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

@@ -22,6 +22,7 @@ use gpui::{
     Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use serde_json::{Map, Value};
+use steg_ui::atoms::icon::IconKind;
 use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
@@ -33,6 +34,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::divider::{self, Divider, Drag};
 use crate::empty;
+use crate::find::{self, Find};
 use crate::ime::{self, ImeState};
 use crate::input_method;
 use crate::keys;
@@ -210,9 +212,15 @@ struct Attachment {
     hold: Option<Hold>,
     /// The command palette, while it is open: everything typed and clicked is then its own.
     palette: Option<Palette>,
+    /// The field that finds text in the current pane, while it is open: everything typed is then
+    /// its own. Which pane it is in follows from the rest ([`Phase::follow_find`]).
+    find: Option<Find>,
+    /// The `pane.find` not answered yet, which may be for something typed before, or in a field
+    /// closed since. The server does not stop a search nobody waits for, so there is only ever one.
+    find_call: Option<CallTag>,
     /// The closes asked for and not settled, by the call each waits on.
     closes: HashMap<CallTag, PendingClose>,
-    /// Set when the palette opens or closes, until another key is pressed.
+    /// Set when the palette or the find field opens or closes, until another key is pressed.
     spent_key: Option<SpentKey>,
     /// The key that is down, unless it was pressed with Cmd: macOS does not say when that one is
     /// let go.
@@ -326,7 +334,7 @@ enum PendingClose {
     Refused(Closing),
 }
 
-/// The key that was down when the palette opened or closed, whose repeats are nobody's.
+/// The key that was down when the palette or the find field opened or closed, whose repeats are nobody's.
 ///
 /// GPUI says of most keys whether they repeat. Of the ones that type no character, Escape among
 /// them, its macOS backend always says they do not (`do_command_by_selector`), so such a key is
@@ -385,6 +393,8 @@ struct TypingTarget {
     hold: Option<CallTag>,
     /// The palette, whatever is behind it.
     palette: bool,
+    /// The find field, whichever pane it is in.
+    find: bool,
 }
 
 impl TypingTarget {
@@ -394,6 +404,9 @@ impl TypingTarget {
     fn is_still(self, later: Self) -> bool {
         if self.palette || later.palette {
             return self.palette == later.palette;
+        }
+        if self.find || later.find {
+            return self.find == later.find;
         }
         self.tab.is_some() && self.tab == later.tab
             || self.hold.is_some() && self.hold == later.hold
@@ -643,6 +656,9 @@ impl Phase {
         let on_caption = rects.iter().any(|(id, rect)| {
             *id == hit && !caption::below_caption(*rect).contains(&event.position)
         });
+        if hit != current_pane_for_display(attachment) {
+            close_find(attachment);
+        }
         let Some(state) = attachment.panes.get_mut(&hit) else {
             return Pressed::default();
         };
@@ -863,6 +879,7 @@ impl Phase {
         if is_held || attachment.palette.is_some() {
             return;
         }
+        attachment.find = None;
         let from = wanted_session(attachment);
         if let Some(session) = sessions::chosen(&attachment.sessions, from, action) {
             self.show_session(session);
@@ -875,7 +892,11 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if attachment.palette.is_some() || !may_act_on_tabs(attachment) {
+        if attachment.palette.is_some() {
+            return;
+        }
+        attachment.find = None;
+        if !may_act_on_tabs(attachment) {
             return;
         }
         let params = session_params(attachment.session_id);
@@ -893,7 +914,11 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if attachment.palette.is_some() || attachment.new_session.is_some() {
+        if attachment.palette.is_some() {
+            return;
+        }
+        attachment.find = None;
+        if attachment.new_session.is_some() {
             return;
         }
         let label = sessions::new_label(&attachment.sessions);
@@ -929,10 +954,14 @@ impl Phase {
     /// Closes the tab that is shown, as its own close button does. Nothing while another is on its
     /// way, as for a pane: it is not the one meant.
     fn close_shown_tab(&mut self) {
-        if let Self::Attached(attachment) = self
-            && attachment.palette.is_none()
-            && attachment.hold.is_none()
-        {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment.palette.is_some() {
+            return;
+        }
+        attachment.find = None;
+        if attachment.hold.is_none() {
             let shown = attachment.tab_id;
             self.close_tab(shown);
         }
@@ -946,6 +975,7 @@ impl Phase {
         if is_held || attachment.palette.is_some() {
             return;
         }
+        attachment.find = None;
         // From where the keys before this one lead, which may not be shown yet.
         let from = attachment.asked_tab.map_or_else(
             || match &attachment.reconciliation {
@@ -963,7 +993,7 @@ impl Phase {
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
     /// with no pane to send them to, so the caller keeps it from the input method.
     fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
-        if self.palette().is_some() {
+        if self.palette().is_some() || self.find().is_some() {
             return true;
         }
         if let Some(hold) = self.hold_mut() {
@@ -1018,15 +1048,35 @@ impl Phase {
         if attachment.palette.is_some() {
             return false;
         }
+        let is_closed = attachment.find.take().is_some();
         let current = current_pane_for_display(attachment);
-        self.act_on(current, action)
+        self.act_on(current, action) || is_closed
     }
 
     /// Does what a click on a button in a caption asked of that caption's pane, current or
     /// not. The second click of a double click does nothing: the pane now under the pointer
     /// may be another one. Returns whether to repaint.
     fn click_in_caption(&mut self, button: caption::Button, click_count: usize) -> bool {
-        click_count <= 1 && self.palette().is_none() && self.act_on(button.pane, button.action)
+        if click_count > 1 || self.palette().is_some() {
+            return false;
+        }
+        if let Self::Attached(attachment) = self {
+            close_find(attachment);
+        }
+        self.act_on(button.pane, button.action)
+    }
+
+    /// Does what a click on a button beside the find field asked. Each click on the next match
+    /// button counts.
+    fn click_in_find(&mut self, button: find::Button) {
+        match button {
+            find::Button::Next => self.step_in_find(true),
+            find::Button::Close => {
+                if let Self::Attached(attachment) = self {
+                    close_find(attachment);
+                }
+            }
+        }
     }
 
     /// Does what a click in the bar asked. The rest of a double click on a chip or the new
@@ -1049,6 +1099,7 @@ impl Phase {
         } else if counts_once || attachment.click_spent {
             return;
         }
+        close_find(attachment);
         match click {
             tabs::Click::Show(tab) => self.focus_tab(tab),
             tabs::Click::Close(tab) => self.close_tab(tab),
@@ -1097,10 +1148,10 @@ impl Phase {
     /// covers both the raw key path (`type_key`) and the IME's committed-text path
     /// (`replace_text_in_range`), the two callers that funnel through here. `Writer::
     /// disarm` is what actually guarantees nothing reaches the wire either way; this is
-    /// for clarity, not load-bearing on its own. Nothing goes from here while the palette is
-    /// open: its text comes by [`Self::type_text_in_palette`].
+    /// for clarity, not load-bearing on its own. Nothing goes from here while the palette or the
+    /// find field is open: its text comes by [`Self::type_text_in_overlay`].
     fn send_typed(&mut self, bytes: Vec<u8>) {
-        if self.palette().is_some() {
+        if self.palette().is_some() || self.find().is_some() {
             return;
         }
         if let Some(hold) = self.hold_mut() {
@@ -1125,10 +1176,13 @@ impl Phase {
     }
 
     /// Pastes `text` into the current pane, which first returns to the live screen (R3). A pane
-    /// whose program has ended takes nothing. An open palette takes the first line.
+    /// whose program has ended takes nothing. An open palette or find field takes the first line.
     fn paste(&mut self, text: Option<&str>) {
         if let Some(palette) = self.palette_mut() {
             palette.paste(text.unwrap_or_default());
+            return;
+        }
+        if self.change_find(|find| find.paste(text.unwrap_or_default())) {
             return;
         }
         if let Some(hold) = self.hold_mut() {
@@ -1168,6 +1222,7 @@ impl Phase {
                 session: None,
                 hold: None,
                 palette: false,
+                find: false,
             };
         };
         let (tab, session) = match attachment.hold.as_ref().map(|hold| hold.wanted) {
@@ -1182,7 +1237,167 @@ impl Phase {
             session,
             hold: attachment.hold.as_ref().map(|hold| hold.tag),
             palette: attachment.palette.is_some(),
+            find: attachment.find.is_some(),
         }
+    }
+
+    fn find(&self) -> Option<&Find> {
+        match self {
+            Self::Attached(attachment) => attachment.find.as_ref(),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// Opens the find field, or empties it if it is open: from here on everything typed is the
+    /// field's, whatever the server has yet to answer. Nothing happens with no pane there or on
+    /// its way, or once the connection is lost.
+    fn open_find(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let has_pane = attachment.ended_name.is_none() || attachment.hold.is_some();
+        if attachment.palette.is_some() || attachment.session_ended || !has_pane {
+            return;
+        }
+        if attachment.find.is_none() {
+            attachment.find = Some(Find::new());
+            spend_key(attachment);
+        }
+        self.change_find(Find::clear);
+    }
+
+    /// Does `change` to the find field, and asks for what it then wants. False if it is closed.
+    fn change_find(&mut self, change: impl FnOnce(&mut Find)) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let Some(find) = &mut attachment.find else {
+            return false;
+        };
+        change(find);
+        self.follow_find();
+        true
+    }
+
+    /// Does what a key means to the open find field, but for steg's shortcuts, which are the
+    /// caller's to do. `is_held` is a key repeating: a search that failed is not tried again by one.
+    fn press_find_key(&mut self, key: &find::Key, is_held: bool) {
+        match key {
+            find::Key::Text(text) => {
+                self.change_find(|find| find.insert(text));
+            }
+            find::Key::Backspace => {
+                self.change_find(Find::backspace);
+            }
+            find::Key::Step { is_down } => {
+                if !(is_held && self.find().is_some_and(Find::has_failed)) {
+                    self.step_in_find(*is_down);
+                }
+            }
+            find::Key::Close => {
+                if let Self::Attached(attachment) = self {
+                    close_find(attachment);
+                }
+            }
+            find::Key::Shortcut(_)
+            | find::Key::EndComposition
+            | find::Key::ForInputMethod
+            | find::Key::Nothing => {}
+        }
+    }
+
+    fn step_in_find(&mut self, is_down: bool) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let to = attachment.find.as_mut().and_then(|find| find.step(is_down));
+        if let Some(found) = to {
+            go_to_match(attachment, &found);
+        }
+        self.follow_find();
+    }
+
+    /// Keeps the find field in the current pane, whatever has just changed, and asks for the next
+    /// part of the search. While another pane is on its way it is in none, and asks nothing: when
+    /// that is shown, or cannot be, the field is in the one there then, with what was typed. With no
+    /// session open it closes. Called after everything that can change any of that, so no change
+    /// has to remember to.
+    fn follow_find(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let Some(find) = &mut attachment.find else {
+            return;
+        };
+        if attachment.hold.is_some() {
+            find.leave();
+            return;
+        }
+        if attachment.ended_name.is_some() || attachment.session_ended {
+            close_find(attachment);
+            return;
+        }
+        let pane =
+            resolve_current_pane(attachment.unanswered_focus_request, attachment.current_pane);
+        let Some(state) = attachment.panes.get(&pane) else {
+            find.leave();
+            return;
+        };
+        find.enter(pane, find_view(state));
+        ask_for_matches(attachment, pane);
+    }
+
+    /// The answer to a `pane.find`, if `tag` is one.
+    fn handle_find_reply(
+        &mut self,
+        tag: CallTag,
+        result: &Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if attachment.find_call.take_if(|sent| *sent == tag).is_none() {
+            return false;
+        }
+        let answer = match result {
+            Ok(value) => serde_json::from_value(value.clone()).map_err(|_| None),
+            Err(error) => Err(Some(error.code)),
+        };
+        let to = attachment
+            .find
+            .as_mut()
+            .and_then(|find| find.answered(tag, answer));
+        if let Some(found) = to {
+            go_to_match(attachment, &found);
+        }
+        true
+    }
+
+    /// Folds one screen update into the pane it is for. False if that is not shown.
+    fn handle_update(&mut self, stream: u32, update: steg_sdk::ScreenUpdate) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if attachment.detaching.contains(&stream) {
+            return false;
+        }
+        let Some(state) = resolve_stream(&attachment.streams, &mut attachment.panes, stream) else {
+            eprintln!("unexpected Update for unregistered stream {stream}");
+            return false;
+        };
+        apply_update(state, update);
+        // A screen update is one of the events that can change `fetch_decision`'s own answer (an
+        // epoch change, `oldest_row` advancing past the anchor), so it is re-driven here too, not
+        // only after a scroll.
+        drive_fetch(state, &mut attachment.writer);
+        if let Some(find) = &mut attachment.find
+            && find.pane().is_some()
+            && find.pane() == attachment.streams.get(&stream).copied()
+        {
+            find.screen_changed(find_view(state));
+        }
+        self.follow_find();
+        true
     }
 
     fn palette(&self) -> Option<&Palette> {
@@ -1233,6 +1448,7 @@ impl Phase {
         if attachment.palette.is_some() || attachment.session_ended {
             return;
         }
+        attachment.find = None;
         let_go(attachment);
         let current = attachment
             .ended_name
@@ -1330,10 +1546,10 @@ impl Phase {
         }
     }
 
-    /// Text from an input method, if the palette is open. False if it is not.
-    fn type_text_in_palette(&mut self, text: &str) -> bool {
+    /// Text from an input method, if the palette or the find field is open. False if neither is.
+    fn type_text_in_overlay(&mut self, text: &str) -> bool {
         let Some(palette) = self.palette_mut() else {
-            return false;
+            return self.change_find(|find| find.insert(text));
         };
         palette.insert(text);
         true
@@ -1401,7 +1617,7 @@ impl Phase {
     }
 
     /// A key going down, before anything else is done with it. True if it only repeats one that
-    /// opened or closed the palette, or was down as that happened: it is then nobody's.
+    /// opened or closed the palette or the find field, or was down as that happened: it is then nobody's.
     fn is_spent(&mut self, keystroke: &gpui::Keystroke, is_held: bool) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
@@ -1505,6 +1721,73 @@ fn spend_key(attachment: &mut Attachment) {
     attachment.spent_key = Some(SpentKey {
         down: attachment.key_down.clone(),
     });
+}
+
+/// Closes the find field, leaving the view where it is. Whatever key is down is not typed into the
+/// pane by being held.
+fn close_find(attachment: &mut Attachment) {
+    if attachment.find.take().is_some() {
+        spend_key(attachment);
+    }
+}
+
+/// What the find field is told of the pane it is in.
+fn find_view(state: &AttachedState) -> find::View {
+    let top = view_top(state);
+    let model = state.model.borrow();
+    find::View {
+        oldest: model.oldest_row(),
+        bottom: steg_sdk::RowId {
+            offset: top.offset + u64::from(drawn_rows(state).saturating_sub(1)),
+            ..top
+        },
+        is_full_screen: model.alternate_screen(),
+    }
+}
+
+/// Asks for the next part of what the find field searches in `pane`, unless an answer is still
+/// awaited.
+fn ask_for_matches(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    if attachment.find_call.is_some() {
+        return;
+    }
+    let Some(question) = attachment.find.as_ref().and_then(Find::next_question) else {
+        return;
+    };
+    let Some(mut params) = params_for_pane(attachment, pane) else {
+        return;
+    };
+    params.insert("text".to_owned(), Value::from(question.text));
+    if let Some(before) = question.before {
+        params.insert("epoch".to_owned(), Value::from(before.row.epoch));
+        params.insert("offset".to_owned(), Value::from(before.row.offset));
+        params.insert("column".to_owned(), Value::from(before.column));
+    }
+    let tag = send_call(attachment, "pane.find", params);
+    attachment.find_call = Some(tag);
+    if let Some(find) = &mut attachment.find {
+        find.asked(tag);
+    }
+}
+
+/// Brings a match into view in the pane the find field is in, however far back it is.
+fn go_to_match(attachment: &mut Attachment, found: &steg_sdk::FindMatch) {
+    let pane = attachment.find.as_ref().and_then(Find::pane);
+    let Some(state) = pane.and_then(|pane| attachment.panes.get_mut(&pane)) else {
+        return;
+    };
+    let before = view_top(state);
+    let (top_row, oldest_row) = {
+        let model = state.model.borrow();
+        (model.top_row(), model.oldest_row())
+    };
+    let visible_rows = viewport_rows(state);
+    state
+        .scrollback
+        .borrow_mut()
+        .show(found.start.row, top_row, oldest_row, visible_rows);
+    follow_view(state, before);
+    drive_fetch(state, &mut attachment.writer);
 }
 
 /// Moves `pane` to the front of the ones used in this window.
@@ -2396,6 +2679,8 @@ pub struct AppWindow {
     divider_pointer: Pointer<Divider>,
     /// What the pointer is doing to the palette's rows.
     palette_pointer: Pointer<palette::Choice>,
+    /// The same for the buttons beside the find field.
+    find_pointer: Pointer<find::Button>,
     /// Whether the system's input method has yet to be told that what it was composing is
     /// dropped.
     composition_dropped: bool,
@@ -2465,6 +2750,7 @@ impl AppWindow {
             caption_pointer: Pointer::default(),
             divider_pointer: Pointer::default(),
             palette_pointer: Pointer::default(),
+            find_pointer: Pointer::default(),
             composition_dropped: false,
             palette_scrolled: None,
             status_motion: StatusMotion::new(Rc::clone(&clock)),
@@ -2750,6 +3036,8 @@ impl AppWindow {
             asked_tab: None,
             hold: None,
             palette: None,
+            find: None,
+            find_call: None,
             closes: HashMap::new(),
             spent_key: None,
             key_down: None,
@@ -2787,7 +3075,11 @@ impl AppWindow {
     /// has no entry for is reported and otherwise discarded (never a panic, never routed
     /// to another pane, never ending the connection for every other pane too).
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
-        self.minding_composition(|this| this.apply_client_event(event, cx))
+        self.minding_composition(|this| {
+            let stop = this.apply_client_event(event, cx);
+            this.phase.follow_find();
+            stop
+        })
     }
 
     /// Does `act`, and drops text being composed if what is typed now goes somewhere else.
@@ -2809,25 +3101,9 @@ impl AppWindow {
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
             ClientEvent::Update { stream, update } => {
-                let Phase::Attached(attachment) = &mut self.phase else {
-                    return false;
-                };
-                if attachment.detaching.contains(&stream) {
-                    return false;
+                if self.phase.handle_update(stream, update) {
+                    cx.notify();
                 }
-                let Some(state) =
-                    resolve_stream(&attachment.streams, &mut attachment.panes, stream)
-                else {
-                    eprintln!("unexpected Update for unregistered stream {stream}");
-                    return false;
-                };
-                apply_update(state, update);
-                // Round 2's own item 2: a screen update is one of the events that can
-                // change `fetch_decision`'s own answer (an epoch change, `oldest_row`
-                // advancing past the anchor), so it is re-driven here too, not only
-                // after a scroll.
-                drive_fetch(state, &mut attachment.writer);
-                cx.notify();
                 false
             }
             // a-window-to-work-in/26's own amendment: `resolve_ended_stream` removes this
@@ -2864,6 +3140,7 @@ impl AppWindow {
                     attachment.session_ended = true;
                     attachment.hold = None;
                     attachment.palette = None;
+                    attachment.find = None;
                 }
                 cx.notify();
                 true
@@ -3085,7 +3362,12 @@ impl Phase {
         tag: CallTag,
         result: Result<Value, steg_sdk::ApiError>,
     ) -> bool {
-        self.sending_together(|phase| phase.take_call_reply(tag, result))
+        self.sending_together(|phase| {
+            let repaint =
+                phase.handle_find_reply(tag, &result) || phase.take_call_reply(tag, result);
+            phase.follow_find();
+            repaint
+        })
     }
 
     fn take_call_reply(&mut self, tag: CallTag, result: Result<Value, steg_sdk::ApiError>) -> bool {
@@ -3130,8 +3412,8 @@ impl Phase {
     }
 
     /// The server's answer to a close, or to what is running in one it refused, if `tag` is
-    /// either: whether the person is now asked. They are not while the palette is open, then or
-    /// later. It keeps the keys it has, and the close can be asked for again.
+    /// either: whether the person is now asked. They are not while the palette or the find field is
+    /// open, then or later. It keeps the keys it has, and the close can be asked for again.
     fn handle_close_reply(
         &mut self,
         tag: CallTag,
@@ -3141,7 +3423,7 @@ impl Phase {
             return None;
         };
         let close = attachment.closes.remove(&tag)?;
-        if attachment.palette.is_some() {
+        if attachment.palette.is_some() || attachment.find.is_some() {
             return Some(false);
         }
         match close {
@@ -3607,7 +3889,11 @@ impl Phase {
         result: Result<steg_sdk::PaneAttached, steg_sdk::ApiError>,
         clock: &Rc<dyn Clock>,
     ) -> bool {
-        self.sending_together(|phase| phase.take_pane_attach_reply(tag, result, clock))
+        self.sending_together(|phase| {
+            let repaint = phase.take_pane_attach_reply(tag, result, clock);
+            phase.follow_find();
+            repaint
+        })
     }
 
     fn take_pane_attach_reply(
@@ -3948,6 +4234,26 @@ impl AppWindow {
         palette.shown().map(Some)
     }
 
+    /// What is typed in the find field and what it says of what it found, or `Some(None)` while it
+    /// is closed. `None` until it has done searching and the rows it went to have come, and before
+    /// this window has attached to anything. Read-only, for the capture harness.
+    #[must_use]
+    pub fn shown_find(&self) -> Option<Option<(String, String)>> {
+        let Phase::Attached(attachment) = &self.phase else {
+            return None;
+        };
+        let Some(find) = &attachment.find else {
+            return Some(None);
+        };
+        let is_done = attachment.find_call.is_none()
+            && find.next_question().is_none()
+            && self.scrollback_request_in_flight() == Some(false);
+        is_done.then(|| {
+            let count = find.count().unwrap_or_default();
+            Some((find.typed().to_owned(), count))
+        })
+    }
+
     /// Whether every running pane drawn has the size last asked for it, so that a picture
     /// taken now shows no pane part way through a resize. Read-only, for the capture harness.
     #[must_use]
@@ -4061,6 +4367,11 @@ impl AppWindow {
             self.on_palette_key(event, cx);
             return;
         }
+        // One that opens the palette closes the find field, below.
+        if self.phase.find().is_some() && palette::opened_by(&event.keystroke).is_none() {
+            self.on_find_key(event, cx);
+            return;
+        }
         if let Some(key) = palette::opened_by(&event.keystroke) {
             if !event.is_held {
                 self.minding_composition(|this| {
@@ -4110,6 +4421,13 @@ impl AppWindow {
             Action::Paste => {
                 let text = cx.read_from_clipboard().and_then(|item| item.text());
                 self.phase.paste(text.as_deref());
+                cx.notify();
+            }
+            Action::Find => {
+                if !is_held {
+                    self.minding_composition(|this| this.phase.open_find());
+                    cx.notify();
+                }
             }
             // Either lets go of a border being dragged, which is drawn.
             Action::Tab(action) => {
@@ -4126,7 +4444,10 @@ impl AppWindow {
                 self.minding_composition(|this| this.phase.new_tab());
                 cx.notify();
             }
-            Action::CloseTab => self.phase.close_shown_tab(),
+            Action::CloseTab => {
+                self.phase.close_shown_tab();
+                cx.notify();
+            }
             Action::EndSession => {
                 self.minding_composition(|this| this.phase.ask_to_end_session());
                 cx.notify();
@@ -4136,11 +4457,33 @@ impl AppWindow {
                 cx.notify();
             }
             Action::Pane(action) => {
-                if self.phase.act(action, is_held) {
+                if self.minding_composition(|this| this.phase.act(action, is_held)) {
                     cx.notify();
                 }
             }
         }
+    }
+
+    /// A key while the find field is open. Only one an input method needs is passed on. Another of
+    /// steg's shortcuts closes the field, in the function that then does it.
+    fn on_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let is_composing = self.ime.marked_range_utf16().is_some();
+        match find::meaning(&event.keystroke, event.is_held, is_composing) {
+            find::Key::ForInputMethod => return,
+            find::Key::EndComposition => self.drop_composition(),
+            // A paste goes into the field once, however long the key is held.
+            find::Key::Shortcut(Action::Paste) if event.is_held => {}
+            find::Key::Shortcut(action) => self.run(action, event.is_held, cx),
+            key @ (find::Key::Text(_)
+            | find::Key::Backspace
+            | find::Key::Step { .. }
+            | find::Key::Close
+            | find::Key::Nothing) => {
+                self.minding_composition(|this| this.phase.press_find_key(&key, event.is_held));
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// A key while the palette is open. Only one an input method needs is passed on.
@@ -4232,7 +4575,11 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pressed = self.phase.press(event);
+        let had_find = self.phase.find().is_some();
+        let pressed = self.minding_composition(|this| this.phase.press(event));
+        if had_find && self.phase.find().is_none() {
+            cx.notify();
+        }
         if pressed.handled {
             window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
@@ -4469,6 +4816,17 @@ fn view_top(state: &AttachedState) -> steg_sdk::RowId {
         .scrollback
         .borrow()
         .view_top(top_row, viewport_rows(state))
+}
+
+/// The matches of `find` in what `state` draws, or is about to: how much that is may change as it
+/// is laid out, by less than a screen.
+fn shown_matches(state: &AttachedState, find: &Find) -> Vec<(steg_sdk::FindMatch, bool)> {
+    let top = view_top(state);
+    let last = steg_sdk::RowId {
+        offset: top.offset + u64::from(viewport_rows(state)) * 2,
+        ..top
+    };
+    find.shown(top, last)
 }
 
 /// The cell of text drawn at a `(column, row)` cell of the screen.
@@ -5125,7 +5483,7 @@ impl EntityInputHandler for AppWindow {
         cx: &mut Context<Self>,
     ) {
         let bytes = self.ime.commit(text);
-        if self.phase.type_text_in_palette(text) {
+        if self.phase.type_text_in_overlay(text) {
             cx.notify();
             return;
         }
@@ -5156,7 +5514,8 @@ impl EntityInputHandler for AppWindow {
 
     /// The terminal's own current cursor cell, so the IME's candidate window anchors there
     /// rather than the window's origin - `None` only before the first paint (`terminal_
-    /// element::terminal`'s own doc on `last_bounds`). The palette's own input while it is open.
+    /// element::terminal`'s own doc on `last_bounds`). The palette's own input while it is open, or
+    /// the find field's.
     fn bounds_for_range(
         &mut self,
         _range_utf16: Range<usize>,
@@ -5166,6 +5525,9 @@ impl EntityInputHandler for AppWindow {
     ) -> Option<Bounds<Pixels>> {
         if self.phase.palette().is_some() {
             return Some(palette::input_bounds(window.viewport_size()));
+        }
+        if let Some(find) = self.phase.find() {
+            return find.drawn.get();
         }
         let state = self.phase.current_pane()?;
         let bounds = state.last_bounds.get()?;
@@ -5338,26 +5700,79 @@ impl Render for AppWindow {
                         pane_focused,
                         attachment.home.as_deref(),
                     );
-                    let strip = pane_caption::render(
-                        title,
-                        directory.map(Into::into),
-                        active,
-                        status.map(|status| {
-                            let moment = motion.bar(pane_id, status, rect.size.width);
-                            (tabs::ring(status), moment)
-                        }),
-                        |kind| {
-                            caption::button(
-                                kind,
-                                pane_id,
-                                self.caption_pointer,
-                                |direction| {
-                                    let tab = attachment.declared_tab_size.get();
-                                    size::split_fits(&attachment.layout, tab, pane_id, direction)
+                    // While another pane is on its way the field is drawn in the one still there.
+                    let find = attachment.find.as_ref().filter(|_| pane_focused);
+                    let highlights = find
+                        .filter(|find| find.pane() == Some(pane_id))
+                        .map(|find| terminal_element::Highlights {
+                            matches: shown_matches(state, find),
+                            fill: theme.fill_quiet(),
+                            current_fill: theme.session(),
+                            current_text: theme.surface_ground(),
+                        });
+                    let searching = find.map(|find| {
+                        let button = |button, name, kind| {
+                            let clicked =
+                                cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                    this.minding_composition(|this| {
+                                        this.phase.click_in_find(button)
+                                    });
+                                    cx.notify();
+                                });
+                            let changed = cx.listener(
+                                move |this: &mut Self, change: &PointerChange, _, cx| {
+                                    this.find_pointer.apply(button, *change);
+                                    cx.notify();
                                 },
+                            );
+                            caption::find_button(
+                                name,
+                                kind,
+                                self.find_pointer.state(button),
                                 &theme,
-                                |button| {
-                                    cx.listener(
+                                clicked,
+                                changed,
+                            )
+                        };
+                        pane_caption::searching(
+                            title.clone(),
+                            find.typed().to_owned(),
+                            find.count().map(Into::into),
+                            button(find::Button::Next, "next-match", IconKind::ChevronDown),
+                            button(find::Button::Close, "close-search", IconKind::Close),
+                            Rc::clone(&find.drawn),
+                            rect.size.width,
+                            &theme,
+                        )
+                        .into_any_element()
+                    });
+                    let strip =
+                        searching.unwrap_or_else(|| {
+                            pane_caption::render(
+                                title,
+                                directory.map(Into::into),
+                                active,
+                                status.map(|status| {
+                                    let moment = motion.bar(pane_id, status, rect.size.width);
+                                    (tabs::ring(status), moment)
+                                }),
+                                |kind| {
+                                    caption::button(
+                                        kind,
+                                        pane_id,
+                                        self.caption_pointer,
+                                        |direction| {
+                                            let tab = attachment.declared_tab_size.get();
+                                            size::split_fits(
+                                                &attachment.layout,
+                                                tab,
+                                                pane_id,
+                                                direction,
+                                            )
+                                        },
+                                        &theme,
+                                        |button| {
+                                            cx.listener(
                                         move |this: &mut Self, click: &ClickEvent, _, cx| {
                                             if this
                                                 .phase
@@ -5367,24 +5782,27 @@ impl Render for AppWindow {
                                             }
                                         },
                                     )
-                                },
-                                |button| {
-                                    cx.listener(
+                                        },
+                                        |button| {
+                                            cx.listener(
                                         move |this: &mut Self, change: &PointerChange, _, cx| {
                                             this.caption_pointer.apply(button, *change);
                                             cx.notify();
                                         },
                                     )
+                                        },
+                                    )
                                 },
+                                rect.size.width,
+                                &theme,
                             )
-                        },
-                        rect.size.width,
-                        &theme,
-                    );
+                            .into_any_element()
+                        });
                     let terminal = terminal_element::terminal(
                         Rc::clone(&state.model),
                         Rc::clone(&state.scrollback),
                         Rc::clone(&state.selection),
+                        highlights,
                         state.metrics.clone(),
                         terminal_theme,
                         unfocused_outline_colour,
@@ -5501,6 +5919,9 @@ impl Render for AppWindow {
                     },
                 ));
                 let container = container.children(held.map(divider::cover));
+                if attachment.find.is_none() {
+                    self.find_pointer = Pointer::default();
+                }
                 if attachment.palette.is_none() {
                     self.palette_pointer = Pointer::default();
                 }
@@ -9163,6 +9584,8 @@ mod attachment_tests {
             asked_tab: None,
             hold: None,
             palette: None,
+            find: None,
+            find_call: None,
             closes: HashMap::new(),
             spent_key: None,
             key_down: None,

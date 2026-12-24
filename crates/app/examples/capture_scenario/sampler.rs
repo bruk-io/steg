@@ -43,7 +43,7 @@ use steg_sdk::{Connection, Layout, PaneId, SessionRecord, TabRecord};
 
 use crate::calls;
 use crate::scenario::{
-    Confirm, MouseAction, Scenario, ShownPalette, ShownSession, ShownTab, Step, TabShape,
+    Confirm, MouseAction, Scenario, ShownFind, ShownPalette, ShownSession, ShownTab, Step, TabShape,
 };
 use crate::wait;
 
@@ -919,6 +919,38 @@ fn wait_for_palette(
     }
 }
 
+/// Waits (bounded) until the window's find field is as `expected` says, then prints that.
+///
+/// # Panics
+/// If that is not so within [`TAB_CONFIRM_BOUND`], or the server goes away first.
+fn wait_for_find(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    expected: Option<&ShownFind>,
+    step: &str,
+) {
+    let deadline = Instant::now() + TAB_CONFIRM_BOUND;
+    let wanted = Some(expected.map(|shown| (shown.typed.clone(), shown.count.clone())));
+    loop {
+        drawing.cx.run_until_parked();
+        let find = drawing
+            .typed_window
+            .update(drawing.cx, |view, _window, _cx| view.shown_find())
+            .expect("the headless window is still open");
+        if find == wanted {
+            println!("{step}: {expected:?}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{step}: expected {wanted:?}, but after {TAB_CONFIRM_BOUND:?} it is {find:?}"
+        );
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
+        std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
 /// Maps one character of a [`Step::Type`]'s own fixed line to the keystroke source string
 /// [`Keystroke::parse_with_os`] expects.
 ///
@@ -1232,6 +1264,20 @@ pub fn run(
                 let step = format!("step {index} (expect_palette)");
                 let expected = expected.as_ref();
                 wait_for_palette(drawing, wait_stream, wait_connection, expected, &step);
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::KeyForFind { key, expected } => {
+                let step = format!("step {index} ({key:?})");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                dispatch(drawing, key);
+                let expected = expected.as_ref();
+                wait_for_find(drawing, wait_stream, wait_connection, expected, &step);
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::ExpectFind(expected) => {
+                let step = format!("step {index} (expect_find)");
+                let expected = expected.as_ref();
+                wait_for_find(drawing, wait_stream, wait_connection, expected, &step);
                 tick(drawing, scenario.interval, &mut frames)
             }
             Step::Wait(duration) => {

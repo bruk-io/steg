@@ -1,0 +1,796 @@
+//! The command palette, and what is decided about it without a window: what a key means to it,
+//! what is typed, which panes it lists and in what order, and which of them is selected.
+//!
+//! The design: `Organisms.dc.html` ("Command palette"), `Tokens.dc.html` ("Rules: palette") and
+//! `App.dc.html` (`{{pal.on}}`, and `onKey` for the arrows, which stop at the ends). It says a row
+//! is found by its title, session, tab or folder.
+//!
+//! The list is what the server said since the palette was opened, and does not follow later
+//! changes. `window.rs` sends the calls [`Palette::next_question`] asks for, and is where
+//! everything typed is kept from a pane while one is open.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use gpui::{
+    App, Bounds, ClickEvent, IntoElement, Keystroke, Modifiers, Pixels, ScrollHandle, Size, Window,
+    point, size,
+};
+use steg_sdk::{PaneId, PaneRecord, SessionId, SessionRecord, Status, TabId, TabRecord};
+use steg_ui::atoms::group_label;
+use steg_ui::atoms::status::Motion;
+use steg_ui::foundations::Theme;
+use steg_ui::molecules::{empty_result, palette_input, palette_row};
+use steg_ui::organisms;
+
+use crate::client::CallTag;
+use crate::pointer::{Pointer, PointerChange, watched};
+use crate::{caption, sessions, tabs};
+
+/// What the palette's input says while it is empty (`App.dc.html`, `pal.placeholder`).
+const PLACEHOLDER: &str = "Go to a session, tab or pane";
+
+/// The keys that open it, as the empty window shows them.
+pub(crate) const KEYS: &str = "\u{2318}P";
+
+/// Whether `keystroke` opens the palette, or empties one that is open. It is not in
+/// `actions.rs`: it acts on nothing behind the palette.
+pub(crate) fn is_opened_by(keystroke: &Keystroke) -> bool {
+    keystroke.key == "p" && keystroke.modifiers == Modifiers::command()
+}
+
+/// What a key means while the palette is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Key {
+    Text(String),
+    Backspace,
+    Up,
+    Down,
+    Choose,
+    Close,
+    Paste,
+    Clear,
+    /// Ends what an input method is composing, and nothing else.
+    EndComposition,
+    /// The input method's: it gives back text, or starts composing. The only one to pass on.
+    ForInputMethod,
+    /// Nothing, but it is still taken: passed on, it could come back as text.
+    Nothing,
+}
+
+/// What `keystroke` means to an open palette. `is_held` is a key repeating: only text,
+/// Backspace and the arrows do anything again.
+pub(crate) fn meaning(keystroke: &Keystroke, is_held: bool, is_composing: bool) -> Key {
+    let modifiers = keystroke.modifiers;
+    let is_plain =
+        !(modifiers.control || modifiers.alt || modifiers.platform || modifiers.function);
+    let once = |key| if is_held { Key::Nothing } else { key };
+    match keystroke.key.as_str() {
+        "escape" if is_composing => Key::EndComposition,
+        "escape" => once(Key::Close),
+        _ if is_opened_by(keystroke) => once(Key::Clear),
+        "v" if modifiers == Modifiers::command() => once(Key::Paste),
+        _ if modifiers.control || modifiers.platform || modifiers.function => Key::Nothing,
+        _ if is_composing && types_text(keystroke) => Key::ForInputMethod,
+        _ if is_composing => Key::Nothing,
+        "backspace" if is_plain => Key::Backspace,
+        "up" if is_plain => Key::Up,
+        "down" if is_plain => Key::Down,
+        "enter" if is_plain => once(Key::Choose),
+        _ if types_text(keystroke) => {
+            let text = keystroke.key_char.clone().unwrap_or_default();
+            // An accent may be a dead key, which only the input method can tell. Nothing else in
+            // ASCII ever is.
+            if text.chars().all(|c| c.is_ascii() && !ACCENTS.contains(c)) {
+                Key::Text(text)
+            } else {
+                Key::ForInputMethod
+            }
+        }
+        _ => Key::Nothing,
+    }
+}
+
+/// The accents a dead key can stand for that are in ASCII.
+const ACCENTS: &str = "`^~'\"";
+
+fn types_text(keystroke: &Keystroke) -> bool {
+    keystroke
+        .key_char
+        .as_ref()
+        .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+
+/// A question the palette's list is read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// `tab.list` of a session.
+    Tabs(SessionId),
+    /// `pane.list` of a tab.
+    Panes(SessionId, TabId),
+}
+
+/// One pane in the list.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Row {
+    pub(crate) pane: PaneId,
+    pub(crate) tab: TabId,
+    pub(crate) session: SessionId,
+    pub(crate) title: String,
+    session_name: String,
+    tab_name: String,
+    pub(crate) folder: String,
+    pub(crate) status: Option<Status>,
+}
+
+impl Row {
+    /// "session · tab".
+    pub(crate) fn place(&self) -> String {
+        format!("{} \u{b7} {}", self.session_name, self.tab_name)
+    }
+
+    /// Whether any of what it says has `wanted`, which is in lower case, in it.
+    fn matches(&self, wanted: &str) -> bool {
+        [
+            &self.title,
+            &self.session_name,
+            &self.tab_name,
+            &self.folder,
+        ]
+        .iter()
+        .any(|text| text.to_lowercase().contains(wanted))
+    }
+}
+
+/// What is listed: the panes that need someone, and the others under a heading of their own.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Listing {
+    pub(crate) needs_you: Vec<Row>,
+    pub(crate) others: Vec<Row>,
+}
+
+impl Listing {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.needs_you.iter().chain(&self.others)
+    }
+}
+
+/// A session's tabs, once read, and each one's panes, once read.
+struct Tabs {
+    session: SessionId,
+    tabs: Vec<TabRecord>,
+    panes: HashMap<TabId, Vec<PaneRecord>>,
+}
+
+/// An open palette.
+pub(crate) struct Palette {
+    typed: String,
+    /// The pane selected by an arrow key. Until one is pressed it is whichever comes first.
+    selected: Option<PaneId>,
+    sessions: Vec<SessionRecord>,
+    /// The panes last used in this window, the latest first, as it was opened.
+    recent: Vec<PaneId>,
+    /// The pane the window was in as it was opened.
+    current: Option<PaneId>,
+    /// The home folder, written as `~`.
+    home: Option<String>,
+    read: Vec<Tabs>,
+    /// What is still to be asked, and what has been and is not answered.
+    questions: VecDeque<Question>,
+    asked: HashMap<CallTag, Question>,
+    scroll: ScrollHandle,
+}
+
+impl Palette {
+    pub(crate) fn new(
+        sessions: Vec<SessionRecord>,
+        recent: Vec<PaneId>,
+        current: Option<PaneId>,
+        home: Option<String>,
+    ) -> Self {
+        Self {
+            typed: String::new(),
+            selected: None,
+            questions: sessions
+                .iter()
+                .map(|session| Question::Tabs(session.id))
+                .collect(),
+            sessions,
+            recent,
+            current,
+            home,
+            read: Vec::new(),
+            asked: HashMap::new(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// The next thing to ask the server, unless `limit` are already unanswered.
+    pub(crate) fn next_question(&mut self, limit: usize) -> Option<Question> {
+        if self.asked.len() >= limit {
+            return None;
+        }
+        self.questions.pop_front()
+    }
+
+    pub(crate) fn asked(&mut self, tag: CallTag, question: Question) {
+        self.asked.insert(tag, question);
+    }
+
+    /// Takes the answer to the call `tag`, if it is one of this palette's. One that was refused or
+    /// cannot be read, as for a session that has ended, leaves out what it was about.
+    pub(crate) fn answered(
+        &mut self,
+        tag: CallTag,
+        result: &Result<serde_json::Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let Some(question) = self.asked.remove(&tag) else {
+            return false;
+        };
+        let Ok(value) = result else {
+            return true;
+        };
+        match question {
+            Question::Tabs(session) => {
+                if let Ok(tabs) = serde_json::from_value::<Vec<TabRecord>>(value.clone()) {
+                    let panes = tabs.iter().map(|tab| Question::Panes(session, tab.id));
+                    self.questions.extend(panes);
+                    self.read.push(Tabs {
+                        session,
+                        tabs,
+                        panes: HashMap::new(),
+                    });
+                }
+            }
+            Question::Panes(session, tab) => {
+                let read = self.read.iter_mut().find(|read| read.session == session);
+                if let Some(read) = read
+                    && let Ok(panes) = serde_json::from_value(value.clone())
+                {
+                    read.panes.insert(tab, panes);
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether every pane is listed that will be.
+    pub(crate) fn is_read(&self) -> bool {
+        self.questions.is_empty() && self.asked.is_empty()
+    }
+
+    pub(crate) fn typed(&self) -> &str {
+        &self.typed
+    }
+
+    /// What was typed with the spaces round it left out, which is what is looked for.
+    fn wanted(&self) -> String {
+        self.typed.trim().to_lowercase()
+    }
+
+    /// The heading over the panes that do not need anyone.
+    pub(crate) fn heading(&self) -> &'static str {
+        if self.wanted().is_empty() {
+            "Recent"
+        } else {
+            "Matches"
+        }
+    }
+
+    /// What to say in place of the list when it has nothing in it. Nothing is said of a list
+    /// that is still being read, which may yet have some.
+    pub(crate) fn nothing_matches(&self) -> Option<String> {
+        self.is_read().then(|| {
+            if self.wanted().is_empty() {
+                "No sessions yet".to_owned()
+            } else {
+                format!("Nothing matches \"{}\"", self.typed)
+            }
+        })
+    }
+
+    /// The panes that match what is typed, in the order they are drawn. Of the others, the last
+    /// used in this window come first and the rest follow in the server's order. The one the
+    /// window is in is the last of all.
+    pub(crate) fn listing(&self) -> Listing {
+        let wanted = self.wanted();
+        let mut listing = Listing::default();
+        for row in self.all().into_iter().filter(|row| row.matches(&wanted)) {
+            let is_failed = matches!(row.status, Some(Status::Failed { .. }));
+            if is_failed && Some(row.pane) != self.current {
+                listing.needs_you.push(row);
+            } else {
+                listing.others.push(row);
+            }
+        }
+        // Stable, so what has the same place keeps the server's order.
+        listing.others.sort_by_key(|row| {
+            let place = self.recent.iter().position(|pane| *pane == row.pane);
+            (
+                Some(row.pane) == self.current,
+                place.unwrap_or(self.recent.len()),
+            )
+        });
+        listing
+    }
+
+    /// Every pane read so far, in the server's order.
+    fn all(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        // A pane moved to another tab between two answers is in both.
+        let mut seen = HashSet::new();
+        for session in &self.sessions {
+            let Some(read) = self.read.iter().find(|read| read.session == session.id) else {
+                continue;
+            };
+            for tab in &read.tabs {
+                let Some(panes) = read.panes.get(&tab.id) else {
+                    continue;
+                };
+                let tab_name = tab_name(tab, panes);
+                for record in panes.iter().filter(|record| seen.insert(record.id)) {
+                    let caption = caption::caption_props(Some(record), false, self.home.as_deref());
+                    rows.push(Row {
+                        pane: record.id,
+                        tab: tab.id,
+                        session: session.id,
+                        title: caption.title,
+                        session_name: sessions::name(session),
+                        tab_name: tab_name.clone(),
+                        folder: caption.directory.unwrap_or_default(),
+                        status: record.status,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// The place of the selected row in `listing`: the first until an arrow key moves it, and
+    /// then wherever its pane is.
+    pub(crate) fn selected_in(&self, listing: &Listing) -> usize {
+        listing
+            .rows()
+            .position(|row| Some(row.pane) == self.selected)
+            .unwrap_or(0)
+    }
+
+    /// The row Return chooses, if there is one.
+    pub(crate) fn chosen(&self) -> Option<Row> {
+        let listing = self.listing();
+        let place = self.selected_in(&listing);
+        listing.rows().nth(place).cloned()
+    }
+
+    /// Selects the row before the selected one or after it, stopping at the ends.
+    pub(crate) fn step(&mut self, is_down: bool) {
+        let listing = self.listing();
+        let from = self.selected_in(&listing);
+        let to = if is_down {
+            from + 1
+        } else {
+            from.saturating_sub(1)
+        };
+        if let Some(row) = listing.rows().nth(to) {
+            self.selected = Some(row.pane);
+        }
+        self.show(&listing);
+    }
+
+    /// Scrolls the list so that the selected row is in it, with the heading over the first.
+    fn show(&self, listing: &Listing) {
+        let place = self.selected_in(listing);
+        let needs_you = listing.needs_you.len();
+        let is_past_them = needs_you > 0 && place >= needs_you;
+        let item = place + 1 + usize::from(is_past_them);
+        self.scroll
+            .scroll_to_item(if place == 0 { 0 } else { item });
+    }
+
+    /// Adds `text` at the end of what is typed, without anything in it that is not to be seen.
+    pub(crate) fn insert(&mut self, text: &str) {
+        let mut typed = std::mem::take(&mut self.typed);
+        typed.extend(text.chars().filter(|c| !c.is_control()));
+        self.retype(typed);
+    }
+
+    /// Adds the first line of `text`.
+    pub(crate) fn paste(&mut self, text: &str) {
+        self.insert(text.lines().next().unwrap_or_default());
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        let mut typed = std::mem::take(&mut self.typed);
+        typed.pop();
+        self.retype(typed);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.retype(String::new());
+    }
+
+    fn retype(&mut self, typed: String) {
+        self.typed = typed;
+        self.selected = None;
+        self.scroll.scroll_to_item(0);
+    }
+}
+
+/// What a tab is called, as in the bar: its label, else the program of its current pane.
+fn tab_name(tab: &TabRecord, panes: &[PaneRecord]) -> String {
+    let current = panes.iter().find(|pane| pane.id == tab.current_pane);
+    tab.label
+        .clone()
+        .or_else(|| current.map(|pane| pane.program.clone()))
+        .unwrap_or_default()
+}
+
+/// A click while the palette is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Click {
+    /// On the scrim, which covers everything but the box.
+    Outside,
+    Row(PaneId),
+}
+
+/// Draws the palette over a window `viewport` large. `motion` is asked how each ring moves.
+pub(crate) fn render<C, P>(
+    palette: &Palette,
+    pointer: Pointer<PaneId>,
+    viewport: Size<Pixels>,
+    theme: &Theme,
+    motion: impl Fn(PaneId, Status) -> Motion,
+    on_click: impl Fn(Click) -> C,
+    on_pointer: impl Fn(PaneId) -> P,
+) -> impl IntoElement
+where
+    C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
+{
+    let listing = palette.listing();
+    let selected = palette.selected_in(&listing);
+    let draw = |(place, row): (usize, &Row)| {
+        let state = if pointer.is_held(row.pane) {
+            palette_row::State::Pressed
+        } else if place == selected {
+            palette_row::State::Selected
+        } else {
+            palette_row::State::AtRest
+        };
+        let words = palette_row::Words {
+            title: row.title.clone().into(),
+            sub: row.place().into(),
+            right: row.folder.clone().into(),
+        };
+        let status = row
+            .status
+            .map(|status| (tabs::ring(status), motion(row.pane, status)));
+        let id = row.pane.into_raw();
+        let on_click = on_click(Click::Row(row.pane));
+        watched(
+            ("palette-pointer", id),
+            on_pointer(row.pane),
+            palette_row::render(("palette-row", id), status, words, state, theme, on_click),
+        )
+    };
+    let mut rows = listing.rows().enumerate();
+    // Each heading and each row is one item, which `Palette::show` counts on.
+    let mut list = Vec::new();
+    for (heading, count) in [
+        ("Needs you", listing.needs_you.len()),
+        (palette.heading(), listing.others.len()),
+    ] {
+        if count > 0 {
+            list.push(group_label::render(heading, theme).into_any_element());
+            list.extend(rows.by_ref().take(count).map(draw));
+        }
+    }
+    if list.is_empty()
+        && let Some(words) = palette.nothing_matches()
+    {
+        list.push(empty_result::render(words, None, theme).into_any_element());
+    }
+    organisms::palette::render(
+        palette_input::render(palette.typed.clone(), PLACEHOLDER, theme),
+        list,
+        &palette.scroll,
+        "\u{21b5} go to",
+        viewport,
+        theme,
+        on_click(Click::Outside),
+    )
+}
+
+/// Where typing begins in a palette over a window `viewport` large, for an input method to put
+/// its own window by.
+pub(crate) fn input_bounds(viewport: Size<Pixels>) -> Bounds<Pixels> {
+    let area = organisms::palette::area(viewport);
+    let (around, _) = palette_input::PADDING;
+    let (icon, gap) = palette_input::ICON;
+    let (width, height) = palette_input::CARET;
+    Bounds::new(
+        area.origin + point(around + icon + gap, around),
+        size(width, height),
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use serde_json::{Value, to_value};
+    use steg_sdk::{Colour, Layout};
+
+    use super::*;
+    use crate::caption::tests::record as pane_record;
+
+    fn session(id: u64, label: &str) -> SessionRecord {
+        SessionRecord {
+            id: SessionId::from_raw(id),
+            label: Some(label.to_owned()),
+            position: usize::try_from(id).expect("a small number"),
+            current_tab: TabId::from_raw(id * 10),
+            colour: Colour::Violet,
+        }
+    }
+
+    fn tab(id: u64, label: Option<&str>, current: u64) -> TabRecord {
+        TabRecord {
+            id: TabId::from_raw(id),
+            label: label.map(str::to_owned),
+            title: None,
+            position: 1,
+            current_pane: PaneId::from_raw(current),
+            layout: Layout::Pane(PaneId::from_raw(current)),
+            shown_status: None,
+        }
+    }
+
+    fn pane(id: u64, title: &str, cwd: &str, status: Option<Status>) -> PaneRecord {
+        PaneRecord {
+            title: Some(title.to_owned()),
+            cwd: cwd.to_owned(),
+            status,
+            ..pane_record(id, "shell")
+        }
+    }
+
+    const FAILED: Option<Status> = Some(Status::Failed { exit_code: 1 });
+
+    fn panes(ids: &[u64]) -> Vec<PaneId> {
+        ids.iter().copied().map(PaneId::from_raw).collect()
+    }
+
+    /// Two sessions: "steg" with a tab "build" (panes 1 and 2) and one unlabelled (3), and
+    /// "homelab" with a tab "logs" (4, 5), where 2 and 5 have failed. Nothing is read yet.
+    fn opened(recent: &[u64], current: u64) -> Palette {
+        Palette::new(
+            vec![session(1, "steg"), session(2, "homelab")],
+            panes(recent),
+            Some(PaneId::from_raw(current)),
+            Some("/home/me".to_owned()),
+        )
+    }
+
+    fn answer(question: Question) -> Value {
+        let (session, tab_id) = match question {
+            Question::Tabs(session) => (session.into_raw(), None),
+            Question::Panes(session, tab) => (session.into_raw(), Some(tab.into_raw())),
+        };
+        let value = match (session, tab_id) {
+            (1, None) => to_value([tab(10, Some("build"), 1), tab(11, None, 3)]),
+            (2, None) => to_value([tab(20, Some("logs"), 4)]),
+            (_, Some(10)) => to_value([
+                pane(1, "Cargo", "/home/me/src/steg", None),
+                pane(2, "deploy", "/srv", FAILED),
+            ]),
+            (_, Some(11)) => to_value([pane(3, "vim", "/home/me", None)]),
+            (_, Some(20)) => to_value([
+                pane(4, "journal", "/var/log", Some(Status::Running)),
+                pane(5, "backup", "/var", FAILED),
+            ]),
+            other => panic!("unexpected {other:?}"),
+        };
+        value.expect("a record encodes")
+    }
+
+    /// Answers every question, one at a time.
+    fn read(palette: &mut Palette) {
+        let mut tag = 100;
+        while let Some(question) = palette.next_question(1) {
+            palette.asked(tag, question);
+            assert!(palette.answered(tag, &Ok(answer(question))));
+            tag += 1;
+        }
+    }
+
+    fn listed(palette: &Palette) -> (Vec<u64>, Vec<u64>) {
+        let listing = palette.listing();
+        let ids = |rows: &[Row]| rows.iter().map(|row| row.pane.into_raw()).collect();
+        (ids(&listing.needs_you), ids(&listing.others))
+    }
+
+    fn chosen(palette: &Palette) -> Option<u64> {
+        palette.chosen().map(|row| row.pane.into_raw())
+    }
+
+    #[test]
+    fn a_row_says_the_panes_title_session_tab_and_folder() {
+        let mut palette = opened(&[], 4);
+        read(&mut palette);
+        let listing = palette.listing();
+        let row = |pane: u64| {
+            let mut rows = listing.rows();
+            let row = rows.find(|row| row.pane.into_raw() == pane).expect("a row");
+            (row.title.clone(), row.place(), row.folder.clone())
+        };
+        let words = |title: &str, place: &str, folder: &str| {
+            (title.to_owned(), place.to_owned(), folder.to_owned())
+        };
+        assert_eq!(row(1), words("Cargo", "steg \u{b7} build", "~/src/steg"));
+        // One with no label is called by its current pane's program, as in the bar.
+        assert_eq!(row(3), words("vim", "steg \u{b7} shell", "~"));
+        assert_eq!(row(4), words("journal", "homelab \u{b7} logs", "/var/log"));
+    }
+
+    #[test]
+    fn failed_panes_come_first_then_the_last_used_then_the_servers_order_and_the_current_last() {
+        let mut palette = opened(&[1, 4], 1);
+        read(&mut palette);
+        assert_eq!(listed(&palette), (vec![2, 5], vec![4, 3, 1]));
+        // The pane the window is in is last even when it has failed.
+        let mut palette = opened(&[], 2);
+        read(&mut palette);
+        assert_eq!(listed(&palette), (vec![5], vec![1, 3, 4, 2]));
+    }
+
+    #[test]
+    fn typing_keeps_what_has_it_in_its_title_session_tab_or_folder_in_any_case() {
+        let mut palette = opened(&[], 1);
+        read(&mut palette);
+        for (typed, expected) in [
+            ("cargo", (vec![], vec![1])),
+            ("HOME", (vec![5], vec![4])),
+            ("Build", (vec![2], vec![1])),
+            ("~/src", (vec![], vec![1])),
+            ("  vim ", (vec![], vec![3])),
+            // From the end of one of them to the start of the next is in neither.
+            ("cargo steg", (vec![], vec![])),
+            ("zz", (vec![], vec![])),
+        ] {
+            palette.clear();
+            palette.insert(typed);
+            assert_eq!(listed(&palette), expected, "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_heading_and_the_words_for_nothing_follow_what_is_typed() {
+        let mut palette = opened(&[], 1);
+        assert_eq!(palette.heading(), "Recent");
+        palette.insert("zz");
+        assert_eq!(palette.heading(), "Matches");
+        assert_eq!(palette.nothing_matches(), None, "it is still being read");
+        read(&mut palette);
+        let words = palette.nothing_matches();
+        assert_eq!(words.as_deref(), Some("Nothing matches \"zz\""));
+        assert_eq!(chosen(&palette), None);
+    }
+
+    #[test]
+    fn the_selection_is_the_first_row_until_moved_and_then_stays_on_its_pane() {
+        let mut palette = opened(&[], 1);
+        let mut waiting = Vec::new();
+        let mut tag = 0;
+        // Everything but the panes of "homelab", among them the one that comes first.
+        while let Some(question) = palette.next_question(8) {
+            palette.asked(tag, question);
+            if question == Question::Panes(SessionId::from_raw(2), TabId::from_raw(20)) {
+                waiting.push((tag, question));
+            } else {
+                palette.answered(tag, &Ok(answer(question)));
+            }
+            tag += 1;
+        }
+        assert_eq!(listed(&palette), (vec![2], vec![3, 1]));
+        assert_eq!(chosen(&palette), Some(2));
+        palette.step(true);
+        assert_eq!(chosen(&palette), Some(3));
+        for (tag, question) in waiting {
+            palette.answered(tag, &Ok(answer(question)));
+        }
+        assert_eq!(listed(&palette), (vec![2, 5], vec![3, 4, 1]));
+        assert_eq!(chosen(&palette), Some(3));
+        palette.insert("a");
+        assert_eq!(chosen(&palette), Some(5), "the first of what now matches");
+    }
+
+    #[test]
+    fn the_arrows_stop_at_the_ends() {
+        let mut palette = opened(&[], 1);
+        palette.step(true);
+        read(&mut palette);
+        palette.step(false);
+        assert_eq!(chosen(&palette), Some(2));
+        for expected in [5, 3, 4, 1, 1] {
+            palette.step(true);
+            assert_eq!(chosen(&palette), Some(expected));
+        }
+        palette.step(false);
+        assert_eq!(chosen(&palette), Some(4));
+    }
+
+    #[test]
+    fn no_more_is_asked_at_once_than_the_limit_and_a_refusal_leaves_out_only_its_own() {
+        let mut palette = opened(&[], 1);
+        let first = palette.next_question(1).expect("a question");
+        palette.asked(7, first);
+        assert_eq!(palette.next_question(1), None);
+        assert!(!palette.is_read());
+        let refused = Err(steg_sdk::ApiError::new(
+            steg_sdk::ErrorCode::NoSuchTarget,
+            "",
+        ));
+        assert!(palette.answered(7, &refused));
+        assert!(!palette.answered(7, &refused), "it is answered once");
+        read(&mut palette);
+        assert!(palette.is_read());
+        assert_eq!(listed(&palette), (vec![5], vec![4]));
+    }
+
+    #[test]
+    fn what_is_typed_is_edited_at_its_end_and_only_the_first_line_is_pasted() {
+        let mut palette = opened(&[], 1);
+        palette.insert("a\u{e9}\u{7}");
+        palette.paste("b c\r\nrm -rf\n");
+        assert_eq!(palette.typed(), "a\u{e9}b c");
+        for _ in 0..3 {
+            palette.backspace();
+        }
+        assert_eq!(palette.typed(), "a\u{e9}");
+        palette.backspace();
+        palette.backspace();
+        palette.backspace();
+        assert_eq!(palette.typed(), "");
+    }
+
+    #[test]
+    fn each_key_means_one_thing_and_any_other_nothing() {
+        let key = |text: &'static str| {
+            Keystroke::parse(text)
+                .expect("a keystroke")
+                .with_simulated_ime()
+        };
+        let of = |text: &'static str| meaning(&key(text), false, false);
+        for (text, expected) in [
+            ("a", Key::Text("a".to_owned())),
+            ("shift-a", Key::Text("A".to_owned())),
+            ("space", Key::Text(" ".to_owned())),
+            ("backspace", Key::Backspace),
+            ("up", Key::Up),
+            ("down", Key::Down),
+            ("enter", Key::Choose),
+            ("escape", Key::Close),
+            ("cmd-v", Key::Paste),
+            ("cmd-p", Key::Clear),
+            ("/", Key::Text("/".to_owned())),
+            ("`", Key::ForInputMethod),
+            ("\u{b4}", Key::ForInputMethod),
+            ("tab", Key::Nothing),
+            ("left", Key::Nothing),
+            ("ctrl-c", Key::Nothing),
+            ("cmd-w", Key::Nothing),
+            ("cmd-enter", Key::Nothing),
+            ("f5", Key::Nothing),
+        ] {
+            assert_eq!(of(text), expected, "{text}");
+        }
+        for text in ["enter", "escape", "cmd-v", "cmd-p"] {
+            assert_eq!(meaning(&key(text), true, false), Key::Nothing, "{text}");
+        }
+        for text in ["a", "up", "backspace"] {
+            assert_ne!(meaning(&key(text), true, false), Key::Nothing, "{text}");
+        }
+        assert_eq!(meaning(&key("escape"), false, true), Key::EndComposition);
+        assert_eq!(meaning(&key("a"), false, true), Key::ForInputMethod);
+        assert_eq!(meaning(&key("enter"), false, true), Key::Nothing);
+        assert_eq!(meaning(&key("cmd-w"), false, true), Key::Nothing);
+    }
+}

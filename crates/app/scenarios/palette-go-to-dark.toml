@@ -1,0 +1,43 @@
+# `palette-go-to.toml`'s list in a dark window: at rest, narrowed, and with nothing that matches.
+appearance = "dark"
+program = ["sh", "-c", "printf '\\033]2;notes\\007ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "build"
+cwd = "/usr/local"
+program = ["sh", "-c", "printf '\\033]2;make\\007'; exit 2"]
+
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+cwd = "/var/log"
+program = ["sh", "-c", "printf '\\033]2;journal\\007TWO '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+key = "cmd-p"
+expect_palette = { typed = "", rows = 3 }
+
+[[step]]
+key = "l"
+expect_palette = { typed = "l", rows = 3 }
+
+[[step]]
+key = "a"
+expect_palette = { typed = "la", rows = 1 }
+
+[[step]]
+key = "z"
+expect_palette = { typed = "laz", rows = 0 }
+
+[[step]]
+key = "escape"
+expect_palette = false

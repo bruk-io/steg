@@ -13,6 +13,9 @@
 //! A new session is the "+" after the last chip, the same size (`App.dc.html`,
 //! `aria-label="New session"`).
 //!
+//! The button that opens the palette is at the right end of the bar, the same size again
+//! (`App.dc.html`, `aria-label="Command palette"`).
+//!
 //! The open session's name comes first in that track (`App.dc.html` `{{openName}}`), and the
 //! others are chips after it: `sessions.rs` decides both. More tabs than fit at 72px are drawn a barful at a time, the
 //! one holding the shown tab, so that no tab moves when one beside it is clicked.
@@ -49,19 +52,20 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
 }
 
 /// The width the tabs and the session chips share: the window's, less the track's margins and
-/// insets, the open session's `name` at its start, the new tab button at its end, and the new
-/// session button after the chips.
+/// insets, the open session's `name` at its start, the new tab button at its end, the new
+/// session button after the chips, and the palette's after that.
 fn bar_room(viewport: Pixels, name: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let button = foundations::NAV_TOP.tab_height + track.gap;
     let around = foundations::PANE_GAP.resting * 2.0 + track.inset * 2.0;
-    let new_session = bar::CHIP_GAP + foundations::NAV_TOP.tab_height;
-    viewport - around - (name + track.gap) - button - new_session
+    let after_the_chips = (bar::CHIP_GAP + foundations::NAV_TOP.tab_height) * 2.0;
+    viewport - around - (name + track.gap) - button - after_the_chips
 }
 
 /// The width the session chips have when no session is open, and so no track is drawn.
 fn chips_room(viewport: Pixels) -> Pixels {
-    viewport - foundations::PANE_GAP.resting * 2.0 - foundations::NAV_TOP.tab_height
+    let buttons = foundations::NAV_TOP.tab_height * 2.0 + bar::CHIP_GAP;
+    viewport - foundations::PANE_GAP.resting * 2.0 - buttons
 }
 
 /// The width of `count` tabs of width `each`, with the gaps between them.
@@ -104,6 +108,7 @@ pub(crate) enum Spot {
     NewTab,
     Session(SessionId),
     NewSession,
+    Palette,
 }
 
 /// What a click in the bar asks for.
@@ -114,6 +119,7 @@ pub(crate) enum Click {
     New,
     Session(SessionId),
     NewSession,
+    Palette,
 }
 
 /// How a status is drawn in a ring. A program's status carries no progress, and
@@ -160,7 +166,7 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 }
 
 /// Draws the bar over the top of the window, `viewport` wide, with the tab `shown` selected. With
-/// none shown no session is open, and there is no track, only the chips and the button after them. A press
+/// none shown no session is open, and there is no track, only the chips and the buttons after them. A press
 /// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind. `motion`
 /// is asked how each ring drawn moves.
 #[expect(
@@ -274,6 +280,18 @@ where
             on_click(Click::NewSession),
         ),
     );
+    let palette = watched(
+        "palette-pointer",
+        on_pointer(Spot::Palette),
+        icon_button::render(
+            "open-palette",
+            IconKind::Command,
+            foundations::NAV_TOP.tab_height,
+            pointer.state(Spot::Palette),
+            theme,
+            on_click(Click::Palette),
+        ),
+    );
     let mut wrapper = div()
         .absolute()
         .top_0()
@@ -283,14 +301,16 @@ where
         .flex()
         .items_center()
         .gap(bar::CHIP_GAP)
-        .pl(foundations::PANE_GAP.resting)
+        .px(foundations::PANE_GAP.resting)
         .text_size(foundations::UI_BODY.size)
         // Before the tabs see it, or the one pressed would take the keyboard.
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .children(track)
         .children(chips)
-        .child(new_session);
+        .child(new_session)
+        .child(div().flex_grow(1.0))
+        .child(palette);
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
@@ -337,11 +357,11 @@ mod tests {
     }
 
     /// A window 900px wide less the two gaps, the two insets, a name 50px wide and its space,
-    /// the new tab button and its space, and the new session button and its.
+    /// the new tab button and its space, and the new session and palette buttons and theirs.
     #[test]
-    fn the_name_and_the_two_buttons_take_their_room_from_the_tabs() {
-        assert_eq!(bar_room(px(900.0), px(50.0)), px(764.0));
-        assert_eq!(chips_room(px(900.0)), px(858.0));
+    fn the_name_and_the_three_buttons_take_their_room_from_the_tabs() {
+        assert_eq!(bar_room(px(900.0), px(50.0)), px(728.0));
+        assert_eq!(chips_room(px(900.0)), px(822.0));
     }
 
     #[test]

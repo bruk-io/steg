@@ -7,3 +7,4 @@
 //! test, applied, not assumed).
 
 pub mod bar;
+pub mod palette;

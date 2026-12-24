@@ -28,7 +28,10 @@ serde_json.workspace = true
 futures = "0.3"
 # Reads the Reduce Motion setting (NSWorkspace, `src/accessibility.rs`), which gpui does not.
 # The version gpui_macos already resolves, so it adds no crate.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSTextInputContext", "NSWorkspace"] }
+# Only for `MainThreadMarker`, which `NSTextInputContext` asks for. The version `objc2-app-kit`
+# already resolves to.
+objc2 = { version = "0.6", default-features = false }
 # A Run's own text is one grapheme cluster per cell it covers (crates/sdk/src/screen.rs's
 # own doc) and same-styled cells merge into one Run by string concatenation - recovering
 # how many cells a run's text spans (the column bookkeeping painting needs) means counting

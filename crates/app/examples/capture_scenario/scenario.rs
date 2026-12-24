@@ -202,6 +202,22 @@ pub enum Step {
     /// Waits until the server has this many sessions and the window shows this one of them, its
     /// bar, shown tab and current pane agreeing with the server as for [`Step::ExpectShownTab`].
     ExpectShownSession(ShownSession),
+    /// [`Step::KeyForShownTab`] for a key typed in the command palette, or one that opens or
+    /// closes it, confirmed as [`Step::ExpectPalette`] is.
+    KeyForPalette {
+        key: String,
+        expected: Option<ShownPalette>,
+    },
+    /// [`Step::MouseForShownTab`] for a gesture that opens the palette, or closes it.
+    MouseForPalette {
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        expected: Option<ShownPalette>,
+    },
+    /// Waits until the palette is open, has been told of every pane, and says this, or, for
+    /// `None`, until it is closed.
+    ExpectPalette(Option<ShownPalette>),
     /// A quiet wait: nothing sent, for this long on the scenario's own clock - sampled at
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
     /// own fixed-interval mechanism independently of any key.
@@ -402,6 +418,14 @@ pub struct ShownSession {
     pub shown: usize,
 }
 
+/// What `expect_palette` names: what is typed in the palette, and how many panes it lists.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownPalette {
+    pub typed: String,
+    pub rows: usize,
+}
+
 /// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
 /// `steg_app::mouse`'s own `Action`/`Button` (private to that crate, R11: no surface only
 /// for a tool) and never `gpui::MouseButton` directly in the TOML (R1: the scenario format
@@ -516,6 +540,10 @@ enum RawStep {
     KeyForShownSession {
         key: String,
         expect_shown_session: ShownSession,
+    },
+    KeyForPalette {
+        key: String,
+        expect_palette: RawPalette,
     },
     Wait {
         wait_ms: u64,
@@ -638,6 +666,33 @@ enum RawStep {
     ExpectShownSession {
         expect_shown_session: ShownSession,
     },
+    MousePointForPalette {
+        mouse: RawMouseAction,
+        x: f32,
+        y: f32,
+        expect_palette: RawPalette,
+    },
+    ExpectPalette {
+        expect_palette: RawPalette,
+    },
+}
+
+/// `expect_palette`: what an open one says, or `false` for a closed one.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum RawPalette {
+    Open(ShownPalette),
+    IsOpen(bool),
+}
+
+fn palette_from_raw(raw: RawPalette) -> Result<Option<ShownPalette>, String> {
+    match raw {
+        RawPalette::Open(shown) => Ok(Some(shown)),
+        RawPalette::IsOpen(false) => Ok(None),
+        RawPalette::IsOpen(true) => {
+            Err("expect_palette is false, or says what is typed and how many rows".to_owned())
+        }
+    }
 }
 
 /// `confirm`'s own two spellings in the TOML ([`Confirm`]'s own doc) - almost every key
@@ -773,6 +828,27 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
         RawStep::ExpectShownSession {
             expect_shown_session,
         } => Step::ExpectShownSession(expect_shown_session),
+        RawStep::KeyForPalette {
+            key,
+            expect_palette,
+        } => Step::KeyForPalette {
+            key,
+            expected: palette_from_raw(expect_palette)?,
+        },
+        RawStep::MousePointForPalette {
+            mouse,
+            x,
+            y,
+            expect_palette,
+        } => Step::MouseForPalette {
+            action: mouse_action_from_raw(mouse),
+            x,
+            y,
+            expected: palette_from_raw(expect_palette)?,
+        },
+        RawStep::ExpectPalette { expect_palette } => {
+            Step::ExpectPalette(palette_from_raw(expect_palette)?)
+        }
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
         RawStep::Focus { focus } => Step::Focus(focus),
@@ -1136,6 +1212,35 @@ mod tests {
             Ok(Step::MouseForShownSession { then_key: Some(key), .. }) if key == "a"
         ));
         assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{sessions}")).is_err());
+    }
+
+    /// The same for `expect_palette`, which is `false` for a closed one.
+    #[test]
+    fn expect_palette_parses_alone_on_a_key_and_on_a_point() {
+        let parse = |text: &str| {
+            let raw = toml::from_str::<RawStep>(text).map_err(|error| error.to_string());
+            raw.and_then(step_from_raw)
+        };
+        let open = "expect_palette = { typed = \"a\", rows = 2 }";
+        assert!(matches!(
+            parse(open),
+            Ok(Step::ExpectPalette(Some(shown))) if shown.typed == "a" && shown.rows == 2
+        ));
+        let closed = "expect_palette = false";
+        assert!(matches!(parse(closed), Ok(Step::ExpectPalette(None))));
+        assert!(parse("expect_palette = true").is_err());
+        assert!(matches!(
+            parse(&format!("key = \"escape\"\n{closed}")),
+            Ok(Step::KeyForPalette { expected: None, .. })
+        ));
+        assert!(matches!(
+            parse(&format!("mouse = \"up\"\nx = 1.0\ny = 2.0\n{open}")),
+            Ok(Step::MouseForPalette {
+                expected: Some(_),
+                ..
+            })
+        ));
+        assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{open}")).is_err());
     }
 
     /// A `[[setup]]` table naming `call` plus its own flat parameters parses, through

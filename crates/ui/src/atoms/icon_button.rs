@@ -38,9 +38,13 @@ impl State {
 fn icon_size(kind: IconKind) -> Pixels {
     match kind {
         IconKind::Close => px(14.0),
-        IconKind::SplitVertical | IconKind::SplitHorizontal | IconKind::Expand | IconKind::Plus => {
-            px(16.0)
-        }
+        IconKind::SplitVertical
+        | IconKind::SplitHorizontal
+        | IconKind::Expand
+        | IconKind::Plus
+        | IconKind::Command
+        | IconKind::Search
+        | IconKind::Pane => px(16.0),
     }
 }
 

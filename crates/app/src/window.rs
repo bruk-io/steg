@@ -11,14 +11,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, Styled as _,
-    Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase,
+    EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollEvent, Styled as _, Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection,
+    Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use serde_json::{Map, Value};
 use steg_ui::foundations::{self, Appearance, Theme};
@@ -32,11 +33,13 @@ use crate::clock::{Clock, SystemClock};
 use crate::divider::{self, Divider, Drag};
 use crate::empty;
 use crate::ime::{self, ImeState};
+use crate::input_method;
 use crate::keys;
 use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
 use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
+use crate::palette::{self, Palette, Question};
 use crate::pointer::{Pointer, PointerChange};
 use crate::scrollback::Scrollback;
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
@@ -180,9 +183,10 @@ struct Attachment {
     sessions: Vec<steg_sdk::SessionRecord>,
     /// Whether the last `session.list` still had the session shown.
     shown_is_listed: bool,
-    /// Whether the last click in the bar, or the first of a double click, was on a session's
-    /// chip or the new session button.
-    session_clicked: bool,
+    /// Whether the last click, or the first of a double click, moved what was under the pointer:
+    /// one on a session's chip, the new session button or the palette's, or in the palette. The
+    /// rest of a double click then does nothing, wherever it lands.
+    click_spent: bool,
     /// The session being made, until the window has read the server's sessions with it among
     /// them. Till then its name is not known to be taken, and another is not asked for.
     new_session: Option<NewSession>,
@@ -203,6 +207,17 @@ struct Attachment {
     asked_tab: Option<(CallTag, steg_sdk::TabId)>,
     /// What is typed while something else is on its way to being shown.
     hold: Option<Hold>,
+    /// The command palette, while it is open: everything typed and clicked is then its own.
+    palette: Option<Palette>,
+    /// Set when the palette opens or closes, until another key is pressed.
+    spent_key: Option<SpentKey>,
+    /// The key that is down, unless it was pressed with Cmd: macOS does not say when that one is
+    /// let go.
+    key_down: Option<String>,
+    /// The panes used in this window, the latest first, for the palette.
+    recent: Vec<steg_sdk::PaneId>,
+    /// The home folder, which a caption and the palette write as `~`.
+    home: Option<String>,
     /// Streams of panes no longer shown, until the server confirms their detach. What still
     /// arrives on one is ignored.
     detaching: HashSet<u32>,
@@ -292,6 +307,28 @@ enum Wanted {
     NewSession,
     /// Whatever tab of it is current.
     Session(steg_sdk::SessionId),
+    /// A pane chosen in the palette, and the tab it is in. What is typed is for no other pane of
+    /// that tab.
+    Pane {
+        tab: steg_sdk::TabId,
+        pane: steg_sdk::PaneId,
+    },
+}
+
+/// The key that was down when the palette opened or closed, whose repeats are nobody's.
+///
+/// GPUI says of most keys whether they repeat. Of the ones that type no character, Escape among
+/// them, its macOS backend always says they do not (`do_command_by_selector`), so such a key is
+/// taken for a repeat until it has been let go.
+struct SpentKey {
+    down: Option<String>,
+}
+
+impl SpentKey {
+    /// Whether this key press is a repeat of the spent key.
+    fn is_repeated_by(&self, keystroke: &gpui::Keystroke, is_held: bool) -> bool {
+        is_held || keystroke.key_char.is_none() && self.down.as_ref() == Some(&keystroke.key)
+    }
 }
 
 /// How far a session being made is.
@@ -335,6 +372,8 @@ struct TypingTarget {
     tab: Option<steg_sdk::TabId>,
     session: Option<steg_sdk::SessionId>,
     hold: Option<CallTag>,
+    /// The palette, whatever is behind it.
+    palette: bool,
 }
 
 impl TypingTarget {
@@ -342,6 +381,9 @@ impl TypingTarget {
     /// no id at first, and is then known by its request. Of a session asked for, the tab is not
     /// known until it is shown.
     fn is_still(self, later: Self) -> bool {
+        if self.palette || later.palette {
+            return self.palette == later.palette;
+        }
         self.tab.is_some() && self.tab == later.tab
             || self.hold.is_some() && self.hold == later.hold
             || self.tab.is_none() && self.session.is_some() && self.session == later.session
@@ -548,6 +590,17 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
         };
+        if attachment.palette.is_some() {
+            return Pressed::default();
+        }
+        if event.click_count <= 1 {
+            attachment.click_spent = false;
+        } else if attachment.click_spent {
+            return Pressed {
+                handled: true,
+                repaint: false,
+            };
+        }
         if attachment.hold.is_some() || attachment.ended_name.is_some() {
             return Pressed::default();
         }
@@ -661,7 +714,10 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return None;
         };
-        if attachment.hold.is_some() || attachment.ended_name.is_some() {
+        if attachment.palette.is_some()
+            || attachment.hold.is_some()
+            || attachment.ended_name.is_some()
+        {
             return None;
         }
         // In every pane, as a gesture that starts over one can reach another, which may still
@@ -793,7 +849,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if is_held {
+        if is_held || attachment.palette.is_some() {
             return;
         }
         let from = wanted_session(attachment);
@@ -808,7 +864,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if !may_act_on_tabs(attachment) {
+        if attachment.palette.is_some() || !may_act_on_tabs(attachment) {
             return;
         }
         let params = session_params(attachment.session_id);
@@ -826,7 +882,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if attachment.new_session.is_some() {
+        if attachment.palette.is_some() || attachment.new_session.is_some() {
             return;
         }
         let label = sessions::new_label(&attachment.sessions);
@@ -857,7 +913,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if is_held {
+        if is_held || attachment.palette.is_some() {
             return;
         }
         // From where the keys before this one lead, which may not be shown yet.
@@ -877,6 +933,9 @@ impl Phase {
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
     /// with no pane to send them to, so the caller keeps it from the input method.
     fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        if self.palette().is_some() {
+            return true;
+        }
         if let Some(hold) = self.hold_mut() {
             // The modes change which bytes a key means, never whether it means any.
             let means_bytes = keys::key_to_bytes(
@@ -926,6 +985,9 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
+        if attachment.palette.is_some() {
+            return false;
+        }
         let current = current_pane_for_display(attachment);
         self.act_on(current, action)
     }
@@ -934,21 +996,27 @@ impl Phase {
     /// not. The second click of a double click does nothing: the pane now under the pointer
     /// may be another one. Returns whether to repaint.
     fn click_in_caption(&mut self, button: caption::Button, click_count: usize) -> bool {
-        click_count <= 1 && self.act_on(button.pane, button.action)
+        click_count <= 1 && self.palette().is_none() && self.act_on(button.pane, button.action)
     }
 
     /// Does what a click in the bar asked. The rest of a double click on a chip or the new
     /// session button does nothing, wherever it lands: the bar has moved by then, and another
-    /// session's chip, a tab's close button or the new tab button may be under the pointer.
-    /// Elsewhere each click counts.
+    /// session's chip, a tab's close button or the new tab button may be under the pointer. So
+    /// too on the palette's button, and after a click in the palette. Elsewhere each click counts.
     fn click_in_bar(&mut self, click: tabs::Click, click_count: usize) {
         let Self::Attached(attachment) = self else {
             return;
         };
-        let is_session = matches!(click, tabs::Click::Session(_) | tabs::Click::NewSession);
+        if attachment.palette.is_some() {
+            return;
+        }
+        let counts_once = matches!(
+            click,
+            tabs::Click::Session(_) | tabs::Click::NewSession | tabs::Click::Palette
+        );
         if click_count <= 1 {
-            attachment.session_clicked = is_session;
-        } else if is_session || attachment.session_clicked {
+            attachment.click_spent = counts_once;
+        } else if counts_once || attachment.click_spent {
             return;
         }
         match click {
@@ -957,6 +1025,7 @@ impl Phase {
             tabs::Click::New => self.new_tab(),
             tabs::Click::Session(session) => self.show_session(session),
             tabs::Click::NewSession => self.new_session(),
+            tabs::Click::Palette => self.open_palette(),
         }
     }
 
@@ -998,12 +1067,21 @@ impl Phase {
     /// covers both the raw key path (`type_key`) and the IME's committed-text path
     /// (`replace_text_in_range`), the two callers that funnel through here. `Writer::
     /// disarm` is what actually guarantees nothing reaches the wire either way; this is
-    /// for clarity, not load-bearing on its own.
+    /// for clarity, not load-bearing on its own. Nothing goes from here while the palette is
+    /// open: its text comes by [`Self::type_text_in_palette`].
     fn send_typed(&mut self, bytes: Vec<u8>) {
+        if self.palette().is_some() {
+            return;
+        }
         if let Some(hold) = self.hold_mut() {
             hold.typed.push(Typed::Committed(bytes));
             return;
         }
+        self.send_to_current_pane(bytes);
+    }
+
+    /// Sends what was typed for the current pane, whatever has been opened since.
+    fn send_to_current_pane(&mut self, bytes: Vec<u8>) {
         if let Some((state, writer)) = self.current_pane_and_writer_mut()
             && state.ended.is_none()
         {
@@ -1017,8 +1095,12 @@ impl Phase {
     }
 
     /// Pastes `text` into the current pane, which first returns to the live screen (R3). A pane
-    /// whose program has ended takes nothing.
+    /// whose program has ended takes nothing. An open palette takes the first line.
     fn paste(&mut self, text: Option<&str>) {
+        if let Some(palette) = self.palette_mut() {
+            palette.paste(text.unwrap_or_default());
+            return;
+        }
         if let Some(hold) = self.hold_mut() {
             hold.typed
                 .extend(text.map(|text| Typed::Paste(text.to_owned())));
@@ -1035,7 +1117,7 @@ impl Phase {
     /// The text Cmd-C copies, if any. The selection may be in a pane that has ended.
     fn text_to_copy(&self) -> Option<String> {
         if let Self::Attached(attachment) = self
-            && attachment.hold.is_some()
+            && (attachment.hold.is_some() || attachment.palette.is_some())
         {
             return None;
         }
@@ -1055,19 +1137,191 @@ impl Phase {
                 tab: None,
                 session: None,
                 hold: None,
+                palette: false,
             };
         };
         let (tab, session) = match attachment.hold.as_ref().map(|hold| hold.wanted) {
             None if attachment.ended_name.is_some() => (None, None),
             None => (Some(attachment.tab_id), Some(attachment.session_id)),
             Some(Wanted::NewTab | Wanted::NewSession) => (None, None),
-            Some(Wanted::Tab(tab)) => (Some(tab), None),
+            Some(Wanted::Tab(tab) | Wanted::Pane { tab, .. }) => (Some(tab), None),
             Some(Wanted::Session(session)) => (None, Some(session)),
         };
         TypingTarget {
             tab,
             session,
             hold: attachment.hold.as_ref().map(|hold| hold.tag),
+            palette: attachment.palette.is_some(),
+        }
+    }
+
+    fn palette(&self) -> Option<&Palette> {
+        match self {
+            Self::Attached(attachment) => attachment.palette.as_ref(),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    fn palette_mut(&mut self) -> Option<&mut Palette> {
+        match self {
+            Self::Attached(attachment) => attachment.palette.as_mut(),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// Opens the palette, and asks the server for what it lists without waiting for it: from here
+    /// on everything typed and clicked is the palette's. A button or a border still held is let
+    /// go. Nothing happens once the connection is lost, as there is then nowhere to go.
+    fn open_palette(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment.palette.is_some() || attachment.session_ended {
+            return;
+        }
+        let_go(attachment);
+        let current = attachment
+            .ended_name
+            .is_none()
+            .then(|| current_pane_for_display(attachment));
+        attachment.palette = Some(Palette::new(
+            attachment.sessions.clone(),
+            attachment.recent.clone(),
+            current,
+            attachment.home.clone(),
+        ));
+        spend_key(attachment);
+        send_palette_questions(attachment);
+    }
+
+    fn close_palette(&mut self) {
+        if let Self::Attached(attachment) = self
+            && attachment.palette.take().is_some()
+        {
+            spend_key(attachment);
+        }
+    }
+
+    /// Does what a key means to the open palette. Cmd-V's text comes by [`Self::paste`].
+    fn press_palette_key(&mut self, key: palette::Key) {
+        let Some(palette) = self.palette_mut() else {
+            return;
+        };
+        match key {
+            palette::Key::Text(text) => palette.insert(&text),
+            palette::Key::Backspace => palette.backspace(),
+            palette::Key::Up => palette.step(false),
+            palette::Key::Down => palette.step(true),
+            palette::Key::Clear => palette.clear(),
+            palette::Key::Close => self.close_palette(),
+            palette::Key::Choose => {
+                if let Some(row) = palette.chosen() {
+                    self.go_to(&row);
+                }
+            }
+            palette::Key::Paste
+            | palette::Key::EndComposition
+            | palette::Key::ForInputMethod
+            | palette::Key::Nothing => {}
+        }
+    }
+
+    /// Text from an input method, if the palette is open. False if it is not.
+    fn type_text_in_palette(&mut self, text: &str) -> bool {
+        let Some(palette) = self.palette_mut() else {
+            return false;
+        };
+        palette.insert(text);
+        true
+    }
+
+    /// Does what a click over the window did while the palette is open: a row is chosen, and one
+    /// outside the box closes it. The rest of a double click does nothing, here or behind it.
+    fn click_in_palette(&mut self, click: palette::Click, click_count: usize) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let Some(palette) = &attachment.palette else {
+            return;
+        };
+        if click_count > 1 {
+            return;
+        }
+        attachment.click_spent = true;
+        match click {
+            palette::Click::Outside => self.close_palette(),
+            palette::Click::Row(pane) => {
+                let listing = palette.listing();
+                if let Some(row) = listing.rows().find(|row| row.pane == pane) {
+                    self.go_to(row);
+                }
+            }
+        }
+    }
+
+    /// Closes the palette and shows the pane of `row`. The one the window is in is there already,
+    /// and one beside it is only given the focus. Any other is made current by the server, and the
+    /// window then reads the session it is in for itself, so this waits for no event. What is
+    /// typed from here on is for that pane, and goes nowhere if it cannot be shown.
+    fn go_to(&mut self, row: &palette::Row) {
+        self.close_palette();
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let is_at_rest = attachment.ended_name.is_none()
+            && attachment.hold.is_none()
+            && attachment.asked_session.is_none()
+            && attachment.asked_tab.is_none()
+            // What is under way may yet show another tab, or a new pane.
+            && attachment.undrawn_pane.is_none()
+            && matches!(attachment.reconciliation, Reconciliation::Idle);
+        if is_at_rest && attachment.layout.leaves().contains(&row.pane) {
+            if row.pane != current_pane_for_display(attachment) {
+                focus_pane(attachment, row.pane);
+            }
+            return;
+        }
+        let target = format!("{}.{}", tab_target(row.session, row.tab), row.pane);
+        let params = Map::from_iter([("target".to_owned(), Value::String(target))]);
+        let tag = send_call(attachment, "pane.focus", params);
+        attachment.asked_session = Some(row.session);
+        attachment.asked_tab = None;
+        attachment.consecutive_uncommitted_cycles = 0;
+        let wanted = Wanted::Pane {
+            tab: row.tab,
+            pane: row.pane,
+        };
+        start_hold(attachment, tag, wanted);
+        if on_qualifying_event(
+            &attachment.reconciliation,
+            &mut attachment.reconciliation_pending,
+        ) {
+            self.begin_reconciliation_cycle();
+        }
+    }
+
+    /// A key going down, before anything else is done with it. True if it only repeats one that
+    /// opened or closed the palette, or was down as that happened: it is then nobody's.
+    fn is_spent(&mut self, keystroke: &gpui::Keystroke, is_held: bool) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let is_repeated = |spent: &SpentKey| spent.is_repeated_by(keystroke, is_held);
+        if attachment.spent_key.as_ref().is_some_and(is_repeated) {
+            return true;
+        }
+        attachment.spent_key = None;
+        attachment.key_down = (!keystroke.modifiers.platform).then(|| keystroke.key.clone());
+        false
+    }
+
+    fn key_let_go(&mut self, key: &str) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        attachment.key_down.take_if(|down| down == key);
+        if let Some(spent) = &mut attachment.spent_key {
+            spent.down.take_if(|down| down == key);
         }
     }
 
@@ -1084,6 +1338,12 @@ impl Phase {
         done
     }
 }
+
+/// A scroll that began over the palette goes on by itself after the fingers have left, and is not
+/// the pane's once the palette has closed. macOS sends the rest of it frame by frame and marks
+/// neither where it goes on nor, for a wheel with notches, where one begins: a pause this long is
+/// what ends it.
+const SCROLL_GAP: Duration = Duration::from_millis(150);
 
 /// The session a re-read reads: the one asked for, else the one shown.
 fn wanted_session(attachment: &Attachment) -> steg_sdk::SessionId {
@@ -1113,6 +1373,16 @@ fn start_hold(attachment: &mut Attachment, tag: CallTag, wanted: Wanted) {
     if !attachment.watching && matches!(wanted, Wanted::NewTab | Wanted::Tab(_)) {
         return;
     }
+    let_go(attachment);
+    attachment.hold = Some(Hold {
+        tag,
+        wanted,
+        typed: Vec::new(),
+    });
+}
+
+/// Lets go of a button held in a pane and of a border being dragged, as if both had come up.
+fn let_go(attachment: &mut Attachment) {
     for (stream, bytes) in force_release_every_pane(&mut attachment.panes) {
         attachment.writer.send_input(stream, bytes);
     }
@@ -1120,11 +1390,19 @@ fn start_hold(attachment: &mut Attachment, tag: CallTag, wanted: Wanted) {
         drag.is_held = false;
         drive_drag(attachment);
     }
-    attachment.hold = Some(Hold {
-        tag,
-        wanted,
-        typed: Vec::new(),
+}
+
+/// Whatever key is down now is not typed again by being held.
+fn spend_key(attachment: &mut Attachment) {
+    attachment.spent_key = Some(SpentKey {
+        down: attachment.key_down.clone(),
     });
+}
+
+/// Moves `pane` to the front of the ones used in this window.
+fn used(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    attachment.recent.retain(|recent| *recent != pane);
+    attachment.recent.insert(0, pane);
 }
 
 /// The layout the panes are drawn in: the server's, with a border being dragged where the
@@ -1324,6 +1602,28 @@ fn send_pane_lists(attachment: &mut Attachment) {
     }
 }
 
+/// Sends the open palette's next questions, up to the limit on `pane.list`, whose reason holds
+/// here too.
+fn send_palette_questions(attachment: &mut Attachment) {
+    while let Some(question) = attachment
+        .palette
+        .as_mut()
+        .and_then(|palette| palette.next_question(MAX_PANE_LISTS))
+    {
+        let tag = match question {
+            Question::Tabs(session) => send_call(attachment, "tab.list", session_params(session)),
+            Question::Panes(session, tab) => {
+                let target = Value::String(tab_target(session, tab));
+                let params = Map::from_iter([("target".to_owned(), target)]);
+                send_call(attachment, "pane.list", params)
+            }
+        };
+        if let Some(palette) = &mut attachment.palette {
+            palette.asked(tag, question);
+        }
+    }
+}
+
 /// Sends the `pane.attach` calls the cycle under way still owes, up to the limit. None goes out
 /// while another session is wanted, but they stay owed: this one may be asked for again before
 /// the calls already out have answered.
@@ -1448,6 +1748,7 @@ fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
     if let Some(params) = params_for_pane(attachment, pane) {
         let tag = send_call(attachment, "pane.focus", params);
         attachment.unanswered_focus_request = Some((tag, pane));
+        used(attachment, pane);
     }
 }
 
@@ -1946,8 +2247,13 @@ pub struct AppWindow {
     /// What the pointer is doing to the gaps between panes. Whether one is held is the drag's to
     /// say.
     divider_pointer: Pointer<Divider>,
-    /// The home folder, which a caption writes as `~`.
-    home: Option<String>,
+    /// What the pointer is doing to the palette's rows.
+    palette_pointer: Pointer<steg_sdk::PaneId>,
+    /// Whether the system's input method has yet to be told that what it was composing is
+    /// dropped.
+    composition_dropped: bool,
+    /// When the window last had a scroll that was the palette's: see [`SCROLL_GAP`].
+    palette_scrolled: Option<Instant>,
     /// The clock [`CursorFadeState`]'s phase is read from (R8, this intent's own spec):
     /// the shipped app's own default, [`clock::SystemClock`], or - once a scenario
     /// supplies one of its own (task 06) - a scenario-held clock, set once here at
@@ -2011,7 +2317,9 @@ impl AppWindow {
             empty_pointer: Pointer::default(),
             caption_pointer: Pointer::default(),
             divider_pointer: Pointer::default(),
-            home: std::env::var("HOME").ok(),
+            palette_pointer: Pointer::default(),
+            composition_dropped: false,
+            palette_scrolled: None,
             status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
             reduce_motion,
@@ -2281,7 +2589,7 @@ impl AppWindow {
             ended_name: None,
             sessions: attached.sessions,
             shown_is_listed: true,
-            session_clicked: false,
+            click_spent: false,
             new_session: None,
             asked_session: None,
             tabs: Vec::new(),
@@ -2294,6 +2602,11 @@ impl AppWindow {
             pane_list_queue: VecDeque::new(),
             asked_tab: None,
             hold: None,
+            palette: None,
+            spent_key: None,
+            key_down: None,
+            recent: Vec::new(),
+            home: std::env::var("HOME").ok(),
             detaching: HashSet::new(),
             content: Cell::new(content),
             reconciliation: Reconciliation::Idle,
@@ -2334,9 +2647,15 @@ impl AppWindow {
         let before = self.phase.typing_target();
         let done = act(self);
         if !before.is_still(self.phase.typing_target()) {
-            self.ime.unmark();
+            self.drop_composition();
         }
         done
+    }
+
+    /// Drops what an input method is composing. The system's half is told at the next frame.
+    fn drop_composition(&mut self) {
+        self.composition_dropped |= self.ime.marked_range_utf16().is_some();
+        self.ime.unmark();
     }
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
@@ -2396,6 +2715,7 @@ impl AppWindow {
                     // Nothing more will be heard of what takes a closed pane's place.
                     attachment.session_ended = true;
                     attachment.hold = None;
+                    attachment.palette = None;
                 }
                 cx.notify();
                 true
@@ -2613,6 +2933,13 @@ impl Phase {
         if self.handle_new_session_reply(tag, &result) {
             return false;
         }
+        if let Self::Attached(attachment) = self
+            && let Some(palette) = &mut attachment.palette
+            && palette.answered(tag, &result)
+        {
+            send_palette_questions(attachment);
+            return true;
+        }
         self.handle_hold_reply(tag, &result);
         if let Self::Attached(attachment) = self
             && attachment.undrawn_pane == Some(tag)
@@ -2699,9 +3026,16 @@ impl Phase {
                 let made = serde_json::from_value(value.get("id")?.clone()).ok()?;
                 Some(Wanted::Tab(made))
             }
-            known @ (Wanted::Tab(_) | Wanted::NewSession | Wanted::Session(_)) => Some(known),
+            known @ (Wanted::Tab(_)
+            | Wanted::NewSession
+            | Wanted::Session(_)
+            | Wanted::Pane { .. }) => Some(known),
         });
         let Some(wanted) = wanted else {
+            // A pane that has gone leaves the window where it was, whatever session it was in.
+            if matches!(hold.wanted, Wanted::Pane { .. }) {
+                attachment.asked_session = None;
+            }
             attachment.hold = None;
             return;
         };
@@ -2735,7 +3069,14 @@ impl Phase {
         }) else {
             return;
         };
-        if hold.wanted != shown && hold.wanted != Wanted::Tab(attachment.tab_id) {
+        let is_shown = match hold.wanted {
+            Wanted::Pane { pane, .. } => pane == current_pane_for_display(attachment),
+            wanted
+            @ (Wanted::NewTab | Wanted::Tab(_) | Wanted::NewSession | Wanted::Session(_)) => {
+                wanted == shown || wanted == Wanted::Tab(attachment.tab_id)
+            }
+        };
+        if !is_shown {
             return;
         }
         let Some(state) = self.current_pane() else {
@@ -2749,7 +3090,7 @@ impl Phase {
                 .collect()
         };
         if !bytes.is_empty() {
-            self.send_typed(bytes);
+            self.send_to_current_pane(bytes);
         }
     }
 
@@ -2953,6 +3294,9 @@ impl Phase {
         // The one this cycle read, or it would have started over.
         attachment.asked_session = None;
         let repaint = self.commit_reconciliation(cycle.session, tabs, fresh, show_tag);
+        if let Self::Attached(attachment) = self {
+            used(attachment, current_pane_for_display(attachment));
+        }
         self.settle_hold(cycle.began);
         self.maybe_start_pending_cycle();
         repaint
@@ -2978,7 +3322,7 @@ impl Phase {
             attachment.hold.take_if(|hold| match hold.wanted {
                 Wanted::NewSession => false,
                 Wanted::Session(_) => true,
-                Wanted::NewTab | Wanted::Tab(_) => hold.tag < cycle.began,
+                Wanted::NewTab | Wanted::Tab(_) | Wanted::Pane { .. } => hold.tag < cycle.began,
             });
             // The sessions cannot be read: that must not be the end of making them.
             attachment
@@ -3376,6 +3720,23 @@ impl AppWindow {
         (!is_session_on_its_way(attachment)).then(|| (sessions.collect(), shown))
     }
 
+    /// What is typed in the palette and how many panes it lists, or `Some(None)` while it is
+    /// closed. `None` until every pane it will list has been read, and before this window has
+    /// attached to anything. Read-only, for the capture harness.
+    #[must_use]
+    pub fn shown_palette(&self) -> Option<Option<(String, usize)>> {
+        let Phase::Attached(attachment) = &self.phase else {
+            return None;
+        };
+        let Some(palette) = &attachment.palette else {
+            return Some(None);
+        };
+        palette.is_read().then(|| {
+            let rows = palette.listing().rows().count();
+            Some((palette.typed().to_owned(), rows))
+        })
+    }
+
     /// Whether every running pane drawn has the size last asked for it, so that a picture
     /// taken now shows no pane part way through a resize. Read-only, for the capture harness.
     #[must_use]
@@ -3476,7 +3837,27 @@ impl AppWindow {
     /// does - the one invariant that guarantees a keystroke this maps never also reaches
     /// `replace_text_in_range` (`keys.rs`'s own doc comment on the dedup rule GPUI's own
     /// macOS backend already enforces).
+    ///
+    /// The palette is asked before anything else, while it is open and just after. What it has no
+    /// use for is still consumed: macOS would hand the same key to the input method, which could
+    /// give it back as text once the palette has closed.
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase.is_spent(&event.keystroke, event.is_held) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.phase.palette().is_some() {
+            self.on_palette_key(event, cx);
+            return;
+        }
+        if palette::is_opened_by(&event.keystroke) {
+            if !event.is_held {
+                self.minding_composition(|this| this.phase.open_palette());
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         // TASK-1.127, AC#2: a key press shows the cursor whole at once and restarts the
         // fade cycle - every key reaching this handler, the paste gesture included, not
         // only the ones `key_to_bytes` maps to something; `cx.notify()` is what actually
@@ -3539,8 +3920,47 @@ impl AppWindow {
         }
     }
 
+    /// A key while the palette is open. Only one an input method needs is passed on.
+    fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let is_composing = self.ime.marked_range_utf16().is_some();
+        match palette::meaning(&event.keystroke, event.is_held, is_composing) {
+            palette::Key::ForInputMethod => return,
+            palette::Key::EndComposition => self.drop_composition(),
+            palette::Key::Paste => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                self.phase.paste(text.as_deref());
+            }
+            key @ (palette::Key::Text(_)
+            | palette::Key::Backspace
+            | palette::Key::Up
+            | palette::Key::Down
+            | palette::Key::Choose
+            | palette::Key::Close
+            | palette::Key::Clear
+            | palette::Key::Nothing) => {
+                self.minding_composition(|this| this.phase.press_palette_key(key));
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.phase.key_let_go(&event.keystroke.key);
+    }
+
     /// The wheel or a trackpad: what it does, and to which pane, is [`Phase::scroll`]'s.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let is_the_palettes = event.touch_phase != TouchPhase::Started
+            && self
+                .palette_scrolled
+                .is_some_and(|last| now.saturating_duration_since(last) < SCROLL_GAP);
+        self.palette_scrolled = is_the_palettes.then_some(now);
+        if is_the_palettes {
+            cx.stop_propagation();
+            return;
+        }
         let Some(repaint) = self.phase.scroll(event) else {
             return;
         };
@@ -4466,6 +4886,10 @@ impl EntityInputHandler for AppWindow {
         cx: &mut Context<Self>,
     ) {
         let bytes = self.ime.commit(text);
+        if self.phase.type_text_in_palette(text) {
+            cx.notify();
+            return;
+        }
         // TASK-1.127, AC#2: a committed IME composition is a key press too - the same
         // whole-cursor, restarted-cycle treatment `on_key_down`'s own raw key path gets.
         if let Some(state) = self.phase.current_pane()
@@ -4493,14 +4917,17 @@ impl EntityInputHandler for AppWindow {
 
     /// The terminal's own current cursor cell, so the IME's candidate window anchors there
     /// rather than the window's origin - `None` only before the first paint (`terminal_
-    /// element::terminal`'s own doc on `last_bounds`).
+    /// element::terminal`'s own doc on `last_bounds`). The palette's own input while it is open.
     fn bounds_for_range(
         &mut self,
         _range_utf16: Range<usize>,
         _element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.phase.palette().is_some() {
+            return Some(palette::input_bounds(window.viewport_size()));
+        }
         let state = self.phase.current_pane()?;
         let bounds = state.last_bounds.get()?;
         let cursor = state.model.borrow().cursor();
@@ -4563,6 +4990,11 @@ impl Render for AppWindow {
         // Read at every frame, so turning it on stops what moves at once. What is still when it
         // is turned off starts at the next frame anything draws.
         cx.set_reduce_motion((self.reduce_motion)());
+        if std::mem::take(&mut self.composition_dropped) {
+            // Not here: the input method may call back into this window as it is told.
+            cx.spawn(async |_, _| input_method::discard_composition())
+                .detach();
+        }
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
                 .sessions
@@ -4623,6 +5055,7 @@ impl Render for AppWindow {
                     .bg(theme.surface_ground())
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::on_key_down))
+                    .on_key_up(cx.listener(Self::on_key_up))
                     .on_scroll(cx.listener(Self::on_scroll));
                 container
                     .interactivity()
@@ -4664,7 +5097,7 @@ impl Render for AppWindow {
                     } = caption::caption_props(
                         attachment.records.get(&pane_id),
                         pane_focused,
-                        self.home.as_deref(),
+                        attachment.home.as_deref(),
                     );
                     let strip = pane_caption::render(
                         title,
@@ -4797,7 +5230,10 @@ impl Render for AppWindow {
                         id != attachment.session_id
                             && attachment.sessions.iter().any(|session| session.id == id)
                     }
-                    tabs::Spot::Tab(_) | tabs::Spot::NewTab | tabs::Spot::NewSession => true,
+                    tabs::Spot::Tab(_)
+                    | tabs::Spot::NewTab
+                    | tabs::Spot::NewSession
+                    | tabs::Spot::Palette => true,
                 });
                 // Drawn before the tabs are known, so the panes never move.
                 let container = container.child(tabs::render(
@@ -4826,6 +5262,49 @@ impl Render for AppWindow {
                     },
                 ));
                 let container = container.children(held.map(divider::cover));
+                if attachment.palette.is_none() {
+                    self.palette_pointer = Pointer::default();
+                }
+                let container = container.children(attachment.palette.as_ref().map(|palette| {
+                    palette::render(
+                        palette,
+                        self.palette_pointer,
+                        window.viewport_size(),
+                        &theme,
+                        |pane, status| motion.ring(pane, status),
+                        |click| {
+                            cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
+                                this.minding_composition(|this| {
+                                    this.phase.click_in_palette(click, event.click_count());
+                                });
+                                cx.notify();
+                            })
+                        },
+                        |pane| {
+                            cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
+                                this.palette_pointer.apply(pane, *change);
+                                cx.notify();
+                            })
+                        },
+                    )
+                }));
+                let entity = cx.entity();
+                let container = container.children(attachment.palette.is_some().then(|| {
+                    // Wherever the pointer is, and before the palette's own list takes it.
+                    canvas(
+                        |_, _, _| {},
+                        move |_, (), window, _| {
+                            window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    entity.update(cx, |this, _| {
+                                        this.palette_scrolled = Some(this.clock.now());
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                }));
                 let moving = motion.is_moving();
                 self.status_motion
                     .drive(moving, cx, |this| &mut this.status_motion);
@@ -8331,6 +8810,8 @@ mod attachment_tests {
     use crate::size::{self, GridSize};
     use crate::tabs;
 
+    mod palette;
+
     fn pane(raw: u64) -> PaneId {
         PaneId::from_raw(raw)
     }
@@ -8411,7 +8892,7 @@ mod attachment_tests {
             ended_name: None,
             sessions: vec![session_record(1, 1)],
             shown_is_listed: true,
-            session_clicked: false,
+            click_spent: false,
             new_session: None,
             asked_session: None,
             tabs: Vec::new(),
@@ -8420,6 +8901,11 @@ mod attachment_tests {
             pane_list_queue: VecDeque::new(),
             asked_tab: None,
             hold: None,
+            palette: None,
+            spent_key: None,
+            key_down: None,
+            recent: Vec::new(),
+            home: None,
             detaching: HashSet::new(),
             content: Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -8514,9 +9000,11 @@ mod attachment_tests {
                 ClientEvent::Page { stream, result } => {
                     phase.handle_page(stream, result);
                 }
+                ClientEvent::Detached { stream, result, .. } => {
+                    phase.handle_detached(stream, result.is_ok());
+                }
                 ClientEvent::Update { .. }
                 | ClientEvent::Ended { .. }
-                | ClientEvent::Detached { .. }
                 | ClientEvent::Tree(_)
                 | ClientEvent::Disconnected => panic!("expected an answer, not {event:?}"),
             }

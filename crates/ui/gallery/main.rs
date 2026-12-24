@@ -25,7 +25,7 @@ use gpui::{
 };
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::status::{Motion, Status};
-use steg_ui::atoms::{button, icon_button};
+use steg_ui::atoms::{button, group_label, icon, icon_button};
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
@@ -35,8 +35,10 @@ use steg_ui::foundations::{
     STATUS_RING_DESCRIPTION, TAB_WIDTH, TAB_WIDTH_DESCRIPTION, TERMINAL_DESCRIPTION,
     TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL,
 };
-use steg_ui::molecules::{pane_caption, session_chip, split_handle, tab};
-use steg_ui::organisms::bar;
+use steg_ui::molecules::{
+    empty_result, palette_input, palette_row, pane_caption, session_chip, split_handle, tab,
+};
+use steg_ui::organisms::{bar, palette};
 
 /// Read the gallery's initial appearance from `STEG_GALLERY_THEME` ("light" or "dark",
 /// any case). Anything else, including unset, is light - `just capture-gallery` sets
@@ -882,6 +884,106 @@ fn session_chip_gallery(
     div().flex().gap(px(24.0)).children(drawn)
 }
 
+/// The palette's three icons, its row in each state, and its input at rest and typed into. "Empty
+/// result" and the whole box are in [`palette_gallery`].
+fn palette_parts_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
+    let icons = [
+        ("palette", IconKind::Command),
+        ("search", IconKind::Search),
+        ("pane", IconKind::Pane),
+    ];
+    let icons = icons.map(|(label, kind)| {
+        labeled(
+            label,
+            icon::render(kind, px(16.0), theme.text_secondary()),
+            muted,
+        )
+    });
+    let rows = [
+        ("at rest", palette_row::State::AtRest),
+        ("selected", palette_row::State::Selected),
+        ("pressed", palette_row::State::Pressed),
+    ];
+    let rows = rows.map(|(label, state)| {
+        let row = gallery_palette_row(label, None, label, state, theme);
+        div().w(px(300.0)).child(row)
+    });
+    let inputs = ["", "tests"].map(|typed| {
+        let input = palette_input::render(typed, "Go to a session, tab or pane", theme);
+        div().w(px(300.0)).child(input)
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .children(icons)
+        .children(rows)
+        .children(inputs)
+}
+
+fn gallery_palette_row(
+    id: &'static str,
+    status: Option<Status>,
+    title: &'static str,
+    state: palette_row::State,
+    theme: &Theme,
+) -> impl IntoElement + use<> {
+    let words = palette_row::Words {
+        title: title.into(),
+        sub: "steg \u{b7} tests".into(),
+        right: "~/src/steg".into(),
+    };
+    let status = status.map(|status| (status, Motion::STILL));
+    palette_row::render(id, status, words, state, theme, |_, _, _| {})
+}
+
+/// `project/Organisms.dc.html`, "Command palette", over its scrim: with rows, and with nothing
+/// that matches.
+fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
+    let input = |typed| palette_input::render(typed, "Go to a session, tab or pane", theme);
+    let failed = Some(Status::Error { progress: 100.0 });
+    let rows = vec![
+        group_label::render("Needs you", theme).into_any_element(),
+        gallery_palette_row(
+            "gallery-palette-failed",
+            failed,
+            "deploy",
+            palette_row::State::Selected,
+            theme,
+        )
+        .into_any_element(),
+        group_label::render("Recent", theme).into_any_element(),
+        gallery_palette_row(
+            "gallery-palette-recent",
+            None,
+            "zsh",
+            palette_row::State::AtRest,
+            theme,
+        )
+        .into_any_element(),
+    ];
+    let nothing =
+        vec![empty_result::render("Nothing matches \"zz\"", None, theme).into_any_element()];
+    let window = size(px(560.0), px(420.0));
+    let drawn = [("", rows), ("zz", nothing)].map(|(typed, list)| {
+        let drawn = palette::render(
+            input(typed),
+            list,
+            &gpui::ScrollHandle::new(),
+            "\u{21b5} go to",
+            window,
+            theme,
+            |_, _, _| {},
+        );
+        div()
+            .relative()
+            .w(window.width)
+            .h(window.height)
+            .child(drawn)
+    });
+    div().flex().gap(px(12.0)).children(drawn)
+}
+
 struct Gallery {
     theme: Theme,
     focus_handle: FocusHandle,
@@ -1098,6 +1200,12 @@ impl Render for Gallery {
                 split_handle_gallery(theme, muted),
             ))
             .child(section("Bar", muted, bar))
+            .child(section(
+                "Palette row and input",
+                muted,
+                palette_parts_gallery(theme, muted),
+            ))
+            .child(section("Command palette", muted, palette_gallery(theme)))
     }
 }
 

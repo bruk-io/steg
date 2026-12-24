@@ -94,6 +94,8 @@ pub(super) fn record_for(
         status: pane.status(now),
         size: pane_size(tree, tab_id, pane.id()),
         name: pane.name().to_string(),
+        // Needs the live panes, which this is not given: `Runtime` fills it in.
+        blocks_close: None,
     }
 }
 

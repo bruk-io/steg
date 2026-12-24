@@ -322,6 +322,7 @@ impl Runtime {
             "pane.close" | "tab.close" | "session.close" => {
                 self.close_and_dispatch(description, context, &resolved)
             }
+            "pane.list" | "pane.show" => self.read_panes(description, context, &resolved),
             "pane.resize" => self.resize_and_dispatch(description, context, &resolved),
             "pane.move" => self.move_and_dispatch(description, context, &resolved),
             "pane.send" => self.send_and_dispatch(description, context, &resolved),

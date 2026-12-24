@@ -233,6 +233,7 @@ mod tests {
             status: Some(steg_sdk::Status::Running),
             size: None,
             name: "quiet-otter".to_string(),
+            blocks_close: None,
         }
     }
 

@@ -1215,6 +1215,7 @@ mod tests {
                         // Stripped below - this fixture's whole point. Any non-empty
                         // placeholder here just makes the removal below visible in a diff.
                         name: "will-be-removed".to_owned(),
+                        blocks_close: None,
                     }],
                 }],
             }],

@@ -54,6 +54,12 @@ pub(super) fn pane_fields() -> Vec<Field> {
             ValueKind::Text,
             "Its name: the label if it has one, the generated name otherwise",
         ),
+        field(
+            "blocks_close",
+            ValueKind::Boolean,
+            "Whether closing it without `force` would be refused, because something is \
+             running in it. Absent when the server does not say",
+        ),
     ]
 }
 

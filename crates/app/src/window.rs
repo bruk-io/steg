@@ -1269,8 +1269,8 @@ impl Phase {
             palette::Key::Backspace => palette.backspace(),
             palette::Key::Up => palette.step(false),
             palette::Key::Down => palette.step(true),
-            palette::Key::Clear => palette.clear(),
-            palette::Key::Actions => palette.list_actions(),
+            palette::Key::Clear => palette.list(palette::Mode::GoTo),
+            palette::Key::Actions => palette.list(palette::Mode::Actions),
             palette::Key::Close => self.close_palette(),
             palette::Key::Choose => {
                 let choice = palette.chosen()?;
@@ -1288,8 +1288,8 @@ impl Phase {
         None
     }
 
-    /// Closes the palette and goes to the pane chosen in it, does as was answered, or returns the
-    /// action chosen. What is no longer listed does nothing.
+    /// Lists what the mode chosen does, or closes the palette and goes to the pane chosen in it,
+    /// does as was answered, or returns the action chosen. What is no longer listed does nothing.
     fn choose(&mut self, choice: palette::Choice) -> Option<Action> {
         if !self.palette()?.lists(choice) {
             return None;
@@ -1322,6 +1322,10 @@ impl Phase {
             palette::Choice::Action(action) => {
                 self.close_palette();
                 Some(action)
+            }
+            palette::Choice::Mode(mode) => {
+                self.palette_mut()?.list(mode);
+                None
             }
         }
     }

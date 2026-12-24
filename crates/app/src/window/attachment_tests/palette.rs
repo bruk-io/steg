@@ -1063,6 +1063,35 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     shown.assert_nothing_reached_a_pane();
 }
 
+/// Return held, and the rest of a double click, choose nothing in the list a row leads to.
+#[gpui::test]
+fn each_row_of_the_help_puts_the_palette_in_that_mode(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.press("cmd-p", false);
+    for (downs, typed) in [(0, ""), (1, ">"), (2, "?")] {
+        shown.press("cmd-p", false);
+        shown.press("?", false);
+        for _ in 0..downs {
+            shown.press("down", false);
+        }
+        shown.press("enter", false);
+        shown.press("enter", true);
+        assert_eq!(shown.typed().as_deref(), Some(typed));
+    }
+    let width = shown.cx.update(|window, _| window.viewport_size().width);
+    for (y, typed) in [(190.0, ""), (232.0, ">"), (274.0, "?")] {
+        shown.press("cmd-p", false);
+        shown.press("?", false);
+        for click_count in [1, 2] {
+            shown.click(width.as_f32() / 2.0, y, click_count);
+            assert_eq!(shown.typed().as_deref(), Some(typed));
+        }
+    }
+    shown.assert_nothing_reached_a_pane();
+    shown.press("escape", false);
+    shown.assert_the_next_key_reaches_the_pane();
+}
+
 /// The second click of a double click lands on the pane behind the row.
 #[gpui::test]
 fn an_action_clicked_is_done_once(cx: &mut TestAppContext) {

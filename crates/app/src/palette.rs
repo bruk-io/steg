@@ -4,7 +4,7 @@
 //! The design: `Organisms.dc.html` ("Command palette"), `Tokens.dc.html` ("Rules: palette") and
 //! `App.dc.html` (`{{pal.on}}`, and `onKey` for the arrows, which stop at the ends). It says a row
 //! is found by its title, session, tab or folder. The first character typed chooses what is listed:
-//! ">" the actions, and anything else the panes.
+//! ">" the actions, "?" these three modes themselves, and anything else the panes.
 //!
 //! The list of panes is what the server said since the palette was opened, and does not follow later
 //! changes. `window.rs` sends the calls [`Palette::next_question`] asks for, and is where
@@ -43,6 +43,48 @@ pub(crate) const KEYS: &str = "\u{2318}P";
 
 /// What is typed first to list the actions.
 const ACTIONS: char = '>';
+
+/// What is typed first to list the modes.
+const HELP: char = '?';
+
+/// What the palette can list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    GoTo,
+    Actions,
+    Help,
+}
+
+/// One mode in the list of them.
+struct ModeRow {
+    mode: Mode,
+    title: &'static str,
+    keys: Option<&'static str>,
+    hint: &'static str,
+}
+
+/// `States.dc.html`, card 06, and `App.dc.html` (`q.charAt(0) === '?'`), which alone has a key
+/// beside the first.
+const MODES: [ModeRow; 3] = [
+    ModeRow {
+        mode: Mode::GoTo,
+        title: PLACEHOLDER,
+        keys: Some(KEYS),
+        hint: "type nothing first",
+    },
+    ModeRow {
+        mode: Mode::Actions,
+        title: "Run an action",
+        keys: Some("\u{21e7}\u{2318}P"),
+        hint: "type > first",
+    },
+    ModeRow {
+        mode: Mode::Help,
+        title: "This list",
+        keys: None,
+        hint: "type ? first",
+    },
+];
 
 /// What `keystroke` means to the palette if it is one that opens it, and starts an open one
 /// afresh. Neither is in `actions.rs`: they act on nothing behind the palette.
@@ -186,6 +228,8 @@ pub(crate) enum Choice {
     Pane(PaneId),
     /// Do it.
     Action(Action),
+    /// List what it does.
+    Mode(Mode),
     /// Answer what is asked.
     Answer(Answer),
 }
@@ -216,6 +260,8 @@ struct Asking {
 enum Listed {
     Panes(Listing),
     Actions(Vec<ActionRow>),
+    /// The modes, which nothing typed narrows either.
+    Modes,
     /// The answers to a question, which nothing typed narrows.
     Answers([Answer; 2]),
 }
@@ -233,6 +279,7 @@ impl Listed {
         match self {
             Self::Panes(listing) => listing.rows().map(|row| Choice::Pane(row.pane)).collect(),
             Self::Actions(rows) => rows.iter().map(|row| Choice::Action(row.action)).collect(),
+            Self::Modes => MODES.iter().map(|row| Choice::Mode(row.mode)).collect(),
             Self::Answers(answers) => answers.map(Choice::Answer).to_vec(),
         }
     }
@@ -246,7 +293,7 @@ impl Listed {
                 let needs_you = listing.needs_you.len();
                 place + 1 + usize::from(needs_you > 0 && place >= needs_you)
             }
-            Self::Actions(_) | Self::Answers(_) => place,
+            Self::Actions(_) | Self::Modes | Self::Answers(_) => place,
         }
     }
 }
@@ -467,6 +514,14 @@ impl Palette {
             .then(|| (self.typed.clone(), self.row_count()))
     }
 
+    fn mode(&self) -> Mode {
+        match self.typed.chars().next() {
+            Some(ACTIONS) => Mode::Actions,
+            Some(HELP) => Mode::Help,
+            _ => Mode::GoTo,
+        }
+    }
+
     /// What was typed after the ">", if the actions are listed.
     fn typed_for_actions(&self) -> Option<&str> {
         self.typed.strip_prefix(ACTIONS)
@@ -510,7 +565,16 @@ impl Palette {
     /// is not named when it has no action to run (`Organisms.dc.html`, "nothing matches").
     fn footer(&self, listed: &Listed) -> Vec<String> {
         match listed {
-            Listed::Panes(_) => vec!["\u{21b5} go to".to_owned(), format!("{ACTIONS} actions")],
+            Listed::Panes(_) => vec![
+                "\u{21b5} go to".to_owned(),
+                format!("{ACTIONS} actions"),
+                format!("{HELP} help"),
+            ],
+            Listed::Modes => vec![
+                format!("{} modes", MODES.len()),
+                "\u{21b5} switch to it".to_owned(),
+                "\u{232b} to go to".to_owned(),
+            ],
             Listed::Actions(rows) => {
                 let noun = if rows.len() == 1 { "action" } else { "actions" };
                 let run = (!rows.is_empty()).then(|| "\u{21b5} run".to_owned());
@@ -541,8 +605,10 @@ impl Palette {
         if self.asking.is_some() {
             return Listed::Answers([Answer::Keep, Answer::CloseAnyway]);
         }
-        if self.typed_for_actions().is_none() {
-            return Listed::Panes(self.listing());
+        match self.mode() {
+            Mode::GoTo => return Listed::Panes(self.listing()),
+            Mode::Help => return Listed::Modes,
+            Mode::Actions => {}
         }
         let wanted = self.wanted();
         let rows = TABLE.iter().filter_map(|entry| {
@@ -674,7 +740,7 @@ impl Palette {
     /// and what was asked about stays.
     pub(crate) fn backspace(&mut self) {
         if self.asking.is_some() {
-            self.list_actions();
+            self.list(Mode::Actions);
             return;
         }
         let mut typed = std::mem::take(&mut self.typed);
@@ -682,13 +748,13 @@ impl Palette {
         self.retype(typed);
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.retype(String::new());
-    }
-
-    /// Lists the actions, all of them.
-    pub(crate) fn list_actions(&mut self) {
-        self.retype(ACTIONS.to_string());
+    /// Lists all there is in `mode`, as if only what is typed first for it had been.
+    pub(crate) fn list(&mut self, mode: Mode) {
+        self.retype(match mode {
+            Mode::GoTo => String::new(),
+            Mode::Actions => ACTIONS.to_string(),
+            Mode::Help => HELP.to_string(),
+        });
     }
 
     fn retype(&mut self, typed: String) {
@@ -745,6 +811,7 @@ where
         let (row, around) = match choice {
             Choice::Pane(_) => ("palette-row", "palette-pointer"),
             Choice::Action(_) => ("palette-action", "palette-action-pointer"),
+            Choice::Mode(_) => ("palette-mode", "palette-mode-pointer"),
             Choice::Answer(_) => ("palette-answer", "palette-answer-pointer"),
         };
         watched(
@@ -780,9 +847,17 @@ where
         Listed::Actions(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
             let kind = palette_row::Kind::Action {
                 keys: row.keys.clone().map(Into::into),
+                hint: "".into(),
             };
             let choice = Choice::Action(row.action);
             draw(place, row.title.to_owned(), choice, kind)
+        })),
+        Listed::Modes => list.extend((0..).zip(&MODES).map(|(place, row)| {
+            let kind = palette_row::Kind::Action {
+                keys: row.keys.map(Into::into),
+                hint: row.hint.into(),
+            };
+            draw(place, row.title.to_owned(), Choice::Mode(row.mode), kind)
         })),
         Listed::Answers(answers) => list.extend((0..).zip(answers).map(|(place, answer)| {
             let said = palette.asking.as_ref().map(|asking| match answer {
@@ -927,7 +1002,7 @@ pub(crate) mod tests {
     fn chosen(palette: &Palette) -> Option<u64> {
         match palette.chosen()? {
             Choice::Pane(pane) => Some(pane.into_raw()),
-            other @ (Choice::Action(_) | Choice::Answer(_)) => {
+            other @ (Choice::Action(_) | Choice::Mode(_) | Choice::Answer(_)) => {
                 panic!("{other:?} is not a pane")
             }
         }
@@ -977,7 +1052,7 @@ pub(crate) mod tests {
             ("cargo steg", (vec![], vec![])),
             ("zz", (vec![], vec![])),
         ] {
-            palette.clear();
+            palette.list(Mode::GoTo);
             palette.insert(typed);
             assert_eq!(listed(&palette), expected, "{typed}");
         }
@@ -1043,7 +1118,9 @@ pub(crate) mod tests {
     fn titles(palette: &Palette) -> Vec<&'static str> {
         match palette.listed() {
             Listed::Actions(rows) => rows.iter().map(|row| row.title).collect(),
-            Listed::Panes(_) | Listed::Answers(_) => panic!("the actions are not listed"),
+            Listed::Panes(_) | Listed::Modes | Listed::Answers(_) => {
+                panic!("the actions are not listed")
+            }
         }
     }
 
@@ -1063,9 +1140,9 @@ pub(crate) mod tests {
         assert_eq!(palette.chosen(), None);
         palette.backspace();
         assert_eq!(titles(&palette), ["Pane: Split right", "Pane: Split down"]);
-        palette.clear();
+        palette.list(Mode::GoTo);
         read(&mut palette);
-        palette.list_actions();
+        palette.list(Mode::Actions);
         assert_eq!(palette.typed(), ">");
         palette.backspace();
         assert_eq!(palette.typed(), "");
@@ -1079,7 +1156,7 @@ pub(crate) mod tests {
     #[test]
     fn the_arrows_go_through_the_actions_and_typing_selects_the_first_again() {
         let mut palette = opened(&[], 1);
-        palette.list_actions();
+        palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
         for _ in 0..20 {
             palette.step(true);
@@ -1099,7 +1176,7 @@ pub(crate) mod tests {
     fn the_footer_names_what_works() {
         let mut palette = opened(&[], 1);
         let footer = |palette: &Palette| palette.footer(&palette.listed()).join(", ");
-        assert_eq!(footer(&palette), "\u{21b5} go to, > actions");
+        assert_eq!(footer(&palette), "\u{21b5} go to, > actions, ? help");
         palette.insert(">split");
         let back = "\u{232b} on > to go to";
         assert_eq!(footer(&palette), format!("2 actions, \u{21b5} run, {back}"));
@@ -1107,6 +1184,40 @@ pub(crate) mod tests {
         assert_eq!(footer(&palette), format!("1 action, \u{21b5} run, {back}"));
         palette.insert("zz");
         assert_eq!(footer(&palette), format!("0 actions, {back}"));
+        palette.list(Mode::Help);
+        let expected = "3 modes, \u{21b5} switch to it, \u{232b} to go to";
+        assert_eq!(footer(&palette), expected);
+    }
+
+    #[test]
+    fn the_question_mark_first_lists_the_three_modes_and_backspace_the_panes() {
+        let mut palette = opened(&[], 1);
+        palette.insert("?");
+        let rows = MODES.map(|row| (row.title, row.keys.unwrap_or_default(), row.hint));
+        let expected = [
+            (
+                "Go to a session, tab or pane",
+                "\u{2318}P",
+                "type nothing first",
+            ),
+            ("Run an action", "\u{21e7}\u{2318}P", "type > first"),
+            ("This list", "", "type ? first"),
+        ];
+        assert_eq!(rows, expected);
+        for mode in [Mode::GoTo, Mode::Actions, Mode::Help, Mode::Help] {
+            assert_eq!(palette.chosen(), Some(Choice::Mode(mode)));
+            palette.step(true);
+        }
+        palette.insert("zz");
+        assert_eq!(palette.row_count(), 3, "nothing narrows it");
+        palette.list(Mode::Help);
+        read(&mut palette);
+        palette.backspace();
+        assert_eq!(palette.typed(), "");
+        assert_eq!(listed(&palette), (vec![2, 5], vec![3, 4, 1]));
+        // Anywhere else it is only a character.
+        palette.insert("a?");
+        assert_eq!(palette.mode(), Mode::GoTo);
     }
 
     #[test]

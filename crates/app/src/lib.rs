@@ -22,6 +22,7 @@ mod layout;
 mod metrics;
 mod model;
 mod mouse;
+mod pointer;
 mod scrollback;
 mod selection;
 mod size;

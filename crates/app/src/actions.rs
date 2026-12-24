@@ -26,7 +26,7 @@ pub(crate) enum TabAction {
     Next,
 }
 
-/// What a key asks of the current pane.
+/// What a key asks of the current pane, or a button in a caption of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneAction {
     /// Open a pane on this side of it.

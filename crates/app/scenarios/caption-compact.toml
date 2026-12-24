@@ -1,0 +1,60 @@
+# A caption with room for its title and close alone: pane 4 is 106px wide. Its program ends
+# once the window is up, and its close button closes it.
+#
+# Panes this narrow are never told their size, so no step can wait for them to have it: the
+# clicks are confirmed by the number of panes left.
+program = ["sh", "-c", "printf RUNNING; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf RUNNING; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf RUNNING; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "sleep 2; printf ENDED"]
+
+[[step]]
+wait_ms = 2500
+
+[[step]]
+mouse = "move"
+x = 874.0
+y = 55.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "down"
+x = 874.0
+y = 55.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+mouse = "up"
+x = 874.0
+y = 55.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+expect_pane_count = 3
+
+[[step]]
+wait_ms = 200

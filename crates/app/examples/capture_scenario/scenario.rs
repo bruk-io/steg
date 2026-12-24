@@ -41,8 +41,20 @@ pub struct Scenario {
     /// Whether the window is told that Reduce Motion is on - false unless the file says
     /// otherwise, whatever this machine's own setting is.
     pub reduce_motion: bool,
+    /// Whether the window is drawn light or dark - light unless the file says otherwise,
+    /// whatever this machine's own setting is.
+    pub appearance: Appearance,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
+}
+
+/// A scenario's `appearance`: `"light"` or `"dark"`, and no other word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    Light,
+    Dark,
 }
 
 /// What a scenario's first pane runs: its `program`, or a zsh reading its `zshrc`.
@@ -407,6 +419,8 @@ struct RawFile {
     recording: bool,
     #[serde(default)]
     reduce_motion: bool,
+    #[serde(default)]
+    appearance: Appearance,
     #[serde(default)]
     step: Vec<RawStep>,
 }
@@ -966,6 +980,7 @@ impl Scenario {
             stills: raw.stills,
             recording: raw.recording,
             reduce_motion: raw.reduce_motion,
+            appearance: raw.appearance,
             steps,
         }
     }
@@ -976,9 +991,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Confirm, MouseAction, MouseAt, MouseButton, PaneProgram, RawFile, RawSetupCall, RawStep,
-        SCROLL_AT, Step, TabShape, api_call_from_raw, pane_program_from_raw, setup_call_from_raw,
-        step_from_raw,
+        Appearance, Confirm, MouseAction, MouseAt, MouseButton, PaneProgram, RawFile, RawSetupCall,
+        RawStep, SCROLL_AT, Step, TabShape, api_call_from_raw, pane_program_from_raw,
+        setup_call_from_raw, step_from_raw,
     };
 
     fn pane_program(text: &str) -> Result<PaneProgram, &'static str> {
@@ -1239,6 +1254,33 @@ mod tests {
         let refused: RawFile =
             toml::from_str("program = [\"cat\"]\nstills = false\n").expect("a scenario");
         assert!(!refused.stills);
+    }
+
+    fn appearance(text: &str) -> Result<Appearance, toml::de::Error> {
+        toml::from_str(text).map(|raw: RawFile| raw.appearance)
+    }
+
+    #[test]
+    fn a_scenario_may_ask_for_dark() {
+        assert_eq!(appearance("appearance = \"dark\"\n"), Ok(Appearance::Dark));
+    }
+
+    #[test]
+    fn a_scenario_may_ask_for_light() {
+        assert_eq!(
+            appearance("appearance = \"light\"\n"),
+            Ok(Appearance::Light)
+        );
+    }
+
+    #[test]
+    fn a_scenario_that_names_no_appearance_is_light() {
+        assert_eq!(appearance("program = [\"cat\"]\n"), Ok(Appearance::Light));
+    }
+
+    #[test]
+    fn an_unknown_appearance_is_refused() {
+        assert!(appearance("appearance = \"dusk\"\n").is_err());
     }
 
     /// A `[[step]]` naming two of the four variants' own fields at once (`key`, which

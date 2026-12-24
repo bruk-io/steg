@@ -72,8 +72,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, Empty, HeadlessAppContext, prelude::*, px, size};
-use scenario::PaneProgram;
+use gpui::{AnyWindowHandle, Empty, HeadlessAppContext, WindowAppearance, prelude::*, px, size};
+use scenario::{Appearance, PaneProgram};
 use serde_json::{Map, Value, json};
 use steg_app::AppWindow;
 use steg_sdk::{
@@ -302,6 +302,10 @@ fn main() {
                         || true
                     } else {
                         || false
+                    },
+                    match scenario.appearance {
+                        Appearance::Light => |_| WindowAppearance::Light,
+                        Appearance::Dark => |_| WindowAppearance::Dark,
                     },
                 )
             })

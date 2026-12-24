@@ -39,6 +39,7 @@ mod runtime;
 mod signal;
 #[cfg(test)]
 mod test_support;
+mod zsh;
 
 pub use arbiter::{Arbitration, Reason as ArbitrationReason, ServerHandle, attempt};
 pub use config::{

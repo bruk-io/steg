@@ -1,0 +1,44 @@
+# A real zsh with only this `.zshrc`: a typed command shows running, then finished or failed, in
+# the caption, with the `.zshrc`'s own prompt and alias in view beside it. Then one is left
+# running in the first tab while a second is opened, and that tab's ring goes from running to
+# failed. The `cd` keeps the throwaway home's own path, different on every run, out of the
+# caption, but for the moment the second tab's shell takes to start.
+zshrc = """
+PS1='my own prompt> '
+alias greet='echo hello from my alias; sleep 1'
+cd /usr/share
+"""
+
+[[step]]
+wait_ms = 1500
+
+[[step]]
+text = "greet"
+
+[[step]]
+key = "enter"
+
+[[step]]
+wait_ms = 1600
+
+[[step]]
+text = "ls missing"
+
+[[step]]
+key = "enter"
+
+[[step]]
+wait_ms = 600
+
+[[step]]
+text = "greet; false"
+
+[[step]]
+key = "enter"
+
+[[step]]
+key = "cmd-t"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 2000

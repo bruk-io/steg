@@ -1,0 +1,49 @@
+# steg's part of a zsh that steg starts in a pane (crates/server/src/zsh.rs puts it here and
+# points ZDOTDIR at it). It reports when a typed command starts and ends, then hands over to
+# the person's own files. Changing it here does nothing: steg writes it again.
+#
+# All of it runs at top level, never inside a function, so that a plain `typeset` in the
+# person's own .zshenv still makes a global.
+
+# First, before anything can go wrong: zsh looks here for every later file of the person's.
+if (( ${+STEG_ZDOTDIR} )); then
+  ZDOTDIR=$STEG_ZDOTDIR
+  unset STEG_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+
+if [[ -o interactive ]]; then
+  # The person's options hold when these run. `emulate -L zsh` puts them aside, except for
+  # the first line of _steg_precmd, which has to come before it. The marks go to the terminal,
+  # not to standard output, which `exec > file` can move.
+  _steg_preexec() {
+    emulate -L zsh
+    # `exec` replaces this shell, so nothing here could ever report an end.
+    [[ ${3-} == exec[[:space:]]* ]] && return
+    typeset -g _steg_running=1
+    builtin print -n '\e]133;C\a' 2>/dev/null >/dev/tty
+  }
+
+  _steg_precmd() {
+    local code=$?
+    emulate -L zsh
+    [[ -n ${_steg_running-} ]] || return 0
+    unset _steg_running
+    # Stopped, as Ctrl-Z does, is not ended: 128 and macOS's SIGSTOP, SIGTSTP, SIGTTIN or
+    # SIGTTOU. An end with no code puts the pane back to showing nothing.
+    case $code in
+      (145|146|149|150) code= ;;
+      (*) code=";$code" ;;
+    esac
+    builtin print -n "\e]133;D$code\a" 2>/dev/null >/dev/tty
+  }
+
+  preexec_functions+=(_steg_preexec)
+  precmd_functions+=(_steg_precmd)
+fi
+
+# Last, so that nothing of steg's runs after the person's own file.
+if [[ -r ${ZDOTDIR-$HOME}/.zshenv && ! -d ${ZDOTDIR-$HOME}/.zshenv ]]; then
+  builtin source "${ZDOTDIR-$HOME}/.zshenv"
+fi

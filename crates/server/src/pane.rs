@@ -1374,7 +1374,7 @@ fn worker_loop(
             }
             PaneCommand::PtyBytes(bytes) => {
                 terminal.write(&bytes);
-                drain_command_marks(&mut terminal, pane, &events);
+                drain_command_marks(&mut terminal, pane, &events, &mut front);
                 front.output(Instant::now(), &mut terminal, || gate.groups());
                 maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
             }
@@ -1835,8 +1835,14 @@ fn look_in_front(front: &mut Front, gate: &RunGate, pane: PaneId, events: &Sende
 /// *written* bytes. So a resize can never produce a `CommandMark`, and
 /// any mark a preceding `write` produced is already drained by the very
 /// next call here regardless of whether a resize runs in between.
-fn drain_command_marks(terminal: &mut Terminal, pane: PaneId, events: &Sender<PaneEvent>) {
+fn drain_command_marks(
+    terminal: &mut Terminal,
+    pane: PaneId,
+    events: &Sender<PaneEvent>,
+    front: &mut Front,
+) {
     for mark in terminal.take_command_marks() {
+        front.command(mark == CommandMark::OutputStarted);
         let event = match mark {
             CommandMark::OutputStarted => PaneEvent::CommandOutputStarted { pane },
             CommandMark::Ended { exit_code } => PaneEvent::CommandEnded { pane, exit_code },

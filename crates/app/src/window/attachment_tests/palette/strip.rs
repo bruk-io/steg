@@ -1,0 +1,271 @@
+//! The strip that stands in for the title bar: which presses ask macOS to move the window or to
+//! act on a double click, in a window that draws and dispatches for real.
+
+use gpui::MouseMoveEvent;
+
+use super::*;
+use crate::sessions::Measured;
+use crate::tabs::Spot;
+
+const MIDDLE: f32 = 20.0;
+
+/// Where the parts of the bar are, along it.
+struct Bar {
+    name: f32,
+    tab: f32,
+    close: f32,
+    new_tab: f32,
+    chip: f32,
+    new_session: f32,
+    empty: f32,
+    palette: f32,
+}
+
+fn move_to(shown: &mut Shown, x: f32, y: f32, pressed_button: Option<MouseButton>) {
+    shown.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+        position: point(px(x), px(y)),
+        pressed_button,
+        ..MouseMoveEvent::default()
+    }));
+}
+
+fn press(shown: &mut Shown, x: f32, click_count: usize) {
+    shown.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(MIDDLE)),
+        click_count,
+        ..MouseDownEvent::default()
+    }));
+}
+
+/// Presses at `x` and drags to the middle of the window in one movement, off the strip.
+fn drag(shown: &mut Shown, x: f32) {
+    press(shown, x, 1);
+    move_to(shown, 300.0, 300.0, Some(MouseButton::Left));
+}
+
+fn let_go(shown: &mut Shown) {
+    shown.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(px(300.0), px(300.0)),
+        ..MouseUpEvent::default()
+    }));
+}
+
+fn asked(shown: &Shown) -> Vec<TitleBarAction> {
+    shown.asked.take()
+}
+
+/// Both tabs of the first session, the second session's chip, and where they are drawn.
+fn with_two_tabs(cx: &mut TestAppContext) -> (Shown<'_>, Bar) {
+    let (mut phase, server) = window();
+    let first = tab_record(1, side_by_side(), 1);
+    attachment_of(&mut phase).tabs = vec![first, other_tab()];
+    let mut shown = Shown::of((phase, server), cx);
+    let bar = shown.with(|window, gpui_window, _| {
+        let attachment = attachment_of(&mut window.phase);
+        let measured = Measured::of(&attachment.sessions, attachment.session_id, gpui_window);
+        let (_, chip) = measured.chips[0].at(false);
+        let tabs = 88.0 + measured.open_width.as_f32() + 2.0;
+        let new_tab = tabs + 122.0 * 2.0;
+        let chips = new_tab + 30.0 + 2.0 + 6.0;
+        let new_session = chips + chip.as_f32() + 6.0;
+        let width = gpui_window.viewport_size().width.as_f32();
+        Bar {
+            name: 95.0,
+            tab: tabs + 10.0,
+            close: tabs + 105.0,
+            new_tab: new_tab + 15.0,
+            chip: chips + 5.0,
+            new_session: new_session + 15.0,
+            empty: new_session + 60.0,
+            palette: width - 21.0,
+        }
+    });
+    (shown, bar)
+}
+
+#[gpui::test]
+fn empty_bar_and_the_name_move_the_window_and_take_a_double_click(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    // The lights' own room is macOS's only where the lights are.
+    for x in [bar.empty, bar.name, 80.0] {
+        drag(&mut shown, x);
+        move_to(&mut shown, 310.0, 300.0, Some(MouseButton::Left));
+        assert_eq!(asked(&shown), [TitleBarAction::Move], "{x}");
+        // Its mouse up is macOS's, and is never heard.
+        shown.click(x, MIDDLE, 1);
+        shown.click(x, MIDDLE, 2);
+        assert_eq!(asked(&shown), [TitleBarAction::DoubleClick], "{x}");
+        move_to(&mut shown, 300.0, MIDDLE, Some(MouseButton::Left));
+        assert_eq!(asked(&shown), [], "let go of");
+    }
+    shown.assert_nothing_reached_a_pane();
+    shown.assert_the_next_key_reaches_the_pane();
+}
+
+#[gpui::test]
+fn a_press_on_a_control_neither_moves_the_window_nor_zooms_it(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    for x in [bar.tab, bar.new_tab, bar.chip, bar.new_session, bar.palette] {
+        drag(&mut shown, x);
+        move_to(&mut shown, bar.empty, MIDDLE, Some(MouseButton::Left));
+        let_go(&mut shown);
+        press(&mut shown, x, 1);
+        press(&mut shown, x, 2);
+        let_go(&mut shown);
+        // What the first click closed or opened can leave the second on empty bar.
+        press(&mut shown, bar.empty, 2);
+        let_go(&mut shown);
+        assert_eq!(asked(&shown), [], "{x}");
+    }
+}
+
+#[gpui::test]
+fn a_press_on_a_tabs_close_button_neither_moves_nor_zooms(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    // Drawn only once the pointer is on the tab. The press before it was on empty bar.
+    shown.click(bar.empty, MIDDLE, 1);
+    move_to(&mut shown, bar.close, MIDDLE, None);
+    drag(&mut shown, bar.close);
+    assert!(
+        shown.with(|window, _, _| !window.tab_pointer.is_held(Spot::Tab(TabId::from_raw(1)))),
+        "the press was on the button, which keeps it from the tab"
+    );
+    let_go(&mut shown);
+    assert_eq!(asked(&shown), []);
+    move_to(&mut shown, bar.close, MIDDLE, None);
+    press(&mut shown, bar.close, 1);
+    let_go(&mut shown);
+    press(&mut shown, bar.empty, 2);
+    assert_eq!(asked(&shown), []);
+}
+
+/// The tab goes as it does when a key closes it: the next read of the tabs is without it.
+#[gpui::test]
+fn a_tab_closed_while_it_is_pressed_does_not_stop_the_next_drag(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    press(&mut shown, bar.tab, 1);
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).tabs.remove(0);
+        cx.notify();
+    });
+    let is_held =
+        shown.with(|window, _, _| window.tab_pointer.is_held(Spot::Tab(TabId::from_raw(1))));
+    assert!(is_held, "nothing said that the button came up");
+    drag(&mut shown, bar.empty);
+    assert_eq!(asked(&shown), [TitleBarAction::Move]);
+}
+
+#[gpui::test]
+fn a_press_that_closes_the_palette_is_not_one_on_empty_bar(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    shown.press("cmd-p", false);
+    drag(&mut shown, bar.empty);
+    let_go(&mut shown);
+    assert_eq!(shown.typed(), None);
+    press(&mut shown, bar.empty, 2);
+    assert_eq!(asked(&shown), []);
+}
+
+#[gpui::test]
+fn the_other_buttons_do_not_move_the_window(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    shown.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Right,
+        position: point(px(bar.empty), px(MIDDLE)),
+        click_count: 1,
+        ..MouseDownEvent::default()
+    }));
+    move_to(&mut shown, 300.0, 300.0, Some(MouseButton::Right));
+    move_to(&mut shown, 300.0, 300.0, Some(MouseButton::Left));
+    assert_eq!(asked(&shown), []);
+}
+
+fn assert_moves_and_zooms(phase: Phase, cx: &mut TestAppContext) {
+    let (_, server) = window();
+    let mut shown = Shown::of((phase, server), cx);
+    drag(&mut shown, 200.0);
+    shown.click(200.0, MIDDLE, 1);
+    shown.click(200.0, MIDDLE, 2);
+    let both = [TitleBarAction::Move, TitleBarAction::DoubleClick];
+    assert_eq!(asked(&shown), both);
+    // Below the strip there is nothing to move it by.
+    shown.dispatch(PlatformInput::MouseDown(left_press(200.0, 60.0)));
+    move_to(&mut shown, 300.0, 300.0, Some(MouseButton::Left));
+    assert_eq!(asked(&shown), []);
+}
+
+#[gpui::test]
+fn the_window_can_be_moved_while_it_is_connecting(cx: &mut TestAppContext) {
+    assert_moves_and_zooms(Phase::Connecting, cx);
+}
+
+#[gpui::test]
+fn the_window_can_be_moved_once_it_is_disconnected(cx: &mut TestAppContext) {
+    assert_moves_and_zooms(Phase::Disconnected("gone".to_owned()), cx);
+}
+
+/// Whether the bar is drawn from the window's edge: the "+" for a session is then further left,
+/// and empty bar is where it is otherwise.
+fn is_drawn_without_lights(shown: &mut Shown, bar: &Bar) -> bool {
+    drag(shown, bar.new_session);
+    let_go(shown);
+    asked(shown) == [TitleBarAction::Move]
+}
+
+#[gpui::test]
+fn a_full_screen_that_ends_after_the_last_change_of_size_is_drawn_again(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    let resize = |shown: &mut Shown, width: f32| {
+        shown.cx.simulate_resize(gpui::size(px(width), px(700.0)));
+        shown.cx.run_until_parked();
+    };
+    let toggle = |shown: &mut Shown| shown.cx.update(|window, _| window.toggle_fullscreen());
+    let wait = |shown: &mut Shown, millis| {
+        shown
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(millis));
+        shown.cx.run_until_parked();
+    };
+    assert!(!is_drawn_without_lights(&mut shown, &bar));
+    toggle(&mut shown);
+    resize(&mut shown, 1200.0);
+    assert!(is_drawn_without_lights(&mut shown, &bar));
+    resize(&mut shown, 1000.0);
+    toggle(&mut shown);
+    wait(&mut shown, 150);
+    let drawn = shown.with(|window, _, _| window.drawn_full_screen);
+    assert!(!drawn, "drawn again with no event to say so");
+    assert!(!is_drawn_without_lights(&mut shown, &bar));
+
+    // At rest nothing is looking any more.
+    for _ in 0..30 {
+        wait(&mut shown, 100);
+    }
+    toggle(&mut shown);
+    wait(&mut shown, 500);
+    let drawn = shown
+        .window
+        .read_with(shown.cx, |window, _| window.drawn_full_screen);
+    assert!(!drawn);
+}
+
+#[gpui::test]
+fn the_palettes_button_keeps_its_margin_in_the_smallest_window(cx: &mut TestAppContext) {
+    let (mut phase, server) = window();
+    let attachment = attachment_of(&mut phase);
+    attachment.sessions = (1..=6).map(|id| session_record(id, id)).collect();
+    let shown = Shown::of((phase, server), cx);
+    for width in [346.0, 400.0, 900.0] {
+        shown.cx.simulate_resize(gpui::size(px(width), px(600.0)));
+        shown.cx.run_until_parked();
+        let button = shown
+            .cx
+            .debug_bounds("palette-button")
+            .expect("it is drawn");
+        assert_eq!(button.right(), px(width - 6.0));
+        assert_eq!(button.size.width, px(30.0));
+    }
+}

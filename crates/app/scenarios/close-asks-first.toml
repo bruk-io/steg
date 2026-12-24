@@ -1,7 +1,7 @@
 # Closing a tab that runs `sleep` asks first (`a-window-to-work-in` task 50, R37): kept, and then
 # closed anyway. Every pane runs a fixed program, so this can be drawn.
 #
-# Tabs are 120px wide and 2px apart from x = 92, after the session's name; a close button is the
+# Tabs are 120px wide and 2px apart from x = 172, after the session's name; a close button is the
 # 22px before the last 4px of its tab. What a question hears starts a fifth of a second after it
 # is drawn.
 program = ["sh", "-c", "printf TAB-1; exec sleep 1000"]
@@ -18,19 +18,19 @@ expect_shown_tab = { tabs = 2, shown = 2 }
 # The tab's close button.
 [[step]]
 mouse = "move"
-x = 320.0
+x = 400.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
 [[step]]
 mouse = "down"
-x = 320.0
+x = 400.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
 [[step]]
 mouse = "up"
-x = 320.0
+x = 400.0
 y = 20.0
 expect_palette = { typed = "Close tab: tests", rows = 2 }
 
@@ -67,7 +67,7 @@ wait_ms = 100
 # And by the button, which is drawn once the pointer moves over its tab; then closed anyway.
 [[step]]
 mouse = "move"
-x = 321.0
+x = 401.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
@@ -76,13 +76,13 @@ wait_ms = 100
 
 [[step]]
 mouse = "down"
-x = 320.0
+x = 400.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
 [[step]]
 mouse = "up"
-x = 320.0
+x = 400.0
 y = 20.0
 expect_palette = { typed = "Close tab: tests", rows = 2 }
 

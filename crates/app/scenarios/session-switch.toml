@@ -13,13 +13,13 @@ expect_shown_session = { sessions = 2, shown = 1 }
 
 [[step]]
 mouse = "down"
-x = 260.0
+x = 340.0
 y = 20.0
 expect_shown_session = { sessions = 2, shown = 1 }
 
 [[step]]
 mouse = "up"
-x = 260.0
+x = 340.0
 y = 20.0
 then_key = "b"
 expect_shown_session = { sessions = 2, shown = 2 }

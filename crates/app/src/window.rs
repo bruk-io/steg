@@ -17,9 +17,10 @@ use futures::StreamExt as _;
 use gpui::{
     App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase,
     EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
-    ScrollEvent, Styled as _, Subscription, Task, TitlebarOptions, TouchPhase, UTF16Selection,
-    Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, ScrollEvent, Styled as _, Subscription, Task, TitlebarOptions, TouchPhase,
+    UTF16Selection, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, prelude::*,
+    px, size,
 };
 use serde_json::{Map, Value};
 use steg_ui::atoms::icon::IconKind;
@@ -50,8 +51,10 @@ use crate::sessions;
 use crate::size::{self, GridSize};
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::status_motion::StatusMotion;
+use crate::strip::{Strip, TitleBarAction};
 use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
+use crate::traffic_lights;
 
 /// Everything this window holds once attached, per pane: the model a background thread
 /// feeds, the metrics and row cache painting needs, and TASK-1.121's own addition - the
@@ -2709,7 +2712,24 @@ pub struct AppWindow {
     status_motion: StatusMotion,
     /// Reads whether Reduce Motion is on: from macOS, or as a scenario says.
     reduce_motion: fn() -> bool,
+    /// What the last presses on the strip at the top have begun.
+    strip: Strip,
+    /// Moves the window, or does what macOS does for a double click on its title bar.
+    act_as_title_bar: ActAsTitleBar,
+    /// Whether the window was in full screen when it was last drawn, and so had no lights.
+    drawn_full_screen: bool,
+    /// Looks for the end of a change to or from full screen. It ends by itself.
+    full_screen_watch: Option<Task<()>>,
+    _bounds_subscription: Subscription,
 }
+
+/// Carries out what the strip at the top asks for.
+type ActAsTitleBar = Rc<dyn Fn(TitleBarAction, &Window)>;
+
+/// How often, and how many times after the window last changed size, it is asked whether it is in
+/// full screen: for two seconds.
+const FULL_SCREEN_CHECK: Duration = Duration::from_millis(100);
+const FULL_SCREEN_CHECKS: usize = 20;
 
 impl AppWindow {
     /// Builds the window: `program` is the pane program a scenario chooses (R4) - empty
@@ -2719,6 +2739,7 @@ impl AppWindow {
     /// new one opened for an example's own sake (R11). `reduce_motion` is asked at every frame
     /// whether to keep still. `read_appearance` says whether the window is light or dark: the
     /// system's own answer, or a scenario's. It is asked here and whenever the system's changes.
+    /// `act_as_title_bar` moves the real window; a scenario and a test have none to move.
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2726,6 +2747,7 @@ impl AppWindow {
         clock: Rc<dyn Clock>,
         reduce_motion: fn() -> bool,
         read_appearance: fn(&Window) -> WindowAppearance,
+        act_as_title_bar: ActAsTitleBar,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -2771,7 +2793,71 @@ impl AppWindow {
             status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
             reduce_motion,
+            strip: Strip::default(),
+            act_as_title_bar,
+            drawn_full_screen: false,
+            full_screen_watch: None,
+            _bounds_subscription: cx.observe_window_bounds(window, Self::watch_full_screen),
         }
+    }
+
+    /// Draws the window again if it enters or leaves full screen after its last change of size:
+    /// GPUI draws at each of those, but tells nobody when the change has ended.
+    fn watch_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.full_screen_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..FULL_SCREEN_CHECKS {
+                cx.background_executor().timer(FULL_SCREEN_CHECK).await;
+                let checked = this.update_in(cx, |this, window, cx| {
+                    if window.is_fullscreen() != this.drawn_full_screen {
+                        cx.notify();
+                    }
+                });
+                if checked.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn press_on_strip(&mut self, event: &MouseDownEvent, window: &mut Window) {
+        if event.button == MouseButton::Left
+            && let Some(action) = self.strip.press_on_bar(event.click_count)
+        {
+            (self.act_as_title_bar)(action, window);
+        }
+    }
+
+    /// Hears every press, movement and release in the window before anything can stop it. It has
+    /// to be the first thing drawn.
+    fn hear_for_strip(cx: &Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let (pressed, moved, released) = (entity.clone(), entity.clone(), entity);
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        pressed.update(cx, |this, _| this.strip.press());
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let is_left_down = event.pressed_button == Some(MouseButton::Left);
+                        moved.update(cx, |this, _| {
+                            if let Some(action) = this.strip.movement(is_left_down) {
+                                (this.act_as_title_bar)(action, window);
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        released.update(cx, |this, _| this.strip.release());
+                    }
+                });
+            },
+        )
+        .absolute()
     }
 
     /// Joins the startup thread (it has already sent its one result, or the channel was
@@ -5635,10 +5721,16 @@ impl Render for AppWindow {
             Phase::Connecting | Phase::Disconnected(_) => None,
         };
         let theme = sessions::theme(self.appearance, open.map(|session| session.colour));
+        self.drawn_full_screen = window.is_fullscreen();
+        let left = tabs::left_edge(self.drawn_full_screen);
+        let strip = tabs::strip(cx.listener(|this: &mut Self, event, window, _| {
+            this.press_on_strip(event, window);
+        }));
+        let hearing = Self::hear_for_strip(cx);
         match &self.phase {
-            Phase::Connecting => placeholder(&theme, "connecting…"),
+            Phase::Connecting => placeholder(&theme, "connecting…", hearing).child(strip),
             Phase::Disconnected(message) => {
-                placeholder(&theme, &format!("disconnected: {message}"))
+                placeholder(&theme, &format!("disconnected: {message}"), hearing).child(strip)
             }
             // R2/R3/R4 (this intent's own spec): one terminal element per attached pane,
             // at the rectangle `layout::pane_rectangles` computes for it, in `Layout::
@@ -5688,7 +5780,8 @@ impl Render for AppWindow {
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_key_up(cx.listener(Self::on_key_up))
-                    .on_scroll(cx.listener(Self::on_scroll));
+                    .on_scroll(cx.listener(Self::on_scroll))
+                    .child(hearing);
                 container
                     .interactivity()
                     .on_any_mouse_down(cx.listener(Self::on_mouse_down));
@@ -5925,12 +6018,14 @@ impl Render for AppWindow {
                 });
                 // Drawn before the tabs are known, so the panes never move.
                 let container = container.child(tabs::render(
+                    strip,
                     &attachment.tabs,
                     is_open.then_some(attachment.tab_id),
                     &sessions::Measured::of(&attachment.sessions, attachment.session_id, window),
                     &attachment.records,
                     self.tab_pointer,
                     window.viewport_size().width,
+                    left,
                     &self.tab_focus,
                     &theme,
                     |pane, status| motion.ring(pane, status),
@@ -5944,6 +6039,9 @@ impl Render for AppWindow {
                     },
                     |spot| {
                         cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
+                            if *change == PointerChange::Held(true) {
+                                this.strip.press_on_control();
+                            }
                             this.tab_pointer.apply(spot, *change);
                             cx.notify();
                         })
@@ -6027,8 +6125,9 @@ impl Render for AppWindow {
     }
 }
 
-fn placeholder(theme: &Theme, message: &str) -> gpui::Div {
+fn placeholder(theme: &Theme, message: &str, hearing: impl IntoElement) -> gpui::Div {
     div()
+        .child(hearing)
         .size_full()
         .flex()
         .items_center()
@@ -6058,8 +6157,10 @@ pub fn run() {
                 window_min_size: Some(divider::smallest_window()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("steg".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: Some(traffic_lights::first_position()),
                 }),
+                app_owns_titlebar_drag: true,
                 ..Default::default()
             },
             |window, cx| {
@@ -6071,6 +6172,10 @@ pub fn run() {
                         Rc::new(SystemClock),
                         reduce_motion_enabled,
                         |window| window.appearance(),
+                        Rc::new(|action, window| match action {
+                            TitleBarAction::Move => window.start_window_move(),
+                            TitleBarAction::DoubleClick => window.titlebar_double_click(),
+                        }),
                     )
                 });
                 window.on_window_should_close(cx, {
@@ -6083,10 +6188,19 @@ pub fn run() {
                 view
             },
         );
-        if let Err(error) = result {
-            eprintln!("steg-app: failed to open window: {error}");
-            cx.quit();
-            return;
+        let window = match result {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("steg-app: failed to open window: {error}");
+                cx.quit();
+                return;
+            }
+        };
+        if let Some(position) = traffic_lights::measured_position() {
+            // Only a window already closed again cannot be updated.
+            let _ = window.update(cx, |_, window, _| {
+                window.set_traffic_light_position(position)
+            });
         }
         cx.activate(true);
     });
@@ -9490,7 +9604,7 @@ mod reconciliation_cycle_tests {
 /// server on the other end of a socket pair and no window.
 #[cfg(test)]
 mod attachment_tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;

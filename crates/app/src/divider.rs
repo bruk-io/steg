@@ -19,6 +19,7 @@ use steg_ui::molecules::split_handle;
 use crate::client::CallTag;
 use crate::pointer::{Pointer, PointerChange};
 use crate::size::GridSize;
+use crate::tabs;
 
 /// The smallest a pane may be drawn (`Organisms.dc.html`, "Pane layout", "smallest pane").
 const SMALLEST_PANE: Size<Pixels> = size(px(200.0), px(110.0));
@@ -27,11 +28,12 @@ const SMALLEST_PANE: Size<Pixels> = size(px(200.0), px(110.0));
 /// has it: once is enough, unless another client moves the border or gives the tab another size.
 const MAX_TRIES: u8 = 3;
 
-/// The smallest window: one pane at its smallest, the gap round it and the bar.
+/// The smallest window: one pane at its smallest, the gap round it and the bar, and no narrower
+/// than the bar can be.
 pub(crate) fn smallest_window() -> Size<Pixels> {
     let gap = PANE_GAP.resting;
     size(
-        SMALLEST_PANE.width + gap * 2.0,
+        (SMALLEST_PANE.width + gap * 2.0).max(tabs::smallest_width()),
         NAV_TOP.height + SMALLEST_PANE.height + gap,
     )
 }

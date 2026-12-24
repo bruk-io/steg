@@ -4,8 +4,9 @@
 //! 2px), `tab.width` (120 usual, 240 at most, 72 at least) and, under "Rules: sessions and
 //! tabs", that a tab is called what the person named it, otherwise the program in its active
 //! pane. `App.dc.html`'s top bar holds the tabs in one track, and leaves no gap between the
-//! bar and the panes beyond the bar's own height (`panePad` `0 6px 6px 6px`). Neither says
-//! how far in the track starts under a native title bar: it takes the panes' own gap.
+//! bar and the panes beyond the bar's own height (`panePad` `0 6px 6px 6px`). macOS's own
+//! buttons are at its left, and [`left_edge`] is where the track starts after them. In full
+//! screen there are none, and the design is silent: the track takes the panes' own gap.
 //!
 //! A new tab is the "+" "at the end of its track along the top" (the same rules), a tab's
 //! height square (`App.dc.html`, `aria-label="New tab"`).
@@ -25,8 +26,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClickEvent, FocusHandle, IntoElement, Pixels, Size, Window, div, point,
-    prelude::*, px, size,
+    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Size, Window, div,
+    point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -51,21 +52,53 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-/// The width the tabs and the session chips share: the window's, less the track's margins and
+/// Where the track starts after the lights: `App.dc.html`'s top bar (`aria-label="Sessions and
+/// tabs"`) has them 12px wide and 8px apart with 14px on each side, and then the bar's 6px gap.
+const AFTER_THE_LIGHTS: Pixels = px(14.0 + 12.0 * 3.0 + 8.0 * 2.0 + 14.0 + 6.0);
+
+/// Where the track, or the first chip when there is none, starts.
+pub(crate) fn left_edge(is_full_screen: bool) -> Pixels {
+    if is_full_screen {
+        foundations::PANE_GAP.resting
+    } else {
+        AFTER_THE_LIGHTS
+    }
+}
+
+/// The narrowest window whose bar holds the lights, a name and one tab at a tab's least width,
+/// and the three buttons.
+pub(crate) fn smallest_width() -> Pixels {
+    let least = foundations::TAB_WIDTH.min;
+    beside_the_tabs(AFTER_THE_LIGHTS, least) + least
+}
+
+/// What the bar holds beside the tabs and the session chips: what is left of `left`, the track's
 /// insets, the open session's `name` at its start, the new tab button at its end, the new
-/// session button after the chips, and the palette's after that.
-fn bar_room(viewport: Pixels, name: Pixels) -> Pixels {
+/// session button after the chips, the palette's after that, and the margin at the right.
+fn beside_the_tabs(left: Pixels, name: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let button = foundations::NAV_TOP.tab_height + track.gap;
-    let around = foundations::PANE_GAP.resting * 2.0 + track.inset * 2.0;
+    let around = left + track.inset * 2.0 + foundations::PANE_GAP.resting;
     let after_the_chips = (bar::CHIP_GAP + foundations::NAV_TOP.tab_height) * 2.0;
-    viewport - around - (name + track.gap) - button - after_the_chips
+    around + (name + track.gap) + button + after_the_chips
+}
+
+/// The width the tabs and the session chips share.
+fn bar_room(viewport: Pixels, left: Pixels, name: Pixels) -> Pixels {
+    viewport - beside_the_tabs(left, name)
+}
+
+/// How wide the open session's name is drawn: `whole`, or what leaves room for one tab, but no
+/// less than a tab's least width.
+fn name_width(viewport: Pixels, left: Pixels, whole: Pixels) -> Pixels {
+    let least = foundations::TAB_WIDTH.min;
+    whole.min((bar_room(viewport, left, px(0.0)) - least).max(least))
 }
 
 /// The width the session chips have when no session is open, and so no track is drawn.
-fn chips_room(viewport: Pixels) -> Pixels {
+fn chips_room(viewport: Pixels, left: Pixels) -> Pixels {
     let buttons = foundations::NAV_TOP.tab_height * 2.0 + bar::CHIP_GAP;
-    viewport - foundations::PANE_GAP.resting * 2.0 - buttons
+    viewport - left - foundations::PANE_GAP.resting - buttons
 }
 
 /// The width of `count` tabs of width `each`, with the gaps between them.
@@ -82,6 +115,7 @@ fn arrange(room: Pixels, count: usize, sessions: &Measured) -> Arrangement {
         room,
         tabs_width(count, widths.usual),
         tabs_width(count, widths.min),
+        widths.min,
     )
 }
 
@@ -165,21 +199,46 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
     tabs.get((from + step) % tabs.len()).map(|tab| tab.id)
 }
 
-/// Draws the bar over the top of the window, `viewport` wide, with the tab `shown` selected. With
-/// none shown no session is open, and there is no track, only the chips and the buttons after them. A press
-/// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind. `motion`
-/// is asked how each ring drawn moves.
+/// The empty strip over the top of the window. No press on it takes the keyboard, and neither a
+/// press nor a scroll reaches what is behind. `on_press` hears of a press that no control in the
+/// strip stopped.
+pub(crate) fn strip(
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let mut strip = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(foundations::NAV_TOP.height)
+        // Before the tabs see it, or the one pressed would take the keyboard.
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+        .on_scroll(|_, _, cx| cx.stop_propagation());
+    strip
+        .interactivity()
+        .on_any_mouse_down(move |event, window, cx| {
+            on_press(event, window, cx);
+            cx.stop_propagation();
+        });
+    strip
+}
+
+/// Draws the bar in `strip`, in a window `viewport` wide, from `left`, with the tab `shown` selected. With
+/// none shown no session is open, and there is no track, only the chips and the buttons after
+/// them. `motion` is asked how each ring drawn moves.
 #[expect(
     clippy::too_many_arguments,
     reason = "what the bar shows, how it moves, and the two things it reports"
 )]
 pub(crate) fn render<C, P>(
+    strip: gpui::Div,
     tabs: &[TabRecord],
     shown: Option<TabId>,
     sessions: &Measured,
     records: &HashMap<PaneId, PaneRecord>,
     pointer: Pointer<Spot>,
     viewport: Pixels,
+    left: Pixels,
     focus_handle: &FocusHandle,
     theme: &Theme,
     motion: impl Fn(PaneId, Status) -> Motion,
@@ -190,14 +249,12 @@ where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
+    let name_width = name_width(viewport, left, sessions.open_width);
     let arranged = if shown.is_some() {
-        arrange(
-            bar_room(viewport, sessions.open_width),
-            tabs.len(),
-            sessions,
-        )
+        let room = bar_room(viewport, left, name_width);
+        arrange(room, tabs.len(), sessions)
     } else {
-        sessions.arrange(chips_room(viewport), px(0.0), px(0.0))
+        sessions.arrange(chips_room(viewport, left), px(0.0), px(0.0), px(0.0))
     };
     let track = shown.map(|shown| {
         let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
@@ -205,7 +262,7 @@ where
         let drawn = barful(room, tabs.len(), place);
         // Of a full barful even when the last one is not, so the widths hold still.
         let width = tab_width(room, barful(room, tabs.len(), 0).len());
-        let name = bar::open_name(sessions.open_name.clone(), sessions.open_width, theme);
+        let name = bar::open_name(sessions.open_name.clone(), name_width, theme);
         let mut items = vec![name.into_any_element()];
         items.extend(tabs[drawn].iter().map(|record| {
             let id = record.id;
@@ -292,29 +349,23 @@ where
             on_click(Click::Palette),
         ),
     );
-    let mut wrapper = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .w(viewport)
-        .h(foundations::NAV_TOP.height)
+    strip
         .flex()
         .items_center()
         .gap(bar::CHIP_GAP)
-        .px(foundations::PANE_GAP.resting)
+        .pl(left)
+        .pr(foundations::PANE_GAP.resting)
         .text_size(foundations::UI_BODY.size)
-        // Before the tabs see it, or the one pressed would take the keyboard.
-        .capture_any_mouse_down(|_, window, _| window.prevent_default())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         .children(track)
         .children(chips)
         .child(new_session)
-        .child(div().flex_grow(1.0))
-        .child(palette);
-    wrapper
-        .interactivity()
-        .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
-    wrapper
+        .child(
+            div()
+                .flex_none()
+                .ml_auto()
+                .debug_selector(|| "palette-button".into())
+                .child(palette),
+        )
 }
 
 #[cfg(test)]
@@ -325,10 +376,14 @@ mod tests {
     use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
-    use super::{bar_room, barful, chips_room, chosen, pane_area, ring, tab_width, title};
+    use super::{
+        arrange, bar_room, barful, chips_room, chosen, left_edge, name_width, pane_area, ring,
+        smallest_width, tab_width, tabs_width, title,
+    };
     use crate::actions::TabAction;
     use crate::caption::tests::record as pane_record;
     use crate::layout::pane_rectangles;
+    use crate::sessions::tests::{measured, session};
 
     fn record(label: Option<&str>) -> TabRecord {
         TabRecord {
@@ -356,12 +411,72 @@ mod tests {
         assert_eq!(pane_area(size(px(600.0), px(10.0))).size.height, px(0.0));
     }
 
-    /// A window 900px wide less the two gaps, the two insets, a name 50px wide and its space,
+    #[test]
+    fn the_track_starts_after_the_lights_and_at_the_gap_when_there_are_none() {
+        assert_eq!(left_edge(false), px(86.0));
+        assert_eq!(left_edge(true), px(6.0));
+        assert_eq!(smallest_width(), px(346.0));
+    }
+
+    /// Added up from the left edge as the bar is drawn, so not by `bar_room`'s own sum.
+    #[test]
+    fn nothing_in_the_bar_passes_the_windows_right_edge() {
+        let widths = (346..=446).chain([900]);
+        for (width, full_screen, others, tabs, name) in widths.flat_map(|width| {
+            [false, true].into_iter().flat_map(move |full_screen| {
+                [0, 1, 5].into_iter().flat_map(move |others| {
+                    [1, 20].into_iter().flat_map(move |tabs| {
+                        // 34px wide, and 240px.
+                        ["a".to_owned(), "l".repeat(100)]
+                            .map(|name| (width, full_screen, others, tabs, name))
+                    })
+                })
+            })
+        }) {
+            let case = format!("{width}px, {full_screen}, {others} others, {tabs} tabs, {name}");
+            let viewport = px(f32::from(u16::try_from(width).expect("a width")));
+            let left = left_edge(full_screen);
+            let sessions: Vec<_> = (1..=others + 1)
+                .map(|id| session(id, Some(if id == 1 { &name } else { "homelab" })))
+                .collect();
+            let sessions = measured(&sessions, 1);
+            let name = name_width(viewport, left, sessions.open_width);
+            assert!(name >= sessions.open_width.min(px(72.0)), "{case}");
+            let arranged = arrange(bar_room(viewport, left, name), tabs, &sessions);
+            let room = arranged.left_for_tabs;
+            let drawn = barful(room, tabs, 0).len();
+            let track = px(2.0)
+                + name
+                + px(2.0)
+                + tabs_width(drawn, tab_width(room, drawn))
+                + px(2.0 + 30.0 + 2.0);
+            let chips = sessions.chips[arranged.drawn]
+                .iter()
+                .map(|chip| px(6.0) + chip.at(arranged.is_short).1)
+                .fold(px(0.0), |sum, chip| sum + chip);
+            let buttons = px((6.0 + 30.0) * 2.0);
+            let right = left + track + chips + buttons + px(6.0);
+            assert!(right <= viewport + px(0.01), "{case}: {right}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_cut_only_when_it_would_push_a_tab_out() {
+        let lights = left_edge(false);
+        assert_eq!(name_width(px(900.0), lights, px(240.0)), px(240.0));
+        assert_eq!(name_width(px(400.0), lights, px(240.0)), px(126.0));
+        assert_eq!(name_width(px(346.0), lights, px(240.0)), px(72.0));
+        assert_eq!(name_width(px(346.0), lights, px(34.0)), px(34.0));
+        // Narrower than the window can be made.
+        assert_eq!(name_width(px(200.0), lights, px(240.0)), px(72.0));
+    }
+
+    /// A window 900px wide less the lights' room, the right margin, the two insets, a name 50px wide and its space,
     /// the new tab button and its space, and the new session and palette buttons and theirs.
     #[test]
     fn the_name_and_the_three_buttons_take_their_room_from_the_tabs() {
-        assert_eq!(bar_room(px(900.0), px(50.0)), px(728.0));
-        assert_eq!(chips_room(px(900.0)), px(822.0));
+        assert_eq!(bar_room(px(900.0), px(86.0), px(50.0)), px(648.0));
+        assert_eq!(chips_room(px(900.0), px(86.0)), px(742.0));
     }
 
     #[test]

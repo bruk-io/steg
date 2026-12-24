@@ -9,7 +9,8 @@
 //! exactly what `main.rs` and an example need (`.claude/rules/rust.md`: "`lib.rs` and
 //! `mod.rs` hold `mod` and `pub use` lines only"). `AppWindow` itself carries one later,
 //! disclosed exception to "not a wider one" - `window.rs`'s own doc on
-//! `AppWindow::last_applied_seq` says why.
+//! `AppWindow::last_applied_seq` says why. [`TitleBarAction`] is what `AppWindow::new`'s own
+//! argument is told.
 
 mod accessibility;
 mod actions;
@@ -35,8 +36,11 @@ mod sessions;
 mod size;
 mod startup;
 mod status_motion;
+mod strip;
 mod tabs;
 mod terminal_element;
+mod traffic_lights;
 mod window;
 
+pub use strip::TitleBarAction;
 pub use window::{AppWindow, run};

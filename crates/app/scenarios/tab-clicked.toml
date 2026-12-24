@@ -18,7 +18,7 @@ expect_shown_tab = { tabs = 2, shown = 1 }
 
 [[step]]
 mouse = "down"
-x = 274.0
+x = 354.0
 y = 20.0
 confirm = "no-output"
 
@@ -28,7 +28,7 @@ wait_ms = 100
 
 [[step]]
 mouse = "up"
-x = 274.0
+x = 354.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
@@ -41,7 +41,7 @@ wait_ms = 200
 
 [[step]]
 mouse = "down"
-x = 144.0
+x = 224.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 2 }
 
@@ -50,7 +50,7 @@ wait_ms = 100
 
 [[step]]
 mouse = "up"
-x = 144.0
+x = 224.0
 y = 20.0
 expect_shown_tab = { tabs = 2, shown = 1 }
 

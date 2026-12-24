@@ -16,10 +16,12 @@ use crate::palette::{Choice, Click, Key};
 use crate::pointer::Pointer;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
+use crate::strip::{Strip, TitleBarAction};
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 mod closing;
 mod find;
+mod strip;
 
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
 /// (panes 3 and 4).
@@ -553,6 +555,8 @@ struct Shown<'a> {
     window: Entity<AppWindow>,
     server: FakeServer,
     clock: Rc<TestClock>,
+    /// What macOS was asked to do with the window.
+    asked: Rc<RefCell<Vec<TitleBarAction>>>,
     cx: &'a mut VisualTestContext,
 }
 
@@ -564,6 +568,8 @@ impl<'a> Shown<'a> {
     fn of((phase, server): (Phase, FakeServer), cx: &'a mut TestAppContext) -> Self {
         let test_clock = Rc::new(TestClock(Cell::new(Instant::now())));
         let clock = Rc::clone(&test_clock);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let record = Rc::clone(&asked);
         let (window, cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
@@ -590,6 +596,12 @@ impl<'a> Shown<'a> {
                 status_motion: StatusMotion::new(Rc::clone(&clock)),
                 clock,
                 reduce_motion: || true,
+                strip: Strip::default(),
+                act_as_title_bar: Rc::new(move |action, _| record.borrow_mut().push(action)),
+                drawn_full_screen: false,
+                full_screen_watch: None,
+                _bounds_subscription: cx
+                    .observe_window_bounds(window, AppWindow::watch_full_screen),
             }
         });
         cx.update_window_entity(&window, |window, gpui_window, _| {
@@ -600,6 +612,7 @@ impl<'a> Shown<'a> {
             window,
             server,
             clock,
+            asked,
             cx,
         }
     }

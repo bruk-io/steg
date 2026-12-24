@@ -98,8 +98,8 @@ pub enum ClientEvent {
     /// call that decoded this reply) - never ahead of this confirmation, since an update
     /// already in flight when the detach was requested is still legitimate and must still
     /// decode. The *writer's* own stop-writing-to-it half does not wait for this event at
-    /// all: [`Writer::detach`] itself disarms the stream the moment it is called, before
-    /// this reply can possibly arrive - this event is only the reader's own, later half,
+    /// all: the writer disarms the stream as it sends the detach, before this reply can
+    /// possibly arrive - this event is only the reader's own, later half,
     /// plus the signal to deregister the stream on the writer's own connection too
     /// ([`Writer::deregister_stream`]).
     ///
@@ -115,7 +115,7 @@ pub enum ClientEvent {
     /// for this `stream`, and skip the call if it did, since an ended stream stays
     /// disarmed forever regardless of what any later, racing detach reply says). Nothing
     /// queued for `stream` between the request and this `Err` is replayed once re-armed:
-    /// disarming at request time (above) already dropped it silently, and that is the
+    /// disarming as the detach is sent (above) already dropped it silently, and that is the
     /// price of never writing to a stream the server may already have forgotten - a caller
     /// that needs the dropped state restored must redeclare it itself (a size, an input
     /// byte already typed), never assume this crate remembers what it silently discarded.
@@ -401,7 +401,7 @@ enum WriterCommand {
     OpenStream(u32),
     /// The mirror of `OpenStream`: deregisters `stream` on the writer's own connection,
     /// sent once the window has seen, via [`ClientEvent::Detached`], that the detach
-    /// succeeded. `Writer::disarm` (already called at the detach's own request time, above)
+    /// succeeded. The disarm (made by `write_loop` as it sends the detach)
     /// is what actually stops anything being sent to `stream` from this point on; this
     /// command only tidies the connection's own bookkeeping to match - no frame is built or
     /// sent for it either.
@@ -605,11 +605,10 @@ impl Writer {
     /// Sends a `pane.detach` after start-up (`a-window-to-work-in` task 29) - `pane_target`
     /// is this call's own target, `stream` the attachment being detached, `tag` the
     /// caller's own correlator, handed back on the [`ClientEvent::Detached`] that answers
-    /// it. Disarms `stream` *here*, synchronously, before the command is even enqueued -
-    /// this task's own correction on its pull request: the window stops writing to a
-    /// stream the moment it asks for the detach, not once the reply confirms it, since the
-    /// server has already forgotten the stream in between and a queued write for it would
-    /// be this same hazard from the server's own side. The reader's own side of the stream
+    /// it. `write_loop` disarms `stream` when it reaches this command, so whatever was queued
+    /// for the stream before it (a mouse release, typed input) is still written, and nothing
+    /// queued after it is: the server forgets the stream once it takes the detach, before any
+    /// reply could tell the window so. The reader's own side of the stream
     /// still waits for the reply before closing, in `drain`, since an update already in
     /// flight when this was called is still legitimate and must still decode.
     #[cfg_attr(
@@ -617,7 +616,6 @@ impl Writer {
         expect(dead_code, reason = "the task following task 11 is what calls this")
     )]
     pub(crate) fn detach(&mut self, tag: CallTag, stream: u32, pane_target: String) {
-        self.disarm(stream);
         self.try_send(WriterCommand::Detach {
             tag,
             stream,
@@ -638,8 +636,8 @@ impl Writer {
 
     /// Deregisters `stream` on the writer's own connection (`a-window-to-work-in` task 29),
     /// the caller's own second step after seeing a successful [`ClientEvent::Detached`].
-    /// `Writer::disarm`, already called at the detach's own request time
-    /// ([`Writer::detach`]'s own doc), is what actually stops anything being sent to
+    /// The disarm `write_loop` made as it sent the detach
+    /// ([`Writer::detach`]'s own doc) is what actually stops anything being sent to
     /// `stream`; this only tidies the connection's own bookkeeping to match.
     #[cfg_attr(
         not(test),
@@ -762,8 +760,7 @@ struct WriteLoopContext<'a> {
     /// for `DeclareSize` (even though that command's own wire target is the tab's, not the
     /// pane's - `stream` is its only use there). Never checked for `Call` (no stream),
     /// `Attach` (no stream yet) or `Detach` (`a-window-to-work-in` task 29: this one must
-    /// always reach the wire despite the stream it names already being disarmed - `Writer::
-    /// detach`'s own doc has the full reasoning).
+    /// always reach the wire, and is what disarms its own stream).
     ended: &'a Arc<Mutex<HashSet<u32>>>,
 }
 
@@ -784,8 +781,7 @@ fn write_loop(
     while let Ok(command) = commands.recv() {
         // a-window-to-work-in/26's own `Writer::disarm` check, widened by task 29: `None`
         // for `Call` (no stream of its own), `Attach` (its own stream does not exist yet)
-        // and `Detach` (must always reach the wire despite the stream it names already
-        // being disarmed - `Writer::detach`'s own doc) or either of the two stream-
+        // and `Detach` (must always reach the wire; it disarms its own stream below) or either of the two stream-
         // bookkeeping commands (`OpenStream`/`CloseStream`, which build no frame and so
         // have nothing for `disarm` to protect in the first place).
         let stream = match &command {
@@ -929,24 +925,32 @@ fn write_loop(
                 tag,
                 stream,
                 pane_target,
-            } => match connection.detach(Some(&pane_target)) {
-                Ok((id, frame)) => {
-                    context
-                        .pending_requests
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(id, PendingKind::Detach { stream, tag });
-                    Some(frame)
+            } => {
+                // Here rather than in `Writer::detach`, so commands queued before it go out.
+                context
+                    .ended
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(stream);
+                match connection.detach(Some(&pane_target)) {
+                    Ok((id, frame)) => {
+                        context
+                            .pending_requests
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id, PendingKind::Detach { stream, tag });
+                        Some(frame)
+                    }
+                    Err(error) => {
+                        let _ = context.events.unbounded_send(ClientEvent::Detached {
+                            tag,
+                            stream,
+                            result: Err(error),
+                        });
+                        None
+                    }
                 }
-                Err(error) => {
-                    let _ = context.events.unbounded_send(ClientEvent::Detached {
-                        tag,
-                        stream,
-                        result: Err(error),
-                    });
-                    None
-                }
-            },
+            }
             // Pure local bookkeeping (`a-window-to-work-in` task 29) - no frame is ever
             // built or sent for either; both fall straight through to the "nothing to
             // write" skip just below, every time.
@@ -3007,18 +3011,15 @@ mod tests {
     }
 
     /// The earlier half of "nothing is written to a stream... after it is closing"
-    /// (`a-window-to-work-in` task 29's own correction on its pull request): the window
-    /// stops writing the moment it *asks* for the detach, not once the reply confirms it.
-    /// Input and a declared size queued for the same stream, before the detach's own
+    /// (`a-window-to-work-in` task 29): the window stops writing once the detach is sent, not
+    /// once the reply confirms it. Input and a declared size queued for the same stream, before the detach's own
     /// reply ever arrives, must reach neither the wire - only the detach request itself
     /// does.
     ///
-    /// Negative control (posted on the pull request): a scratch edit removing `Writer::
-    /// detach`'s own `self.disarm(stream)` call (so disarm would only ever happen later,
-    /// reactively, once some future reply confirms it - never at request time) makes this
-    /// test fail, with the queued input reaching the wire ahead of any confirmation.
+    /// Negative control (posted on the pull request): removing the disarm from `write_loop`'s
+    /// `Detach` arm makes this test fail, with the queued input reaching the wire.
     #[test]
-    fn a_detach_disarms_at_request_time_so_queued_writes_before_the_reply_never_reach_the_wire() {
+    fn writes_queued_after_a_detach_never_reach_the_wire() {
         let (mut server_side, mut server_connection, _client, mut writer, _events) =
             start_writer_and_client(7);
 
@@ -3060,6 +3061,64 @@ mod tests {
                 "expected a plain timeout, got {err:?}"
             ),
         }
+    }
+
+    /// Runs `write_loop` itself over a queue filled beforehand, so the order is certain: what
+    /// was queued before the detach is written, what was queued after it is not.
+    #[test]
+    fn what_was_queued_before_a_detach_is_written_and_what_came_after_is_not() {
+        let (mut server_side, app_side) = UnixStream::pair().expect("a socket pair");
+        let mut connection = Connection::new(WireRole::Client, steg_sdk::description());
+        connection.open_stream(7);
+        let (commands, queued) = std::sync::mpsc::sync_channel(8);
+        for command in [
+            WriterCommand::Input {
+                stream: 7,
+                bytes: b"before".to_vec(),
+            },
+            WriterCommand::Detach {
+                tag: 1,
+                stream: 7,
+                pane_target: "sess:1.7".to_owned(),
+            },
+            WriterCommand::Input {
+                stream: 7,
+                bytes: b"after".to_vec(),
+            },
+        ] {
+            commands.send(command).expect("room in the queue");
+        }
+        drop(commands);
+        let (events, _events) = futures::channel::mpsc::unbounded();
+        write_loop(
+            app_side,
+            connection,
+            &queued,
+            WriteLoopContext {
+                events: &events,
+                reported: &Arc::new(AtomicBool::new(false)),
+                pending_pages: &pending_pages(),
+                pending_requests: &pending_requests(),
+                ended: &Arc::new(Mutex::new(HashSet::new())),
+            },
+        );
+
+        let mut server = Connection::new(WireRole::Server, steg_sdk::description());
+        server.open_stream(7);
+        let mut bytes = Vec::new();
+        server_side
+            .read_to_end(&mut bytes)
+            .expect("read all that was written");
+        server.receive(&bytes);
+        let mut seen = Vec::new();
+        while let Some(incoming) = server.poll() {
+            seen.push(match incoming {
+                Incoming::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
+                Incoming::Request { request, .. } => request.method,
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(seen, ["before", "pane.detach"]);
     }
 
     /// Review round 2's own finding on this task's pull request: a refused detach must not

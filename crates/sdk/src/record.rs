@@ -86,16 +86,17 @@ pub struct PaneRecord {
     /// Its label, if it has one.
     pub label: Option<String>,
     /// What is in front in it (doc-9 R16): the title a program set while in
-    /// front, or the name of what its shell is running, or else the same as
-    /// [`PaneRecord::program`]. `None` only while it has no program.
+    /// front, or the name of what its shell is running, or else its own program: the login
+    /// shell's name (`"zsh"`), or the command as [`PaneRecord::program`] has it. A server older
+    /// than this says `"shell"` for the first. `None` only while it has no program.
     pub title: Option<String>,
     /// What kind of thing it runs. Every pane is a terminal in M1 (R12).
     pub kind: PaneKind,
     /// The folder it is in now (doc-9 R16), which starts as the one its program
     /// was started in.
     pub cwd: String,
-    /// What runs in it: `"shell"`, or the given command and its
-    /// arguments, space-separated.
+    /// What runs in it: `"shell"` for the login shell, whichever it is, or
+    /// the given command and its arguments, space-separated.
     pub program: String,
     /// Its program's exit code, once it has ended.
     pub exit_code: Option<i32>,

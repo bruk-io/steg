@@ -228,7 +228,10 @@ impl super::Runtime {
                 format!("its directory is gone: {}", program.cwd()),
             ));
         }
-        let before = (dispatch::title_of(pane), pane.cwd().map(str::to_owned));
+        let before = (
+            dispatch::title_of(&state.tree, pane),
+            pane.cwd().map(str::to_owned),
+        );
 
         let tab = state.tree.tab_of_pane(id).ok_or_else(gone)?;
         let handle = state.panes.get(&id).ok_or_else(gone)?;
@@ -252,7 +255,10 @@ impl super::Runtime {
         let Some(pane) = pane_in(&state.tree, id) else {
             return Ok(());
         };
-        let (title, cwd) = (dispatch::title_of(pane), pane.cwd().map(str::to_owned));
+        let (title, cwd) = (
+            dispatch::title_of(&state.tree, pane),
+            pane.cwd().map(str::to_owned),
+        );
         if title != before.0
             && let Some(title) = title
         {

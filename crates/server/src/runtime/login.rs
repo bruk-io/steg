@@ -58,6 +58,12 @@ impl Default for LoginShell {
 }
 
 impl LoginShell {
+    /// What a person calls it: "zsh" for `/bin/zsh`. `None` for a path that names no file.
+    pub(super) fn shell_name(&self) -> Option<String> {
+        let name = std::path::Path::new(&self.argv0).file_name()?;
+        Some(name.to_string_lossy().into_owned())
+    }
+
     /// Resolves the login identity from the password database
     /// (`crate::login_env::resolve_login_identity`, TASK-1.87) - never
     /// from `$SHELL`/`$HOME`/`$USER` in this process's own environment,

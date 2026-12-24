@@ -321,7 +321,8 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
         // An error here is a pane that has closed since, with nobody left to tell.
         PaneEvent::TitleChanged { pane, title } => {
             if state.tree.note_title(pane, title) == Ok(true)
-                && let Some(title) = pane_in(&state.tree, pane).and_then(dispatch::title_of)
+                && let Some(title) = pane_in(&state.tree, pane)
+                    .and_then(|pane| dispatch::title_of(&state.tree, pane))
             {
                 let event = steg_sdk::TreeEvent::PaneTitleChanged { pane, title };
                 emit_pane_event(state, pane, &event);

@@ -20,6 +20,13 @@ use crate::palette::Question;
 /// What a pane's program is called when it is its login shell (`PaneRecord::program`).
 const SHELL: &str = "shell";
 
+/// The titles a login shell has when it is all there is to name: an older server's word, and the
+/// names of the usual shells. The server does not say whether a title is the shell's own, so
+/// with a shell not listed here the question names it.
+const SHELL_TITLES: [&str; 10] = [
+    SHELL, "bash", "csh", "dash", "fish", "ksh", "nu", "sh", "tcsh", "zsh",
+];
+
 /// `PaneRecord::program_status` of a program that has not ended.
 const RUNNING: &str = "running";
 
@@ -346,7 +353,7 @@ fn is_running(record: &PaneRecord) -> Option<bool> {
 /// What the program running in the pane of `record` is called.
 fn name(record: &PaneRecord) -> String {
     let title = one_line(record.title.as_deref().unwrap_or_default());
-    let is_the_shells = record.program == SHELL && title == SHELL;
+    let is_the_shells = record.program == SHELL && SHELL_TITLES.contains(&title.as_str());
     if title.is_empty() || is_the_shells {
         A_PROGRAM.to_owned()
     } else {
@@ -439,7 +446,7 @@ mod tests {
     /// in front is titled by its own program.
     fn shell(id: u64, title: Option<&str>, blocks_close: Option<bool>) -> PaneRecord {
         PaneRecord {
-            title: Some(title.unwrap_or(SHELL).to_owned()),
+            title: Some(title.unwrap_or("zsh").to_owned()),
             program_status: Some(RUNNING.to_owned()),
             blocks_close,
             ..record(id, SHELL)
@@ -491,6 +498,7 @@ mod tests {
             (marked(shell(1, Some("cargo test"), yes)), "cargo test"),
             (shell(1, Some("cargo test"), yes), "cargo test"),
             (command(1, "sleep 100", None, yes), "sleep 100"),
+            (command(1, "zsh", None, yes), "zsh"),
         ];
         for (record, name) in cases {
             let footer = format!("{name} is still running");
@@ -498,7 +506,8 @@ mod tests {
             assert_eq!(said(&closing(Some(1)), &[record]), expected);
         }
         let unnamed = words("A program is still running", "ends a program", true);
-        for title in [None, Some("")] {
+        // The last is what an older server calls every shell.
+        for title in [None, Some(""), Some(SHELL)] {
             let record = shell(1, title, yes);
             assert_eq!(said(&closing(Some(1)), &[record]), unnamed);
         }

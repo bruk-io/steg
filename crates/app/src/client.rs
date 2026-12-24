@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use futures::channel::mpsc::UnboundedSender;
+use rustix::event::{PollFd, PollFlags, poll};
 use serde_json::{Map, Value};
 use steg_sdk::{
     ApiError, Connection, EndReason, Incoming, Page, PaneAttached, Response, RowId, ScreenUpdate,
@@ -273,8 +274,8 @@ impl Client {
         }
     }
 
-    /// Unblocks the reader thread's own `read()` (`shutdown()` on one fd of a socket ends
-    /// a blocking `read()` on another fd of the same socket - standard POSIX behaviour)
+    /// Unblocks the reader thread's own wait (`shutdown()` on one fd of a socket ends a
+    /// `poll` of another fd of the same socket; why not a `read` is [`wait_and_read`]'s doc)
     /// and joins it. Called once, on window close: no thread and no socket outlive the
     /// window (TASK-1.117's plan §1/§3). `join()` itself has no timeout - this is
     /// expected to return promptly once `read()` is unblocked, not bounded by the API;
@@ -1004,7 +1005,7 @@ fn read_loop(
 ) {
     let mut buf = [0_u8; 65536];
     loop {
-        match stream.read(&mut buf) {
+        match wait_and_read(&mut stream, &mut buf) {
             Ok(0) => break,
             Ok(n) => connection.receive(&buf[..n]),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1015,6 +1016,16 @@ fn read_loop(
         }
     }
     let _ = sender.unbounded_send(ClientEvent::Disconnected);
+}
+
+/// Reads what is there, waiting in `poll` until something is. On macOS a `shutdown` that comes
+/// just as another thread begins a blocking `read` of a Unix socket can succeed and leave that
+/// `read` asleep, until the other end closes: [`Client::stop`] would then never return. A
+/// `poll` is not missed, and it returns only when `read` has something to give.
+fn wait_and_read(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<usize> {
+    let mut waiting = [PollFd::new(stream, PollFlags::IN)];
+    poll(&mut waiting, None)?;
+    stream.read(buf)
 }
 
 /// Drains every already-decoded frame before the next `read()` (TASK-1.117's plan §2: a
@@ -1602,6 +1613,22 @@ mod tests {
         // is what keeps this test from hanging if `shutdown()` ever stopped unblocking
         // the reader's own `read()` (the mechanism this proves).
         bounded(move || client.stop());
+    }
+
+    /// Stopped at about the moment the reader begins to read, which is when macOS can lose the
+    /// wake-up ([`wait_and_read`]). Before the reader waited in `poll`, a few in a hundred of
+    /// these never ended.
+    #[test]
+    fn stop_ends_a_reader_that_is_only_just_beginning_to_read() {
+        bounded(|| {
+            for turn in 0..2000 {
+                let (_server_side, mut client, _receiver) = start_client();
+                for _ in 0..turn % 200 * 20 {
+                    std::hint::spin_loop();
+                }
+                client.stop();
+            }
+        });
     }
 
     // --- Writer (TASK-1.121 plan §6: "a real socket, no server, no window") -------------

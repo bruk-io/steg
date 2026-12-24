@@ -516,6 +516,63 @@ impl Phase {
         }
     }
 
+    /// The wheel or a trackpad, for the pane under the pointer, current or not. It never moves
+    /// focus (`a-window-to-work-in` R9). `None` if no pane is there, as in the gap between two,
+    /// and otherwise whether to repaint.
+    fn scroll(&mut self, event: &ScrollEvent) -> Option<bool> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        // In every pane, as a gesture that starts over one can reach another, which may still
+        // hold part of a line from an earlier gesture.
+        if matches!(event.touch_phase, TouchPhase::Started) {
+            for state in attachment.panes.values() {
+                state.scroll_carry.set(0.0);
+            }
+        }
+        let rects = layout::pane_rectangles(&drawn_layout(attachment), attachment.content.get());
+        let hit = mouse::pane_at_point(event.position, &rects)?;
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        let state = panes.get_mut(&hit)?;
+        let (mode, alternate_screen, top_row, oldest_row) = {
+            let model = state.model.borrow();
+            (
+                // A program that has ended cannot be told, whatever mode it left on.
+                model.mouse().filter(|_| state.ended.is_none()),
+                model.alternate_screen(),
+                model.top_row(),
+                model.oldest_row(),
+            )
+        };
+        let repaint = match mouse::decide(
+            Gesture::Wheel,
+            mode,
+            alternate_screen,
+            event.modifiers.shift,
+        ) {
+            Decision::Scroll => {
+                let before = view_top(state);
+                let moved = scroll_the_view(state, writer, event, top_row, oldest_row);
+                follow_view(state, before) || moved
+            }
+            Decision::ArrowKeys => {
+                send_wheel_arrow_keys(state, writer, event);
+                false
+            }
+            Decision::Report => {
+                if let Some(mode) = mode
+                    && let Some(bytes) = wheel_report_bytes(state, event, mode)
+                {
+                    writer.send_input(state.stream, bytes);
+                }
+                false
+            }
+            // Never the answer for a wheel.
+            Decision::Select => false,
+        };
+        Some(repaint)
+    }
+
     /// The pointer moving, or its button coming up when `is_held` is false, while a border is
     /// held. `None` if none is, and otherwise whether to repaint.
     fn drag_divider(&mut self, position: Point<Pixels>, is_held: bool) -> Option<bool> {
@@ -1017,8 +1074,8 @@ fn end_to_say(attachment: &Attachment, state: &AttachedState) -> Option<steg_sdk
 }
 
 /// a-window-to-work-in/26: resolves a stream-borne event's own stream to that pane's
-/// state, through `streams` - the only way `handle_client_event`'s `Update`/`Page` arms
-/// (and `Ended`'s own ordinary half, `resolve_ended_stream` beside this) ever reach a
+/// state, through `streams` - the only way `handle_client_event`'s `Update` arm
+/// (and `Ended`'s own ordinary half, `resolve_ended_stream` beside this) ever reaches a
 /// pane's own state, never "the one entry" directly, once a connection can carry more
 /// than one. Generic over `V`, the same reason `the_one_entry` is: testable with a toy
 /// value type, no window, no real `AttachedState` (`crates/app/CLAUDE.md`).
@@ -1881,26 +1938,9 @@ impl AppWindow {
             // request on every refusal, forever; the next scroll or screen update already
             // re-drives it once something has actually changed.
             ClientEvent::Page { stream, result } => {
-                let Phase::Attached(attachment) = &mut self.phase else {
-                    return false;
-                };
-                if attachment.detaching.contains(&stream) {
-                    return false;
+                if self.phase.handle_page(stream, result) {
+                    cx.notify();
                 }
-                let Some(state) =
-                    resolve_stream(&attachment.streams, &mut attachment.panes, stream)
-                else {
-                    eprintln!("unexpected Page reply for unregistered stream {stream}");
-                    return false;
-                };
-                match result {
-                    Ok(page) => {
-                        apply_page_reply(state, page);
-                        drive_fetch(state, &mut attachment.writer);
-                    }
-                    Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
-                }
-                cx.notify();
                 false
             }
         }
@@ -1946,6 +1986,35 @@ impl Phase {
         {
             attachment.panes.remove(&pane_id);
         }
+    }
+
+    /// The server's answer to a request for a page of history. A pane whose program has ended
+    /// still gets one, though `streams` no longer lists it. True if a pane was waiting for it.
+    fn handle_page(
+        &mut self,
+        stream: u32,
+        result: Result<steg_sdk::Page, steg_sdk::ApiError>,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if attachment.detaching.contains(&stream) {
+            return false;
+        }
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        // The server never uses a stream's number twice on one connection.
+        let Some(state) = panes.values_mut().find(|state| state.stream == stream) else {
+            eprintln!("unexpected Page reply for unregistered stream {stream}");
+            return false;
+        };
+        match result {
+            Ok(page) => {
+                apply_page_reply(state, page);
+                drive_fetch(state, writer);
+            }
+            Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
+        }
+        true
     }
 
     /// The server's answer to a `pane.detach`. A refused one stays listed, so that whatever
@@ -2717,72 +2786,14 @@ impl AppWindow {
         }
     }
 
-    /// The wheel/trackpad gesture (R3/R5/R6) - every one of its four possible answers
-    /// (task.md's own words) through the one decision function, `mouse::decide`, never a
-    /// gate that only sometimes consults it (task.md: "splitting 'report' from 'scroll'
-    /// from 'select' would mean deciding the same inputs twice in two places, which this
-    /// task's own design explicitly avoids"). Thin, as `app.md` asks: every actual
-    /// decision is a plain function, given the event's own fields and a little carried
-    /// state; this method only reads them off `self`/`state` and calls them.
+    /// The wheel or a trackpad: what it does, and to which pane, is [`Phase::scroll`]'s.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((state, writer)) = self.phase.current_pane_and_writer_mut() else {
+        let Some(repaint) = self.phase.scroll(event) else {
             return;
         };
-        let (mode, alternate_screen, top_row, oldest_row) = {
-            let model_ref = state.model.borrow();
-            (
-                model_ref.mouse(),
-                model_ref.alternate_screen(),
-                model_ref.top_row(),
-                model_ref.oldest_row(),
-            )
-        };
-        match mouse::decide(
-            Gesture::Wheel,
-            mode,
-            alternate_screen,
-            event.modifiers.shift,
-        ) {
-            Decision::Scroll => {
-                // Task 08's own case to handle (review nit, unchanged): claims the
-                // gesture the moment it is this one, the same way `on_key_down` stops
-                // propagation once it has actually mapped a keystroke to something.
-                cx.stop_propagation();
-                let before = view_top(state);
-                let moved = scroll_the_view(state, writer, event, top_row, oldest_row);
-                if follow_view(state, before) || moved {
-                    cx.notify();
-                }
-            }
-            Decision::ArrowKeys => {
-                cx.stop_propagation();
-                send_wheel_arrow_keys(state, writer, event);
-            }
-            Decision::Report => {
-                // Claims the gesture the moment this is the decision, the same as the
-                // two arms above - never only once `wheel_report_bytes` happens to
-                // produce something, or a sub-row trackpad tick on a mouse-reporting
-                // pane (nothing moved yet) would be left unclaimed while the identical
-                // tick on the alternate screen (`Decision::ArrowKeys`, above) is not
-                // (review finding: the first version of this match only stopped
-                // propagation inside the `if let`, the one asymmetry between this arm
-                // and its two siblings).
-                cx.stop_propagation();
-                // `mouse::decide` only answers `Report` when `mode` is `Some` (its own
-                // doc on `reports`) - matched rather than `.expect`ed so a future change
-                // to `decide` that broke that invariant would fail soft (no bytes sent)
-                // here instead of panicking.
-                if let Some(mode) = mode
-                    && let Some(bytes) = wheel_report_bytes(state, event, mode)
-                {
-                    writer.send_input(state.stream, bytes);
-                }
-            }
-            Decision::Select => {
-                // `mouse::decide` never returns this for `Gesture::Wheel` (mouse.rs's own
-                // doc) - kept only because `wildcard_enum_match_arm` forbids a `_` arm on
-                // this shared enum.
-            }
+        cx.stop_propagation();
+        if repaint {
+            cx.notify();
         }
     }
 
@@ -3138,20 +3149,9 @@ fn apply_page_reply(state: &mut AttachedState, page: steg_sdk::Page) {
 /// screen update) goes through (round 2's own item 2, answering the second review round's
 /// Important finding: `fetch_decision` used to be driven from `on_scroll` alone, so a
 /// tick the one-at-a-time guard refused was never revisited once the gesture itself
-/// stopped). A no-op once the pane has ended (TASK-1.129) - the same guard `on_scroll`'s
-/// own fetch always had, stated once here instead of at every call site now that this is
-/// called from more than one. The first review round's own verified invariant ("`in_
-/// flight` can't strand a later fetch" - `ClientEvent::Ended` keeps `Scrollback` alive,
-/// but all fetching gates on `ended.is_none()`) still holds with this centralised: a
-/// `Page` reply for a request issued just before `Ended` still lands and is still applied
-/// (`handle_client_event`'s own `Page` arm calls `apply_page` unconditionally), but this
-/// function's own early return means `Writer::request_page` is never even attempted
-/// afterwards - `Writer::disarm`'s own no-op-on-every-later-send behaviour is never
-/// exercised through this path at all, not merely harmless if it were.
+/// stopped). A pane whose program has ended still fetches: the server keeps its history until
+/// the pane is closed.
 fn drive_fetch(state: &mut AttachedState, writer: &mut Writer) {
-    if state.ended.is_some() {
-        return;
-    }
     let (top_row, oldest_row) = {
         let model_ref = state.model.borrow();
         (model_ref.top_row(), model_ref.oldest_row())
@@ -5111,11 +5111,11 @@ mod selection_gesture_tests {
 
     /// What every row holds: two words, and the row's own number, so copied text says which
     /// row it came from.
-    fn line(offset: u64) -> Row {
+    pub(super) fn line(offset: u64) -> Row {
         row(&format!("row {offset} end"))
     }
 
-    fn screen(top: u64, rows: Vec<Row>, mouse: Option<MouseMode>) -> Screen {
+    pub(super) fn screen(top: u64, rows: Vec<Row>, mouse: Option<MouseMode>) -> Screen {
         Screen {
             rows,
             cursor: Cursor {
@@ -5159,7 +5159,7 @@ mod selection_gesture_tests {
         state
     }
 
-    fn reporting(tracking: MouseTracking) -> MouseMode {
+    pub(super) fn reporting(tracking: MouseTracking) -> MouseMode {
         MouseMode {
             tracking,
             format: MouseFormat::Sgr,
@@ -7585,18 +7585,23 @@ mod attachment_tests {
     use std::time::{Duration, Instant};
 
     use futures::channel::mpsc::UnboundedReceiver;
-    use gpui::{Bounds, Keystroke, MouseButton, MouseDownEvent, Subscription, Task, point, px};
+    use gpui::{
+        Bounds, Keystroke, MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, Subscription,
+        Task, TouchPhase, point, px,
+    };
     use serde_json::{Map, Value, json};
     use steg_sdk::{
         ApiError, Colour, Connection, Direction, EndReason, ErrorCode, Incoming, Layout,
-        MouseFormat, MouseMode, MouseTracking, Orientation, PaneId, Ratio, Response, SessionId,
-        SessionRecord, Status, TabId, TabRecord, TreeEvent, WireRole,
+        MouseFormat, MouseMode, MouseTracking, Orientation, Page, PaneId, Ratio, Response, RowId,
+        ScreenUpdate, SessionId, SessionRecord, Status, TabId, TabRecord, TreeEvent, WireRole,
     };
 
     use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
+    use super::selection_gesture_tests::{line, reporting, screen};
     use super::{
-        AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
-        declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
+        AttachedState, Attachment, Phase, Pressed, Reconciliation, apply_update,
+        current_pane_for_display, declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
+        view_top,
     };
     use crate::actions::{PaneAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
@@ -7766,9 +7771,11 @@ mod attachment_tests {
                     let clock: Rc<dyn Clock> = Rc::new(SystemClock);
                     phase.handle_pane_attach_reply(tag, result, &clock);
                 }
+                ClientEvent::Page { stream, result } => {
+                    phase.handle_page(stream, result);
+                }
                 ClientEvent::Update { .. }
                 | ClientEvent::Ended { .. }
-                | ClientEvent::Page { .. }
                 | ClientEvent::Detached { .. }
                 | ClientEvent::Tree(_)
                 | ClientEvent::Disconnected => panic!("expected an answer to a call"),
@@ -9214,5 +9221,137 @@ mod attachment_tests {
         resizes_sent(&mut phase, &mut server);
         server.show(&mut phase, Layout::Pane(pane(1)), 1);
         assert_eq!(phase.drag_divider(point(px(300.0), px(200.0)), true), None);
+    }
+
+    /// Two panes, each showing rows 100 to 104 of its own, with 100 rows of history. Pane 1 is
+    /// current.
+    fn two_panes_with_history(modes: [Option<MouseMode>; 2]) -> (Phase, FakeServer) {
+        let (mut phase, server) = attached(side_by_side(), 1);
+        for (id, mode) in [1, 2].into_iter().zip(modes) {
+            paint(&mut phase, id);
+            let state = attachment_of(&mut phase)
+                .panes
+                .get_mut(&pane(id))
+                .expect("the pane");
+            let screen = screen(100, (100..105).map(line).collect(), mode);
+            apply_update(state, ScreenUpdate::Full { screen, seq: 1 });
+        }
+        (phase, server)
+    }
+
+    const OVER_PANE_1: f32 = 150.0;
+    const OVER_PANE_2: f32 = 450.0;
+
+    fn wheel(x: f32, lines: f32, touch_phase: TouchPhase) -> ScrollEvent {
+        ScrollEvent {
+            position: point(px(x), px(200.0)),
+            delta: ScrollDelta::Lines(point(0.0, lines)),
+            touch_phase,
+            ..ScrollEvent::default()
+        }
+    }
+
+    /// The first row each pane was scrolled back to, or `None` for one at the bottom.
+    fn scrolled_to(phase: &mut Phase) -> [Option<u64>; 2] {
+        let panes = &attachment_of(phase).panes;
+        [1, 2].map(|id| {
+            let row = panes[&pane(id)].scrollback.borrow().anchor_row();
+            row.map(|row| row.offset)
+        })
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pane_under_the_pointer_and_leaves_the_current_one() {
+        let (mut phase, mut server) = two_panes_with_history([None, None]);
+        let repaint = phase.scroll(&wheel(OVER_PANE_2, 3.0, TouchPhase::Moved));
+        assert_eq!(repaint, Some(true));
+        assert_eq!(scrolled_to(&mut phase), [None, Some(97)]);
+        let Sent::Call(method, params) = server.next() else {
+            panic!("expected a request for history");
+        };
+        assert_eq!(method, "pane.page");
+        assert_eq!(params["target"], json!(pane_target(1, 2)));
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"), "no pane was focused");
+    }
+
+    #[test]
+    fn the_wheel_over_the_gap_or_the_window_edge_scrolls_nothing() {
+        let (mut phase, _server) = two_panes_with_history([None, None]);
+        for x in [gap_at(&mut phase), 1.0] {
+            assert_eq!(phase.scroll(&wheel(x, 3.0, TouchPhase::Moved)), None);
+        }
+        assert_eq!(scrolled_to(&mut phase), [None, None]);
+    }
+
+    #[test]
+    fn the_wheel_goes_by_the_mouse_mode_of_the_pane_under_the_pointer() {
+        let mode = Some(reporting(MouseTracking::Normal));
+        let (mut phase, mut server) = two_panes_with_history([None, mode]);
+        phase.scroll(&wheel(OVER_PANE_2, 1.0, TouchPhase::Moved));
+        assert_eq!(scrolled_to(&mut phase), [None, None]);
+        assert!(matches!(server.next(), Sent::Typed { stream: 8, .. }));
+
+        let (mut phase, _server) = two_panes_with_history([mode, None]);
+        phase.scroll(&wheel(OVER_PANE_2, 1.0, TouchPhase::Moved));
+        assert_eq!(scrolled_to(&mut phase), [None, Some(99)]);
+    }
+
+    #[test]
+    fn part_of_a_line_scrolled_over_one_pane_does_not_count_in_another() {
+        let (mut phase, _server) = two_panes_with_history([None, None]);
+        phase.scroll(&wheel(OVER_PANE_1, 0.75, TouchPhase::Started));
+        phase.scroll(&wheel(OVER_PANE_2, 0.75, TouchPhase::Moved));
+        assert_eq!(scrolled_to(&mut phase), [None, None]);
+        // A new gesture, which reaches pane 2 only after it started over pane 1.
+        phase.scroll(&wheel(OVER_PANE_1, 0.5, TouchPhase::Started));
+        phase.scroll(&wheel(OVER_PANE_2, 0.5, TouchPhase::Moved));
+        assert_eq!(scrolled_to(&mut phase), [None, None]);
+        phase.scroll(&wheel(OVER_PANE_2, 0.5, TouchPhase::Moved));
+        assert_eq!(scrolled_to(&mut phase), [None, Some(99)]);
+    }
+
+    fn drawn_top(phase: &mut Phase, id: u64) -> u64 {
+        view_top(&attachment_of(phase).panes[&pane(id)]).offset
+    }
+
+    /// Answers the oldest request for history with every row there is.
+    fn answer_page(phase: &mut Phase, server: &mut FakeServer) {
+        let rows = (0..100).map(|row| {
+            (
+                RowId {
+                    epoch: 0,
+                    offset: row,
+                },
+                line(row),
+            )
+        });
+        let page = Page {
+            rows: rows.collect(),
+        };
+        let page = serde_json::to_value(page).expect("a page serialises");
+        server.answer(phase, "pane.page", Response::Ok(page));
+    }
+
+    /// Its program left mouse reporting on, and can no longer be told of the wheel.
+    #[test]
+    fn a_pane_whose_program_has_ended_scrolls_back_through_its_history() {
+        let mode = Some(reporting(MouseTracking::Normal));
+        let (mut phase, mut server) = two_panes_with_history([None, mode]);
+        phase.handle_ended(8, EndReason::ProgramExited { exit_code: 0 });
+        phase.scroll(&wheel(OVER_PANE_2, 200.0, TouchPhase::Moved));
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.page"));
+        answer_page(&mut phase, &mut server);
+        assert_eq!(drawn_top(&mut phase, 2), 0);
+    }
+
+    #[test]
+    fn history_asked_for_just_before_the_program_ended_still_lands() {
+        let (mut phase, mut server) = two_panes_with_history([None, None]);
+        phase.scroll(&wheel(OVER_PANE_2, 200.0, TouchPhase::Moved));
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.page"));
+        phase.handle_ended(8, EndReason::ProgramExited { exit_code: 0 });
+        answer_page(&mut phase, &mut server);
+        assert_eq!(drawn_top(&mut phase, 2), 0);
     }
 }

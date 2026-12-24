@@ -276,11 +276,9 @@ fn dispatch(drawing: &mut Drawing<'_>, key: &str) {
 /// Dispatches a wheel/trackpad scroll of `lines` whole lines through gpui's own, always-
 /// public `Window::dispatch_event(PlatformInput::Scroll(ScrollEvent { .. }), cx)` - the
 /// same mechanism [`dispatch`] is for a keystroke, never OS-level input injection (R1).
-/// `position` is a point inside the real window's own terminal element (`main.rs`'s own
-/// `open_window` size, `900x600` - the centre, `(450, 300)`, is comfortably inside it, not
-/// over any titlebar or edge gpui itself might reserve), so this reaches `AppWindow::
-/// on_scroll` exactly the way a real gesture would, never a back door straight into
-/// `Scrollback`. `ScrollDelta::Lines`, not `Pixels`: `on_scroll`'s own
+/// `at` is a point of the window, so this reaches `AppWindow::on_scroll` exactly the way a
+/// real gesture would, never a back door straight into `Scrollback`.
+/// `ScrollDelta::Lines`, not `Pixels`: `on_scroll`'s own
 /// `event.delta.pixel_delta(line_height)` multiplies a `Lines` delta by `line_height` and
 /// divides straight back out again, so a whole-number `lines` here survives as exactly
 /// that many whole rows with no fractional carry to account for (`accumulate_scroll_rows`'s
@@ -291,9 +289,9 @@ fn dispatch(drawing: &mut Drawing<'_>, key: &str) {
 /// `shift` is task 10's own addition: held, the same modifier `AppWindow::on_scroll`'s own
 /// `mouse::decide` call reads to override an active mouse mode back to this same plain
 /// scroll (`Step::Scroll`'s own doc).
-fn dispatch_scroll(drawing: &mut Drawing<'_>, lines: i32, shift: bool) {
+fn dispatch_scroll(drawing: &mut Drawing<'_>, lines: i32, at: (f32, f32), shift: bool) {
     let event = ScrollEvent {
-        position: point(px(450.0), px(300.0)),
+        position: point(px(at.0), px(at.1)),
         delta: ScrollDelta::Lines(point(0.0, lines as f32)),
         modifiers: Modifiers {
             shift,
@@ -1067,6 +1065,7 @@ pub fn run(
             }
             Step::Scroll {
                 lines,
+                at,
                 report: false,
                 shift,
             } => {
@@ -1079,7 +1078,7 @@ pub fn run(
                 // be `true` here - task 10's own "Shift overrides an active mode back to a
                 // plain scroll" case lands on this exact same arm, since it ends in the same
                 // `Decision::Scroll` task 08's own plain case does (`mouse::decide`'s own doc).
-                dispatch_scroll(drawing, *lines, *shift);
+                dispatch_scroll(drawing, *lines, *at, *shift);
                 wait_for_scrollback(
                     drawing,
                     wait_stream,
@@ -1090,6 +1089,7 @@ pub fn run(
             }
             Step::Scroll {
                 lines,
+                at,
                 report: true,
                 shift,
             } => {
@@ -1098,7 +1098,7 @@ pub fn run(
                 // pane output, so this is confirmed the same way a `Step::Key` already is,
                 // never `wait_for_scrollback` (nothing is scrolled on this path at all).
                 wait::drain_pending(wait_stream, wait_connection, wait_attachment, last_seq);
-                dispatch_scroll(drawing, *lines, *shift);
+                dispatch_scroll(drawing, *lines, *at, *shift);
                 let target_seq = wait::wait_for_pane_output(
                     wait_stream,
                     wait_connection,

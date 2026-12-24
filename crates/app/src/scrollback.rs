@@ -268,6 +268,8 @@ impl Scrollback {
         self.alternate_screen = alternate_screen;
         if alternate_screen {
             self.anchor = Anchor::Live;
+            // It may have been empty only because this screen was already up.
+            self.last_empty = None;
             return;
         }
         if self.epoch.is_some_and(|epoch| epoch != top_row.epoch) {
@@ -572,8 +574,8 @@ impl Scrollback {
     ///   ("the page ending just above `top_row`"), with no special case.
     ///
     /// The seam and further-back branches each size their own request with
-    /// [`request_size`] and never ask at or beyond `oldest_row`; the backward branch also
-    /// skips a request identical to [`Scrollback::last_empty`].
+    /// [`request_size`] and never ask at or beyond `oldest_row`, and both skip a request
+    /// identical to [`Scrollback::last_empty`].
     pub(crate) fn fetch_decision(
         &self,
         top_row: RowId,
@@ -607,13 +609,13 @@ impl Scrollback {
             if seam_frontier < top_row.offset && view_end > seam_frontier {
                 let count = bounded_u16(top_row.offset - seam_frontier, size);
                 if count > 0 {
-                    return Some((
-                        RowId {
-                            epoch: newest.epoch,
-                            offset: seam_frontier,
-                        },
-                        count,
-                    ));
+                    let first = RowId {
+                        epoch: newest.epoch,
+                        offset: seam_frontier,
+                    };
+                    // Nothing else is asked for either: an empty answer to that would replace
+                    // the one remembered, and the two would take turns without end.
+                    return (Some(first) != self.last_empty).then_some((first, count));
                 }
             }
         }
@@ -1463,6 +1465,64 @@ mod tests {
             (row_id(0, 4000), 48),
             "asks for what the viewport actually needs, at the real floor - never a row \
              already behind it"
+        );
+    }
+
+    /// Asks for whatever is due until nothing is, with no row to be had, as when another
+    /// client's resize has moved an ended pane to an epoch this window never hears of.
+    fn requests_when_every_reply_is_empty(scrollback: &mut Scrollback, top_row: RowId) -> usize {
+        for asked in 0..10 {
+            let Some((first, count)) = scrollback.fetch_decision(top_row, row_id(0, 0), 24) else {
+                return asked;
+            };
+            scrollback.begin_fetch(first, count);
+            scrollback.apply_page(Page { rows: Vec::new() }, 24);
+        }
+        panic!("the same rows are asked for again and again");
+    }
+
+    #[test]
+    fn a_seam_answered_empty_is_not_asked_for_again() {
+        let top_row = row_id(0, 1100);
+        // Rows 960..999, then a gap up to the live screen.
+        let mut scrollback = seeded_from(960, 40);
+        scrollback.observe_screen(top_row, row_id(0, 0), false);
+        scrollback.scroll_by(110, top_row, row_id(0, 0));
+        assert_eq!(
+            requests_when_every_reply_is_empty(&mut scrollback, top_row),
+            1
+        );
+    }
+
+    /// Only one empty answer is remembered, so the two edges must not take turns.
+    #[test]
+    fn a_view_reaching_both_edges_of_the_held_rows_stops_asking_too() {
+        let top_row = row_id(0, 1100);
+        let mut scrollback = seeded_from(990, 10);
+        scrollback.observe_screen(top_row, row_id(0, 0), false);
+        scrollback.scroll_by(110, top_row, row_id(0, 0));
+        assert_eq!(
+            requests_when_every_reply_is_empty(&mut scrollback, top_row),
+            1
+        );
+    }
+
+    /// The server answers empty while a program has the alternate screen, which can be before
+    /// this window hears of it.
+    #[test]
+    fn a_seam_answered_empty_is_asked_for_again_after_the_alternate_screen() {
+        let top_row = row_id(0, 1100);
+        let mut scrollback = seeded_from(960, 40);
+        scrollback.observe_screen(top_row, row_id(0, 0), false);
+        scrollback.scroll_by(110, top_row, row_id(0, 0));
+        requests_when_every_reply_is_empty(&mut scrollback, top_row);
+        scrollback.observe_screen(top_row, row_id(0, 0), true);
+        scrollback.observe_screen(top_row, row_id(0, 0), false);
+        scrollback.scroll_by(110, top_row, row_id(0, 0));
+        let seam = row_id(0, 1000);
+        assert_eq!(
+            scrollback.fetch_decision(top_row, row_id(0, 0), 24),
+            Some((seam, 48))
         );
     }
 

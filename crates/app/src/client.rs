@@ -621,7 +621,8 @@ impl Writer {
         self.try_send(WriterCommand::CloseStream(stream));
     }
 
-    /// Silences `stream` alone - every later command named with that stream is discarded
+    /// Silences `stream` alone - every later command named with that stream, but for a request
+    /// for a page of its pane's history, is discarded
     /// in `write_loop`, immediately before a frame would be built for it, with no
     /// `Disconnected` either; every other stream sharing this one `Writer` is unaffected
     /// (a-window-to-work-in/26: "one pane ending must not silence every other pane's keys,
@@ -730,9 +731,10 @@ struct WriteLoopContext<'a> {
     /// frame for that request is actually written.
     pending_requests: &'a PendingRequests,
     /// a-window-to-work-in/26: streams [`Writer::disarm`] has silenced - checked once per
-    /// command, immediately before a frame would be built for it, for `Input`/`Page` and
+    /// command, immediately before a frame would be built for it, for `Input` and
     /// for `DeclareSize` (even though that command's own wire target is the tab's, not the
-    /// pane's - `stream` is its only use there). Never checked for `Call` (no stream),
+    /// pane's - `stream` is its only use there). Never checked for `Page` (an ended
+    /// pane's history can still be read), `Call` (no stream),
     /// `Attach` (no stream yet) or `Detach` (`a-window-to-work-in` task 29: this one must
     /// always reach the wire, and is what disarms its own stream).
     ended: &'a Arc<Mutex<HashSet<u32>>>,
@@ -761,9 +763,10 @@ fn write_loop(
         let stream = match &command {
             WriterCommand::Input { stream, .. }
             | WriterCommand::DeclareSize { stream, .. }
-            | WriterCommand::DeclarePaneSize { stream, .. }
-            | WriterCommand::Page { stream, .. } => Some(*stream),
-            WriterCommand::Call { .. }
+            | WriterCommand::DeclarePaneSize { stream, .. } => Some(*stream),
+            // A pane whose program has ended can still be scrolled back through its history.
+            WriterCommand::Page { .. }
+            | WriterCommand::Call { .. }
             | WriterCommand::Attach { .. }
             | WriterCommand::Detach { .. }
             | WriterCommand::OpenStream(_)

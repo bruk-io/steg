@@ -14,6 +14,7 @@ use crate::caption;
 use crate::ime::ImeState;
 use crate::palette::{Choice, Click, Key};
 use crate::pointer::Pointer;
+use crate::scrolls::Scrolls;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
@@ -24,6 +25,7 @@ mod closing;
 mod ended;
 mod find;
 mod strip;
+mod tabs_scroll;
 mod tooltip;
 
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
@@ -589,6 +591,7 @@ impl<'a> Shown<'a> {
                 ime: ImeState::default(),
                 tab_pointer: Pointer::default(),
                 held_tabs: tabs::HeldWidth::default(),
+                tab_row: tabs::Row::default(),
                 empty_pointer: Pointer::default(),
                 caption_pointer: Pointer::default(),
                 divider_pointer: Pointer::default(),
@@ -599,7 +602,7 @@ impl<'a> Shown<'a> {
                 tooltip_places: Places::default(),
                 tooltip_wait: None,
                 composition_dropped: false,
-                palette_scrolled: None,
+                scrolls: Scrolls::default(),
                 status_motion: StatusMotion::new(Rc::clone(&clock)),
                 clock,
                 reduce_motion: || true,

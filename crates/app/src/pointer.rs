@@ -51,6 +51,11 @@ impl<S: Copy + PartialEq> Pointer<S> {
         self.held = self.held.filter(|spot| is_drawn(*spot));
     }
 
+    /// The pointer is on none of the spots that `is_left` names.
+    pub(crate) fn leave(&mut self, is_left: impl Fn(S) -> bool) {
+        self.hovered = self.hovered.filter(|spot| !is_left(*spot));
+    }
+
     pub(crate) fn is_over(&self, spot: S) -> bool {
         self.hovered == Some(spot)
     }

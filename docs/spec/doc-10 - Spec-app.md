@@ -96,7 +96,7 @@ The orchestrator chose these to make a rule concrete. Bruk has seen the design b
 ## Open questions
 
 - [ ] Do the values listed above as not yet confirmed stand?
-- [ ] More tabs than fit the bar along the top, many session chips, reordering tabs, and moving a pane to another tab are not designed. Bruk parked them on 2026-11-14.
+- [ ] Many session chips, reordering tabs, and moving a pane to another tab are not designed. Bruk parked them on 2026-11-14.
 - [ ] Whether a session can be ended from the bar along the top, where a session chip has no close button. Today only the palette can.
 - [ ] Whether GPUI can draw the six-section ring, a gradient fixed to its track, and the failure flakes within R19's budget. Not established.
 - [ ] Workers and reviewers cannot yet read the artifact. The intent to fix that is accepted on the asdlc repository (`intent/workers-read-artifacts.md`); the work is not done.

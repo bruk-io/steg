@@ -21,16 +21,18 @@
 //! (`App.dc.html`, `aria-label="Command palette"`).
 //!
 //! The open session's name comes first in that track (`App.dc.html` `{{openName}}`), and the
-//! others are chips after it: `sessions.rs` decides both. More tabs than fit at 72px are drawn a barful at a time, the
-//! one holding the shown tab, so that no tab moves when one beside it is clicked.
-//! `Molecules.dc.html` ("Tab", rules) has the track scroll instead, which is not built.
+//! others are chips after it: `sessions.rs` decides both.
+//!
+//! "They shrink together as tabs are added, and at 72px the track scrolls instead"
+//! (`Molecules.dc.html`, "Tab", rules): [`Row`] is where it has scrolled to. The name and the "+"
+//! stay where they are. The design is silent on when it moves by itself, which is R56 of
+//! `a-window-to-work-in`.
 
 use std::collections::HashMap;
-use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Point, Size, Window,
-    div, point, prelude::*, px, size,
+    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Point, ScrollEvent,
+    Size, Window, div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -130,22 +132,6 @@ fn arrange(room: Pixels, count: usize, usual: Pixels, sessions: &Measured) -> Ar
     )
 }
 
-/// The places of the tabs drawn out of `count` in `room`: all of them, or when they do not fit,
-/// the barful holding the one at `shown`.
-fn barful(room: Pixels, count: usize, shown: usize) -> Range<usize> {
-    let gap = foundations::TRACK_LAYOUT.gap;
-    let each = foundations::TAB_WIDTH.min + gap;
-    let fit = ((room + gap) / each).floor().max(1.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a whole number of tabs, at least one, that fit across a window"
-    )]
-    let fit = fit as usize;
-    let start = shown / fit * fit;
-    start..count.min(start + fit)
-}
-
 /// Something in the bar the pointer can be on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Spot {
@@ -225,6 +211,10 @@ impl HeldWidth {
         std::mem::replace(&mut self.is_over, is_over) != is_over
     }
 
+    pub(crate) fn is_over(&self) -> bool {
+        self.is_over
+    }
+
     /// Shares `room` between the chips and the tabs called `titles`, and says how wide each tab
     /// is. Nothing is held until every tab has its name.
     fn share(
@@ -242,10 +232,8 @@ impl HeldWidth {
             .map_or(usual, |drawn| drawn.width.max(usual));
         let arranged = arrange(room, titles.len(), least, sessions);
         let room = arranged.left_for_tabs;
-        // Of a full barful even when the last one is not, so the widths hold still.
-        let count = barful(room, titles.len(), 0).len();
         let wanted = held.map_or_else(|| wanted_width(titles, measure), |drawn| drawn.width);
-        let width = tab_width(room, count, wanted);
+        let width = tab_width(room, titles.len(), wanted);
         let is_named = titles.iter().all(|title| !title.is_empty());
         self.drawn = (self.is_over && (held.is_some() || is_named)).then_some(Drawn {
             session: sessions.open,
@@ -253,6 +241,89 @@ impl HeldWidth {
             is_short: arranged.is_short,
         });
         (arranged, width)
+    }
+}
+
+/// The shown tab of a session.
+type Shown = (SessionId, TabId);
+
+/// The tabs as they were last drawn.
+#[derive(Debug)]
+struct Laid {
+    /// The part of the window they are seen in.
+    seen: Bounds<Pixels>,
+    scrolled: Pixels,
+    each: Pixels,
+    ids: Vec<TabId>,
+}
+
+/// Where the row of tabs is.
+#[derive(Debug, Default)]
+pub(crate) struct Row {
+    /// How far it is moved left of where its first tab is whole.
+    scrolled: Pixels,
+    /// The furthest it can be, which is nothing when the tabs all fit.
+    most: Pixels,
+    /// The tab it was last brought to.
+    brought: Option<Shown>,
+    laid: Option<Laid>,
+}
+
+impl Row {
+    /// Moves it with a scroll, and says whether it moved. As GPUI's own rows do, it goes by the
+    /// up and down of a scroll that has nothing sideways.
+    pub(crate) fn scroll(&mut self, by: Point<Pixels>) -> bool {
+        let by = if by.x == px(0.0) { by.y } else { by.x };
+        self.move_to(self.scrolled - by)
+    }
+
+    fn move_to(&mut self, to: Pixels) -> bool {
+        let to = to.min(self.most).max(px(0.0));
+        std::mem::replace(&mut self.scrolled, to) != to
+    }
+
+    /// Takes in how the tabs are now drawn: `count` of them, `each` wide, in `room`, with `shown`
+    /// at `place`. It is kept between the first tab and the last, and the shown one is brought
+    /// whole into it by the shortest way when it is another than before, or the pointer is not
+    /// over the bar.
+    fn settle(
+        &mut self,
+        count: usize,
+        each: Pixels,
+        room: Pixels,
+        shown: Shown,
+        place: Option<usize>,
+        is_over: bool,
+    ) {
+        self.most = (tabs_width(count, each) - room).max(px(0.0));
+        let mut to = self.scrolled.min(self.most);
+        // One not listed yet is brought in once it is.
+        if let Some(place) = place
+            && (!is_over || self.brought != Some(shown))
+        {
+            let end = tabs_width(place + 1, each);
+            to = to.max(end - room).min(end - each);
+            self.brought = Some(shown);
+        }
+        self.move_to(to);
+    }
+
+    /// The tab it was last brought to, which changes when the shown one does.
+    pub(crate) fn brought(&self) -> Option<Shown> {
+        self.brought
+    }
+
+    /// The tab drawn at `position`.
+    pub(crate) fn tab_at(&self, position: Point<Pixels>) -> Option<TabId> {
+        let laid = self.laid.as_ref()?;
+        if !laid.seen.contains(&position) {
+            return None;
+        }
+        let along = position.x - laid.seen.left() + laid.scrolled;
+        let start = |place| tabs_width(place + 1, laid.each) - laid.each;
+        let under = (0..laid.ids.len())
+            .find(|place| (start(*place)..start(*place) + laid.each).contains(&along))?;
+        Some(laid.ids[under])
     }
 }
 
@@ -275,6 +346,21 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
     };
     let from = tabs.iter().position(|tab| tab.id == shown)?;
     tabs.get((from + step) % tabs.len()).map(|tab| tab.id)
+}
+
+/// The part of the window, `width` wide, that the tabs are seen in. The track starts at `left`,
+/// with a name `name` wide.
+fn tabs_place(left: Pixels, name: Pixels, width: Pixels) -> Bounds<Pixels> {
+    let track = foundations::TRACK_LAYOUT;
+    let nav = foundations::NAV_TOP;
+    let start = left + track.inset + name + track.gap;
+    let top = (nav.height - nav.tab_height) / 2.0;
+    Bounds::new(point(start, top), size(width, nav.tab_height))
+}
+
+/// The pointer is on no tab but `under`, if it is on that.
+pub(crate) fn leave_other_tabs(pointer: &mut Pointer<Spot>, under: Option<TabId>) {
+    pointer.leave(|spot| matches!(spot, Spot::Tab(id) if Some(id) != under));
 }
 
 /// The empty strip over the top of the window. No press on it takes the keyboard, and neither a
@@ -303,10 +389,12 @@ pub(crate) fn strip(
 
 /// Draws the bar in `strip`, in a window `viewport` wide, from `left`, with the tab `shown` selected. With
 /// none shown no session is open, and there is no track, only the chips and the buttons after
-/// them. `measure` is the width of a tab's title when shown. `motion` is asked how each ring drawn moves.
+/// them. `pointer_at` is where the pointer is, if it is over the bar and nothing covers that: once
+/// `row` has moved, it is on the tab that came under it. `measure` is the width of a tab's title
+/// when shown. `motion` is asked how each ring drawn moves.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, how it moves, and the two things it reports"
+    reason = "what the bar shows, how it moves, and the three things it reports"
 )]
 pub(crate) fn render<C, P>(
     strip: gpui::Div,
@@ -314,8 +402,10 @@ pub(crate) fn render<C, P>(
     shown: Option<TabId>,
     sessions: &Measured,
     held: &mut HeldWidth,
+    row: &mut Row,
     records: &HashMap<PaneId, PaneRecord>,
-    pointer: Pointer<Spot>,
+    pointer: &mut Pointer<Spot>,
+    pointer_at: Option<Point<Pixels>>,
     places: &Places,
     viewport: Pixels,
     left: Pixels,
@@ -325,6 +415,7 @@ pub(crate) fn render<C, P>(
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
     on_pointer: impl Fn(Spot) -> P,
+    on_scroll: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -343,14 +434,33 @@ where
         let room = chips_room(viewport, left);
         (sessions.arrange(room, none, none, none), none)
     };
-    let track = shown.map(|shown| {
-        let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
+    if let Some(shown) = shown {
+        let place = tabs.iter().position(|tab| tab.id == shown);
+        let shown = (sessions.open, shown);
         let room = arranged.left_for_tabs;
-        let drawn = barful(room, tabs.len(), place);
+        row.settle(tabs.len(), width, room, shown, place, held.is_over());
+        let before = row.laid.replace(Laid {
+            seen: tabs_place(left, name_width, tabs_width(tabs.len(), width).min(room)),
+            scrolled: row.scrolled,
+            each: width,
+            ids: tabs.iter().map(|tab| tab.id).collect(),
+        });
+        // GPUI finds this out by itself only while the pointer was used last, and not the keyboard.
+        if before.is_none_or(|before| before.scrolled != row.scrolled) {
+            let under = pointer_at.and_then(|at| row.tab_at(at));
+            leave_other_tabs(pointer, under);
+            if let Some(under) = under {
+                pointer.apply(Spot::Tab(under), PointerChange::Over(true));
+            }
+        }
+    } else {
+        row.laid = None;
+    }
+    let pointer = &*pointer;
+    let track = shown.zip(row.laid.as_ref()).map(|(shown, laid)| {
         let name = bar::open_name(sessions.open_name.clone(), name_width, theme);
         let mut items = vec![name.into_any_element()];
-        let drawn = tabs[drawn.clone()].iter().zip(&titles[drawn]);
-        items.extend(drawn.map(|(record, title)| {
+        let drawn = tabs.iter().zip(&titles).map(|(record, title)| {
             let id = record.id;
             let spot = Spot::Tab(id);
             let hovered = pointer.is_over(spot);
@@ -380,8 +490,25 @@ where
                 ),
             );
             let name = move || format!("tab-{}", id.into_raw());
-            div().debug_selector(name).child(tab).into_any_element()
-        }));
+            div().flex_none().debug_selector(name).child(tab)
+        });
+        // As wide as can be seen of the tabs, which move behind it.
+        let seen = div()
+            .id("tabs")
+            .debug_selector(|| "tabs".into())
+            .flex_none()
+            .w(laid.seen.size.width)
+            .overflow_x_hidden()
+            .on_scroll(on_scroll)
+            .child(
+                div()
+                    .relative()
+                    .left(-row.scrolled)
+                    .flex()
+                    .gap(foundations::TRACK_LAYOUT.gap)
+                    .children(drawn),
+            );
+        items.push(seen.into_any_element());
         items.push(watched(
             "new-tab-pointer",
             on_pointer(Spot::NewTab),
@@ -469,11 +596,11 @@ where
 #[cfg(test)]
 mod tests {
     use gpui::{Pixels, point, px, size};
-    use steg_sdk::{Layout, PaneId, PaneRecord, Status, TabId, TabRecord};
+    use steg_sdk::{Layout, PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
     use super::{
-        HeldWidth, arrange, bar_room, barful, chips_room, chosen, left_edge, name_width, pane_area,
+        HeldWidth, Row, arrange, bar_room, chips_room, chosen, left_edge, name_width, pane_area,
         ring, smallest_width, tab_width, tabs_width, title, wanted_width,
     };
     use crate::actions::TabAction;
@@ -540,11 +667,10 @@ mod tests {
             assert!(name >= sessions.open_width.min(px(72.0)), "{case}");
             let arranged = arrange(bar_room(viewport, left, name), tabs, px(120.0), &sessions);
             let room = arranged.left_for_tabs;
-            let drawn = barful(room, tabs, 0).len();
             let track = px(2.0)
                 + name
                 + px(2.0)
-                + tabs_width(drawn, tab_width(room, drawn, px(240.0)))
+                + tabs_width(tabs, tab_width(room, tabs, px(240.0))).min(room)
                 + px(2.0 + 30.0 + 2.0);
             let chips = sessions.chips[arranged.drawn]
                 .iter()
@@ -663,15 +789,100 @@ mod tests {
         assert_eq!(share(2), (true, width));
     }
 
+    const EACH: f32 = 72.0;
+    const STEP: f32 = 74.0;
+
+    fn settle(row: &mut Row, count: usize, room: f32, place: usize, is_over: bool) -> f32 {
+        let id = u64::try_from(place).expect("a small place") + 1;
+        let shown = (SessionId::from_raw(1), TabId::from_raw(id));
+        row.settle(count, px(EACH), px(room), shown, Some(place), is_over);
+        row.scrolled.as_f32()
+    }
+
+    fn sideways(by: f32) -> gpui::Point<Pixels> {
+        point(px(by), px(0.0))
+    }
+
+    /// In the room a window of 350px leaves, and one of 900px.
     #[test]
-    fn more_tabs_than_fit_are_drawn_a_barful_at_a_time_holding_the_shown_one() {
-        // Eleven tabs of 72px fit in 850px; twelve do not.
-        assert_eq!(barful(px(850.0), 3, 2), 0..3);
-        assert_eq!(barful(px(850.0), 13, 0), 0..11);
-        assert_eq!(barful(px(850.0), 13, 10), 0..11);
-        assert_eq!(barful(px(850.0), 13, 11), 11..13);
-        assert_eq!(barful(px(10.0), 3, 1), 1..2);
-        assert_eq!(barful(px(850.0), 0, 0), 0..0);
+    fn the_row_stops_at_its_first_tab_and_at_its_last() {
+        for (room, fit) in [(72.0, 1), (644.0, 8)] {
+            for (count, most) in [
+                (1, 0.0),
+                (fit, 0.0),
+                (fit + 1, tabs_width(fit + 1, px(EACH)).as_f32() - room),
+                (40, 40.0 * STEP - 2.0 - room),
+            ] {
+                let mut row = Row::default();
+                let case = format!("{count} in {room}px");
+                assert_eq!(settle(&mut row, count, room, 0, true), 0.0, "{case}");
+                assert!(!row.scroll(sideways(30.0)), "{case}");
+                assert_eq!(row.scroll(sideways(-5000.0)), most > 0.0, "{case}");
+                assert_eq!(row.scrolled, px(most), "{case}");
+                // It turns at once, with nothing of what went past the end to undo.
+                assert_eq!(row.scroll(sideways(30.0)), most > 0.0, "{case}");
+                assert_eq!(row.scrolled, px((most - 30.0).max(0.0)), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scroll_goes_by_up_and_down_only_with_nothing_sideways() {
+        let mut row = Row::default();
+        settle(&mut row, 20, 644.0, 0, true);
+        row.scroll(point(px(0.0), px(-50.0)));
+        assert_eq!(row.scrolled, px(50.0));
+        row.scroll(point(px(-10.0), px(50.0)));
+        assert_eq!(row.scrolled, px(60.0));
+    }
+
+    #[test]
+    fn a_tab_that_becomes_current_is_brought_whole_into_view_by_the_shortest_way() {
+        for is_over in [true, false] {
+            let mut row = Row::default();
+            let mut show = |place| settle(&mut row, 20, 644.0, place, is_over);
+            assert_eq!(show(0), 0.0);
+            assert_eq!(show(7), 0.0, "already whole");
+            // Against the right edge, then no move, then against the left.
+            assert_eq!(show(10), 11.0 * STEP - 2.0 - 644.0);
+            assert_eq!(show(5), 11.0 * STEP - 2.0 - 644.0);
+            assert_eq!(show(1), STEP);
+        }
+    }
+
+    #[test]
+    fn a_scroll_may_hide_the_current_tab_until_the_pointer_leaves_the_bar() {
+        let mut row = Row::default();
+        settle(&mut row, 20, 644.0, 2, true);
+        row.scroll(sideways(-500.0));
+        assert_eq!(settle(&mut row, 20, 644.0, 2, true), 500.0);
+        // Two others close, and the row stays.
+        assert_eq!(settle(&mut row, 19, 644.0, 2, true), 500.0);
+        assert_eq!(settle(&mut row, 18, 644.0, 2, true), 500.0);
+        // Until it is too short for its place.
+        assert_eq!(
+            settle(&mut row, 12, 644.0, 2, true),
+            12.0 * STEP - 2.0 - 644.0
+        );
+        assert_eq!(settle(&mut row, 12, 644.0, 2, false), 2.0 * STEP);
+        // Narrower, with the pointer elsewhere.
+        assert_eq!(settle(&mut row, 12, 100.0, 2, false), 2.0 * STEP);
+        assert_eq!(
+            settle(&mut row, 12, 100.0, 5, false),
+            6.0 * STEP - 2.0 - 100.0
+        );
+    }
+
+    #[test]
+    fn the_same_tab_is_brought_in_again_for_another_session_and_once_it_is_listed() {
+        let mut row = Row::default();
+        settle(&mut row, 20, 644.0, 0, true);
+        row.scroll(sideways(-500.0));
+        let shown = (SessionId::from_raw(2), TabId::from_raw(1));
+        row.settle(20, px(EACH), px(644.0), shown, None, true);
+        assert_eq!(row.scrolled, px(500.0));
+        row.settle(20, px(EACH), px(644.0), shown, Some(0), true);
+        assert_eq!(row.scrolled, px(0.0));
     }
 
     #[test]

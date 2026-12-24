@@ -15,6 +15,7 @@ use crate::ime::ImeState;
 use crate::palette::{Choice, Click, Key};
 use crate::pointer::Pointer;
 use crate::scrolls::Scrolls;
+use crate::smallest_window;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
@@ -27,6 +28,7 @@ mod colour;
 mod ended;
 mod fills;
 mod find;
+mod smallest;
 mod strip;
 mod tabs_scroll;
 mod theme;
@@ -614,6 +616,7 @@ impl<'a> Shown<'a> {
                 strip: Strip::default(),
                 act_as_title_bar: Rc::new(move |action, _| record.borrow_mut().push(action)),
                 drawn_full_screen: false,
+                smallest: smallest_window::with_one_pane(),
                 full_screen_watch: None,
                 _bounds_subscription: cx
                     .observe_window_bounds(window, AppWindow::watch_full_screen),

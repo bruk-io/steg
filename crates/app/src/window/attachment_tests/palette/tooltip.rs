@@ -4,7 +4,6 @@
 use gpui::{Bounds, MouseExitEvent, MouseMoveEvent, Pixels, Point};
 
 use super::*;
-use crate::divider;
 use crate::tooltip::Button;
 
 /// In milliseconds, as the design has them.
@@ -150,7 +149,7 @@ fn it_comes_after_half_a_second_beside_its_button(cx: &mut TestAppContext) {
 #[gpui::test]
 fn every_button_has_one_that_covers_no_edge_and_not_itself(cx: &mut TestAppContext) {
     let mut shown = open(cx);
-    let smallest = divider::smallest_window();
+    let smallest = smallest_window::with_one_pane();
     let sizes = [smallest, gpui::size(px(1000.0), px(600.0))];
     let pane = pane(1);
     let buttons = [

@@ -52,6 +52,7 @@ use crate::scrolls::{Owner, Scrolls};
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
 use crate::size::{self, GridSize};
+use crate::smallest_window;
 use crate::startup::{self, Attached, ShutdownSlot, StartupError};
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
@@ -3036,6 +3037,8 @@ pub struct AppWindow {
     act_as_title_bar: ActAsTitleBar,
     /// Whether the window was in full screen when it was last drawn, and so had no lights.
     drawn_full_screen: bool,
+    /// How small macOS lets the window be made.
+    smallest: gpui::Size<Pixels>,
     /// Looks for the end of a change to or from full screen. It ends by itself.
     full_screen_watch: Option<Task<()>>,
     _bounds_subscription: Subscription,
@@ -3128,6 +3131,7 @@ impl AppWindow {
             strip: Strip::default(),
             act_as_title_bar,
             drawn_full_screen: false,
+            smallest: smallest_window::with_one_pane(),
             full_screen_watch: None,
             _bounds_subscription: cx.observe_window_bounds(window, Self::watch_full_screen),
         }
@@ -3149,6 +3153,25 @@ impl AppWindow {
                 }
             }
         }));
+    }
+
+    /// Has the window stop where the panes it draws are at their smallest, whoever last changed
+    /// how they are laid out.
+    fn keep_room_for_the_panes(&mut self, cx: &Context<Self>) {
+        let smallest = match &self.phase {
+            Phase::Attached(attachment) if attachment.ended_name.is_none() => {
+                smallest_window::with_panes(&attachment.layout, smallest_pane(attachment))
+            }
+            Phase::Attached(_) | Phase::Connecting | Phase::Disconnected(_) => {
+                smallest_window::with_one_pane()
+            }
+        };
+        if smallest != self.smallest {
+            self.smallest = smallest;
+            // Not here: macOS may call back into this window as it is told.
+            cx.spawn(async move |_, _| smallest_window::tell_macos(smallest))
+                .detach();
+        }
     }
 
     /// Lets `change` say what has happened to the tooltips, and times the half second it may have
@@ -6318,6 +6341,7 @@ impl Render for AppWindow {
             cx.spawn(async |_, _| input_method::discard_composition())
                 .detach();
         }
+        self.keep_room_for_the_panes(cx);
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
                 .sessions
@@ -6803,7 +6827,7 @@ pub fn run() {
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
-                window_min_size: Some(divider::smallest_window()),
+                window_min_size: Some(smallest_window::with_one_pane()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("steg".into()),
                     appears_transparent: true,

@@ -36,6 +36,7 @@ mod scrolls;
 mod selection;
 mod sessions;
 mod size;
+mod smallest_window;
 mod startup;
 mod status_motion;
 mod strip;

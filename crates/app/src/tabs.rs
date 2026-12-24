@@ -10,6 +10,9 @@
 //! A new tab is the "+" "at the end of its track along the top" (the same rules), a tab's
 //! height square (`App.dc.html`, `aria-label="New tab"`).
 //!
+//! A new session is the "+" after the last chip, the same size (`App.dc.html`,
+//! `aria-label="New session"`).
+//!
 //! The open session's name comes first in that track (`App.dc.html` `{{openName}}`), and the
 //! others are chips after it: `sessions.rs` decides both. More tabs than fit at 72px are drawn a barful at a time, the
 //! one holding the shown tab, so that no tab moves when one beside it is clicked.
@@ -46,12 +49,14 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
 }
 
 /// The width the tabs and the session chips share: the window's, less the track's margins and
-/// insets, the open session's `name` at its start and the new tab button at its end.
+/// insets, the open session's `name` at its start, the new tab button at its end, and the new
+/// session button after the chips.
 fn bar_room(viewport: Pixels, name: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let button = foundations::NAV_TOP.tab_height + track.gap;
     let around = foundations::PANE_GAP.resting * 2.0 + track.inset * 2.0;
-    viewport - around - (name + track.gap) - button
+    let new_session = bar::CHIP_GAP + foundations::NAV_TOP.tab_height;
+    viewport - around - (name + track.gap) - button - new_session
 }
 
 /// The width of `count` tabs of width `each`, with the gaps between them.
@@ -93,6 +98,7 @@ pub(crate) enum Spot {
     Tab(TabId),
     NewTab,
     Session(SessionId),
+    NewSession,
 }
 
 /// What a click in the bar asks for.
@@ -102,6 +108,7 @@ pub(crate) enum Click {
     Close(TabId),
     New,
     Session(SessionId),
+    NewSession,
 }
 
 /// How a status is drawn in a ring. A program's status carries no progress, and
@@ -242,6 +249,18 @@ where
             ),
         )
     });
+    let new_session = watched(
+        "new-session-pointer",
+        on_pointer(Spot::NewSession),
+        icon_button::render(
+            "new-session",
+            IconKind::Plus,
+            foundations::NAV_TOP.tab_height,
+            pointer.state(Spot::NewSession),
+            theme,
+            on_click(Click::NewSession),
+        ),
+    );
     let mut wrapper = div()
         .absolute()
         .top_0()
@@ -257,7 +276,8 @@ where
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(bar::render(items, theme))
-        .children(chips);
+        .children(chips)
+        .child(new_session);
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
@@ -304,10 +324,10 @@ mod tests {
     }
 
     /// A window 900px wide less the two gaps, the two insets, a name 50px wide and its space,
-    /// and the new tab button and its space.
+    /// the new tab button and its space, and the new session button and its.
     #[test]
-    fn the_name_and_the_new_tab_button_take_their_room_from_the_tabs() {
-        assert_eq!(bar_room(px(900.0), px(50.0)), px(800.0));
+    fn the_name_and_the_two_buttons_take_their_room_from_the_tabs() {
+        assert_eq!(bar_room(px(900.0), px(50.0)), px(764.0));
     }
 
     #[test]

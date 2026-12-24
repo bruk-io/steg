@@ -1,0 +1,31 @@
+# A session made by the "+" after the chips, with a key typed at once, and then by Cmd-N. Each
+# runs the login shell, which is never drawn, so this writes no stills: `sessions-at-rest` has the
+# picture of the "+".
+stills = false
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 1 }
+
+# The track ends at x = 246, and the "+" is 30px wide from x = 252.
+[[step]]
+mouse = "down"
+x = 267.0
+y = 20.0
+expect_shown_session = { sessions = 1, shown = 1 }
+
+[[step]]
+mouse = "up"
+x = 267.0
+y = 20.0
+then_key = "b"
+expect_shown_session = { sessions = 2, shown = 2 }
+
+[[step]]
+key = "cmd-n"
+expect_shown_session = { sessions = 3, shown = 3 }
+
+# The first is still there, round from the last.
+[[step]]
+key = "cmd-ctrl-down"
+expect_shown_session = { sessions = 3, shown = 1 }

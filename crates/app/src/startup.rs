@@ -688,8 +688,9 @@ fn resolve_tab(
             params(&[("target", json!(session_id))]),
         )?)?;
         new_tab
-            .as_str()
-            .ok_or_else(|| StartupError::Protocol("tab.new: not a bare identifier".into()))?
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StartupError::Protocol("tab.new: not {\"id\": ...}".into()))?
             .to_owned()
     };
 
@@ -1278,7 +1279,7 @@ mod tests {
             &mut server_side,
             &mut server_connection,
             "tab.new",
-            json!("2"),
+            json!({"id": "2"}),
         );
         answer_one(
             &mut server_side,

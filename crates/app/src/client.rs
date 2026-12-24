@@ -119,15 +119,11 @@ pub enum ClientEvent {
     /// price of never writing to a stream the server may already have forgotten - a caller
     /// that needs the dropped state restored must redeclare it itself (a size, an input
     /// byte already typed), never assume this crate remembers what it silently discarded.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the task following task 11 is what reads this; nothing in this \
-            crate does yet outside this module's own tests"
-        )
-    )]
     Detached {
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "the window tells detaches apart by stream")
+        )]
         tag: CallTag,
         stream: u32,
         result: Result<(), ApiError>,
@@ -381,13 +377,6 @@ enum WriterCommand {
     /// once the reply confirms it) - if this command were subject to that same check, it
     /// would silence itself and strand the request forever, the one thing that must still
     /// reach the wire despite the stream already being disarmed to everything else.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the task following task 11 is what constructs this"
-        )
-    )]
     Detach {
         tag: CallTag,
         stream: u32,
@@ -405,13 +394,6 @@ enum WriterCommand {
     /// is what actually stops anything being sent to `stream` from this point on; this
     /// command only tidies the connection's own bookkeeping to match - no frame is built or
     /// sent for it either.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the task following task 11 is what constructs this"
-        )
-    )]
     CloseStream(u32),
 }
 
@@ -611,10 +593,6 @@ impl Writer {
     /// reply could tell the window so. The reader's own side of the stream
     /// still waits for the reply before closing, in `drain`, since an update already in
     /// flight when this was called is still legitimate and must still decode.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the task following task 11 is what calls this")
-    )]
     pub(crate) fn detach(&mut self, tag: CallTag, stream: u32, pane_target: String) {
         self.try_send(WriterCommand::Detach {
             tag,
@@ -639,10 +617,6 @@ impl Writer {
     /// The disarm `write_loop` made as it sent the detach
     /// ([`Writer::detach`]'s own doc) is what actually stops anything being sent to
     /// `stream`; this only tidies the connection's own bookkeeping to match.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the task following task 11 is what calls this")
-    )]
     pub(crate) fn deregister_stream(&mut self, stream: u32) {
         self.try_send(WriterCommand::CloseStream(stream));
     }
@@ -3115,7 +3089,13 @@ mod tests {
             seen.push(match incoming {
                 Incoming::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
                 Incoming::Request { request, .. } => request.method,
-                other => format!("{other:?}"),
+                other @ (Incoming::Hello(_)
+                | Incoming::Reply { .. }
+                | Incoming::Event { .. }
+                | Incoming::UnknownEvent { .. }
+                | Incoming::StreamControl { .. }
+                | Incoming::UnknownStream { .. }
+                | Incoming::Malformed(_)) => format!("{other:?}"),
             });
         }
         assert_eq!(seen, ["before", "pane.detach"]);

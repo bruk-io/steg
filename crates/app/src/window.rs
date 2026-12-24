@@ -7,7 +7,7 @@
 //! doc says why.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::thread::JoinHandle;
@@ -157,6 +157,13 @@ struct Attachment {
     /// `tab.focused` event's own `tab` field against, never `tab_target` (a formatted
     /// string, the wrong type to compare a typed id against - rust.md).
     tab_id: steg_sdk::TabId,
+    /// The session shown, whose current tab the window follows.
+    session_id: steg_sdk::SessionId,
+    /// The session's tabs as the last committed cycle fetched them, in the server's order.
+    tabs: Vec<steg_sdk::TabRecord>,
+    /// Streams of panes no longer shown, until the server confirms their detach. What still
+    /// arrives on one is ignored.
+    detaching: HashSet<u32>,
     /// The window's own content area in pixels, cached here (`a-window-to-work-in` task
     /// 11) rather than read from `Window` at reconciliation time: `handle_client_event`
     /// has no `&mut Window` (the receive task's own `weak.update`, not `update_in` -
@@ -174,8 +181,7 @@ struct Attachment {
     /// this is not `Idle`, cleared and acted on the moment this returns to it.
     reconciliation: Reconciliation,
     reconciliation_pending: bool,
-    /// Mints this attachment's own [`CallTag`] for every `tab.show`/`pane.attach` a
-    /// reconciliation cycle sends - a plain, strictly increasing counter, never the
+    /// Mints this attachment's own [`CallTag`] for every call and `pane.attach` it sends - a plain, strictly increasing counter, never the
     /// server's own wire id (`client.rs`'s own `CallTag` doc: opaque to that crate,
     /// chosen by the caller). One counter for the whole attachment, not one per cycle:
     /// nothing about a tag needs to be low or to reset: client.rs's own `PendingRequests`
@@ -265,9 +271,14 @@ enum Phase {
 /// constructs or matches this enum for real.
 enum Reconciliation {
     Idle,
-    /// `tab.show` sent, for this attachment's own tab; its own reply not back yet.
-    AwaitingShow {
+    /// `session.show` sent, to learn the current tab.
+    AwaitingSession {
         tag: CallTag,
+    },
+    /// `tab.list` sent, to read `current` and the rest of the tabs.
+    AwaitingTabs {
+        tag: CallTag,
+        current: steg_sdk::TabId,
     },
     /// The fresh `TabRecord` is in hand; `outstanding` names every leaf it lists that
     /// `panes` does not yet have an entry for, each with its own `pane.attach` sent and
@@ -281,11 +292,14 @@ enum Reconciliation {
     /// with it - see `handle_pane_attach_reply`'s own doc on the all-or-nothing rule this
     /// exists to enforce.
     AwaitingAttaches {
-        /// The `tab.show` that fetched `fresh`: a request with a later tag is one the server
+        /// The `tab.list` that fetched `fresh`: a request with a later tag is one the server
         /// had not seen when it answered.
         show_tag: CallTag,
-        fresh: steg_sdk::TabRecord,
+        tabs: Vec<steg_sdk::TabRecord>,
+        fresh: Box<steg_sdk::TabRecord>,
         outstanding: HashMap<CallTag, (steg_sdk::PaneId, String)>,
+        /// Attached by this cycle, so a switch that fails can let them go.
+        attached: Vec<steg_sdk::PaneId>,
         any_refused: bool,
     },
 }
@@ -565,6 +579,84 @@ fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: st
     }
 }
 
+/// The wire target of a tab, `session:tab`.
+fn tab_target(session: steg_sdk::SessionId, tab: steg_sdk::TabId) -> String {
+    format!("{session}:{tab}")
+}
+
+/// A call's parameters naming the session shown.
+fn session_params(attachment: &Attachment) -> Map<String, Value> {
+    Map::from_iter([(
+        "target".to_owned(),
+        Value::String(attachment.session_id.to_string()),
+    )])
+}
+
+/// Shows `fresh`, whose panes are all held, in place of the tab shown until now, in one step.
+fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
+    let leaves = fresh.layout.leaves();
+    // Ended panes too: the server holds their stream until a detach.
+    let gone: Vec<steg_sdk::PaneId> = attachment
+        .panes
+        .keys()
+        .filter(|pane_id| !leaves.contains(pane_id))
+        .copied()
+        .collect();
+    drop_panes(attachment, &gone);
+    attachment.tab_id = fresh.id;
+    attachment.tab_target = tab_target(attachment.session_id, fresh.id);
+    // A pane still held was moved here from the old tab: it now answers to this one.
+    for (pane_id, state) in &mut attachment.panes {
+        state.pane_target = format!("{}.{pane_id}", attachment.tab_target);
+        state.layout_gone = false;
+        state.declared_size.set(GridSize {
+            columns: size::MIN_COLUMNS,
+            rows: size::MIN_ROWS,
+        });
+    }
+    attachment.layout = fresh.layout;
+    attachment.current_pane = fresh.current_pane;
+    // Everything asked of the old tab's panes is moot.
+    attachment.unanswered_focus_request = None;
+    attachment.granted_focus = None;
+    attachment.undrawn_split = None;
+    // The new tab has been told no size, whatever the old one was.
+    attachment.declared_tab_size.set(GridSize {
+        columns: 0,
+        rows: 0,
+    });
+    declare_sizes_for_layout(
+        &attachment.layout,
+        attachment.content.get(),
+        &mut attachment.panes,
+        &mut attachment.writer,
+        &attachment.tab_target,
+        &attachment.declared_tab_size,
+        attachment.current_pane,
+    );
+}
+
+/// Stops showing these panes: lets go of a held button, detaches them and forgets them.
+fn drop_panes(attachment: &mut Attachment, gone: &[steg_sdk::PaneId]) {
+    for pane_id in gone {
+        let Some(mut state) = attachment.panes.remove(pane_id) else {
+            continue;
+        };
+        if state.ended.is_none()
+            && let Some(bytes) = force_release_bytes(&mut state.pointer_capture)
+        {
+            attachment.writer.send_input(state.stream, bytes);
+        }
+        attachment.streams.remove(&state.stream);
+        attachment.detaching.insert(state.stream);
+        let tag = attachment.next_call_tag.get();
+        attachment.next_call_tag.set(tag + 1);
+        attachment
+            .writer
+            .detach(tag, state.stream, state.pane_target);
+    }
+}
+
 /// Asks for `pane` to be closed, never by force: the server refuses while a program is running
 /// in it, and the pane then stays as it was.
 fn close_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
@@ -635,22 +727,17 @@ fn should_replace_phase_on_disconnect<V>(
     panes.is_empty() || !panes.values().all(is_ended)
 }
 
-/// Whether a decoded `TreeEvent` qualifies this attachment for a reconciliation cycle
-/// (`a-window-to-work-in` task 11, task.md's own "What to build"): `pane.created`,
-/// `pane.closed`, `tab.created` and `tab.closed` always do, cheaply and unconditionally -
-/// a fresh `tab.show`-and-diff is idempotent, so reconciling for a tab/pane that was never
-/// this attachment's own costs nothing beyond one round trip that finds no difference.
-/// `pane.focused`/`tab.focused` qualify only when their own `tab` field names the tab
-/// already shown (task.md's own words, literally) - every other variant (a session event,
-/// a cwd/title/bell/status/setting change) never qualifies at all.
-fn qualifies_for_reconciliation(event: &steg_sdk::TreeEvent, tab_id: steg_sdk::TabId) -> bool {
+/// Whether a tree event may have changed what the window shows: which tabs the session has,
+/// which is current, or the current tab's panes. `tab.focused` and `pane.focused` count for
+/// any tab, since either moves the current tab; the subscription covers this session only.
+fn qualifies_for_reconciliation(event: &steg_sdk::TreeEvent) -> bool {
     match event {
         steg_sdk::TreeEvent::PaneCreated { .. }
         | steg_sdk::TreeEvent::PaneClosed { .. }
         | steg_sdk::TreeEvent::TabCreated { .. }
-        | steg_sdk::TreeEvent::TabClosed { .. } => true,
-        steg_sdk::TreeEvent::PaneFocused { tab, .. }
-        | steg_sdk::TreeEvent::TabFocused { tab, .. } => *tab == tab_id,
+        | steg_sdk::TreeEvent::TabClosed { .. }
+        | steg_sdk::TreeEvent::PaneFocused { .. }
+        | steg_sdk::TreeEvent::TabFocused { .. } => true,
         steg_sdk::TreeEvent::SessionCreated { .. }
         | steg_sdk::TreeEvent::SessionClosed { .. }
         | steg_sdk::TreeEvent::SessionFocused { .. }
@@ -910,7 +997,7 @@ struct SettledFocus {
     current_pane: steg_sdk::PaneId,
 }
 
-/// Which focus stands once `fresh`, fetched by the `tab.show` tagged `show_tag`, is committed.
+/// Which focus stands once `fresh`, fetched by the `tab.list` tagged `show_tag`, is committed.
 /// Tags count up and the server takes one connection's requests in order, so a focus request
 /// with a later tag is one `fresh` knows nothing of: it stands, answered or not, as long as
 /// its pane is still there (R8). Any other gives way to `fresh` (R1).
@@ -1280,6 +1367,9 @@ impl AppWindow {
             watching: attached.watching,
             declared_tab_size: Cell::new(tab_wide_size),
             tab_id: attached.tab_id,
+            session_id: attached.session_id,
+            tabs: Vec::new(),
+            detaching: HashSet::new(),
             content: Cell::new(content),
             reconciliation: Reconciliation::Idle,
             reconciliation_pending: false,
@@ -1289,6 +1379,8 @@ impl AppWindow {
             granted_focus: None,
             undrawn_split: None,
         }));
+        // Reads the session's tabs, and catches a change made while attaching.
+        self.phase.begin_reconciliation_cycle();
         cx.notify();
     }
 
@@ -1307,11 +1399,24 @@ impl AppWindow {
     /// has no entry for is reported and otherwise discarded (never a panic, never routed
     /// to another pane, never ending the connection for every other pane too).
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
+        let shown = self.phase.shown_tab();
+        let stop = self.apply_client_event(event, cx);
+        // Text being composed was meant for a pane that is no longer shown.
+        if self.phase.shown_tab() != shown {
+            self.ime.unmark();
+        }
+        stop
+    }
+
+    fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         match event {
             ClientEvent::Update { stream, update } => {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
                 };
+                if attachment.detaching.contains(&stream) {
+                    return false;
+                }
                 let Some(state) =
                     resolve_stream(&attachment.streams, &mut attachment.panes, stream)
                 else {
@@ -1335,43 +1440,7 @@ impl AppWindow {
             // stops this receive task any more - only `Disconnected`, below, or the
             // window closing (`teardown`) ever does.
             ClientEvent::Ended { stream, reason } => {
-                if let Phase::Attached(attachment) = &mut self.phase {
-                    // `a-window-to-work-in` task 11's own half of the two-fact removal
-                    // rule: read before `resolve_ended_stream` removes `stream`'s own
-                    // entry from `streams` below, the only way to still have the pane id
-                    // in hand afterwards to remove it from `panes` outright, if the fresh
-                    // layout already dropped it first (`layout_gone`, set only by a
-                    // reconciliation cycle's own completion step).
-                    let pane_id = attachment.streams.get(&stream).copied();
-                    if let Some(state) =
-                        resolve_ended_stream(&mut attachment.streams, &mut attachment.panes, stream)
-                    {
-                        state.ended = Some(reason);
-                        // Task 10's own fix, review round 3 (orchestrator's own
-                        // decision): the pane ending while a button is held clears the
-                        // held state and sends nothing - there is nothing left to send
-                        // to.
-                        state.pointer_capture.clear();
-                        // The backstop against sending anything further (TASK-1.129) -
-                        // `Writer::disarm`, never `Writer::stop` (that method's own doc
-                        // has the full reasoning: `stop` would also end the reader's own
-                        // read for every pane on this connection, turning "this pane
-                        // ended" into "the connection ended").
-                        attachment.writer.disarm(stream);
-                        // Both facts are now true (task 11, task.md's "remove on
-                        // whichever arrives second"): the fresh layout already dropped
-                        // this pane, named here only by what it was already marked with,
-                        // and `Ended` has just arrived too - remove it at once, with no
-                        // further reconciliation cycle needed to notice.
-                        if state.layout_gone
-                            && let Some(pane_id) = pane_id
-                        {
-                            attachment.panes.remove(&pane_id);
-                        }
-                    } else {
-                        eprintln!("unexpected Ended for unregistered stream {stream}");
-                    }
-                }
+                self.phase.handle_ended(stream, reason);
                 cx.notify();
                 false
             }
@@ -1407,7 +1476,7 @@ impl AppWindow {
                 false
             }
             // A run-time `pane.attach`'s own reply - a reconciliation cycle's own second
-            // step, for each leaf `handle_show_reply` found missing from `panes`
+            // step, for each leaf `handle_tabs_reply` found missing from `panes`
             // (`a-window-to-work-in` task 11). `handle_pane_attach_reply` is the only
             // code that ever reads `Reconciliation::AwaitingAttaches`.
             ClientEvent::Attached { tag, result } => {
@@ -1419,18 +1488,10 @@ impl AppWindow {
                 }
                 false
             }
-            // Task 29's own groundwork, still true after task 11: nothing in this file
-            // calls `Writer::detach` - this task's own removal is two-fact bookkeeping
-            // alone (task.md's own words: "a pane is never removed from `panes` ahead of
-            // its own `Ended` frame"), never a detach the window itself asks for. The
-            // task that switches which tab is shown (`30-follow-the-sessions-current-
-            // tab`) is the one that detaches a tab's own panes on the way out - that is
-            // the first real caller of `Writer::detach`, and the first task that must
-            // give this arm a real body and the refused-detach-rearms-the-writer test
-            // `client.rs`'s own review round 2 left as an obligation here. Placeholder
-            // only, the same shape and the same reason `ClientEvent::Tree` had one task
-            // ago - do not write a handler for an event nothing in this file produces.
-            ClientEvent::Detached { .. } => false,
+            ClientEvent::Detached { stream, result, .. } => {
+                self.phase.handle_detached(stream, result.is_ok());
+                false
+            }
             // Folds the reply into `Scrollback` (success or refusal either way clears
             // `in_flight` - `Scrollback::apply_page`/`fail_fetch`'s own doc), then
             // repaints. A landed, successful reply is one of round 2's own re-drive
@@ -1444,6 +1505,9 @@ impl AppWindow {
                 let Phase::Attached(attachment) = &mut self.phase else {
                     return false;
                 };
+                if attachment.detaching.contains(&stream) {
+                    return false;
+                }
                 let Some(state) =
                     resolve_stream(&attachment.streams, &mut attachment.panes, stream)
                 else {
@@ -1467,13 +1531,62 @@ impl AppWindow {
 /// Following the server's tree: here, like input, so a test drives it without a window. Each
 /// method that can change what is drawn returns whether to repaint.
 impl Phase {
+    /// The tab the window shows.
+    fn shown_tab(&self) -> Option<steg_sdk::TabId> {
+        match self {
+            Self::Attached(attachment) => Some(attachment.tab_id),
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// A pane's program has ended: it stays drawn, ended, and takes no more input.
+    fn handle_ended(&mut self, stream: u32, reason: steg_sdk::EndReason) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment.detaching.contains(&stream) {
+            return;
+        }
+        // Read before `resolve_ended_stream` removes the entry, to remove the pane itself
+        // if the fresh layout already dropped it (`layout_gone`).
+        let pane_id = attachment.streams.get(&stream).copied();
+        let Some(state) =
+            resolve_ended_stream(&mut attachment.streams, &mut attachment.panes, stream)
+        else {
+            eprintln!("unexpected Ended for unregistered stream {stream}");
+            return;
+        };
+        state.ended = Some(reason);
+        // Nothing is left to send a held button's release to.
+        state.pointer_capture.clear();
+        // `disarm`, never `stop`: `stop` would end the connection for every other pane.
+        attachment.writer.disarm(stream);
+        // Both facts are now true, so no further cycle is needed to remove it.
+        if state.layout_gone
+            && let Some(pane_id) = pane_id
+        {
+            attachment.panes.remove(&pane_id);
+        }
+    }
+
+    /// The server's answer to a `pane.detach`. A refused one stays listed, so that whatever
+    /// still arrives on the stream goes on being ignored.
+    fn handle_detached(&mut self, stream: u32, detached: bool) {
+        if let Self::Attached(attachment) = self
+            && detached
+            && attachment.detaching.remove(&stream)
+        {
+            attachment.writer.deregister_stream(stream);
+        }
+    }
+
     /// The one trigger for a reconciliation cycle (`a-window-to-work-in` task 11).
     /// `qualifies_for_reconciliation` decides whether this event is one of the six task.md
     /// names; `on_qualifying_event` whether to start a cycle now or only queue one (the "one
     /// reconciliation at a time" rule). Nothing drawn changes until a cycle completes.
     fn handle_tree_event(&mut self, event: &steg_sdk::TreeEvent) {
         if let Self::Attached(attachment) = self
-            && qualifies_for_reconciliation(event, attachment.tab_id)
+            && qualifies_for_reconciliation(event)
             && on_qualifying_event(
                 &attachment.reconciliation,
                 &mut attachment.reconciliation_pending,
@@ -1483,7 +1596,7 @@ impl Phase {
         }
     }
 
-    /// The answer to a `pane.focus` (task 06) or a cycle's `tab.show` (task 11), told apart
+    /// The answer to a `pane.focus` or to one of a cycle's two calls, told apart
     /// only by the `CallTag` each waits on: every tag comes from the one counter
     /// `Attachment::next_call_tag`, so at most one handler takes any reply.
     fn handle_call_reply(
@@ -1498,41 +1611,23 @@ impl Phase {
             attachment.undrawn_split = None;
         }
         let focus_answered = self.handle_focus_reply(tag, &result);
-        self.handle_show_reply(tag, result) || focus_answered
+        self.handle_cycle_reply(tag, result) || focus_answered
     }
 
-    /// Starts a reconciliation cycle (`a-window-to-work-in` task 11): mints this
-    /// attachment's own next [`CallTag`] and sends `tab.show` for its own tab, moving
-    /// `reconciliation` to `AwaitingShow`. Called for a new event only by
-    /// `handle_tree_event`, and only once `on_qualifying_event` has already said this attachment is
-    /// `Idle` - never called while a cycle is already in flight.
+    /// Starts a reconciliation cycle: `session.show` for the current tab, then `tab.list`,
+    /// then a `pane.attach` for each pane not held yet. Nothing drawn changes until all of
+    /// them have answered. Only called while no cycle is in flight.
     fn begin_reconciliation_cycle(&mut self) {
         let Self::Attached(attachment) = self else {
             return;
         };
-        let tag = attachment.next_call_tag.get();
-        attachment.next_call_tag.set(tag + 1);
-        let mut params = Map::new();
-        params.insert(
-            "target".to_owned(),
-            Value::String(attachment.tab_target.clone()),
-        );
-        attachment.writer.call(tag, "tab.show".to_owned(), params);
-        attachment.reconciliation = Reconciliation::AwaitingShow { tag };
+        let params = session_params(attachment);
+        let tag = send_call(attachment, "session.show", params);
+        attachment.reconciliation = Reconciliation::AwaitingSession { tag };
     }
 
-    /// `tab.show`'s own reply (`a-window-to-work-in` task 11) - ignored outright if `tag`
-    /// does not match `Reconciliation::AwaitingShow`'s own (never this attachment's own
-    /// call, or a stale one from a cycle already finished some other way; today there is
-    /// only ever the one in-flight call this state names, but the check costs nothing and
-    /// stays honest about what it is for). A refusal (the shown tab itself closed, say) or
-    /// a reply that does not decode as a `TabRecord` is a soft, whole-cycle failure - task
-    /// 11's own named limit: nothing recovers the window from its own tab being gone. A tab
-    /// that has gone does mark its ended panes closed (`mark_ended_panes_closed`). Otherwise, diffs the
-    /// fresh layout's own leaves against `panes`: nothing missing completes the cycle at
-    /// once (`commit_reconciliation`); anything missing sends that pane's own
-    /// `pane.attach` and waits (`Reconciliation::AwaitingAttaches`).
-    fn handle_show_reply(
+    /// The reply to `session.show` or `tab.list`, ignored unless it is the one waited for.
+    fn handle_cycle_reply(
         &mut self,
         tag: CallTag,
         result: Result<Value, steg_sdk::ApiError>,
@@ -1540,46 +1635,110 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
-        let Reconciliation::AwaitingShow { tag: awaiting } = attachment.reconciliation else {
-            return false;
+        let current = match attachment.reconciliation {
+            Reconciliation::AwaitingSession { tag: awaiting } if awaiting == tag => None,
+            Reconciliation::AwaitingTabs {
+                tag: awaiting,
+                current,
+            } if awaiting == tag => Some(current),
+            Reconciliation::Idle
+            | Reconciliation::AwaitingSession { .. }
+            | Reconciliation::AwaitingTabs { .. }
+            | Reconciliation::AwaitingAttaches { .. } => return false,
         };
-        if awaiting != tag {
-            return false;
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                attachment.reconciliation = Reconciliation::Idle;
+                let repaint = error.code == steg_sdk::ErrorCode::NoSuchTarget
+                    && mark_ended_panes_closed(&mut attachment.panes);
+                self.maybe_start_pending_cycle();
+                return repaint;
+            }
+        };
+        match current {
+            None => {
+                self.handle_session_reply(value);
+                false
+            }
+            Some(current) => self.handle_tabs_reply(tag, current, value),
         }
-        let tab_gone =
-            matches!(&result, Err(error) if error.code == steg_sdk::ErrorCode::NoSuchTarget);
-        let fresh = result
-            .ok()
-            .and_then(|value| serde_json::from_value::<steg_sdk::TabRecord>(value).ok());
-        let Some(fresh) = fresh else {
-            attachment.reconciliation = Reconciliation::Idle;
-            let repaint = tab_gone && mark_ended_panes_closed(&mut attachment.panes);
-            self.maybe_start_pending_cycle();
-            return repaint;
+    }
+
+    fn handle_session_reply(&mut self, value: Value) {
+        let Self::Attached(attachment) = self else {
+            return;
         };
-        let fresh_leaves = fresh.layout.leaves();
-        let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh_leaves);
+        let Ok(session) = serde_json::from_value::<steg_sdk::SessionRecord>(value) else {
+            self.abandon_cycle();
+            return;
+        };
+        let params = session_params(attachment);
+        let tag = send_call(attachment, "tab.list", params);
+        attachment.reconciliation = Reconciliation::AwaitingTabs {
+            tag,
+            current: session.current_tab,
+        };
+    }
+
+    /// Sends a `pane.attach` for each pane of the current tab that is not held, or commits at
+    /// once when all of them are.
+    fn handle_tabs_reply(&mut self, tag: CallTag, current: steg_sdk::TabId, value: Value) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let found = serde_json::from_value::<Vec<steg_sdk::TabRecord>>(value)
+            .ok()
+            .and_then(|tabs| {
+                let fresh = tabs.iter().find(|tab| tab.id == current)?.clone();
+                Some((tabs, fresh))
+            });
+        let Some((tabs, fresh)) = found else {
+            self.abandon_cycle();
+            return false;
+        };
+        let new_leaves = decide_new_leaves_to_attach(&attachment.panes, &fresh.layout.leaves());
         if new_leaves.is_empty() {
             attachment.reconciliation = Reconciliation::Idle;
-            let repaint = self.commit_reconciliation(fresh, tag);
+            attachment.consecutive_uncommitted_cycles = 0;
+            let repaint = self.commit_reconciliation(tabs, fresh, tag);
             self.maybe_start_pending_cycle();
             return repaint;
         }
+        let tab_target = tab_target(attachment.session_id, fresh.id);
         let mut outstanding = HashMap::new();
         for pane_id in new_leaves {
             let attach_tag = attachment.next_call_tag.get();
             attachment.next_call_tag.set(attach_tag + 1);
-            let pane_target = format!("{}.{pane_id}", attachment.tab_target);
+            let pane_target = format!("{tab_target}.{pane_id}");
             attachment.writer.attach(attach_tag, pane_target.clone());
             outstanding.insert(attach_tag, (pane_id, pane_target));
         }
         attachment.reconciliation = Reconciliation::AwaitingAttaches {
             show_tag: tag,
-            fresh,
+            tabs,
+            fresh: Box::new(fresh),
             outstanding,
+            attached: Vec::new(),
             any_refused: false,
         };
         false
+    }
+
+    /// Ends a cycle that committed nothing: what it read was stale or unreadable, so it
+    /// fetches again at once, a bounded number of times.
+    fn abandon_cycle(&mut self) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        attachment.reconciliation = Reconciliation::Idle;
+        attachment.consecutive_uncommitted_cycles =
+            attachment.consecutive_uncommitted_cycles.saturating_add(1);
+        if should_retry_immediately(attachment.consecutive_uncommitted_cycles) {
+            self.begin_reconciliation_cycle();
+        } else {
+            self.maybe_start_pending_cycle();
+        }
     }
 
     /// A `pane.focus` reply, for a click or a key - ignored if it does not answer the outstanding
@@ -1614,7 +1773,7 @@ impl Phase {
     }
 
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
-    /// outright if `tag` is not one `handle_show_reply` is actually waiting on (not this
+    /// outright if `tag` is not one `handle_tabs_reply` is actually waiting on (not this
     /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
     /// `AttachedState` from the attach's own snapshot and registers the stream on the
     /// writer's own connection too (`Writer::register_stream`, `client.rs`'s own doc on
@@ -1648,6 +1807,7 @@ impl Phase {
         };
         let Reconciliation::AwaitingAttaches {
             outstanding,
+            attached: of_this_cycle,
             any_refused,
             ..
         } = &mut attachment.reconciliation
@@ -1659,6 +1819,8 @@ impl Phase {
         };
         if result.is_err() {
             *any_refused = true;
+        } else {
+            of_this_cycle.push(pane_id);
         }
         if let Ok(attached) = result {
             // A tab always has at least one pane already attached while a reconciliation
@@ -1720,7 +1882,9 @@ impl Phase {
         }
         let Reconciliation::AwaitingAttaches {
             show_tag,
+            tabs,
             fresh,
+            attached,
             any_refused,
             ..
         } = std::mem::replace(&mut attachment.reconciliation, Reconciliation::Idle)
@@ -1728,27 +1892,17 @@ impl Phase {
             unreachable!("just matched AwaitingAttaches above");
         };
         if any_refused {
-            // Review round 2's own "all or nothing" decision: a refused attach means
-            // `fresh` is stale by definition, so it is never committed - `layout`/
-            // `current_pane`/every removal stay exactly as the last successful commit
-            // left them. Every pane this cycle did successfully attach is already in
-            // `panes`/`streams` (above), just not named by any committed layout yet -
-            // the two invariants (every committed leaf has an entry; `current_pane` is
-            // one of them) hold trivially, since nothing committed changed at all.
-            attachment.consecutive_uncommitted_cycles =
-                attachment.consecutive_uncommitted_cycles.saturating_add(1);
-            if should_retry_immediately(attachment.consecutive_uncommitted_cycles) {
-                // The refusal is itself the evidence the tree moved again (task.md's
-                // own decision) - fetch once more without waiting for a further event,
-                // bounded above so a server that keeps refusing is never hammered.
-                self.begin_reconciliation_cycle();
-            } else {
-                self.maybe_start_pending_cycle();
+            // All or nothing: a refused attach means `fresh` is stale. A tab being switched
+            // to is let go whole; panes added to the shown tab wait, undrawn, for the next
+            // cycle.
+            if fresh.id != attachment.tab_id {
+                drop_panes(attachment, &attached);
             }
+            self.abandon_cycle();
             false
         } else {
             attachment.consecutive_uncommitted_cycles = 0;
-            let repaint = self.commit_reconciliation(fresh, show_tag);
+            let repaint = self.commit_reconciliation(tabs, *fresh, show_tag);
             self.maybe_start_pending_cycle();
             repaint
         }
@@ -1770,10 +1924,20 @@ impl Phase {
     /// describes) - and redeclares every touched pane's own size, in task 04's own order
     /// (`declare_sizes_for_layout`). The one place this cycle asks for a repaint:
     /// nothing drawn changes before this, whatever took to get here.
-    fn commit_reconciliation(&mut self, fresh: steg_sdk::TabRecord, show_tag: CallTag) -> bool {
+    fn commit_reconciliation(
+        &mut self,
+        tabs: Vec<steg_sdk::TabRecord>,
+        fresh: steg_sdk::TabRecord,
+        show_tag: CallTag,
+    ) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
         };
+        attachment.tabs = tabs;
+        if fresh.id != attachment.tab_id {
+            switch_tab(attachment, fresh);
+            return true;
+        }
         let fresh_leaves = fresh.layout.leaves();
         let settled = settle_focus(
             attachment.unanswered_focus_request,
@@ -4977,77 +5141,36 @@ mod qualifies_for_reconciliation_tests {
         SessionId::from_raw(raw)
     }
 
-    /// task.md's own words, literally: these four always qualify, whichever tab or pane
-    /// they name - a fresh `tab.show`-and-diff for the wrong tab is cheap and idempotent,
-    /// so there is nothing to filter here at all.
+    /// Whichever tab or pane they name: each can change what is shown.
     #[test]
-    fn pane_created_pane_closed_tab_created_and_tab_closed_always_qualify() {
-        let shown = tab(1);
-        let other = tab(2);
-        assert!(qualifies_for_reconciliation(
-            &TreeEvent::PaneCreated {
+    fn creations_closures_and_focus_changes_qualify_whichever_tab_they_name() {
+        for event in [
+            TreeEvent::PaneCreated {
                 id: pane(9),
-                tab: other,
-                label: None
+                tab: tab(2),
+                label: None,
             },
-            shown
-        ));
-        assert!(qualifies_for_reconciliation(
-            &TreeEvent::PaneClosed { id: pane(9) },
-            shown
-        ));
-        assert!(qualifies_for_reconciliation(
-            &TreeEvent::TabCreated {
-                id: other,
+            TreeEvent::PaneClosed { id: pane(9) },
+            TreeEvent::TabCreated {
+                id: tab(2),
                 session: session(1),
-                label: None
+                label: None,
             },
-            shown
-        ));
-        assert!(qualifies_for_reconciliation(
-            &TreeEvent::TabClosed { id: other },
-            shown
-        ));
-    }
-
-    /// task.md's own words: `pane.focused`/`tab.focused` qualify only when their own
-    /// `tab` names the tab already shown - the one place this function actually filters.
-    #[test]
-    fn pane_focused_and_tab_focused_qualify_only_for_the_tab_already_shown() {
-        let shown = tab(1);
-        let other = tab(2);
-        assert!(qualifies_for_reconciliation(
-            &TreeEvent::PaneFocused {
+            TreeEvent::TabClosed { id: tab(2) },
+            // A focus in another tab moves the session's current tab.
+            TreeEvent::PaneFocused {
                 session: session(1),
-                tab: shown,
-                pane: pane(1)
+                tab: tab(2),
+                pane: pane(1),
             },
-            shown
-        ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::PaneFocused {
+            TreeEvent::TabFocused {
                 session: session(1),
-                tab: other,
-                pane: pane(1)
+                tab: tab(2),
+                pane: pane(1),
             },
-            shown
-        ));
-        assert!(qualifies_for_reconciliation(
-            &TreeEvent::TabFocused {
-                session: session(1),
-                tab: shown,
-                pane: pane(1)
-            },
-            shown
-        ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::TabFocused {
-                session: session(1),
-                tab: other,
-                pane: pane(1)
-            },
-            shown
-        ));
+        ] {
+            assert!(qualifies_for_reconciliation(&event), "{event:?}");
+        }
     }
 
     /// Every other `TreeEvent` kind - a session event, a cwd/title/bell/exited/status
@@ -5055,64 +5178,45 @@ mod qualifies_for_reconciliation_tests {
     #[test]
     fn every_other_event_kind_never_qualifies() {
         let shown = tab(1);
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::SessionCreated {
-                id: session(1),
-                label: None
-            },
-            shown
-        ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::SessionClosed { id: session(1) },
-            shown
-        ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::SessionFocused {
-                session: session(1),
-                tab: shown,
-                pane: pane(1)
-            },
-            shown
-        ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::PaneCwdChanged {
-                pane: pane(1),
-                cwd: "/".to_owned()
-            },
-            shown
-        ));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::SessionCreated {
+            id: session(1),
+            label: None
+        }));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::SessionClosed {
+            id: session(1)
+        }));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::SessionFocused {
+            session: session(1),
+            tab: shown,
+            pane: pane(1)
+        }));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::PaneCwdChanged {
+            pane: pane(1),
+            cwd: "/".to_owned()
+        }));
         assert!(!qualifies_for_reconciliation(
             &TreeEvent::PaneTitleChanged {
                 pane: pane(1),
                 title: "x".to_owned()
-            },
-            shown
+            }
         ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::PaneBell { pane: pane(1) },
-            shown
-        ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::PaneExited {
-                pane: pane(1),
-                exit_code: 0
-            },
-            shown
-        ));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::PaneBell {
+            pane: pane(1)
+        }));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::PaneExited {
+            pane: pane(1),
+            exit_code: 0
+        }));
         assert!(!qualifies_for_reconciliation(
             &TreeEvent::PaneStatusChanged {
                 pane: pane(1),
                 status: None
-            },
-            shown
+            }
         ));
-        assert!(!qualifies_for_reconciliation(
-            &TreeEvent::SettingChanged {
-                name: "x".to_owned(),
-                value: "y".to_owned()
-            },
-            shown
-        ));
+        assert!(!qualifies_for_reconciliation(&TreeEvent::SettingChanged {
+            name: "x".to_owned(),
+            value: "y".to_owned()
+        }));
     }
 }
 
@@ -5210,7 +5314,7 @@ mod reconciliation_coalescing_tests {
     #[test]
     fn a_second_qualifying_event_while_one_is_in_flight_queues_instead_of_starting_a_second_cycle()
     {
-        let in_flight = Reconciliation::AwaitingShow { tag: 1 };
+        let in_flight = Reconciliation::AwaitingSession { tag: 1 };
         let mut pending = false;
         assert!(!on_qualifying_event(&in_flight, &mut pending));
         assert!(
@@ -5223,7 +5327,7 @@ mod reconciliation_coalescing_tests {
     /// exactly one pending cycle, never a second one queued behind the first.
     #[test]
     fn further_qualifying_events_while_still_busy_never_queue_a_second_pending_cycle() {
-        let in_flight = Reconciliation::AwaitingShow { tag: 1 };
+        let in_flight = Reconciliation::AwaitingSession { tag: 1 };
         let mut pending = false;
         on_qualifying_event(&in_flight, &mut pending);
         assert!(!on_qualifying_event(&in_flight, &mut pending));
@@ -6867,7 +6971,7 @@ mod reconciliation_cycle_tests {
 #[cfg(test)]
 mod attachment_tests {
     use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
@@ -6877,17 +6981,20 @@ mod attachment_tests {
     use gpui::{Bounds, Keystroke, MouseButton, MouseDownEvent, Subscription, Task, point, px};
     use serde_json::{Map, Value, json};
     use steg_sdk::{
-        ApiError, Connection, Direction, EndReason, ErrorCode, Incoming, Layout, Orientation,
-        PaneId, Ratio, Response, SessionId, TabId, TabRecord, TreeEvent, WireRole,
+        ApiError, Colour, Connection, Direction, EndReason, ErrorCode, Incoming, Layout,
+        MouseFormat, MouseMode, MouseTracking, Orientation, PaneId, Ratio, Response, SessionId,
+        SessionRecord, TabId, TabRecord, TreeEvent, WireRole,
     };
 
     use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, current_pane_for_display,
+        declare_sizes_for_layout,
     };
     use crate::actions::PaneAction;
     use crate::client::{Client, ClientEvent, Writer};
     use crate::clock::{Clock, SystemClock};
+    use crate::mouse;
     use crate::size::{self, GridSize};
 
     fn pane(raw: u64) -> PaneId {
@@ -6903,6 +7010,27 @@ mod attachment_tests {
         }
     }
 
+    /// The wire target of tab `raw` in the session every attachment here shows.
+    fn target_of(raw: u64) -> String {
+        format!("{}:{}", SessionId::from_raw(1), TabId::from_raw(raw))
+    }
+
+    fn pane_target(tab: u64, id: u64) -> String {
+        format!("{}.{}", target_of(tab), pane(id))
+    }
+
+    fn tab_record(id: u64, layout: Layout, current: u64) -> TabRecord {
+        TabRecord {
+            id: TabId::from_raw(id),
+            label: None,
+            title: None,
+            position: usize::try_from(id).expect("a small id"),
+            current_pane: pane(current),
+            layout,
+            shown_status: None,
+        }
+    }
+
     fn test_attachment(
         client: Client,
         writer: Writer,
@@ -6915,7 +7043,7 @@ mod attachment_tests {
             writer,
             _receive_task: Task::ready(()),
             _resize_subscription: Subscription::new(|| {}),
-            tab_target: "sess:tab".to_owned(),
+            tab_target: target_of(1),
             layout,
             current_pane,
             streams: panes
@@ -6929,6 +7057,9 @@ mod attachment_tests {
                 rows: size::MIN_ROWS,
             }),
             tab_id: TabId::from_raw(1),
+            session_id: SessionId::from_raw(1),
+            tabs: Vec::new(),
+            detaching: HashSet::new(),
             content: Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
                 gpui::size(px(600.0), px(400.0)),
@@ -7026,19 +7157,57 @@ mod attachment_tests {
             }
         }
 
-        /// Answers the oldest `tab.show`.
-        fn show(&mut self, phase: &mut Phase, layout: Layout, current: u64) {
-            let tab = TabRecord {
-                id: TabId::from_raw(1),
+        /// Answers the oldest `session.show`, naming tab `current`, and reads the `tab.list`
+        /// that follows.
+        fn fetch(&mut self, phase: &mut Phase, current: u64) {
+            let session = SessionRecord {
+                id: SessionId::from_raw(1),
                 label: None,
-                title: None,
                 position: 1,
-                current_pane: pane(current),
-                layout,
-                shown_status: None,
+                colour: Colour::Violet,
+                current_tab: TabId::from_raw(current),
             };
-            let tab = serde_json::to_value(tab).expect("a tab serialises");
-            self.answer(phase, "tab.show", Response::Ok(tab));
+            let session = serde_json::to_value(session).expect("a session serialises");
+            self.answer(phase, "session.show", Response::Ok(session));
+            assert_eq!(self.next(), list_tabs());
+        }
+
+        /// Answers the oldest `tab.list`.
+        fn list(&mut self, phase: &mut Phase, tabs: &[TabRecord]) {
+            let tabs = serde_json::to_value(tabs).expect("tabs serialise");
+            self.answer(phase, "tab.list", Response::Ok(tabs));
+        }
+
+        /// A whole fetch of a session whose one tab is the one shown.
+        fn show(&mut self, phase: &mut Phase, layout: Layout, current: u64) {
+            self.fetch(phase, 1);
+            self.list(phase, &[tab_record(1, layout, current)]);
+        }
+
+        /// The methods and pane or tab targets of everything called up to the next input.
+        fn calls_until_typed(&mut self) -> (Vec<(String, String)>, Sent) {
+            let mut calls = Vec::new();
+            loop {
+                match self.next() {
+                    Sent::Call(method, params) => {
+                        let target = params["target"].as_str().expect("a target").to_owned();
+                        calls.push((method, target));
+                    }
+                    typed @ Sent::Typed { .. } => return (calls, typed),
+                }
+            }
+        }
+
+        /// Reads the next call, a `pane.attach` not yet read, and answers it.
+        fn attach_next(&mut self, phase: &mut Phase, id: u64) {
+            while !self
+                .unanswered
+                .iter()
+                .any(|(_, method)| method == "pane.attach")
+            {
+                self.next();
+            }
+            self.attach(phase, id);
         }
 
         /// Answers the oldest `pane.attach`, for pane `id`.
@@ -7074,9 +7243,20 @@ mod attachment_tests {
         Response::Error(ApiError::new(ErrorCode::BadRequest, "refused"))
     }
 
-    fn show_tab() -> Sent {
-        let target = Map::from_iter([("target".to_owned(), json!("sess:tab"))]);
-        Sent::Call("tab.show".to_owned(), target)
+    fn session_call(method: &str) -> Sent {
+        let target = json!(SessionId::from_raw(1).to_string());
+        Sent::Call(
+            method.to_owned(),
+            Map::from_iter([("target".to_owned(), target)]),
+        )
+    }
+
+    fn show_session() -> Sent {
+        session_call("session.show")
+    }
+
+    fn list_tabs() -> Sent {
+        session_call("tab.list")
     }
 
     /// Panes 1, 2 and 3, left to right.
@@ -7105,7 +7285,7 @@ mod attachment_tests {
         }
         let panes = leaves
             .into_iter()
-            .map(|id| (id, test_pane(stream(id), &format!("sess:tab.{id}"))))
+            .map(|id| (id, test_pane(stream(id), &pane_target(1, id.into_raw()))))
             .collect();
         let attachment = test_attachment(client, writer, layout, panes, pane(current));
         (
@@ -7129,7 +7309,7 @@ mod attachment_tests {
 
     /// The only parameter most calls carry: the pane they act on.
     fn call_on(method: &str, id: u64) -> Sent {
-        let target = json!(format!("sess:tab.{}", pane(id)));
+        let target = json!(pane_target(1, id));
         Sent::Call(
             method.to_owned(),
             Map::from_iter([("target".to_owned(), target)]),
@@ -7195,13 +7375,14 @@ mod attachment_tests {
         let (mut phase, mut server) = attached(row(), 1);
         phase.act(PaneAction::Focus(Direction::Right), false);
         phase.handle_tree_event(&focused(2));
-        phase.act(PaneAction::Focus(Direction::Right), false);
         assert_eq!(server.next(), call_on("pane.focus", 2));
-        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
+        phase.act(PaneAction::Focus(Direction::Right), false);
         assert_eq!(server.next(), call_on("pane.focus", 3));
 
         server.answer(&mut phase, "pane.focus", done());
-        server.show(&mut phase, row(), 2);
+        server.list(&mut phase, &[tab_record(1, row(), 2)]);
         phase.type_key(&key("a"));
         assert_eq!(server.next_typed(), typed(9, b"a"));
 
@@ -7215,10 +7396,11 @@ mod attachment_tests {
     fn a_tab_fetched_before_a_move_does_not_undo_it_once_answered() {
         let (mut phase, mut server) = attached(side_by_side(), 1);
         phase.handle_tree_event(&created(3));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
         phase.act(PaneAction::Focus(Direction::Right), false);
-        assert_eq!(server.next(), show_tab());
         assert_eq!(server.next(), call_on("pane.focus", 2));
-        server.show(&mut phase, row(), 3);
+        server.list(&mut phase, &[tab_record(1, row(), 3)]);
         assert_eq!(server.next(), call_on("pane.attach", 3));
         server.answer(&mut phase, "pane.focus", done());
         server.attach(&mut phase, 3);
@@ -7230,10 +7412,11 @@ mod attachment_tests {
     fn a_refused_move_falls_back_to_the_tab_fetched_meanwhile() {
         let (mut phase, mut server) = attached(row(), 1);
         phase.handle_tree_event(&focused(3));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
         phase.act(PaneAction::Focus(Direction::Right), false);
-        assert_eq!(server.next(), show_tab());
         assert_eq!(server.next(), call_on("pane.focus", 2));
-        server.show(&mut phase, row(), 3);
+        server.list(&mut phase, &[tab_record(1, row(), 3)]);
         server.answer(&mut phase, "pane.focus", refused());
         phase.type_key(&key("a"));
         assert_eq!(server.next_typed(), typed(9, b"a"));
@@ -7243,10 +7426,11 @@ mod attachment_tests {
     fn a_move_to_a_pane_the_fetched_tab_has_lost_is_dropped() {
         let (mut phase, mut server) = attached(side_by_side(), 1);
         phase.handle_tree_event(&TreeEvent::PaneClosed { id: pane(2) });
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
         phase.act(PaneAction::Focus(Direction::Right), false);
-        assert_eq!(server.next(), show_tab());
         assert_eq!(server.next(), call_on("pane.focus", 2));
-        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        server.list(&mut phase, &[tab_record(1, Layout::Pane(pane(1)), 1)]);
         phase.type_key(&key("a"));
         assert_eq!(server.next_typed(), typed(7, b"a"));
     }
@@ -7259,7 +7443,7 @@ mod attachment_tests {
         assert_eq!(server.next(), call_on("pane.focus", 2));
         server.answer(&mut phase, "pane.focus", done());
         phase.handle_tree_event(&focused(1));
-        assert_eq!(server.next(), show_tab());
+        assert_eq!(server.next(), show_session());
         server.show(&mut phase, side_by_side(), 1);
         phase.type_key(&key("a"));
         assert_eq!(server.next_typed(), typed(7, b"a"));
@@ -7271,18 +7455,19 @@ mod attachment_tests {
     fn a_close_or_a_split_waits_for_the_last_split_to_be_drawn() {
         let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
         phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 1);
         phase.act(PaneAction::Split(Direction::Right), false);
         phase.handle_tree_event(&created(2));
-        assert_eq!(server.next(), show_tab());
         assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
-        server.show(&mut phase, Layout::Pane(pane(1)), 1);
+        server.list(&mut phase, &[tab_record(1, Layout::Pane(pane(1)), 1)]);
         server.answer(&mut phase, "pane.split", done());
         phase.act(PaneAction::Close, false);
         phase.act(PaneAction::Split(Direction::Down), false);
 
-        while server.next() != show_tab() {}
+        while server.next() != show_session() {}
         server.show(&mut phase, side_by_side(), 2);
-        assert_eq!(server.next(), call_on("pane.attach", 2));
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.attach"));
         server.attach(&mut phase, 2);
         phase.act(PaneAction::Close, false);
         loop {
@@ -7297,7 +7482,7 @@ mod attachment_tests {
     }
 
     /// Closing a tab's last pane closes the tab. One whose program had already ended gets no
-    /// second end frame, so the refused `tab.show` is all that says it has gone.
+    /// second end frame, so the refused `session.show` is all that says it has gone.
     #[test]
     fn closing_an_ended_last_pane_says_it_was_closed() {
         let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
@@ -7308,20 +7493,20 @@ mod attachment_tests {
         phase.handle_tree_event(&TreeEvent::TabClosed {
             id: TabId::from_raw(1),
         });
-        assert_eq!(server.next(), show_tab());
-        let gone = ApiError::new(ErrorCode::NoSuchTarget, "no such tab");
-        server.answer(&mut phase, "tab.show", Response::Error(gone));
+        assert_eq!(server.next(), show_session());
+        let gone = ApiError::new(ErrorCode::NoSuchTarget, "no such session");
+        server.answer(&mut phase, "session.show", Response::Error(gone));
         assert_eq!(ended(&phase, 1), Some(EndReason::Closed));
     }
 
     /// Only a tab that is gone means its panes are.
     #[test]
-    fn a_tab_show_refused_for_another_reason_leaves_an_ended_pane_as_it_was() {
+    fn a_fetch_refused_for_another_reason_leaves_an_ended_pane_as_it_was() {
         let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
         end_program(&mut phase, 1);
         phase.handle_tree_event(&focused(1));
-        assert_eq!(server.next(), show_tab());
-        server.answer(&mut phase, "tab.show", refused());
+        assert_eq!(server.next(), show_session());
+        server.answer(&mut phase, "session.show", refused());
         let exited = EndReason::ProgramExited { exit_code: 0 };
         assert_eq!(ended(&phase, 1), Some(exited));
     }
@@ -7415,7 +7600,7 @@ mod attachment_tests {
             let (mut phase, mut server) = attached(side_by_side(), 2);
             assert!(!phase.act(PaneAction::Split(direction), false));
             let mut params = Map::new();
-            params.insert("target".to_owned(), json!(format!("sess:tab.{}", pane(2))));
+            params.insert("target".to_owned(), json!(pane_target(1, 2)));
             params.insert("direction".to_owned(), json!(word));
             assert_eq!(server.next(), Sent::Call("pane.split".to_owned(), params));
         }
@@ -7459,13 +7644,296 @@ mod attachment_tests {
             writer,
             side_by_side(),
             HashMap::from([
-                (pane(1), test_pane(7, "sess:tab.1")),
-                (pane(2), test_pane(8, "sess:tab.2")),
+                (pane(1), test_pane(7, &pane_target(1, 1))),
+                (pane(2), test_pane(8, &pane_target(1, 2))),
             ]),
             pane(1),
         );
         assert_eq!(current_pane_for_display(&attachment), pane(1));
         attachment.unanswered_focus_request = Some((1, pane(2)));
         assert_eq!(current_pane_for_display(&attachment), pane(2));
+    }
+
+    /// Panes 3 and 4, side by side: the second tab's.
+    fn second_tab() -> TabRecord {
+        let layout = split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(3)),
+            Layout::Pane(pane(4)),
+        );
+        tab_record(2, layout, 3)
+    }
+
+    fn both_tabs(second: TabRecord) -> [TabRecord; 2] {
+        [tab_record(1, side_by_side(), 1), second]
+    }
+
+    /// Tab 1's two panes shown, with a fetch under way that names tab `fresh` as current.
+    fn switching_to(fresh: &TabRecord) -> (Phase, FakeServer) {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&TreeEvent::TabFocused {
+            session: SessionId::from_raw(1),
+            tab: fresh.id,
+            pane: fresh.current_pane,
+        });
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, fresh.id.into_raw());
+        server.list(&mut phase, &both_tabs(fresh.clone()));
+        (phase, server)
+    }
+
+    fn held_panes(phase: &Phase) -> Vec<u64> {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        let mut held: Vec<u64> = attachment.panes.keys().map(|id| id.into_raw()).collect();
+        held.sort_unstable();
+        held
+    }
+
+    fn shown(phase: &Phase) -> (u64, Layout) {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        (attachment.tab_id.into_raw(), attachment.layout.clone())
+    }
+
+    fn attach_call(tab: u64, id: u64) -> Sent {
+        let target = json!(pane_target(tab, id));
+        Sent::Call(
+            "pane.attach".to_owned(),
+            Map::from_iter([("target".to_owned(), target)]),
+        )
+    }
+
+    fn call_of(method: &str, target: String) -> (String, String) {
+        (method.to_owned(), target)
+    }
+
+    /// The old tab stays drawn and takes the keys until the last pane of the new one is
+    /// attached; then the new one replaces it, and only then are the old panes detached.
+    #[test]
+    fn a_switch_keeps_the_old_tab_until_every_new_pane_is_attached() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        assert_eq!(server.next(), attach_call(2, 3));
+        assert_eq!(server.next(), attach_call(2, 4));
+        server.attach(&mut phase, 3);
+        assert_eq!(shown(&phase), (1, side_by_side()));
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
+
+        if let Phase::Attached(attachment) = &mut phase {
+            // Already the size the new tab will be told: it must be told all the same.
+            declare_sizes_for_layout(
+                &attachment.layout,
+                attachment.content.get(),
+                &mut attachment.panes,
+                &mut attachment.writer,
+                &attachment.tab_target,
+                &attachment.declared_tab_size,
+                attachment.current_pane,
+            );
+        }
+        server.attach(&mut phase, 4);
+        assert_eq!(shown(&phase), (2, second_tab().layout));
+        assert_eq!(held_panes(&phase), [3, 4]);
+        phase.type_key(&key("b"));
+        let (calls, typed_after) = server.calls_until_typed();
+        assert_eq!(typed_after, typed(9, b"b"));
+
+        let switched: Vec<_> = calls
+            .into_iter()
+            .skip_while(|(method, _)| method != "pane.detach")
+            .collect();
+        let mut detached: Vec<String> = switched[..2]
+            .iter()
+            .map(|(method, target)| {
+                assert_eq!(method, "pane.detach");
+                target.clone()
+            })
+            .collect();
+        detached.sort();
+        assert_eq!(detached, [pane_target(1, 1), pane_target(1, 2)]);
+        let mut declared = switched[2..].to_vec();
+        declared.sort();
+        assert_eq!(
+            declared,
+            [
+                call_of("pane.declare-size", pane_target(2, 3)),
+                call_of("pane.declare-size", pane_target(2, 4)),
+                call_of("tab.declare-size", target_of(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fetch_of_the_tab_already_shown_rebuilds_nothing() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        let selection = |phase: &Phase| match phase {
+            Phase::Attached(attachment) => Rc::clone(&attachment.panes[&pane(1)].selection),
+            Phase::Connecting | Phase::Disconnected(_) => panic!("attached"),
+        };
+        let before = selection(&phase);
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.show(&mut phase, side_by_side(), 1);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        assert!(
+            calls
+                .iter()
+                .all(|(method, _)| method.ends_with("declare-size")),
+            "{calls:?}"
+        );
+        assert!(Rc::ptr_eq(&before, &selection(&phase)));
+    }
+
+    /// A pane moved between the tabs is held already: it keeps its stream and answers to
+    /// the new tab.
+    #[test]
+    fn a_pane_already_held_is_not_attached_again_and_takes_the_new_tabs_name() {
+        let layout = split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(2)),
+            Layout::Pane(pane(3)),
+        );
+        let (mut phase, mut server) = switching_to(&tab_record(2, layout, 2));
+        assert_eq!(server.next(), attach_call(2, 3));
+        server.attach(&mut phase, 3);
+        phase.act(PaneAction::Close, false);
+        phase.type_key(&key("a"));
+        let (calls, typed_after) = server.calls_until_typed();
+        assert_eq!(typed_after, typed(8, b"a"));
+        let of = |wanted: &str| -> Vec<String> {
+            calls
+                .iter()
+                .filter(|(method, _)| method == wanted)
+                .map(|(_, target)| target.clone())
+                .collect()
+        };
+        assert_eq!(of("pane.attach"), Vec::<String>::new());
+        assert_eq!(of("pane.detach"), [pane_target(1, 1)]);
+        assert_eq!(of("pane.close"), [pane_target(2, 2)]);
+    }
+
+    /// The server keeps an ended pane's stream until it is detached.
+    #[test]
+    fn an_ended_pane_of_the_old_tab_is_detached_too() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        end_program(&mut phase, 2);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        assert!(calls.contains(&call_of("pane.detach", pane_target(1, 2))));
+    }
+
+    #[test]
+    fn a_current_tab_missing_from_the_list_commits_nothing_and_fetches_again() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.fetch(&mut phase, 2);
+        server.list(&mut phase, &[tab_record(1, side_by_side(), 1)]);
+        assert_eq!(shown(&phase), (1, side_by_side()));
+        assert_eq!(server.next(), show_session());
+    }
+
+    /// All or nothing: the pane that did attach is let go, and the old tab is untouched.
+    #[test]
+    fn a_switch_with_a_refused_attach_lets_go_of_what_it_attached() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        server.attach_next(&mut phase, 3);
+        assert_eq!(server.next(), attach_call(2, 4));
+        server.answer(&mut phase, "pane.attach", refused());
+        assert_eq!(shown(&phase), (1, side_by_side()));
+        assert_eq!(held_panes(&phase), [1, 2]);
+        let target = json!(pane_target(2, 3));
+        assert_eq!(
+            server.next(),
+            Sent::Call(
+                "pane.detach".to_owned(),
+                Map::from_iter([("target".to_owned(), target)])
+            )
+        );
+        assert_eq!(server.next(), show_session());
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
+    }
+
+    #[test]
+    fn a_button_held_at_a_switch_is_released_before_its_pane_is_detached() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        if let Phase::Attached(attachment) = &mut phase {
+            let held = attachment.panes.get_mut(&pane(2)).expect("pane 2");
+            let mode = MouseMode {
+                tracking: MouseTracking::Normal,
+                format: MouseFormat::Sgr,
+            };
+            held.pointer_capture
+                .press(mouse::Button::Left, (10, 5), Some(mode));
+        }
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        // The other pane's detach may come first: the two are dropped in no set order.
+        let (before, released) = server.calls_until_typed();
+        assert_eq!(released, typed(8, b"\x1b[<0;11;6m"));
+        let detach_of_the_held = call_of("pane.detach", pane_target(1, 2));
+        assert!(!before.contains(&detach_of_the_held), "{before:?}");
+        let target = json!(pane_target(1, 2));
+        let next = loop {
+            if let Sent::Call(method, params) = server.next()
+                && params["target"] == target
+            {
+                break method;
+            }
+        };
+        assert_eq!(next, "pane.detach");
+    }
+
+    #[test]
+    fn what_still_arrives_for_a_dropped_stream_brings_nothing_back() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        phase.handle_ended(7, EndReason::Closed);
+        phase.handle_detached(7, true);
+        phase.handle_detached(8, false);
+        assert_eq!(held_panes(&phase), [3, 4]);
+        let Phase::Attached(attachment) = &phase else {
+            panic!("attached");
+        };
+        assert_eq!(attachment.detaching, HashSet::from([8]));
+        assert!(attachment.panes.values().all(|state| state.ended.is_none()));
+    }
+
+    #[test]
+    fn a_split_not_yet_drawn_does_not_hold_up_the_tab_switched_to() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        phase.act(PaneAction::Split(Direction::Right), false);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+        phase.act(PaneAction::Close, false);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        assert!(calls.contains(&call_of("pane.close", pane_target(2, 3))));
+    }
+
+    #[test]
+    fn events_during_a_cycle_bring_exactly_one_more() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        phase.handle_tree_event(&focused(1));
+        phase.handle_tree_event(&focused(2));
+        phase.handle_tree_event(&focused(1));
+        assert_eq!(server.next(), show_session());
+        server.show(&mut phase, side_by_side(), 1);
+        while server.next() != show_session() {}
+        server.show(&mut phase, side_by_side(), 1);
+        phase.type_key(&key("a"));
+        let (calls, _) = server.calls_until_typed();
+        assert!(
+            calls.iter().all(|(method, _)| method != "session.show"),
+            "{calls:?}"
+        );
     }
 }

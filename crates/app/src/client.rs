@@ -2706,113 +2706,60 @@ mod tests {
         );
     }
 
-    /// The other half of the same finding, over a real wire: two of the three id-colliding
-    /// calls above, written concurrently from independent threads with no shared thread or
-    /// lock over the one socket, produce bytes the fake server cannot cleanly tell apart as
-    /// two whole frames - the same condition `PROMPT_RETURN_CALLS`'s own sizing targets,
-    /// scaled up here so `handle.write_all` is guaranteed to issue more than one `write()`.
+    /// The other half of the same finding: `write_all` of a frame past the socket's buffer
+    /// takes more than one `write()`, so writers with no shared thread or lock can have
+    /// their pieces interleaved. The interleaving is made here by hand: left to real
+    /// threads it happens only sometimes, and the control then fails for nothing.
     #[test]
-    fn three_independent_connections_writing_concurrently_corrupt_the_wire() {
+    fn three_independent_connections_interleaved_writes_corrupt_the_wire() {
         const OVERSIZED_LEN: usize = 200_000;
-        let (server_side, app_side) = UnixStream::pair().expect("a socket pair");
-        let write_handles: Vec<UnixStream> = (0..3)
-            .map(|_| app_side.try_clone().expect("clone the write handle"))
-            .collect();
-        drop(app_side);
-
-        let threads: Vec<_> = write_handles
+        const PIECE: usize = 4096;
+        let frames: Vec<Vec<u8>> = [7_u32, 8, 9]
             .into_iter()
-            .zip([7_u32, 8, 9])
-            .map(|(mut handle, stream)| {
-                thread::spawn(move || {
-                    let mut connection = Connection::new(WireRole::Client, steg_sdk::description());
-                    connection.open_stream(stream);
-                    let bytes = vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN];
-                    if let Ok(frame) = connection.send_data(stream, &bytes) {
-                        let _ = handle.write_all(&frame);
-                    }
-                })
+            .map(|stream| {
+                let mut connection = Connection::new(WireRole::Client, steg_sdk::description());
+                connection.open_stream(stream);
+                let bytes = vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN];
+                connection
+                    .send_data(stream, &bytes)
+                    .expect("a data frame for an open stream")
             })
             .collect();
 
-        // Read *before* joining the writer threads, not after (this task's own bug,
-        // found by a hung suite, not assumed safe): each frame is far past the kernel's
-        // own socket buffer, so every thread blocks in `write_all` until this side reads
-        // - joining them first would deadlock forever, since none can finish until this
-        // loop runs, and this loop could not start until they finished.
         let mut server_connection = Connection::new(WireRole::Server, steg_sdk::description());
         for stream in [7_u32, 8, 9] {
             server_connection.open_stream(stream);
         }
-        let mut server_side = server_side;
-        server_side
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .expect("set a read timeout");
-        let mut clean_frames: HashMap<u32, Vec<u8>> = HashMap::new();
-        let mut malformed = false;
+        let mut pieces: Vec<_> = frames.iter().map(|frame| frame.chunks(PIECE)).collect();
         loop {
-            match server_connection.poll() {
-                Some(Incoming::Data { stream, bytes }) => {
-                    clean_frames.insert(stream, bytes);
-                    if clean_frames.len() == 3 {
-                        break;
-                    }
-                    continue;
-                }
-                Some(Incoming::Malformed(_)) => {
-                    malformed = true;
-                    break;
-                }
-                Some(_) => continue,
-                None => {}
+            let round: Vec<&[u8]> = pieces.iter_mut().filter_map(Iterator::next).collect();
+            if round.is_empty() {
+                break;
             }
-            let mut buf = [0_u8; 65536];
-            match server_side.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => server_connection.receive(&buf[..n]),
-                Err(ref err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    break;
-                }
-                Err(_) => break,
+            for piece in round {
+                server_connection.receive(piece);
             }
         }
-        // However the read loop ended (three clean frames, malformed, timeout or EOF), a
-        // writer thread can still be blocked in `write_all` with more bytes queued behind
-        // what was actually read - `shutdown` alone was tried first and was not enough to
-        // unblock a thread already inside a blocked `write()` syscall on this platform
-        // (found by this task's own bounded-join failure, not assumed); fully closing
-        // this side instead - dropping the only handle to it, never cloned - tears the
-        // connection down outright, which does reliably fail a peer's blocked write with
-        // `BrokenPipe` (Rust's own runtime ignores `SIGPIPE` so this surfaces as a plain
-        // `Err`, not a signal) - `write_all`'s `Err` is already discarded by each thread's
-        // own closure (`let _ = handle.write_all(&frame);`), so this is the one place that
-        // actually unblocks it.
-        drop(server_side);
-        for thread in threads {
-            // Bounded, the same reason every other thread-join in this file's own tests
-            // is: a broken mechanism (the shutdown above not actually unblocking a stuck
-            // write, on some platform or some day) fails this assertion within its own
-            // bound, never hangs the suite.
-            bounded(move || thread.join().expect("writer thread panicked"));
+
+        let mut clean_frames: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut malformed = false;
+        while let Some(incoming) = server_connection.poll() {
+            if let Incoming::Data { stream, bytes } = incoming {
+                clean_frames.insert(stream, bytes);
+            } else if matches!(incoming, Incoming::Malformed(_)) {
+                malformed = true;
+                break;
+            }
         }
 
         let three_clean_frames_decoded = !malformed
-            && clean_frames.len() == 3
             && [7_u32, 8, 9].into_iter().all(|stream| {
                 clean_frames.get(&stream)
                     == Some(&vec![u8::try_from(stream).unwrap_or(0); OVERSIZED_LEN])
             });
         assert!(
             !three_clean_frames_decoded,
-            "three independent Connections, each with its own cloned write handle and no \
-             shared thread or lock, writing concurrently, must fail to produce three clean \
-             frames on this exact oversized size - if they did, the control would be a \
-             strawman rather than a real failure mode",
+            "interleaved pieces of three frames must not decode as three clean frames",
         );
     }
 

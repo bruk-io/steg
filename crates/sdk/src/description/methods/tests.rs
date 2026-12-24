@@ -394,7 +394,13 @@ fn only_event_watch_and_pane_attach_have_anything_following_their_reply() {
 fn every_nested_reply_and_stream_item_names_a_real_sdk_type() {
     use crate::description::shapes::{Follows, Returns};
 
-    const KNOWN_NESTED_TYPES: &[&str] = &["TreeSnapshot", "PaneAttached", "ScreenUpdate", "Page"];
+    const KNOWN_NESTED_TYPES: &[&str] = &[
+        "TreeSnapshot",
+        "PaneAttached",
+        "ScreenUpdate",
+        "Page",
+        "Found",
+    ];
 
     fn assert_known(of: &str, dotted: &str) {
         assert!(

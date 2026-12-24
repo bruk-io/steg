@@ -98,6 +98,9 @@ pub enum Error {
         /// The side with no bordering split.
         direction: Direction,
     },
+    /// A resize counted in cells was asked of a tab no client has given a
+    /// size, so there are no cells to count.
+    TabHasNoSize(TabId),
     /// A swap was asked of two panes that are not both in the same tab
     /// (R9: that is "moved to another tab", a different capability).
     PanesNotInSameTab {
@@ -260,6 +263,12 @@ impl fmt::Display for Error {
             Error::NoSplitInDirection { pane, direction } => {
                 write!(f, "pane {pane} has no split bordering it {direction:?}")
             }
+            Error::TabHasNoSize(tab) => {
+                write!(
+                    f,
+                    "tab {tab} has no size yet, so its cells cannot be counted: no client has shown it"
+                )
+            }
             Error::PanesNotInSameTab { a, b } => {
                 write!(f, "panes {a} and {b} are not in the same tab")
             }
@@ -319,6 +328,7 @@ impl std::error::Error for Error {
             | Error::IncompleteTarget { .. }
             | Error::SplitTooSmall { .. }
             | Error::NoSplitInDirection { .. }
+            | Error::TabHasNoSize(_)
             | Error::PanesNotInSameTab { .. }
             | Error::AlreadyInTab { .. }
             | Error::ProgramAlreadyStarted(_)

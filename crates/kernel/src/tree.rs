@@ -1169,6 +1169,25 @@ impl Tree {
         tab.resize_pane(pane, direction, ratio)
     }
 
+    /// Moves the border on `direction`'s side of `pane` by `cells` that way, or the other way
+    /// when negative, stopping at R100's floor. Returns the ratio that split now has.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PaneNotFound`] if no tab holds that pane, [`Error::NoSplitInDirection`] if it
+    /// has no split bordering it on that side, and [`Error::TabHasNoSize`] if no client has
+    /// declared its tab's size.
+    pub fn resize_pane_by(
+        &mut self,
+        pane: PaneId,
+        direction: Direction,
+        cells: i64,
+    ) -> Result<Ratio, Error> {
+        self.tab_owning_pane_mut(pane)
+            .ok_or(Error::PaneNotFound(pane))?
+            .resize_pane_by(pane, direction, cells)
+    }
+
     /// Exchanges the positions of two panes in the same tab's layout
     /// (AC #3).
     ///

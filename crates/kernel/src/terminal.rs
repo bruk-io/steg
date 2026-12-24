@@ -106,6 +106,8 @@ pub struct Terminal {
     render: RenderState,
     cwd: Option<String>,
     title: String,
+    /// Which of `title` and `cwd` have been reported since [`Terminal::take_reported`].
+    reported: Reported,
     /// How many rows have been permanently retired within the current
     /// [`epoch`](Terminal::epoch) - the oldest row still retained has this
     /// as its [`RowId::offset`]. Incremented only across a [`write`](Terminal::write)
@@ -253,6 +255,15 @@ struct ReportedFacts {
     alternate_screen: bool,
 }
 
+/// What [`Terminal::take_reported`] says a program reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reported {
+    /// A title, by OSC 0 or OSC 2.
+    pub title: bool,
+    /// A working directory, by any sequence [`Terminal::cwd`] names.
+    pub cwd: bool,
+}
+
 /// What a shell reported about a prompt-marked command, from OSC 133
 /// (doc-9 R14; TASK-1.79). Only `C` (output started) and `D` (command
 /// ended) - this task's own scope; `A`/`B` (prompt/input start) are read
@@ -310,6 +321,7 @@ impl Terminal {
             render,
             cwd: None,
             title: String::new(),
+            reported: Reported::default(),
             rows_scrolled_off: 0,
             prune_anchor: None,
             epoch: 0,
@@ -815,10 +827,14 @@ impl Terminal {
         let events: Vec<Event> = self.engine.events().collect();
         for event in events {
             match event {
-                Event::TitleChanged(title) => self.title = title,
+                Event::TitleChanged(title) => {
+                    self.title = title;
+                    self.reported.title = true;
+                }
                 Event::PwdChanged(pwd) => {
                     if let Some(cwd) = parse_pwd(&pwd) {
                         self.cwd = Some(cwd);
+                        self.reported.cwd = true;
                     }
                 }
                 Event::SemanticPrompt(prompt) => {
@@ -1492,6 +1508,13 @@ impl Terminal {
         alternate_screen_of(&self.engine)
     }
 
+    /// Which of [`Terminal::title`] and [`Terminal::cwd`] a program has reported since the last
+    /// call, the same value again included: a second program may report what a first one did,
+    /// which the values alone do not show.
+    pub fn take_reported(&mut self) -> Reported {
+        std::mem::take(&mut self.reported)
+    }
+
     /// Every [`CommandMark`] queued since the last call (doc-9 R14, OSC
     /// 133; TASK-1.79). Drains what it returns - unlike `cwd`/`title`,
     /// which are continuous state a later report simply overwrites, this
@@ -1986,7 +2009,7 @@ mod tests {
     use ghostty_vt::screen::Screen as EngineScreen;
     use ghostty_vt::terminal::{Point, PointCoordinate, PointSpace};
 
-    use super::{CommandMark, CursorShape, Terminal};
+    use super::{CommandMark, CursorShape, Reported, Terminal};
 
     /// A small, self-contained, deterministic generator for the
     /// differential and property tests below (task 16's own standing
@@ -2316,6 +2339,28 @@ mod tests {
         term.write(b"\x1b]7;file:///tmp/%zzbad\x07");
 
         assert_eq!(term.cwd(), Some("/tmp/first"));
+    }
+
+    #[test]
+    fn a_title_or_folder_reported_again_counts_as_a_report() {
+        let mut term = Terminal::new(20, 5, 100).unwrap();
+        let title = Reported {
+            title: true,
+            cwd: false,
+        };
+        let cwd = Reported {
+            title: false,
+            cwd: true,
+        };
+        assert_eq!(term.take_reported(), Reported::default());
+        for _ in 0..2 {
+            term.write(b"\x1b]2;hello\x07");
+            assert_eq!(term.take_reported(), title);
+            term.write(b"\x1b]7;file:///tmp\x07");
+            assert_eq!(term.take_reported(), cwd);
+            term.write(b"plain output");
+            assert_eq!(term.take_reported(), Reported::default());
+        }
     }
 
     #[test]

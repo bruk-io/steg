@@ -912,6 +912,43 @@ impl Tree {
             .note_command_ended(exit_code, now, tick))
     }
 
+    /// Records what is in front in a pane's terminal ([`crate::Pane::title`]). True if that is
+    /// a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no tab in the tree holds a pane with that id.
+    pub fn note_title(&mut self, id: PaneId, title: Option<String>) -> Result<bool, Error> {
+        Ok(self.pane_anywhere_mut(id)?.note_title(title))
+    }
+
+    /// Records the folder a pane is in ([`crate::Pane::cwd`]). True if that is a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no tab in the tree holds a pane with that id.
+    pub fn note_cwd(&mut self, id: PaneId, cwd: String) -> Result<bool, Error> {
+        Ok(self.pane_anywhere_mut(id)?.note_cwd(cwd))
+    }
+
+    fn pane_anywhere_mut(&mut self, id: PaneId) -> Result<&mut Pane, Error> {
+        self.tab_owning_pane_mut(id)
+            .and_then(|tab| tab.pane_mut(id))
+            .ok_or(Error::PaneNotFound(id))
+    }
+
+    /// Ends every `Finished` status whose ten minutes have passed (doc-11 R83) and says whose
+    /// they were. [`crate::Pane::status`] already stopped reporting them at that moment; this
+    /// is how a caller learns that it did, when it wakes at [`Tree::next_status_deadline`].
+    pub fn expire_statuses(&mut self, now: Moment) -> Vec<PaneId> {
+        self.sessions
+            .iter_mut()
+            .flat_map(Session::tabs_mut)
+            .flat_map(Tab::panes_mut)
+            .filter_map(|pane| pane.expire_status(now).then_some(pane.id()))
+            .collect()
+    }
+
     /// Runs a pane's program again, in the same directory, with the same
     /// arguments (R97). Only the kernel's own state moves back to
     /// `Running`; actually spawning the new process is the server's job
@@ -2141,6 +2178,31 @@ mod tests {
                 steg_sdk::PaneId::from_raw(999)
             ))
         );
+    }
+
+    #[test]
+    fn a_title_and_a_folder_are_changes_only_when_they_differ() {
+        let mut tree = Tree::new();
+        let session = tree.new_session(None).unwrap();
+        let pane = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+        let program = steg_sdk::Program::Shell {
+            cwd: "/tmp".to_string(),
+        };
+        tree.start_program(pane, program).unwrap();
+        let cwd = |tree: &Tree| {
+            let pane = &tree.session(session).unwrap().tabs()[0].panes()[0];
+            pane.cwd().map(str::to_owned)
+        };
+
+        assert_eq!(cwd(&tree).as_deref(), Some("/tmp"));
+        assert_eq!(tree.note_cwd(pane, "/tmp".to_string()), Ok(false));
+        assert_eq!(tree.note_cwd(pane, "/usr".to_string()), Ok(true));
+        assert_eq!(cwd(&tree).as_deref(), Some("/usr"));
+
+        assert_eq!(tree.note_title(pane, None), Ok(false));
+        assert_eq!(tree.note_title(pane, Some("vim".to_string())), Ok(true));
+        assert_eq!(tree.note_title(pane, Some("vim".to_string())), Ok(false));
+        assert_eq!(tree.note_title(pane, None), Ok(true));
     }
 
     #[test]

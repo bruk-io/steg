@@ -9,18 +9,10 @@
 //! spike's answer, and what it did and did not cover, is in this module's own doc below
 //! [`ring_bands`] and in the pull request.
 //!
-//! A deliberate scope line, stated rather than silently assumed: the artifact's own working
-//! data and the script that drew its bar fills were never published to it (doc-17's own
-//! areas of concern, "The artifact holds the foundations as drawn pages only"), so the exact
-//! pixel formula behind a two-sided bar's own fill (the pane caption story's "waiting for
-//! you, at 40%" / "failed, at 80%" examples) cannot be reverse-engineered with confidence
-//! from the handful of drawn values the artifact shows. [`bar`] below implements the
-//! straightforward reading of the rule it *does* state in words ("the bar parts round the
-//! same mark, which sits in the middle as it does in the ring" - R12's own text) - each half
-//! independently filled for its own half of the total progress - which matches the artifact's
-//! own 100% (`Done`) and is close at 40% (`Blocked`), but is not pixel-identical to the one
-//! worked example at 80% (`Error`: this formula draws 30px where the artifact's own markup
-//! draws 26px). Named here and on the pull request rather than hidden.
+//! How much of a parted bar is filled is `project/App.dc.html`'s own arithmetic: each half
+//! takes its half of the progress, and a failed one's last [`BROKEN_END`] is broken off in a
+//! step. Its motion (the running segment sliding, the end crumbling) is not built: what is
+//! drawn is what the page draws with Reduce Motion on.
 
 use gpui::{Hsla, IntoElement, Pixels, canvas, div, point, prelude::*, px};
 
@@ -436,20 +428,73 @@ pub fn bar(status: Status, theme: &Theme, width: Pixels) -> impl IntoElement {
             } else {
                 theme.error()
             };
-            split_bar(width, track, colour, progress, badge_for(status, theme))
+            split_bar(
+                width,
+                track,
+                colour,
+                progress,
+                matches!(status, Status::Error { .. }),
+                bar_mark(status, colour),
+            )
         }
-        Status::Done => split_bar(width, track, theme.done(), 100.0, badge_for(status, theme)),
+        Status::Done => split_bar(
+            width,
+            track,
+            theme.done(),
+            100.0,
+            false,
+            bar_mark(status, theme.done()),
+        ),
     }
 }
 
-fn badge_for(status: Status, theme: &Theme) -> gpui::AnyElement {
-    let colour = match status {
-        Status::Blocked { .. } => theme.blocked(),
-        Status::Done => theme.done(),
-        Status::Error { .. } => theme.error(),
-        Status::RunningUnknown | Status::Running { .. } | Status::Bell => theme.blocked(),
-    };
-    badge_glyph(status, colour).into_any_element()
+/// The outlines of a parted bar's mark, in the 16-unit square the design draws marks in
+/// (`project/App.dc.html`, `marks`). None for a status whose bar does not part.
+fn mark_outlines(status: Status) -> &'static [&'static [(f32, f32)]] {
+    match status {
+        Status::Blocked { .. } => &[
+            &[(6.0, 5.6), (7.3, 5.6), (7.3, 10.4), (6.0, 10.4)],
+            &[(8.7, 5.6), (10.0, 5.6), (10.0, 10.4), (8.7, 10.4)],
+        ],
+        Status::Error { .. } => &[
+            &[(7.35, 4.9), (8.65, 4.9), (8.65, 8.8), (7.35, 8.8)],
+            &[(7.35, 9.8), (8.65, 9.8), (8.65, 11.1), (7.35, 11.1)],
+        ],
+        Status::Done => &[&[
+            (5.3, 8.2),
+            (6.2, 7.3),
+            (7.5, 8.6),
+            (9.9, 6.0),
+            (10.85, 6.9),
+            (7.55, 10.4),
+        ]],
+        Status::Running { .. } | Status::RunningUnknown | Status::Bell => &[],
+    }
+}
+
+/// The mark in the middle of a parted bar: larger than the ring's, since the design cuts its
+/// 14px from the middle nine units of the sixteen (`viewBox="3.5 3.5 9 9"`).
+fn bar_mark(status: Status, colour: Hsla) -> impl IntoElement {
+    div().w(px(14.0)).h(px(14.0)).child(
+        canvas(
+            |_bounds, _window, _cx| (),
+            move |bounds, (), window, _cx| {
+                let scale = bounds.size.width.as_f32() / 9.0;
+                let at = |(x, y): (f32, f32)| {
+                    bounds.origin + point(px((x - 3.5) * scale), px((y - 3.5) * scale))
+                };
+                for outline in mark_outlines(status) {
+                    let points: Vec<_> = outline.iter().copied().map(at).collect();
+                    let mut builder = gpui::PathBuilder::fill();
+                    builder.add_polygon(&points, true);
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, colour);
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 /// Which edge of a half-track's own *local* box a fill is anchored to, growing from
@@ -523,6 +568,7 @@ fn half_track(
     track: Hsla,
     fill_colour: Hsla,
     fill: HalfFill,
+    broken: bool,
 ) -> gpui::Div {
     let mut track_div = div()
         .absolute()
@@ -537,26 +583,44 @@ fn half_track(
     } else {
         track_div.left_0()
     };
-    let fill_width = px(width.as_f32() * fill.width_fraction);
+    let end = px(width.as_f32() * fill.width_fraction);
+    let whole = if broken { end - BROKEN_END } else { end };
     let mut fill_div = div()
         .absolute()
         .h_full()
-        .w(fill_width)
-        .rounded_r(px(2.0))
+        .w(whole.max(px(0.0)))
+        // The track's own rounding does not clip what is in it.
+        .rounded_l(px(2.0))
+        .when(!broken, |this| this.rounded_r(px(2.0)))
         .bg(fill_colour);
     fill_div = match fill.edge {
         FillEdge::Left => fill_div.left_0(),
         FillEdge::Right => fill_div.right_0(),
     };
-    track_div.child(fill_div)
+    let step = |top: f32, step_width: f32| {
+        div()
+            .absolute()
+            .left(whole)
+            .top(px(top))
+            .w(px(step_width))
+            .h(px(2.0))
+            .bg(fill_colour)
+    };
+    track_div.child(fill_div).when(broken, |this| {
+        this.child(step(0.0, 2.0)).child(step(2.0, 4.0))
+    })
 }
+
+/// How much of a failed bar's end is broken off, in two steps (`project/App.dc.html`, `B.g1`).
+const BROKEN_END: Pixels = px(4.0);
 
 fn split_bar(
     width: Pixels,
     track: Hsla,
     fill: Hsla,
     progress: f32,
-    badge: gpui::AnyElement,
+    broken: bool,
+    mark: impl IntoElement,
 ) -> gpui::Div {
     let half = px(width.as_f32() / 2.0 - 10.0);
     let (left, right) = split_bar_geometry(progress);
@@ -564,14 +628,28 @@ fn split_bar(
         .relative()
         .w(width)
         .h(px(14.0))
-        .child(half_track(false, half, track, fill, left))
-        .child(half_track(true, half, track, fill, right))
+        .child(half_track(
+            false,
+            half,
+            track,
+            fill,
+            left,
+            broken && right.width_fraction == 0.0 && left.width_fraction > 0.0,
+        ))
+        .child(half_track(
+            true,
+            half,
+            track,
+            fill,
+            right,
+            broken && right.width_fraction > 0.0,
+        ))
         .child(
             div()
                 .absolute()
                 .left(px(width.as_f32() / 2.0 - 7.0))
                 .top(px(0.0))
-                .child(badge),
+                .child(mark),
         )
 }
 

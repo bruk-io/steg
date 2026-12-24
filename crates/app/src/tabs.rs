@@ -23,7 +23,7 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels,
     Size, Window, div, point, prelude::*, px, size,
 };
-use steg_sdk::{PaneId, Status, TabId, TabRecord};
+use steg_sdk::{PaneId, PaneRecord, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::{icon_button, status};
 use steg_ui::foundations::{self, Theme};
@@ -134,10 +134,13 @@ pub(crate) fn tab_width(viewport: Pixels, count: usize) -> Pixels {
 
 /// What a tab is called: its label, else the program of its current pane. Empty until that
 /// program has been read.
-pub(crate) fn title(tab: &TabRecord, programs: &HashMap<PaneId, String>) -> String {
+pub(crate) fn title(tab: &TabRecord, records: &HashMap<PaneId, PaneRecord>) -> String {
     tab.label
         .clone()
-        .or_else(|| programs.get(&tab.current_pane).cloned())
+        .or_else(|| {
+            let pane = records.get(&tab.current_pane)?;
+            Some(pane.program.clone())
+        })
         .unwrap_or_default()
 }
 
@@ -161,8 +164,7 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
     shown: TabId,
-    programs: &HashMap<PaneId, String>,
-    statuses: &HashMap<PaneId, Status>,
+    records: &HashMap<PaneId, PaneRecord>,
     pointer: Pointer,
     viewport: Pixels,
     focus_handle: &FocusHandle,
@@ -188,15 +190,15 @@ where
                 on_pointer(spot),
                 tab::render(
                     ("tab", id.into_raw()),
-                    title(record, programs),
+                    title(record, records),
                     id == shown,
                     pointer.hovered == Some(spot),
                     pointer.held == Some(spot),
                     false,
                     record
                         .shown_status
-                        .and_then(|pane| statuses.get(&pane))
-                        .map(|status| ring(*status)),
+                        .and_then(|pane| records.get(&pane)?.status)
+                        .map(ring),
                     width,
                     focus_handle.clone(),
                     theme,
@@ -271,6 +273,7 @@ mod tests {
 
     use super::{Pointer, PointerChange, Spot, barful, chosen, pane_area, ring, tab_width, title};
     use crate::actions::TabAction;
+    use crate::caption::tests::record as pane_record;
     use crate::layout::pane_rectangles;
 
     fn record(label: Option<&str>) -> TabRecord {
@@ -366,9 +369,9 @@ mod tests {
 
     #[test]
     fn a_tab_is_called_its_label_else_its_current_panes_program() {
-        let programs = HashMap::from([(PaneId::from_raw(2), "shell".to_owned())]);
-        assert_eq!(title(&record(Some("build")), &programs), "build");
-        assert_eq!(title(&record(None), &programs), "shell");
+        let records = HashMap::from([(PaneId::from_raw(2), pane_record(2, "shell"))]);
+        assert_eq!(title(&record(Some("build")), &records), "build");
+        assert_eq!(title(&record(None), &records), "shell");
         assert_eq!(title(&record(None), &HashMap::new()), "");
     }
 }

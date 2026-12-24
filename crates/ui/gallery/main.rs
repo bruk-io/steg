@@ -548,11 +548,7 @@ fn icon_button_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement {
 /// draws: an active caption with its own controls hidden (`pane_caption`'s own module
 /// doc, top, on why `show_controls` exists and what the design is silent on) - labelled
 /// here exactly as that, not presented as something the artifact shows.
-fn pane_caption_gallery(
-    theme: &Theme,
-    muted: Hsla,
-    cx: &mut Context<Gallery>,
-) -> impl IntoElement + use<> {
+fn pane_caption_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
     struct Entry {
         label: &'static str,
         directory: Option<&'static str>,
@@ -680,12 +676,10 @@ fn pane_caption_gallery(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .children(entries.into_iter().enumerate().map(|(index, entry)| {
-            let id = format!("gallery-caption-{index}");
+        .children(entries.into_iter().map(|entry| {
             labeled(
                 entry.label,
                 pane_caption::render(
-                    id,
                     if entry.status.is_some() {
                         "cargo test"
                     } else {
@@ -696,9 +690,7 @@ fn pane_caption_gallery(
                     entry.status,
                     entry.show_controls,
                     entry.width,
-                    cx.focus_handle(),
                     theme,
-                    |_, _, _| {},
                 ),
                 muted,
             )
@@ -890,7 +882,7 @@ impl Render for Gallery {
         // with three unconstrained columns) - this makes it a layout invariant, not
         // something only re-checked by eye each time.
         let tabs = tab_gallery(theme, muted, cx);
-        let pane_captions = pane_caption_gallery(theme, muted, cx);
+        let pane_captions = pane_caption_gallery(theme, muted);
         let bar = bar_gallery(theme, cx);
 
         let other_values = other_named_values(theme);

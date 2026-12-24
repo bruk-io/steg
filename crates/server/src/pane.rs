@@ -59,7 +59,9 @@ use steg_kernel::{CommandMark, Terminal};
 use steg_sdk::{EndReason, Frame, Page, PaneId, RowId, Screen, ScreenUpdate, Size, encode_frame};
 
 use crate::error::Error;
+use crate::front::{Front, Groups};
 use crate::outbound::{EnqueueDataError, Outbound};
+use crate::process;
 use crate::pty::{LaunchSpec, ProgramLauncher};
 
 /// doc-9 R15's default scrollback, in lines. Not exposed as a parameter
@@ -258,6 +260,15 @@ impl RunGate {
         foreground_pgid() != Some(pid as i32)
     }
 
+    /// The current run's own process group and the one in the foreground, if both can be read.
+    /// The pane's program leads its own group, so its pid names it.
+    fn groups(&self) -> Option<Groups> {
+        let state = self.lock();
+        let own = i32::try_from(state.pid?).ok()?;
+        let front = state.foreground_pgid.as_ref()?()?;
+        Some(Groups { own, front })
+    }
+
     /// Signals `sig` to the current run's own pid, if `generation` is
     /// irrelevant here (any live pid is this call's target, whichever
     /// generation it belongs to - there is at most one live run at a
@@ -396,7 +407,7 @@ enum AttachState {
 /// What happened to a pane's program, reported out of its worker thread.
 /// TASK-1.41 reads this to compute richer status; TASK-1.46 forwards it as
 /// an event to clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEvent {
     /// The program running in `pane` ended with `exit_code`.
     Exited {
@@ -419,6 +430,20 @@ pub enum PaneEvent {
         pane: PaneId,
         /// The command's exit code, if the shell reported one.
         exit_code: Option<i32>,
+    },
+    /// What is in front in `pane` changed ([`crate::front`]).
+    TitleChanged {
+        /// The pane.
+        pane: PaneId,
+        /// Its new title: `None` when its own program is in front and has set none.
+        title: Option<String>,
+    },
+    /// The folder `pane` is in changed ([`crate::front`]).
+    CwdChanged {
+        /// The pane.
+        pane: PaneId,
+        /// The new folder.
+        cwd: String,
     },
     /// `pane`'s pseudo-terminal did not open on the first try, but did
     /// succeed after `attempts` attempts in total (TASK-1.112) - a retry
@@ -1153,6 +1178,8 @@ pub fn start(
         relay_handle,
     };
 
+    let front = Front::new(spec.cwd);
+    let worker_gate = Arc::clone(&gate);
     let worker = thread::Builder::new()
         .name(format!("steg-pane-{pane}"))
         .spawn(move || {
@@ -1164,6 +1191,8 @@ pub fn start(
                 pane,
                 events,
                 attach_tick,
+                &worker_gate,
+                front,
             );
         })
         .map_err(Error::Io)?;
@@ -1198,7 +1227,13 @@ pub fn start(
 /// coalescing real. A timeout clears `next_tick` and runs [`run_tick`];
 /// nothing re-arms it until the next dirtying command does. This is the
 /// whole of "no periodic wake-up": an idle or unattached pane calls
-/// `recv()` and nothing else, for ever, until a real command arrives.
+/// `recv()` and nothing else, for ever, until a real command arrives. A
+/// look at what is in front ([`crate::front`]) is a second deadline of the
+/// same kind, set by output and never by its own passing for long.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a thread's whole starting state, handed over once by its one caller"
+)]
 fn worker_loop(
     commands_rx: mpsc::Receiver<PaneCommand>,
     cols: u16,
@@ -1207,6 +1242,8 @@ fn worker_loop(
     pane: PaneId,
     events: Sender<PaneEvent>,
     attach_tick: Duration,
+    gate: &RunGate,
+    mut front: Front,
 ) {
     let Ok(mut terminal) = Terminal::new(cols, rows, DEFAULT_SCROLLBACK_LINES) else {
         return;
@@ -1243,14 +1280,22 @@ fn worker_loop(
     let mut ended: Option<EndReason> = None;
 
     loop {
-        let command = match next_tick {
+        // Checked before every command, not only on a timeout: a program that never stops
+        // printing leaves no gap for one.
+        if front.look_at().is_some_and(|at| at <= Instant::now()) {
+            look_in_front(&mut front, gate, pane, &events);
+        }
+        let deadline = [next_tick, front.look_at()].into_iter().flatten().min();
+        let command = match deadline {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match commands_rx.recv_timeout(remaining) {
                     Ok(command) => command,
                     Err(RecvTimeoutError::Timeout) => {
-                        next_tick = None;
-                        run_tick(&mut terminal, &mut tracked_seq, &mut attachments);
+                        if next_tick == Some(deadline) {
+                            next_tick = None;
+                            run_tick(&mut terminal, &mut tracked_seq, &mut attachments);
+                        }
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -1323,9 +1368,11 @@ fn worker_loop(
             PaneCommand::PtyBytes(bytes) => {
                 terminal.write(&bytes);
                 drain_command_marks(&mut terminal, pane, &events);
+                front.output(Instant::now(), &mut terminal, || gate.groups());
                 maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
             }
             PaneCommand::Exited(exit_code) => {
+                front.ended();
                 if let Some(running) = current.take() {
                     // Bounded, not a bare `join`: by the time this run's
                     // own relay thread sent this message, it is already
@@ -1740,6 +1787,23 @@ fn flush_ended(
         let _ = outbound.end_stream(attachment.stream, bytes);
         false // delivered - nothing more to do for this one
     });
+}
+
+/// Looks at what is in front in `pane` and reports what changed, on the same channel as every
+/// other [`PaneEvent`] and so in order with them.
+fn look_in_front(front: &mut Front, gate: &RunGate, pane: PaneId, events: &Sender<PaneEvent>) {
+    let changes = front.look(
+        Instant::now(),
+        gate.groups(),
+        process::group_name,
+        process::folder,
+    );
+    if let Some(title) = changes.title {
+        let _ = events.send(PaneEvent::TitleChanged { pane, title });
+    }
+    if let Some(cwd) = changes.folder {
+        let _ = events.send(PaneEvent::CwdChanged { pane, cwd });
+    }
 }
 
 /// Turns every [`CommandMark`] [`Terminal::take_command_marks`] has queued

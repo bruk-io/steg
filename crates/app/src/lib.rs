@@ -13,6 +13,7 @@
 
 mod accessibility;
 mod actions;
+mod caption;
 mod client;
 pub mod clock;
 mod ime;

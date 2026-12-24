@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     BlinkRequest, ClientKind, Connection, EndReason, ErrorCode, Frame, Incoming, PaneAttached,
-    Response, ScreenUpdate, WireRole as Role, description, encode_frame, parse_server_hello,
+    Response, ScreenUpdate, TreeEvent, WireRole as Role, description, encode_frame,
+    parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
@@ -1112,6 +1113,14 @@ fn typed_bytes_reach_a_real_program_in_order() {
     stop_server(&stop, handle);
 }
 
+/// One read, within the connection's own timeout.
+fn receive_some(stream: &mut UnixStream, connection: &mut Connection) {
+    let mut buf = [0_u8; 4096];
+    let n = stream.read(&mut buf).expect("something within the timeout");
+    assert!(n > 0, "the server closed the connection");
+    connection.receive(&buf[..n]);
+}
+
 /// AC #1: input makes the sender R91's "latest" and clears a `Finished`/
 /// `Failed` status (`Tree::note_input`, doc-11 R83) - proof item 2. A
 /// command pane whose command already exited is used so this does not
@@ -1153,8 +1162,29 @@ fn input_clears_a_finished_status() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let (mut watcher, mut watching) = connect_and_handshake(&socket_path);
+    let (_, bytes) = watching
+        .watch(None, Some("pane.status_changed"), true)
+        .expect("a valid watch");
+    watcher.write_all(&bytes).unwrap();
+    while !matches!(watching.poll(), Some(Incoming::Reply { .. })) {
+        receive_some(&mut watcher, &mut watching);
+    }
+
     let attached = attach(&mut stream, &mut connection, &pane);
     send_input(&mut stream, &connection, attached.stream, b"x");
+
+    let event = loop {
+        match watching.poll() {
+            Some(Incoming::Event { name, body }) => break TreeEvent::parse(&name, body),
+            Some(other) => panic!("expected an event, got {other:?}"),
+            None => receive_some(&mut watcher, &mut watching),
+        }
+    };
+    assert!(
+        matches!(event, Ok(TreeEvent::PaneStatusChanged { status: None, .. })),
+        "a client is told the status ended: {event:?}"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

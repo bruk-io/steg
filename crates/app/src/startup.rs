@@ -878,6 +878,8 @@ fn block_until<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -2242,5 +2244,104 @@ mod tests {
             "a stream id no attach reply ever carried must stay unknown - proving open_\
              stream is only called for a pane actually attached, never blanket-opened"
         );
+    }
+
+    // --- a quit and a reopen, against one real server ------------------------------------
+
+    /// The `steg` binary, built by cargo here: testing this package alone builds no other
+    /// package's binary, and this one may not depend on the server to run it in process.
+    fn built_steg() -> PathBuf {
+        let output = Command::new(env!("CARGO"))
+            .args(["build", "-p", "steg", "--message-format=json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::null())
+            .output()
+            .expect("run cargo");
+        assert!(output.status.success(), "could not build steg");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|message| message["target"]["name"] == "steg")
+            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+            .expect("cargo named no steg executable")
+    }
+
+    /// A server of this test's own, on its own socket and home, ended on drop.
+    struct RealServer {
+        child: Child,
+        dir: PathBuf,
+    }
+
+    impl RealServer {
+        fn start() -> Self {
+            let binary = built_steg();
+            let dir = env::temp_dir().join(format!("steg-app-{}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("make the server's directory");
+            let child = Command::new(binary)
+                .args(["server", "start"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &dir)
+                .env("STEG_SERVER", dir.join("s"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start the server");
+            Self { child, dir }
+        }
+
+        /// What [`run`] does, with this server's socket in place of the person's.
+        fn open_the_app(&self) -> Attached {
+            let options = ConnectOptions {
+                binary: PathBuf::new(),
+                socket_path: Some(self.dir.join("s")),
+                autostart: false,
+                connect_timeout: CONNECT_TIMEOUT,
+            };
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            let stream = loop {
+                match connect(&options) {
+                    Ok(stream) => break stream,
+                    Err(err) => assert!(Instant::now() < deadline, "no server: {err}"),
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+            // A program that stays running, and is not the person's shell.
+            attach_over(stream, &slot, READ_TIMEOUT, &["/bin/cat".to_owned()])
+                .expect("the app's startup should attach")
+        }
+    }
+
+    impl Drop for RealServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// `a-window-to-work-in` R23.
+    #[test]
+    fn reopening_the_app_finds_the_same_session_tab_and_pane() {
+        let server = RealServer::start();
+        let shown = |attached: &Attached| {
+            let panes: Vec<PaneId> = attached.panes.iter().map(|pane| pane.pane_id).collect();
+            (
+                attached.session_id,
+                attached.tab_id,
+                attached.current_pane,
+                panes,
+            )
+        };
+        // Dropping what the first run attached closes its connection: the quit.
+        let first = shown(&server.open_the_app());
+        let reopened = server.open_the_app();
+        assert_eq!(shown(&reopened), first);
+        assert_eq!(reopened.sessions.len(), 1, "a second session was made");
     }
 }

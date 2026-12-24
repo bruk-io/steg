@@ -12,6 +12,7 @@ pub mod group_label;
 pub mod icon;
 pub mod icon_button;
 pub mod key_cap;
+pub mod outline;
 pub mod status;
 pub mod swatch;
 pub mod tooltip;

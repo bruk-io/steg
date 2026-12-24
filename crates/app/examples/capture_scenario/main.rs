@@ -75,7 +75,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyWindowHandle, Empty, HeadlessAppContext, WindowAppearance, prelude::*, px, size};
 use scenario::{Appearance, PaneProgram};
 use serde_json::{Map, Value, json};
-use steg_app::AppWindow;
+use steg_app::{Accessibility, AppWindow};
 use steg_sdk::{
     ClientKind, ConnectOptions, Connection, Incoming, PaneAttached, Response, WireRole, connect,
     description, parse_server_hello,
@@ -299,10 +299,9 @@ fn main() {
                     cx,
                     scenario.program.argv().to_vec(),
                     Rc::clone(&scenario_clock) as Rc<dyn steg_app::clock::Clock>,
-                    if scenario.reduce_motion {
-                        || true
-                    } else {
-                        || false
+                    Accessibility {
+                        reduce_motion: always(scenario.reduce_motion),
+                        increase_contrast: always(scenario.increase_contrast),
                     },
                     match scenario.appearance {
                         Appearance::Light => |_| WindowAppearance::Light,
@@ -506,6 +505,11 @@ fn start_probe_in_the_throwaway_home(
         );
     }
     session
+}
+
+/// A setting that is `on` whenever it is read.
+fn always(on: bool) -> fn() -> bool {
+    if on { || true } else { || false }
 }
 
 /// The id of the first thing `method` lists in `target`: a fresh session has one tab, and that

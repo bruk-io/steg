@@ -10,7 +10,7 @@
 //! `mod.rs` hold `mod` and `pub use` lines only"). `AppWindow` itself carries one later,
 //! disclosed exception to "not a wider one" - `window.rs`'s own doc on
 //! `AppWindow::last_applied_seq` says why. [`TitleBarAction`] is what `AppWindow::new`'s own
-//! argument is told.
+//! argument is told, and [`Accessibility`] is where it reads two of macOS's settings.
 
 mod accessibility;
 mod actions;
@@ -47,5 +47,6 @@ mod tooltip;
 mod traffic_lights;
 mod window;
 
+pub use accessibility::Accessibility;
 pub use strip::TitleBarAction;
 pub use window::{AppWindow, run};

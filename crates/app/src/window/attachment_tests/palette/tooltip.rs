@@ -24,7 +24,7 @@ const EACH: [Reached; 3] = [Reached::Waiting, Reached::Shown, Reached::Fading];
 /// Motion is on is asked of every window for the whole app.
 fn open(cx: &mut TestAppContext) -> Shown<'_> {
     let mut shown = Shown::new(cx);
-    shown.with(|window, _, _| window.reduce_motion = || false);
+    shown.with(|window, _, _| window.accessibility.reduce_motion = || false);
     shown.with(|_, window, _| window.activate_window());
     shown.with(|_, window, _| window.refresh());
     shown
@@ -309,7 +309,7 @@ fn a_tabs_tooltip_fades_too_when_the_pointer_leaves_the_whole_tab(cx: &mut TestA
 fn with_reduce_motion_it_comes_and_goes_in_one_frame(cx: &mut TestAppContext) {
     let mut shown = open(cx);
     shown.with(|window, _, cx| {
-        window.reduce_motion = || true;
+        window.accessibility.reduce_motion = || true;
         cx.notify();
     });
     shown.rest_on(Button::Palette);

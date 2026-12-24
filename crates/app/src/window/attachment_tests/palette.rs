@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::*;
+use crate::accessibility::Accessibility;
 use crate::actions::TABLE;
 use crate::caption;
 use crate::ime::ImeState;
@@ -25,6 +26,7 @@ use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 mod closing;
 mod colour;
+mod contrast;
 mod ended;
 mod fills;
 mod find;
@@ -612,7 +614,10 @@ impl<'a> Shown<'a> {
                 scrolls: Scrolls::default(),
                 status_motion: StatusMotion::new(Rc::clone(&clock)),
                 clock,
-                reduce_motion: || true,
+                accessibility: Accessibility {
+                    reduce_motion: || true,
+                    increase_contrast: || false,
+                },
                 strip: Strip::default(),
                 act_as_title_bar: Rc::new(move |action, _| record.borrow_mut().push(action)),
                 drawn_full_screen: false,

@@ -36,6 +36,14 @@ kind: plan
 - crates/ui/src/organisms/bar.rs (new)
 - crates/ui/src/molecules/mod.rs
 - crates/ui/src/organisms/mod.rs
+- crates/server/examples/zsh_server.rs (new)
+- crates/app/scenarios/typed-command-status.toml (new)
+- justfile
+- crates/server/src/zsh.rs (new)
+- crates/server/src/zsh/zshenv (new)
+- crates/server/src/lib.rs
+- crates/server/src/runtime/start.rs
+- crates/server/tests/zsh.rs (new)
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -279,9 +287,55 @@ A functional test with no window (`crates/app/CLAUDE.md`'s own rule): against on
 
 Proof: the test above, with its own negative control (change `find_or_make_session` to always mint a fresh session and confirm the test fails). `just test -p steg-app`.
 
+### Step 20: The headless capture tool can draw a real zsh that reads a throwaway home
+
+Groundwork for Step 21's pictures. Today a scenario cannot show a typed command's status: its pane is always a command pane, which ignores prompt marks (`Pane::note_command_output_started`, `crates/kernel/src/pane.rs`), and the tool refuses the login shell because that would draw the person's own.
+
+A scenario may give `zshrc = """..."""` in place of `program`, never both. For such a scenario the `capture-scenario` recipe starts `crates/server/examples/zsh_server.rs` instead of `steg server start`: `steg_server::serve` with a `LoginShell` whose `argv0` is `/bin/zsh` and whose home is a folder inside the run's own socket directory, holding that `.zshrc` and nothing else, the way `with_zsh` in `crates/server/tests/front.rs` already does it. `base_env` holds `HOME` and a fixed `PATH` only. The first pane is then a shell pane, and the check that it runs what the scenario names expects `shell`. The tool also asks the server for the pane's folder and refuses to draw unless it is that throwaway home. Every other scenario runs as before.
+
+Proof: parser tests for `zshrc` alone, both and neither; a still of a prompt set in the scenario's `.zshrc`; the refusal seen when the recipe is pointed at an ordinary server. `just test -p steg-app -p steg-server`.
+
+### Step 21: In a stock zsh, a command a person types shows as running, then finished or failed
+- delivers: R24, R25
+
+Needs Step 20, for its pictures only. The kernel, sdk and app already do the rest.
+
+**Choosing.** A new module, `crates/server/src/zsh.rs`, decides whether a shell pane gets steg's part, and `launch_spec` (`crates/server/src/runtime/start.rs`) adds the variables it returns, for `Program::Shell` only. It returns none, and the shell starts as it does today, when any of these holds:
+
+- the login shell's file name is not `zsh`;
+- the server has no bound address (most unit tests);
+- `/etc/zshenv` contains the text `ZDOTDIR`, or exists and cannot be read. That file runs before steg's. One that says `: ${ZDOTDIR:=...}` would see steg's value, keep it, and lose the person's own folder when steg puts back "unset";
+- steg's file cannot be put in place.
+
+Otherwise `ZDOTDIR` is steg's folder, and `STEG_ZDOTDIR` carries the login environment's own `ZDOTDIR` only if it had one. The decision is a pure function over the shell's name, what reading `/etc/zshenv` gave, and that environment.
+
+**The file.** `crates/server/src/zsh/zshenv` is built in with `include_str!` and put at `<socket path>.zsh/.zshenv`, beside the lock file, in the directory `paths::directory_is_safe` already vouches for. Before each zsh shell pane starts: make the folder with mode 0700 if it is missing, refuse one that is a link, not ours or writable by others, and if the file is missing or different write it under a temporary name and rename it.
+
+**What the file does,** in this order, at top level and never inside a function, so that a plain `typeset` in the person's `.zshenv` stays global:
+
+1. Puts `ZDOTDIR` back from `STEG_ZDOTDIR`, or unsets it, and unsets `STEG_ZDOTDIR`.
+2. If the shell is interactive, appends one function each to `preexec_functions` and `precmd_functions`.
+3. Sources the person's `.zshenv` from the restored folder, if there is one, as its last act.
+
+`preexec` sends `C`. `precmd` saves `$?` first, sends nothing if no command had started, and otherwise sends `D` with that code. Both run under `emulate -L zsh`, read their one flag as `${name-}` and use no array index, so `ksharrays` and `nounset` in the person's configuration cannot break them.
+
+**Ctrl-Z.** A suspended command has not ended, so it must not show as failed. zsh reports it as 128 plus the stop signal, and macOS numbers those signals differently from Linux: Ctrl-Z gives 146 here, not 148 (tried with `/bin/zsh`). For 145, 146, 149 and 150 (macOS's SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU) `precmd` sends `D` with no code, which the kernel already takes as "back to idle" (`Pane::note_command_ended`). `fg` starts a new command and shows its real end. The cost: a program that itself exits with one of those codes shows no status.
+
+**Tests,** in `crates/server/tests/zsh.rs`, on a real server and a real `/bin/zsh`, with a throwaway home:
+
+- The status events for a command that waits, one that exits 0, one that exits 7 and an empty line, with an empty `.zshrc`; then again with `setopt ksharrays nounset` in it.
+- Ctrl-Z on a waiting command: running, then no status, never failed; then `fg` and a normal end: running, then finished.
+- The configuration loads the same. `.zshenv`, `.zprofile`, `.zshrc` and `.zlogin` each append their name, `ZDOTDIR` and `HISTFILE` to a file. The same shell is started on a pseudo-terminal without steg's variables, and the two files must be equal; `.zshrc` also sets an alias and a prompt, and the `.zshenv` a plain `typeset` variable, all read back at the prompt. Run with no `ZDOTDIR`, with one inherited from the login environment, and with one set by `.zshenv`.
+- `.zprofile` and `.zlogin` run only in a login shell, which a steg pane's is not. The test above expects neither in a pane, and a second one starts `/bin/zsh -l` with the variables `zsh.rs` returns and expects all four, in order.
+- With a plain file where steg's folder should be, the person's `.zshrc` still loads. With steg's file deleted between two panes, the second pane loads the configuration and shows a status.
+
+Unit tests in `zsh.rs`: each reason to add nothing, the conditional `/etc/zshenv` line among them, and an inherited `ZDOTDIR` carried through, empty or not. Negative control, on the pull request: with step 1 of the file removed, the comparison fails.
+
+Pictures: `typed-command-status.toml`, with a `.zshrc` that sets a prompt and an alias. Stills of the caption running, finished and failed after typed commands, the alias's output in view, and of an unselected tab's ring. `just test -p steg-server`, then `just check`.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. Steps 11, 17, 18 and 19 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. Steps 11, 17, 18, 19 and 20 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -293,6 +347,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 16's own buttons, and the exact icons they draw, depend on a direct artifact read at the time that step is built (C-buttons).** If what is found there does not match "a split and a close are among them," the task built from Step 16 says so and this plan's own assumption is wrong, not silently worked around.
 - **C-click's two orchestrator-made decisions (the focusing click is swallowed; the wheel follows the pointer) are Bruk's to overturn.** Steps 6 and the wheel half of it are built to those decisions; if either is overturned after this plan is accepted, only that one step's own hit-test outcome needs to change, not the rectangle or attachment machinery around it.
 - **C-sequencing and C-selection (the spec's own concerns; overtaken: Steps 1-9's built parts are on `main`, and selection is now built before Step 11): Steps 1-9 cannot be parallelised, and `a-terminal-to-use-every-day`'s own selection task (not yet built) lands after this whole plan, on top of several panes from the start.** Named here as a heads-up for that task's own plan, not something this one has to solve.
+- **Step 21 can cost a person their configuration, the worst thing in this plan that could happen quietly.** With `ZDOTDIR` pointing at a folder with no `.zshenv`, zsh skips every file of theirs and says nothing. Hence the check before every pane, the fallback to a plain start, and the comparison test. Left over: an `/etc/zshenv` that sets `ZDOTDIR` conditionally from another file it reads.
 
 ## Proof
 
@@ -319,3 +374,5 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R21**: Step 17's `ratio_from_drag` unit test and its capture-scenario drag.
 - **R22**: Step 15's capture-scenario (finished and failed) and its status-to-indicator unit test.
 - **R23**: Step 19's window-less functional test, with its own negative control.
+- **R24**: Step 21's status-event tests in `crates/server/tests/zsh.rs`, Ctrl-Z included, and the `typed-command-status` stills.
+- **R25**: Step 21's comparison, login-shell and failed-write tests in the same file, its unit tests, and the still showing the prompt, the alias and the status together.

@@ -249,12 +249,12 @@ impl OnePane {
 #[test]
 fn a_walk_over_ten_thousand_rows_finds_each_match_once() {
     let mut one = OnePane::new();
-    let lines: String = (0..9_000).map(|i| format!("line {i} Fox\r\n")).collect();
+    let lines: String = (0..10_000).map(|i| format!("line {i} Fox\r\n")).collect();
     one.print(&lines, "THE END");
 
     let found = one.walk("fox", 80);
-    assert_eq!(found.len(), 9_000);
-    for (found, i) in found.iter().zip((0..9_000_u64).rev()) {
+    assert_eq!(found.len(), 10_000);
+    for (found, i) in found.iter().zip((0..10_000_u64).rev()) {
         let column = u16::try_from(format!("line {i} ").len()).unwrap();
         assert_eq!((found.start.row.offset, found.start.column), (i, column));
         assert_eq!(

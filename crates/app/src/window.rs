@@ -30,6 +30,7 @@ use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
 use crate::divider::{self, Divider, Drag};
+use crate::empty;
 use crate::ime::{self, ImeState};
 use crate::keys;
 use crate::layout;
@@ -146,6 +147,9 @@ struct Attachment {
     current_pane: steg_sdk::PaneId,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
+    /// The font's measurements, taken once and given to each pane: with no session open there is
+    /// no pane to take them from.
+    metrics: CellMetrics,
     /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
     /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
     /// `false` when the server refused it or its reply did not decode. No
@@ -167,8 +171,12 @@ struct Attachment {
     tab_id: steg_sdk::TabId,
     /// The session shown, whose current tab the window follows.
     session_id: steg_sdk::SessionId,
+    /// What the session shown was called, once it has ended and no other has been opened: no
+    /// session is open. There are then no panes and no tabs, and `session_id`, `tab_id`,
+    /// `current_pane` and `layout` are still those of the one that ended.
+    ended_name: Option<String>,
     /// The server's sessions as the last re-read fetched them, in its order. The one shown is
-    /// always among them once read, even after it has ended.
+    /// always among them once read, until no session is open.
     sessions: Vec<steg_sdk::SessionRecord>,
     /// Whether the last `session.list` still had the session shown.
     shown_is_listed: bool,
@@ -251,8 +259,8 @@ struct Attachment {
     /// close or a split would act on the wrong pane. Ends when the call is refused, or a tab
     /// fetched after it is committed.
     undrawn_pane: Option<CallTag>,
-    /// Whether the session shown has ended, so that no tab or pane will take the place of
-    /// the ones drawn.
+    /// Whether the connection was lost after every pane had ended, so that no tab or pane will
+    /// take the place of the ones drawn.
     session_ended: bool,
     /// The divider being dragged, until the server has it where it was left. `layout` stays
     /// what the server last told of: what is drawn is [`drawn_layout`].
@@ -540,7 +548,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
         };
-        if attachment.hold.is_some() {
+        if attachment.hold.is_some() || attachment.ended_name.is_some() {
             return Pressed::default();
         }
         let content = attachment.content.get();
@@ -653,7 +661,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return None;
         };
-        if attachment.hold.is_some() {
+        if attachment.hold.is_some() || attachment.ended_name.is_some() {
             return None;
         }
         // In every pane, as a gesture that starts over one can reach another, which may still
@@ -745,7 +753,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if is_session_on_its_way(attachment) {
+        if !may_act_on_tabs(attachment) {
             return;
         }
         let target = tab_target(attachment.session_id, tab);
@@ -800,7 +808,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if is_session_on_its_way(attachment) {
+        if !may_act_on_tabs(attachment) {
             return;
         }
         let params = session_params(attachment.session_id);
@@ -836,7 +844,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if is_session_on_its_way(attachment) {
+        if !may_act_on_tabs(attachment) {
             return;
         }
         let target = tab_target(attachment.session_id, tab);
@@ -957,7 +965,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
-        if attachment.hold.is_some() {
+        if attachment.hold.is_some() || attachment.ended_name.is_some() {
             return false;
         }
         match action {
@@ -1050,6 +1058,7 @@ impl Phase {
             };
         };
         let (tab, session) = match attachment.hold.as_ref().map(|hold| hold.wanted) {
+            None if attachment.ended_name.is_some() => (None, None),
             None => (Some(attachment.tab_id), Some(attachment.session_id)),
             Some(Wanted::NewTab | Wanted::NewSession) => (None, None),
             Some(Wanted::Tab(tab)) => (Some(tab), None),
@@ -1091,6 +1100,11 @@ fn is_session_on_its_way(attachment: &Attachment) -> bool {
             .is_some_and(|hold| hold.wanted == Wanted::NewSession)
 }
 
+/// Whether a click or a key may act on the tabs of the session shown.
+fn may_act_on_tabs(attachment: &Attachment) -> bool {
+    attachment.ended_name.is_none() && !is_session_on_its_way(attachment)
+}
+
 /// Holds what is typed from here on for what the request `tag` asked for, in place of any earlier
 /// hold. A button or a border still held is let go. With no events no re-read would follow a
 /// request for a tab, and so nothing would end a hold: none is started. A session's re-read is
@@ -1124,14 +1138,16 @@ fn drawn_layout(attachment: &Attachment) -> steg_sdk::Layout {
 
 /// The smallest a pane may be dragged to, from the size of a cell.
 fn smallest_pane(attachment: &Attachment) -> gpui::Size<Pixels> {
-    let grid = attachment.panes.values().next().map(|state| {
-        let chrome = caption::around_the_grid();
-        size(
-            state.metrics.cell_width * f32::from(size::MIN_COLUMNS) + chrome.width,
-            state.metrics.line_height * f32::from(size::MIN_ROWS) + chrome.height,
-        )
-    });
-    divider::smallest_pane(grid.unwrap_or_default())
+    let CellMetrics {
+        cell_width,
+        line_height,
+        ..
+    } = attachment.metrics;
+    let chrome = caption::around_the_grid();
+    divider::smallest_pane(size(
+        cell_width * f32::from(size::MIN_COLUMNS) + chrome.width,
+        line_height * f32::from(size::MIN_ROWS) + chrome.height,
+    ))
 }
 
 /// A left press on a divider: the first takes hold of it, the second of a double click makes
@@ -1435,15 +1451,28 @@ fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
     }
 }
 
-/// Says that the panes of a tab that has gone were closed. A running pane says so itself when
-/// its stream ends; one whose program had already ended hears nothing more. True if any had.
-fn mark_ended_panes_closed(panes: &mut HashMap<steg_sdk::PaneId, AttachedState>) -> bool {
-    let mut any = false;
-    for reason in panes.values_mut().filter_map(|state| state.ended.as_mut()) {
-        *reason = steg_sdk::EndReason::Closed;
-        any = true;
+/// Leaves the window with no session open: the one shown has ended. Its name is kept, to say so.
+fn close_session(attachment: &mut Attachment) {
+    if attachment.ended_name.is_some() {
+        return;
     }
-    any
+    let ended = attachment.session_id;
+    let name = attachment
+        .sessions
+        .iter()
+        .find(|session| session.id == ended)
+        .map(sessions::name);
+    attachment.ended_name = Some(name.unwrap_or_default());
+    attachment.sessions.retain(|session| session.id != ended);
+    let gone: Vec<steg_sdk::PaneId> = attachment.panes.keys().copied().collect();
+    drop_panes(attachment, &gone);
+    attachment.tabs.clear();
+    attachment.pane_list_queue.clear();
+    attachment.asked_tab = None;
+    attachment.unanswered_focus_request = None;
+    attachment.granted_focus = None;
+    attachment.undrawn_pane = None;
+    attachment.drag = None;
 }
 
 /// Why `state`'s program ended, once that is to be said. Of a pane that was closed, only when
@@ -1910,6 +1939,8 @@ pub struct AppWindow {
     ime: ImeState,
     /// What the pointer is doing to the bar's tabs.
     tab_pointer: Pointer<tabs::Spot>,
+    /// What the pointer is doing to the button shown when no session is open.
+    empty_pointer: Pointer<()>,
     /// What the pointer is doing to the buttons in the panes' captions.
     caption_pointer: Pointer<caption::Button>,
     /// What the pointer is doing to the gaps between panes. Whether one is held is the drag's to
@@ -1977,6 +2008,7 @@ impl AppWindow {
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
             tab_pointer: Pointer::default(),
+            empty_pointer: Pointer::default(),
             caption_pointer: Pointer::default(),
             divider_pointer: Pointer::default(),
             home: std::env::var("HOME").ok(),
@@ -2241,10 +2273,12 @@ impl AppWindow {
             current_pane: attached.current_pane,
             streams,
             panes,
+            metrics,
             watching: attached.watching,
             declared_tab_size: Cell::new(tab_wide_size),
             tab_id: attached.tab_id,
             session_id: attached.session_id,
+            ended_name: None,
             sessions: attached.sessions,
             shown_is_listed: true,
             session_clicked: false,
@@ -2609,7 +2643,8 @@ impl Phase {
     /// The server's answer to `session.new`, if `tag` is that. The session made is then asked for
     /// like any other, keeping what was typed, unless something else has been asked for since. A
     /// refusal discards that, and so does an answer that does not say which session was made.
-    /// Once one is made a re-read always follows, which finds its name taken.
+    /// Once one is made a re-read always follows, which finds its name taken, and once one is
+    /// refused after the session shown has ended, which says so.
     fn handle_new_session_reply(
         &mut self,
         tag: CallTag,
@@ -2622,6 +2657,8 @@ impl Phase {
             return false;
         }
         attachment.new_session = result.is_ok().then_some(NewSession::Made(tag));
+        // One that ended while this was awaited is still drawn, and must not stay so.
+        let is_re_read = result.is_ok() || !attachment.shown_is_listed;
         let made = result
             .as_ref()
             .ok()
@@ -2636,7 +2673,7 @@ impl Phase {
                 attachment.hold = None;
             }
         }
-        if result.is_ok()
+        if is_re_read
             && on_qualifying_event(
                 &attachment.reconciliation,
                 &mut attachment.reconciliation_pending,
@@ -2821,8 +2858,10 @@ impl Phase {
         repaint
     }
 
-    /// The session `cycle` read has ended. The one shown stays drawn, and says so; one only
-    /// asked for is given up, and nothing drawn is touched. Returns whether to repaint.
+    /// The session `cycle` read has ended. If it is the one shown, no session is open now, unless
+    /// a new one is on its way to take its place: its panes then stay until that is shown or
+    /// cannot be. One only asked for is given up, and nothing drawn is touched. Returns whether to
+    /// repaint.
     fn session_gone(&mut self, cycle: Cycle) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
@@ -2832,14 +2871,17 @@ impl Phase {
             return false;
         }
         attachment.reconciliation = Reconciliation::Idle;
-        attachment.session_ended = true;
+        attachment.shown_is_listed = false;
         attachment
             .hold
             .take_if(|hold| hold.wanted != Wanted::NewSession);
         attachment.asked_session = None;
-        let repaint = mark_ended_panes_closed(&mut attachment.panes);
+        let is_replaced = attachment.hold.is_some();
+        if !is_replaced {
+            close_session(attachment);
+        }
         self.maybe_start_pending_cycle();
-        repaint
+        !is_replaced
     }
 
     /// Stays on the session shown: the one asked for cannot be. What was typed for it goes
@@ -3041,18 +3083,7 @@ impl Phase {
             of_this_cycle.push(pane_id);
         }
         if let Ok(attached) = result {
-            // A tab always has at least one pane already attached while a reconciliation
-            // cycle can even be running (doc-15 R94, and this cycle only starts from
-            // `Phase::Attached`) - cloned, never measured again: every pane in one window
-            // shares the one font this window measured once at its own first attach
-            // (`apply_startup_result`'s own doc on `metrics`).
-            let metrics = attachment
-                .panes
-                .values()
-                .next()
-                .expect("a reconciliation cycle only runs while at least one pane is attached")
-                .metrics
-                .clone();
+            let metrics = attachment.metrics.clone();
             let model = Rc::new(RefCell::new(Model::from_snapshot(attached.snapshot)));
             let row_cache = terminal_element::row_cache();
             let cursor_fade = terminal_element::cursor_fade_state(Rc::clone(clock));
@@ -3163,7 +3194,7 @@ impl Phase {
                 attachment.shown_is_listed = true;
             }
             attachment.session_id = session;
-            attachment.session_ended = false;
+            attachment.ended_name = None;
         }
         attachment.tabs = tabs;
         request_pane_lists(attachment, fresh.id);
@@ -3288,7 +3319,8 @@ impl AppWindow {
 
     /// The tab's current pane as the server last told this window: at attach, then after each
     /// reconciliation and each answered focus request. While a focus request is unanswered it
-    /// is still the pane before. `None` before this window has attached to anything.
+    /// is still the pane before. `None` before this window has attached to anything, and while no
+    /// session is open.
     ///
     /// Exposed, read-only, for the capture harness: its mouse steps name a cell of this pane
     /// (`pixel_for_cell`), and a key that acts on the tab is confirmed once this agrees with
@@ -3296,7 +3328,10 @@ impl AppWindow {
     #[must_use]
     pub fn current_pane_id(&self) -> Option<steg_sdk::PaneId> {
         match &self.phase {
-            Phase::Attached(attachment) => Some(attachment.current_pane),
+            Phase::Attached(attachment) => attachment
+                .ended_name
+                .is_none()
+                .then_some(attachment.current_pane),
             Phase::Connecting | Phase::Disconnected(_) => None,
         }
     }
@@ -3324,15 +3359,21 @@ impl AppWindow {
         })
     }
 
-    /// The server's sessions in their order, and the one shown. `None` until they have been read,
-    /// and while another is on its way. Read-only, for the capture harness.
+    /// The server's sessions in their order, and the one shown, if one is open. `None` until they
+    /// have been read, and while another is on its way. Read-only, for the capture harness.
     #[must_use]
-    pub fn shown_sessions(&self) -> Option<(Vec<steg_sdk::SessionId>, steg_sdk::SessionId)> {
+    pub fn shown_sessions(
+        &self,
+    ) -> Option<(Vec<steg_sdk::SessionId>, Option<steg_sdk::SessionId>)> {
         let Phase::Attached(attachment) = &self.phase else {
             return None;
         };
         let sessions = attachment.sessions.iter().map(|session| session.id);
-        (!is_session_on_its_way(attachment)).then(|| (sessions.collect(), attachment.session_id))
+        let shown = attachment
+            .ended_name
+            .is_none()
+            .then_some(attachment.session_id);
+        (!is_session_on_its_way(attachment)).then(|| (sessions.collect(), shown))
     }
 
     /// Whether every running pane drawn has the size last asked for it, so that a picture
@@ -4702,7 +4743,35 @@ impl Render for AppWindow {
                         .child(div().flex_1().min_h(px(0.0)).child(terminal));
                     container = container.child(pane_element);
                 }
-                let places = layout::dividers(&layout, content);
+                let no_session = attachment.ended_name.as_deref().map(|ended| {
+                    empty::render(
+                        ended,
+                        !attachment.sessions.is_empty(),
+                        self.empty_pointer.state(()),
+                        &self.focus_handle,
+                        cx.entity(),
+                        &theme,
+                        cx.listener(|this: &mut Self, event: &ClickEvent, _, cx| {
+                            this.minding_composition(|this| {
+                                this.phase
+                                    .click_in_bar(tabs::Click::NewSession, event.click_count());
+                            });
+                            cx.notify();
+                        }),
+                        cx.listener(|this: &mut Self, change: &PointerChange, _, cx| {
+                            this.empty_pointer.apply((), *change);
+                            cx.notify();
+                        }),
+                    )
+                });
+                let is_open = no_session.is_none();
+                self.empty_pointer.retain(|()| !is_open);
+                container = container.children(no_session);
+                let places = if is_open {
+                    layout::dividers(&layout, content)
+                } else {
+                    Vec::new()
+                };
                 self.divider_pointer
                     .retain(|divider| places.iter().any(|place| place.divider == divider));
                 let held = self.phase.held_divider();
@@ -4733,7 +4802,7 @@ impl Render for AppWindow {
                 // Drawn before the tabs are known, so the panes never move.
                 let container = container.child(tabs::render(
                     &attachment.tabs,
-                    attachment.tab_id,
+                    is_open.then_some(attachment.tab_id),
                     &sessions::Measured::of(&attachment.sessions, attachment.session_id, window),
                     &attachment.records,
                     self.tab_pointer,
@@ -8331,6 +8400,7 @@ mod attachment_tests {
                 .map(|(id, state)| (state.stream, *id))
                 .collect(),
             panes,
+            metrics: test_pane(0, "").metrics,
             watching: true,
             declared_tab_size: Cell::new(GridSize {
                 columns: size::MIN_COLUMNS,
@@ -8338,6 +8408,7 @@ mod attachment_tests {
             }),
             tab_id: TabId::from_raw(1),
             session_id: SessionId::from_raw(1),
+            ended_name: None,
             sessions: vec![session_record(1, 1)],
             shown_is_listed: true,
             session_clicked: false,
@@ -8923,7 +8994,7 @@ mod attachment_tests {
     /// Closing a tab's last pane closes the tab. One whose program had already ended gets no
     /// second end frame, so its absence from `session.list` is all that says it has gone.
     #[test]
-    fn closing_an_ended_last_pane_says_it_was_closed() {
+    fn closing_an_ended_last_pane_leaves_no_session_open() {
         let (mut phase, mut server) = attached(Layout::Pane(pane(1)), 1);
         end_program(&mut phase, 1);
         phase.act(PaneAction::Close, false);
@@ -8934,7 +9005,7 @@ mod attachment_tests {
         });
         assert_eq!(server.next(), list_sessions());
         server.list_all(&mut phase, &[]);
-        assert_eq!(ended(&phase, 1), Some(EndReason::Closed));
+        assert_says_it_ended(&mut phase, &mut server);
     }
 
     /// Only a tab that is gone means its panes are.
@@ -9841,8 +9912,7 @@ mod attachment_tests {
             } else {
                 server.answer(&mut phase, gone_at, gone());
             }
-            assert!(attachment_of(&mut phase).session_ended);
-            assert_the_next_key_reaches_the_old_pane(&mut phase, &mut server);
+            assert_says_it_ended(&mut phase, &mut server);
         }
     }
 
@@ -10376,7 +10446,7 @@ mod attachment_tests {
         for id in [1, 2] {
             assert_eq!(ended(phase, id), None);
         }
-        assert!(!attachment_of(phase).session_ended);
+        assert_eq!(attachment_of(phase).ended_name, None);
         assert_eq!(attachment_of(phase).asked_session, None);
         assert_the_next_key_reaches_the_old_pane(phase, server);
     }
@@ -10427,41 +10497,168 @@ mod attachment_tests {
         }
     }
 
-    /// The re-read that follows a failed switch finds the session shown gone too.
-    #[test]
-    fn the_shown_sessions_panes_are_closed_only_when_it_is_the_one_gone() {
-        let (mut phase, mut server) = two_sessions();
-        end_program(&mut phase, 1);
-        let before = ended(&phase, 1);
-        phase.show_session(session(2));
-        read_to_a_re_read(&mut server);
-        server.list_all(&mut phase, &[]);
-        assert_eq!(ended(&phase, 1), before);
-        assert!(!attachment_of(&mut phase).session_ended);
-        read_to_a_re_read(&mut server);
-        server.list_all(&mut phase, &[]);
-        assert_eq!(ended(&phase, 1), Some(EndReason::Closed));
-        assert!(attachment_of(&mut phase).session_ended);
-        // The bar still names it.
-        assert_eq!(attachment_of(&mut phase).sessions, [session_record(1, 1)]);
+    /// No session is open: nothing is left of the one that was but its name, and nothing typed or
+    /// pressed, and no key for a tab or a pane, sends anything.
+    fn assert_says_it_ended(phase: &mut Phase, server: &mut FakeServer) {
+        assert_eq!(
+            attachment_of(phase).ended_name.as_deref(),
+            Some("session 1")
+        );
+        assert!(held_panes(phase).is_empty());
+        assert!(attachment_of(phase).tabs.is_empty());
+        assert!(phase.hold_mut().is_none());
+        assert!(phase.type_key(&key("z")), "kept from the input method");
+        phase.paste(Some("z"));
+        phase.send_typed(b"z".to_vec());
+        phase.new_tab();
+        phase.act_on_tabs(TabAction::At(0), false);
+        phase.act_on_tabs(TabAction::Next, false);
+        phase.act(PaneAction::Close, false);
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.act(PaneAction::Focus(Direction::Right), false);
+        // Where the gap between the panes was.
+        assert_eq!(phase.press(&left_press(300.0, 200.0)), Pressed::default());
+        // No stream is left to send a mark on, so a call nothing here makes is the last thing sent.
+        let last = super::session_params(session(1));
+        super::send_call(attachment_of(phase), "session.show", last);
+        loop {
+            match server.next() {
+                Sent::Call(method, _) if method == "session.show" => return,
+                Sent::Call(method, _) => assert!(
+                    ["pane.detach", "session.list"].contains(&method.as_str()),
+                    "{method}"
+                ),
+                Sent::Typed { bytes, .. } => panic!("typed {bytes:?}"),
+            }
+        }
     }
 
-    /// Its chip goes with it, at the switch and not at some later re-read.
-    #[test]
-    fn a_session_can_be_shown_from_one_that_has_ended() {
+    /// The window as it is once the first of the server's sessions, which it showed, has ended.
+    fn first_session_ended(left: &[SessionRecord]) -> (Phase, FakeServer) {
         let (mut phase, mut server) = two_sessions();
-        attachment_of(&mut phase).session_ended = true;
+        phase.handle_ended(7, EndReason::Closed);
+        phase.handle_tree_event(&TreeEvent::SessionClosed { id: session(1) });
+        assert_eq!(server.next(), list_sessions());
+        server.list_all(&mut phase, left);
+        (phase, server)
+    }
+
+    #[test]
+    fn a_window_whose_session_has_ended_says_so_and_sends_nothing_typed() {
+        for left in [&[session_record(2, 2)][..], &[]] {
+            let (mut phase, mut server) = first_session_ended(left);
+            assert_says_it_ended(&mut phase, &mut server);
+            assert_eq!(attachment_of(&mut phase).sessions, left);
+            // The chips go on following the server.
+            phase.handle_tree_event(&TreeEvent::SessionClosed { id: session(2) });
+            assert_eq!(server.next(), list_sessions());
+            server.list_all(&mut phase, &[session_record(3, 3)]);
+            assert_eq!(attachment_of(&mut phase).sessions, [session_record(3, 3)]);
+            assert_says_it_ended(&mut phase, &mut server);
+        }
+    }
+
+    /// By its chip, by either key and as a new one: with no pane held, the first attached has no
+    /// other to take the font's measurements from.
+    #[test]
+    fn a_session_opened_with_none_open_is_attached_and_takes_what_was_typed() {
+        let ways: [fn(&mut Phase); 4] = [
+            |phase| phase.click_in_bar(tabs::Click::Session(session(2)), 1),
+            |phase| phase.act_on_sessions(SessionAction::Next, false),
+            |phase| phase.act_on_sessions(SessionAction::Previous, false),
+            |phase| phase.click_in_bar(tabs::Click::NewSession, 1),
+        ];
+        for (index, open) in ways.into_iter().enumerate() {
+            let is_new = index == 3;
+            let left = [session_record(2, 2)];
+            let (mut phase, mut server) = first_session_ended(if is_new { &[] } else { &left });
+            open(&mut phase);
+            phase.type_key(&key("a"));
+            if is_new {
+                answer_next(&mut server, &mut phase, "session.new", made());
+            }
+            read_to_a_re_read(&mut server);
+            server.list_all(&mut phase, &left);
+            server.next();
+            server.list(&mut phase, &[second_tab()]);
+            server.attach_next(&mut phase, 3);
+            server.attach_next(&mut phase, 4);
+            assert_eq!(attachment_of(&mut phase).ended_name, None);
+            assert_eq!(shown_session(&mut phase), 2);
+            assert_eq!(shown(&phase), (2, second_tab().layout));
+            assert_eq!(held_panes(&phase), [3, 4]);
+            assert_sizes_match_what_is_drawn(&mut phase);
+            assert_eq!(reached(&mut phase, &mut server), [(9, "a".to_owned())]);
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_opened_with_none_open_leaves_none_open() {
+        let (mut phase, mut server) = first_session_ended(&[session_record(2, 2)]);
+        phase.new_session();
+        phase.type_key(&key("a"));
+        answer_next(&mut server, &mut phase, "session.new", refused());
+        assert_says_it_ended(&mut phase, &mut server);
+
+        let (mut phase, mut server) = first_session_ended(&[session_record(2, 2)]);
         phase.show_session(session(2));
+        phase.type_key(&key("a"));
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &[]);
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &[]);
+        assert_says_it_ended(&mut phase, &mut server);
+    }
+
+    /// The re-read that follows a failed switch finds the session shown gone too.
+    #[test]
+    fn a_session_that_ends_during_a_switch_is_said_to_have_only_if_the_switch_fails() {
+        let (mut phase, mut server) = two_sessions();
+        phase.show_session(session(2));
+        phase.type_key(&key("a"));
         read_to_a_re_read(&mut server);
         server.list_all(&mut phase, &[session_record(2, 2)]);
+        // Kept in the bar, and drawn, until the other is.
         assert_eq!(attachment_of(&mut phase).sessions, both_sessions());
+        assert_eq!(held_panes(&phase), [1, 2]);
         server.next();
         server.list(&mut phase, &[second_tab()]);
         server.attach_next(&mut phase, 3);
         server.attach_next(&mut phase, 4);
-        assert!(!attachment_of(&mut phase).session_ended);
+        assert_eq!(attachment_of(&mut phase).ended_name, None);
         assert_eq!(shown_session(&mut phase), 2);
         assert_eq!(attachment_of(&mut phase).sessions, [session_record(2, 2)]);
+        assert_eq!(reached(&mut phase, &mut server), [(9, "a".to_owned())]);
+
+        let (mut phase, mut server) = two_sessions();
+        phase.show_session(session(2));
+        phase.type_key(&key("a"));
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &[]);
+        assert_eq!(attachment_of(&mut phase).ended_name, None);
+        assert_eq!(held_panes(&phase), [1, 2]);
+        read_to_a_re_read(&mut server);
+        server.list_all(&mut phase, &[]);
+        assert_says_it_ended(&mut phase, &mut server);
+    }
+
+    /// Made in time is covered by `a_re_read_does_not_end_the_wait_for_a_new_session`.
+    #[test]
+    fn a_session_that_ends_while_a_new_one_is_made_is_said_to_have_once_that_fails() {
+        for answer in [refused(), done()] {
+            let (mut phase, mut server) = two_sessions();
+            phase.new_session();
+            phase.type_key(&key("a"));
+            phase.handle_tree_event(&TreeEvent::SessionClosed { id: session(1) });
+            read_to_a_re_read(&mut server);
+            server.list_all(&mut phase, &[session_record(2, 2)]);
+            assert_eq!(attachment_of(&mut phase).ended_name, None);
+            assert_eq!(held_panes(&phase), [1, 2]);
+            server.answer(&mut phase, "session.new", answer);
+            read_to_a_re_read(&mut server);
+            server.list_all(&mut phase, &[session_record(2, 2)]);
+            assert_says_it_ended(&mut phase, &mut server);
+        }
     }
 
     /// By the second click the first session's chip is under the pointer, or anything else.
@@ -10718,18 +10915,14 @@ mod attachment_tests {
     }
 
     #[test]
-    fn a_closed_pane_says_so_only_once_the_session_has_ended() {
-        let (mut phase, mut server) = attached(side_by_side(), 1);
+    fn a_closed_pane_says_so_only_once_the_connection_is_lost() {
+        let (mut phase, _server) = attached(side_by_side(), 1);
         phase.handle_ended(7, EndReason::Closed);
         phase.handle_ended(8, EndReason::ProgramExited { exit_code: 3 });
         assert_eq!(said_of(&phase, 1), None);
         let exited = Some(EndReason::ProgramExited { exit_code: 3 });
         assert_eq!(said_of(&phase, 2), exited);
-        phase.handle_tree_event(&TreeEvent::TabClosed {
-            id: TabId::from_raw(1),
-        });
-        assert_eq!(server.next(), list_sessions());
-        server.list_all(&mut phase, &[]);
+        attachment_of(&mut phase).session_ended = true;
         assert_eq!(said_of(&phase, 1), Some(EndReason::Closed));
     }
 

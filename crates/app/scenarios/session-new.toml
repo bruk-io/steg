@@ -29,3 +29,26 @@ expect_shown_session = { sessions = 3, shown = 3 }
 [[step]]
 key = "cmd-ctrl-down"
 expect_shown_session = { sessions = 3, shown = 1 }
+
+# It ends, and "New session" in the middle of the window makes another.
+[[step]]
+call = "session.close"
+[step.params]
+target = "$session"
+force = true
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 0 }
+
+[[step]]
+mouse = "down"
+x = 450.0
+y = 366.0
+expect_shown_session = { sessions = 2, shown = 0 }
+
+[[step]]
+mouse = "up"
+x = 450.0
+y = 366.0
+then_key = "b"
+expect_shown_session = { sessions = 3, shown = 3 }

@@ -24,8 +24,8 @@ use gpui::{
     size,
 };
 use steg_ui::atoms::icon::IconKind;
-use steg_ui::atoms::icon_button;
 use steg_ui::atoms::status::{Motion, Status};
+use steg_ui::atoms::{button, icon_button};
 use steg_ui::foundations::{
     self, Appearance, FOCUS_RING_DESCRIPTION, FONT_TERMINAL_DESCRIPTION, FONT_UI_DESCRIPTION,
     MOTION_STATUS_FADE_DESCRIPTION, NAV_SIDE_DESCRIPTION, NAV_TOP, NAV_TOP_DESCRIPTION,
@@ -534,6 +534,39 @@ fn icon_button_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement {
                     label,
                     IconKind::Plus,
                     NAV_TOP.tab_height,
+                    state,
+                    theme,
+                    |_, _, _| {},
+                ),
+                muted,
+            )
+        }))
+}
+
+/// The states of `project/Atoms.dc.html`'s "Button" that are built, one of them with its "Key cap".
+fn button_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement {
+    let states = [
+        ("at rest", icon_button::State::AtRest, None),
+        (
+            "with its key",
+            icon_button::State::AtRest,
+            Some("\u{2318}N"),
+        ),
+        ("under the pointer", icon_button::State::UnderPointer, None),
+        ("pressed", icon_button::State::Pressed, None),
+        ("cannot be used", icon_button::State::CannotBeUsed, None),
+    ];
+    div()
+        .flex()
+        .gap(px(12.0))
+        .children(states.map(|(label, state, keys)| {
+            labeled(
+                label,
+                button::render(
+                    gpui::SharedString::from(format!("gallery-button-{label}")),
+                    IconKind::Plus,
+                    "New session",
+                    keys.map(Into::into),
                     state,
                     theme,
                     |_, _, _| {},
@@ -1055,6 +1088,7 @@ impl Render for Gallery {
                 muted,
                 icon_button_gallery(theme, muted),
             ))
+            .child(section("Button", muted, button_gallery(theme, muted)))
             .child(section("Tab", muted, tabs))
             .child(section("Session chip", muted, chips))
             .child(section("Pane caption", muted, pane_captions))

@@ -20,7 +20,7 @@ use crate::actions::SessionAction;
 
 /// What a session is called: its label, else its position, which `steg session show` takes. A
 /// label is never only digits, so the two cannot be confused.
-fn name(session: &SessionRecord) -> String {
+pub(crate) fn name(session: &SessionRecord) -> String {
     session
         .label
         .clone()
@@ -32,18 +32,22 @@ fn short(name: &str) -> String {
     name.chars().take(2).collect()
 }
 
-/// The session `action` asks for from `from`, if there is one.
+/// The session `action` asks for from `from`, if there is one. From one that is not listed, as when
+/// it has ended, next is the first and previous the last.
 pub(crate) fn chosen(
     sessions: &[SessionRecord],
     from: SessionId,
     action: SessionAction,
 ) -> Option<SessionId> {
-    let from = sessions.iter().position(|session| session.id == from)?;
-    let step = match action {
-        SessionAction::Previous => sessions.len() - 1,
-        SessionAction::Next => 1,
+    let count = sessions.len();
+    let from = sessions.iter().position(|session| session.id == from);
+    let place = match (action, from) {
+        (SessionAction::Previous, None | Some(0)) => count.checked_sub(1)?,
+        (SessionAction::Previous, Some(from)) => from - 1,
+        (SessionAction::Next, None) => 0,
+        (SessionAction::Next, Some(from)) => (from + 1) % count,
     };
-    Some(sessions[(from + step) % sessions.len()].id)
+    sessions.get(place).map(|session| session.id)
 }
 
 /// What a session made from the window is called: `scratch-1`, or the first number no session has.
@@ -276,7 +280,11 @@ mod tests {
         assert_eq!(from(3, SessionAction::Next), Some(1));
         assert_eq!(from(2, SessionAction::Next), Some(3));
         assert_eq!(from(3, SessionAction::Previous), Some(2));
-        assert_eq!(from(9, SessionAction::Next), None);
+        assert_eq!(from(9, SessionAction::Next), Some(3));
+        assert_eq!(from(9, SessionAction::Previous), Some(2));
+        let none_left = |action| chosen(&[], SessionId::from_raw(9), action);
+        assert_eq!(none_left(SessionAction::Next), None);
+        assert_eq!(none_left(SessionAction::Previous), None);
         let one = SessionId::from_raw(1);
         assert_eq!(
             chosen(&[session(1, None)], one, SessionAction::Next),

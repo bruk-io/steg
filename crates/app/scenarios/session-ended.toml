@@ -1,0 +1,33 @@
+# The open session ends, first with another left and then with none: the window says so, and a key
+# typed then goes nowhere. They are ended by calls to the server, as `steg session close` does.
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf TWO; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+call = "session.close"
+[step.params]
+target = "$session"
+force = true
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 0 }
+
+[[step]]
+key = "a"
+expect_shown_session = { sessions = 1, shown = 0 }
+
+[[step]]
+call = "session.close"
+[step.params]
+target = "$last_session"
+force = true
+
+[[step]]
+expect_shown_session = { sessions = 0, shown = 0 }

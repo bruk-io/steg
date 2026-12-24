@@ -562,7 +562,8 @@ fn wait_for_pane_count(
 /// take its shape. As generous as [`MODEL_CONFIRM_BOUND`], since a split starts a real program.
 const TAB_CONFIRM_BOUND: Duration = Duration::from_secs(20);
 
-/// The pane the window itself holds as current, or `None` while it is still connecting.
+/// The pane the window itself holds as current, or `None` while it is still connecting or has no
+/// session open.
 fn window_current_pane(drawing: &mut Drawing<'_>) -> Option<PaneId> {
     drawing.cx.run_until_parked();
     drawing
@@ -571,8 +572,8 @@ fn window_current_pane(drawing: &mut Drawing<'_>) -> Option<PaneId> {
         .expect("the headless window is still open")
 }
 
-/// Waits (bounded) for the window to have a current pane, so that a scenario's first key is not
-/// lost on one that is still connecting.
+/// Waits (bounded) for the window to have a current pane, or no session open, so that a scenario's
+/// first key is not lost on one that is still connecting.
 ///
 /// # Panics
 /// If it has none within [`TAB_CONFIRM_BOUND`], or the server goes away first.
@@ -583,7 +584,7 @@ fn wait_for_window_ready(
     step: &str,
 ) {
     let deadline = Instant::now() + TAB_CONFIRM_BOUND;
-    while window_current_pane(drawing).is_none() {
+    while window_current_pane(drawing).is_none() && !has_no_session_open(drawing) {
         fail_fast_if_server_gone(wait_stream, wait_connection, step);
         assert!(
             Instant::now() < deadline,
@@ -591,6 +592,15 @@ fn wait_for_window_ready(
         );
         std::thread::sleep(MODEL_POLL_INTERVAL);
     }
+}
+
+/// Whether the window says that the session it had open has ended.
+fn has_no_session_open(drawing: &mut Drawing<'_>) -> bool {
+    drawing
+        .typed_window
+        .update(drawing.cx, |view, _window, _cx| view.shown_sessions())
+        .expect("the headless window is still open")
+        .is_some_and(|(_, shown)| shown.is_none())
 }
 
 /// `tab` as a scenario describes one. A current pane that is not in the layout is position 0,
@@ -805,7 +815,8 @@ fn wait_for_shown_tab(
 
 /// Waits (bounded) until the server has as many sessions as `expected` names, the window's bar
 /// has the same ones and shows the one named, and what it shows of that one agrees with the
-/// server as for [`wait_for_shown_tab`], then prints the two numbers.
+/// server as for [`wait_for_shown_tab`], then prints the two numbers. When none is to be shown, that
+/// the window has none open is all there is to agree on.
 ///
 /// # Panics
 /// If that is not so within [`TAB_CONFIRM_BOUND`], or the server goes away first.
@@ -839,8 +850,14 @@ fn wait_for_shown_session(
             .expect("the headless window is still open");
         let wanted = expected.shown.checked_sub(1).and_then(|at| ids.get(at));
         let is_shown = ids.len() == expected.sessions
-            && wanted.is_some_and(|wanted| window == Some((ids.clone(), *wanted)));
-        if is_shown && let Some(wanted) = wanted {
+            && wanted.is_some() == (expected.shown > 0)
+            && window == Some((ids.clone(), wanted.copied()));
+        if is_shown {
+            let ShownSession { sessions, shown } = expected;
+            let Some(wanted) = wanted else {
+                println!("{step}: {sessions} sessions, none shown");
+                return;
+            };
             let tabs = compare_tabs(
                 drawing,
                 wait_stream,
@@ -851,7 +868,6 @@ fn wait_for_shown_session(
                 step,
             );
             if tabs.server.is_some() && tabs.window_agrees && tabs.settled {
-                let ShownSession { sessions, shown } = expected;
                 println!("{step}: {sessions} sessions, shown {shown}");
                 return;
             }

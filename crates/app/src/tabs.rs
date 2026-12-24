@@ -59,6 +59,11 @@ fn bar_room(viewport: Pixels, name: Pixels) -> Pixels {
     viewport - around - (name + track.gap) - button - new_session
 }
 
+/// The width the session chips have when no session is open, and so no track is drawn.
+fn chips_room(viewport: Pixels) -> Pixels {
+    viewport - foundations::PANE_GAP.resting * 2.0 - foundations::NAV_TOP.tab_height
+}
+
 /// The width of `count` tabs of width `each`, with the gaps between them.
 fn tabs_width(count: usize, each: Pixels) -> Pixels {
     let count = u16::try_from(count.max(1)).map_or(f32::from(u16::MAX), f32::from);
@@ -154,7 +159,8 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
     tabs.get((from + step) % tabs.len()).map(|tab| tab.id)
 }
 
-/// Draws the bar over the top of the window, `viewport` wide, with the tab `shown` selected. A press
+/// Draws the bar over the top of the window, `viewport` wide, with the tab `shown` selected. With
+/// none shown no session is open, and there is no track, only the chips and the button after them. A press
 /// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind. `motion`
 /// is asked how each ring drawn moves.
 #[expect(
@@ -163,7 +169,7 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 )]
 pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
-    shown: TabId,
+    shown: Option<TabId>,
     sessions: &Measured,
     records: &HashMap<PaneId, PaneRecord>,
     pointer: Pointer<Spot>,
@@ -178,59 +184,66 @@ where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
-    let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
-    let arranged = arrange(
-        bar_room(viewport, sessions.open_width),
-        tabs.len(),
-        sessions,
-    );
-    let room = arranged.left_for_tabs;
-    let drawn = barful(room, tabs.len(), place);
-    // Of a full barful even when the last one is not, so the widths hold still.
-    let width = tab_width(room, barful(room, tabs.len(), 0).len());
-    let name = bar::open_name(sessions.open_name.clone(), sessions.open_width, theme);
-    let mut items = vec![name.into_any_element()];
-    items.extend(tabs[drawn].iter().map(|record| {
-        let id = record.id;
-        let spot = Spot::Tab(id);
-        let hovered = pointer.is_over(spot);
-        // Neither a shown tab nor one under the pointer has a ring.
-        let reported = record.shown_status.filter(|_| id != shown && !hovered);
-        let ring = reported.and_then(|pane| {
-            let status = records.get(&pane)?.status?;
-            Some((ring(status), motion(pane, status)))
-        });
-        watched(
-            ("tab-pointer", id.into_raw()),
-            on_pointer(spot),
-            tab::render(
-                ("tab", id.into_raw()),
-                title(record, records),
-                id == shown,
-                hovered,
-                pointer.is_held(spot),
-                false,
-                ring,
-                width,
-                focus_handle.clone(),
-                theme,
-                on_click(Click::Show(id)),
-                on_click(Click::Close(id)),
-            ),
+    let arranged = if shown.is_some() {
+        arrange(
+            bar_room(viewport, sessions.open_width),
+            tabs.len(),
+            sessions,
         )
-    }));
-    items.push(watched(
-        "new-tab-pointer",
-        on_pointer(Spot::NewTab),
-        icon_button::render(
-            "new-tab",
-            IconKind::Plus,
-            foundations::NAV_TOP.tab_height,
-            pointer.state(Spot::NewTab),
-            theme,
-            on_click(Click::New),
-        ),
-    ));
+    } else {
+        sessions.arrange(chips_room(viewport), px(0.0), px(0.0))
+    };
+    let track = shown.map(|shown| {
+        let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
+        let room = arranged.left_for_tabs;
+        let drawn = barful(room, tabs.len(), place);
+        // Of a full barful even when the last one is not, so the widths hold still.
+        let width = tab_width(room, barful(room, tabs.len(), 0).len());
+        let name = bar::open_name(sessions.open_name.clone(), sessions.open_width, theme);
+        let mut items = vec![name.into_any_element()];
+        items.extend(tabs[drawn].iter().map(|record| {
+            let id = record.id;
+            let spot = Spot::Tab(id);
+            let hovered = pointer.is_over(spot);
+            // Neither a shown tab nor one under the pointer has a ring.
+            let reported = record.shown_status.filter(|_| id != shown && !hovered);
+            let ring = reported.and_then(|pane| {
+                let status = records.get(&pane)?.status?;
+                Some((ring(status), motion(pane, status)))
+            });
+            watched(
+                ("tab-pointer", id.into_raw()),
+                on_pointer(spot),
+                tab::render(
+                    ("tab", id.into_raw()),
+                    title(record, records),
+                    id == shown,
+                    hovered,
+                    pointer.is_held(spot),
+                    false,
+                    ring,
+                    width,
+                    focus_handle.clone(),
+                    theme,
+                    on_click(Click::Show(id)),
+                    on_click(Click::Close(id)),
+                ),
+            )
+        }));
+        items.push(watched(
+            "new-tab-pointer",
+            on_pointer(Spot::NewTab),
+            icon_button::render(
+                "new-tab",
+                IconKind::Plus,
+                foundations::NAV_TOP.tab_height,
+                pointer.state(Spot::NewTab),
+                theme,
+                on_click(Click::New),
+            ),
+        ));
+        bar::render(items, theme)
+    });
     let chips = sessions.chips[arranged.drawn].iter().map(|chip| {
         let spot = Spot::Session(chip.id);
         let (name, width) = chip.at(arranged.is_short);
@@ -275,7 +288,7 @@ where
         // Before the tabs see it, or the one pressed would take the keyboard.
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(bar::render(items, theme))
+        .children(track)
         .children(chips)
         .child(new_session);
     wrapper
@@ -292,7 +305,7 @@ mod tests {
     use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
-    use super::{bar_room, barful, chosen, pane_area, ring, tab_width, title};
+    use super::{bar_room, barful, chips_room, chosen, pane_area, ring, tab_width, title};
     use crate::actions::TabAction;
     use crate::caption::tests::record as pane_record;
     use crate::layout::pane_rectangles;
@@ -328,6 +341,7 @@ mod tests {
     #[test]
     fn the_name_and_the_two_buttons_take_their_room_from_the_tabs() {
         assert_eq!(bar_room(px(900.0), px(50.0)), px(764.0));
+        assert_eq!(chips_room(px(900.0)), px(858.0));
     }
 
     #[test]

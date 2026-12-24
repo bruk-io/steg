@@ -6,7 +6,7 @@
 //! The state is given, not tracked here, for the reason [`crate::molecules::tab`] gives. The
 //! card's keyboard focus is not drawn, since nothing needs it yet.
 
-use gpui::{App, ClickEvent, ElementId, IntoElement, Pixels, Window, div, prelude::*, px};
+use gpui::{App, ClickEvent, ElementId, IntoElement, Pixels, Window, div, prelude::*};
 
 use crate::atoms::icon::{self, IconKind};
 use crate::foundations::{self, Theme};
@@ -37,7 +37,7 @@ impl State {
 /// The icon inside the button, at either of its sizes ("14px only for close", card 01).
 fn icon_size(kind: IconKind) -> Pixels {
     match kind {
-        IconKind::Close => px(14.0),
+        IconKind::Close => foundations::ICON.close,
         IconKind::SplitVertical
         | IconKind::SplitHorizontal
         | IconKind::Expand
@@ -45,7 +45,7 @@ fn icon_size(kind: IconKind) -> Pixels {
         | IconKind::Command
         | IconKind::Search
         | IconKind::Pane
-        | IconKind::ChevronDown => px(16.0),
+        | IconKind::ChevronDown => foundations::ICON.usual,
     }
 }
 

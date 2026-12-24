@@ -75,8 +75,8 @@ pub(crate) fn render(
         .child(
             div()
                 .max_w_full()
-                .text_size(px(15.0))
-                .font_weight(FontWeight(foundations::UI_BODY.weight_selected))
+                .text_size(foundations::EMPTY_TITLE.size)
+                .font_weight(FontWeight(foundations::EMPTY_TITLE.weight))
                 .child(title),
         )
         .child(

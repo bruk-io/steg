@@ -82,7 +82,7 @@ const CONTROLS: [IconKind; 4] = [
 ];
 
 /// The side of a control ("24px in a pane caption", `project/Atoms.dc.html`, card 02).
-pub const CONTROL_SIZE: Pixels = px(24.0);
+pub const CONTROL_SIZE: Pixels = foundations::ICON_BUTTON.pane_header;
 
 /// The controls a caption this wide has room for: "Dropped first: the directory, then the
 /// status bar, then split and fill. Never the title or close."
@@ -92,10 +92,6 @@ fn controls(breakpoint: Breakpoint) -> &'static [IconKind] {
         Breakpoint::Compact => &[IconKind::Close],
     }
 }
-
-/// The status bar's own fixed width (`status::bar`'s own module doc on why this is a
-/// literal, not yet an exported foundations value).
-const STATUS_BAR_WIDTH: Pixels = px(120.0);
 
 /// Whether a caption this wide has room for its status.
 #[must_use]
@@ -152,7 +148,7 @@ pub fn render(
             status,
             motion,
             theme,
-            STATUS_BAR_WIDTH,
+            foundations::STATUS_BAR.length,
         )));
     }
     // One group, its buttons touching (`project/App.dc.html`, the `span` round "Split right" to
@@ -220,7 +216,7 @@ fn name(title: SharedString, theme: &Theme) -> gpui::Div {
 
 /// The space at the strip's left, between its parts, and at its right with controls there
 /// (`project/States.dc.html`, "Search in a pane": `gap: 8px; padding: 0 8px 0 14px`).
-const GAP: Pixels = px(8.0);
+const GAP: Pixels = foundations::ROW_GAP.caption_or_session_row;
 const LEFT: Pixels = px(14.0);
 const RIGHT: Pixels = px(8.0);
 
@@ -283,7 +279,7 @@ pub fn searching(
     let field = div()
         .flex_1()
         .min_w(px(0.0))
-        .h(FIELD_HEIGHT)
+        .h(foundations::FIND_FIELD)
         .flex()
         .items_center()
         .gap(GAP)
@@ -329,9 +325,7 @@ pub fn searching(
         .child(close)
 }
 
-/// The field's height (the same card: `height: 22px`).
-const FIELD_HEIGHT: Pixels = px(22.0);
-/// Its caret's. The card draws none.
+/// The height of the field's caret. The card draws none.
 const FIELD_CARET: Pixels = px(14.0);
 
 #[cfg(test)]

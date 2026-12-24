@@ -16,7 +16,7 @@ pub const CARET: (Pixels, Pixels) = (px(1.5), px(17.0));
 pub const PADDING: (Pixels, Pixels) = (px(16.0), px(10.0));
 
 /// The icon's size, and the space after it (the same passage).
-pub const ICON: (Pixels, Pixels) = (px(16.0), px(10.0));
+pub const ICON: (Pixels, Pixels) = (foundations::ICON.usual, px(10.0));
 
 /// Draws `typed`, or `placeholder` when nothing is. A `mark` typed before it, which chooses what is
 /// listed, is muted (the card's "actions": the ">" in `{{c.muted}}`).

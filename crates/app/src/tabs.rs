@@ -87,9 +87,9 @@ pub(crate) fn smallest_width() -> Pixels {
 /// session button after the chips, the palette's after that, and the margin at the right.
 fn beside_the_tabs(left: Pixels, name: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
-    let button = foundations::NAV_TOP.tab_height + track.gap;
+    let button = foundations::ICON_BUTTON.top_bar + track.gap;
     let around = left + track.inset * 2.0 + bar::END_PADDING;
-    let after_the_chips = (bar::CHIP_GAP + foundations::NAV_TOP.tab_height) * 2.0;
+    let after_the_chips = (bar::CHIP_GAP + foundations::ICON_BUTTON.top_bar) * 2.0;
     around + (name + track.gap) + button + after_the_chips
 }
 
@@ -107,7 +107,7 @@ fn name_width(viewport: Pixels, left: Pixels, whole: Pixels) -> Pixels {
 
 /// The width the session chips have when no session is open, and so no track is drawn.
 fn chips_room(viewport: Pixels, left: Pixels) -> Pixels {
-    let buttons = foundations::NAV_TOP.tab_height * 2.0 + bar::CHIP_GAP;
+    let buttons = foundations::ICON_BUTTON.top_bar * 2.0 + bar::CHIP_GAP;
     viewport - left - bar::END_PADDING - buttons
 }
 
@@ -385,7 +385,7 @@ where
             icon_button::render(
                 "new-tab",
                 IconKind::Plus,
-                foundations::NAV_TOP.tab_height,
+                foundations::ICON_BUTTON.top_bar,
                 pointer.state(Spot::NewTab),
                 theme,
                 on_click(Click::New),
@@ -417,7 +417,7 @@ where
         icon_button::render(
             "new-session",
             IconKind::Plus,
-            foundations::NAV_TOP.tab_height,
+            foundations::ICON_BUTTON.top_bar,
             pointer.state(Spot::NewSession),
             theme,
             on_click(Click::NewSession),
@@ -429,7 +429,7 @@ where
         icon_button::render(
             "open-palette",
             IconKind::Command,
-            foundations::NAV_TOP.tab_height,
+            foundations::ICON_BUTTON.top_bar,
             pointer.state(Spot::Palette),
             theme,
             on_click(Click::Palette),

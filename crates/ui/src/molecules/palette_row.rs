@@ -66,9 +66,8 @@ pub fn render(
         } => {
             let lead = match status {
                 Some((status, motion)) => status::ring(status, motion, theme).into_any_element(),
-                None => {
-                    icon::render(IconKind::Pane, px(16.0), theme.text_muted()).into_any_element()
-                }
+                None => icon::render(IconKind::Pane, foundations::ICON.usual, theme.text_muted())
+                    .into_any_element(),
             };
             (Some(lead), weights.weight_selected, place, None, folder)
         }

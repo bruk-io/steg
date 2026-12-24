@@ -97,14 +97,11 @@ const RELAY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// same reasoning [`CWD_LOOKUP_TIMEOUT`] gives, but generous: unlike
 /// `cwd`, a timeout here has no good fallback (there is no stale value to
 /// answer with instead), so this only ever has to be long enough that a
-/// busy-but-not-stuck worker still answers within it. Measured, not
-/// guessed: a single `Terminal::page` call spanning a full ~9,700-row
-/// scrollback (R15's own default) plus an 80x24 screen took ~173ms in an
-/// unoptimised debug build with nothing else contending for the CPU
-/// (scratch-measured while building this task, not committed) - this
-/// constant leaves roughly 29x that margin, which is for a worker that is
-/// genuinely busy with something else ahead of the `Capture` command in
-/// its own queue (a program printing a lot), not for the read itself.
+/// busy-but-not-stuck worker still answers within it. The read itself is
+/// a small part of it: [`Terminal::text`] of 9,500 rows, each 1,000
+/// columns of text, takes under 0.1 s in a debug build. The rest is for a
+/// worker busy with something ahead of the `Capture` command in its own
+/// queue (a program printing a lot).
 /// `pub(crate)`, not private like its siblings here: `Runtime::
 /// capture_and_dispatch` (`crates/server/src/runtime/input.rs`) is the
 /// caller, in a different module.
@@ -112,10 +109,8 @@ pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long [`PageSender::page`] waits for the pane's worker thread to
 /// answer a `pane.page` request (this intent's own task 04) - the same
-/// reasoning [`CAPTURE_TIMEOUT`] gives: a `pane.page` call is exactly one
-/// `Terminal::page` call, the same operation `render_capture`'s own
-/// `--scrollback` branch already times there, so this reuses that value
-/// rather than inventing a second one. `pub(crate)`, not private like its
+/// reasoning [`CAPTURE_TIMEOUT`] gives, for one `Terminal::page` call, so
+/// this reuses that value rather than inventing a second one. `pub(crate)`, not private like its
 /// siblings here: `Runtime::page_and_dispatch`
 /// (`crates/server/src/runtime/input.rs`) is the caller, in a different
 /// module.
@@ -1111,26 +1106,12 @@ impl PageSender {
     }
 }
 
-/// Renders a pane's terminal to plain text (TASK-1.139, `pane.capture`):
-/// the current screen alone, or - with `scrollback` - one
-/// [`Terminal::page`] call spanning scrollback and the active area
-/// together (its own doc: "covers scrollback and the active area alike"),
-/// sized to everything the terminal is currently keeping. Never two reads
-/// stitched together: `page` already gives the whole range in one call,
-/// so there is no seam for a second, separate `screen()` read to get
-/// wrong. Bounded today by however many rows the engine is keeping
-/// ([`DEFAULT_SCROLLBACK_LINES`], R15) plus the screen's own row count,
-/// which fits comfortably inside `page`'s own `u16` `max_rows` at that
-/// default; this does not grow past it on its own, since nothing in this
-/// task changes `DEFAULT_SCROLLBACK_LINES`.
+/// Renders a pane's terminal to plain text (TASK-1.139, `pane.capture`): the current screen
+/// alone, or - with `scrollback` - everything the terminal is keeping ([`Terminal::text`]),
+/// in one read, so there is no seam between scrollback and screen to get wrong.
 fn render_capture(terminal: &mut Terminal, scrollback: bool) -> Result<String, Error> {
     if scrollback {
-        let total = terminal
-            .scrollback_rows_kept()?
-            .saturating_add(usize::from(terminal.rows()?));
-        let max_rows = u16::try_from(total).unwrap_or(u16::MAX);
-        let page = terminal.page(terminal.oldest_row(), max_rows)?;
-        Ok(render_rows(page.rows.into_iter().map(|(_, row)| row)))
+        Ok(terminal.text()?)
     } else {
         Ok(render_rows(terminal.screen()?.rows))
     }

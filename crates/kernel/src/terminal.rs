@@ -51,6 +51,7 @@
 //! would at any other time - the epoch rule, not the excursion, decides
 //! this, and each method's own doc says so precisely.
 
+use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
 };
@@ -1242,6 +1243,44 @@ impl Terminal {
             push_cell(&mut runs, &mut blanks, &text, resolved);
         }
         Ok(finish_row(runs, blanks))
+    }
+
+    /// Everything the terminal is keeping, scrollback and then the active area, as plain
+    /// text: a line for each row, without the blanks that end it. The same text as a
+    /// [`Terminal::page`] of every row, and so empty while the alternate screen is active.
+    ///
+    /// The engine writes it in one walk over its rows. A page finds each cell again from the
+    /// top of the scrollback, which for 9,500 rows of 1,000 columns took 3.7 s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report which screen is active, count
+    /// its rows or write them.
+    pub fn text(&self) -> Result<String, Error> {
+        if self.alternate_screen()? {
+            return Ok(String::new());
+        }
+        let options = FormatterOptions::new()
+            .with_format(Format::Plain)
+            .with_unwrap(false)
+            .with_trim(true);
+        // Not `format_alloc`, which fails when there is nothing to write.
+        let mut written = Vec::new();
+        Formatter::new(&self.engine, options)
+            .and_then(|mut formatter| formatter.format_to(&mut written))
+            .map_err(Error::Engine)?;
+        let written = String::from_utf8_lossy(&written);
+        // The engine leaves out the blank rows at the end, and trims only the space character.
+        let total = self.engine.total_rows().map_err(Error::Engine)?;
+        let mut text = String::with_capacity(written.len() + total);
+        let mut lines = written.split('\n');
+        for row in 0..total {
+            if row > 0 {
+                text.push('\n');
+            }
+            text.push_str(lines.next().unwrap_or_default().trim_end());
+        }
+        Ok(text)
     }
 
     /// The address of the hyperlink at the given viewport cell, or `None`
@@ -6812,5 +6851,71 @@ mod tests {
     #[ignore]
     fn randomised_differential_run_against_the_real_engine_large() {
         randomised_differential_run(0x5EED_D1FF_000B_0002, 100_000, 14);
+    }
+
+    // --- every kept row as text (`pane.capture --scrollback`) ---
+
+    /// Every kept row through [`Terminal::page`], a line each, without the blanks that end it.
+    fn paged_text(term: &Terminal) -> String {
+        let page = term.page(term.oldest_row(), u16::MAX).unwrap();
+        let line = |row: &steg_sdk::Row| {
+            let line: String = row.iter().map(|run| run.text.as_str()).collect();
+            line.trim_end().to_owned()
+        };
+        let lines: Vec<String> = page.rows.iter().map(|(_, row)| line(row)).collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn kept_text_is_the_text_of_every_row() {
+        let mut term = Terminal::new(12, 6, 1_000).unwrap();
+        let printed = concat!(
+            "\r\n\r\n",                           // blank rows first
+            "plain\r\n",                          // a short row
+            "a row that wraps over the edge\r\n", // two and a half rows
+            "trailing   \r\n",                    // spaces that were printed
+            "no-break\u{a0}\u{a0}\r\n",           // white space that is not a space
+            "\x1b[5Cgap\x1b[2Cgap\r\n",           // cells never written to
+            "\x1b[31mred\x1b[0m\x1b[44m  \x1b[K\x1b[0m\r\n",
+            "eleven col \u{6f22}\u{5b57}\r\n", // a wide character that does not fit the edge
+            "e\u{301}\u{302} \u{1f469}\u{200d}\u{1f680}\r\n",
+            "\x1b]8;;https://example.com\x07link\x1b]8;;\x07\r\n",
+            "\r\n\r\nlast\r\n\r\n", // blank rows between, and at the end
+        );
+        term.write(printed.as_bytes());
+
+        let text = term.text().unwrap();
+        assert_eq!(text, paged_text(&term));
+        assert!(
+            text.starts_with("\n\nplain\na row that w\nraps over th\ne edge\n"),
+            "{text:?}"
+        );
+        assert!(text.ends_with("link\n\n\nlast\n\n"), "{text:?}");
+    }
+
+    #[test]
+    fn kept_text_of_an_empty_terminal_is_its_blank_rows() {
+        let term = Terminal::new(10, 3, 100).unwrap();
+        assert_eq!(term.text().unwrap(), "\n\n");
+        assert_eq!(term.text().unwrap(), paged_text(&term));
+    }
+
+    #[test]
+    fn kept_text_starts_at_the_oldest_row_still_kept() {
+        let mut term = Terminal::new(80, 24, 200).unwrap();
+        for i in 0..5_000 {
+            term.write(line_feed_bytes(i).as_bytes());
+        }
+        assert!(term.oldest_row().offset > 0, "rows must have been dropped");
+        let text = term.text().unwrap();
+        assert_eq!(text, paged_text(&term));
+        assert!(text.ends_with(&format!("{}\n", line_rendered_text(4_999))));
+    }
+
+    #[test]
+    fn there_is_no_kept_text_while_the_alternate_screen_is_active() {
+        let mut term = Terminal::new(10, 3, 100).unwrap();
+        term.write(b"before\r\n\x1b[?1049hfull");
+        assert_eq!(term.text().unwrap(), "");
     }
 }

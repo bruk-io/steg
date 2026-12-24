@@ -40,13 +40,13 @@ default:
     @just --list
 
 # what a change must pass before it is called done: format, lint, boundaries, licences, the affected tests, every package alone, the tools' own tests, the architecture model, this file's own recipe names, the design's data file against the saved pages, steg-ui's levels and named values (doc-17 R119, R120, R121, R122, R123), and that the shipped app never carries GPUI's test-support feature (doc-16 R12)
-check: trim-cache check-fmt lint check-boundaries check-shipped-features check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
+check: _trim-cache check-fmt lint check-boundaries check-shipped-features check-foundations check-foundations-public-surface check-design deny test check-packages test-tools check-architecture check-recipes check-ui-levels check-ui-colours
     @echo "ok      check (full, $(git rev-parse HEAD))"
 
 # Keeps `target/` from growing without end: past 20 GB it drops the incremental cache, and if
 # that is not enough (old builds of changed dependencies pile up beside it) the whole debug
 # build, which the next command then makes again. Runs before a build, never during one.
-trim-cache limit="20":
+_trim-cache limit="20":
     #!/usr/bin/env bash
     set -euo pipefail
     size() { if [ -d target ]; then du -sk target | awk '{print int($1 / 1048576)}'; else echo 0; fi; }
@@ -54,7 +54,7 @@ trim-cache limit="20":
         before="$(size)"
         if [ "$before" -lt "{{limit}}" ]; then break; fi
         rm -rf "$dir"
-        echo "ok      trim-cache: target/ was ${before} GB, removed $dir"
+        echo "ok      _trim-cache: target/ was ${before} GB, removed $dir"
     done
 
 # Seeds Zig's own package cache (`ZIG_GLOBAL_CACHE_DIR`, .cargo/config.toml) from the
@@ -296,7 +296,7 @@ build: zig-deps-seeded
 # scope) and no signing (R1's own Q2, answered: built locally, unsigned, for this machine
 # only) - `resolve_binary` (crates/app/src/startup.rs) already finds `steg` beside its own
 # binary with no new environment variable once the two sit side by side here.
-build-app dest=(env_var('HOME') + "/Applications"): trim-cache zig-deps-seeded
+build-app dest=(env_var('HOME') + "/Applications"): _trim-cache zig-deps-seeded
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{rust}}" = no ]; then echo "skip    build-app: no Rust workspace yet"; exit 0; fi
@@ -547,7 +547,7 @@ check-affected base="origin/main":
     set -euo pipefail
     commit="$(git rev-parse HEAD)"
     echo "scoped check — $commit — not gate evidence"
-    just trim-cache
+    just _trim-cache
     scope="$({{check_affected}} --base "{{base}}")"
     eval "$scope"
 

@@ -58,6 +58,7 @@ def opacity_names_from_document(document: dict[str, object]) -> tuple[str, ...]:
     - the literal key `scrim` under `sizes`, because each of its `dark`/`light` forms
       carries its own `opacity` field - `scrim` has no `name` field of its own (it's a
       key in `sizes`, not an entry in a named list), so this reads the key itself.
+    - the literal key `icon.quiet` under `sizes`, an opacity and nothing else.
     """
     names = [entry["name"] for entry in document.get("opacities", [])]
     tint = document.get("tint")
@@ -67,8 +68,8 @@ def opacity_names_from_document(document: dict[str, object]) -> tuple[str, ...]:
         if "caption_opacity" in ramp:
             names.append(ramp["name"])
     sizes = document.get("sizes")
-    if isinstance(sizes, dict) and "scrim" in sizes:
-        names.append("scrim")
+    if isinstance(sizes, dict):
+        names.extend(name for name in ("scrim", "icon.quiet") if name in sizes)
     return tuple(names)
 
 

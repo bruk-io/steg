@@ -420,7 +420,7 @@ EXPECTED_SHAPES = (
     # there would bring the page-wide total below 18 even if "The six colours" table
     # (7 rows) stayed full.
     ExpectedShape("Tokens.dc.html", "colours", 18),
-    ExpectedShape("Tokens.dc.html", "sentences", 17),
+    ExpectedShape("Tokens.dc.html", "sentences", 26),
     ExpectedShape("Details.dc.html", "ansi", 32),
 )
 
@@ -538,14 +538,14 @@ _RAMP_ENTRY = Fields(
 # Cursor atom's own keyframes (Atoms, card 07) and the design's Foundations page
 # section 12, "Rules: accessibility" - never a Name/Dark/Light/Used-for or Name/Value
 # row on Tokens.dc.html/Details.dc.html, the only two saved pages this tool reads, and
-# those pages predate this export. "duration" and the eight cursor-fade fields are each
+# Tokens.dc.html has them only in Rules prose. "duration" and the eight cursor-fade fields are each
 # optional because the two motion entries don't share a shape - one `Fields` position
 # still describes both, since `NamedEntries` applies the same entry schema to every
 # item in the list.
 _MOTION_CURSOR_FADE_REASON = (
     "the Cursor atom's own keyframes (Atoms, card 07) and the design's Foundations page section 12, "
     "'Rules: accessibility' - not a Name/Dark/Light/Used-for or Name/Value row on Tokens.dc.html/"
-    "Details.dc.html, the only two saved pages this tool reads; those pages predate this export"
+    "Details.dc.html, the only two saved pages this tool reads; Tokens.dc.html has them only in Rules prose"
 )
 _MOTION_ENTRY = Fields(
     {
@@ -599,6 +599,7 @@ _TYPE_FIELDS: dict[str, Position] = {
     "ui.small": Checked("sentence_mismatches", expected=dict, recurses=True),
     "ui.label": Checked("sentence_mismatches", expected=dict, recurses=True),
     "palette.input": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "empty.title": Checked("sentence_mismatches", expected=dict, recurses=True),
 }
 
 _SIZES_FIELDS: dict[str, Position] = {
@@ -622,6 +623,14 @@ _SIZES_FIELDS: dict[str, Position] = {
     "track.layout": DeclaredUnseen("only on Layout.dc.html, out of scope entirely", expected=dict),
     "split.layout": DeclaredUnseen("only on Layout.dc.html, out of scope entirely", expected=dict),
     "overlay.layout": DeclaredUnseen("only on Layout.dc.html, out of scope entirely", expected=dict),
+    "status.bar": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "terminal.padding": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "tab.slot": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "icon": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "icon.quiet": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "icon.button": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "find.field": Checked("sentence_mismatches", expected=dict, recurses=True),
+    "find.match": Checked("sentence_mismatches", expected=dict, recurses=True),
 }
 
 # The whole document, position by position. Nothing - not `TIER_C_SKIPS`, not
@@ -940,6 +949,10 @@ FIELD_WORD_MAPS: dict[str, dict[str, str]] = {
     "pane.gap": {"resting": "between"},
     "palette": {"width": "wide", "top_offset": "from the top"},
     "status.ring": {"diameter": "across", "thickness": "thick"},
+    "status.bar": {"length": "long", "thickness": "thick"},
+    "terminal.padding": {"vertical": "above and below", "horizontal": "at the sides"},
+    "icon": {"close": "for close", "side_chevron": "for the chevrons"},
+    "icon.button": {"top_bar": "bar along the top", "pane_header": "pane header"},
 }
 
 

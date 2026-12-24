@@ -86,6 +86,11 @@ def test_opacity_names_from_document_reads_the_scrim_key_under_sizes() -> None:
     assert opacity_names_from_document(document) == ("scrim",)
 
 
+def test_opacity_names_from_document_reads_the_icon_quiet_key_under_sizes() -> None:
+    document = {"sizes": {"icon.quiet": {"opacity": 0.35}}}
+    assert opacity_names_from_document(document) == ("icon.quiet",)
+
+
 def test_opacity_names_from_document_is_empty_for_a_document_with_none_of_the_four_shapes() -> None:
     assert opacity_names_from_document({}) == ()
 

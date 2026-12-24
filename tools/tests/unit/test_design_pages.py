@@ -110,7 +110,7 @@ def test_shape_problems_flags_a_page_under_its_asserted_minimum() -> None:
 
 def test_shape_problems_is_empty_when_every_minimum_is_met() -> None:
     colours = tuple(ColourRow(f"c{i}", "#000000", "#ffffff") for i in range(18))
-    sentences = tuple(SentenceRow(f"s{i}", "x") for i in range(17))
+    sentences = tuple(SentenceRow(f"s{i}", "x") for i in range(26))
     ansi = tuple(AnsiRow("t", f"a{i}", "#000000") for i in range(32))
 
     from steg_tools.design_pages import Page

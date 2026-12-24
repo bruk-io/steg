@@ -928,17 +928,16 @@ fn gallery_palette_row(
     state: palette_row::State,
     theme: &Theme,
 ) -> impl IntoElement + use<> {
-    let words = palette_row::Words {
-        title: title.into(),
-        sub: "steg \u{b7} tests".into(),
-        right: "~/src/steg".into(),
+    let kind = palette_row::Kind::Place {
+        status: status.map(|status| (status, Motion::STILL)),
+        place: "steg \u{b7} tests".into(),
+        folder: "~/src/steg".into(),
     };
-    let status = status.map(|status| (status, Motion::STILL));
-    palette_row::render(id, status, words, state, theme, |_, _, _| {})
+    palette_row::render(id, title, kind, state, theme, |_, _, _| {})
 }
 
-/// `project/Organisms.dc.html`, "Command palette", over its scrim: with rows, and with nothing
-/// that matches.
+/// `project/Organisms.dc.html`, "Command palette", over its scrim: with places, with actions, and
+/// with nothing that matches.
 fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
     let input = |typed| palette_input::render(typed, "Go to a session, tab or pane", theme);
     let failed = Some(Status::Error { progress: 100.0 });
@@ -962,15 +961,33 @@ fn palette_gallery(theme: &Theme) -> impl IntoElement + use<> {
         )
         .into_any_element(),
     ];
+    let action = |title: &'static str, keys: Option<&'static str>, state| {
+        let kind = palette_row::Kind::Action {
+            keys: keys.map(Into::into),
+        };
+        palette_row::render(title, title, kind, state, theme, |_, _, _| {}).into_any_element()
+    };
+    let actions = vec![
+        action("Tab: New", Some("\u{2318}T"), palette_row::State::Selected),
+        action("Tab: Close", None, palette_row::State::AtRest),
+    ];
+    let hint = Some("Type > to run an action instead.".into());
     let nothing =
-        vec![empty_result::render("Nothing matches \"zz\"", None, theme).into_any_element()];
+        vec![empty_result::render("Nothing matches \"zz\"", hint, theme).into_any_element()];
+    let go_to = ["\u{21b5} go to", "> actions"].as_slice();
+    let run = ["2 actions", "\u{21b5} run", "\u{232b} on > to go to"].as_slice();
     let window = size(px(560.0), px(420.0));
-    let drawn = [("", rows), ("zz", nothing)].map(|(typed, list)| {
+    let drawn = [
+        ("", rows, go_to),
+        (">tab", actions, run),
+        ("zz", nothing, go_to),
+    ];
+    let drawn = drawn.map(|(typed, list, footer)| {
         let drawn = palette::render(
             input(typed),
             list,
             &gpui::ScrollHandle::new(),
-            "\u{21b5} go to",
+            footer.iter().copied().map(Into::into),
             window,
             theme,
             |_, _, _| {},

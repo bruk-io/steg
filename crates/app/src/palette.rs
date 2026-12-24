@@ -1,11 +1,12 @@
 //! The command palette, and what is decided about it without a window: what a key means to it,
-//! what is typed, which panes it lists and in what order, and which of them is selected.
+//! what is typed, which panes or actions it lists and in what order, and which is selected.
 //!
 //! The design: `Organisms.dc.html` ("Command palette"), `Tokens.dc.html` ("Rules: palette") and
 //! `App.dc.html` (`{{pal.on}}`, and `onKey` for the arrows, which stop at the ends). It says a row
-//! is found by its title, session, tab or folder.
+//! is found by its title, session, tab or folder. The first character typed chooses what is listed:
+//! ">" the actions, and anything else the panes.
 //!
-//! The list is what the server said since the palette was opened, and does not follow later
+//! The list of panes is what the server said since the palette was opened, and does not follow later
 //! changes. `window.rs` sends the calls [`Palette::next_question`] asks for, and is where
 //! everything typed is kept from a pane while one is open.
 
@@ -22,6 +23,7 @@ use steg_ui::foundations::Theme;
 use steg_ui::molecules::{empty_result, palette_input, palette_row};
 use steg_ui::organisms;
 
+use crate::actions::{Action, TABLE};
 use crate::client::CallTag;
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::{caption, sessions, tabs};
@@ -32,10 +34,21 @@ const PLACEHOLDER: &str = "Go to a session, tab or pane";
 /// The keys that open it, as the empty window shows them.
 pub(crate) const KEYS: &str = "\u{2318}P";
 
-/// Whether `keystroke` opens the palette, or empties one that is open. It is not in
-/// `actions.rs`: it acts on nothing behind the palette.
-pub(crate) fn is_opened_by(keystroke: &Keystroke) -> bool {
-    keystroke.key == "p" && keystroke.modifiers == Modifiers::command()
+/// What is typed first to list the actions.
+const ACTIONS: char = '>';
+
+/// What `keystroke` means to the palette if it is one that opens it, and starts an open one
+/// afresh. Neither is in `actions.rs`: they act on nothing behind the palette.
+pub(crate) fn opened_by(keystroke: &Keystroke) -> Option<Key> {
+    if keystroke.key != "p" {
+        None
+    } else if keystroke.modifiers == Modifiers::command() {
+        Some(Key::Clear)
+    } else if keystroke.modifiers == Modifiers::command_shift() {
+        Some(Key::Actions)
+    } else {
+        None
+    }
 }
 
 /// What a key means while the palette is open.
@@ -48,7 +61,10 @@ pub(crate) enum Key {
     Choose,
     Close,
     Paste,
+    /// Lists the panes, with nothing typed.
     Clear,
+    /// Lists the actions, with nothing typed after the ">".
+    Actions,
     /// Ends what an input method is composing, and nothing else.
     EndComposition,
     /// The input method's: it gives back text, or starts composing. The only one to pass on.
@@ -64,10 +80,12 @@ pub(crate) fn meaning(keystroke: &Keystroke, is_held: bool, is_composing: bool) 
     let is_plain =
         !(modifiers.control || modifiers.alt || modifiers.platform || modifiers.function);
     let once = |key| if is_held { Key::Nothing } else { key };
+    if let Some(key) = opened_by(keystroke) {
+        return once(key);
+    }
     match keystroke.key.as_str() {
         "escape" if is_composing => Key::EndComposition,
         "escape" => once(Key::Close),
-        _ if is_opened_by(keystroke) => once(Key::Clear),
         "v" if modifiers == Modifiers::command() => once(Key::Paste),
         _ if modifiers.control || modifiers.platform || modifiers.function => Key::Nothing,
         _ if is_composing && types_text(keystroke) => Key::ForInputMethod,
@@ -154,6 +172,51 @@ impl Listing {
     }
 }
 
+/// What a row stands for, and so what choosing it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Choice {
+    /// Go to it.
+    Pane(PaneId),
+    /// Do it.
+    Action(Action),
+}
+
+/// What is in the list, by what is typed first.
+enum Listed {
+    Panes(Listing),
+    Actions(Vec<ActionRow>),
+}
+
+/// One action in the list.
+struct ActionRow {
+    title: &'static str,
+    keys: Option<String>,
+    action: Action,
+}
+
+impl Listed {
+    /// What each row stands for, in the order drawn.
+    fn choices(&self) -> Vec<Choice> {
+        match self {
+            Self::Panes(listing) => listing.rows().map(|row| Choice::Pane(row.pane)).collect(),
+            Self::Actions(rows) => rows.iter().map(|row| Choice::Action(row.action)).collect(),
+        }
+    }
+
+    /// Which item of the drawn list to scroll to for the row at `place`. Each heading is an item
+    /// too, and the first row brings the one over it.
+    fn item(&self, place: usize) -> usize {
+        match self {
+            Self::Panes(_) if place == 0 => 0,
+            Self::Panes(listing) => {
+                let needs_you = listing.needs_you.len();
+                place + 1 + usize::from(needs_you > 0 && place >= needs_you)
+            }
+            Self::Actions(_) => place,
+        }
+    }
+}
+
 /// A session's tabs, once read, and each one's panes, once read.
 struct Tabs {
     session: SessionId,
@@ -164,8 +227,8 @@ struct Tabs {
 /// An open palette.
 pub(crate) struct Palette {
     typed: String,
-    /// The pane selected by an arrow key. Until one is pressed it is whichever comes first.
-    selected: Option<PaneId>,
+    /// The row selected by an arrow key. Until one is pressed it is whichever comes first.
+    selected: Option<Choice>,
     sessions: Vec<SessionRecord>,
     /// The panes last used in this window, the latest first, as it was opened.
     recent: Vec<PaneId>,
@@ -262,9 +325,15 @@ impl Palette {
         &self.typed
     }
 
+    /// What was typed after the ">", if the actions are listed.
+    fn typed_for_actions(&self) -> Option<&str> {
+        self.typed.strip_prefix(ACTIONS)
+    }
+
     /// What was typed with the spaces round it left out, which is what is looked for.
     fn wanted(&self) -> String {
-        self.typed.trim().to_lowercase()
+        let typed = self.typed_for_actions().unwrap_or(&self.typed);
+        typed.trim().to_lowercase()
     }
 
     /// The heading over the panes that do not need anyone.
@@ -276,16 +345,62 @@ impl Palette {
         }
     }
 
-    /// What to say in place of the list when it has nothing in it. Nothing is said of a list
-    /// that is still being read, which may yet have some.
-    pub(crate) fn nothing_matches(&self) -> Option<String> {
+    /// What to say in place of the list when it has nothing in it, and what to try next. Nothing
+    /// is said of a list that is still being read, which may yet have some.
+    pub(crate) fn nothing_matches(&self) -> Option<(String, &'static str)> {
+        if let Some(typed) = self.typed_for_actions() {
+            return Some((
+                format!("No action matches \"{}\"", typed.trim()),
+                "Remove the > to look for a session, tab or pane instead.",
+            ));
+        }
         self.is_read().then(|| {
-            if self.wanted().is_empty() {
+            let title = if self.wanted().is_empty() {
                 "No sessions yet".to_owned()
             } else {
                 format!("Nothing matches \"{}\"", self.typed)
-            }
+            };
+            (title, "Type > to run an action instead.")
         })
+    }
+
+    /// What is under the list: `App.dc.html`'s `pal.hints`, with only what works so far. Return
+    /// is not named when it has no action to run (`Organisms.dc.html`, "nothing matches").
+    fn footer(&self, listed: &Listed) -> Vec<String> {
+        match listed {
+            Listed::Panes(_) => vec!["\u{21b5} go to".to_owned(), format!("{ACTIONS} actions")],
+            Listed::Actions(rows) => {
+                let noun = if rows.len() == 1 { "action" } else { "actions" };
+                let run = (!rows.is_empty()).then(|| "\u{21b5} run".to_owned());
+                let count = format!("{} {noun}", rows.len());
+                let back = format!("\u{232b} on {ACTIONS} to go to");
+                [Some(count), run, Some(back)]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
+        }
+    }
+
+    fn listed(&self) -> Listed {
+        if self.typed_for_actions().is_none() {
+            return Listed::Panes(self.listing());
+        }
+        let wanted = self.wanted();
+        let rows = TABLE.iter().filter_map(|entry| {
+            let title = entry.title?;
+            title.to_lowercase().contains(&wanted).then(|| ActionRow {
+                title,
+                keys: entry.shortcut(),
+                action: entry.action,
+            })
+        });
+        Listed::Actions(rows.collect())
+    }
+
+    /// How many rows are listed.
+    pub(crate) fn row_count(&self) -> usize {
+        self.listed().choices().len()
     }
 
     /// The panes that match what is typed, in the order they are drawn. Of the others, the last
@@ -345,45 +460,35 @@ impl Palette {
         rows
     }
 
-    /// The place of the selected row in `listing`: the first until an arrow key moves it, and
-    /// then wherever its pane is.
-    pub(crate) fn selected_in(&self, listing: &Listing) -> usize {
-        listing
-            .rows()
-            .position(|row| Some(row.pane) == self.selected)
-            .unwrap_or(0)
+    /// The place of the selected row among `choices`: the first until an arrow key moves it, and
+    /// then wherever that row is.
+    fn selected_in(&self, choices: &[Choice]) -> usize {
+        let is_selected = |choice: &Choice| Some(*choice) == self.selected;
+        choices.iter().position(is_selected).unwrap_or(0)
     }
 
     /// The row Return chooses, if there is one.
-    pub(crate) fn chosen(&self) -> Option<Row> {
-        let listing = self.listing();
-        let place = self.selected_in(&listing);
-        listing.rows().nth(place).cloned()
+    pub(crate) fn chosen(&self) -> Option<Choice> {
+        let choices = self.listed().choices();
+        choices.get(self.selected_in(&choices)).copied()
     }
 
-    /// Selects the row before the selected one or after it, stopping at the ends.
+    /// Selects the row before the selected one or after it, stopping at the ends, and scrolls the
+    /// list so that it is in it.
     pub(crate) fn step(&mut self, is_down: bool) {
-        let listing = self.listing();
-        let from = self.selected_in(&listing);
+        let listed = self.listed();
+        let choices = listed.choices();
+        let from = self.selected_in(&choices);
         let to = if is_down {
             from + 1
         } else {
             from.saturating_sub(1)
         };
-        if let Some(row) = listing.rows().nth(to) {
-            self.selected = Some(row.pane);
+        if let Some(choice) = choices.get(to) {
+            self.selected = Some(*choice);
         }
-        self.show(&listing);
-    }
-
-    /// Scrolls the list so that the selected row is in it, with the heading over the first.
-    fn show(&self, listing: &Listing) {
-        let place = self.selected_in(listing);
-        let needs_you = listing.needs_you.len();
-        let is_past_them = needs_you > 0 && place >= needs_you;
-        let item = place + 1 + usize::from(is_past_them);
-        self.scroll
-            .scroll_to_item(if place == 0 { 0 } else { item });
+        let place = self.selected_in(&choices);
+        self.scroll.scroll_to_item(listed.item(place));
     }
 
     /// Adds `text` at the end of what is typed, without anything in it that is not to be seen.
@@ -408,6 +513,11 @@ impl Palette {
         self.retype(String::new());
     }
 
+    /// Lists the actions, all of them.
+    pub(crate) fn list_actions(&mut self) {
+        self.retype(ACTIONS.to_string());
+    }
+
     fn retype(&mut self, typed: String) {
         self.typed = typed;
         self.selected = None;
@@ -429,71 +539,87 @@ fn tab_name(tab: &TabRecord, panes: &[PaneRecord]) -> String {
 pub(crate) enum Click {
     /// On the scrim, which covers everything but the box.
     Outside,
-    Row(PaneId),
+    Row(Choice),
 }
 
 /// Draws the palette over a window `viewport` large. `motion` is asked how each ring moves.
 pub(crate) fn render<C, P>(
     palette: &Palette,
-    pointer: Pointer<PaneId>,
+    pointer: Pointer<Choice>,
     viewport: Size<Pixels>,
     theme: &Theme,
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
-    on_pointer: impl Fn(PaneId) -> P,
+    on_pointer: impl Fn(Choice) -> P,
 ) -> impl IntoElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
-    let listing = palette.listing();
-    let selected = palette.selected_in(&listing);
-    let draw = |(place, row): (usize, &Row)| {
-        let state = if pointer.is_held(row.pane) {
+    let listed = palette.listed();
+    let selected = palette.chosen();
+    let draw = |id: u64, title: String, choice: Choice, kind: palette_row::Kind| {
+        let state = if pointer.is_held(choice) {
             palette_row::State::Pressed
-        } else if place == selected {
+        } else if Some(choice) == selected {
             palette_row::State::Selected
         } else {
             palette_row::State::AtRest
         };
-        let words = palette_row::Words {
-            title: row.title.clone().into(),
-            sub: row.place().into(),
-            right: row.folder.clone().into(),
+        let on_click = on_click(Click::Row(choice));
+        // A pane's id and an action's place may be the same number.
+        let (row, around) = match choice {
+            Choice::Pane(_) => ("palette-row", "palette-pointer"),
+            Choice::Action(_) => ("palette-action", "palette-action-pointer"),
         };
-        let status = row
-            .status
-            .map(|status| (tabs::ring(status), motion(row.pane, status)));
-        let id = row.pane.into_raw();
-        let on_click = on_click(Click::Row(row.pane));
         watched(
-            ("palette-pointer", id),
-            on_pointer(row.pane),
-            palette_row::render(("palette-row", id), status, words, state, theme, on_click),
+            (around, id),
+            on_pointer(choice),
+            palette_row::render((row, id), title, kind, state, theme, on_click),
         )
     };
-    let mut rows = listing.rows().enumerate();
-    // Each heading and each row is one item, which `Palette::show` counts on.
+    let draw_pane = |row: &Row| {
+        let status = row.status;
+        let kind = palette_row::Kind::Place {
+            status: status.map(|status| (tabs::ring(status), motion(row.pane, status))),
+            place: row.place().into(),
+            folder: row.folder.clone().into(),
+        };
+        let choice = Choice::Pane(row.pane);
+        draw(row.pane.into_raw(), row.title.clone(), choice, kind)
+    };
+    // Each heading and each row is one item, which `Listed::item` counts on.
     let mut list = Vec::new();
-    for (heading, count) in [
-        ("Needs you", listing.needs_you.len()),
-        (palette.heading(), listing.others.len()),
-    ] {
-        if count > 0 {
-            list.push(group_label::render(heading, theme).into_any_element());
-            list.extend(rows.by_ref().take(count).map(draw));
+    match &listed {
+        Listed::Panes(listing) => {
+            for (heading, rows) in [
+                ("Needs you", &listing.needs_you),
+                (palette.heading(), &listing.others),
+            ] {
+                if !rows.is_empty() {
+                    list.push(group_label::render(heading, theme).into_any_element());
+                    list.extend(rows.iter().map(draw_pane));
+                }
+            }
         }
+        Listed::Actions(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
+            let kind = palette_row::Kind::Action {
+                keys: row.keys.clone().map(Into::into),
+            };
+            let choice = Choice::Action(row.action);
+            draw(place, row.title.to_owned(), choice, kind)
+        })),
     }
     if list.is_empty()
-        && let Some(words) = palette.nothing_matches()
+        && let Some((words, hint)) = palette.nothing_matches()
     {
-        list.push(empty_result::render(words, None, theme).into_any_element());
+        list.push(empty_result::render(words, Some(hint.into()), theme).into_any_element());
     }
     organisms::palette::render(
         palette_input::render(palette.typed.clone(), PLACEHOLDER, theme),
         list,
         &palette.scroll,
-        "\u{21b5} go to",
+        palette.footer(&listed).into_iter().map(Into::into),
         viewport,
         theme,
         on_click(Click::Outside),
@@ -608,7 +734,10 @@ pub(crate) mod tests {
     }
 
     fn chosen(palette: &Palette) -> Option<u64> {
-        palette.chosen().map(|row| row.pane.into_raw())
+        match palette.chosen()? {
+            Choice::Pane(pane) => Some(pane.into_raw()),
+            Choice::Action(action) => panic!("{action:?} is not a pane"),
+        }
     }
 
     #[test]
@@ -669,8 +798,9 @@ pub(crate) mod tests {
         assert_eq!(palette.heading(), "Matches");
         assert_eq!(palette.nothing_matches(), None, "it is still being read");
         read(&mut palette);
-        let words = palette.nothing_matches();
-        assert_eq!(words.as_deref(), Some("Nothing matches \"zz\""));
+        let (words, hint) = palette.nothing_matches().expect("words");
+        assert_eq!(words, "Nothing matches \"zz\"");
+        assert_eq!(hint, "Type > to run an action instead.");
         assert_eq!(chosen(&palette), None);
     }
 
@@ -715,6 +845,75 @@ pub(crate) mod tests {
         }
         palette.step(false);
         assert_eq!(chosen(&palette), Some(4));
+    }
+
+    fn titles(palette: &Palette) -> Vec<&'static str> {
+        match palette.listed() {
+            Listed::Actions(rows) => rows.iter().map(|row| row.title).collect(),
+            Listed::Panes(_) => panic!("the panes are listed"),
+        }
+    }
+
+    #[test]
+    fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
+        let mut palette = opened(&[], 1);
+        palette.insert(">");
+        assert_eq!(palette.row_count(), 16, "with nothing read yet");
+        for typed in ["  SPLIT", "x"] {
+            palette.insert(typed);
+        }
+        assert_eq!(palette.row_count(), 0);
+        let (words, hint) = palette.nothing_matches().expect("words");
+        assert_eq!(words, "No action matches \"SPLITx\"");
+        let expected = "Remove the > to look for a session, tab or pane instead.";
+        assert_eq!(hint, expected);
+        assert_eq!(palette.chosen(), None);
+        palette.backspace();
+        assert_eq!(titles(&palette), ["Pane: Split right", "Pane: Split down"]);
+        palette.clear();
+        read(&mut palette);
+        palette.list_actions();
+        assert_eq!(palette.typed(), ">");
+        palette.backspace();
+        assert_eq!(palette.typed(), "");
+        assert_eq!(listed(&palette), (vec![2, 5], vec![3, 4, 1]));
+        assert_eq!(palette.row_count(), 5);
+        // Anywhere else it is only a character.
+        palette.insert("a>");
+        assert!(palette.typed_for_actions().is_none());
+    }
+
+    #[test]
+    fn the_arrows_go_through_the_actions_and_typing_selects_the_first_again() {
+        let mut palette = opened(&[], 1);
+        palette.list_actions();
+        let mut seen = vec![palette.chosen()];
+        for _ in 0..20 {
+            palette.step(true);
+            seen.push(palette.chosen());
+        }
+        seen.dedup();
+        let table = TABLE.iter().filter(|entry| entry.title.is_some());
+        let all: Vec<_> = table
+            .map(|entry| Some(Choice::Action(entry.action)))
+            .collect();
+        assert_eq!(seen, all);
+        palette.insert("tab");
+        assert_eq!(palette.chosen(), Some(Choice::Action(Action::NewTab)));
+    }
+
+    #[test]
+    fn the_footer_names_what_works() {
+        let mut palette = opened(&[], 1);
+        let footer = |palette: &Palette| palette.footer(&palette.listed()).join(", ");
+        assert_eq!(footer(&palette), "\u{21b5} go to, > actions");
+        palette.insert(">split");
+        let back = "\u{232b} on > to go to";
+        assert_eq!(footer(&palette), format!("2 actions, \u{21b5} run, {back}"));
+        palette.insert(" r");
+        assert_eq!(footer(&palette), format!("1 action, \u{21b5} run, {back}"));
+        palette.insert("zz");
+        assert_eq!(footer(&palette), format!("0 actions, {back}"));
     }
 
     #[test]
@@ -770,6 +969,9 @@ pub(crate) mod tests {
             ("escape", Key::Close),
             ("cmd-v", Key::Paste),
             ("cmd-p", Key::Clear),
+            ("cmd-shift-p", Key::Actions),
+            ("ctrl-cmd-p", Key::Nothing),
+            (">", Key::Text(">".to_owned())),
             ("/", Key::Text("/".to_owned())),
             ("`", Key::ForInputMethod),
             ("\u{b4}", Key::ForInputMethod),
@@ -782,7 +984,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(of(text), expected, "{text}");
         }
-        for text in ["enter", "escape", "cmd-v", "cmd-p"] {
+        for text in ["enter", "escape", "cmd-v", "cmd-p", "cmd-shift-p"] {
             assert_eq!(meaning(&key(text), true, false), Key::Nothing, "{text}");
         }
         for text in ["a", "up", "backspace"] {

@@ -1,13 +1,15 @@
-//! Palette row: "One result in the command palette" (`project/Molecules.dc.html`, card 05). Every
-//! row starts with an icon, so that none is out of line with the others.
+//! Palette row: "One result in the command palette" (`project/Molecules.dc.html`, card 05). A
+//! place starts with an icon and an action with its title, so that no row is out of line with the
+//! others of its list.
 //!
-//! The state is given, for the reason [`crate::molecules::tab`] gives. The card's shortcut, in
-//! place of the text at the right, is not drawn, since nothing needs it yet.
+//! The state is given, for the reason [`crate::molecules::tab`] gives. The card's choice, and its
+//! action from a plugin, are not drawn, since nothing needs them yet.
 
 use gpui::{App, ClickEvent, ElementId, FontWeight, SharedString, Window};
 use gpui::{div, prelude::*, px};
 
 use crate::atoms::icon::{self, IconKind};
+use crate::atoms::key_cap;
 use crate::atoms::status::{self, Motion, Status};
 use crate::foundations::{self, Theme};
 
@@ -19,18 +21,24 @@ pub enum State {
     Pressed,
 }
 
-/// What a row says: its `title`, `sub` after it, and `right` at its far end.
-pub struct Words {
-    pub title: SharedString,
-    pub sub: SharedString,
-    pub right: SharedString,
+/// What a row stands for, and what it says beside its title.
+pub enum Kind {
+    /// It starts with the ring for `status`, or the pane icon without one. `place` is after the
+    /// title, and `folder` at the far end.
+    Place {
+        status: Option<(Status, Motion)>,
+        place: SharedString,
+        folder: SharedString,
+    },
+    /// Its shortcut, if it has one, is in a cap at the far end.
+    Action { keys: Option<SharedString> },
 }
 
-/// Draws a row, starting with the ring for `status`, or the pane icon without one.
+/// Draws a row called `title`.
 pub fn render(
     id: impl Into<ElementId>,
-    status: Option<(Status, Motion)>,
-    words: Words,
+    title: impl Into<SharedString>,
+    kind: Kind,
     state: State,
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -40,9 +48,26 @@ pub fn render(
         State::Selected => theme.tint().0.opacity(theme.tint().1),
         State::Pressed => theme.fill_quiet(),
     };
-    let lead = match status {
-        Some((status, motion)) => status::ring(status, motion, theme).into_any_element(),
-        None => icon::render(IconKind::Pane, px(16.0), theme.text_muted()).into_any_element(),
+    let weights = foundations::UI_BODY;
+    let (lead, weight, sub, keys, right) = match kind {
+        Kind::Place {
+            status,
+            place,
+            folder,
+        } => {
+            let lead = match status {
+                Some((status, motion)) => status::ring(status, motion, theme).into_any_element(),
+                None => {
+                    icon::render(IconKind::Pane, px(16.0), theme.text_muted()).into_any_element()
+                }
+            };
+            (Some(lead), weights.weight_selected, place, None, folder)
+        }
+        // The card gives an action the weight of plain text.
+        Kind::Action { keys } => {
+            let nothing = SharedString::default();
+            (None, weights.weight, nothing.clone(), keys, nothing)
+        }
     };
     div()
         .id(id.into())
@@ -59,13 +84,13 @@ pub fn render(
         .rounded(foundations::RADIUS_INNER)
         .bg(background)
         .text_color(theme.text())
-        .child(div().flex_none().child(lead))
+        .children(lead.map(|lead| div().flex_none().child(lead)))
         .child(
             div()
                 .min_w(px(0.0))
                 .truncate()
-                .font_weight(FontWeight(foundations::UI_BODY.weight_selected))
-                .child(words.title),
+                .font_weight(FontWeight(weight))
+                .child(title.into()),
         )
         .child(
             div()
@@ -73,14 +98,16 @@ pub fn render(
                 .min_w(px(0.0))
                 .truncate()
                 .text_color(theme.text_secondary())
-                .child(words.sub),
+                .child(sub),
         )
+        .children(keys.map(|keys| key_cap::render(keys, theme)))
+        // Drawn with nothing in it too, as the card does: the gap before it is part of the row.
         .child(
             div()
                 .min_w(px(0.0))
                 .truncate()
                 .text_size(foundations::UI_SMALL)
                 .text_color(theme.text_secondary())
-                .child(words.right),
+                .child(right),
         )
 }

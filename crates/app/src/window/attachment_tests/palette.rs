@@ -9,13 +9,14 @@ use gpui::{
 };
 
 use super::*;
+use crate::actions::TABLE;
 use crate::caption;
 use crate::ime::ImeState;
-use crate::palette::{Click, Key};
+use crate::palette::{Choice, Click, Key};
 use crate::pointer::Pointer;
 use crate::startup::Slot;
 use crate::status_motion::StatusMotion;
-use crate::window::AppWindow;
+use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
 /// Session 1 with tabs 1 (panes 1 and 2, shown) and 5 (pane 5, failed), and session 2 with tab 2
 /// (panes 3 and 4).
@@ -69,7 +70,7 @@ fn open_with(phase: &mut Phase, server: &mut FakeServer, text: &str) {
 fn choose(phase: &mut Phase, server: &mut FakeServer, id: u64) {
     phase.open_palette();
     read_palette(phase, server);
-    phase.click_in_palette(Click::Row(pane(id)), 1);
+    phase.click_in_palette(Click::Row(Choice::Pane(pane(id))), 1);
     assert!(!is_open(phase));
 }
 
@@ -78,7 +79,7 @@ type Way = (&'static str, fn(&mut Phase));
 
 #[test]
 fn every_way_of_reaching_a_pane_reaches_none_while_the_palette_is_open() {
-    let ways: [Way; 15] = [
+    let ways: [Way; 16] = [
         ("a key", |phase| {
             assert!(phase.type_key(&key("a")), "kept from the input method");
         }),
@@ -98,6 +99,7 @@ fn every_way_of_reaching_a_pane_reaches_none_while_the_palette_is_open() {
             phase.act_on_sessions(SessionAction::Next, false);
         }),
         ("a new tab", Phase::new_tab),
+        ("close the tab", Phase::close_shown_tab),
         ("a new session", Phase::new_session),
         ("a click in the bar", |phase| {
             phase.click_in_bar(tabs::Click::Close(TabId::from_raw(1)), 1);
@@ -217,8 +219,12 @@ fn escape_and_a_click_outside_close_it_in_every_state() {
         |phase, _| phase.open_palette(),
     ];
     let ways: [fn(&mut Phase); 2] = [
-        |phase| phase.press_palette_key(Key::Close),
-        |phase| phase.click_in_palette(Click::Outside, 1),
+        |phase| {
+            phase.press_palette_key(Key::Close);
+        },
+        |phase| {
+            phase.click_in_palette(Click::Outside, 1);
+        },
     ];
     for state in states {
         for way in ways {
@@ -372,7 +378,7 @@ fn a_choice_made_during_a_re_read_waits_for_the_next() {
     phase.open_palette();
     read_palette(&mut phase, &mut server);
     phase.handle_tree_event(&tab_focused(1));
-    phase.click_in_palette(Click::Row(pane(5)), 1);
+    phase.click_in_palette(Click::Row(Choice::Pane(pane(5))), 1);
     phase.type_key(&key("a"));
     while server.next() != list_sessions() {}
     let tabs = [tab_record(1, side_by_side(), 1), other_tab()];
@@ -405,7 +411,7 @@ fn a_pane_of_a_tab_about_to_be_left_is_asked_for_and_typing_waits_for_it() {
         while server.next() != list_tabs() {}
         let tabs = |current| [tab_record(1, side_by_side(), current), other_tab()];
         server.list(&mut phase, &tabs(1));
-        phase.click_in_palette(Click::Row(pane(id)), 1);
+        phase.click_in_palette(Click::Row(Choice::Pane(pane(id))), 1);
         phase.type_key(&key("a"));
         server.attach_next(&mut phase, 5);
         assert_eq!(shown(&phase).0, 5);
@@ -449,7 +455,7 @@ fn the_current_pane_is_asked_for_while_a_split_is_on_its_way() {
     phase.act(PaneAction::Split(Direction::Right), false);
     phase.open_palette();
     read_palette(&mut phase, &mut server);
-    phase.click_in_palette(Click::Row(pane(1)), 1);
+    phase.click_in_palette(Click::Row(Choice::Pane(pane(1))), 1);
     assert!(phase.hold_mut().is_some());
 }
 
@@ -469,7 +475,7 @@ fn a_pane_can_be_chosen_with_no_session_open() {
         "pane.list",
         Response::Ok(panes_of(&[3, 4])),
     );
-    phase.click_in_palette(Click::Row(pane(3)), 1);
+    phase.click_in_palette(Click::Row(Choice::Pane(pane(3))), 1);
     phase.type_key(&key("a"));
     let sessions = json!([session_record(2, 2)]);
     answer_the_choice(&mut phase, &mut server, 2, sessions);
@@ -505,6 +511,17 @@ fn many_sessions_are_asked_about_a_few_at_a_time() {
     assert_eq!(palette.listing().rows().count(), 30);
 }
 
+/// Cmd-2 and then "Tab: Close" at once: the tab still shown is not the one meant.
+#[test]
+fn the_shown_tab_is_not_closed_while_another_is_on_its_way() {
+    let (mut phase, mut server) = window();
+    phase.focus_tab(TabId::from_raw(5));
+    phase.close_shown_tab();
+    mark(&mut phase);
+    let (calls, _) = server.calls_until_typed();
+    assert_eq!(calls, [call_of("tab.focus", target_of(5))]);
+}
+
 /// Text half composed in a pane is not the palette's, nor the other way round. What happens
 /// behind the palette leaves alone what is composed in it.
 #[test]
@@ -538,7 +555,10 @@ struct Shown<'a> {
 
 impl<'a> Shown<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
-        let (phase, server) = window();
+        Self::of(window(), cx)
+    }
+
+    fn of((phase, server): (Phase, FakeServer), cx: &'a mut TestAppContext) -> Self {
         let test_clock = Rc::new(TestClock(Cell::new(Instant::now())));
         let clock = Rc::clone(&test_clock);
         let (window, cx) = cx.add_window_view(|window, cx| {
@@ -900,4 +920,158 @@ fn the_palette_closes_when_the_connection_is_lost(cx: &mut TestAppContext) {
     });
     assert!(shown.with(|window, _, _| matches!(window.phase, Phase::Attached(_))));
     assert_eq!(shown.typed(), None);
+}
+
+/// Pane 1 with another on each side of it, in the first of three tabs and the first of three
+/// sessions, so that no two actions do the same. Pane 1 has a line selected, and the clipboard
+/// has "clip".
+fn shown_among_many(cx: &mut TestAppContext) -> Shown<'_> {
+    let leaf = |id| Layout::Pane(pane(id));
+    let beside = |first, second| split(Orientation::Horizontal, first, second);
+    let over = |first, second| split(Orientation::Vertical, first, second);
+    let column = over(leaf(4), over(leaf(1), leaf(5)));
+    let layout = beside(leaf(3), beside(column, leaf(2)));
+    let (mut phase, server) = attached(layout.clone(), 1);
+    let attachment = attachment_of(&mut phase);
+    attachment.sessions = (1..=3).map(|id| session_record(id, id)).collect();
+    attachment.tabs = vec![
+        tab_record(1, layout, 1),
+        tab_record(2, leaf(6), 6),
+        tab_record(3, leaf(7), 7),
+    ];
+    let state = attachment.panes.get_mut(&pane(1)).expect("pane 1");
+    let update = ScreenUpdate::Full {
+        screen: screen(0, vec![line(0)], None),
+        seq: 1,
+    };
+    apply_update(state, update);
+    let mut shown = Shown::of((phase, server), cx);
+    shown.with(|window, _, cx| {
+        let bounds = window
+            .phase
+            .current_pane()
+            .expect("pane 1")
+            .last_bounds
+            .get();
+        let at = bounds.expect("it is drawn").origin;
+        window.phase.press(&MouseDownEvent {
+            click_count: 3,
+            ..left_press(at.x.as_f32() + 5.0, at.y.as_f32() + 5.0)
+        });
+        assert!(window.phase.text_to_copy().is_some());
+        cx.write_to_clipboard(ClipboardItem::new_string("clip".to_owned()));
+    });
+    shown
+}
+
+/// What an action did: everything sent but the palette's own questions and the sizes of what is
+/// drawn, what is on the clipboard, and the session asked for, which no call names.
+type Done = (Vec<Sent>, Option<String>, SessionId);
+
+fn done_in(shown: &mut Shown<'_>) -> Done {
+    let (clipboard, wanted) = shown.with(|window, _, cx| {
+        mark(&mut window.phase);
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        (clipboard, wanted_session(attachment_of(&mut window.phase)))
+    });
+    let mut sent = Vec::new();
+    loop {
+        match shown.server.next() {
+            Sent::Typed { bytes, .. } if bytes == b"mark" => return (sent, clipboard, wanted),
+            Sent::Call(method, _)
+                if ["tab.list", "pane.list"].contains(&method.as_str())
+                    || method.ends_with(".declare-size") => {}
+            other @ (Sent::Call(..) | Sent::Typed { .. }) => sent.push(other),
+        }
+    }
+}
+
+#[gpui::test]
+fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAppContext) {
+    // "Tab: Close" has no key, and is compared with the tab's own button.
+    let rows = [
+        ("Pane: Split right", "cmd-d"),
+        ("Pane: Split down", "cmd-shift-d"),
+        ("Pane: Close", "cmd-w"),
+        ("Pane: Go left", "cmd-alt-left"),
+        ("Pane: Go right", "cmd-alt-right"),
+        ("Pane: Go up", "cmd-alt-up"),
+        ("Pane: Go down", "cmd-alt-down"),
+        ("Pane: Copy", "cmd-c"),
+        ("Pane: Paste", "cmd-v"),
+        ("Tab: New", "cmd-t"),
+        ("Tab: Close", ""),
+        ("Tab: Previous", "cmd-{"),
+        ("Tab: Next", "cmd-}"),
+        ("Session: New", "cmd-n"),
+        ("Session: Previous", "cmd-ctrl-up"),
+        ("Session: Next", "cmd-ctrl-down"),
+    ];
+    let titles: Vec<_> = TABLE.iter().filter_map(|entry| entry.title).collect();
+    assert_eq!(rows.map(|(title, _)| title).to_vec(), titles);
+    // Starts with what doing nothing leaves, so a row that does nothing is found too.
+    let mut all = vec![done_in(&mut shown_among_many(cx))];
+    for (title, key) in rows {
+        let mut shown = shown_among_many(cx);
+        if key.is_empty() {
+            shown.with(|window, _, _| {
+                let close = tabs::Click::Close(TabId::from_raw(1));
+                window.phase.click_in_bar(close, 1);
+            });
+        } else {
+            shown.press(key, false);
+        }
+        let expected = done_in(&mut shown);
+
+        let mut shown = shown_among_many(cx);
+        shown.press("cmd-shift-p", false);
+        shown.commit(title);
+        shown.press("enter", false);
+        assert_eq!(shown.typed(), None, "{title}");
+        shown.press("enter", true);
+        assert_eq!(done_in(&mut shown), expected, "{title}");
+        assert!(!all.contains(&expected), "{title} does what another does");
+        all.push(expected);
+    }
+}
+
+#[gpui::test]
+fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    let count = |shown: &mut Shown<'_>| {
+        shown.with(|window, _, _| window.phase.palette().map(Palette::row_count))
+    };
+    shown.press("cmd-shift-p", false);
+    // Held, it does not start again.
+    shown.press("t", false);
+    shown.press("cmd-shift-p", true);
+    assert_eq!(shown.typed().as_deref(), Some(">t"));
+    shown.press("cmd-shift-p", false);
+    assert_eq!(shown.typed().as_deref(), Some(">"));
+    assert_eq!(count(&mut shown), Some(16));
+    shown.press("backspace", false);
+    assert_eq!(shown.typed().as_deref(), Some(""));
+    assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
+    shown.press(">", false);
+    assert_eq!(count(&mut shown), Some(16));
+    shown.press("cmd-p", false);
+    assert_eq!(shown.typed().as_deref(), Some(""));
+    shown.assert_nothing_reached_a_pane();
+}
+
+/// The second click of a double click lands on the pane behind the row.
+#[gpui::test]
+fn an_action_clicked_is_done_once(cx: &mut TestAppContext) {
+    let mut shown = shown_among_many(cx);
+    let width = shown.cx.update(|window, _| window.viewport_size().width);
+    shown.press("cmd-shift-p", false);
+    shown.commit("go left");
+    // Over pane 4, clear of the border in the middle.
+    let x = width.as_f32() / 2.0 + 60.0;
+    for click_count in [1, 2] {
+        shown.click(x, 190.0, click_count);
+        assert_eq!(shown.typed(), None);
+    }
+    let (sent, ..) = done_in(&mut shown);
+    assert_eq!(sent, [call_on("pane.focus", 3)]);
 }

@@ -32,6 +32,7 @@ mod mouse;
 mod palette;
 mod pointer;
 mod scrollback;
+mod scrolls;
 mod selection;
 mod sessions;
 mod size;

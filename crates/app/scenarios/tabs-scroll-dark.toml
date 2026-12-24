@@ -1,0 +1,112 @@
+# `tabs-scroll.toml` with the system set to dark.
+appearance = "dark"
+program = ["sh", "-c", "printf '\\033[2 q$ '; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "server"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "tests"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "docs"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "logs"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "build"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "deploy"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "notes"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "editor"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "shell"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "watch"
+program = ["sh", "-c", "exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "scratch"
+program = ["sh", "-c", "exec sleep 1000"]
+
+# Whichever tab the new ones left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+expect_shown_tab = { tabs = 12, shown = 1 }
+
+[[step]]
+wait_ms = 300
+
+# A notch of a wheel at a time, the last of them past the end.
+[[step]]
+scroll = -3
+x = 400.0
+y = 20.0
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+scroll = -3
+x = 400.0
+y = 20.0
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+scroll = -30
+x = 400.0
+y = 20.0
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-2"
+expect_shown_tab = { tabs = 12, shown = 2 }
+
+[[step]]
+wait_ms = 200

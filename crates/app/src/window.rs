@@ -48,6 +48,7 @@ use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
 use crate::palette::{self, Palette, Question};
 use crate::pointer::{Pointer, PointerChange};
 use crate::scrollback::Scrollback;
+use crate::scrolls::{Owner, Scrolls};
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
 use crate::size::{self, GridSize};
@@ -1788,12 +1789,6 @@ impl Phase {
     }
 }
 
-/// A scroll that began over the palette goes on by itself after the fingers have left, and is not
-/// the pane's once the palette has closed. macOS sends the rest of it frame by frame and marks
-/// neither where it goes on nor, for a wheel with notches, where one begins: a pause this long is
-/// what ends it.
-const SCROLL_GAP: Duration = Duration::from_millis(150);
-
 /// How long find leaves a pane alone between two passes over its new output (`a-window-to-work-in`
 /// plan, Step 36).
 const FIND_REST: Duration = Duration::from_millis(100);
@@ -2904,6 +2899,8 @@ pub struct AppWindow {
     tab_pointer: Pointer<tabs::Spot>,
     /// The width of the bar's tabs, while the pointer is over the bar.
     held_tabs: tabs::HeldWidth,
+    /// How far the bar's tabs are scrolled.
+    tab_row: tabs::Row,
     /// What the pointer is doing to the button shown when no session is open.
     empty_pointer: Pointer<()>,
     /// What the pointer is doing to the buttons in the panes' captions.
@@ -2925,8 +2922,8 @@ pub struct AppWindow {
     /// Whether the system's input method has yet to be told that what it was composing is
     /// dropped.
     composition_dropped: bool,
-    /// When the window last had a scroll that was the palette's: see [`SCROLL_GAP`].
-    palette_scrolled: Option<Instant>,
+    /// Whose the scroll that is under way is.
+    scrolls: Scrolls,
     /// The clock [`CursorFadeState`]'s phase is read from (R8, this intent's own spec):
     /// the shipped app's own default, [`clock::SystemClock`], or - once a scenario
     /// supplies one of its own (task 06) - a scenario-held clock, set once here at
@@ -3015,6 +3012,7 @@ impl AppWindow {
             ime: ImeState::default(),
             tab_pointer: Pointer::default(),
             held_tabs: tabs::HeldWidth::default(),
+            tab_row: tabs::Row::default(),
             empty_pointer: Pointer::default(),
             caption_pointer: Pointer::default(),
             divider_pointer: Pointer::default(),
@@ -3025,7 +3023,7 @@ impl AppWindow {
             tooltip_places: Places::default(),
             tooltip_wait: None,
             composition_dropped: false,
-            palette_scrolled: None,
+            scrolls: Scrolls::default(),
             status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
             reduce_motion,
@@ -3144,8 +3142,32 @@ impl AppWindow {
         }
     }
 
+    /// The pointer has moved to `position`, or has left the window from there. Returns whether the
+    /// bar may now be drawn differently. A tab that the row brought under the pointer while the
+    /// keyboard was in use is one GPUI never says it left.
+    fn pointer_moved(&mut self, position: Point<Pixels>, is_over_bar: bool) -> bool {
+        let before = self.tab_pointer;
+        let under = self.tab_row.tab_at(position).filter(|_| is_over_bar);
+        tabs::leave_other_tabs(&mut self.tab_pointer, under);
+        self.held_tabs.set_over(is_over_bar) || self.tab_pointer != before
+    }
+
+    /// Whether a scroll is for what the pointer is over, and not the rest of one that began over
+    /// something else.
+    fn hear_scroll(&mut self, event: &ScrollEvent, is_over_bar: bool) -> bool {
+        let under = if self.phase.palette().is_some() {
+            Owner::Palette
+        } else if is_over_bar {
+            Owner::Bar
+        } else {
+            Owner::Panes
+        };
+        let now = self.clock.now();
+        self.scrolls.hear(under, event.touch_phase, now)
+    }
+
     /// Hears every press, movement, release and scroll in the window before anything can stop it,
-    /// for the strip and the tooltips. It has to be the first thing drawn.
+    /// for the strip, the tabs and the tooltips, and stops a scroll that is for nothing. It has to be the first thing drawn.
     fn hear_first(cx: &Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         canvas(
@@ -3163,10 +3185,18 @@ impl AppWindow {
                         });
                     }
                 });
-                window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
+                        let is_over_bar = tabs::is_over_bar(event.position, window.viewport_size());
                         entity.update(cx, |this, cx| {
+                            // It may be the first that is heard of where the pointer is.
+                            if this.held_tabs.set_over(is_over_bar) {
+                                cx.notify();
+                            }
                             this.tell_tooltips(window, cx, |tooltips, _, _| tooltips.end());
+                            if !this.hear_scroll(event, is_over_bar) {
+                                cx.stop_propagation();
+                            }
                         });
                     }
                 });
@@ -3175,7 +3205,7 @@ impl AppWindow {
                         let is_left_down = event.pressed_button == Some(MouseButton::Left);
                         let is_over_bar = tabs::is_over_bar(event.position, window.viewport_size());
                         moved.update(cx, |this, cx| {
-                            if this.held_tabs.set_over(is_over_bar) {
+                            if this.pointer_moved(event.position, is_over_bar) {
                                 cx.notify();
                             }
                             if let Some(action) = this.strip.movement(is_left_down) {
@@ -3187,10 +3217,10 @@ impl AppWindow {
                         });
                     }
                 });
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         left.update(cx, |this, cx| {
-                            if this.held_tabs.set_over(false) {
+                            if this.pointer_moved(event.position, false) {
                                 cx.notify();
                             }
                             this.tell_tooltips(window, cx, |tooltips, _, at| {
@@ -5099,16 +5129,6 @@ impl AppWindow {
 
     /// The wheel or a trackpad: what it does, and to which pane, is [`Phase::scroll`]'s.
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.clock.now();
-        let is_the_palettes = event.touch_phase != TouchPhase::Started
-            && self
-                .palette_scrolled
-                .is_some_and(|last| now.saturating_duration_since(last) < SCROLL_GAP);
-        self.palette_scrolled = is_the_palettes.then_some(now);
-        if is_the_palettes {
-            cx.stop_propagation();
-            return;
-        }
         let Some(repaint) = self.phase.scroll(event) else {
             return;
         };
@@ -6503,6 +6523,9 @@ impl Render for AppWindow {
                     | tabs::Spot::NewSession
                     | tabs::Spot::Palette => true,
                 });
+                // Under the palette the pointer is on no tab.
+                let is_over_tabs = self.held_tabs.is_over() && attachment.palette.is_none();
+                let brought = self.tab_row.brought();
                 // Drawn before the tabs are known, so the panes never move.
                 let container = container.child(tabs::render(
                     strip,
@@ -6510,8 +6533,10 @@ impl Render for AppWindow {
                     is_open.then_some(attachment.tab_id),
                     &sessions::Measured::of(&attachment.sessions, attachment.session_id, window),
                     &mut self.held_tabs,
+                    &mut self.tab_row,
                     &attachment.records,
-                    self.tab_pointer,
+                    &mut self.tab_pointer,
+                    is_over_tabs.then(|| window.mouse_position()),
                     &self.tooltip_places,
                     window.viewport_size().width,
                     left,
@@ -6536,7 +6561,17 @@ impl Render for AppWindow {
                             cx.notify();
                         })
                     },
+                    cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
+                        let by = event.delta.pixel_delta(window.line_height());
+                        if this.tab_row.scroll(by) {
+                            cx.notify();
+                        }
+                    }),
                 ));
+                // The rest of a scroll would take the new current tab out of view again.
+                if self.tab_row.brought() != brought {
+                    self.scrolls.drop_the_bars();
+                }
                 let container = container.children(held.map(divider::cover));
                 if attachment.find.is_none() {
                     self.find_pointer = Pointer::default();
@@ -6584,21 +6619,13 @@ impl Render for AppWindow {
                     canvas(
                         |_, _, _| {},
                         move |_, (), window, _| {
-                            let pressed = entity.clone();
                             window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    pressed.update(cx, |this, _| {
+                                    entity.update(cx, |this, _| {
                                         let now = this.clock.now();
                                         if let Some(palette) = this.phase.palette_mut() {
                                             palette.pressed(now, event.click_count);
                                         }
-                                    });
-                                }
-                            });
-                            window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    entity.update(cx, |this, _| {
-                                        this.palette_scrolled = Some(this.clock.now());
                                     });
                                 }
                             });

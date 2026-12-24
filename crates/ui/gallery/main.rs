@@ -33,7 +33,7 @@ use steg_ui::foundations::{
     PANE_GAP, PANE_GAP_DESCRIPTION, RADIUS_INNER, RADIUS_ROUND, RADIUS_SURFACE, RADIUS_TRACK,
     ROW_GAP_DESCRIPTION, SPACE, SPLIT_LAYOUT_DESCRIPTION, STACK_GAP_DESCRIPTION,
     STATUS_RING_DESCRIPTION, TAB_WIDTH, TAB_WIDTH_DESCRIPTION, TERMINAL_DESCRIPTION,
-    TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL,
+    TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL, WASH_LAYOUT_DESCRIPTION,
 };
 use steg_ui::molecules::{
     empty_result, palette_input, palette_row, pane_caption, session_chip, split_handle, tab,
@@ -125,6 +125,10 @@ fn ansi_entries(ansi: &foundations::AnsiColours) -> Vec<(&'static str, Hsla)> {
 fn other_named_values(theme: &Theme) -> Vec<(&'static str, String)> {
     vec![
         ("faint", format!("{}", theme.faint())),
+        ("wash", format!("{}", theme.wash())),
+        ("wash.pane", format!("{}", theme.wash_pane())),
+        ("wash.raised", format!("{}", theme.wash_raised())),
+        ("wash.layout", WASH_LAYOUT_DESCRIPTION.to_string()),
         ("font.ui", FONT_UI_DESCRIPTION.to_string()),
         ("font.terminal", FONT_TERMINAL_DESCRIPTION.to_string()),
         ("terminal", TERMINAL_DESCRIPTION.to_string()),

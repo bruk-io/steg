@@ -10,6 +10,7 @@
 //! the *values*).
 
 mod generated;
+mod wash;
 
 pub use generated::*;
 
@@ -49,13 +50,18 @@ impl Appearance {
 pub struct Theme {
     appearance: Appearance,
     session: Hsla,
+    /// The session's colour in its dark form, whichever the appearance: what the window's ground
+    /// is washed with.
+    wash: Hsla,
 }
 
 impl Theme {
-    pub fn new(appearance: Appearance, session: Hsla) -> Self {
+    /// `wash` is the session's colour in its dark form, in either appearance.
+    pub fn new(appearance: Appearance, session: Hsla, wash: Hsla) -> Self {
         Self {
             appearance,
             session,
+            wash,
         }
     }
 
@@ -69,8 +75,9 @@ impl Theme {
     /// one-time placeholder, to get a `Theme` built at all before `ramp_1_violet` can
     /// be called on it.
     pub fn with_default_session(appearance: Appearance) -> Self {
-        let session = Theme::new(appearance, gpui::black()).ramp_1_violet();
-        Theme::new(appearance, session)
+        let violet =
+            |appearance| Theme::new(appearance, gpui::black(), gpui::black()).ramp_1_violet();
+        Theme::new(appearance, violet(appearance), violet(Appearance::Dark))
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -179,8 +186,8 @@ mod tests {
 
     #[test]
     fn dark_and_light_pick_the_right_form_of_a_colour() {
-        let dark = Theme::new(Appearance::Dark, session_stand_in());
-        let light = Theme::new(Appearance::Light, session_stand_in());
+        let dark = Theme::new(Appearance::Dark, session_stand_in(), session_stand_in());
+        let light = Theme::new(Appearance::Light, session_stand_in(), session_stand_in());
         // surface.ground: dark #0e0d10, light #f1efec - the data file's own values.
         assert_eq!(dark.surface_ground(), gpui::rgb(0x0e0d10).into());
         assert_eq!(light.surface_ground(), gpui::rgb(0xf1efec).into());
@@ -188,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_colour_alias_matches_the_colour_it_names() {
-        let theme = Theme::new(Appearance::Dark, session_stand_in());
+        let theme = Theme::new(Appearance::Dark, session_stand_in(), session_stand_in());
         // blocked -> ramp.5 amber, dark #ffc25e.
         assert_eq!(theme.blocked(), theme.ramp_5_amber());
     }
@@ -196,7 +203,7 @@ mod tests {
     #[test]
     fn the_session_colour_is_whatever_new_was_given() {
         let session = session_stand_in();
-        let theme = Theme::new(Appearance::Dark, session);
+        let theme = Theme::new(Appearance::Dark, session, session);
         assert_eq!(theme.session(), session);
         assert_eq!(theme.focus_ring_colour(), session);
     }

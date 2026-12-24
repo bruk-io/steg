@@ -6304,20 +6304,9 @@ impl Render for AppWindow {
                 // handlers actually reach is `Phase::current_pane_and_writer_mut`'s own
                 // call, not anything this element's own shape decides.
                 //
-                // `.bg(theme.surface_ground())` - the design's own "the window" fill, the
-                // first of the three steps `project/Tokens.dc.html`'s "Rules: surfaces"
-                // names ("the window, a pane, the active pane"), read directly: this task
-                // is the first to draw a pane smaller than the whole window (R3's own
-                // gap), so this is the first call site that needs the window's own
-                // background painted at all - before this, `terminal_element::terminal`'s
-                // own `.bg(theme.bg)` covered the entire window on its own, since the one
-                // pane always filled it; found while re-running `echoed-keys.toml` (the
-                // gap drew as this window's own undefined default instead of a real fill,
-                // proving an echoed-keys regression this task's own "Done when" exists to
-                // catch), not assumed in advance.
                 let mut container = div()
                     .size_full()
-                    .bg(theme.surface_ground())
+                    .bg(theme.ground(window.viewport_size()))
                     .track_focus(&self.focus_handle)
                     .capture_key_down(cx.listener(|this: &mut Self, _, window, cx| {
                         this.tell_tooltips(window, cx, |tooltips, _, _| tooltips.end());
@@ -6508,15 +6497,11 @@ impl Render for AppWindow {
                         pane_focused,
                     );
                     // The strip is see-through, so the pane's own fill goes behind it. What is
-                    // left under it is `caption::below_caption`. The strip and the terminal
-                    // round their own fills to match: GPUI's rounding does not clip a child.
+                    // left under it is `caption::below_caption`. The strip rounds its own fill to
+                    // match: GPUI's rounding does not clip a child.
                     let pane_element = positioned
                         .rounded(foundations::RADIUS_SURFACE)
-                        .bg(if pane_focused {
-                            theme.surface_raised()
-                        } else {
-                            theme.surface_pane()
-                        })
+                        .bg(pane_fill(pane_focused, &theme))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -6699,6 +6684,17 @@ impl Render for AppWindow {
                 container.child(tooltips)
             }
         }
+    }
+}
+
+/// A pane's fill (`project/App.dc.html`, `p.bg`): "the window, a pane, the active pane"
+/// (`project/Tokens.dc.html`, "Rules: surfaces"). It is by which pane is current, and not by whether
+/// the window has the keyboard. The ground shows through it, so nothing in the pane paints it again.
+pub(crate) fn pane_fill(pane_focused: bool, theme: &Theme) -> gpui::Hsla {
+    if pane_focused {
+        theme.fill_raised()
+    } else {
+        theme.fill_pane()
     }
 }
 

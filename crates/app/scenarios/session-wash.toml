@@ -1,0 +1,60 @@
+# The window's ground in each of the five colours, behind two panes, then the palette over it
+# (`a-window-to-work-in` task 62, R59).
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf 'THREE '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+call = "session.set"
+[step.params]
+target = "$session"
+colour = "pink"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+call = "session.set"
+[step.params]
+target = "$session"
+colour = "orange"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+call = "session.set"
+[step.params]
+target = "$session"
+colour = "blue"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+call = "session.set"
+[step.params]
+target = "$session"
+colour = "green"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 19 }

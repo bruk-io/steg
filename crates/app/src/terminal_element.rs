@@ -167,23 +167,6 @@ impl RowCache {
 /// has left it, so no capture is needed for that either. The press itself stays an
 /// ordinary element-level listener on the outer container (`window.rs::render`'s own
 /// doc) - it must still land on this element's own grid to mean anything at all.
-/// The terminal element's own fill (`a-window-to-work-in` task 05, R6) - the design's own
-/// three-step surface rule, read directly (`project/Tokens.dc.html`, "Rules: surfaces":
-/// "the window, a pane, the active pane"): the pane R6 marks as current takes `theme.bg`
-/// (`surface_raised`, the top step), every other drawn pane `theme.bg_inactive`
-/// (`surface_pane`, the middle one) - `pane_focused` alone decides it, never `window_active`
-/// (`terminal`'s own doc on why). A pure function, not inlined into the one real `.bg(...)`
-/// call that uses it, so a window-less test can assert the same decision `terminal` paints
-/// without needing a window to paint it in.
-#[must_use]
-fn pane_background(pane_focused: bool, theme: &TerminalTheme) -> Hsla {
-    if pane_focused {
-        theme.bg
-    } else {
-        theme.bg_inactive
-    }
-}
-
 /// The matches to draw over the grid, and in what colours (`project/States.dc.html`, "Search in a
 /// pane").
 pub(crate) struct Highlights {
@@ -270,17 +253,9 @@ pub(crate) fn terminal(
     // this before this task).
     pane_focused: bool,
 ) -> impl IntoElement {
-    // The design's own three-step surface rule (`project/Tokens.dc.html`, "Rules:
-    // surfaces": "the window, a pane, the active pane") - this pane's own fill reads
-    // `pane_focused` alone, never `window_active`: the design names no dependency on the
-    // window's own OS focus for which surface a pane shows, only on which pane is active,
-    // so a pane does not lose its own lighter fill merely because the window itself is not
-    // the active one at the OS level - only its cursor does (`paint_cursor`'s own doc).
     div()
         .size_full()
-        // The pane's own rounding does not clip this fill.
-        .rounded_b(steg_ui::foundations::RADIUS_SURFACE)
-        .bg(pane_background(pane_focused, &theme))
+        // The pane's own fill is behind this. It is see-through, so it is not painted again here.
         .child(
             canvas(
                 move |_bounds, _window, _cx| (),
@@ -1957,7 +1932,7 @@ mod tests {
         assert!(recoloured(invisible).a == 0.0);
     }
 
-    // --- pane_background / cursor_paint_plan together (`a-window-to-work-in` task 05,
+    // --- pane_fill / cursor_paint_plan together (`a-window-to-work-in` task 05,
     // --- R6): the per-pane paint-plan logic, with no window at all - the one place
     // --- `pane_focused` is decided (`pane_id == current pane`) and the one place it is
     // --- spent, both real functions this file's own real call sites use, never a second,
@@ -1966,16 +1941,13 @@ mod tests {
     /// Negative control (task 05's own "Done when"): hardcoding `pane_focused: true` for
     /// every pane (the scratch edit, run against this exact test, recorded on the pull
     /// request rather than kept here) makes every pane's own fill agree with the current
-    /// one's `theme.bg` and every cursor stop being hollow - caught by this test's own
+    /// one's and every cursor stop being hollow - caught by this test's own
     /// `else` branch assertions above, which no longer have anything to assert against.
     #[test]
     fn only_the_current_pane_gets_the_focused_fill_and_a_moving_cursor() {
-        let theme = steg_ui::foundations::steg_dark(Hsla {
-            h: 0.6,
-            s: 0.6,
-            l: 0.6,
-            a: 1.0,
-        });
+        let window = steg_ui::foundations::Theme::with_default_session(
+            steg_ui::foundations::Appearance::Dark,
+        );
         let current_pane = steg_sdk::PaneId::from_raw(2);
         let every_pane = [
             steg_sdk::PaneId::from_raw(1),
@@ -1988,7 +1960,7 @@ mod tests {
             // (`window::pane_is_current`) - not a second, differently-worded `==` that
             // could silently drift from it.
             let pane_focused = crate::window::pane_is_current(pane_id, current_pane);
-            let background = pane_background(pane_focused, &theme);
+            let fill = crate::window::pane_fill(pane_focused, &window);
             let plan = cursor_paint_plan(
                 CursorShape::Block,
                 true,
@@ -2000,7 +1972,8 @@ mod tests {
             );
             if pane_id == current_pane {
                 assert_eq!(
-                    background, theme.bg,
+                    fill,
+                    window.fill_raised(),
                     "the current pane's own fill must be the active surface"
                 );
                 assert_ne!(
@@ -2010,7 +1983,8 @@ mod tests {
                 );
             } else {
                 assert_eq!(
-                    background, theme.bg_inactive,
+                    fill,
+                    window.fill_pane(),
                     "every other pane's own fill must be the inactive surface"
                 );
                 assert_eq!(

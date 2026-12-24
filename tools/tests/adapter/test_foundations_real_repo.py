@@ -28,6 +28,15 @@ def test_the_real_outline_and_track_colours_coincide_in_dark_and_differ_in_light
     assert ("track", "dark") in index["3d3b45"]
 
 
-def test_the_real_data_file_has_its_five_opacity_names() -> None:
-    # design/README.md: `opacities` (faint), `tint`, the ramp's `caption_opacity`, `scrim`, `icon.quiet`.
-    assert real_foundations().opacity_names == ("faint", "tint", "ramp", "scrim", "icon.quiet")
+def test_the_real_data_file_has_its_eight_opacity_names() -> None:
+    # design/README.md: `opacities` (faint and the wash's three), `tint`, the ramp's `caption_opacity`, `scrim`, `icon.quiet`.
+    assert real_foundations().opacity_names == (
+        "faint",
+        "wash",
+        "wash.pane",
+        "wash.raised",
+        "tint",
+        "ramp",
+        "scrim",
+        "icon.quiet",
+    )

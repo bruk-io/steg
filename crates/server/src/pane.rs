@@ -1368,9 +1368,7 @@ fn worker_loop(
             PaneCommand::PtyBytes(bytes) => {
                 terminal.write(&bytes);
                 drain_command_marks(&mut terminal, pane, &events);
-                front.output(Instant::now(), terminal.title(), terminal.cwd(), || {
-                    gate.groups()
-                });
+                front.output(Instant::now(), &mut terminal, || gate.groups());
                 maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
             }
             PaneCommand::Exited(exit_code) => {

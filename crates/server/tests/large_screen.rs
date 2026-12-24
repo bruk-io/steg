@@ -561,15 +561,16 @@ fn a_program_that_ended_leaves_its_too_large_screen_to_be_seen() {
     let attached = attach(&mut stream, &mut connection, &drawn.pane);
     let mut held = attached.snapshot;
     let reason = loop {
-        match next_update(
+        let update = next_update(
             &mut stream,
             &mut connection,
             attached.stream,
             LARGE_SCREEN_TIMEOUT,
-        ) {
-            ScreenUpdate::Ended { reason } => break reason,
-            update => apply_update(&mut held, update),
+        );
+        if let ScreenUpdate::Ended { reason } = update {
+            break reason;
         }
+        apply_update(&mut held, update);
     };
     assert_eq!(reason, EndReason::ProgramExited { exit_code: 0 });
     assert_shows_the_picture(&held);

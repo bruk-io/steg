@@ -153,7 +153,7 @@ Checked by: a capture-scenario using R15's own step to press, move and release a
 
 ### R22: A command typed at a shell prompt shows finished or failed in the window
 
-`PaneRecord.status` and the `pane.status_changed` event already exist and already travel the wire (kernel: `crates/kernel/src/terminal.rs`'s OSC 133 reading; sdk: `PaneRecord.status`); confirmed directly, nothing in `crates/app/src` reads a pane's status at all today. This requirement is the app reading each drawn pane's own `status` (seeded from `TabTree.panes` at attach, updated by R10's own event subscription) and showing it in that pane's caption (R13) per decision-7's own M1 scope (doc-10's own table: "the ring and bar for running with unknown progress, finished, and failed... known from the exit status alone" is M1; the six-section ring for known progress is M2). No new kernel, server or sdk work.
+`PaneRecord.status` and the `pane.status_changed` event already exist and already travel the wire (kernel: `crates/kernel/src/terminal.rs`'s OSC 133 reading; sdk: `PaneRecord.status`); confirmed directly, nothing in `crates/app/src` reads a pane's status at all today. This requirement is the app reading each drawn pane's own `status` (seeded from `TabTree.panes` at attach, updated by R10's own event subscription) and showing it in that pane's caption (R13) per decision-7's own M1 scope (doc-10's own table: "the ring and bar for running with unknown progress, finished, and failed... known from the exit status alone" is M1; the six-section ring for known progress is M2). The showing needs no new kernel, server or sdk work. What it shows depends on the shell sending prompt marks, which a stock zsh does not: R24 makes it.
 
 Checked by: a capture-scenario running a command that exits non-zero, with a still after it showing the failed indicator in that pane's own caption, and another ending in exit code 0 showing finished; a unit test of the pure status-to-indicator mapping.
 
@@ -161,11 +161,37 @@ Checked by: a capture-scenario running a command that exits non-zero, with a sti
 
 Today's mechanism already works piecemeal and needs no new code for this requirement alone: `find_or_make_session` (`crates/app/src/startup.rs:386-415`) already finds or makes one labelled session (`SESSION_LABEL`, `startup.rs:59`) and reattaches to it, and a terminal's screen is already re-read whole on reattach. What does not exist is a test that proves the whole path end to end - this is the old board's TASK-1.65, carried into this intent's own outcome. Checked by a functional test with no window (`crates/app/CLAUDE.md`'s own rule: "what can be decided without a window is a plain function tested without one"): against one real server, run the app's own startup resolution twice in sequence - simulating a quit and a reopen - and assert the second run finds the same session, tab and pane the first run did, rather than minting a fresh one.
 
+### R24: In a stock zsh with nothing set up by the person, a command they type shows as running, then finished or failed
+
+A shell pane (`Program::Shell`) whose login shell is zsh sends OSC 133 `C` when a typed command starts and `D` with its exit code when it ends, with no change to any file of the person's. The kernel already turns those two marks into the pane's status, the caption already draws it (R22), and an unselected tab's ring already draws its most pressing pane's (R14; the selected tab shows none, decision-7 point 2). doc-9 R14 and decision-7 already ask for this in the first release; what is missing is the shell's half, found while delivering pull request 288. An empty line at the prompt starts and ends nothing. A pane started with a command, and a login shell other than zsh, start exactly as they do today.
+
+Checked by: a functional test with a real server and a real `/bin/zsh`, a throwaway home and no setup, typing a command that waits, one that exits 0, one that exits 7 and an empty line, and reading each `pane.status_changed` event; a capture-scenario still of the caption for running, finished and failed, and of another tab's ring, each from a command typed at that prompt.
+
+### R25: The person's own zsh configuration loads exactly as it would without steg, and that can be seen
+
+The same files run, in the same order, once each, with the same `ZDOTDIR` (unset when it was unset), and the history file is the same one. Nothing is written in the person's home or in their `ZDOTDIR`. If steg cannot put its own part in place, the shell starts without it: the person loses the status, never their configuration. This keeps `a-terminal-to-use-every-day.R2` true.
+
+Checked by: a functional test that starts the same throwaway configuration with and without steg's part and compares what each records - the order `.zshenv` and `.zshrc` ran, `ZDOTDIR`, `HISTFILE`, an alias and the prompt - once with no `ZDOTDIR`, and once with a `.zshenv` that sets one; a test that a shell still reads its `.zshrc` when steg's part cannot be written; and a still showing a prompt and an alias from a `.zshrc` beside the status, so a person can see both at once. In their own pane a person sees their own prompt and aliases, and `echo $ZDOTDIR` prints what it prints in any other terminal.
+
 ## Design
+
+### The shell's half of a typed command's status (R24, R25)
+
+zsh reads `.zshenv` from `ZDOTDIR` first. For a zsh shell pane only, `launch_spec` (`crates/server/src/runtime/start.rs`) sets `ZDOTDIR` to a folder of steg's holding one `.zshenv`, and passes any `ZDOTDIR` the login environment had in a variable of steg's own. That file puts `ZDOTDIR` back (or unsets it) and removes steg's variable, adds one `preexec` and one `precmd` function, and then sources the person's own `.zshenv`. zsh finds every later file through the restored value, so steg handles no other file.
+
+Tried by hand with macOS's `/bin/zsh` on a pseudo-terminal before writing this: the marks came with the right exit codes (0, 1, 7), an empty line sent none, and `.zshenv`, `.zshrc`, `ZDOTDIR` and `HISTFILE` were the same as without it (tried with no `ZDOTDIR` of the person's own). When the folder was missing, zsh silently skipped the person's whole configuration. So:
+
+- The file is built into the server and is checked, and written again if it is missing or different, before each zsh shell pane starts; macOS clears old temporary files. It goes in a folder only the user can write. On any failure `ZDOTDIR` is left alone.
+- Only `C` and `D` are sent. `A` and `B` mark the prompt itself, which only jumping between prompts needs (doc-9 R18, M2).
+- The file is steg's own writing. The zsh integration in the vendored ghostty source is GPLv3 by its own header, and steg does not copy it, install it or load it.
+
+**Limits, accepted:** no marks from a shell started inside the pane's shell, after a configuration that assigns `precmd_functions` or `preexec_functions` outright instead of adding to them, or where `/etc/zshenv` sets `ZDOTDIR`. In each the configuration still loads and the status is only absent.
+
+Decided by an Opus agent for the owner: this way of loading, zsh only, no off switch, and the limits above.
 
 ### Lineage: requirements in force this spec touches
 
-Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R23 above carries a `- replaces:` line, because none of them ends a requirement in force:
+Checked against `asdlc requirement list --all` and the specs named by the intent's own "Affected users and systems." None of R1-R25 above carries a `- replaces:` line, because none of them ends a requirement in force:
 
 - **doc-10 R20** ("A window shows a session switcher, the current session's tabs, and the current tab's panes. More than one window can be open.") - not replaced. R2 and R14 begin delivering the "current tab's panes" and "current session's tabs" parts of it; the session switcher and more than one window are untouched by this spec and remain open for later work (area of concern C-windows).
 - **doc-10 R28/R29** ("Every action can be bound to a key... a key that is not bound reaches the terminal unchanged.") - not replaced. R17, R18 and R20 begin delivering R28 for the actions this intent's own outcome names; R8 keeps R29's own guarantee, since the action-dispatch layer this spec adds only ever intercepts a bound key, never an unbound one (confirmed by design: the new layer sits above `key_to_bytes`, which is unchanged and still reached whenever no binding matches).
@@ -202,6 +228,7 @@ Checked against the intents that already built the pieces, rather than designed 
 - New, `crates/ui/src/molecules/pane_caption.rs` and `tab.rs`: the two molecules R12 builds, by doc-17's own rules.
 - New organism(s) under `crates/ui/src/organisms/`: whichever doc-17's own level test assigns the pane grid and the bar to (R12) - not pre-decided here.
 - `crates/app/examples/capture_scenario/scenario.rs` and `sampler.rs`: the two new step kinds (R11, R15).
+- `crates/server/src/runtime/start.rs`, with a new module and the zsh file it carries: the shell's half (R24, R25).
 
 ### Order of work
 
@@ -211,7 +238,7 @@ R1-R11 (which tab and pane the window shows and how that stays true; every pane 
 
 | Constraint | Met by |
 |---|---|
-| The stopping points "divide M1's work; they add no requirement and move none out of M1". | This spec adds no new requirement number to the product's own numbering (R1-R131); R1-R23 above are this intent's own, beginning delivery of doc-10/doc-15 requirements already in force (Lineage, above), never adding to or moving anything out of M1's own list (doc-1 section 6). |
+| The stopping points "divide M1's work; they add no requirement and move none out of M1". | This spec adds no new requirement number to the product's own numbering (R1-R131); R1-R25 above are this intent's own, beginning delivery of doc-10/doc-15 requirements already in force (Lineage, above), never adding to or moving anything out of M1's own list (doc-1 section 6). |
 | The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none. | This spec cites doc-1, doc-2, doc-10, doc-15, doc-17, decision-5, decision-7, decision-8, decision-10, decision-11, and the sibling intents' own specs, and rewrites none of their text (Lineage). |
 | The app's design is the Design artifact (decision-10), and its components are built on GPUI directly, in a package of their own (decision-11). | Every visual fact this spec's requirements state (R3, R6, R12-R14, R19, R21) is read directly from the artifact and cited to the page and story it came from; R12 builds the new caption and tab molecules in `steg-ui`, on GPUI, per doc-17's own rules. |
 | GPUI comes from Zed's own repository at one pinned commit. The `gpui-pre` republish is a fallback only Bruk can choose. | Nothing in this spec's design touches the GPUI pin (`crates/app/CLAUDE.md`'s own rule: changing it is its own change). |

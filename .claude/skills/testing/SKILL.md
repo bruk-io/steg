@@ -71,7 +71,8 @@ Check as you go, with the repository's own commands, in tiers:
 
 - The worker runs the change's tier: the tests of what the change touches, and the static
   checks (lint, types).
-- The reviewer runs the full check once.
+- The full check runs once, at the final commit, by whoever finishes the task. A reviewer reads,
+  and runs only a test that settles a doubt.
 - CI confirms it.
 
 The commands are the repository's own: run through `just`, never `cargo` directly, as this
@@ -162,6 +163,14 @@ comes from `just capture-gallery` for a component shown in the gallery, or from
 launching the app or capturing the screen. Show the state the change is about, and the state
 before it when the difference is the point. A diff cannot show that a pane is drawn in the
 right place; a picture can, and the person merging may be reading on a phone.
+
+Keep captures small and about the change:
+
+- Run only the scenarios the change can affect, and name them on the pull request with a line on
+  why. Never rerun the whole set for one task.
+- Prove behaviour with a scenario that checks state and writes no images (`stills = false`).
+- Take stills only of what changed, at most five. Add `recording = true` only when the change is
+  motion: encoding a recording takes far longer than the rest of a run.
 
 Check a criterion clause by clause before your comments say it is covered. A criterion with two
 verbs ("a session takes the next colour, and its colour can be changed") needs a test for each,

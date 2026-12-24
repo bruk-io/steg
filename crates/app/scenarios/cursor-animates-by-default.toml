@@ -20,6 +20,7 @@
 # that byte on the wire, unmangled - the sanctioned fallback (the pane's own `program`
 # sending the bytes itself through `printf`, `cursor-dissolve.toml`'s own technique) is not
 # needed here.
+recording = true
 program = ["sh", "-c", "stty -echoctl; exec cat"]
 
 # A fixed one-character line - the same settle technique `cursor-dissolve.toml`'s own first

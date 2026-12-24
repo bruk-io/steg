@@ -14,6 +14,7 @@
 # here turns it off: a lone ESC byte would otherwise echo back as the two visible
 # characters "^[" instead of the real byte, corrupting the control sequence before the
 # terminal engine ever parses it.
+recording = true
 program = ["sh", "-c", "stty -echoctl; printf '\\e[1 q'; exec cat"]
 
 # A fixed one-character line - the same mechanism `echoed-keys.toml` and

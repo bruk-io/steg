@@ -24,6 +24,7 @@
 # `sh -c` real time to actually run `stty` and `printf` and exec into `cat` before the first
 # idle wait below ever starts sampling - `echoed-keys.toml`'s own backspace-then-wait gives
 # the same margin for the same reason.
+recording = true
 program = ["sh", "-c", "stty -echoctl; printf '\\e[1 q'; exec cat"]
 
 [[step]]

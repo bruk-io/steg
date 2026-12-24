@@ -32,10 +32,13 @@ pub struct Scenario {
     /// before either exists, over the tool's first, control connection. Both share
     /// [`ApiCall`] as their own parsed shape - one value, one validation, never two.
     pub setup: Vec<ApiCall>,
-    /// Whether to write the stills and the recording - true unless the file says otherwise. A
-    /// scenario whose panes may run the real login shell says `stills = false`, so that
-    /// nothing of the person's own is ever written to a picture.
+    /// Whether to write the stills - true unless the file says otherwise. A scenario whose
+    /// panes may run the real login shell says `stills = false`, so that nothing of the
+    /// person's own is ever written to a picture.
     pub stills: bool,
+    /// Whether to write the recording as well - false unless the file says otherwise, since
+    /// encoding it takes far longer than the rest of a run. For a change that is motion.
+    pub recording: bool,
     /// The scripted timeline, in order.
     pub steps: Vec<Step>,
 }
@@ -336,6 +339,8 @@ struct RawFile {
     setup: Vec<RawSetupCall>,
     #[serde(default = "default_stills")]
     stills: bool,
+    #[serde(default)]
+    recording: bool,
     #[serde(default)]
     step: Vec<RawStep>,
 }
@@ -872,11 +877,16 @@ impl Scenario {
                 );
             }
         }
+        assert!(
+            raw.stills || !raw.recording,
+            "scenario {path:?}: `recording = true` writes pictures, which `stills = false` refuses"
+        );
         Self {
             program: raw.program,
             interval: Duration::from_millis(interval_ms),
             setup,
             stills: raw.stills,
+            recording: raw.recording,
             steps,
         }
     }
@@ -1094,6 +1104,15 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_recording_is_written_only_when_the_file_asks() {
+        let plain: RawFile = toml::from_str("program = [\"cat\"]\n").expect("a scenario");
+        assert!(!plain.recording);
+        let asked: RawFile =
+            toml::from_str("program = [\"cat\"]\nrecording = true\n").expect("a scenario");
+        assert!(asked.recording);
     }
 
     #[test]

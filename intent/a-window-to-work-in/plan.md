@@ -138,6 +138,9 @@ kind: plan
 - crates/app/scenarios/tooltip.toml (new)
 - crates/app/scenarios/tooltip-dark.toml (new)
 - crates/app/scenarios/tooltip-fades.toml (new)
+- crates/app/scenarios/tabs-scroll.toml (new)
+- crates/app/scenarios/tabs-scroll-dark.toml (new)
+- docs/spec/doc-10 - Spec-app.md
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -737,9 +740,38 @@ Needs nothing that is not on `main`.
 
 Proof: in `tooltip.rs`, each button's text; the place at each edge, and for every button's width in a window 350px wide; each move between the states. In `window.rs`, through the window's own events: nothing at 490ms and the tooltip at 500ms; each ending of R54 while waiting, shown and fading; no tooltip after a click until the pointer has left and returned; a `MouseExitEvent` with no move before it, which ends the wait, and fades out a tooltip that is shown, with neither coming back at a later draw; a fade out of 120ms, and none with Reduce Motion; the next button's tooltip half a second after the pointer reaches it, during the last one's fade; a click through a tooltip, shown and fading, reaching the button or pane under it; no frame asked for while one is only shown. Stills of `tooltip.toml` and `tooltip-dark.toml`, with a button in the bar and one in a header, and a recording of `tooltip-fades.toml`, in and out. `just check`, then the owner's app is rebuilt.
 
+### Step 41: Many tabs scroll in the bar
+- delivers: R55, R56
+
+Needs nothing that is not on `main`.
+
+**The row's place** is decided without a window, in `tabs.rs`, beside `HeldWidth`: how far the row is scrolled, and the tab and session it last showed. At each draw it takes the count, the width, the room, the current tab's place and whether the pointer is over the bar:
+
+- It is kept between the first tab and the last.
+- The current tab is brought whole into view, by the shortest way, when it or the session has changed, and always when the pointer is not over the bar.
+
+`barful` goes. `HeldWidth::share` counts every tab.
+
+**Drawing.** The tabs go in a box as wide as their room, or as the tabs if that is less, which clips them. The name and the "+" stay outside it in the track. The box hears the scroll: sideways, or up and down when there is nothing sideways.
+
+**Whose scroll it is.** macOS goes on sending a scroll after the fingers have left. The rest of one that began over the bar must not scroll a pane the pointer has moved to, nor a pane's move the tabs. `palette_scrolled` (`window.rs`) already does this for the palette, with `SCROLL_GAP`. It becomes one record of when the last scroll was heard and whose it is: the palette's, the bar's or the panes'. One that goes on, with less than `SCROLL_GAP` since the last and no new start, stays its owner's, and anywhere else it is dropped. The whole strip counts as the bar. From one pane to another nothing changes (R9). When the current tab changes during the bar's own scroll, the rest of that scroll is dropped too, or it would take the tab out of view again.
+
+**The highlight.** When the row has moved, `tab_pointer` is set from where the pointer is and the tabs' new places, since GPUI says nothing until the pointer moves.
+
+**doc-10**'s open question on more tabs than fit loses that part: the design has them scroll. The rest of it stays.
+
+Proof: in `tabs.rs`, R55's sums and each case of R56. In `window.rs`, through the window's own events:
+
+- a scroll each way, and one past each end; a click on a tab that was out of view, and on a cut one;
+- the current tab changed by key, by click and by the server, and a new tab, each whole in view, during a scroll too; two tabs closed after a scroll, with the row staying; the pointer leaving the bar and the window; a narrower window;
+- a scroll under a pointer at rest, then a click that closes the tab now under it; a double click on a cut tab, which closes nothing;
+- **a scroll that goes on as the pointer crosses from the bar to a pane, and from a pane to the bar:** the one it reaches does not move, at 149ms after the last event and at each one after that. A new start, or 150ms without one, moves it. The palette's own tests still pass. Both crossings fail without the change, and the pull request shows that.
+
+Stills of `tabs-scroll.toml` and `tabs-scroll-dark.toml`: twelve tabs, at rest, scrolled, and after a key chooses a tab out of view. `just check`, then the owner's app is rebuilt.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38 and 40 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40 and 41 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -770,6 +802,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 39 is the one that could run something unasked.** Hence one place that decides, one path to it, and a test for each way R51 names.
 - **Step 38 changes how a restarted program's first output reaches the worker.** A relay never released would leave the pane silent; the test that runs `true` fifty times would hang on it.
 - **Step 40 adds a listener for every press, scroll and key.** It only reads them. A test that each still reaches the pane while a tooltip shows covers it.
+- **Step 41 changes who gets every scroll in the window.** One wrongly dropped would make a pane feel stuck. Hence the tests of a new start and of the pause, over a pane as over the bar.
 
 ## Proof
 
@@ -828,3 +861,5 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R52**: Step 38's tests in `pane_start.rs` and of the command line.
 - **R53**: Step 40's tests of the texts, the place and the wait, the stills of `tooltip.toml` and `tooltip-dark.toml`, and `tooltip-fades.toml`.
 - **R54**: Step 40's tests in `window.rs` of each ending, of the fade out and of a click through a tooltip.
+- **R55**: Step 41's sums in `tabs.rs`, its tests in `window.rs` of a scroll and of the clicks, and the stills of `tabs-scroll.toml` and `tabs-scroll-dark.toml`.
+- **R56**: Step 41's tests of each case in `tabs.rs` and `window.rs`, those of a scroll that crosses between bar and pane included.

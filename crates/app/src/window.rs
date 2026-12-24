@@ -24,11 +24,12 @@ use gpui::{
 };
 use serde_json::{Map, Value};
 use steg_ui::atoms::icon::IconKind;
+use steg_ui::atoms::outline::{self, Around};
 use steg_ui::atoms::tooltip as tooltip_atom;
 use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
-use crate::accessibility::reduce_motion_enabled;
+use crate::accessibility::{self, Accessibility};
 use crate::actions::{Action, PaneAction, SessionAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
@@ -3028,8 +3029,7 @@ pub struct AppWindow {
     clock: Rc<dyn Clock>,
     /// What moves about the statuses in the tabs and the captions.
     status_motion: StatusMotion,
-    /// Reads whether Reduce Motion is on: from macOS, or as a scenario says.
-    reduce_motion: fn() -> bool,
+    accessibility: Accessibility,
     /// What the last presses on the strip at the top have begun.
     strip: Strip,
     /// Moves the window, or does what macOS does for a double click on its title bar.
@@ -3062,8 +3062,8 @@ impl AppWindow {
     /// keeps today's behaviour, the login shell, unchanged (`startup::spawn`'s own doc);
     /// `clock` is what `CursorFadeState`'s phase is read from once attached (R8). Both are
     /// widened parameters on a function `main.rs` already called before this task, not a
-    /// new one opened for an example's own sake (R11). `reduce_motion` is asked at every frame
-    /// whether to keep still. `read_appearance` says whether the window is light or dark: the
+    /// new one opened for an example's own sake (R11). `accessibility` is asked at every
+    /// frame. `read_appearance` says whether the window is light or dark: the
     /// system's own answer, or a scenario's. It is asked here and whenever the system's changes.
     /// `act_as_title_bar` moves the real window; a scenario and a test have none to move.
     pub fn new(
@@ -3071,7 +3071,7 @@ impl AppWindow {
         cx: &mut Context<Self>,
         program: Vec<String>,
         clock: Rc<dyn Clock>,
-        reduce_motion: fn() -> bool,
+        accessibility: Accessibility,
         read_appearance: fn(&Window) -> WindowAppearance,
         act_as_title_bar: ActAsTitleBar,
     ) -> Self {
@@ -3124,7 +3124,7 @@ impl AppWindow {
             scrolls: Scrolls::default(),
             status_motion: StatusMotion::new(Rc::clone(&clock)),
             clock,
-            reduce_motion,
+            accessibility,
             strip: Strip::default(),
             act_as_title_bar,
             drawn_full_screen: false,
@@ -6312,7 +6312,7 @@ impl Render for AppWindow {
         }
         // Read at every frame, so turning it on stops what moves at once. What is still when it
         // is turned off starts at the next frame anything draws.
-        cx.set_reduce_motion((self.reduce_motion)());
+        cx.set_reduce_motion((self.accessibility.reduce_motion)());
         if std::mem::take(&mut self.composition_dropped) {
             // Not here: the input method may call back into this window as it is told.
             cx.spawn(async |_, _| input_method::discard_composition())
@@ -6325,10 +6325,11 @@ impl Render for AppWindow {
                 .find(|session| session.id == attachment.session_id),
             Phase::Connecting | Phase::Disconnected(_) => None,
         };
-        let theme = Rc::new(sessions::theme(
+        let theme = sessions::theme(
             self.theme_setting.appearance(self.macos),
             open.map(|session| session.colour),
-        ));
+        );
+        let theme = Rc::new(theme.with_outlines((self.accessibility.increase_contrast)()));
         self.drawn_full_screen = window.is_fullscreen();
         let left = tabs::left_edge(self.drawn_full_screen);
         let strip = tabs::strip(cx.listener(|this: &mut Self, event, window, _| {
@@ -6579,7 +6580,16 @@ impl Render for AppWindow {
                         .flex()
                         .flex_col()
                         .child(div().flex_none().child(strip))
-                        .child(div().flex_1().min_h(px(0.0)).child(terminal));
+                        .child(div().flex_1().min_h(px(0.0)).child(terminal))
+                        .children(outline::render(
+                            if pane_focused {
+                                Around::Active
+                            } else {
+                                Around::Surface
+                            },
+                            foundations::RADIUS_SURFACE,
+                            &theme,
+                        ));
                     container = container.child(pane_element);
                 }
                 let no_session = attachment.ended_name.as_deref().map(|ended| {
@@ -6819,8 +6829,8 @@ pub fn run() {
                         cx,
                         Vec::new(),
                         Rc::new(SystemClock),
-                        reduce_motion_enabled,
-                        |window| window.appearance(),
+                        Accessibility::MACOS,
+                        accessibility::appearance,
                         Rc::new(|action, window| match action {
                             TitleBarAction::Move => window.start_window_move(),
                             TitleBarAction::DoubleClick => window.titlebar_double_click(),

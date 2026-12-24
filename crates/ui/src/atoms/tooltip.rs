@@ -7,6 +7,7 @@ use std::time::Duration;
 use gpui::{IntoElement, Pixels, SharedString, div, prelude::*, px, relative};
 
 use crate::atoms::fill;
+use crate::atoms::outline::{self, Around};
 use crate::foundations::{self, Theme};
 
 /// Between it and its icon (the card: `.lv-tipwrap{... gap:10px}`).
@@ -46,6 +47,11 @@ pub fn render(text: impl Into<SharedString>, opacity: f32, theme: &Theme) -> imp
         .whitespace_nowrap()
         .opacity(opacity)
         .child(text.into())
+        .children(outline::render(
+            Around::Surface,
+            foundations::RADIUS_INNER,
+            theme,
+        ))
 }
 
 #[cfg(test)]

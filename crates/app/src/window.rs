@@ -1484,13 +1484,15 @@ impl AppWindow {
     /// `clock` is what `CursorFadeState`'s phase is read from once attached (R8). Both are
     /// widened parameters on a function `main.rs` already called before this task, not a
     /// new one opened for an example's own sake (R11). `reduce_motion` is asked at every frame
-    /// whether to keep still.
+    /// whether to keep still. `read_appearance` says whether the window is light or dark: the
+    /// system's own answer, or a scenario's. It is asked here and whenever the system's changes.
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
         program: Vec<String>,
         clock: Rc<dyn Clock>,
         reduce_motion: fn() -> bool,
+        read_appearance: fn(&Window) -> WindowAppearance,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1500,7 +1502,7 @@ impl AppWindow {
             let weak = weak.clone();
             move |window, cx| {
                 let _ = weak.update(cx, |this: &mut Self, cx| {
-                    this.appearance = appearance_from(window.appearance());
+                    this.appearance = appearance_from(read_appearance(window));
                     cx.notify();
                 });
             }
@@ -1518,7 +1520,7 @@ impl AppWindow {
             phase: Phase::Connecting,
             focus_handle,
             tab_focus: cx.focus_handle(),
-            appearance: appearance_from(window.appearance()),
+            appearance: appearance_from(read_appearance(window)),
             startup_thread: Some(startup_thread),
             startup_shutdown,
             _startup_task: startup_task,
@@ -4075,6 +4077,7 @@ pub fn run() {
                         Vec::new(),
                         Rc::new(SystemClock),
                         reduce_motion_enabled,
+                        |window| window.appearance(),
                     )
                 });
                 window.on_window_should_close(cx, {

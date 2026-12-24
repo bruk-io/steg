@@ -1,0 +1,37 @@
+# With find open, what the program prints since is found too: the count grows, and the match that was
+# current stays so until Return steps down into the new ones. It checks state, and writes no images.
+stills = false
+program = ["sh", "-c", "stty -echo; echo 'error one'; exec cat"]
+
+[[step]]
+key = "cmd-f"
+expect_find = { typed = "", count = "" }
+
+[[step]]
+key = "e"
+expect_find = { typed = "e", count = "2 of 2" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "er", count = "1 of 1" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "err", count = "1 of 1" }
+
+[[step]]
+call = "pane.send"
+[step.params]
+target = "$last_pane"
+text = "error two\nerror three\n"
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+key = "enter"
+expect_find = { typed = "err", count = "2 of 3" }
+
+[[step]]
+key = "escape"
+expect_find = false

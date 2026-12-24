@@ -370,6 +370,9 @@ fn opened_while_a_session_is_on_its_way_it_is_in_that_ones_pane() {
     phase.type_key(&key("a"));
     phase.open_find();
     type_in(&mut phase, "row");
+    // Not for what is held for the program either.
+    phase.type_key(&key("z"));
+    phase.send_typed(b"z".to_vec());
     read_second_session(&mut phase, &mut server);
     assert_eq!(shown_session(&mut phase), 2);
     assert_eq!(server.next_typed(), typed(9, b"a"));
@@ -500,6 +503,9 @@ fn a_close_refused_while_it_is_open_asks_nothing() {
     let running = Response::Error(ApiError::new(ErrorCode::ProgramRunning, "running"));
     answer_next(&mut server, &mut phase, "pane.close", running);
     assert!(!is_open(&phase));
+    mark(&mut phase);
+    let (calls, _) = server.calls_until_typed();
+    assert_eq!(calls, [], "nor is what to say in the question read");
     assert_eq!(typed_in(&phase), Some(""));
 }
 

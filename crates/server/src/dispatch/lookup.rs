@@ -334,9 +334,9 @@ fn incomplete_target(tree: &Tree, part: &str, kind: &str) -> ApiError {
 /// the day a new target-taking method is described with no entry here,
 /// rather than let [`may_default_target`]'s own conservative fallback
 /// (`false`, for anything not in this list at all) hide it silently.
-/// `pane.resize` and `session.focus` are classified `false` even though
-/// neither is built yet (`NotImplementedYet` today): so the day either
-/// is, the gate already has its own answer.
+/// `session.focus` is classified `false` even though it is not built yet
+/// (`NotImplementedYet` today): so the day it is, the gate already has
+/// its own answer.
 pub(crate) const DEFAULTABLE_METHODS: &[(&str, bool)] = &[
     ("session.show", true),
     ("session.close", false),

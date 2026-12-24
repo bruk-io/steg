@@ -5,8 +5,8 @@ use steg_sdk::{ApiError, Direction, PaneKind, PaneRecord, Program, ProgramStatus
 
 use super::outcome::Outcome;
 use super::{
-    Context, bad_request, find_tab, map_kernel_error, not_implemented_yet, param_bool,
-    param_present, param_str, resolve_pane_str, target_pane, target_tab,
+    Context, bad_request, find_tab, map_kernel_error, param_bool, param_present, param_str,
+    resolve_pane_str, target_pane, target_tab,
 };
 
 /// Every `pane.*` method this module matches on, checked against
@@ -43,10 +43,7 @@ pub(super) fn dispatch(
         "set" => set(tree, context, request),
         "unset" => unset(tree, context, request),
         "focus" => focus(tree, context, request),
-        "resize" => Err(not_implemented_yet(
-            "TASK-1.110, \"Server: pane resize\" - Tree::resize_pane takes a ratio, not a \
-             cell delta, and Tab::size() can be unknown",
-        )),
+        "resize" => resize(tree, context, request),
         "swap" => swap(tree, context, request),
         "send" => send(tree, context, request),
         "capture" => capture(tree, context, request),
@@ -317,6 +314,23 @@ fn unfill(tree: &mut Tree, pane: steg_sdk::PaneId) -> Result<(), ApiError> {
         .tab_of_pane(pane)
         .ok_or_else(|| map_kernel_error(Error::PaneNotFound(pane)))?;
     tree.unfill_pane(tab_id).map_err(map_kernel_error)
+}
+
+/// `pane.resize`: moves the border on `direction`'s side of the pane by `by` cells of its tab's
+/// own size, which stops at the smallest pane rather than failing.
+fn resize(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
+    let pane = target_pane(tree, context, request)?;
+    let direction = param_str(request, "direction")
+        .map(parse_direction)
+        .ok_or_else(|| bad_request("needs direction"))?;
+    let by = request
+        .params
+        .get("by")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| bad_request("needs by, a whole number of cells"))?;
+    tree.resize_pane_by(pane, direction, by)
+        .map_err(map_kernel_error)?;
+    Ok(Outcome::Nothing)
 }
 
 fn focus(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {

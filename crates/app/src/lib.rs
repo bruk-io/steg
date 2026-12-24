@@ -16,6 +16,7 @@ mod actions;
 mod caption;
 mod client;
 pub mod clock;
+mod divider;
 mod ime;
 mod keys;
 mod layout;

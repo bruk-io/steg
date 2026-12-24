@@ -1428,3 +1428,128 @@ fn the_old_tab_first_order_resizes_a_lone_pane_twice_control() {
 
     stop_server(&stop, handle);
 }
+
+// --- pane.resize (a-window-to-work-in task 37) -----------------------------
+
+/// Each call moves the border the way it names, or the other way by a negative number, and
+/// stops at the smallest pane. Another client hears of each move once, with the layout whole,
+/// and of a call that moves nothing not at all: the one event read last is from after it.
+#[test]
+fn a_resize_moves_the_border_and_every_subscriber_hears_the_new_layout() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let (tab, left) = new_session_with_pane(&mut stream, &mut connection, vec!["cat"]);
+    let right = split_pane(&mut stream, &mut connection, &left, vec!["cat"]);
+    let below = {
+        let params = json!({"target": right, "direction": "down", "program": ["cat"]});
+        let made = call_and_read_reply(
+            &mut stream,
+            &mut connection,
+            "pane.split",
+            params.as_object().unwrap().clone(),
+        );
+        let Response::Ok(made) = made else {
+            panic!("pane.split failed: {made:?}")
+        };
+        format!("{tab}.{}", made["id"].as_str().unwrap())
+    };
+    let mut resize = |pane: &str, direction: &str, by: i64| {
+        let params = json!({"target": pane, "direction": direction, "by": by});
+        let params = params.as_object().unwrap().clone();
+        call_and_read_reply(&mut stream, &mut connection, "pane.resize", params)
+    };
+
+    let refused = resize(&left, "right", 10);
+    let Response::Error(error) = refused else {
+        panic!("a tab with no size has no cells to count: {refused:?}")
+    };
+    assert_eq!(error.code, steg_sdk::ErrorCode::BadRequest);
+
+    let sized = declare_tab_size(&mut stream, &mut connection, &tab, 100, 40);
+    assert!(matches!(sized, Response::Ok(_)), "{sized:?}");
+    let mut watcher = connect_and_handshake(&socket_path);
+    let watching = call_and_read_reply(
+        &mut watcher.0,
+        &mut watcher.1,
+        "event.watch",
+        Map::from_iter([("all".to_owned(), json!(true))]),
+    );
+    assert!(matches!(watching, Response::Ok(_)), "{watching:?}");
+
+    // The columns of the left pane and the rows of the one at the top right.
+    let mut after = |pane: &str, direction: &str, by: i64| {
+        let mut params = json!({"target": pane, "direction": direction, "by": by});
+        let params = std::mem::take(params.as_object_mut().unwrap());
+        let moved = call_and_read_reply(&mut stream, &mut connection, "pane.resize", params);
+        assert!(matches!(moved, Response::Ok(_)), "{moved:?}");
+        let layout = next_layout(&mut watcher.0, &mut watcher.1);
+        let sizes = layout.leaf_sizes(steg_sdk::Size::new(100, 40));
+        (sizes[0].1.columns(), sizes[1].1.rows())
+    };
+    assert_eq!(after(&left, "right", 10), (60, 20));
+    assert_eq!(after(&right, "left", 25), (35, 20));
+    assert_eq!(after(&left, "right", -5), (30, 20));
+    assert_eq!(after(&right, "down", 4), (30, 24));
+    assert_eq!(after(&below, "up", 6), (30, 18));
+    assert_eq!(after(&below, "up", 1000), (30, 4));
+    assert_eq!(after(&left, "right", 1000), (80, 4));
+    let (still, params) = (
+        shown_size(&mut stream, &mut connection, &left),
+        json!({"target": left, "direction": "right", "by": 1}),
+    );
+    assert_eq!(still, Some((80, 40)));
+    for _ in 0..2 {
+        let params = params.as_object().unwrap().clone();
+        let stopped = call_and_read_reply(&mut stream, &mut connection, "pane.resize", params);
+        assert!(matches!(stopped, Response::Ok(_)), "{stopped:?}");
+    }
+    let back = json!({"target": left, "direction": "right", "by": -30});
+    let back = back.as_object().unwrap().clone();
+    call_and_read_reply(&mut stream, &mut connection, "pane.resize", back);
+    let sizes =
+        next_layout(&mut watcher.0, &mut watcher.1).leaf_sizes(steg_sdk::Size::new(100, 40));
+    assert_eq!(
+        sizes[0].1.columns(),
+        50,
+        "no event for the two that moved nothing"
+    );
+
+    let edge = json!({"target": left, "direction": "left", "by": 1});
+    let edge = edge.as_object().unwrap().clone();
+    let edge = call_and_read_reply(&mut stream, &mut connection, "pane.resize", edge);
+    let Response::Error(error) = edge else {
+        panic!("there is no border on the tab's own edge: {edge:?}")
+    };
+    assert_eq!(error.code, steg_sdk::ErrorCode::NoSplitInDirection);
+
+    stop_server(&stop, handle);
+}
+
+/// The next `tab.layout_changed`; any other event is a failure.
+fn next_layout(stream: &mut UnixStream, connection: &mut Connection) -> steg_sdk::Layout {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match connection.poll() {
+            Some(Incoming::Event { name, body }) => {
+                let event = steg_sdk::TreeEvent::parse(&name, body).expect("a described event");
+                let steg_sdk::TreeEvent::TabLayoutChanged { layout, .. } = event else {
+                    panic!("expected tab.layout_changed, got {event:?}")
+                };
+                return layout;
+            }
+            Some(other) => panic!("expected an event, got {other:?}"),
+            None => {}
+        }
+        assert!(Instant::now() < deadline, "no tab.layout_changed arrived");
+        let mut buf = [0_u8; 65536];
+        match stream.read(&mut buf) {
+            Ok(n) => connection.receive(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+}

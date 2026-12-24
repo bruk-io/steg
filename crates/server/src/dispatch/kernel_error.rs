@@ -77,6 +77,8 @@ pub fn map_kernel_error(error: Error) -> ApiError {
         Error::NoSplitInDirection { .. } => {
             ApiError::new(ErrorCode::NoSplitInDirection, error.to_string())
         }
+        // Nothing is wrong with the target: the tab is not ready for a request counted in cells.
+        Error::TabHasNoSize(_) => ApiError::new(ErrorCode::BadRequest, error.to_string()),
         Error::PanesNotInSameTab { .. } => {
             ApiError::new(ErrorCode::PanesNotInSameTab, error.to_string())
         }

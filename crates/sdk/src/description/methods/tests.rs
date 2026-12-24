@@ -207,9 +207,9 @@ fn every_error_a_method_names_has_a_record() {
 }
 
 #[test]
-fn events_has_fifteen_names_each_once() {
+fn events_has_sixteen_names_each_once() {
     let api = description();
-    assert_eq!(api.events.len(), 15);
+    assert_eq!(api.events.len(), 16);
     let names: HashSet<&str> = api.events.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names.len(), api.events.len(), "no duplicate event name");
     for expected in [
@@ -219,6 +219,7 @@ fn events_has_fifteen_names_each_once() {
         "tab.created",
         "tab.closed",
         "tab.focused",
+        "tab.layout_changed",
         "pane.created",
         "pane.closed",
         "pane.focused",

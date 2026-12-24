@@ -142,6 +142,8 @@ fn add_param(command: Command, param: &Param) -> Command {
             Arg::new(param.name.clone())
                 .long(param.flag())
                 .required(param.required)
+                // Otherwise `--by -5` reads as a flag called `-5`.
+                .allow_negative_numbers(param.value == ValueKind::Integer)
                 .value_parser(value_parser_for(&param.value))
                 .help(help),
         ),
@@ -291,6 +293,26 @@ mod tests {
         let (_, leaf) = matches.subcommand().expect("session");
         let (_, leaf) = leaf.subcommand().expect("list");
         assert!(autostart_flag(leaf));
+    }
+
+    #[test]
+    fn a_whole_number_can_be_negative() {
+        let api = steg_sdk::description();
+        let matches = build(&api)
+            .try_get_matches_from([
+                "steg",
+                "pane",
+                "resize",
+                "1:1.1",
+                "--direction",
+                "right",
+                "--by",
+                "-5",
+            ])
+            .expect("a negative number is a value, not a flag");
+        let (_, leaf) = matches.subcommand().expect("pane");
+        let (_, leaf) = leaf.subcommand().expect("resize");
+        assert_eq!(leaf.get_one::<i64>("by"), Some(&-5));
     }
 
     #[test]

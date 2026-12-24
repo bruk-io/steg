@@ -92,6 +92,28 @@ impl Ratio {
     pub const fn permille(self) -> u16 {
         self.0
     }
+
+    /// The ratio that gives a split's first child `first` of the `extent` cells its two
+    /// children share, as [`Layout::leaf_sizes`] divides them. Exactly half when half does
+    /// that, so that two sides made equal are equal in pixels too.
+    ///
+    /// Neither child can be left with nothing: a `first` at or past either end gives the
+    /// nearest ratio there is. Over 1000 cells, a ratio is too coarse to name every one.
+    #[must_use]
+    pub fn at_cell(first: u16, extent: u16) -> Self {
+        let half = Self(500);
+        if extent == 0 || split_extent(extent, half) == first {
+            return half;
+        }
+        let permille = (u32::from(first) * 1000).div_ceil(u32::from(extent));
+        Self(u16::try_from(permille).unwrap_or(999).clamp(1, 999))
+    }
+
+    /// How many of the `extent` cells a split divides go to its first child.
+    #[must_use]
+    pub fn first_cells(self, extent: u16) -> u16 {
+        split_extent(extent, self)
+    }
 }
 
 impl Serialize for Ratio {
@@ -676,6 +698,24 @@ mod tests {
 
     fn pane(raw: u64) -> PaneId {
         PaneId::from_raw(raw)
+    }
+
+    #[test]
+    fn a_ratio_made_for_a_cell_gives_the_first_child_that_many_cells() {
+        for extent in 2..=1000 {
+            for first in 1..extent {
+                let ratio = Ratio::at_cell(first, extent);
+                assert_eq!(ratio.first_cells(extent), first, "{first} of {extent}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ratio_made_for_the_middle_cell_is_exactly_half() {
+        assert_eq!(Ratio::at_cell(55, 111).permille(), 500);
+        assert_eq!(Ratio::at_cell(56, 112).permille(), 500);
+        assert_eq!(Ratio::at_cell(0, 80).permille(), 1);
+        assert_eq!(Ratio::at_cell(200, 80).permille(), 999);
     }
 
     #[test]

@@ -58,8 +58,9 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
 /// doc-8 R38's M1 events: session, tab and pane created, closed and
 /// focused; terminal working directory, title, bell, exit and program
 /// status changed. Fourteen records; TASK-1.46 fills in behaviour, not
-/// this list. `setting.changed` is the fifteenth, added later and not
-/// one of R38's own M1 names.
+/// this list. `setting.changed` and `tab.layout_changed` were added later
+/// and are not among R38's own M1 names; doc-14 ("Pane layout") asks for
+/// the second.
 pub(super) fn events() -> Vec<Event> {
     let path_fields = || {
         vec![
@@ -111,6 +112,19 @@ pub(super) fn events() -> Vec<Event> {
             name: "tab.focused".into(),
             summary: "A tab became the current tab of its session".into(),
             fields: path_fields(),
+            since: VERSION,
+        },
+        Event {
+            name: "tab.layout_changed".into(),
+            summary: "The border between two of a tab's panes moved".into(),
+            fields: vec![
+                field("tab", ValueKind::Text, "The tab"),
+                field(
+                    "layout",
+                    ValueKind::Text,
+                    "Its new layout, whole, as its own JSON shape",
+                ),
+            ],
             since: VERSION,
         },
         Event {

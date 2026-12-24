@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{PaneId, SessionId, TabId};
+use crate::layout::Layout;
 use crate::status::Status;
 
 /// One of the API's own events, already matched by name against the
@@ -65,6 +66,14 @@ pub enum TreeEvent {
         tab: TabId,
         /// The pane on this path.
         pane: PaneId,
+    },
+    /// `tab.layout_changed`.
+    #[serde(rename = "tab.layout_changed")]
+    TabLayoutChanged {
+        /// The tab.
+        tab: TabId,
+        /// Its new layout, whole.
+        layout: Layout,
     },
     /// `pane.created`.
     #[serde(rename = "pane.created")]
@@ -313,6 +322,13 @@ mod tests {
                 },
             ),
             (
+                "tab.layout_changed",
+                TreeEvent::TabLayoutChanged {
+                    tab: TabId::from_raw(1),
+                    layout: crate::layout::Layout::Pane(PaneId::from_raw(1)),
+                },
+            ),
+            (
                 "pane.created",
                 TreeEvent::PaneCreated {
                     id: PaneId::from_raw(1),
@@ -378,7 +394,7 @@ mod tests {
         ];
         assert_eq!(
             examples.len(),
-            15,
+            16,
             "every one of the description's own events"
         );
 

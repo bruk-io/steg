@@ -339,12 +339,15 @@ pub enum MouseAt {
 }
 
 /// What a [`Step::KeyForTab`] leaves: how many panes the tab has, and which one is current,
-/// counting from one in layout order - an id would differ from run to run.
+/// counting from one in layout order - an id would differ from run to run. `share` is how much
+/// of the tab the first side of its outermost split has, in thousandths, for a step that moves
+/// that border; the panes must then have the sizes asked for too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabShape {
     pub panes: usize,
     pub current: usize,
+    pub share: Option<u16>,
 }
 
 /// What `expect_shown_tab` names: how many tabs the session has, and which one is shown,
@@ -1173,7 +1176,8 @@ mod tests {
             expected,
             TabShape {
                 panes: 3,
-                current: 2
+                current: 2,
+                share: None
             }
         );
     }
@@ -1555,7 +1559,8 @@ mod tests {
                 shift: false,
                 expected: TabShape {
                     panes: 2,
-                    current: 2
+                    current: 2,
+                    share: None
                 },
                 ..
             }

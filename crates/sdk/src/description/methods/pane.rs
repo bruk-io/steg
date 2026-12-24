@@ -238,7 +238,11 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "resize"),
             summary: "Move the border of a pane's split".into(),
-            details: String::new(),
+            details: "The border moves the way `direction` says, making the pane larger, or the \
+                      other way when `by` is negative. It stops where a pane would be smaller \
+                      than 20 columns by 4 rows, which is not an error. Refused when no client \
+                      has given the tab a size yet: there are no cells to count."
+                .into(),
             params: vec![
                 target("The pane to resize. Defaults to the current pane"),
                 flag(

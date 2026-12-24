@@ -39,7 +39,7 @@ use gpui::{
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, RgbaImage};
 use steg_app::AppWindow;
-use steg_sdk::{Connection, PaneId, SessionRecord, TabRecord};
+use steg_sdk::{Connection, Layout, PaneId, SessionRecord, TabRecord};
 
 use crate::calls;
 use crate::scenario::{Confirm, MouseAction, Scenario, ShownTab, Step, TabShape};
@@ -596,13 +596,17 @@ fn wait_for_window_ready(
 }
 
 /// `tab` as a scenario describes one. A current pane that is not in the layout is position 0,
-/// which no scenario can expect.
-fn shape_of(tab: &TabRecord) -> TabShape {
+/// which no scenario can expect. The share is only told when the scenario asks for it.
+fn shape_of(tab: &TabRecord, wants_share: bool) -> TabShape {
     let leaves = tab.layout.leaves();
     let current = leaves.iter().position(|id| *id == tab.current_pane);
     TabShape {
         panes: leaves.len(),
         current: current.map_or(0, |index| index + 1),
+        share: match &tab.layout {
+            Layout::Split { ratio, .. } if wants_share => Some(ratio.permille()),
+            Layout::Split { .. } | Layout::Pane(_) => None,
+        },
     }
 }
 
@@ -642,11 +646,19 @@ fn wait_for_tab_shape(
         );
         let tab: TabRecord = serde_json::from_value(calls::ok_or_panic(response, step, "tab.show"))
             .expect("tab.show's reply is a TabRecord");
-        let server = shape_of(&tab);
+        let server = shape_of(&tab, expected.share.is_some());
         let window_agrees = window_current_pane(drawing) == Some(tab.current_pane);
-        if server == expected && window_agrees {
-            // Only the two numbers: a pane may be running the real login shell.
+        let settled = expected.share.is_none()
+            || drawing
+                .typed_window
+                .update(drawing.cx, |view, _window, _cx| view.panes_settled())
+                .expect("the headless window is still open");
+        if server == expected && window_agrees && settled {
+            // Only the numbers: a pane may be running the real login shell.
             println!("{step}: {} panes, current {}", server.panes, server.current);
+            if let Some(share) = server.share {
+                println!("{step}: the first side has {share} thousandths");
+            }
             return;
         }
         assert!(

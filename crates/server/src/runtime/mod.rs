@@ -32,6 +32,7 @@ mod input;
 mod lifecycle;
 mod login;
 mod moving;
+mod resizing;
 mod start;
 #[cfg(test)]
 mod testing;
@@ -321,6 +322,7 @@ impl Runtime {
             "pane.close" | "tab.close" | "session.close" => {
                 self.close_and_dispatch(description, context, &resolved)
             }
+            "pane.resize" => self.resize_and_dispatch(description, context, &resolved),
             "pane.move" => self.move_and_dispatch(description, context, &resolved),
             "pane.send" => self.send_and_dispatch(description, context, &resolved),
             "pane.capture" => self.capture_and_dispatch(description, context, &resolved),

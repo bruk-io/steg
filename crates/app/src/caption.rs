@@ -84,6 +84,14 @@ pub(crate) fn grid_bounds(pane: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
+/// What a pane has round its cells, on both sides together: its caption and the padding.
+pub(crate) fn around_the_grid() -> gpui::Size<Pixels> {
+    size(
+        CONTENT_PADDING_HORIZONTAL * 2.0,
+        foundations::PANE_CAPTION + CONTENT_PADDING_VERTICAL * 2.0,
+    )
+}
+
 /// A button in a pane's caption: the pane, and what the button does to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Button {
@@ -184,6 +192,7 @@ pub(crate) fn apply(records: &mut HashMap<PaneId, PaneRecord>, event: &TreeEvent
         | TreeEvent::TabCreated { .. }
         | TreeEvent::TabClosed { .. }
         | TreeEvent::TabFocused { .. }
+        | TreeEvent::TabLayoutChanged { .. }
         | TreeEvent::PaneCreated { .. }
         | TreeEvent::PaneClosed { .. }
         | TreeEvent::PaneFocused { .. }

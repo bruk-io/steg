@@ -340,6 +340,46 @@ impl Tab {
         Ok(applied)
     }
 
+    /// Moves the border on `direction`'s side of `pane` by `cells` that way, or the other way
+    /// when negative, stopping where [`Tab::resize_pane`] does. Returns the ratio that split
+    /// now has.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSplitInDirection`] if `pane` has no split bordering it on that side, and
+    /// [`Error::TabHasNoSize`] if no client has declared this tab's size.
+    pub(crate) fn resize_pane_by(
+        &mut self,
+        pane: PaneId,
+        direction: Direction,
+        cells: i64,
+    ) -> Result<Ratio, Error> {
+        let Some(Layout::Split { ratio, .. }) = self.layout.bordering_split(pane, direction) else {
+            return Err(Error::NoSplitInDirection { pane, direction });
+        };
+        let ratio = *ratio;
+        let inherited = self
+            .size
+            .and_then(|total| self.layout.inherited_size(pane, direction, total))
+            .ok_or(Error::TabHasNoSize(self.id))?;
+        if cells == 0 {
+            return Ok(ratio);
+        }
+        let extent = match direction.orientation() {
+            Orientation::Horizontal => inherited.columns(),
+            Orientation::Vertical => inherited.rows(),
+        };
+        let first = i64::from(ratio.first_cells(extent));
+        let moved = if direction.is_before() {
+            first.saturating_sub(cells)
+        } else {
+            first.saturating_add(cells)
+        };
+        let moved = u16::try_from(moved.clamp(0, i64::from(extent)))
+            .expect("clamped to an extent that is itself a u16");
+        self.resize_pane(pane, direction, Ratio::at_cell(moved, extent))
+    }
+
     /// Exchanges the positions of two panes in this tab's layout tree.
     /// Every split's ratio and direction, and every other pane's
     /// position, are untouched (AC #3) — only which pane id occupies
@@ -1104,6 +1144,48 @@ mod tests {
             .unwrap();
 
         assert_eq!(applied, Ratio::new(809).unwrap());
+    }
+
+    #[test]
+    fn a_resize_in_cells_moves_the_border_the_way_it_says() {
+        let (mut tab, first) = tab_with_one_pane();
+        let second = PaneId::from_raw(2);
+        tab.split_pane(first, Direction::Right, second, PaneKind::Terminal)
+            .unwrap();
+        assert_eq!(
+            tab.resize_pane_by(first, Direction::Right, 1),
+            Err(Error::TabHasNoSize(tab.id()))
+        );
+        tab.set_size(Size::new(111, 10));
+        let mut columns_after = |pane, direction, by| {
+            tab.resize_pane_by(pane, direction, by).unwrap();
+            tab.layout().leaf_sizes(Size::new(111, 10))[0].1.columns()
+        };
+        assert_eq!(columns_after(first, Direction::Right, 0), 55);
+        assert_eq!(columns_after(first, Direction::Right, 10), 65);
+        assert_eq!(columns_after(first, Direction::Right, -3), 62);
+        assert_eq!(columns_after(second, Direction::Left, 7), 55);
+        assert_eq!(columns_after(second, Direction::Left, -1), 56);
+        // Stopped at the smallest pane, on either side.
+        assert_eq!(columns_after(first, Direction::Right, i64::MAX), 91);
+        assert_eq!(columns_after(first, Direction::Right, i64::MIN), 20);
+    }
+
+    #[test]
+    fn a_resize_in_cells_up_and_down_counts_rows() {
+        let (mut tab, first) = tab_with_one_pane();
+        let second = PaneId::from_raw(2);
+        tab.split_pane(first, Direction::Down, second, PaneKind::Terminal)
+            .unwrap();
+        tab.set_size(Size::new(80, 30));
+        let mut rows_after = |pane, direction, by| {
+            tab.resize_pane_by(pane, direction, by).unwrap();
+            tab.layout().leaf_sizes(Size::new(80, 30))[0].1.rows()
+        };
+        assert_eq!(rows_after(first, Direction::Down, 5), 20);
+        assert_eq!(rows_after(second, Direction::Up, 8), 12);
+        assert_eq!(rows_after(first, Direction::Down, 100), 26);
+        assert_eq!(rows_after(second, Direction::Up, 100), 4);
     }
 
     #[test]

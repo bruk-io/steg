@@ -80,11 +80,6 @@ fn every_not_yet_scenario_answers_not_implemented_yet_and_changes_nothing() {
             vec![("to", json!("placeholder"))],
             "move a tab between sessions",
         ),
-        (
-            "pane.resize",
-            vec![("direction", json!("right")), ("by", json!(1))],
-            "Tab::size",
-        ),
         // `pane.capture` and `pane.page` are real `dispatch` arms now
         // (TASK-1.139, and this intent's own task 04) - neither in this
         // list any more. `pane.wait` stays: it is intercepted in
@@ -318,9 +313,19 @@ fn every_nothing_or_identifier_returning_method_matches_its_declared_shape() {
     )
     .unwrap();
 
+    // `pane.resize` counts in cells, so its tab needs a size.
+    let client = tree.connect_client(steg_sdk::ClientKind::App, None);
+    tree.view_pane(client, context.default_pane.unwrap())
+        .unwrap();
+    tree.declare_size(
+        client,
+        context.default_tab.unwrap(),
+        steg_sdk::Size::new(2000, 600),
+    )
+    .unwrap();
+
     let not_yet: &[&str] = &[
         "session.focus",
-        "pane.resize",
         "pane.detach",
         "tab.declare-size",
         // `a-window-to-work-in` task 28: the exact same reason, one pane
@@ -346,7 +351,7 @@ fn every_nothing_or_identifier_returning_method_matches_its_declared_shape() {
 
         if not_yet.contains(&dotted.as_str()) {
             // Every required param filled with a minimally-valid value
-            // (`pane.resize`'s `direction`/`by`), so `validate` passes
+            // (`tab.declare-size`'s `columns`/`rows`), so `validate` passes
             // and the arm's own `NotImplementedYet` is what answers -
             // not a `BadRequest` for a missing required param instead.
             let params: Vec<(&str, Value)> = method
@@ -393,6 +398,7 @@ fn every_nothing_or_identifier_returning_method_matches_its_declared_shape() {
             "pane.set" => vec![("label", json!("x"))],
             "pane.unset" => vec![("label", json!(true))],
             "pane.focus" => vec![("target", json!(context.default_pane.unwrap().to_string()))],
+            "pane.resize" => vec![("direction", json!("right")), ("by", json!(1))],
             "pane.swap" => vec![
                 ("target", json!(context.default_pane.unwrap().to_string())),
                 ("with", json!(pane_for_swap.to_string())),

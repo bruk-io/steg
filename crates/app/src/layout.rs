@@ -52,6 +52,8 @@ use gpui::{Bounds, Pixels, point, px, size};
 use steg_sdk::{Layout, Orientation, PaneId, Ratio};
 use steg_ui::foundations::PANE_GAP;
 
+use crate::divider::{Divider, Place};
+
 /// A rectangle carried as its four edges (pixels, in `content`'s own coordinate space)
 /// rather than an origin and a size, so a split only ever touches the one edge it moves -
 /// see the module doc.
@@ -175,6 +177,71 @@ pub(crate) fn pane_rectangles(
     let edges = Edges::from_bounds(content).inset_all(gap);
     let rects = rectangles(layout, edges, gap);
     layout.leaves().into_iter().zip(rects).collect()
+}
+
+/// Every split's divider and where it is, from the same walk as [`pane_rectangles`], the outer
+/// split before the ones inside it.
+pub(crate) fn dividers(layout: &Layout, content: Bounds<Pixels>) -> Vec<Place> {
+    let gap = f32::from(PANE_GAP.resting);
+    let mut places = Vec::new();
+    collect_dividers(
+        layout,
+        Edges::from_bounds(content).inset_all(gap),
+        gap,
+        &mut places,
+    );
+    places
+}
+
+fn collect_dividers(layout: &Layout, edges: Edges, gap: f32, places: &mut Vec<Place>) {
+    let Layout::Split {
+        orientation,
+        ratio,
+        first,
+        second,
+    } = layout
+    else {
+        return;
+    };
+    let (first_edges, second_edges) = split(edges, *orientation, *ratio, gap);
+    let half_grab = f32::from(PANE_GAP.grabbed) / 2.0;
+    let (extent, grab) = match orientation {
+        Orientation::Horizontal => {
+            let middle = f32::midpoint(first_edges.right, second_edges.left);
+            let grab = Edges {
+                left: middle - half_grab,
+                right: middle + half_grab,
+                ..edges
+            };
+            (edges.right - edges.left, grab)
+        }
+        Orientation::Vertical => {
+            let middle = f32::midpoint(first_edges.bottom, second_edges.top);
+            let grab = Edges {
+                top: middle - half_grab,
+                bottom: middle + half_grab,
+                ..edges
+            };
+            (edges.bottom - edges.top, grab)
+        }
+    };
+    if let (Some(before), Some(after)) = (
+        first.leaves().last().copied(),
+        second.leaves().first().copied(),
+    ) {
+        places.push(Place {
+            divider: Divider {
+                before,
+                after,
+                orientation: *orientation,
+            },
+            grab: grab.into_bounds(),
+            extent,
+            ratio: *ratio,
+        });
+    }
+    collect_dividers(first, first_edges, gap, places);
+    collect_dividers(second, second_edges, gap, places);
 }
 
 #[cfg(test)]

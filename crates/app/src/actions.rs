@@ -11,6 +11,7 @@ pub(crate) enum Action {
     Paste,
     Pane(PaneAction),
     Tab(TabAction),
+    Session(SessionAction),
     /// Open a tab. Like a split, once for a press however long it is held.
     NewTab,
 }
@@ -23,6 +24,14 @@ pub(crate) enum TabAction {
     /// The tab before the shown one, or the last from the first.
     Previous,
     /// The tab after the shown one, or the first from the last.
+    Next,
+}
+
+/// Which of the server's sessions a key asks for, in the server's order and round at the ends.
+/// Neither repeats while its key is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionAction {
+    Previous,
     Next,
 }
 
@@ -65,6 +74,11 @@ const COMMAND_OPTION: Modifiers = Modifiers {
     ..COMMAND
 };
 
+const COMMAND_CONTROL: Modifiers = Modifiers {
+    control: true,
+    ..COMMAND
+};
+
 /// The action `keystroke` is bound to, or `None` for a key that goes on to the program. The
 /// modifiers must match exactly: Cmd-Shift-V is not Cmd-V.
 pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
@@ -92,6 +106,8 @@ pub(crate) fn action_for(keystroke: &Keystroke) -> Option<Action> {
         (COMMAND_OPTION, "right") => Some(Action::Pane(PaneAction::Focus(Direction::Right))),
         (COMMAND_OPTION, "up") => Some(Action::Pane(PaneAction::Focus(Direction::Up))),
         (COMMAND_OPTION, "down") => Some(Action::Pane(PaneAction::Focus(Direction::Down))),
+        (COMMAND_CONTROL, "up") => Some(Action::Session(SessionAction::Previous)),
+        (COMMAND_CONTROL, "down") => Some(Action::Session(SessionAction::Next)),
         _ => None,
     }
 }
@@ -102,10 +118,21 @@ mod tests {
     use steg_sdk::Direction;
 
     use super::{
-        Action, COMMAND, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, TabAction, action_for,
+        Action, COMMAND, COMMAND_CONTROL, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, SessionAction,
+        TabAction, action_for,
     };
 
-    const BINDINGS: [(&str, Modifiers, Action); 14] = [
+    const BINDINGS: [(&str, Modifiers, Action); 16] = [
+        (
+            "up",
+            COMMAND_CONTROL,
+            Action::Session(SessionAction::Previous),
+        ),
+        (
+            "down",
+            COMMAND_CONTROL,
+            Action::Session(SessionAction::Next),
+        ),
         ("1", COMMAND, Action::Tab(TabAction::At(0))),
         ("9", COMMAND, Action::Tab(TabAction::At(8))),
         ("{", COMMAND, Action::Tab(TabAction::Previous)),
@@ -191,11 +218,13 @@ mod tests {
         let split_down = Action::Pane(PaneAction::Split(Direction::Down));
         for (key, modifiers, _) in BINDINGS {
             let held = |modifiers| pressed(key, modifiers);
-            let with_control = Modifiers {
-                control: true,
-                ..modifiers
-            };
-            assert_eq!(held(with_control), None, "{key} {with_control:?}");
+            if !modifiers.control {
+                let with_control = Modifiers {
+                    control: true,
+                    ..modifiers
+                };
+                assert_eq!(held(with_control), None, "{key} {with_control:?}");
+            }
             let with_function = Modifiers {
                 function: true,
                 ..modifiers

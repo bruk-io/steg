@@ -1,0 +1,33 @@
+# The bar with one session, then with three, one of them with no label and so called by its
+# position, then with that one closed. They are made and closed by calls to the server, as
+# `steg session new` and `steg session close` do.
+program = ["sh", "-c", "printf ONE; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 1 }
+
+[[step]]
+call = "session.new"
+[step.params]
+label = "homelab"
+program = ["sh", "-c", "printf TWO; exec sleep 1000"]
+
+[[step]]
+call = "session.new"
+[step.params]
+program = ["sh", "-c", "printf THREE; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 3, shown = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+call = "session.close"
+[step.params]
+target = "$last_session"
+force = true
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }

@@ -10,8 +10,8 @@
 //! A new tab is the "+" "at the end of its track along the top" (the same rules), a tab's
 //! height square (`App.dc.html`, `aria-label="New tab"`).
 //!
-//! The open session's name, which that track draws ahead of the tabs (`App.dc.html`
-//! `{{openName}}`), is not here. More tabs than fit at 72px are drawn a barful at a time, the
+//! The open session's name comes first in that track (`App.dc.html` `{{openName}}`), and the
+//! others are chips after it: `sessions.rs` decides both. More tabs than fit at 72px are drawn a barful at a time, the
 //! one holding the shown tab, so that no tab moves when one beside it is clicked.
 //! `Molecules.dc.html` ("Tab", rules) has the track scroll instead, which is not built.
 
@@ -22,16 +22,17 @@ use gpui::{
     App, Bounds, ClickEvent, FocusHandle, IntoElement, Pixels, Size, Window, div, point,
     prelude::*, px, size,
 };
-use steg_sdk::{PaneId, PaneRecord, Status, TabId, TabRecord};
+use steg_sdk::{PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::status::Motion;
 use steg_ui::atoms::{icon_button, status};
 use steg_ui::foundations::{self, Theme};
-use steg_ui::molecules::tab;
+use steg_ui::molecules::{session_chip, tab};
 use steg_ui::organisms::bar;
 
 use crate::actions::TabAction;
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::sessions::{Arrangement, Measured};
 
 /// The area the panes are laid out in. It starts one gap short of the bar's foot, since
 /// `layout::pane_rectangles` insets the panes by that gap: the top pane starts where the
@@ -44,20 +45,38 @@ pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-/// The width the tabs share: the window's, less the track's margins and insets and the new
-/// tab button at its end.
-fn track_room(viewport: Pixels) -> Pixels {
+/// The width the tabs and the session chips share: the window's, less the track's margins and
+/// insets, the open session's `name` at its start and the new tab button at its end.
+fn bar_room(viewport: Pixels, name: Pixels) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let button = foundations::NAV_TOP.tab_height + track.gap;
-    viewport - foundations::PANE_GAP.resting * 2.0 - track.inset * 2.0 - button
+    let around = foundations::PANE_GAP.resting * 2.0 + track.inset * 2.0;
+    viewport - around - (name + track.gap) - button
 }
 
-/// The places of the tabs drawn out of `count`: all of them, or when they do not fit, the
-/// barful holding the one at `shown`.
-pub(crate) fn barful(viewport: Pixels, count: usize, shown: usize) -> Range<usize> {
+/// The width of `count` tabs of width `each`, with the gaps between them.
+fn tabs_width(count: usize, each: Pixels) -> Pixels {
+    let count = u16::try_from(count.max(1)).map_or(f32::from(u16::MAX), f32::from);
+    each * count + foundations::TRACK_LAYOUT.gap * (count - 1.0)
+}
+
+/// Shares `room` between `count` tabs and the chips. The chips shorten before any tab goes
+/// below its usual width, and are left out only when the tabs are at their least.
+fn arrange(room: Pixels, count: usize, sessions: &Measured) -> Arrangement {
+    let widths = foundations::TAB_WIDTH;
+    sessions.arrange(
+        room,
+        tabs_width(count, widths.usual),
+        tabs_width(count, widths.min),
+    )
+}
+
+/// The places of the tabs drawn out of `count` in `room`: all of them, or when they do not fit,
+/// the barful holding the one at `shown`.
+fn barful(room: Pixels, count: usize, shown: usize) -> Range<usize> {
     let gap = foundations::TRACK_LAYOUT.gap;
     let each = foundations::TAB_WIDTH.min + gap;
-    let fit = ((track_room(viewport) + gap) / each).floor().max(1.0);
+    let fit = ((room + gap) / each).floor().max(1.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -73,6 +92,7 @@ pub(crate) fn barful(viewport: Pixels, count: usize, shown: usize) -> Range<usiz
 pub(crate) enum Spot {
     Tab(TabId),
     NewTab,
+    Session(SessionId),
 }
 
 /// What a click in the bar asks for.
@@ -81,6 +101,7 @@ pub(crate) enum Click {
     Show(TabId),
     Close(TabId),
     New,
+    Session(SessionId),
 }
 
 /// How a status is drawn in a ring. A program's status carries no progress, and
@@ -93,14 +114,14 @@ pub(crate) fn ring(status: Status) -> status::Status {
     }
 }
 
-/// The width of each of `count` tabs in a window `viewport` wide: the usual width, or an
-/// equal share of less, down to the least a tab may be.
-pub(crate) fn tab_width(viewport: Pixels, count: usize) -> Pixels {
+/// The width of each of `count` tabs in `room`: the usual width, or an equal share of less, down
+/// to the least a tab may be.
+fn tab_width(room: Pixels, count: usize) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let widths = foundations::TAB_WIDTH;
     let count = u16::try_from(count.max(1)).map_or(f32::from(u16::MAX), f32::from);
-    let room = track_room(viewport) - track.gap * (count - 1.0);
-    (room / count).max(widths.min).min(widths.usual)
+    let shared = room - track.gap * (count - 1.0);
+    (shared / count).max(widths.min).min(widths.usual)
 }
 
 /// What a tab is called: its label, else the program of its current pane. Empty until that
@@ -126,7 +147,7 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
     tabs.get((from + step) % tabs.len()).map(|tab| tab.id)
 }
 
-/// Draws the bar over the top of the window, `viewport` wide, with `shown` selected. A press
+/// Draws the bar over the top of the window, `viewport` wide, with the tab `shown` selected. A press
 /// on it takes no keyboard focus, and neither it nor a scroll reaches what is behind. `motion`
 /// is asked how each ring drawn moves.
 #[expect(
@@ -136,6 +157,7 @@ pub(crate) fn chosen(tabs: &[TabRecord], shown: TabId, action: TabAction) -> Opt
 pub(crate) fn render<C, P>(
     tabs: &[TabRecord],
     shown: TabId,
+    sessions: &Measured,
     records: &HashMap<PaneId, PaneRecord>,
     pointer: Pointer<Spot>,
     viewport: Pixels,
@@ -150,41 +172,46 @@ where
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
     let place = tabs.iter().position(|tab| tab.id == shown).unwrap_or(0);
-    let drawn = barful(viewport, tabs.len(), place);
+    let arranged = arrange(
+        bar_room(viewport, sessions.open_width),
+        tabs.len(),
+        sessions,
+    );
+    let room = arranged.left_for_tabs;
+    let drawn = barful(room, tabs.len(), place);
     // Of a full barful even when the last one is not, so the widths hold still.
-    let width = tab_width(viewport, barful(viewport, tabs.len(), 0).len());
-    let mut items: Vec<_> = tabs[drawn]
-        .iter()
-        .map(|record| {
-            let id = record.id;
-            let spot = Spot::Tab(id);
-            let hovered = pointer.is_over(spot);
-            // Neither a shown tab nor one under the pointer has a ring.
-            let reported = record.shown_status.filter(|_| id != shown && !hovered);
-            let ring = reported.and_then(|pane| {
-                let status = records.get(&pane)?.status?;
-                Some((ring(status), motion(pane, status)))
-            });
-            watched(
-                ("tab-pointer", id.into_raw()),
-                on_pointer(spot),
-                tab::render(
-                    ("tab", id.into_raw()),
-                    title(record, records),
-                    id == shown,
-                    hovered,
-                    pointer.is_held(spot),
-                    false,
-                    ring,
-                    width,
-                    focus_handle.clone(),
-                    theme,
-                    on_click(Click::Show(id)),
-                    on_click(Click::Close(id)),
-                ),
-            )
-        })
-        .collect();
+    let width = tab_width(room, barful(room, tabs.len(), 0).len());
+    let name = bar::open_name(sessions.open_name.clone(), sessions.open_width, theme);
+    let mut items = vec![name.into_any_element()];
+    items.extend(tabs[drawn].iter().map(|record| {
+        let id = record.id;
+        let spot = Spot::Tab(id);
+        let hovered = pointer.is_over(spot);
+        // Neither a shown tab nor one under the pointer has a ring.
+        let reported = record.shown_status.filter(|_| id != shown && !hovered);
+        let ring = reported.and_then(|pane| {
+            let status = records.get(&pane)?.status?;
+            Some((ring(status), motion(pane, status)))
+        });
+        watched(
+            ("tab-pointer", id.into_raw()),
+            on_pointer(spot),
+            tab::render(
+                ("tab", id.into_raw()),
+                title(record, records),
+                id == shown,
+                hovered,
+                pointer.is_held(spot),
+                false,
+                ring,
+                width,
+                focus_handle.clone(),
+                theme,
+                on_click(Click::Show(id)),
+                on_click(Click::Close(id)),
+            ),
+        )
+    }));
     items.push(watched(
         "new-tab-pointer",
         on_pointer(Spot::NewTab),
@@ -197,6 +224,24 @@ where
             on_click(Click::New),
         ),
     ));
+    let chips = sessions.chips[arranged.drawn].iter().map(|chip| {
+        let spot = Spot::Session(chip.id);
+        let (name, width) = chip.at(arranged.is_short);
+        watched(
+            ("session-pointer", chip.id.into_raw()),
+            on_pointer(spot),
+            session_chip::render(
+                ("session", chip.id.into_raw()),
+                name.to_owned(),
+                pointer.is_over(spot),
+                pointer.is_held(spot),
+                width,
+                focus_handle.clone(),
+                theme,
+                on_click(Click::Session(chip.id)),
+            ),
+        )
+    });
     let mut wrapper = div()
         .absolute()
         .top_0()
@@ -205,12 +250,14 @@ where
         .h(foundations::NAV_TOP.height)
         .flex()
         .items_center()
+        .gap(bar::CHIP_GAP)
         .pl(foundations::PANE_GAP.resting)
         .text_size(foundations::UI_BODY.size)
         // Before the tabs see it, or the one pressed would take the keyboard.
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(bar::render(items, theme));
+        .child(bar::render(items, theme))
+        .children(chips);
     wrapper
         .interactivity()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
@@ -225,7 +272,7 @@ mod tests {
     use steg_sdk::{Layout, PaneId, Status, TabId, TabRecord};
     use steg_ui::atoms::status;
 
-    use super::{barful, chosen, pane_area, ring, tab_width, title};
+    use super::{bar_room, barful, chosen, pane_area, ring, tab_width, title};
     use crate::actions::TabAction;
     use crate::caption::tests::record as pane_record;
     use crate::layout::pane_rectangles;
@@ -256,25 +303,31 @@ mod tests {
         assert_eq!(pane_area(size(px(600.0), px(10.0))).size.height, px(0.0));
     }
 
+    /// A window 900px wide less the two gaps, the two insets, a name 50px wide and its space,
+    /// and the new tab button and its space.
+    #[test]
+    fn the_name_and_the_new_tab_button_take_their_room_from_the_tabs() {
+        assert_eq!(bar_room(px(900.0), px(50.0)), px(800.0));
+    }
+
     #[test]
     fn tabs_take_the_usual_width_until_there_is_no_room_and_never_less_than_the_least() {
-        assert_eq!(tab_width(px(900.0), 1), px(120.0));
-        assert_eq!(tab_width(px(900.0), 6), px(120.0));
-        // 900 less the two gaps, the two insets, the new tab button and its space, and nine
-        // spaces, shared by ten.
-        assert_eq!(tab_width(px(900.0), 10), px(83.4));
-        assert_eq!(tab_width(px(900.0), 20), px(72.0));
+        assert_eq!(tab_width(px(850.0), 1), px(120.0));
+        assert_eq!(tab_width(px(850.0), 6), px(120.0));
+        // Less nine spaces, shared by ten.
+        assert_eq!(tab_width(px(852.0), 10), px(83.4));
+        assert_eq!(tab_width(px(850.0), 20), px(72.0));
     }
 
     #[test]
     fn more_tabs_than_fit_are_drawn_a_barful_at_a_time_holding_the_shown_one() {
-        // Eleven tabs of 72px fit in 900px; twelve do not.
-        assert_eq!(barful(px(900.0), 3, 2), 0..3);
-        assert_eq!(barful(px(900.0), 13, 0), 0..11);
-        assert_eq!(barful(px(900.0), 13, 10), 0..11);
-        assert_eq!(barful(px(900.0), 13, 11), 11..13);
+        // Eleven tabs of 72px fit in 850px; twelve do not.
+        assert_eq!(barful(px(850.0), 3, 2), 0..3);
+        assert_eq!(barful(px(850.0), 13, 0), 0..11);
+        assert_eq!(barful(px(850.0), 13, 10), 0..11);
+        assert_eq!(barful(px(850.0), 13, 11), 11..13);
         assert_eq!(barful(px(10.0), 3, 1), 1..2);
-        assert_eq!(barful(px(900.0), 0, 0), 0..0);
+        assert_eq!(barful(px(850.0), 0, 0), 0..0);
     }
 
     #[test]

@@ -227,6 +227,7 @@ fn main() {
         tab: tab_target.clone(),
         last_pane: first_pane_id,
         last_tab: tab_id.clone(),
+        last_session: session_id.clone(),
     };
     for (index, setup_call) in scenario.setup.iter().enumerate() {
         let mut params = setup_call.params.clone();

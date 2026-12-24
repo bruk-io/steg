@@ -1,0 +1,43 @@
+# A click on another session's chip shows it, and a key pressed with the click, before the server
+# has answered anything, reaches it and not the old one. Then back by key: what the first session
+# printed is still there, and the key is not.
+program = ["sh", "-c", "printf 'FIRST '; exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf 'SECOND '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+mouse = "down"
+x = 260.0
+y = 20.0
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+mouse = "up"
+x = 260.0
+y = 20.0
+then_key = "b"
+expect_shown_session = { sessions = 2, shown = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-ctrl-up"
+expect_shown_session = { sessions = 2, shown = 1 }
+
+[[step]]
+wait_ms = 300
+
+# Round from the first to the last.
+[[step]]
+key = "cmd-ctrl-up"
+expect_shown_session = { sessions = 2, shown = 2 }
+
+[[step]]
+wait_ms = 300

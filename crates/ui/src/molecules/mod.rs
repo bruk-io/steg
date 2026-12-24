@@ -5,5 +5,6 @@
 //! `a-window-to-work-in` task 12's own first two: [`tab`] and [`pane_caption`].
 
 pub mod pane_caption;
+pub mod session_chip;
 pub mod split_handle;
 pub mod tab;

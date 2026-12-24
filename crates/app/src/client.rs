@@ -397,7 +397,8 @@ enum WriterCommand {
     CloseStream(u32),
 }
 
-/// How many commands the writer's own queue holds before a sender is told it is full
+/// How many commands, or groups of them sent together ([`Writer::gather`]), the writer's own
+/// queue holds before a sender is told it is full
 /// (review finding 1: "say what bounds the queue"). `try_send` never blocks the caller
 /// regardless of this number - the bound's own job is to cap how large the backlog can
 /// grow once the kernel's own much larger 8 KiB socket buffer (measured on this machine,
@@ -421,7 +422,9 @@ const WRITER_QUEUE_CAPACITY: usize = 64;
 /// blocking `read()` already has. `try_send`'s own non-blocking contract is what makes
 /// "returns at once" true even when the queue is full, not merely when it has room.
 pub(crate) struct Writer {
-    commands: Option<SyncSender<WriterCommand>>,
+    commands: Option<SyncSender<Vec<WriterCommand>>>,
+    /// Commands kept back to be queued as one ([`Writer::gather`]).
+    gathered: Option<Vec<WriterCommand>>,
     thread: Option<JoinHandle<()>>,
     /// A clone of the write handle, kept only to unblock the writer thread's own blocking
     /// `write_all` from [`Writer::stop`] - the same mechanism [`Client::stop`] already
@@ -478,6 +481,7 @@ impl Writer {
         });
         Self {
             commands: Some(commands_tx),
+            gathered: None,
             thread: Some(thread),
             shutdown_handle,
             events,
@@ -669,11 +673,33 @@ impl Writer {
             .remove(&stream);
     }
 
+    /// Keeps back every command from here until [`Writer::send_gathered`], which queues them as
+    /// one entry, in order. For what one change sends for every pane of a tab: by themselves
+    /// those could fill the queue, which reads as a lost connection.
+    pub(crate) fn gather(&mut self) {
+        self.gathered.get_or_insert_default();
+    }
+
+    pub(crate) fn send_gathered(&mut self) {
+        if let Some(commands) = self.gathered.take()
+            && !commands.is_empty()
+        {
+            self.enqueue(commands);
+        }
+    }
+
     fn try_send(&mut self, command: WriterCommand) {
+        match &mut self.gathered {
+            Some(gathered) => gathered.push(command),
+            None => self.enqueue(vec![command]),
+        }
+    }
+
+    fn enqueue(&mut self, together: Vec<WriterCommand>) {
         let Some(commands) = &self.commands else {
             return;
         };
-        match commands.try_send(command) {
+        match commands.try_send(together) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 report_disconnected(&self.events, &self.reported);
@@ -751,10 +777,10 @@ struct WriteLoopContext<'a> {
 fn write_loop(
     mut handle: UnixStream,
     mut connection: Connection,
-    commands: &Receiver<WriterCommand>,
+    commands: &Receiver<Vec<WriterCommand>>,
     context: WriteLoopContext<'_>,
 ) {
-    while let Ok(command) = commands.recv() {
+    for command in commands.iter().flatten() {
         // a-window-to-work-in/26's own `Writer::disarm` check, widened by task 29: `None`
         // for `Call` (no stream of its own), `Attach` (its own stream does not exist yet)
         // and `Detach` (must always reach the wire; it disarms its own stream below) or either of the two stream-
@@ -3066,7 +3092,7 @@ mod tests {
                 bytes: b"after".to_vec(),
             },
         ] {
-            commands.send(command).expect("room in the queue");
+            commands.send(vec![command]).expect("room in the queue");
         }
         drop(commands);
         let (events, _events) = futures::channel::mpsc::unbounded();

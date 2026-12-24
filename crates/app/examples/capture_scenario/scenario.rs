@@ -186,6 +186,22 @@ pub enum Step {
     /// Waits until the session has this many tabs with this one current, and the window's bar,
     /// shown tab and current pane agree with the server, its panes at their asked sizes.
     ExpectShownTab(ShownTab),
+    /// [`Step::KeyForShownTab`] for a key that moves between sessions, confirmed as
+    /// [`Step::ExpectShownSession`] is.
+    KeyForShownSession { key: String, expected: ShownSession },
+    /// [`Step::MouseForShownTab`] for a gesture that changes the session shown. With `then_key`,
+    /// that key is pressed straight after it, before the window has run at all: with no reply
+    /// from the server in between, as a person who types at once would have it.
+    MouseForShownSession {
+        action: MouseAction,
+        x: f32,
+        y: f32,
+        then_key: Option<String>,
+        expected: ShownSession,
+    },
+    /// Waits until the server has this many sessions and the window shows this one of them, its
+    /// bar, shown tab and current pane agreeing with the server as for [`Step::ExpectShownTab`].
+    ExpectShownSession(ShownSession),
     /// A quiet wait: nothing sent, for this long on the scenario's own clock - sampled at
     /// the fixed interval throughout, not only once at the end (R5), to prove the sampler's
     /// own fixed-interval mechanism independently of any key.
@@ -377,6 +393,15 @@ pub struct ShownTab {
     pub shown: usize,
 }
 
+/// What `expect_shown_session` names: how many sessions the server has, and which one the window
+/// shows, counting from one in the server's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownSession {
+    pub sessions: usize,
+    pub shown: usize,
+}
+
 /// Which gesture a [`Step::Mouse`] names - this example's own small, closed set, never
 /// `steg_app::mouse`'s own `Action`/`Button` (private to that crate, R11: no surface only
 /// for a tool) and never `gpui::MouseButton` directly in the TOML (R1: the scenario format
@@ -488,6 +513,10 @@ enum RawStep {
         key: String,
         expect_shown_tab: ShownTab,
     },
+    KeyForShownSession {
+        key: String,
+        expect_shown_session: ShownSession,
+    },
     Wait {
         wait_ms: u64,
     },
@@ -598,6 +627,16 @@ enum RawStep {
     },
     ExpectShownTab {
         expect_shown_tab: ShownTab,
+    },
+    MousePointForShownSession {
+        mouse: RawMouseAction,
+        x: f32,
+        y: f32,
+        then_key: Option<String>,
+        expect_shown_session: ShownSession,
+    },
+    ExpectShownSession {
+        expect_shown_session: ShownSession,
     },
 }
 
@@ -711,6 +750,29 @@ fn step_from_raw(raw: RawStep) -> Result<Step, String> {
             expected: expect_shown_tab,
         },
         RawStep::ExpectShownTab { expect_shown_tab } => Step::ExpectShownTab(expect_shown_tab),
+        RawStep::KeyForShownSession {
+            key,
+            expect_shown_session,
+        } => Step::KeyForShownSession {
+            key,
+            expected: expect_shown_session,
+        },
+        RawStep::MousePointForShownSession {
+            mouse,
+            x,
+            y,
+            then_key,
+            expect_shown_session,
+        } => Step::MouseForShownSession {
+            action: mouse_action_from_raw(mouse),
+            x,
+            y,
+            then_key,
+            expected: expect_shown_session,
+        },
+        RawStep::ExpectShownSession {
+            expect_shown_session,
+        } => Step::ExpectShownSession(expect_shown_session),
         RawStep::Wait { wait_ms } => Step::Wait(Duration::from_millis(wait_ms)),
         RawStep::Type { text } => Step::Type(text),
         RawStep::Focus { focus } => Step::Focus(focus),
@@ -1050,6 +1112,30 @@ mod tests {
             Ok(Step::MouseForShownTab { .. })
         ));
         assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{tabs}")).is_err());
+    }
+
+    /// The same for `expect_shown_session`, whose click may name the key pressed with it.
+    #[test]
+    fn expect_shown_session_parses_alone_on_a_key_and_on_a_point() {
+        let parse = |text: &str| {
+            toml::from_str::<RawStep>(text).map(|raw| step_from_raw(raw).expect("sendable"))
+        };
+        let sessions = "expect_shown_session = { sessions = 2, shown = 1 }";
+        assert!(matches!(parse(sessions), Ok(Step::ExpectShownSession(_))));
+        assert!(matches!(
+            parse(&format!("key = \"cmd-ctrl-up\"\n{sessions}")),
+            Ok(Step::KeyForShownSession { .. })
+        ));
+        let click = format!("mouse = \"up\"\nx = 1.0\ny = 2.0\n{sessions}");
+        assert!(matches!(
+            parse(&click),
+            Ok(Step::MouseForShownSession { then_key: None, .. })
+        ));
+        assert!(matches!(
+            parse(&format!("then_key = \"a\"\n{click}")),
+            Ok(Step::MouseForShownSession { then_key: Some(key), .. }) if key == "a"
+        ));
+        assert!(parse(&format!("key = \"a\"\nconfirm = \"no-output\"\n{sessions}")).is_err());
     }
 
     /// A `[[setup]]` table naming `call` plus its own flat parameters parses, through

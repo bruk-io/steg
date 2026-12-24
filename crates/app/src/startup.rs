@@ -109,6 +109,8 @@ pub struct Attached {
     /// covers. `:`-joined, not `/` (`names-for-panes-nobody-named` R1, task 07: the
     /// slash form no longer exists at all).
     pub tab_target: String,
+    /// The server's sessions, in its order, as they were before this window made one of its own.
+    pub sessions: Vec<steg_sdk::SessionRecord>,
     /// The session this window shows: what it asks for the current tab and the list of tabs,
     /// and what a new tab's targets are built from.
     pub session_id: SessionId,
@@ -144,7 +146,7 @@ pub struct Attached {
     /// as every other call here - this field is only ever read once that already
     /// succeeded.
     pub watching: bool,
-    /// Every pane of the session as that reply described it, for the captions of the first
+    /// Every pane of every session as that reply described it, for the captions of the first
     /// frame. Empty when `watching` is false.
     pub pane_records: Vec<steg_sdk::PaneRecord>,
     /// Every tree event this connection actually received while `attach_over`'s own
@@ -392,8 +394,8 @@ fn attach_over(
     // (`crates/steg/src/cli/params.rs:69`), and `validate` checks a `Choice` parameter
     // against exactly one string (`crates/sdk/src/description/request.rs:72`) - an array
     // would be refused before it ever reached the wire. So this subscribes with no `for`
-    // at all: every one of this build's own described events for `session_id` reaches
-    // this connection (`Filter::matches`'s own `name_ok`, vacuously true when `self.name`
+    // at all, and with `all`, since the window's bar shows every session: every one of this
+    // build's own described events reaches this connection (`Filter::matches`'s own `name_ok`, vacuously true when `self.name`
     // is `None`), a superset of the six, including `setting.changed` (broadcast to every
     // subscriber regardless of session, `event.watch`'s own doc) - `client.rs`'s own
     // `ClientEvent::Tree` doc has the consequences of that.
@@ -410,7 +412,7 @@ fn attach_over(
     // call here - a transport failure (the connection itself gone) is not what this
     // decision is about.
     let (watch_id, watch_bytes) = connection
-        .watch(Some(&session_id), None, false)
+        .watch(None, None, true)
         .map_err(|err| StartupError::Protocol(format!("event.watch: {err:?}")))?;
     write_all(&mut stream, &watch_bytes)?;
     let watch_response = block_until(
@@ -567,6 +569,8 @@ fn attach_over(
         shutdown_handle,
         write_handle,
         tab_target,
+        // Unreadable, they are read again by the window's first re-read.
+        sessions: serde_json::from_value(sessions).unwrap_or_default(),
         session_id: typed_session_id,
         tab_id: tab_record_id,
         current_pane,
@@ -1478,14 +1482,13 @@ mod tests {
 
     // --- `a-window-to-work-in` task 10: event.watch, the subscription this task adds ---
 
-    /// The subscription this task actually sends: `target` names the shown session, and
-    /// neither `for` nor `all` is present at all - the departure this task's own pull
+    /// The subscription asks for every session's events, which the bar needs, so it names no
+    /// target; and `for` is not present - the departure this task's own pull
     /// request records (`attach_over`'s own doc on why `--for` cannot narrow to six names
-    /// at once). Proven on the request itself, not inferred from behaviour: a filter bug
-    /// that silently added `"all": true` or a `"for"` key would still let every other test
-    /// in this file pass, since none of them is watching from a second session.
+    /// at once). Proven on the request itself: no other test in this file watches from a
+    /// second session.
     #[test]
-    fn event_watch_subscribes_to_the_shown_session_with_no_name_filter_and_no_all() {
+    fn event_watch_subscribes_to_every_session_with_no_name_filter() {
         let (client_side, mut server_side) = bounded_pair();
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
@@ -1505,8 +1508,8 @@ mod tests {
             read_one_request(&mut server_side, &mut server_connection, "event.watch");
         assert_eq!(
             params.get("target"),
-            Some(&json!("0000000a")),
-            "event.watch must target the session this window shows"
+            None,
+            "a target would leave the other sessions out"
         );
         assert_eq!(
             params.get("for"),
@@ -1515,8 +1518,8 @@ mod tests {
         );
         assert_eq!(
             params.get("all"),
-            None,
-            "no --all - this subscription stays scoped to the one shown session"
+            Some(&json!(true)),
+            "the bar shows every session"
         );
         let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
         server_side.write_all(&bytes).expect("write the reply");

@@ -149,37 +149,31 @@ where
     Some(wrapper.into_any_element())
 }
 
-/// What an event changed in the panes' records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Change {
-    Nothing,
-    /// A title or a folder.
-    Words,
-    /// A status, which can also change what a tab's ring reports.
-    Status,
-}
-
-/// Takes an event about one pane into its record. Of a pane whose record has not been read it
-/// keeps nothing: the record says as much when it comes.
-pub(crate) fn apply(records: &mut HashMap<PaneId, PaneRecord>, event: &TreeEvent) -> Change {
-    let mut change = |pane: &PaneId, kind: Change, to: &dyn Fn(&mut PaneRecord)| {
+/// Takes an event about one pane into its record, and returns the pane whose title, folder or
+/// status it changed. Of a pane whose record has not been read it keeps nothing: the record says
+/// as much when it comes.
+pub(crate) fn apply(
+    records: &mut HashMap<PaneId, PaneRecord>,
+    event: &TreeEvent,
+) -> Option<PaneId> {
+    let mut change = |pane: &PaneId, to: &dyn Fn(&mut PaneRecord)| {
         if let Some(record) = records.get_mut(pane) {
             to(record);
         }
-        kind
+        Some(*pane)
     };
     match event {
-        TreeEvent::PaneTitleChanged { pane, title } => change(pane, Change::Words, &|record| {
+        TreeEvent::PaneTitleChanged { pane, title } => change(pane, &|record| {
             record.title = Some(title.clone());
         }),
-        TreeEvent::PaneCwdChanged { pane, cwd } => change(pane, Change::Words, &|record| {
+        TreeEvent::PaneCwdChanged { pane, cwd } => change(pane, &|record| {
             record.cwd.clone_from(cwd);
         }),
         TreeEvent::PaneStatusChanged { pane, status } => {
-            change(pane, Change::Status, &|record| record.status = *status)
+            change(pane, &|record| record.status = *status)
         }
         // The server sends no status event for a pane whose own program ends.
-        TreeEvent::PaneExited { pane, exit_code } => change(pane, Change::Status, &|record| {
+        TreeEvent::PaneExited { pane, exit_code } => change(pane, &|record| {
             record.exit_code = Some(*exit_code);
             record.status = Some(match *exit_code {
                 0 => Status::Finished,
@@ -197,7 +191,7 @@ pub(crate) fn apply(records: &mut HashMap<PaneId, PaneRecord>, event: &TreeEvent
         | TreeEvent::PaneClosed { .. }
         | TreeEvent::PaneFocused { .. }
         | TreeEvent::PaneBell { .. }
-        | TreeEvent::SettingChanged { .. } => Change::Nothing,
+        | TreeEvent::SettingChanged { .. } => None,
     }
 }
 
@@ -208,7 +202,7 @@ pub(crate) mod tests {
     use gpui::{Bounds, point, px, size};
     use steg_sdk::{PaneId, PaneKind, PaneRecord, Status, TreeEvent};
 
-    use super::{Change, apply, below_caption, caption_props, grid_bounds, short_path};
+    use super::{apply, below_caption, caption_props, grid_bounds, short_path};
     use crate::metrics::cell_at_point;
 
     const HOME: Option<&str> = Some("/home/sam");
@@ -309,23 +303,23 @@ pub(crate) mod tests {
                     pane,
                     title: "vim".to_owned(),
                 },
-                Change::Words,
+                Some(pane),
             ),
             (
                 TreeEvent::PaneCwdChanged {
                     pane,
                     cwd: "/tmp".to_owned(),
                 },
-                Change::Words,
+                Some(pane),
             ),
             (
                 TreeEvent::PaneStatusChanged {
                     pane,
                     status: Some(Status::Running),
                 },
-                Change::Status,
+                Some(pane),
             ),
-            (TreeEvent::PaneBell { pane }, Change::Nothing),
+            (TreeEvent::PaneBell { pane }, None),
         ];
         for (event, change) in events {
             assert_eq!(apply(&mut records, &event), change, "{event:?}");
@@ -343,7 +337,7 @@ pub(crate) mod tests {
         let mut records = HashMap::from([(pane, record(1, "make"))]);
         let mut ended = |exit_code| {
             let event = TreeEvent::PaneExited { pane, exit_code };
-            assert_eq!(apply(&mut records, &event), Change::Status);
+            assert_eq!(apply(&mut records, &event), Some(pane));
             records[&pane].status
         };
         assert_eq!(ended(0), Some(Status::Finished));

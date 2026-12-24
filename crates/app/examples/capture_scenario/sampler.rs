@@ -42,7 +42,7 @@ use steg_app::AppWindow;
 use steg_sdk::{Connection, Layout, PaneId, SessionRecord, TabRecord};
 
 use crate::calls;
-use crate::scenario::{Confirm, MouseAction, Scenario, ShownTab, Step, TabShape};
+use crate::scenario::{Confirm, MouseAction, Scenario, ShownSession, ShownTab, Step, TabShape};
 use crate::wait;
 
 /// How long [`wait_for_pane_count`] waits, in total, before failing the run loudly (R3, R6) -
@@ -669,6 +669,89 @@ fn wait_for_tab_shape(
     }
 }
 
+/// One session's tabs as the server has them, and whether the window shows the same.
+struct TabsCompared {
+    server: Option<ShownTab>,
+    window_agrees: bool,
+    settled: bool,
+}
+
+/// Asks the server `method` about `session`, or about nothing in particular.
+fn ask(
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    method: &str,
+    session: Option<&str>,
+    step: &str,
+) -> serde_json::Value {
+    let mut params = serde_json::Map::new();
+    if let Some(session) = session {
+        params.insert("target".to_string(), serde_json::json!(session));
+    }
+    let response = wait::call(
+        wait_stream,
+        wait_connection,
+        wait_attachment,
+        last_seq,
+        method,
+        params,
+    );
+    calls::ok_or_panic(response, step, method)
+}
+
+/// Compares the server's `session.show` and `tab.list` for `session` with the window's bar, shown
+/// tab, current pane and pane sizes.
+fn compare_tabs(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    session: &str,
+    step: &str,
+) -> TabsCompared {
+    drawing.cx.run_until_parked();
+    let mut ask = |method: &str| {
+        ask(
+            wait_stream,
+            wait_connection,
+            wait_attachment,
+            last_seq,
+            method,
+            Some(session),
+            step,
+        )
+    };
+    let record: SessionRecord = serde_json::from_value(ask("session.show"))
+        .expect("session.show's reply is a SessionRecord");
+    let tabs: Vec<TabRecord> =
+        serde_json::from_value(ask("tab.list")).expect("tab.list's reply is a list of TabRecords");
+    let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
+    let current = tabs.iter().position(|tab| tab.id == record.current_tab);
+    let pane = current.map(|index| tabs[index].current_pane);
+    drawing.cx.run_until_parked();
+    let (bar, window_pane, settled) = drawing
+        .typed_window
+        .update(drawing.cx, |view, _window, _cx| {
+            (
+                view.shown_tabs(),
+                view.current_pane_id(),
+                view.panes_settled(),
+            )
+        })
+        .expect("the headless window is still open");
+    TabsCompared {
+        server: current.map(|index| ShownTab {
+            tabs: tabs.len(),
+            shown: index + 1,
+        }),
+        window_agrees: bar == Some((ids, record.current_tab)) && window_pane == pane,
+        settled,
+    }
+}
+
 /// Waits (bounded) until the server's `session.show` and `tab.list` give the tabs and the shown
 /// one `expected` names, the window's bar, shown tab and current pane agree with them, and its
 /// panes have the sizes asked for, then prints the two numbers.
@@ -689,45 +772,21 @@ fn wait_for_shown_tab(
     expected: ShownTab,
     step: &str,
 ) {
-    let mut params = serde_json::Map::new();
-    params.insert("target".to_string(), serde_json::json!(session));
     let deadline = Instant::now() + TAB_CONFIRM_BOUND;
     loop {
-        drawing.cx.run_until_parked();
-        let mut ask = |method: &str| {
-            let response = wait::call(
-                wait_stream,
-                wait_connection,
-                wait_attachment,
-                last_seq,
-                method,
-                params.clone(),
-            );
-            calls::ok_or_panic(response, step, method)
-        };
-        let record: SessionRecord = serde_json::from_value(ask("session.show"))
-            .expect("session.show's reply is a SessionRecord");
-        let tabs: Vec<TabRecord> = serde_json::from_value(ask("tab.list"))
-            .expect("tab.list's reply is a list of TabRecords");
-        let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
-        let current = tabs.iter().position(|tab| tab.id == record.current_tab);
-        let server = current.map(|index| ShownTab {
-            tabs: tabs.len(),
-            shown: index + 1,
-        });
-        let pane = current.map(|index| tabs[index].current_pane);
-        drawing.cx.run_until_parked();
-        let (bar, window_pane, settled) = drawing
-            .typed_window
-            .update(drawing.cx, |view, _window, _cx| {
-                (
-                    view.shown_tabs(),
-                    view.current_pane_id(),
-                    view.panes_settled(),
-                )
-            })
-            .expect("the headless window is still open");
-        let window_agrees = bar == Some((ids, record.current_tab)) && window_pane == pane;
+        let TabsCompared {
+            server,
+            window_agrees,
+            settled,
+        } = compare_tabs(
+            drawing,
+            wait_stream,
+            wait_connection,
+            wait_attachment,
+            last_seq,
+            session,
+            step,
+        );
         if server == Some(expected) && window_agrees && settled {
             println!("{step}: {} tabs, shown {}", expected.tabs, expected.shown);
             return;
@@ -738,6 +797,69 @@ fn wait_for_shown_tab(
              {server:?}, the window {} with it and its panes {} at their sizes",
             if window_agrees { "agrees" } else { "disagrees" },
             if settled { "are" } else { "are not" }
+        );
+        fail_fast_if_server_gone(wait_stream, wait_connection, step);
+        std::thread::sleep(MODEL_POLL_INTERVAL);
+    }
+}
+
+/// Waits (bounded) until the server has as many sessions as `expected` names, the window's bar
+/// has the same ones and shows the one named, and what it shows of that one agrees with the
+/// server as for [`wait_for_shown_tab`], then prints the two numbers.
+///
+/// # Panics
+/// If that is not so within [`TAB_CONFIRM_BOUND`], or the server goes away first.
+fn wait_for_shown_session(
+    drawing: &mut Drawing<'_>,
+    wait_stream: &mut UnixStream,
+    wait_connection: &mut Connection,
+    wait_attachment: u32,
+    last_seq: &mut u64,
+    expected: ShownSession,
+    step: &str,
+) {
+    let deadline = Instant::now() + TAB_CONFIRM_BOUND;
+    loop {
+        let list = ask(
+            wait_stream,
+            wait_connection,
+            wait_attachment,
+            last_seq,
+            "session.list",
+            None,
+            step,
+        );
+        let sessions: Vec<SessionRecord> =
+            serde_json::from_value(list).expect("session.list's reply is a list of SessionRecords");
+        let ids: Vec<_> = sessions.iter().map(|session| session.id).collect();
+        drawing.cx.run_until_parked();
+        let window = drawing
+            .typed_window
+            .update(drawing.cx, |view, _window, _cx| view.shown_sessions())
+            .expect("the headless window is still open");
+        let wanted = expected.shown.checked_sub(1).and_then(|at| ids.get(at));
+        let is_shown = ids.len() == expected.sessions
+            && wanted.is_some_and(|wanted| window == Some((ids.clone(), *wanted)));
+        if is_shown && let Some(wanted) = wanted {
+            let tabs = compare_tabs(
+                drawing,
+                wait_stream,
+                wait_connection,
+                wait_attachment,
+                last_seq,
+                &wanted.to_string(),
+                step,
+            );
+            if tabs.server.is_some() && tabs.window_agrees && tabs.settled {
+                let ShownSession { sessions, shown } = expected;
+                println!("{step}: {sessions} sessions, shown {shown}");
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{step}: expected {expected:?}, but after {TAB_CONFIRM_BOUND:?} the server has \
+             {ids:?} and the window {window:?}"
         );
         fail_fast_if_server_gone(wait_stream, wait_connection, step);
         std::thread::sleep(MODEL_POLL_INTERVAL);
@@ -974,6 +1096,59 @@ pub fn run(
                     &targets.session,
                     *expected,
                     &format!("step {index} (expect_shown_tab)"),
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::KeyForShownSession { key, expected } => {
+                let step = format!("step {index} ({key:?})");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                dispatch(drawing, key);
+                wait_for_shown_session(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    *expected,
+                    &step,
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::MouseForShownSession {
+                action,
+                x,
+                y,
+                then_key,
+                expected,
+            } => {
+                let step = format!("step {index} (mouse {action:?} at ({x}, {y}))");
+                wait_for_window_ready(drawing, wait_stream, wait_connection, &step);
+                let at = crate::scenario::MouseAt::Point { x: *x, y: *y };
+                let button = crate::scenario::MouseButton::Left;
+                dispatch_mouse(drawing, *action, at, button, false);
+                if let Some(key) = then_key {
+                    dispatch(drawing, key);
+                }
+                wait_for_shown_session(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    *expected,
+                    &step,
+                );
+                tick(drawing, scenario.interval, &mut frames)
+            }
+            Step::ExpectShownSession(expected) => {
+                wait_for_shown_session(
+                    drawing,
+                    wait_stream,
+                    wait_connection,
+                    wait_attachment,
+                    last_seq,
+                    *expected,
+                    &format!("step {index} (expect_shown_session)"),
                 );
                 tick(drawing, scenario.interval, &mut frames)
             }

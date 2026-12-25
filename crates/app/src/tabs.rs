@@ -928,5 +928,6 @@ mod tests {
         assert_eq!(title(&record(None), Some(&titled)), "cargo test");
         assert_eq!(title(&record(None), Some(&untitled)), "shell");
         assert_eq!(title(&record(None), None), "");
+        assert_eq!(title(&record(Some("two\nlines")), None), "two lines");
     }
 }

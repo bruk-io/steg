@@ -316,6 +316,26 @@ pub(crate) mod tests {
         assert_eq!(title(&titled("")), "shell");
     }
 
+    /// `project/Molecules.dc.html`, card 04: the caption is a strip, one line high.
+    #[test]
+    fn a_line_break_in_a_program_a_title_or_a_folder_is_drawn_as_a_space() {
+        let props = |record: &PaneRecord| caption_props(Some(record), true, HOME);
+        let command = PaneRecord {
+            cwd: "/home/sam/two\nlines".to_owned(),
+            ..record(1, "make\n\ttest\n")
+        };
+        assert_eq!(props(&command).title, "make  test");
+        assert_eq!(props(&command).directory.as_deref(), Some("~/two lines"));
+        let titled = |title: &str| PaneRecord {
+            title: Some(title.to_owned()),
+            ..command.clone()
+        };
+        assert_eq!(props(&titled("vim\r\nnotes")).title, "vim  notes");
+        assert_eq!(props(&titled("\n")).title, "make  test", "as an empty one");
+        let long = "x".repeat(200);
+        assert_eq!(props(&titled(&long)).title, long, "the strip cuts it");
+    }
+
     #[test]
     fn a_pane_whose_record_is_not_read_yet_has_a_blank_caption() {
         let props = caption_props(None, true, HOME);

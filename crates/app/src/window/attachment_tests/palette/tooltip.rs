@@ -322,6 +322,34 @@ fn with_reduce_motion_it_comes_and_goes_in_one_frame(cx: &mut TestAppContext) {
     assert_eq!(shown.painted(), None);
 }
 
+/// A drag that comes to rest on a button is not a pointer resting there (`project/Atoms.dc.html`,
+/// card 08).
+#[gpui::test]
+fn none_comes_while_a_mouse_button_is_held(cx: &mut TestAppContext) {
+    let mut shown = open(cx);
+    shown.point_elsewhere();
+    let from = point(px(100.0), px(300.0));
+    let to = shown.place(Button::Palette).center();
+    shown.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+        position: from,
+        click_count: 1,
+        ..MouseDownEvent::default()
+    }));
+    shown.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+        position: to,
+        pressed_button: Some(MouseButton::Left),
+        ..MouseMoveEvent::default()
+    }));
+    shown.assert_ended("held");
+    shown.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+        position: to,
+        click_count: 1,
+        ..MouseUpEvent::default()
+    }));
+    shown.assert_ended("let go where it was dragged to");
+    shown.assert_it_returns("let go");
+}
+
 /// A fast pointer leaves with no last move, and GPUI goes on giving its last place inside.
 #[gpui::test]
 fn leaving_the_window_with_no_last_move_is_leaving(cx: &mut TestAppContext) {

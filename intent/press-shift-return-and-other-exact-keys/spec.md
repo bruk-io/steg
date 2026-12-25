@@ -45,8 +45,8 @@ publication's form with its modifier number, Insert and the function keys includ
 drop their modifiers today. Without a modifier they send what they send today, the
 application cursor form of `a-terminal-to-use-every-day.R10` included.
 This work adds no Cmd combination. Which of them reach a program is as the requirements in
-force have it, `type-as-in-any-mac-terminal`'s three among them once it is accepted, and the
-protocol changes none of their bytes.
+force have it, `type-as-in-any-mac-terminal`'s three among them, and the protocol changes none
+of their bytes.
 
 ### R7: Typing text sends the same bytes with the protocol in force as without it
 
@@ -55,6 +55,7 @@ method, and one that Option types where Option is set to type characters, are se
 own text. Where Option acts as Alt, as it does today, it counts as Alt in R3 to R6.
 
 ### R8: A program that has not asked for the protocol is sent the bytes it would be sent without this work
+- replaces: type-as-in-any-mac-terminal.R5
 
 With Ctrl, Alt or Shift held with an arrow, Home, End, Page Up, Page Down or Delete, it is
 sent the xterm form: `CSI 1 ; n <letter>` for the arrows, Home and End, and `CSI <code> ; n ~`
@@ -63,8 +64,8 @@ for the others. Alt alone with Left, Right and Backspace sends `ESC b`, `ESC f` 
 `type-as-in-any-mac-terminal.R2` to `.R4` say. Every other key sends what the requirements in
 force give it. With the protocol in force, R3 to R6 hold instead.
 
-This restates `type-as-in-any-mac-terminal.R5` for a program that has not asked, and ends it
-for one that has (Design, what this does to other specs).
+This restates `type-as-in-any-mac-terminal.R5` for a program that has not asked, and does not
+carry it over for one that has (Design, what this does to other specs).
 
 ### R9: Once the program that asked is no longer in front, keys are sent as if it had never asked
 
@@ -80,6 +81,7 @@ prompt sends what R8 gives, another command is run, the program is brought back 
 Shift-Return is `CSI 13 ; 2 u` without the program asking again.
 
 ### R10: `pane send --key` accepts the modified keys that the protocol tells apart, and refuses any other name
+- replaces: send-a-prompt-or-interrupt-to-a-pane.R4
 
 The names and the `+` spelling are those of `send-a-prompt-or-interrupt-to-a-pane`, widened:
 `ctrl`, `alt` and `shift`, each joined to what follows by `+`, in front of one of the named
@@ -107,6 +109,7 @@ Run directly in a steg pane, not inside tmux, with Claude Code 2.1.269 or later 
 set up by the person. Checked by the owner in the running app.
 
 ### R14: With the protocol not in force, `ctrl+a` to `ctrl+z` each send one control byte
+- replaces: send-a-prompt-or-interrupt-to-a-pane.R1
 
 Each sends the byte a person's Ctrl and that letter sends without the protocol: `ctrl+a` is
 0x01, `ctrl+c` is 0x03, `ctrl+z` is 0x1a, and `ctrl+i`, `ctrl+j` and `ctrl+m` are tab, line
@@ -114,6 +117,7 @@ feed and Return. With the protocol in force, R11 holds instead. This takes the p
 `send-a-prompt-or-interrupt-to-a-pane.R1`.
 
 ### R15: With the protocol not in force, `shift+tab` sends `CSI Z`
+- replaces: send-a-prompt-or-interrupt-to-a-pane.R3
 
 With the protocol in force, R11 holds instead. This takes the place of
 `send-a-prompt-or-interrupt-to-a-pane.R3`.
@@ -188,12 +192,10 @@ met by R10 and R11. doc-2 section 9 fixes the list of names `--key` takes and se
 the flag, so doc-2 needs a change (C1). No requirement in `docs/spec/` is ended. decision-3
 already records that the engine handles the protocol; decision-1 does need a change (above).
 
-This spec is to be accepted after `type-as-in-any-mac-terminal` and
-`send-a-prompt-or-interrupt-to-a-pane`, and it ends four of their requirements in part: R8
+This spec ends four requirements of two other specs and restates what still holds of each: R8
 takes the place of `type-as-in-any-mac-terminal.R5` (which itself ends
 `a-terminal-to-use-every-day.R9`), R10 of `send-a-prompt-or-interrupt-to-a-pane.R4`, R14 of
-its R1 and R15 of its R3. The `replaces` lines are not written yet, because `asdlc document
-check` refuses one that names a requirement no accepted spec has (C7).
+its R1 and R15 of its R3.
 
 ## How each constraint in the intent is met
 
@@ -289,13 +291,3 @@ Vim and tmux use xterm's `modifyOtherKeys`, which steg does not send, so in them
 and Ctrl-I stay as today, Claude Code inside tmux included. The intent leaves it to Bruk
 whether the other way is added. Proposed: not in this intent; a further one if he uses either
 this way.
-
-### C7: Four `replaces` lines have to be added once the two other specs are accepted
-- owner: Bruk Habtu
-
-Merged as it stands, this spec ends nothing, and `type-as-in-any-mac-terminal.R5` and
-`send-a-prompt-or-interrupt-to-a-pane.R1`, `.R3` and `.R4` would stay in force beside R3 to R6,
-R10, R14 and R15, which contradict them for a program with the protocol in force. Proposed:
-merge those two specs first, then add under R8, R10, R14 and R15 the `replaces` line that
-Design names, before this one is merged. If either of them is closed or changes its numbers,
-this spec is revised.

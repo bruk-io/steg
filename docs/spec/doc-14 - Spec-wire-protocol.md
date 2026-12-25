@@ -38,9 +38,15 @@ The tree snapshot, returned by one request and kept current by events:
 
 ```
 session  id, label, position, colour, current_tab
-tab      id, label, title, position, current_pane, layout, shown_status
-pane     id, label, title, cwd, program, exit_code, status, name
+tab      id, label, title, position, current_pane, layout, shown_status, zoomed
+pane     id, label, title, kind, cwd, program, exit_code, program_status, status, size,
+         name, blocks_close
 ```
+
+`kind` is what the pane holds, a terminal in M1. `program_status` is `running` or `ended`, a
+plain fact beside `status`, which can end sooner. `size` is the terminal's, in cells, or
+nothing while no client has declared one. `blocks_close` says whether closing the pane without
+force would be refused; a server that does not say leaves it out.
 
 A field added to an already-shipped record, such as `name` above, tolerates a missing key when
 a typed consumer decodes it, the same promise doc-2 section 6's "fields only ever added" already
@@ -52,6 +58,18 @@ makes for the wire's own JSON shape, now stated for a Rust consumer's own typed 
   current, its session's `current_tab`, in one step on the server. One event reports the whole
   path, `{session, tab, pane}`, so no client ever sees the two halves apart.
 - Focusing never touches attachments (R88).
+- No event says a session was focused: a session has no such state on the server (decision-5).
+
+Names, places and shown statuses have events of their own (R38, R52):
+
+| Event | Sent when | Carries |
+|---|---|---|
+| `session.changed` | Its label, colour or position changed | `id`, `label`, `colour`, `position` |
+| `tab.changed` | Its label or position changed | `id`, `label`, `position` |
+| `tab.status_changed` | Its `shown_status` changed | `tab`, and `shown_status`, a pane or nothing |
+| `pane.changed` | Its label changed | `id`, `label`, and `name`, the one it goes by now |
+
+A move sends one for each session or tab whose position it changed.
 
 ### Clients
 
@@ -71,10 +89,12 @@ makes for the wire's own JSON shape, now stated for a Rust consumer's own typed 
 The spike left this open: sizes are carried per attachment, and which wins was undecided. R91
 decides it.
 
-- Each attachment still declares its own size, at attach and whenever the client's pane changes
-  size. That is the size the terminal would have in that client.
+- Attaching declares no size. A client that is attached declares its sizes with requests of their
+  own, and again whenever they change: `tab.declare-size` for a whole tab, which its panes divide
+  by their ratios, or `pane.declare-size` for one pane, which then counts instead of the tab's
+  share. That is the size the terminal would have in that client.
 - The server remembers, per session, the **latest client**: the last one to send input on an
-  attachment in that session, or to declare a new size on one.
+  attachment in that session, or to declare a new size in it.
 - A terminal takes the size the latest client has declared for it. If the latest client has no
   attachment to that pane, its size does not change.
 - When a terminal's size changes, every attachment to it is told. Every screen carries its size,
@@ -117,14 +137,16 @@ decides it.
 
 ### Status
 
-- A pane's `status` is one record or nothing: `kind`, `progress` where known, `since`, and
-  `ends_at` where the kind has a lifetime (R83). In M1 the kinds are running, finished and failed,
-  set by the server from the program's exit status (R82). M2 adds what the status protocol
+- A pane's `status` is one record or nothing: its kind, and what that kind
+  carries. In M1 the kinds are `running`, `finished`, and `failed` with its `exit_code`, set by
+  the server from the program's exit status (R82). It says nothing of when it began or will end:
+  no client needs that, since the server ends it (R83). M2 adds what the status protocol
   reports.
 - **The server owns the lifetimes.** It clears a finished status after 10 minutes and a bell after
-  30 seconds, and it clears finished, failed and the bell when input arrives for that pane. A
-  click is not input, so the app sends one small request saying the person has dealt with that
-  pane. Opening a tab sends nothing and clears nothing.
+  30 seconds, and it clears finished, failed and the bell when input arrives for that pane,
+  by an attachment or by `pane.send`. A click is not input, nor is a key in a pane whose program
+  has ended, so for those the app sends `pane.unset` with `status`: the person has dealt with
+  that pane. It clears finished and failed, and leaves running as it is. Opening a tab sends nothing and clears nothing.
 - **The server chooses what a tab shows.** A tab's `shown_status` names the pane whose status the
   tab's ring stands for, by the order in the design artifact (doc-10). It is computed once, on the server, so the
   app, the CLI and a plugin cannot disagree. Promotion (R84, M2) is the server choosing
@@ -133,7 +155,7 @@ decides it.
 
 ### Pane layout
 
-- A tab's `layout` is a tree: a node is either a pane, or a split with a direction, a ratio
+- A tab's `layout` is a tree: a node is either a pane, or a split with an `orientation`, a ratio
   between 0 and 1, and two children. A tab also has `zoomed`, a pane or nothing, for fill.
 - Ratios, not sizes, are what the server holds, which is why every client shares the proportions
   (R89) while each has its own pixels.
@@ -144,7 +166,7 @@ decides it.
 ## Open questions
 
 - [ ] The smallest pane in rows and columns, so the CLI cannot split a pane to nothing (also in doc-8).
-- [ ] Whether telling the server a person has dealt with a pane is its own request or a flag on focusing it. This spec assumes its own.
+- [x] Whether telling the server a person has dealt with a pane is its own request or a flag on focusing it. Settled on 2026-12-24: neither. A status is a property of the pane, so it is `pane.unset` with `status`.
 - [ ] An event addressed to one client is new. Every other event goes to every subscriber.
 - [ ] A real SSH channel has not been tested, only a relay over two pipes.
 

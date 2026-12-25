@@ -117,6 +117,8 @@ A label, a colour and a zoomed state are properties, so they are `set` and `unse
 | `pane declare-size` | Declare the caller's own size for the target pane, in columns and rows | Nothing |
 | `pane send` | Send text or keys to the program in the target | Nothing |
 | `pane capture` | Print the target's screen, and scrollback when asked | The text |
+| `pane page` | Fetch a page of the target's scrollback rows | The rows found, as JSON |
+| `pane find` | Find text in the target, scrollback included, one part at a time | The matches, and where to go on from, as JSON |
 | `pane attach` | Open a stream to the target pane's screen | The stream's identifier and the opening snapshot, as JSON |
 | `pane detach` | End this connection's attachment to the target pane | Nothing |
 | `config reload` | Apply the configuration | Nothing |
@@ -144,8 +146,8 @@ instead: use `:` between a session and what follows it, `.` between a tab and a 
 - A bare pane name - one unmarked part with no session or tab part given at all, including a lone leading `.` with nothing before it - is looked up across every pane on the server, not only the current tab's own: `quirky-hopper` finds that pane wherever it is. An explicit session or tab part narrows the search to that scope instead, and does not fall back to the whole server: `work:logs.quirky-hopper` looks only inside tab `logs` of session `work`, and fails if the pane is really elsewhere even though the bare name would have found it.
 - A part left out, for the level it is missing, comes from the context - and only for that level, regardless of whether the part given is name-shaped or a position. A `tab` target's own left-out session comes from the context: a name (`logs`) and a position (`2`) are refused exactly the same way without one, and both resolve within it once there is one. A `pane` target's own left-out tab comes from the context too, to scope the ordinary id-then-name-then-position attempt (above) against that tab's own panes - but only a name can do without a tab in context at all: an unmarked pane name resolves either way, falling through to the whole-server search above the moment the scoped attempt fails, or there is no tab to try at all - even a tab that is in context but does not hold that pane still falls through; a bare position, or an unmarked identifier-shaped part, needs a tab in context and fails outright without one, naming `tab` as what is missing - neither ever widens to the whole server the way a name does. One case never reads the context at all, rather than filling it in: when a session part is given explicitly and the tab part is not, the context is never consulted - the named session's own tabs, every one of them, are searched directly, by the same order this bullet's own first sentence already gives (id, then name, then position - never, for position, since it needs a tab a session-only prefix cannot supply): a sigil or a name is found if it is anywhere in the named session; a position fails outright, naming `tab`, with no tab in context able to rescue it the way one could before. A target with nothing left to fill in (`work:2.logs`) needs no context at all.
 - With no target at all, the command acts on where it was run: the current pane, tab or session.
-- A target that matches nothing, or more than one thing, fails with status 3; nothing is done. The message also lists the candidates themselves on stderr, not only how many there were.
-- A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; may not be eight or more characters of nothing but hexadecimal digits; and may not equal any pane's label or generated name - including a generated name currently shadowed by that same pane's own label, not only whichever one is its current name - without regard to case; so a path always reads one way, a label can never be misread as a full identifier, and two names that would otherwise fold to one and the same text are refused when the second is set, rather than left to be reported ambiguous later.
+- A target that matches nothing, or more than one thing, fails with status 3; nothing is done. The message also lists the candidates themselves on stderr, not only how many there were. For a name that matches nothing, the candidates are those in the scope that was searched: for `work:nosuch`, every pane of session `work`. An identifier that matches nothing, marked or not, has no candidates, and the message does not count them. (Decided on 2026-12-24. For a name behind a session alone it replaces "with no candidates" in `a-marked-id-stays-within-its-own-prefix` R2.)
+- A label may not contain `/`, `:` or `.`; may not begin with `@`; may not be all digits; may not be eight or more characters of nothing but hexadecimal digits; and a pane's label may not equal any pane's label or generated name - including a generated name currently shadowed by that same pane's own label, not only whichever one is its current name - without regard to case; so a path always reads one way, a label can never be misread as a full identifier, and two names that would otherwise fold to one and the same text are refused when the second is set, rather than left to be reported ambiguous later. That last rule is for panes only: a session or a tab may share a pane's name, since each kind is looked up by itself.
 - A target may also be written `steg://local/<target>`, where `<target>` is the same tmux-style string and `local` is a reserved word naming this host - accepted and printed wherever a target is.
 
 For `new`, the target is the parent the new thing is created in. `steg tab new work` creates a tab in the session labelled work.
@@ -199,7 +201,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 - A flag that takes a value always takes one. `--flag value` and `--flag=value` both work.
 - Flags may come before or after the target. A bare `--` ends the flags.
 - A flag means the same thing on every command that has it.
-- A property is a flag named after the property, accepted by `set` and `unset`, and listed per noun in section 8: `--label`, `--zoomed` and `--no-zoomed`. `--colour` is accepted only by `set`, since a session always has a colour.
+- A property is a flag named after the property, accepted by `set` and `unset`, and listed per noun in section 8: `--label`, `--zoomed` and `--no-zoomed`. `--colour` is accepted only by `set`, since a session always has a colour, and `--status` only by `unset`, since only the server sets one. On `unset`, the `--no-` form leaves the property as it is.
 - The only short flags are `-h`, `-q` and `-v`.
 
 ### Flags every command has
@@ -208,7 +210,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 |---|---|
 | `-h`, `--help` | Usage for this exact command, on stdout, status 0. Contacts no server |
 | `--json` | Machine-readable output (section 6) |
-| `-q`, `--quiet` | Print less, as in Rex: identifiers only. Where a command prints records, `-q` prints each one's full identifier alone on a line; where it prints one new identifier, that is unchanged; where it prints nothing, nothing. With `--json`, the identifiers are one JSON array |
+| `-q`, `--quiet` | Print less, as in Rex: identifiers only. Where a command prints records, `-q` prints each one's full identifier alone on a line; where it prints one new identifier, that is unchanged; where it prints nothing, nothing. With `--json`, the identifiers are one JSON array, of one element for `show` and for a command that creates something |
 | `-v`, `--verbose` | Diagnostics on stderr |
 | `--no-color` | No colour. Colour is also off when stdout is not a terminal or `NO_COLOR` is set |
 | `--no-input` | Never read from the terminal. This is already the default |
@@ -225,7 +227,8 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--label` | `unset` | Clears the label. A switch with no value, as `--zoomed` is on `unset` (decided by Bruk on 2026-11-16 with TASK-1.49's plan; it took a value that was discarded before) |
 | `--position <n>` | `new`, `move` | Where it goes among its siblings |
 | `--to <target>` | `move` | The new parent |
-| `--direction <left, right, up or down>` | `pane split`, `pane resize`, `pane focus` | Which way |
+| `--direction <left, right, up or down>` | `pane split`, `pane resize`, `pane focus` | Which way. `pane split` splits to the right without it |
+| `--status` | `pane unset` | Clears a finished or failed status: the person has dealt with the pane (doc-11 R83). A running status stays, and a pane with none is not an error |
 | `--cwd <path>` | `session new`, `tab new`, `pane split` | The new program's working directory |
 | `--text <text>` | `pane send` | Text to send, in place of standard input |
 | `--key <name>` | `pane send` | A key to send, by name. May be given more than once |
@@ -247,7 +250,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 - **An action prints nothing on success.** A command that creates something prints its full identifier alone on one line, so `steg pane split` can be captured into a variable.
 - **A list prints as a readable, aligned table, with full identifiers.** One upper-case header line naming each field, then one row per record, every column padded with spaces to its own widest value (header included, counted in characters), two spaces between columns. Reversed on 2026-12-20 from the earlier "no header line and no alignment, ever" rule (decision-4's A2 and B10): the table's own bytes are still the same piped or not, so this document's own first principle ("no behaviour that depends on whether a person is watching," section 1) still holds - only colour depends on that now. Nothing is dropped or truncated for a narrow terminal: a row too wide wraps instead, since steg never reaches for a pager (below) or drops a column. steg now follows Rex in printing a table meant for reading, while keeping full identifiers rather than Rex's own short ones.
 - **Colour is the only thing that depends on where output goes.** It is off when stdout is not a terminal, when `NO_COLOR` is set, or with `--no-color`.
-- **`--json` is a contract.** Full identifiers, the field names of the API, fields only ever added. `list` prints one JSON array, `show` one object, and `watch` one object per line.
+- **`--json` is a contract.** Full identifiers, the field names of the API, fields only ever added. `list` prints one JSON array, `show` one object, and `watch` one object per line. The first line of `event watch` is the whole tree as it was when the watch began; each line after it is one event, `{"event": ..., "data": ...}`.
 - **Content comes in on standard input.** `steg pane send` with no `--text` and no `--key` reads stdin to its end and sends it.
 - **Times are ISO 8601 in UTC.**
 - **The CLI never prompts,** never pages, and never checks for a newer version.
@@ -296,26 +299,28 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `tab show` | tab | |
 | `tab new` | session | `--label`, `--cwd`, `--position`, `--focus`, and a program after `--` |
 | `tab close` | tab | `--force` if programs are running |
-| `tab move` | tab | `--position`, `--to` another session |
+| `tab move` | tab | `--position`, `--to` another session. `--to` is not yet built: it is refused with status 1 |
 | `tab set`, `tab unset` | tab | `--label` |
 | `tab focus` | tab | Makes it the current tab of its session |
-| `tab declare-size` | tab | `--columns`, `--rows`, both required and above zero. The size is the calling client's for that tab; the terminal's size follows the rule of doc-15 R91, and each attached client is told the size in force (decided by Bruk on 2026-11-16 with TASK-1.114's plan) |
-| `pane declare-size` | pane | `--columns`, `--rows`, both required and above zero. The size is the calling client's for that pane, independent of its siblings and of any size declared for its tab; a pane's effective size is its own declared size once declared, and its tab's own ratio share otherwise (decided by the orchestrator on 2026-12-22, task `a-window-to-work-in/28-pane-declare-size`: the client that draws several panes itself is the authority on each one's own real size, which the server's ratio arithmetic cannot know) |
+| `tab declare-size` | tab | Needs an attached client (below the table). `--columns`, `--rows`, both required and above zero. The size is the calling client's for that tab; the terminal's size follows the rule of doc-15 R91, and each attached client is told the size in force (decided by Bruk on 2026-11-16 with TASK-1.114's plan) |
+| `pane declare-size` | pane | Needs an attached client (below the table). `--columns`, `--rows`, both required and above zero. The size is the calling client's for that pane, independent of its siblings and of any size declared for its tab; a pane's effective size is its own declared size once declared, and its tab's own ratio share otherwise (decided by the orchestrator on 2026-12-22, task `a-window-to-work-in/28-pane-declare-size`: the client that draws several panes itself is the authority on each one's own real size, which the server's ratio arithmetic cannot know) |
 | `pane list` | tab | The panes of that tab |
 | `pane show` | pane | Kind, size, working directory, title, running program, and its exit code once it has ended |
-| `pane split` | pane | `--direction`, `--cwd`, `--label`, `--focus`, and a program after `--` |
+| `pane split` | pane | `--direction`, right by default, `--cwd`, `--label`, `--focus`, and a program after `--` |
 | `pane close` | pane | `--force` if a program is running |
 | `pane start` | pane | Runs the command of a pane whose program has ended again, in the directory it was started in. `--run`. Status 1 while its program is running, when `--run` is not its latest run, and when its command or directory has gone |
 | `pane move` | pane | `--to` another tab |
-| `pane set`, `pane unset` | pane | `--label`, `--zoomed` |
+| `pane set`, `pane unset` | pane | `--label`, `--zoomed`; `unset` also has `--status` |
 | `pane focus` | pane | Or `--direction` from the target, with `--wrap` |
 | `pane resize` | pane | `--direction`, `--by <cells>` |
 | `pane swap` | pane | `--with <target>` |
 | `pane send` | pane | stdin, or `--text`, `--key` |
 | `pane capture` | pane | `--scrollback` |
+| `pane page` | pane | `--epoch`, `--offset`, `--rows`, all required: the row to start from, by its own identity, and how many |
+| `pane find` | pane | `--text`, required. To go on from an earlier answer, `--epoch`, `--offset` and `--column` together. Case is ignored |
 | `pane wait` | pane | `--for exit`, `--timeout` |
 | `pane attach` | pane | Opens a stream to the pane's screen: the reply carries the stream's identifier and a snapshot, and screen updates follow on that stream. The exception to R32 |
-| `pane detach` | pane | Ends this connection's attachment to the pane |
+| `pane detach` | pane | Ends this connection's attachment to the pane. Needs an attached client (below the table) |
 | `server show` | none | Version, uptime, sessions, clients |
 | `server start` | none | Stays up with no clients. With `--on-demand` it is the kind a client starts when it finds no server: it stops itself after 30 seconds with no sessions and no clients (doc-8 R99). `steg server start --on-demand` is what the sdk's local-socket provider runs |
 | `server stop` | none | `--force` if sessions exist |
@@ -326,11 +331,13 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `setting show` | setting | One setting: its name, current value and default |
 | `setting set` | setting | `--value <text>`. The setting is named by the positional and its new value is the flag, since here the property is the thing addressed |
 | `setting unset` | setting | Clears the override, so the setting returns to its default |
-| `api list` | none | Every method, one per line. A known, named limit (not fixed by this document): `api list`'s own real reply carries no `method` key, so its plain-text table's METHOD column prints `-` in every row, the same rule a genuinely missing field gets |
-| `api show` | method, or none | One method in full. With no target, the whole description |
+| `api list` | none | Every method, one per line: its dotted name, such as `pane.split`, and its summary. With `-q`, the dotted names |
+| `api show` | method, or none | One method in full: its dotted name, summary, details and parameters. With no target, the whole description. The reply carries the dotted name as `method` |
 | `api call` | method | Parameters as JSON on standard input |
 | `version` | none | Not an API method; no server |
 | `completion` | shell | Not an API method; no server |
+
+**Commands that need an attached client.** `tab declare-size`, `pane declare-size` and `pane detach` act on what the calling connection is attached to. A command makes a new connection each time, with nothing attached, so from the command line they fail with status 1 and a message that says so. They are here because every API method is (R32); the app and other programs call them on a connection that has attached.
 
 Later releases add `config check`, `config reload`, `plugin list`, `action list`, `action run`, `status list`, promoting a pane's status to its tab (TASK-1.30), and the `host` noun.
 
@@ -344,7 +351,7 @@ Decided by Bruk on 2026-11-13:
 - **`close` refuses while programs are still running, and `server stop` refuses while any session exists,** with status 1 and a message naming `--force`. With `--force` they go ahead. `server stop` asks about sessions, not programs, because a pane whose program has ended still holds output a person may want (section 6).
 - **Refined on 2026-12-20 by the orchestrator standing in for Bruk (`intent/closing-an-idle-pane`):** for a shell pane, "a program is still running" means a foreground job, not the shell itself - see doc-15's new requirement, R127.
 - **`pane send` refuses a pane with no running program,** with status 1: the API's `ProgramNotRunning`, the mirror of the refusal above. `--key` takes one of a fixed list of names (enter, tab, backspace, escape, the arrows, home, end, pageup, pagedown, insert, delete, f1 to f12) and an unknown name is bad usage, status 2; so is `--text` together with `--key`. In M1 a call sends one key: `--key` given more than once waits on list-valued flags in the API description.
-- **A target's parts are separated by `/`,** as in `work/2/logs`.
+- **A target's parts are separated by `/`,** as in `work/2/logs`. Superseded by decision-12: `work:2.logs` (section 4).
 
 Decided by Bruk on 2026-11-15. The rule: steg keeps its own grammar and words, and wherever this document had not decided, steg does what Rex does. decision-4 has each question in full.
 
@@ -379,7 +386,7 @@ Checked on 2026-11-14 against Rex's own documentation (the pages are listed in d
 | Toggles | `rex block zoom` toggles when neither `--on` nor `--off` is given | `pane set --zoomed` and `pane set --no-zoomed` | A toggle's result depends on state the script cannot see |
 | Targets | A flag per level: `-s`, `-w`, `-b`, `-C` for a client, `-S` for a server | One path as the positional, with `--client` and `--host` | One way to write a target |
 | Clients | `rex client ls`, `rex client inspect`; `-C` or `REX_CLIENT`; the app's client is used when exactly one is connected | `client list`, `client show`; `--client`; the same rule. No `STEG_CLIENT`: a pane is not tied to one client | |
-| Target resolution | Identifier, label, position, then identifier suffix; labels ignore case | The same | |
+| Target resolution | Identifier, label, position, then identifier suffix; labels ignore case | Identifier, name, position; names ignore case. No suffix: `@` marks a short identifier (section 4) | Superseded by decision-12; it was the same as Rex |
 | Words | `window` and `block` | `tab` and `pane` everywhere | The same words as the app (doc-1, section 4) |
 | Scripting | `rex do` runs an action, a script or inline Lua | No scripting in the CLI; Python plugins use the API | Python runs beside the server, never inside the binary (R72) |
 | Context | `REX_SESSION`, `REX_BLOCK`, `REX_SERVER`, `REX_CLIENT`, `REX_BIN_DIR` | `STEG_SESSION`, `STEG_TAB`, `STEG_PANE`, `STEG_SERVER`, `STEG_BIN_DIR` | Adds the tab, so a relative target never needs a lookup |

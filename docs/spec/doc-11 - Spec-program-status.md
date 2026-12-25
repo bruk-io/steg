@@ -44,7 +44,7 @@ What steg knows about the program in a pane and how long it keeps knowing it: ru
 
 - [ ] Whether running needs a lifetime, for a program that stops reporting without exiting.
 - [ ] The CLI command for promoting a pane's status to its tab, and whether promotion is its own message in the status protocol or a field on the existing report.
-- [ ] How the app tells the server a person has dealt with a pane by clicking in it. A key press is input the server already sees; a click is not (doc-14).
+- [x] How the app tells the server a person has dealt with a pane by clicking in it. A key press is input the server already sees; a click is not. Settled on 2026-12-24: `pane.unset` with `status` (doc-14, Status).
 
 ## Out of scope
 

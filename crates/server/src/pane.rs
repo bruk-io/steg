@@ -11,6 +11,7 @@
 //! pane's own thread as they arrive, and - on end-of-file - waits for the
 //! exit code and forwards that too, then ends (the same shape
 //! `spikes/task-1.2-wire-protocol/probe-server/src/pty.rs` already uses).
+//! Another writes what the program is sent (`crate::program_input`).
 //!
 //! Opening the pseudo-terminal and spawning the process both happen
 //! synchronously, on whichever thread calls [`start`] or
@@ -67,6 +68,7 @@ use crate::fit;
 use crate::front::{Front, Groups};
 use crate::outbound::{EnqueueDataError, Outbound};
 use crate::process;
+use crate::program_input::ProgramInput;
 use crate::pty::{LaunchSpec, ProgramLauncher};
 
 /// doc-9 R15's default scrollback, in lines. Not exposed as a parameter
@@ -644,7 +646,7 @@ enum PaneCommand {
     AttachmentCount(Sender<usize>),
 }
 
-/// The writer, resize handle and relay thread of whichever program is
+/// The standard input, resize handle and relay thread of whichever program is
 /// currently running in a pane, if any - no killer here, and no pid
 /// either: TASK-1.78 replaces `portable_pty::ChildKiller` (its own clone
 /// sends `SIGHUP` by pid alone, with no escalation and no group) with
@@ -655,7 +657,7 @@ enum PaneCommand {
 /// not discarded, so a caller can know every thread this run started has
 /// actually ended, not merely that a message arrived.
 struct Running {
-    writer: Box<dyn Write + Send>,
+    input: ProgramInput,
     resize: Box<dyn Fn(u16, u16) -> Result<(), Error> + Send>,
     relay_handle: thread::JoinHandle<()>,
 }
@@ -1256,7 +1258,7 @@ pub fn start(
     );
 
     let initial = Running {
-        writer: spawned.writer,
+        input: ProgramInput::new(spawned.writer),
         resize: spawned.resize,
         relay_handle,
     };
@@ -1395,8 +1397,8 @@ fn worker_loop(
 
         match command {
             PaneCommand::Input(bytes) => {
-                if let Some(running) = &mut current {
-                    let _ = running.writer.write_all(&bytes);
+                if let Some(running) = &current {
+                    running.input.write(bytes);
                 }
             }
             PaneCommand::Resize(cols, rows) => {
@@ -1404,6 +1406,7 @@ fn worker_loop(
                 if let Some(running) = &current {
                     let _ = (running.resize)(cols, rows);
                 }
+                send_replies(&mut terminal, current.as_ref());
                 maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
             }
             PaneCommand::Snapshot(reply) => {
@@ -1438,7 +1441,7 @@ fn worker_loop(
                 // `PaneHandle::restart`, synchronously, before this was
                 // even sent - nothing to do with it here.
                 current = Some(Running {
-                    writer,
+                    input: ProgramInput::new(writer),
                     resize,
                     relay_handle,
                 });
@@ -1461,6 +1464,7 @@ fn worker_loop(
             }
             PaneCommand::PtyBytes(bytes) => {
                 terminal.write(&bytes);
+                send_replies(&mut terminal, current.as_ref());
                 drain_command_marks(&mut terminal, pane, &events, &mut front);
                 front.output(Instant::now(), &mut terminal, || gate.groups());
                 maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
@@ -1899,6 +1903,14 @@ fn look_in_front(front: &mut Front, gate: &RunGate, pane: PaneId, events: &Sende
     }
     if let Some(cwd) = changes.folder {
         let _ = events.send(PaneEvent::CwdChanged { pane, cwd });
+    }
+}
+
+/// Sends the running program what its terminal has to tell it (doc-9 R14).
+fn send_replies(terminal: &mut Terminal, running: Option<&Running>) {
+    let replies = terminal.take_replies();
+    if let Some(running) = running {
+        running.input.reply(replies);
     }
 }
 

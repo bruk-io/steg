@@ -33,6 +33,7 @@ mod outbound;
 mod pane;
 mod paths;
 mod process;
+mod program_input;
 mod program_param;
 mod pty;
 mod random;

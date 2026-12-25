@@ -334,6 +334,7 @@ fn a_pane_started_by_a_real_on_demand_server_never_inherits_the_launching_client
         assert_var_absent(&text, plumbing_var);
     }
     assert_var_equals(&text, "TERM", "xterm-256color");
+    assert_var_equals(&text, "COLORTERM", "truecolor");
     // A real capture happened, not merely the fallback: the throwaway
     // profile's own marker and `PATH` addition are both present - never
     // `fallback_env`'s fixed four variables, and nothing about this

@@ -19,6 +19,7 @@ Confirmed by Bruk on 2026-11-15.
 - The CLI's command tree, the self-description and the reference docs cannot drift from the server, because none of them is written by hand.
 - Which crate holds the value is not decided here; both the server and the CLI must be able to depend on it.
 - The full reasoning, the format and the measurements are in the record below.
+- Amended on 2026-12-24: the method format in section 2 of the record gains what was built after the spike - `follows` on a method, `nested` as a result, and `off_summary` on a parameter. Each is marked there. The decision itself is unchanged.
 
 ## The record, as the spike wrote it
 
@@ -107,6 +108,7 @@ a list of its own.
 | `details` | The prose. It becomes `long_about` and the docs' body |
 | `params` | The parameters, in the order they are shown |
 | `returns` | What the method answers with, and so what the CLI prints |
+| `follows` | What keeps arriving after the reply, if anything (below; added 2026-12-24) |
 | `errors` | The error codes this method can answer with |
 | `since` | The API version the method appeared in |
 
@@ -124,6 +126,7 @@ that noun's verbs, all without a second table.
 | `value` | `{kind}`, and `{kind: "choice", of: [...]}` for a closed set |
 | `required` | Whether a call without it is a bad request |
 | `summary` | One line, which reaches both `--help` and the docs |
+| `off_summary` | For a switch, the line that says what its `--no-` form does. Null for anything else (added 2026-12-24) |
 
 `role` is the one field doc-2's grammar needs and a plain parameter list does not have.
 Bruk's note on this task is that the mechanical transform is the design and the format
@@ -152,10 +155,24 @@ the server's validation, from the one place.
 | `record`, with `fields` | One record, the fields in the description's order |
 | `records`, with `fields` | One record per line, tab-separated, that same order |
 | `text` | The text |
+| `nested`, with `of` and `summary` | The server's own JSON. For a value too shaped for a list of fields, such as the whole tree: `of` names the sdk type that defines its shape, and `summary` says what it is (added 2026-12-24) |
 
 `--json` prints the payload as it is, under the API's own field names, which is how doc-2
 section 6's promise that `--json` uses the field names of the API is kept without a second
 list of them.
+
+### What follows the reply
+
+Added on 2026-12-24, as built (TASK-1.46). Most methods are over once they have answered. Two
+are not, and a client has to know that from the description. `follows` is a closed set too:
+
+| `follows` | Means |
+|---|---|
+| `nothing` | The reply is the end of it |
+| `events`, with a `returns` of its own | More items arrive on the control stream, with no further request. `returns` is the shape of each. `event.watch` |
+| `attachment`, with `item` and `stream_id_field` | More items arrive on a new stream. `item` is the shape of each, and `stream_id_field` names the field of the reply that holds the stream's id. `pane.attach` |
+
+How the items travel is still decision-2's.
 
 ### Errors
 

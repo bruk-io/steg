@@ -6852,66 +6852,59 @@ fn appearance_from(appearance: WindowAppearance) -> Appearance {
     }
 }
 
-/// `main.rs`'s own body, moved here so an example target can reach the same window-opening
-/// machinery through this crate's one public surface (R11). Opens the real, shown window,
-/// with today's own defaults - `program: Vec::new()` (the login shell, unchanged) and
-/// `clock: Rc::new(clock::SystemClock)` (the wall clock, unchanged, R8).
-pub fn run() {
-    gpui_platform::application().run(|cx: &mut App| {
-        let bounds = WindowBounds::centered(size(px(900.0), px(600.0)), cx);
-        let result = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                window_min_size: Some(smallest_window::with_one_pane()),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("steg".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(traffic_lights::first_position()),
-                }),
-                app_owns_titlebar_drag: true,
-                ..Default::default()
-            },
-            |window, cx| {
-                let view = cx.new(|cx| {
-                    AppWindow::new(
-                        window,
-                        cx,
-                        Vec::new(),
-                        Rc::new(SystemClock),
-                        Accessibility::MACOS,
-                        accessibility::appearance,
-                        Rc::new(|action, window| match action {
-                            TitleBarAction::Move => window.start_window_move(),
-                            TitleBarAction::DoubleClick => window.titlebar_double_click(),
-                        }),
-                    )
-                });
-                window.on_window_should_close(cx, {
-                    let view = view.clone();
-                    move |_window, cx| {
-                        view.update(cx, |view, _cx| view.teardown());
-                        true
-                    }
-                });
-                view
-            },
-        );
-        let window = match result {
-            Ok(window) => window,
-            Err(error) => {
-                eprintln!("steg-app: failed to open window: {error}");
-                cx.quit();
-                return;
-            }
-        };
-        if let Some(position) = traffic_lights::measured_position() {
-            // Only a window already closed again cannot be updated.
-            let _ = window.update(cx, |_, window, _| {
-                window.set_traffic_light_position(position)
+/// Opens the real, shown window, with the defaults - `program: Vec::new()` (the login shell)
+/// and `clock: Rc::new(SystemClock)` (the wall clock, R8) - and brings the app to the front.
+///
+/// # Errors
+///
+/// Fails when macOS gives no window.
+pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
+    let bounds = WindowBounds::centered(size(px(900.0), px(600.0)), cx);
+    let window = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            window_min_size: Some(smallest_window::with_one_pane()),
+            titlebar: Some(TitlebarOptions {
+                title: Some("steg".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(traffic_lights::first_position()),
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        },
+        |window, cx| {
+            let view = cx.new(|cx| {
+                AppWindow::new(
+                    window,
+                    cx,
+                    Vec::new(),
+                    Rc::new(SystemClock),
+                    Accessibility::MACOS,
+                    accessibility::appearance,
+                    Rc::new(|action, window| match action {
+                        TitleBarAction::Move => window.start_window_move(),
+                        TitleBarAction::DoubleClick => window.titlebar_double_click(),
+                    }),
+                )
             });
-        }
-        cx.activate(true);
-    });
+            window.on_window_should_close(cx, {
+                let view = view.clone();
+                move |_window, cx| {
+                    view.update(cx, |view, _cx| view.teardown());
+                    true
+                }
+            });
+            view
+        },
+    )?;
+    if let Some(position) = traffic_lights::measured_position() {
+        // Only a window already closed again cannot be updated.
+        let _ = window.update(cx, |_, window, _| {
+            window.set_traffic_light_position(position)
+        });
+    }
+    cx.activate(true);
+    Ok(())
 }
 
 #[cfg(test)]

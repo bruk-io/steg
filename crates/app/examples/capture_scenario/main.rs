@@ -331,7 +331,7 @@ fn main() {
         .into();
 
     // (a) (task 09): activate the real window once it is open, before the first scripted
-    // step, the same way a real launch does (`crates/app/src/window.rs::run`'s own
+    // step, the same way a real launch does (`crates/app/src/window.rs::open`'s own
     // `cx.activate(true)`, the nearest existing parallel, though a different, app-wide API
     // on a different context - `Window::activate_window` is the per-window call that
     // actually flips `is_window_active()` under `HeadlessAppContext`). Drained and confirmed

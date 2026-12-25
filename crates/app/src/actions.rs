@@ -1,6 +1,7 @@
 //! What a person can ask of the app rather than type: the one table of actions, which the keyboard
 //! and the palette both read. Every key in it holds Cmd, so none is taken from a
-//! program (`a-window-to-work-in` Q2).
+//! program (`a-window-to-work-in` Q2). Quitting is not here: it must work with no window open,
+//! so it is the app's own (`application.rs`).
 
 use gpui::{Keystroke, Modifiers};
 use steg_sdk::Direction;

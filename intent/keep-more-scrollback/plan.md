@@ -19,6 +19,8 @@ kind: plan
 - crates/kernel/src/terminal.rs
 - crates/server/src/dispatch/kernel_error.rs
 - crates/server/src/dispatch/pane.rs
+- crates/server/src/dispatch/outcome.rs
+- crates/server/tests/dispatch/setting.rs
 - crates/server/src/pane.rs
 - crates/server/src/runtime/mod.rs
 - crates/server/src/runtime/start.rs
@@ -47,6 +49,12 @@ kind: plan
 - crates/app/scenarios/theme-dark.toml
 - crates/app/scenarios/palette-actions.toml
 - crates/app/scenarios/palette-actions-listed.toml
+- crates/app/scenarios/palette-help.toml
+- crates/app/scenarios/session-colour.toml
+- crates/app/scenarios/session-colour-dark.toml
+- crates/app/scenarios/session-end.toml
+- crates/app/scenarios/session-wash.toml
+- crates/app/scenarios/session-wash-dark.toml
 - crates/app/scenarios/scrollback-setting.toml (new)
 - crates/app/scenarios/scrollback-setting-dark.toml (new)
 - crates/app/scenarios/scrollback-deep.toml (new)
@@ -56,7 +64,13 @@ kind: plan
 Nothing has to merge before Step 1. No decision record changes, and `docs/spec` is not changed
 (decision-9 holds as written, as the spec says).
 
-Two things are shared with neighbouring specs:
+Three things are shared with neighbouring specs:
+
+- **The per-setting value check is owned by `choose-the-terminal-font-and-text-size`** (its plan
+  in pull request 456, not merged): one function in `crates/kernel/src/setting.rs` that `set`, and
+  a value from the config file, are given to, refusing with `Error::InvalidSettingValue`. This plan
+  adds the `scrollback-lines` rule to that function and adds no second check or error. If this one
+  is built first, it creates the function in that shape.
 
 - **Applying a changed limit is owned here.** One function in the runtime (Step 3) is the only
   place a new value reaches panes. `keep-settings-in-a-python-config` owns `config reload`, the
@@ -100,9 +114,13 @@ keep 50,000 lines in it.
 - `crates/sdk/src/setting.rs`: add `DEFAULT_SCROLLBACK_LINES` (10,000) and `MAX_SCROLLBACK_LINES`
   (50,000), export them from `crates/sdk/src/lib.rs`, and register `scrollback-lines`, kind
   `Integer`, default `"10000"`.
-- `crates/kernel/src/setting.rs`: `set` accepts `scrollback-lines` only from 0 to the maximum and
-  stores it as plain digits. Add an error to `crates/kernel/src/error.rs` that names the range, and
-  map it to `bad-request` in `crates/server/src/dispatch/kernel_error.rs`.
+- `crates/kernel/src/setting.rs`: the shared check function (above) accepts `scrollback-lines`
+  only from 0 to the maximum, and `set` stores it as plain digits. So that the refusal names the
+  range, `Error::InvalidSettingValue` (`crates/kernel/src/error.rs`) gains an optional reason that
+  any setting's rule can fill and its message prints. It stays `bad-request`
+  (`crates/server/src/dispatch/kernel_error.rs`, whose test builds the variant).
+- `crates/server/tests/dispatch/setting.rs` expects one record from `setting.list` today: assert
+  every registered setting, `appearance` and `scrollback-lines` among them.
 - `crates/kernel/src/pane.rs` and `tree.rs`: a `Pane` holds its limit, and the `Tree` holds the
   limit for new panes, starting at the default. `new_session`, `new_tab` and `split_pane` give the
   new pane the tree's value.
@@ -138,7 +156,8 @@ says what it keeps.
   (`description/methods/pane.rs`), and fill it in `record_for`
   (`crates/server/src/dispatch/pane.rs`). Add the field to the `PaneRecord`s built in the app's
   `palette.rs`, `closing.rs`, `caption.rs`, `tabs.rs`, `status_motion.rs`, `startup.rs` and
-  `window/attachment_tests/palette/closing.rs`.
+  `window/attachment_tests/palette/closing.rs`, and to `pane_record_example` in
+  `crates/server/src/dispatch/outcome.rs`.
 - Help: in `crates/sdk/src/description/methods/setting.rs`, add to the details of `setting set` and
   `setting unset` that a lower `scrollback-lines` applies to new panes only and that panes already
   there keep their history. The CLI prints it as long help. Neither asks anything.
@@ -177,8 +196,11 @@ in one reply" (`Connection::reply`, `crates/sdk/src/wire/connection.rs`); C3 acc
   Choosing works as the theme's step does, a refusal included, and it is offered with no session
   open. The row and step reuse the drawn ones (`design/canvas/project/States.dc.html`, "Settings");
   the words are the spec's (C4).
-- The new row changes counts: `theme.toml`, `theme-dark.toml`, `palette-actions.toml` and
-  `palette-actions-listed.toml`, and the lists in the tests of `actions.rs` and `palette.rs`.
+- The new row changes counts, for `>` and for what is typed after it: `theme.toml`,
+  `theme-dark.toml`, `palette-actions.toml`, `palette-actions-listed.toml`, `palette-help.toml`,
+  `session-colour.toml`, `session-colour-dark.toml`, `session-end.toml`, `session-wash.toml` and
+  `session-wash-dark.toml`, and the lists in the tests of `actions.rs` and `palette.rs`.
+  `just check` runs no scenario, so run these ten.
 - Add `scrollback-setting.toml` and `scrollback-setting-dark.toml`: Cmd-comma, the step, a typed
   number, and a lower value's note. Their stills go on the pull request.
 
@@ -235,6 +257,9 @@ in one reply" (`Connection::reply`, `crates/sdk/src/wire/connection.rs`); C3 acc
 - R12: `pane_capture.rs`: 50,000 lines of 80 ASCII columns come back whole, first and last checked
   and the count; a wide enough history answers with the too-large error and no text.
 - R13: the output of `just test-scrollback-depth` on the pull request, each of page and find under
-  100 ms at both ends; a test in `pane_page.rs` on 50,000 lines that input sent between two reads is
-  echoed before the second is answered; a window test that keys are taken while a page is not yet
-  answered.
+  100 ms at both ends; a test in `pane_page.rs` on 50,000 lines, with a test `ProgramLauncher`
+  whose reader gives the lines and whose writer records what it receives, that sends a read, input
+  and a second read without waiting, and asserts that the writer receives the input, in order,
+  with no further reading of the history. The writer has its own thread, so the test does not
+  time the write against the second reply: the order comes from the pane's queue, which takes the
+  input first. A window test that keys are taken while a page is not yet answered.

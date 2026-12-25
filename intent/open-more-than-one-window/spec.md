@@ -77,13 +77,13 @@ Checked by: a test with two windows of different sizes, reading the program's si
 
 ### R12: After the app is quit, one window opens, on the session of the window that was in front
 
-It is the session `restore-layout-after-restart.R17` speaks of (pull request #450; `a-window-to-work-in.R23` until that is on `main`), and that requirement's other rules hold: when there is none to go back to, the app finds or makes `steg-app`. The session an app window "showed last" is the one the window in front showed, and the app writes down its lasting key, so that it is found again after a server restart. A click on the Dock icon, "New window" or ⇧⌘N with no window open does the same.
+It is the session `restore-layout-after-restart.R17` speaks of, and that requirement's other rules hold: when there is none to go back to, the app finds or makes `steg-app`. The session an app window "showed last" is the one the window in front showed, and the app writes down its lasting key, so that it is found again after a server restart. A click on the Dock icon, "New window" or ⇧⌘N with no window open does the same.
 
 Checked by: tests with two windows on two sessions, quitting with each in front in turn.
 
 ### R13: A window that redraws for a change made elsewhere does not take the size
 
-A split, a close, a tab switch, a moved divider or an ended pane, made in another window or from the command line, leaves every terminal following the window it followed before. So does a change of font, text size or line height, or a move of the bar between top and side, made anywhere, even where a window grows to fit it. So does opening a window, or showing a session in one, when another window already shows that session: the newcomer follows until it is typed in or resized. A size declared for any of these is not the person's, and does not move the time a client was last active (`bring-work-in-front-of-the-person.R12`, pull request #424).
+A split, a close, a tab switch, a moved divider or an ended pane, made in another window or from the command line, leaves every terminal following the window it followed before. So does a change of font, text size or line height, or a move of the bar between top and side, made anywhere, even where a window grows to fit it. So does opening a window, or showing a session in one, when another window already shows that session: the newcomer follows until it is typed in or resized. A size declared for any of these is not the person's, and does not move the time a client was last active (R17).
 
 Checked by: first, a check that shows the wrong size on the code as it is (two windows of different sizes, a split made from one). Then the same check passing, and one for each change listed.
 
@@ -101,11 +101,19 @@ Checked by: a test that closes, and one that switches away, the window that was 
 
 ### R16: With several windows, a program's copy reaches the clipboard only from the session the window in front shows
 
-This replaces `bring-work-in-front-of-the-person.R9` (pull request #424), which itself replaces `a-program-copies-to-clipboard.R3`. The `- replaces:` line is added to this requirement once that spec is on `main`, and before this one is merged: until then `asdlc document check` refuses the reference.
+- replaces: bring-work-in-front-of-the-person.R9
 
 A program can copy from any pane of the session the window in front shows, in any tab, current or not. When a command put that session there, its programs' copies are dropped until the person has typed or clicked in the window while it shows that session. A program in a session the window in front does not show changes nothing on the clipboard: a copy from a session shown only in another window is dropped, not kept (C1).
 
 Checked by: a test with two windows on two sessions, a copy from each, against a clipboard of the test's own; one of a session a command put in front.
+
+### R17: A client's last-active time does not move for a size the person did not set
+
+- replaces: bring-work-in-front-of-the-person.R12
+
+`steg client list` and `client show` say when each client was last active. The time is ISO 8601 in UTC and is never empty for a connected client. It is the latest of when the client connected, last sent input to a pane, and last declared a size. A size a window declares only to follow a change (R13) does not count.
+
+Checked by: a test with two windows that reads each client's time before and after a split made from one, and after a resize of each.
 
 ## Design
 
@@ -147,8 +155,9 @@ This is an API change, so it is made in `crates/sdk/src/description/methods/tab.
 
 ### What this changes in the documents
 
-- R16 ends `bring-work-in-front-of-the-person.R9`, and its `replaces` line waits for that spec to be on `main`. No other requirement is ended. doc-10 R20's "more than one window can be open" is delivered. doc-15 R87 to R91 are relied on as written.
-- `restore-layout-after-restart.R17`, which replaces `a-window-to-work-in.R23`, stays. R12 says which session it means with several windows.
+- R16 ends `bring-work-in-front-of-the-person.R9`: a session shown only in a window behind can no longer copy.
+- R17 ends `bring-work-in-front-of-the-person.R12`, which counts every declared size as activity. No other requirement is ended. doc-10 R20's "more than one window can be open" is delivered. doc-15 R87 to R91 are relied on as written.
+- `restore-layout-after-restart.R17` stays. R12 says which session it means with several windows.
 - The declare-size rows of doc-2 and doc-14's sentence on declaring sizes gain the new flag, in the pull request that adds it.
 - No decision record needs to change. decision-5 and decision-6 stand.
 
@@ -160,7 +169,7 @@ Read on 2026-12-25 (version 1798168242-fe7a). `States`, `App`, `Storyboards`, `T
 
 | Constraint | Met by |
 |---|---|
-| With one window, the app behaves as it does today. | Not met strictly (C6): the menu item, ⇧⌘N, the palette row and R10. R2 to R16 otherwise change nothing with one window. |
+| With one window, the app behaves as it does today. | Not met strictly (C6): the menu item, ⇧⌘N, the palette row and R10. R2 to R16 otherwise change nothing with one window. R17 changes only the times `client list` and `client show` report. |
 | Closing a window, or quitting the app, ends no session and no program (doc-8 R2). | R9, R10 |
 | Which session a window shows stays the app's and is not held by a server (doc-15 R87, decision-5). | R5, and `windows.rs` under Design |
 | Two windows on one session share one layout, as doc-15 R89 and decision-5 decide. The design's Organisms page (Pane layout) still lists this as an open question; it is out of date, and the decision stands. | R6. The page still says it is not decided, as the intent says. |
@@ -232,4 +241,4 @@ If the check does not show the fault on the code as it is, stop and amend this s
 ### C8: R12 rests on work that is planned and not built
 - owner: whoever plans this intent
 
-`a-window-to-work-in` plan step 45 builds R23 and writes one record when a window shows a session, and `restore-layout-after-restart.R17` (pull request #450) changes that record to the session's lasting key. This intent's plan has to come after them, or take them in, so that the record follows the window in front.
+`a-window-to-work-in` plan step 45 builds R23 and writes one record when a window shows a session, and `restore-layout-after-restart.R17` changes that record to the session's lasting key. This intent's plan has to come after them, or take them in, so that the record follows the window in front.

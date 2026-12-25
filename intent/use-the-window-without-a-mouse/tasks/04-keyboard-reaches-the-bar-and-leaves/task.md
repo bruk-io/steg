@@ -19,7 +19,9 @@ The first of two parts of step 4 of the plan: entering, moving among and leaving
 - `tabs.rs`: render records the drawn chips (`arranged.drawn`); `Row::settle` brings a focused tab into view as it does the shown one; a tab whose `Tab` or `CloseTab` has focus draws the close button in its slot (design `project/Molecules.dc.html`, card 01: "Under the pointer, or with keyboard focus, it shows the close button in the same place").
 - The ring of task 03 follows `control`. A session chip keeps the border it draws today, shown from `control` or its focus handle, with no new value.
 
-Return and Space do nothing on a control in this task; they must still reach no program.
+Return and Space do nothing on a control in this task; they must still reach no program. That needs more than leaving them unhandled. Each control now has GPUI focus and an `on_click`, and GPUI records an unmodified Return or Space going down on the focused element and fires its click when the key comes up (`elements/div.rs`, `pending_keyboard_down`), so "Close tab" would close its tab on release. A root `capture_key_down` calls `window.prevent_default()` for unmodified Return and Space while `control` is set, which stops that recording. No test or scenario here sends a key release, so a person proves it.
+
+If `crates/app/src/rename.rs` is on `main`, an open name field is asked before a control, and "Window: Focus controls" does nothing while it is open (`intent/rename-tabs-and-sessions-in-the-window/spec.md`, R5).
 
 Window tests: `crates/app/src/window/controls.rs` (new; the existing window tests of this kind are in `window/attachment_tests/`). New scenarios `crates/app/scenarios/focus-controls.toml` and `focus-controls-dark.toml`. In a scenario, a key that must reach no program is a step confirmed with `NoOutput` followed by a wait.
 
@@ -29,6 +31,9 @@ Window tests: `crates/app/src/window/controls.rs` (new; the existing window test
 - Tab, Shift-Tab and the arrows go round the bar both ways; a chip not drawn is skipped; a scrolled-out tab scrolls into view.
 - Escape, Shift-Cmd-B, a pointer press, Cmd-V (nothing pasted; a second pastes) and another shortcut each return the keyboard to the terminal.
 - Tests show that letters, Tab, Ctrl-C, Return, Space, paste and committed input-method text send the server nothing while a control has focus, and that the leaving key does not repeat into the pane.
+- A person records on the pull request that with focus on "Close tab", holding Return and letting go does nothing, and the same for Space.
+- With keyboard focus on a tab and on a button, moving the pointer without pressing leaves the ring drawn, shown by a window test or a scenario step with a pointer move, or recorded by a person.
+- If `rename.rs` is on `main`, a test shows that Shift-Cmd-B with a name field open leaves the field open and moves no focus.
 - A focused tab closed by another client sends focus to the shown tab; with the session ended, to "New session".
 - The stills show the ring on a tab and a button, the close button in the focused tab's slot and a hollow cursor, in light and dark, with no ring after a click and nothing moved; they are on the pull request.
 - `just check` passes.

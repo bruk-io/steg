@@ -11,7 +11,7 @@ size: 3
 
 The second of two parts of step 4 of the plan (spec R3 and the last bullet of R4): using a control. Task 04 built focus and movement.
 
-- `crates/app/src/window.rs`: a root `capture_key_down` calls `window.prevent_default()` for unmodified Return and Space while a control is set. This stops GPUI recording the press it would turn into a click on release (GPUI `elements/div.rs`, `pending_keyboard_down`).
+- `crates/app/src/window.rs`: task 04's root `capture_key_down` already calls `window.prevent_default()` for unmodified Return and Space while a control is set, so GPUI makes no click on release. Keep it, and add the action on the key going down.
 - The app acts on the key going down, once; `is_held` does nothing. Apply `controls::resolve` before the key is read. Use goes through `click_in_bar` with a click count of 1, so it asks first wherever a click asks (`a-window-to-work-in` R37, R38).
 - Then `control` is cleared, the terminal focused and the key spent (`spend_key`). Where it opens the palette the same holds, so the terminal has the keyboard when the palette closes.
 - A muted button does nothing and keeps focus.

@@ -22,7 +22,7 @@ Checked by: server tests of a good label beside a bad colour and of a bad label 
 
 ### R3: A session reads back the colour that was set
 
-`session show` and `session list` give the colour for as long as the session lives. A record has `colour`, which is always a word, and `custom_colour`, which holds the custom colour with its hex digits in lower case, or nothing. Setting a word puts it in `colour` and empties `custom_colour`. Setting a custom colour fills `custom_colour` and leaves `colour` as it was.
+`session show` and `session list` give the colour for as long as the session lives, and, once layout restore is built (`restore-layout-after-restart`), after a restart that restores it, `custom_colour` saved with `colour`. A record has `colour`, which is always a word, and `custom_colour`, which holds the custom colour with its hex digits in lower case, or nothing. Setting a word puts it in `colour` and empties `custom_colour`. Setting a custom colour fills `custom_colour` and leaves `colour` as it was.
 
 Checked by: command-line tests reading back a word, a hex colour and a gradient, and a word set over a gradient, with `--json` and as a table.
 
@@ -46,9 +46,9 @@ Checked by: the existing tests of the five forms and of the wash corners, unchan
 
 ### R7: A hex colour is used as given in dark, and darkened in light
 
-In a dark window a hex colour is drawn exactly as given, except where R8 and R9 say otherwise. In a light window it is drawn as given if it has 3:1 or more against the light `surface.ground`, and otherwise darkened, keeping its hue, only until it does. The stored and reported value does not change. Each colour of a gradient follows the same rule by itself.
+In a dark window a hex colour is drawn exactly as given, except where R8 and R9 say otherwise. In a light window, where it takes the session colour directly (the tint, cursor, ring, outline, find match, palette caret and dragged split handle), it is drawn as given if it has 3:1 or more against the light `surface.ground`, and otherwise darkened, keeping its hue, only until it does. The ground's wash is not darkened by this rule: in both appearances it mixes in the colour as given, where a word gives its dark form (R13, `project/App.dc.html`, `ground`), subject only to R9. The stored and reported value does not change. Each colour of a gradient follows the same rule by itself.
 
-Checked by: unit tests of white, black, a pale yellow and a mid blue in both appearances.
+Checked by: unit tests of white, black, a pale yellow and a mid blue in both appearances, and one that a light window washed with `#a98cff` has the same corner as one washed with `violet`.
 
 ### R8: A character drawn on the session colour stays readable in dark
 
@@ -80,6 +80,26 @@ The protocol version does not change. An older client still lists sessions and f
 
 Checked by: a test that the record and the event, with `custom_colour` present, decode into the shapes as they are today, and that the new shapes decode without it.
 
+### R13: The ground takes the session's colour, a custom one included
+- replaces: a-window-to-work-in.R59
+
+The colour fades from the window's top left corner into the plain ground (`project/App.dc.html`, `ground`; `project/Tokens.dc.html`, card 03 and "Rules: colour"). For a session with one of the five words:
+
+| | Dark | Light |
+|---|---|---|
+| Top left: how much of the session's colour, in its dark form, is mixed into `surface.ground` | 20% | 30% |
+| Plain `surface.ground` from | 75% of the way | 75% of the way |
+| A pane's fill | white at 4% | white at 50% |
+| The active pane's fill, and the selected tab's | white at 10% | white |
+
+So the wash shows through the panes, behind their text. It changes with the session shown and with its colour. With no session open it is violet; while the window is still connecting, the ground is plain. Text, and a background colour that a program sets, are drawn as today.
+
+A session with a custom colour is the exception, in two ways only. A hex colour is mixed in as given where a word's dark form is (R7), from a darker or lighter form where R9 requires. A gradient runs through its colours as R10 says. The percentages, the 75% and the pane fills are the same.
+
+`choose-terminal-colour-themes` R11 also replaces `a-window-to-work-in` R59 and is not accepted. If it is merged first, this replaces that R11 instead, and keeps its filled terminal area under a theme other than steg's own.
+
+Checked by: a unit test of the values for each word in light and in dark; a unit test of the contrast where the wash is strongest, for each word, of at least 7:1 for the terminal's default text and 4.3:1 for the design's secondary text, with R9's test for custom colours; stills of the five words in light and in dark, with two panes.
+
 ## Design
 
 **The shape.** `colour` stays the closed set of five, and the custom colour is a second field. Widening `colour` to any string was rejected: today's window decodes session records into the five-value `Colour` (`crates/app/src/startup.rs` falls back to an empty list when that fails), and raising the protocol version to refuse it would make a person stop a server, ending every program in it.
@@ -93,12 +113,13 @@ Checked by: a test that the record and the event, with `custom_colour` present, 
 - `crates/server/src/dispatch/session.rs`, `runtime/events.rs`: parse the value before anything is changed; count the new field as a change.
 - `crates/ui/src/foundations/mod.rs`, `wash.rs`, `crates/ui/src/organisms/bar.rs`, `molecules/palette_row.rs`: `Theme` takes one or more session colours and holds the rules of R7 to R10. No public function outside `Theme` returns a colour (doc-17 R123). `generated.rs` is not edited by hand.
 - `crates/app/src/sessions.rs`, `window.rs`, `terminal_element.rs`, `palette.rs`: the theme is made from the record; the cursor and find match take the fill of R8; the palette marks no row for a custom colour.
+- `crates/server/src/saved.rs` (new, from `restore-layout-after-restart`): `custom_colour` is part of what that work saves with each session's colour. Whichever of the two is built second adds it.
 - `crates/steg/tests/cli_exit_statuses.rs`, `cli_output_formats.rs`: the new field and forms.
 - `docs/spec/doc-2 - Spec-CLI.md` (the `session set` row) and `docs/spec/doc-14 - Spec-wire-protocol.md` (the session row and `session.changed`): these list the five words and the fields, and are brought up to date.
 
 **A gradient in GPUI.** `gpui::linear_gradient`, as used in `wash.rs`, takes two stops. More colours are drawn as adjoining pieces or layers; the plan chooses, and shows it on a capture.
 
-**Requirements elsewhere.** This delivers doc-10 R81 for the CLI and the API, not Python (Q3). doc-10 R26 and doc-15 R109 stand, with R5 as the reading of "using". `a-window-to-work-in` R31, R58 and R59 stand: nothing they require changes for the five words. No decision record changes: decision-8 already places this in the second release.
+**Requirements elsewhere.** This delivers doc-10 R81 for the CLI and the API, not Python (Q3). doc-10 R26 and doc-15 R109 stand, with R5 as the reading of "using". `a-window-to-work-in` R31 and R58 stand: nothing they require changes for the five words. Its R59 is replaced by R13, which keeps it for the five words. No decision record changes: decision-8 already places this in the second release.
 
 **The design artifact** (decision-10, version 1798168242-fe7a), read for this spec:
 

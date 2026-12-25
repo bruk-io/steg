@@ -206,7 +206,7 @@ fn set(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome,
 
 fn unset(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_tab(tree, context, request)?;
-    if param_present(request, "label") {
+    if param_bool(request, "label") == Some(true) {
         tab_mut(tree, id)?
             .set_label(None)
             .map_err(map_kernel_error)?;

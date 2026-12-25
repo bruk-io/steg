@@ -47,10 +47,12 @@ fn show(description: &Description, request: &Request) -> Result<Outcome, ApiErro
         Some(name) => description
             .method(name)
             .map(|method| Outcome::Method(Box::new(method.clone())))
-            .ok_or_else(|| {
-                ApiError::new(ErrorCode::NoSuchTarget, format!("no such method: {name}"))
-            }),
+            .ok_or_else(|| no_such_method(name)),
     }
+}
+
+fn no_such_method(name: &str) -> ApiError {
+    ApiError::new(ErrorCode::NoSuchTarget, format!("no such method: {name}"))
 }
 
 /// Resolves an `api.call` request to the inner `Request` it names - the
@@ -67,13 +69,17 @@ fn show(description: &Description, request: &Request) -> Result<Outcome, ApiErro
 /// # Errors
 ///
 /// Returns a `BadRequest` if the selector is missing or not text, or
-/// names `api.call` itself.
-pub(crate) fn resolve(request: &Request) -> Result<Request, ApiError> {
+/// names `api.call` itself, and `NoSuchTarget` if it names no method, as
+/// `api.show` does: the method is what `api.call` acts on (doc-2 section 6).
+pub(crate) fn resolve(description: &Description, request: &Request) -> Result<Request, ApiError> {
     let Some(method_name) = param_str(request, "method") else {
         return Err(bad_request("method: must be text"));
     };
     if method_name == "api.call" {
         return Err(bad_request("api.call cannot call api.call"));
+    }
+    if description.method(method_name).is_none() {
+        return Err(no_such_method(method_name));
     }
 
     let mut params = request.params.clone();
@@ -107,7 +113,7 @@ pub(super) fn call(
     request: &Request,
     now: steg_kernel::Moment,
 ) -> Response {
-    match resolve(request) {
+    match resolve(description, request) {
         Ok(inner) => super::dispatch(tree, settings, description, context, &inner, now),
         Err(error) => Response::Error(error),
     }

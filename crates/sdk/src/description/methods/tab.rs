@@ -115,6 +115,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
                 ErrorCode::ProgramFailed,
+                ErrorCode::PositionOutOfRange,
             ],
             follows: Follows::Nothing,
             since: VERSION,
@@ -163,6 +164,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
                 ErrorCode::PositionOutOfRange,
+                ErrorCode::NotImplementedYet,
             ],
             follows: Follows::Nothing,
             since: VERSION,
@@ -191,7 +193,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
             params: vec![
                 target("The tab to change. Defaults to the current tab"),
                 switch("label", "Clear the tab's label")
-                    .with_off_summary("Clears it too - unset's own switches take no value"),
+                    .with_off_summary("Leave the label as it is (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -224,7 +226,9 @@ pub(super) fn tab_methods() -> Vec<Method> {
             details: "The size is the calling client's for the target tab, in whole cells. The \
                       terminal takes the size of the latest client: the last one to send input \
                       or declare a size. Every attached client is told the size in force on its \
-                      own attachment's stream once it changes, not only the caller."
+                      own attachment's stream once it changes, not only the caller. Refused unless \
+                      this connection is attached to a pane in the tab, so from the command line it \
+                      always fails: a command makes a new connection each time."
                 .into(),
             params: vec![
                 target("The tab to declare a size for. Defaults to the current tab"),
@@ -246,6 +250,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
+                ErrorCode::NotAttached,
             ],
             follows: Follows::Nothing,
             since: VERSION,

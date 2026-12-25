@@ -165,7 +165,7 @@ pub(super) fn session_methods() -> Vec<Method> {
             params: vec![
                 target("The session to change. Defaults to the current session"),
                 switch("label", "Clear the session's label")
-                    .with_off_summary("Clears it too - unset's own switches take no value"),
+                    .with_off_summary("Leave the label as it is (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -198,6 +198,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
+                ErrorCode::NotImplementedYet,
             ],
             follows: Follows::Nothing,
             since: VERSION,

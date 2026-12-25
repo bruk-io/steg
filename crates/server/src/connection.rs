@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 use steg_sdk::{
     ClientId, Connection, Description, EndReason, Frame, Handshake, Incoming, PROTOCOL_VERSION,
     PaneId, Refusal, Request, Response, ScreenUpdate, WireRole as Role, check_hello, description,
-    encode_frame,
+    encode_frame, validate,
 };
 
 use crate::dispatch::{
-    Context, SERVER_VERSION, bad_request, param_bool, param_i64, param_str, program_running,
-    resolve_api_call,
+    Context, SERVER_VERSION, bad_request, not_attached, param_bool, param_i64, param_str,
+    resolve_api_call, sessions_open,
 };
 use crate::outbound::{Outbound, spawn_writer};
 use crate::runtime::Runtime;
@@ -695,7 +695,7 @@ fn handle_request(
     let next_stream = state.next_stream;
 
     let resolved = if request.method == "api.call" {
-        match resolve_api_call(&request) {
+        match resolve_api_call(description, &request) {
             Ok(inner) => inner,
             Err(error) => {
                 let bytes = Connection::reply(id, Response::Error(error));
@@ -763,7 +763,7 @@ fn handle_request(
                     .borrow_mut()
                     .remove(&pane)
                     .map(|entry| (pane, entry))
-                    .ok_or_else(|| bad_request("this connection has no attachment to this pane")),
+                    .ok_or_else(|| not_attached("this connection has no attachment to this pane")),
                 Err(error) => {
                     // The pane may have already closed (TASK-1.47
                     // review's own nit): the tree above no longer
@@ -926,18 +926,21 @@ fn handle_request(
         // task and already the same one the idle checker (TASK-1.86)
         // drives through the identical `Stopper`.
         "server.stop" => {
+            if let Err(error) = validate(description, &resolved) {
+                let bytes = Connection::reply(id, Response::Error(error));
+                return outbound.enqueue_control(bytes).is_ok();
+            }
+
             // Criterion 2's own wording ("any session exists"), matching
             // doc-2 section 8's table - deliberately not `any_pane_running`,
             // the check `pane.close`/`tab.close`/`session.close` use: a
             // session whose sole pane's program has already ended still
             // counts here (R99: "a server that has a session never stops
-            // by itself"). doc-2 section 9's prose ("programs are still
-            // running") disagrees with its own section 8 and with this
-            // criterion - this code follows the criterion and section 8;
-            // flagged on the task for Bruk to reword section 9 to match.
+            // by itself").
             let force = param_bool(&resolved, "force").unwrap_or(false);
-            if !force && runtime.session_count() > 0 {
-                let bytes = Connection::reply(id, Response::Error(program_running()));
+            let sessions = runtime.session_count();
+            if !force && sessions > 0 {
+                let bytes = Connection::reply(id, Response::Error(sessions_open(sessions)));
                 return outbound.enqueue_control(bytes).is_ok();
             }
 
@@ -1325,7 +1328,7 @@ mod tests {
     /// agrees it is closed, not merely `outbound`'s write-side one), and
     /// a real `pane.detach` for that same target, sent through
     /// `handle_request` itself - not asserted by reasoning about what it
-    /// would do - answers `BadRequest`, exactly as for a pane never
+    /// would do - answers `NotAttached`, exactly as for a pane never
     /// attached.
     #[test]
     fn finish_attach_with_armed_false_closes_both_sides_and_records_nothing() {
@@ -1492,7 +1495,7 @@ mod tests {
                 "detaching a pane this attach never really armed must not succeed: {response:?}"
             );
         };
-        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(error.code, ErrorCode::NotAttached);
     }
 
     /// The baseline `finish_attach` is still responsible for: `armed ==

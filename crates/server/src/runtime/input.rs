@@ -81,11 +81,8 @@ impl Runtime {
 
 /// The bytes [`Runtime::send_and_dispatch`] delivers, from `text` or
 /// `key` - `dispatch::pane::send`'s own arm already refused both being
-/// given at once, so this never has to choose between them. `None` when
-/// neither is given (nothing to send - still a success: doc-2 names no
-/// refusal for this, and a well-behaved CLI always supplies one or the
-/// other, reading standard input into `text` when neither was given on
-/// the command line) or when `key` somehow names nothing
+/// given at once, and neither, so this never has to choose. `None` only
+/// when `key` somehow names nothing
 /// [`steg_sdk::named_key_bytes`] maps (never in practice once `key`'s own
 /// `ValueKind::Choice` has already refused an unlisted name during
 /// `validate`, inside `dispatch_raw`, above).

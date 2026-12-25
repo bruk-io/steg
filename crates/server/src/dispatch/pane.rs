@@ -199,9 +199,7 @@ fn status_text(status: ProgramStatus) -> String {
 fn split(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let target = target_pane(tree, context, request)?;
 
-    let direction = param_str(request, "direction")
-        .map(parse_direction)
-        .ok_or_else(|| bad_request("needs direction"))?;
+    let direction = param_str(request, "direction").map_or(Direction::Right, parse_direction);
     let focus = param_bool(request, "focus").unwrap_or(true);
 
     let tab_id = tree
@@ -310,12 +308,10 @@ fn set(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome,
 
 fn unset(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_pane(tree, context, request)?;
-    if param_present(request, "label") {
+    if param_bool(request, "label") == Some(true) {
         tree.set_pane_label(id, None).map_err(map_kernel_error)?;
     }
-    if param_present(request, "zoomed") {
-        // `unset` always clears, regardless of the switch's own boolean
-        // value - the same rule governs `unset --label` above.
+    if param_bool(request, "zoomed") == Some(true) {
         unfill(tree, id)?;
     }
     Ok(Outcome::Nothing)
@@ -376,7 +372,7 @@ fn swap(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome
 
 /// `pane.send`'s pure, I/O-free half (TASK-1.90, AC #1): resolves the
 /// target, refuses `text` and `key` given together (doc-2: "`--text`
-/// together with `--key` is bad usage"), and refuses
+/// together with `--key` is bad usage") and neither given, and refuses
 /// `ErrorCode::ProgramNotRunning` when nothing is running in the target
 /// (doc-2: "`pane send` refuses a pane with no running program, with
 /// status 1") - the same shape `close`'s own `ProgramRunning` refusal
@@ -388,8 +384,10 @@ fn swap(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome
 /// `PaneHandle` at all (TASK-1.89's own finding, still true).
 fn send(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let pane = target_pane(tree, context, request)?;
-    if param_str(request, "text").is_some() && param_str(request, "key").is_some() {
-        return Err(bad_request("send either text or a key, not both"));
+    match (param_str(request, "text"), param_str(request, "key")) {
+        (Some(_), Some(_)) => return Err(bad_request("send either text or a key, not both")),
+        (None, None) => return Err(bad_request("nothing to send: give text or a key")),
+        (Some(_), None) | (None, Some(_)) => {}
     }
     if !super::any_pane_running(tree, &[pane]) {
         return Err(super::program_not_running());

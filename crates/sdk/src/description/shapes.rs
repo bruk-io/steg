@@ -29,6 +29,19 @@ impl Description {
         self.methods.iter().find(|m| m.name.dotted() == dotted)
     }
 
+    /// Whether `method` says it can answer with `code`. [`ErrorCode::EngineFailed`] is every
+    /// method's, since any answer can be too large to send; a method not described here answers
+    /// only [`ErrorCode::BadRequest`].
+    #[must_use]
+    pub fn declares_error(&self, method: &str, code: ErrorCode) -> bool {
+        code == ErrorCode::EngineFailed
+            || self
+                .method(method)
+                .map_or(code == ErrorCode::BadRequest, |method| {
+                    method.errors.contains(&code)
+                })
+    }
+
     /// Finds an event by its name, such as `pane.closed` (R38). Used to
     /// resolve an event arriving on the wire against the description that
     /// declared it (`wire::connection`), rather than leaving it as a bare
@@ -344,8 +357,8 @@ pub enum ErrorCode {
     NoSuchTarget,
     /// The target matched more than one thing. R10: never a guess.
     AmbiguousTarget,
-    /// A program is still running and `--force` was not given, or the pane has been run again
-    /// since the run a `pane.start` named.
+    /// A program is still running, or for `server.stop` a session is still open, and `--force` was
+    /// not given; or the pane has been run again since the run a `pane.start` named.
     ProgramRunning,
     /// Nothing is currently running in the pane (the mirror of
     /// [`ErrorCode::ProgramRunning`], TASK-1.90 - doc-2's own "`pane send`
@@ -357,13 +370,18 @@ pub enum ErrorCode {
     SplitTooSmall,
     /// A resize named a side with no split bordering it.
     NoSplitInDirection,
+    /// A resize counted in cells was asked of a tab no client has given a size.
+    TabHasNoSize,
+    /// The request acts on what its connection is attached to, and it is not attached there.
+    NotAttached,
     /// A swap named two panes that are not in the same tab.
     PanesNotInSameTab,
     /// A move named the pane's own tab as the target.
     AlreadyInTab,
     /// The method is described, but nothing yet implements it.
     NotImplementedYet,
-    /// The terminal engine (`ghostty-vt`) failed.
+    /// The terminal engine (`ghostty-vt`) failed, or the answer was too large for one reply. The
+    /// one code any method may answer with whether or not its own `errors` lists it.
     EngineFailed,
     /// The program could not be started: the OS refused to spawn it (for
     /// instance, the command does not exist), or its starting directory is gone.

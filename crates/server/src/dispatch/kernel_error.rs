@@ -60,25 +60,17 @@ pub fn map_kernel_error(error: Error) -> ApiError {
         Error::LabelCollidesWithPaneName { .. } => {
             ApiError::new(ErrorCode::BadRequest, error.to_string())
         }
-        // No dedicated code exists for a client acting on a pane or tab
-        // it is not attached to, unlike `SplitTooSmall`/`NoSplitInDirection`/
-        // `PanesNotInSameTab`/`AlreadyInTab` below, each of which already
-        // has exactly one dispatch call site today (doc-2's `client` noun
-        // has none yet - TASK-1.42 built the kernel side only, no dispatch
-        // method). Borrowing one of those would mislead a client into
-        // reading the wrong operation off the code; `BadRequest` is this
-        // file's own existing bucket for "doesn't fit the described shape
-        // given what's known", the same reasoning `InvalidLabel`/
-        // `InvalidTargetPath` above already rest on.
+        // The request is well formed; what refuses it is that nothing is
+        // attached on this connection (doc-2 section 8).
         Error::ClientNotViewingPane { .. } | Error::ClientNotViewingTab { .. } => {
-            ApiError::new(ErrorCode::BadRequest, error.to_string())
+            not_attached(&error.to_string())
         }
         Error::SplitTooSmall { .. } => ApiError::new(ErrorCode::SplitTooSmall, error.to_string()),
         Error::NoSplitInDirection { .. } => {
             ApiError::new(ErrorCode::NoSplitInDirection, error.to_string())
         }
         // Nothing is wrong with the target: the tab is not ready for a request counted in cells.
-        Error::TabHasNoSize(_) => ApiError::new(ErrorCode::BadRequest, error.to_string()),
+        Error::TabHasNoSize(_) => ApiError::new(ErrorCode::TabHasNoSize, error.to_string()),
         Error::PanesNotInSameTab { .. } => {
             ApiError::new(ErrorCode::PanesNotInSameTab, error.to_string())
         }
@@ -102,9 +94,7 @@ pub fn map_kernel_error(error: Error) -> ApiError {
         // anywhere in doc-2 to attach it to. `BadRequest` is this file's
         // own existing bucket for "doesn't fit the described shape given
         // what's known" (the same reasoning `InvalidLabel`/
-        // `InvalidTargetPath`, and TASK-1.42's `ClientNotViewingPane`/
-        // `ClientNotViewingTab` just above, already rest on) - not a
-        // guess at a code that doesn't exist. Neither is reachable
+        // `InvalidTargetPath` already rest on) - not a guess at a code that doesn't exist. Neither is reachable
         // through a served method: `pane.start` refuses a shell's pane
         // before it asks the tree.
         Error::ProgramNotStarted(_) | Error::ShellCannotRestart(_) => {
@@ -121,6 +111,18 @@ pub fn map_kernel_error(error: Error) -> ApiError {
             ApiError::new(ErrorCode::BadRequest, error.to_string())
         }
     }
+}
+
+/// Refuses a request that acts on an attachment its connection does not have, saying why no
+/// command line call can succeed (doc-2 section 8, "Commands that need an attached client").
+pub(crate) fn not_attached(what: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::NotAttached,
+        format!(
+            "{what}: this is for a program that has attached, and a command from the command \
+             line never has"
+        ),
+    )
 }
 
 fn with_candidates(mut error: ApiError, candidates: &[steg_kernel::Candidate]) -> ApiError {
@@ -159,14 +161,14 @@ mod tests {
     }
 
     #[test]
-    fn client_not_viewing_pane_or_tab_maps_to_bad_request() {
+    fn client_not_viewing_pane_or_tab_maps_to_not_attached() {
         assert_eq!(
             map_kernel_error(Error::ClientNotViewingPane {
                 client: ClientId::from_raw(1),
                 pane: PaneId::from_raw(1),
             })
             .code,
-            ErrorCode::BadRequest
+            ErrorCode::NotAttached
         );
         assert_eq!(
             map_kernel_error(Error::ClientNotViewingTab {
@@ -174,7 +176,7 @@ mod tests {
                 tab: TabId::from_raw(1),
             })
             .code,
-            ErrorCode::BadRequest
+            ErrorCode::NotAttached
         );
     }
 

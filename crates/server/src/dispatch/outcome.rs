@@ -103,12 +103,8 @@ impl Outcome {
             Self::SessionRecords(records) => {
                 serde_json::to_value(records).expect("a Vec<SessionRecord> always serialises")
             }
-            Self::Method(method) => {
-                serde_json::to_value(*method).expect("a Method always serialises")
-            }
-            Self::Methods(methods) => {
-                serde_json::to_value(methods).expect("a Vec<Method> always serialises")
-            }
+            Self::Method(method) => method_value(&method),
+            Self::Methods(methods) => methods.iter().map(method_value).collect(),
             Self::Description(description) => {
                 serde_json::to_value(*description).expect("a Description always serialises")
             }
@@ -142,6 +138,18 @@ impl Outcome {
             Self::PaneClosed(_) | Self::TabClosed(_) | Self::PaneMoved(_) => Value::Null,
         }
     }
+}
+
+/// A method as `api.list` and `api.show` answer it: its own wire form, with
+/// its dotted name first as `method` (doc-2 section 8).
+fn method_value(method: &Method) -> Value {
+    let described = serde_json::to_value(method).expect("a Method always serialises");
+    let mut named = serde_json::Map::new();
+    named.insert("method".to_owned(), Value::String(method.name.dotted()));
+    if let Value::Object(fields) = described {
+        named.extend(fields);
+    }
+    Value::Object(named)
 }
 
 fn id_value(id: impl std::fmt::Display) -> Value {

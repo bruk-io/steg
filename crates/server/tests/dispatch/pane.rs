@@ -741,6 +741,24 @@ fn pane_set_zoomed_fills_and_unset_zoomed_unfills() {
             .tab(context.default_tab.unwrap())
             .unwrap()
             .fill(),
+        Some(context.default_pane.unwrap()),
+        "--no-zoomed leaves the pane as it is"
+    );
+
+    ok(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.unset", vec![("zoomed", json!(true))]),
+        moment(0),
+    ));
+    assert_eq!(
+        tree.session(context.default_session.unwrap())
+            .unwrap()
+            .tab(context.default_tab.unwrap())
+            .unwrap()
+            .fill(),
         None
     );
 }
@@ -1359,4 +1377,22 @@ fn pane_send_with_no_target_and_no_context_is_refused_and_the_pane_has_received_
         moment(0),
     ));
     assert_eq!(value, Value::Null);
+}
+
+/// The command line reads standard input into `text`; over the API a send
+/// with nothing in it is a mistake, not a success.
+#[test]
+fn pane_send_with_neither_text_nor_a_key_is_a_bad_request() {
+    let (mut tree, context, api) = fresh();
+
+    let error = err(dispatch(
+        &mut tree,
+        &mut Settings::new(),
+        &api,
+        &context,
+        &request("pane.send", vec![]),
+        moment(0),
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
 }

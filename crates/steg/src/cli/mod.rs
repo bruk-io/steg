@@ -8,6 +8,7 @@
 //! replace that task's own placeholder (`run.rs`) outright.
 
 pub mod api_call;
+mod api_show;
 pub mod connect;
 mod console;
 mod describe;

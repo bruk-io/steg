@@ -315,7 +315,7 @@ impl Runtime {
         // reads - never the original `request` - since `request.method`
         // is `"api.call"` itself whenever this branch ran at all.
         let resolved = if request.method == "api.call" {
-            match dispatch::resolve_api_call(request) {
+            match dispatch::resolve_api_call(description, request) {
                 Ok(inner) => inner,
                 Err(error) => return Response::Error(error),
             }
@@ -323,20 +323,35 @@ impl Runtime {
             request.clone()
         };
 
+        let response = self.answer(description, context, &resolved);
+        // decision-1: a method's `errors` are the codes it can answer with.
+        if let Response::Error(error) = &response {
+            debug_assert!(
+                description.declares_error(&resolved.method, error.code),
+                "{} answered {:?}, which it does not declare",
+                resolved.method,
+                error.code
+            );
+        }
+        response
+    }
+
+    /// Answers a request that is not `api.call`, by the method it names.
+    fn answer(&self, description: &Description, context: &Context, resolved: &Request) -> Response {
         match resolved.method.as_str() {
             "session.new" | "tab.new" | "pane.split" => {
-                self.start_and_dispatch(description, context, &resolved)
+                self.start_and_dispatch(description, context, resolved)
             }
             "pane.close" | "tab.close" | "session.close" => {
-                self.close_and_dispatch(description, context, &resolved)
+                self.close_and_dispatch(description, context, resolved)
             }
-            "pane.start" => self.run_again(description, context, &resolved),
-            "pane.list" | "pane.show" => self.read_panes(description, context, &resolved),
-            "pane.move" => self.move_and_dispatch(description, context, &resolved),
-            "pane.send" => self.send_and_dispatch(description, context, &resolved),
-            "pane.capture" => self.capture_and_dispatch(description, context, &resolved),
-            "pane.page" => self.page_and_dispatch(description, context, &resolved),
-            "pane.find" => self.find_and_dispatch(description, context, &resolved),
+            "pane.start" => self.run_again(description, context, resolved),
+            "pane.list" | "pane.show" => self.read_panes(description, context, resolved),
+            "pane.move" => self.move_and_dispatch(description, context, resolved),
+            "pane.send" => self.send_and_dispatch(description, context, resolved),
+            "pane.capture" => self.capture_and_dispatch(description, context, resolved),
+            "pane.page" => self.page_and_dispatch(description, context, resolved),
+            "pane.find" => self.find_and_dispatch(description, context, resolved),
             _ => {
                 let mut guard = self.lock();
                 // One explicit deref first: `&mut guard.tree`/`&mut
@@ -348,24 +363,24 @@ impl Runtime {
                 // which it can split-borrow normally.
                 let state: &mut State = &mut guard;
                 let now = Moment::new(Instant::now().duration_since(state.clock_origin));
-                let session = events::session_to_be_changed(state, context, &resolved);
+                let session = events::session_to_be_changed(state, context, resolved);
                 let before = Arrangement::of(&state.tree);
                 let response = dispatch::dispatch(
                     &mut state.tree,
                     &mut state.settings,
                     description,
                     context,
-                    &resolved,
+                    resolved,
                     now,
                 );
                 if matches!(response, Response::Ok(_)) {
                     reapply_every_sized_tab(state);
                     if matches!(resolved.method.as_str(), "tab.focus" | "pane.focus") {
-                        emit_focus_event(state, context, &resolved);
+                        emit_focus_event(state, context, resolved);
                     } else {
                         arrangement::emit_changes(state, &before);
                     }
-                    emit_setting_changed_event(state, &resolved);
+                    emit_setting_changed_event(state, resolved);
                     if let Some(before) = session {
                         events::emit_session_changed_event(state, &before);
                     }

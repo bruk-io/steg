@@ -27,6 +27,7 @@ fn api_list_returns_every_method() {
     ));
 
     assert_eq!(value.as_array().unwrap().len(), api.methods.len());
+    assert_eq!(value[0]["method"], api.methods[0].name.dotted());
 }
 
 #[test]
@@ -43,6 +44,7 @@ fn api_show_with_a_target_returns_one_method() {
     ));
 
     assert_eq!(value["name"]["verb"], "split");
+    assert_eq!(value["method"], "pane.split");
 }
 
 #[test]
@@ -183,39 +185,31 @@ fn api_call_of_pane_split_gives_the_same_response_a_direct_call_would() {
     }
 }
 
-/// Compares the whole `ApiError` - code, message and candidates - not
-/// only the code: two paths could share a code while disagreeing on what
-/// a person or a script actually sees.
+/// The method is what `api.call` acts on, so an unknown one is a target that
+/// matched nothing, as it is for `api.show` (doc-2 section 6).
 #[test]
-fn api_call_of_an_unknown_method_is_refused_the_same_way_a_direct_call_would_be() {
-    let (mut direct_tree, direct_context, direct_api) = fresh();
-    let (mut via_call_tree, via_call_context, via_call_api) = fresh();
+fn api_call_of_an_unknown_method_is_the_refusal_api_show_gives() {
+    let (mut tree, context, api) = fresh();
+    let mut refusal = |method: &str, param: &str| {
+        err(dispatch(
+            &mut tree,
+            &mut Settings::new(),
+            &api,
+            &context,
+            &request(method, vec![(param, json!("pane.nonexistent"))]),
+            moment(0),
+        ))
+    };
 
-    let direct_error = err(dispatch(
-        &mut direct_tree,
-        &mut Settings::new(),
-        &direct_api,
-        &direct_context,
-        &request("pane.nonexistent", vec![]),
-        moment(0),
-    ));
-    let via_call_error = err(dispatch(
-        &mut via_call_tree,
-        &mut Settings::new(),
-        &via_call_api,
-        &via_call_context,
-        &request("api.call", vec![("method", json!("pane.nonexistent"))]),
-        moment(0),
-    ));
-
-    assert_eq!(direct_error.code, ErrorCode::BadRequest);
-    assert_eq!(direct_error, via_call_error);
+    let called = refusal("api.call", "method");
+    assert_eq!(called.code, ErrorCode::NoSuchTarget);
+    assert_eq!(called, refusal("api.show", "target"));
 }
 
 /// AC #1's "the error must be the one a direct call gives", for the case
 /// a parity check of successful calls alone cannot exercise: the called
-/// method's own validation fails (`pane.split` with no `direction`, its
-/// one required parameter).
+/// method's own validation fails (`pane.resize` with neither of its
+/// required parameters).
 #[test]
 fn api_call_of_a_request_that_fails_validation_gives_the_same_error_a_direct_call_would() {
     let (mut direct_tree, direct_context, direct_api) = fresh();
@@ -226,7 +220,7 @@ fn api_call_of_a_request_that_fails_validation_gives_the_same_error_a_direct_cal
         &mut Settings::new(),
         &direct_api,
         &direct_context,
-        &request("pane.split", vec![]),
+        &request("pane.resize", vec![]),
         moment(0),
     ));
     let via_call_error = err(dispatch(
@@ -234,7 +228,7 @@ fn api_call_of_a_request_that_fails_validation_gives_the_same_error_a_direct_cal
         &mut Settings::new(),
         &via_call_api,
         &via_call_context,
-        &request("api.call", vec![("method", json!("pane.split"))]),
+        &request("api.call", vec![("method", json!("pane.resize"))]),
         moment(0),
     ));
 

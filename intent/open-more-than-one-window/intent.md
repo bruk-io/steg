@@ -34,6 +34,7 @@ The spec of `a-window-to-work-in` left this for later (its area of concern C-win
 - With one window, the app behaves as it does today.
 - Closing a window, or quitting the app, ends no session and no program (doc-8 R2).
 - Which session a window shows stays the app's and is not held by a server (doc-15 R87, decision-5).
+- Two windows on one session share one layout, as doc-15 R89 and decision-5 decide. The design's Organisms page (Pane layout) still lists this as an open question; it is out of date, and the decision stands.
 
 ## Open questions
 
@@ -51,7 +52,7 @@ An agent's note made after pull request 297 (dragging a divider) says they can g
 
 ### Q4: Must the command line be able to open and close windows?
 
-doc-1 asks that every action in the window has an equivalent in the API. A server knows nothing of windows (doc-15 R87), and `session focus`, which doc-2 defines as a request to a client, is not built. Recommendation: leave it out of this intent, and have the spec say so as a departure the owner accepts, or take it in if the owner wants it.
+doc-1 asks that every action in the window has an equivalent in the API. A server knows nothing of windows (doc-15 R87). Making a window show a session, `session focus`, is `bring-work-in-front-of-the-person`, proposed separately. With two windows open, that command must be given a client (doc-2), because each window is a client of its own. Recommendation: leave opening and closing windows from the command line out of this intent, and have the spec say so as a departure the owner accepts, or take it in if the owner wants it.
 
 ### Q5: What opens after the app is quit with several windows open?
 

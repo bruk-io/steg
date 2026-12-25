@@ -45,8 +45,11 @@ check: _trim-cache check-fmt lint check-boundaries check-shipped-features check-
 
 # Keeps `target/` from growing without end: past 20 GB it drops the incremental cache, and if
 # that is not enough (old builds of changed dependencies pile up beside it) the whole debug
-# build, which the next command then makes again. Runs before a build, never during one.
-_trim-cache limit="20":
+# build, which the next command then makes again. A profile (debug, release) whose `deps`
+# folder holds a very large number of files goes too, whatever its size: a test's pane has that
+# folder first on its PATH, and a zsh that reads 500,000 names there is too slow for its test.
+# Runs before a build, never during one.
+_trim-cache limit="20" files="100000":
     #!/usr/bin/env bash
     set -euo pipefail
     size() { if [ -d target ]; then du -sk target | awk '{print int($1 / 1048576)}'; else echo 0; fi; }
@@ -56,6 +59,14 @@ _trim-cache limit="20":
         [ "$before" -ge "{{limit}}" ] || break
         rm -rf "$dir"
         echo "ok      _trim-cache: target/ was ${before} GB, removed $dir"
+    done
+    for deps in target/*/deps; do
+        [ -d "$deps" ] || continue
+        # `ls -f` does not sort, so a huge folder is still counted quickly.
+        count="$(ls -f "$deps" | wc -l | tr -d ' ')"
+        [ "$count" -ge "{{files}}" ] || continue
+        rm -rf "${deps%/deps}"
+        echo "ok      _trim-cache: $deps held $count files, removed ${deps%/deps}"
     done
 
 # Seeds Zig's own package cache (`ZIG_GLOBAL_CACHE_DIR`, .cargo/config.toml) from the

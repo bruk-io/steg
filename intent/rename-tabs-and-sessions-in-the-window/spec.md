@@ -89,7 +89,7 @@ Checked by: window tests that deliver each event, with a field open and without.
 
 ### R14: After the open session is renamed, quitting and reopening the app comes back to it
 
-The app opens that session and makes no other. This needs the last-used rule of `a-window-to-work-in` R23, which stands unchanged and is not yet in the code (C5).
+The app opens that session and makes no other. This needs the session-shown-last rule: `a-window-to-work-in` R23, or `restore-layout-after-restart` R17 once merged. The rule is not yet in the code, and this intent waits for it and does not build it (C5).
 
 Checked by: a test against one real server that renames the session called `steg-app`, runs the app's startup again, and finds the same session and no new one.
 
@@ -116,7 +116,7 @@ Checked by: a test against one real server that renames the session called `steg
 | Constraint | Met by |
 |---|---|
 | The window renames through the same API the command line uses. | R11. |
-| After the open session is renamed, quitting and reopening the app comes back to it. | R14, which depends on `a-window-to-work-in` R23 being built in full (C5). |
+| After the open session is renamed, quitting and reopening the app comes back to it. | R14, which depends on the session-shown-last rule being built: `a-window-to-work-in` R23, or `restore-layout-after-restart` R17 once merged (C5). |
 | The rules for what a name may be (doc-2 section 4) stay as they are. | R11 and R9: the server alone judges a name. R4 and R8 limit only what the field sends. |
 | The rest of the empty bar still moves the window, and a double click on it still does what macOS is set to do (R46 of `intent/a-window-to-work-in/spec.md`). | R2. |
 | A change to how the app looks takes its values from the design artifact, and its pull request carries an image, or a recording when it moves. | R3's values are the design's. What it does not draw is in C3 and C4. The pull requests that draw the field carry images. |
@@ -151,7 +151,7 @@ The field stays open with what was typed and the server's reason is shown (R9). 
 ### Q6: What happens when the session called `steg-app` is renamed?
 - answer: answered
 
-The last-used rule of `a-window-to-work-in` R23 is built before session renaming, and R23 is left as it is (R14, C5). The intent's recommendation, not confirmed by Bruk.
+The session-shown-last rule, `a-window-to-work-in` R23, or `restore-layout-after-restart` R17 once merged, is built before session renaming, by `a-window-to-work-in` plan step 45 or by that intent, and this one changes neither requirement (R14, C5). The intent's recommendation, not confirmed by Bruk.
 
 ## Areas of concern
 
@@ -178,7 +178,7 @@ The card draws a session's field in a side-bar row, and the prototype's "Session
 ### C5: R23 is listed as built, and its last-used rule is not in the code
 - owner: Bruk
 
-`asdlc requirement list` shows `a-window-to-work-in.R23` as built. On `main`, `find_or_make_session` (`crates/app/src/startup.rs`) only looks for the label `steg-app`. So today, renaming that session would leave the next opening in a new, empty one, with the renamed session and its programs still running but not shown. Session renaming must not ship before the last-used rule; its plan builds R23's rule first if nothing else has. Tab renaming does not wait.
+`asdlc requirement list` shows `a-window-to-work-in.R23` as built. On `main`, `find_or_make_session` (`crates/app/src/startup.rs`) only looks for the label `steg-app`. So today, renaming that session would leave the next opening in a new, empty one, with the renamed session and its programs still running but not shown. Session renaming must not ship before the session-shown-last rule: `a-window-to-work-in` R23, or `restore-layout-after-restart` R17 once merged. This intent waits for `a-window-to-work-in` plan step 45, or for `restore-layout-after-restart`, and does not build the rule itself. Tab renaming does not wait.
 
 ### C6: The server accepts control characters in a name
 - owner: Bruk

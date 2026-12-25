@@ -304,9 +304,9 @@ mod tests {
     /// The checker's clock for a test: each reading is the next of `offsets`
     /// after one fixed instant. The checker reads it once for each time round
     /// its loop, so a reading too many is a wake-up nothing explains.
-    fn scripted_clock(offsets: &[Duration]) -> impl FnMut() -> Instant + use<> {
+    fn scripted_clock(offsets: Vec<Duration>) -> impl FnMut() -> Instant {
         let t0 = base();
-        let mut offsets = offsets.to_vec().into_iter();
+        let mut offsets = offsets.into_iter();
         move || t0 + offsets.next().expect("the checker woke once too often")
     }
 
@@ -320,7 +320,7 @@ mod tests {
         events: Vec<ConnectionEvent>,
         keep_sender: bool,
         idle_timeout: Duration,
-        clock: &[Duration],
+        clock: Vec<Duration>,
     ) -> (Vec<Wait>, bool) {
         let (signal_tx, signal_rx) = mpsc::channel();
         for event in events {
@@ -352,7 +352,7 @@ mod tests {
         let idle_timeout = Duration::from_secs(3600);
         let (signal_tx, signal_rx) = mpsc::channel::<ConnectionEvent>();
         let (observed_tx, observed_rx) = mpsc::channel::<Wait>();
-        let now = scripted_clock(&[Duration::ZERO; 3]);
+        let now = scripted_clock(vec![Duration::ZERO; 3]);
 
         let checker = std::thread::spawn(move || {
             run_checker_with_observer(
@@ -426,7 +426,7 @@ mod tests {
             vec![ConnectionEvent::Connected, ConnectionEvent::Disconnected],
             true,
             idle_timeout,
-            &[Duration::ZERO, Duration::ZERO, Duration::ZERO, idle_timeout],
+            vec![Duration::ZERO, Duration::ZERO, Duration::ZERO, idle_timeout],
         );
         assert_eq!(
             observed,
@@ -457,7 +457,7 @@ mod tests {
             )],
             false,
             Duration::from_secs(30),
-            &[Duration::ZERO, Duration::from_secs(20)],
+            vec![Duration::ZERO, Duration::from_secs(20)],
         );
         assert_eq!(
             observed,

@@ -23,6 +23,7 @@ If `read-reference-docs-for-the-cli-and-api` is on `main` when this is built, ru
 
 - `steg hook set` then `show` says `installed` and names the folder; `unset` then `show` says `not installed`; a test of the classification covers `older` (only one line has been written so far).
 - `set` and `unset` print nothing on success; `--dry-run` prints the change and writes nothing.
+- R16: a `claude_setup.rs` test where `show`, in each state a file can be put in and with the configuration folder missing, creates nothing and changes no file's bytes or modification time.
 - Tests in `claude_setup.rs` and new `crates/steg/tests/cli_setup.rs` prove the folder order (`--config-dir`, the caller's `CLAUDE_CONFIG_DIR`, the server's, `~/.claude`), and that `show`, `--dry-run` and a refusal name the folder used.
 - `cli_setup.rs` calls each of the three methods through `steg api call`, and `cli_drift.rs` passes unchanged.
 - Nothing is written on install, first run, server start or app start, proven by a test for server start.

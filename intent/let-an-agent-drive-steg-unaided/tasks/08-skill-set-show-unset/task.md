@@ -23,6 +23,7 @@ If `read-reference-docs-for-the-cli-and-api` is on `main` when this is built, ru
 
 - New `crates/steg/tests/cli_skill.rs` parses every `steg` line in `SKILL.md` with the built command tree, and finds `session set --colour`, all five colours and each instruction listed above.
 - `claude_setup.rs`: the four states; `set` twice leaves identical bytes; a changed skill is left by `set` and `unset`, which fail; a folder holding anything else is refused; a linked folder stays a link; a dry run writes nothing.
+- R16: a `claude_setup.rs` test where `show`, in each of the four states and with the configuration folder missing, creates nothing and changes no file's bytes or modification time.
 - The three methods work through `steg api call`.
 - The pull request records a live run: a fresh Claude Code in a pane, with only the hook and skill, splits a pane, runs a command both ways, reports the result and changes its session's colour.
 - `just check` passes.

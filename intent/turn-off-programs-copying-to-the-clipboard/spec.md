@@ -17,7 +17,11 @@ Its values are `on` and `off`. `steg setting list` and `steg setting show progra
 
 ### R2: `steg setting set` and `steg setting unset` turn copying off and on again
 
-`setting set program-clipboard --value off` turns it off. `--value on`, or `setting unset program-clipboard`, turns it on. Any other value is refused and changes nothing. A program in a pane can use the same commands (C3).
+`setting set program-clipboard --value off` turns it off and `--value on` turns it on.
+`setting unset program-clipboard` returns it to the config file's value, or `on` when the file
+names none; the file is that of `keep-settings-in-a-python-config`, whose R3 and R6 say how it
+applies. Any other value is refused and changes nothing. A program in a pane can use the same
+commands (C3).
 
 ### R3: While the setting is off, nothing a program prints changes the clipboard
 
@@ -46,9 +50,10 @@ A change made elsewhere, such as from the CLI, shows in an open window's palette
 
 With a server that does not know the setting, the row shows no value, and choosing a value shows the server's refusal.
 
-### R8: There is one setting for every session and pane, and it lasts for this run of the server
+### R8: There is one setting for every session and pane, and a chosen value lasts for this run of the server
 
-A server that has just started has it `on` (C1, C2).
+A server that has just started has the config file's value, or `on` when the file names none
+(C1, C2).
 
 ### R9: Selecting with the mouse, Cmd-C and Cmd-V behave the same whether the setting is on or off
 

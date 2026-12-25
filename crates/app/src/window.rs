@@ -1206,6 +1206,7 @@ impl Phase {
         }
         match action {
             PaneAction::Split(_) | PaneAction::Close if attachment.undrawn_pane.is_some() => false,
+            PaneAction::Split(direction) if !split_fits(attachment, pane, direction) => false,
             PaneAction::Split(direction) => {
                 split_pane(attachment, pane, direction);
                 false
@@ -2067,7 +2068,21 @@ fn drawn_layout(attachment: &Attachment) -> steg_sdk::Layout {
         .unwrap_or_else(|| attachment.layout.clone())
 }
 
-/// The smallest a pane may be dragged to, from the size of a cell.
+/// Whether `pane` can be split on `direction`'s side, as it is drawn. One that is not drawn is
+/// left to the server.
+fn split_fits(
+    attachment: &Attachment,
+    pane: steg_sdk::PaneId,
+    direction: steg_sdk::Direction,
+) -> bool {
+    let rects = layout::pane_rectangles(&drawn_layout(attachment), attachment.content.get());
+    let drawn = rects.into_iter().find(|(id, _)| *id == pane);
+    drawn.is_none_or(|(_, rect)| {
+        divider::split_fits(rect.size, direction, smallest_pane(attachment))
+    })
+}
+
+/// The smallest a pane may be made by a drag or a split, from the size of a cell.
 fn smallest_pane(attachment: &Attachment) -> gpui::Size<Pixels> {
     let CellMetrics {
         cell_width,
@@ -6673,15 +6688,7 @@ impl Render for AppWindow {
                                         pane_id,
                                         self.caption_pointer,
                                         &self.tooltip_places,
-                                        |direction| {
-                                            let tab = attachment.declared_tab_size.get();
-                                            size::split_fits(
-                                                &attachment.layout,
-                                                tab,
-                                                pane_id,
-                                                direction,
-                                            )
-                                        },
+                                        |direction| split_fits(attachment, pane_id, direction),
                                         &theme,
                                         |button| {
                                             cx.listener(
@@ -10848,6 +10855,14 @@ mod attachment_tests {
         )
     }
 
+    /// Makes the window as large as the app opens it, so that each of two panes has room for two.
+    fn enlarge(phase: &mut Phase) {
+        attachment_of(phase).content.set(Bounds::new(
+            point(px(0.0), px(0.0)),
+            gpui::size(px(900.0), px(600.0)),
+        ));
+    }
+
     fn side_by_side() -> Layout {
         split(
             Orientation::Horizontal,
@@ -11211,6 +11226,7 @@ mod attachment_tests {
     #[test]
     fn a_refused_split_leaves_its_pane_free_to_close() {
         let (mut phase, mut server) = attached(side_by_side(), 1);
+        enlarge(&mut phase);
         phase.act(PaneAction::Split(Direction::Right), false);
         assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
         server.answer(&mut phase, "pane.split", refused());
@@ -11222,6 +11238,7 @@ mod attachment_tests {
     #[test]
     fn a_window_that_hears_of_no_changes_does_not_wait_for_its_split() {
         let (mut phase, mut server) = attached(side_by_side(), 1);
+        enlarge(&mut phase);
         if let Phase::Attached(attachment) = &mut phase {
             attachment.watching = false;
         }
@@ -11280,6 +11297,7 @@ mod attachment_tests {
     fn a_split_names_the_current_pane_and_the_side_the_new_one_goes() {
         for (direction, word) in [(Direction::Right, "right"), (Direction::Down, "down")] {
             let (mut phase, mut server) = attached(side_by_side(), 2);
+            enlarge(&mut phase);
             assert!(!phase.act(PaneAction::Split(direction), false));
             let mut params = Map::new();
             params.insert("target".to_owned(), json!(pane_target(1, 2)));
@@ -13284,6 +13302,18 @@ mod attachment_tests {
         let gap = gap_at(&mut phase);
         assert!(gap <= 391.0 && gap > 382.0, "{gap}");
         assert_sizes_match_what_is_drawn(&mut phase);
+    }
+
+    /// Each pane is 291px wide, which is 37 columns, so half of one is under 200px. The key
+    /// is refused as the muted button is.
+    #[test]
+    fn a_split_the_drag_would_not_allow_asks_the_server_for_nothing() {
+        let (mut phase, mut server) = two_sized_panes();
+        phase.act(PaneAction::Split(Direction::Right), false);
+        phase.type_key(&key("a"));
+        assert_eq!(server.next(), typed(7, b"a"));
+        phase.act(PaneAction::Split(Direction::Down), false);
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "pane.split"));
     }
 
     #[test]

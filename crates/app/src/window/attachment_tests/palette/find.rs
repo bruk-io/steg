@@ -123,6 +123,7 @@ fn a_shortcut_or_a_click_elsewhere_closes_it_and_does_what_it_does() {
         (
             "split",
             |phase| {
+                enlarge(phase);
                 phase.act(PaneAction::Split(Direction::Right), false);
             },
             "pane.split",

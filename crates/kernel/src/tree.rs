@@ -696,13 +696,13 @@ impl Tree {
         // from what is already there.
         let mut changes = Vec::new();
         for tab in viewed_tabs {
-            if let Some(size) = self
+            if let Some((size, lost)) = self
                 .client(latest)
-                .and_then(|client| client.declared_size(tab))
+                .and_then(|client| Some((client.declared_size(tab)?, client.lost_in(tab))))
             {
                 let current = self.tab_by_id(tab).and_then(Tab::size);
                 if current != Some(size) {
-                    self.set_tab_size(tab, size)
+                    self.set_tab_size(tab, size, lost)
                         .expect("tab just found via this client's own viewing list exists");
                 }
             }
@@ -1407,7 +1407,29 @@ impl Tree {
         tab.focus(pane)
     }
 
-    /// Stores a tab's current size in whole cells (AC #6: unconditional
+    /// Notes what each pane of `tab` loses of its share of `size` to what `client` draws round
+    /// it, from the sizes it has declared for the panes, and returns it. A client that draws
+    /// panes declares theirs before the tab's, so this is when the two agree; between a layout
+    /// changing and the client catching up they do not. What was seen before stands where
+    /// nothing says now.
+    fn note_lost(&mut self, client: ClientId, tab: TabId, size: Size) -> Size {
+        let (Some(tab_ref), Some(client_ref)) = (self.tab_by_id(tab), self.client(client)) else {
+            return Size::new(0, 0);
+        };
+        let before = client_ref.lost_in(tab);
+        let (columns, rows) = tab_ref.lost_by(size, |pane| client_ref.declared_pane_size(pane));
+        let lost = Size::new(
+            columns.unwrap_or(before.columns()),
+            rows.unwrap_or(before.rows()),
+        );
+        if let Some(client) = self.client_mut(client) {
+            client.note_lost(tab, lost);
+        }
+        lost
+    }
+
+    /// Stores a tab's current size in whole cells, and what each of its panes loses of it
+    /// ([`Tab::set_lost`]) (AC #6: unconditional
     /// — no floor check, ever; a shrink "refuses and closes nothing").
     ///
     /// `pub(crate)`, not `pub`: its only caller is now the client-driven
@@ -1419,9 +1441,10 @@ impl Tree {
     ///
     /// Returns [`Error::TabNotFound`] if the tree holds no tab with that
     /// id.
-    pub(crate) fn set_tab_size(&mut self, tab: TabId, size: Size) -> Result<(), Error> {
+    pub(crate) fn set_tab_size(&mut self, tab: TabId, size: Size, lost: Size) -> Result<(), Error> {
         let tab = self.tab_by_id_mut(tab).ok_or(Error::TabNotFound(tab))?;
         tab.set_size(size);
+        tab.set_lost(lost);
         Ok(())
     }
 
@@ -1709,8 +1732,9 @@ impl Tree {
         let client_mut = self.client_mut(client).expect("checked above");
         client_mut.declare_size(tab, size);
         client_mut.record_activity(session, tick);
+        let lost = self.note_lost(client, tab, size);
 
-        self.set_tab_size(tab, size)
+        self.set_tab_size(tab, size, lost)
             .expect("tab existence already checked above");
         Ok(self.size_changed(tab))
     }
@@ -1824,9 +1848,11 @@ impl Tree {
         let declared = {
             let client_mut = self.client_mut(client).expect("checked above");
             client_mut.record_activity(session, tick);
-            client_mut.declared_size(tab)
+            client_mut
+                .declared_size(tab)
+                .map(|size| (size, client_mut.lost_in(tab)))
         };
-        let Some(size) = declared else {
+        let Some((size, lost)) = declared else {
             return Ok(None);
         };
         let current = self.tab_by_id(tab).and_then(Tab::size);
@@ -1834,7 +1860,7 @@ impl Tree {
             return Ok(None);
         }
 
-        self.set_tab_size(tab, size)
+        self.set_tab_size(tab, size, lost)
             .expect("tab existence already checked above");
         Ok(Some(self.size_changed(tab)))
     }
@@ -1913,11 +1939,13 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, CommandEnded, CommandOutputStarted, FocusMove, Focused, RandomIndex, Tree};
+    use super::{
+        Arc, CommandEnded, CommandOutputStarted, FocusMove, Focused, RandomIndex, Session, Tree,
+    };
     use crate::moment::Moment;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use steg_sdk::{Colour, Status};
+    use steg_sdk::{ClientId, Colour, Direction, Layout, PaneId, PaneKind, Size, Status, TabId};
 
     /// A `Moment` this many seconds after an arbitrary origin - plain
     /// data, no clock, used throughout this module's tests.
@@ -3508,7 +3536,7 @@ mod tests {
             .panes()[0]
             .id();
         // 39 columns halves to 19 and 19 — under the 20-column floor.
-        tree.set_tab_size(second_tab, steg_sdk::Size::new(39, 10))
+        tree.set_tab_size(second_tab, steg_sdk::Size::new(39, 10), Size::new(0, 0))
             .unwrap();
 
         // The whole of both tabs, before the refused move — `Tab`
@@ -3604,7 +3632,7 @@ mod tests {
         let session_id = tree.new_session(None).unwrap();
         let tab_id = tree.session(session_id).unwrap().tabs()[0].id();
 
-        tree.set_tab_size(tab_id, steg_sdk::Size::new(5, 1))
+        tree.set_tab_size(tab_id, steg_sdk::Size::new(5, 1), Size::new(0, 0))
             .unwrap();
 
         assert!(tree.session(session_id).is_some());
@@ -4167,6 +4195,107 @@ mod tests {
                 .unwrap()
                 .size(),
             Some(steg_sdk::Size::new(5, 1))
+        );
+    }
+
+    /// A tab whose one pane a client has drawn, `terminal` large in a tab `tab` large.
+    fn drawn(tab: (u16, u16), terminal: (u16, u16)) -> (Tree, ClientId, TabId, PaneId) {
+        let mut tree = Tree::new();
+        let session = tree.new_session(None).unwrap();
+        let shown = &tree.session(session).unwrap().tabs()[0];
+        let (tab_id, pane) = (shown.id(), shown.panes()[0].id());
+        let client = tree.connect_client(steg_sdk::ClientKind::App, None);
+        tree.view_pane(client, pane).unwrap();
+        tree.declare_pane_size(client, pane, Size::new(terminal.0, terminal.1))
+            .unwrap();
+        tree.declare_size(client, tab_id, Size::new(tab.0, tab.1))
+            .unwrap();
+        (tree, client, tab_id, pane)
+    }
+
+    fn layout_of(tree: &Tree, pane: PaneId) -> Layout {
+        let mut tabs = tree.sessions().iter().flat_map(Session::tabs);
+        tabs.find(|tab| tab.pane(pane).is_some())
+            .expect("a tab holds it")
+            .layout()
+            .clone()
+    }
+
+    /// R100 is judged by the terminal, which a caption and padding leave smaller than its share.
+    #[test]
+    fn a_split_is_judged_by_the_terminals_that_are_drawn() {
+        for (rows, fits) in [(11, false), (12, true)] {
+            let (mut tree, .., pane) = drawn((100, rows), (99, rows - 2));
+            let split = tree.split_pane(pane, Direction::Down, PaneKind::Terminal);
+            assert_eq!(
+                split.is_ok(),
+                fits,
+                "{rows} rows, two of them lost by each pane"
+            );
+        }
+        for (columns, fits) in [(41, false), (42, true)] {
+            let (mut tree, .., pane) = drawn((columns, 30), (columns - 1, 28));
+            let split = tree.split_pane(pane, Direction::Right, PaneKind::Terminal);
+            assert_eq!(
+                split.is_ok(),
+                fits,
+                "{columns} columns, one lost by each pane"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resize_stops_where_the_drawn_terminal_is_at_the_floor() {
+        let (mut tree, .., pane) = drawn((100, 30), (99, 28));
+        tree.split_pane(pane, Direction::Down, PaneKind::Terminal)
+            .unwrap();
+        // At once, and again: the client has told of neither change yet.
+        for _ in 0..2 {
+            tree.resize_pane_by(pane, Direction::Down, 100).unwrap();
+            let sizes = layout_of(&tree, pane).leaf_sizes(Size::new(100, 30));
+            assert_eq!((sizes[0].1.rows(), sizes[1].1.rows()), (24, 6));
+        }
+    }
+
+    /// The pane left still has its old size until the client draws it again.
+    #[test]
+    fn a_size_from_before_the_layout_changed_refuses_no_split() {
+        let (mut tree, client, tab, pane) = drawn((100, 30), (99, 28));
+        let below = tree
+            .split_pane(pane, Direction::Down, PaneKind::Terminal)
+            .unwrap();
+        for pane in [pane, below] {
+            tree.declare_pane_size(client, pane, Size::new(99, 13))
+                .unwrap();
+        }
+        tree.close_pane(below).unwrap();
+        tree.split_pane(pane, Direction::Down, PaneKind::Terminal)
+            .unwrap();
+        // Nor does one that is larger than the pane's share.
+        assert!(tree.declare_size(client, tab, Size::new(100, 20)).is_ok());
+        assert!(
+            tree.split_pane(pane, Direction::Right, PaneKind::Terminal)
+                .is_ok()
+        );
+    }
+
+    /// An ended pane is told no new size, so the one it has says nothing of the rest.
+    #[test]
+    fn an_ended_panes_old_size_refuses_no_split() {
+        let (mut tree, client, tab, pane) = drawn((50, 10), (49, 8));
+        tree.start_program(
+            pane,
+            steg_sdk::Program::Command {
+                argv: vec!["true".to_owned()],
+                cwd: "/tmp".to_owned(),
+            },
+        )
+        .unwrap();
+        tree.record_exit(pane, 0, moment(0)).unwrap();
+        tree.declare_size(client, tab, Size::new(200, 60)).unwrap();
+        assert!(
+            tree.split_pane(pane, Direction::Down, PaneKind::Terminal)
+                .is_ok()
         );
     }
 

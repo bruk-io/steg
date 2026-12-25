@@ -159,6 +159,20 @@ kind: plan
 - crates/app/scenarios/palette-actions-listed.toml
 - docs/spec/doc-8 - Spec-server-and-sessions.md
 - docs/spec/doc-10 - Spec-app.md
+- crates/sdk/src/wire/handshake.rs
+- crates/sdk/src/wire/connection.rs
+- crates/sdk/src/local_socket.rs
+- crates/sdk/tests/connection.rs
+- crates/server/src/connection.rs
+- crates/server/src/runtime/lifecycle.rs
+- crates/server/tests/handshake.rs
+- crates/app/src/last_session.rs (new)
+- crates/app/src/window/attachment_tests/palette.rs
+- crates/app/src/window/attachment_tests/palette/ended.rs
+- crates/app/src/window/attachment_tests/palette/stopped.rs (new)
+- crates/app/scenarios/server-stopped.toml (new)
+- crates/app/scenarios/server-stopped-dark.toml (new)
+- docs/spec/doc-14 - Spec-wire-protocol.md
 
 Read, not changed:
 - crates/sdk/src/layout.rs (`Layout`, `Direction`, `Ratio`, `Orientation`, already built)
@@ -864,9 +878,83 @@ The new action adds a row to every list of actions, so the counts in the scenari
 
 `just check`, then the owner's app is rebuilt. Their server need not be restarted.
 
+### Step 45: The app opens the session last used
+- delivers: R23
+
+Needs nothing that is not on `main`. Step 19's test stays: it is the case with nothing remembered.
+
+**Which server it was.** Identifiers start again from the same number in every server (`crates/kernel/src/ids.rs`), so a session's identifier alone says nothing after a restart. `ServerHello` gains `started`, the moment the server started in milliseconds since 1970. The runtime reads the clock once, as it is made, and `connection.rs` puts it in every reply to a hello. It is optional when read, and an unknown key is ignored (decision-2, section 7), so old and new work together both ways. doc-14's "Clients" names it, in the same pull request.
+
+**What is remembered** is one record, the server's `started` and the session's identifier, in `~/Library/Application Support/steg/last-session.json`. `last_session.rs` reads and writes it, and decides from a record, a `started` and the list of sessions which one to open, if any:
+
+- It is written when the window first shows a session and each time it shows another, not at quitting, so a crash loses nothing. It is written whole to a second file and then renamed.
+- A record that cannot be read counts as none. One that cannot be written is let go: the window never waits for it or says so.
+- A server that sends no `started` is never remembered and never matched, so with an old server the app opens `steg-app`, as today.
+
+`AppWindow::new` is given the file's path, or none. The capture tool and the tests give none, or a folder of their own: neither may read or change the person's.
+
+**Opening.** In `startup.rs`, `attach_over` keeps the hello it now only checks. When the remembered session is in `session.list` it is taken, and `find_or_make_session` is not called, so nothing is made. The rest is as now: that session's current tab, and its current pane. If it ends between the list and its `tab.list` (`NoSuchTarget`), `steg-app` is opened instead of the window failing.
+
+Proof:
+
+- **Unit** (`last_session.rs`): the same server and a listed session; one no longer listed; another `started` with the same identifier; no `started`; no file, and one that is not JSON.
+- **sdk and server:** a hello read with and without `started`; two connections to one server given the same value, and a second server another.
+- **Against one real server** (`startup.rs`, beside `reopening_the_app_finds_the_same_session_tab_and_pane`): with another session shown last, and a second tab current in it, a second run opens that session, tab and pane and makes no session. With nothing remembered, with one that has ended while others are open, and after the server was stopped and another started that gives the same identifier, it opens `steg-app`. The last fails when `started` is not compared, and the pull request shows that.
+- **Window:** a switch writes the new session; a re-read that changes nothing writes nothing.
+
+It draws nothing new, so it has no stills. `just check`, then the owner's app is rebuilt. Their server has to be restarted once before a session is remembered, which ends what runs in it.
+
+### Step 46: The headless capture tool can stop its own server
+
+Groundwork for Step 47, whose stills need a window that has lost its server. Needs nothing that is not on `main`.
+
+Today a scenario cannot: the tool's own connection ends with the server, and the next read of it panics (`fail_fast_if_server_gone`, `sampler.rs`; `wait.rs`).
+
+- `scenario.rs` gains the step `stop_server = true`. Only `wait_ms` may follow it, and `Scenario::load` refuses anything else by the step's number: every other step asks the server something.
+- `sampler.rs` sends `server.stop` with `force` on the tool's own connection, takes its end as the answer, and then waits, within a bound, until the window says it has lost its server.
+- `AppWindow` gains the read-only question that wait asks, beside `shown_sessions`. It is true of today's "disconnected" and of Step 47's window.
+
+It stops only the server at this run's `STEG_SERVER`, which the recipe started. The recipe's clean-up already allows for a server that is gone.
+
+Proof: tests in `scenario.rs` of the step read, and of a `key` after it refused. A scenario with it, not kept, is run twice, and its stills are the same byte for byte.
+
+### Step 47: "Start again" when the server stops
+- delivers: R62
+
+Needs Step 45, whose rule it opens a session by, and Step 46 for its stills.
+
+**The state.** `Phase` (`window.rs`) gains one for a server that was there and stopped. It holds the reason the last start failed, if one did, and, while a start is under way, what has been typed since. `ClientEvent::Disconnected` always leads to it from an attached window, and the attachment is ended and dropped with everything in it: panes, palette, find field, question, hold. So `should_replace_phase_on_disconnect` and `Attachment::session_ended`, which kept an ended program's output on screen, go, with the tests that asked for that. `Phase::Disconnected` stays for an app that cannot reach a server as it opens (C-server-stopped).
+
+**Starting.**
+
+- `AppWindow` keeps the program it was made with, and `new`'s start of the startup thread becomes a function that both use. Each start has its own thread, `ShutdownSlot` and task, so closing the window during one is as safe as during the first.
+- A click, or Cmd-N that is not a repeat, starts one. While it is under way the button cannot be used and another press does nothing. The window's words stay.
+- `apply_startup_result` then attaches as at the opening, and sends what was typed to the current pane, in order and before anything typed later. A failure returns to the same state with the reason and drops what was typed.
+- **A server still on its way out** can accept a connection and close it with no hello. The sdk's `connect_handshaken` retries that once, but `startup.rs` uses `connect`. It gets the same one retry, or a quick click would fail for no reason a person could see.
+
+**Typing.** Each input path (`on_key_down`, `paste`, `replace_text_in_range`) asks the state. Before a start, everything but Cmd-N and Cmd-Q goes nowhere, Return included. During one, typing is held as a `Hold`'s is. What an input method was composing when the server stopped is dropped; what it is composing as the new session appears goes on.
+
+**Drawing.**
+
+- `empty.rs` draws it with the sizes it already has for the other two stories, on the violet ground of a window with no session open (R59). The text is R62's, or the reason in place of the second sentence. "⌘P to go to anything" is left out: the card does not draw it here, and there is nothing to go to.
+- `button.rs` in steg-ui takes no icon as well as one. Without, it has 12px on both sides (`project/States.dc.html`, card 01, "the server stopped": `padding: 8px 12px`). The gallery gains it.
+- `tabs.rs` draws the strip with the "+" alone, muted, with no click and no tooltip: no name, chip, tab or palette button. The strip still moves the window.
+
+Proof, in `attachment_tests/palette/stopped.rs` unless it says otherwise:
+
+- **What replaces what:** the state after a stop with a live pane, with every program ended, with no session open, and with the palette, the find field and a question open.
+- **Nothing by itself:** after a stop no start is made by waiting, by typing, by Return, by a paste or by a click on the "+".
+- **One start** for a click, for Cmd-N, for Cmd-N held, and for a click and Cmd-N together.
+- **Typing:** what was typed before the press never arrives; what is typed after it arrives in order, a paste and an input method's text included, and before a key typed once the pane is drawn.
+- **A start that fails**, then one that works, with the reason shown between them; the window closed during a start.
+- **Against a real server** (`startup.rs`, with Step 45's helpers): stopped under an attached app, then started again, it opens a new `steg-app`; found already up again, no second server is made; a listener that closes the first connection with no hello is tried once more.
+- **steg-ui:** the gallery's picture of the button with no icon.
+
+Stills of `server-stopped.toml` and `server-stopped-dark.toml`, compared with the card. `just check`, then the owner's app is rebuilt. They are told to try `steg server stop --force` with the window open, which ends everything running in that server.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41, 42 and 44 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42, 47 needs 45 and 46. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41, 42, 44, 45 and 46 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -902,6 +990,10 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **Step 43 changes every still.** Only the scenarios it names are run again.
 - **Step 43's look is for the owner to judge (C-colour):** muted text near the top left, and bands. It can be undone alone.
 - **Step 44: what macOS draws itself keeps the system's look** in a pinned window (C-theme). The capture tool cannot show it.
+- **Step 45 writes the app's first file.** It holds two numbers and no name, label or folder. A test or a scenario that wrote the person's own would change what their app opens: hence the path that is given, never looked up in `AppWindow`.
+- **Step 45 needs a new server.** With one left running from before, the app opens `steg-app` until it is restarted.
+- **Step 47 is the riskiest of these three:** an input path that does not ask types into a new shell what was meant for a program that is gone, or loses what was meant for the new one. Each path has a test on both sides of the press.
+- **C-server-stopped** keeps three things out, among them a connection that breaks while the server goes on, which gets the same words.
 
 ## Proof
 
@@ -928,7 +1020,7 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R20**: Step 11's capture-scenario for splitting and closing, and Step 14's for a new tab.
 - **R21**: Step 17's `ratio_from_drag` unit test and its capture-scenario drag.
 - **R22**: Step 15's capture-scenario (finished and failed) and its status-to-indicator unit test.
-- **R23**: Step 19's window-less functional test, with its own negative control.
+- **R23**: Step 19's window-less functional test, with its own negative control, and Step 45's tests in `last_session.rs` and against a real server.
 - **R24**: Step 21's status-event tests in `crates/server/tests/zsh.rs`, Ctrl-Z included, and the `typed-command-status` stills.
 - **R25**: Step 21's comparison, login-shell and failed-write tests in the same file, its unit tests, and the still showing the prompt, the alias and the status together.
 - **R26**: Step 23's kernel and app tests, its negative control, and the light and dark stills.
@@ -967,3 +1059,4 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R59**: Step 43's tests of the values, of contrast and of a fill painted once, and the stills of `session-wash.toml` and `session-wash-dark.toml`.
 - **R60**: Step 44's unit tests of light or dark, its window tests of the event, the opening and macOS changing, and the stills of `theme-by-server-call.toml`.
 - **R61**: Step 44's tests in `palette.rs` and `attachment_tests/palette/theme.rs`, and the stills of `theme.toml` and `theme-dark.toml`.
+- **R62**: Step 47's tests in `attachment_tests/palette/stopped.rs` and `startup.rs`, and the stills of `server-stopped.toml` and `server-stopped-dark.toml`.

@@ -21,6 +21,7 @@ The order of input is not changed: Ctrl-C does not overtake unread input. Typing
 ## Done when
 
 - Tests in `pane.rs` with a writer that never reads, filled past the limit, answer not taken; with no current run, `ProgramNotRunning` (R17).
+- A test through `send_and_dispatch` or the socket, with a program that never reads and its input filled past the limit, gets `InputNotTaken` with a message saying the input was not taken, never ok; a program that has gone gives `ProgramNotRunning`. A test shows `InputNotTaken` maps to CLI exit status 1 (R17).
 - Unit tests in `program_input.rs` cover what `write` returns.
 - A test in `pane.rs` or `runtime/input.rs` with a held worker (`crates/server/tests/support/held_pane.rs`) and a short limit sees the "may still arrive" message (R18).
 - The state lock is not held while `send_and_dispatch` waits.

@@ -501,15 +501,16 @@ Checked by: unit tests of Cmd-comma, the row and its value, the three choices, t
 
 ### R62: When the server stops, the window says so and offers to start it again
 
-Decided by Bruk, 2026-12-24. Until now the window says "disconnected: the server closed the connection" and the only way on is to quit. The design artifact is silent on a server that stops, so this takes the look of its empty window (`project/App.dc.html`, `{{empty.on}}`; `project/States.dc.html`, card 01) and adds no value of its own.
+Decided by Bruk, 2026-12-24. Until now the window says "disconnected: the server closed the connection" and the only way on is to quit. The design draws it as a third story of its empty window, "the server stopped" (`project/States.dc.html`, card 01, artifact version 1798168242-fe7a), and this takes its look and its words from there.
 
-- **In place of whatever the window showed**, an ended program's output and the empty window (R33) included: "The server has stopped", then "The sessions and programs it held have ended.", then a button, "Start again", with the key cap Cmd-N. It is the empty window's button without its "+", with the 12px that button has on its right on both sides. The bar shows no session and no "+", and an open palette, find field or question closes.
+- **In place of whatever the window showed**, an ended program's output and the empty window (R33) included: "The steg server has stopped", then "Every session, and every program running in one, ended with it.", then a button, "Start again", with no icon and no key cap. The bar lists no session and keeps its "+", muted: none can be made until the server runs again, so clicking it does nothing. An open palette, find field or question closes.
 - **"Start again"**, by a click or Cmd-N, starts a server as opening the app does (doc-8 R3, R99), or finds one that is already up, and opens a session by R23's rule. In a new server that is `steg-app`. Holding Cmd-N starts one.
+- **Cmd-N is a departure**: the card draws no shortcut, and the button shows none. It is kept because the button would otherwise need the mouse, and doc-10 R28 has every action bindable to a key. It is the empty window's own key (R33), and "New session" cannot act here.
 - **The window never starts a server by itself**: `steg server stop` stays stopped until the person asks.
 - **If it cannot be started**, the window stays as it is, with the reason in place of the second sentence, and the button can be used again.
 - **Typing:** what is typed as the server stops, or while the button waits, goes nowhere. What is typed after "Start again" is held for the new session, as in R32.
 
-Checked by: tests against a real server that is stopped under the window: the words, the button, a new session after a click and after Cmd-N, no server started without either, nothing typed before that reaching the new pane, and what is typed after it reaching it in order; a test of a start that fails, then one that works; stills in light and in dark.
+Checked by: tests against a real server that is stopped under the window: the words, the button, a "+" that does nothing, a new session after a click and after Cmd-N, no server started without either, nothing typed before that reaching the new pane, and what is typed after it reaching it in order; a test of a start that fails, then one that works; stills in light and in dark.
 
 ## Design
 
@@ -836,7 +837,7 @@ Found while writing R27, and unchanged by it. The app draws default text, the ba
 ### C-server-stopped: What R62 leaves out
 - owner: Bruk
 
-- **The words are proposed**, as is Cmd-N for the button: the design has neither. Return is not used, so that a line being typed as the server stops cannot start one.
+- **Return does not press the button**, so that a line being typed as the server stops cannot start one.
 - **A connection that breaks while the server goes on** looks the same to the window, and gets the same words, which are then wrong about the programs. "Start again" goes back to the running server and the same session.
 - **An app that cannot reach a server as it opens** still shows "disconnected" and the reason. Only a server that was there and stopped is covered.
 

@@ -159,7 +159,11 @@ Checked by: a capture-scenario running a command that exits non-zero, with a sti
 
 ### R23: A session is still there after quitting and reopening the app, proven end to end
 
-Today's mechanism already works piecemeal and needs no new code for this requirement alone: `find_or_make_session` (`crates/app/src/startup.rs:386-415`) already finds or makes one labelled session (`SESSION_LABEL`, `startup.rs:59`) and reattaches to it, and a terminal's screen is already re-read whole on reattach. What does not exist is a test that proves the whole path end to end - this is the old board's TASK-1.65, carried into this intent's own outcome. Checked by a functional test with no window (`crates/app/CLAUDE.md`'s own rule: "what can be decided without a window is a plain function tested without one"): against one real server, run the app's own startup resolution twice in sequence - simulating a quit and a reopen - and assert the second run finds the same session, tab and pane the first run did, rather than minting a fresh one.
+**The app opens the session last used** (decided by Bruk, 2026-12-24): the one an app window showed last, whether the window was closed or the app quit. The app remembers it, since which session a window shows is the app's (doc-15 R87), and shows that session's current tab and pane. When there is none to go back to - a first run, a session that has ended, or a server started since - it finds or makes the session labelled `steg-app`, as before. A session of an earlier server never counts, even if one in the new server has the same identifier.
+
+Checked by: tests with no window, against one real server: with another session shown last, a second run opens that one and makes none; with nothing remembered, with one that has ended, and with an identifier remembered from an earlier server, it opens `steg-app`.
+
+As first written, and still true of `steg-app`: today's mechanism already works piecemeal and needs no new code for this requirement alone: `find_or_make_session` (`crates/app/src/startup.rs:386-415`) already finds or makes one labelled session (`SESSION_LABEL`, `startup.rs:59`) and reattaches to it, and a terminal's screen is already re-read whole on reattach. What does not exist is a test that proves the whole path end to end - this is the old board's TASK-1.65, carried into this intent's own outcome. Checked by a functional test with no window (`crates/app/CLAUDE.md`'s own rule: "what can be decided without a window is a plain function tested without one"): against one real server, run the app's own startup resolution twice in sequence - simulating a quit and a reopen - and assert the second run finds the same session, tab and pane the first run did, rather than minting a fresh one.
 
 ### R24: In a stock zsh with nothing set up by the person, a command they type shows as running, then finished or failed
 
@@ -225,12 +229,12 @@ Checked by: capture-scenarios for the key and the click, each with a `session.li
 
 It does not jump to another session (`project/States.dc.html`, "Empty window"). In place of the panes:
 
-- others remain: "<name> has ended", "Its last tab was closed. Nothing else is open in this window.", and their chips to click;
+- others remain: "<name> has ended", and their chips to click. Under it, when closing its last tab ended it: "Its last tab was closed. Nothing else is open in this window." When the session was ended as a whole, by "Session: End" or `session close`, or the window cannot tell: "Nothing else is open in this window. Pick a session in the bar, or start a new one." (`project/App.dc.html`, `empty.text`);
 - none remain: "No sessions yet", "A session is a group of tabs that keeps running when you close this window."
 
 Both have a "New session" button showing Cmd-N. Typing goes nowhere: with no session open there is no pane to take it. Only Cmd-N, R30's keys and the palette's (R34, R36) act, next going to the first session and previous to the last. The design's "Cmd-P to go to anything" arrives with the palette (R34). Today the last pane stays, with "the pane was closed" under it.
 
-Checked by: a test that a key typed here is sent to no pane; stills of both, and one showing a new session made from there.
+Checked by: a unit test of the words for each way a session ends; a test that a key typed here is sent to no pane; stills of both, and one showing a new session made from there.
 
 ### R34: Cmd-P, or a button in the bar, opens a list of every pane on the server, and choosing one goes there
 
@@ -495,6 +499,18 @@ Return or a click sets `appearance` on the server. The window changes when the s
 
 Checked by: unit tests of Cmd-comma, the row and its value, the three choices, the match and the words; window tests of a choice by key and by click, of a refusal, of a server that answers but sends no event, of a change from the command line during the step, and that no key reaches a pane; a capture-scenario that chooses Light in a dark window, with a `setting.show` readback; stills of the row and the step, in light and in dark.
 
+### R62: When the server stops, the window says so and offers to start it again
+
+Decided by Bruk, 2026-12-24. Until now the window says "disconnected: the server closed the connection" and the only way on is to quit. The design artifact is silent on a server that stops, so this takes the look of its empty window (`project/App.dc.html`, `{{empty.on}}`; `project/States.dc.html`, card 01) and adds no value of its own.
+
+- **In place of whatever the window showed**, an ended program's output and the empty window (R33) included: "The server has stopped", then "The sessions and programs it held have ended.", then a button, "Start again", with the key cap Cmd-N. It is the empty window's button without its "+", with the 12px that button has on its right on both sides. The bar shows no session and no "+", and an open palette, find field or question closes.
+- **"Start again"**, by a click or Cmd-N, starts a server as opening the app does (doc-8 R3, R99), or finds one that is already up, and opens a session by R23's rule. In a new server that is `steg-app`. Holding Cmd-N starts one.
+- **The window never starts a server by itself**: `steg server stop` stays stopped until the person asks.
+- **If it cannot be started**, the window stays as it is, with the reason in place of the second sentence, and the button can be used again.
+- **Typing:** what is typed as the server stops, or while the button waits, goes nowhere. What is typed after "Start again" is held for the new session, as in R32.
+
+Checked by: tests against a real server that is stopped under the window: the words, the button, a new session after a click and after Cmd-N, no server started without either, nothing typed before that reaching the new pane, and what is typed after it reaching it in order; a test of a start that fails, then one that works; stills in light and in dark.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -665,7 +681,7 @@ Checked directly, one field at a time, rather than assumed: today's single `Atta
 
 ### Endings
 
-Checked against the intents that already built the pieces, rather than designed fresh: a pane whose own program ends is R4's own case, above - nothing new. The viewed tab closing while others remain in the session is R114's own cascade (the tab taking its place becomes current) reflected by R10's `tab.closed` handling, exactly like any other tree change. The session's own last tab closing, which R94 says ends the session itself, is R33's own case. The server going away is already handled at the whole-window level, unaffected by any of this: `Phase::Disconnected` (`window.rs:374`, "the server closed the connection") already covers the one connection this window keeps, whether it carries one pane's stream or several (R4) - there is no per-pane notion of "the server is gone," only "the connection is."
+Checked against the intents that already built the pieces, rather than designed fresh: a pane whose own program ends is R4's own case, above - nothing new. The viewed tab closing while others remain in the session is R114's own cascade (the tab taking its place becomes current) reflected by R10's `tab.closed` handling, exactly like any other tree change. The session's own last tab closing, which R94 says ends the session itself, is R33's own case. The server going away is already handled at the whole-window level, unaffected by any of this: `Phase::Disconnected` (`window.rs:374`, "the server closed the connection"; its look and its button are R62's) already covers the one connection this window keeps, whether it carries one pane's stream or several (R4) - there is no per-pane notion of "the server is gone," only "the connection is."
 
 ### Files
 
@@ -812,10 +828,17 @@ Found while writing R27, and unchanged by it. The app draws default text, the ba
 ### C-sessions: What the session switcher leaves out
 - owner: Bruk
 
-- **Opening the app** still finds or makes the session labelled `steg-app` (R23), whichever session was open last. The design says a window never opens a session you did not ask for, so a first run would be empty. Proposed: keep it, since an empty first window is a step more for everyone.
-- **A session moved from the command line** shows its new place at the window's next re-read, not at once: the server sends no event for it. A new name shows at once (R57).
+- **Opening the app** opens the session last used, and `steg-app` when there is none (R23, decided by Bruk on 2026-12-24). The design says a window never opens a session you did not ask for, so a first run would be empty (`project/States.dc.html`, card 01, "Rules"). `steg-app` is kept for it, since an empty first window is a step more for everyone. It is also what opens when the last one has ended while others are open.
+- **A session moved from the command line** shows its new place at the window's next re-read, not at once, until the server sends an event for a move. A new name shows at once (R57).
 - **More chips than fit** even at two letters are not drawn, and the "+" stays. doc-10 already parks many chips as not designed. The palette reaches the rest (R34).
 - **Ending a whole session** has no button: the design draws no close on a chip (doc-10's own open question). It is an action in the palette (R38).
+
+### C-server-stopped: What R62 leaves out
+- owner: Bruk
+
+- **The words are proposed**, as is Cmd-N for the button: the design has neither. Return is not used, so that a line being typed as the server stops cannot start one.
+- **A connection that breaks while the server goes on** looks the same to the window, and gets the same words, which are then wrong about the programs. "Start again" goes back to the running server and the same session.
+- **An app that cannot reach a server as it opens** still shows "disconnected" and the reason. Only a server that was there and stopped is covered.
 
 ### C-palette: What the palette leaves out
 - owner: Bruk

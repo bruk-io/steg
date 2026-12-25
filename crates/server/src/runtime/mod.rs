@@ -363,7 +363,6 @@ impl Runtime {
                 // which it can split-borrow normally.
                 let state: &mut State = &mut guard;
                 let now = Moment::new(Instant::now().duration_since(state.clock_origin));
-                let session = events::session_to_be_changed(state, context, resolved);
                 let status = events::status_to_be_unset(state, context, resolved, now);
                 let before = Arrangement::of(&state.tree);
                 let response = dispatch::dispatch(
@@ -382,9 +381,6 @@ impl Runtime {
                         arrangement::emit_changes(state, &before);
                     }
                     emit_setting_changed_event(state, resolved);
-                    if let Some(before) = session {
-                        events::emit_session_changed_event(state, &before);
-                    }
                     if let Some((pane, before)) = status {
                         events::emit_status_unless(state, pane, before, now);
                     }

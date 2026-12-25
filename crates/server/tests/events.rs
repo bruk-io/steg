@@ -1317,6 +1317,7 @@ fn session_changed_reaches_every_watching_client_and_only_when_something_changed
         id: first.parse().expect("an identifier"),
         label: label.map(str::to_owned),
         colour,
+        position: Some(1),
     };
     let steps = [
         ("session.set", ("label", json!("work")), true),
@@ -1363,6 +1364,107 @@ fn session_changed_reaches_every_watching_client_and_only_when_something_changed
         "{other:?}"
     );
     assert_eq!(read_event(&mut all.0, &mut all.1), last);
+    stop_server(&stop, handle);
+}
+
+/// A move tells of each session whose place it changed, and of no other. Closing one tells only
+/// that it closed.
+#[test]
+fn moving_a_session_tells_the_new_place_of_each_that_shifted() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let mut client = connect_and_handshake(&socket_path);
+    let [first, second, third] = [(), (), ()].map(|()| {
+        ok_id(call(
+            &mut client.0,
+            &mut client.1,
+            "session.new",
+            Map::new(),
+        ))
+    });
+    let mut all = connect_and_handshake(&socket_path);
+    subscribe(&mut all.0, &mut all.1, None, Some("session.changed"), true);
+    let mut places = |count: usize| -> Vec<(String, Option<usize>)> {
+        let place = |event| {
+            let TreeEvent::SessionChanged { id, position, .. } = event else {
+                panic!("expected session.changed, got {event:?}");
+            };
+            (id.to_string(), position)
+        };
+        (0..count)
+            .map(|_| place(read_event(&mut all.0, &mut all.1)))
+            .collect()
+    };
+
+    change(&mut client, "session.move", &second, ("position", json!(1)));
+    let swapped = [(second.clone(), Some(1)), (first.clone(), Some(2))];
+    assert_eq!(places(2), swapped);
+
+    change(&mut client, "session.move", &second, ("position", json!(1)));
+    change(
+        &mut client,
+        "session.close",
+        &second,
+        ("force", json!(true)),
+    );
+    change(&mut client, "session.set", &third, ("label", json!("last")));
+    assert_eq!(
+        places(1),
+        [(third, Some(2))],
+        "neither of those told of any"
+    );
+    stop_server(&stop, handle);
+}
+
+/// What is told of a pane's label, and the name it then goes by, whether set or cleared.
+#[test]
+fn pane_changed_tells_the_label_and_the_name_only_when_the_label_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, pane) = Watched::start(&socket_path);
+    let generated = text(&on.ask("pane.show", &json!({ "target": at(&pane) }))["name"]);
+    let session = on.session.clone();
+    let mut watcher = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut watcher.0,
+        &mut watcher.1,
+        Some(&session),
+        Some("pane.changed"),
+        false,
+    );
+    for (method, label) in [
+        ("pane.set", json!("build")),
+        ("pane.set", json!("build")),
+        ("pane.unset", json!(true)),
+        ("pane.unset", json!(true)),
+        ("pane.set", json!("last")),
+    ] {
+        on.ask(method, &json!({ "target": at(&pane), "label": label }));
+    }
+    let told = |label: Option<&str>, name: &str| TreeEvent::PaneChanged {
+        id: pane.parse().expect("an identifier"),
+        label: label.map(str::to_owned),
+        name: name.to_owned(),
+    };
+    for expected in [
+        told(Some("build"), "build"),
+        told(None, &generated),
+        told(Some("last"), "last"),
+    ] {
+        assert_eq!(read_event(&mut watcher.0, &mut watcher.1), expected);
+    }
+    stop_server(&stop, handle);
+}
+
+#[test]
+fn a_tabs_title_is_its_current_panes() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let shell = on.ask("pane.show", &json!({ "target": at(&first) }))["title"].clone();
+    assert!(shell.is_string(), "{shell:?}");
+    assert_eq!(on.tab("1")["title"], shell);
+
+    let split = json!({ "target": at(&first), "direction": "right", "program": ["sleep", "60"] });
+    on.ask("pane.split", &split);
+    assert_eq!(on.tab("1")["title"], json!("sleep 60"));
     stop_server(&stop, handle);
 }
 
@@ -1471,11 +1573,11 @@ fn in_short(event: &TreeEvent) -> Option<String> {
         TreeEvent::SessionCreated { .. }
         | TreeEvent::SessionClosed { .. }
         | TreeEvent::SessionChanged { .. }
-        | TreeEvent::SessionFocused { .. }
         | TreeEvent::TabCreated { .. }
         | TreeEvent::TabClosed { .. }
         | TreeEvent::PaneCreated { .. }
         | TreeEvent::PaneClosed { .. }
+        | TreeEvent::PaneChanged { .. }
         | TreeEvent::PaneBell { .. }
         | TreeEvent::PaneExited { .. }
         | TreeEvent::SettingChanged { .. } => name,

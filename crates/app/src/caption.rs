@@ -236,6 +236,10 @@ pub(crate) fn apply(
         TreeEvent::PaneTitleChanged { pane, title } => change(pane, &|record| {
             record.title = Some(title.clone());
         }),
+        TreeEvent::PaneChanged { id, label, name } => change(id, &|record| {
+            record.label.clone_from(label);
+            record.name.clone_from(name);
+        }),
         TreeEvent::PaneCwdChanged { pane, cwd } => change(pane, &|record| {
             record.cwd.clone_from(cwd);
         }),
@@ -259,7 +263,6 @@ pub(crate) fn apply(
         TreeEvent::SessionCreated { .. }
         | TreeEvent::SessionClosed { .. }
         | TreeEvent::SessionChanged { .. }
-        | TreeEvent::SessionFocused { .. }
         | TreeEvent::TabCreated { .. }
         | TreeEvent::TabClosed { .. }
         | TreeEvent::TabFocused { .. }
@@ -417,6 +420,14 @@ pub(crate) mod tests {
                 },
                 Some(pane),
             ),
+            (
+                TreeEvent::PaneChanged {
+                    id: pane,
+                    label: Some("build".to_owned()),
+                    name: "build".to_owned(),
+                },
+                Some(pane),
+            ),
             (TreeEvent::PaneBell { pane }, None),
         ];
         for (event, change) in events {
@@ -426,6 +437,8 @@ pub(crate) mod tests {
         assert_eq!(changed.title.as_deref(), Some("vim"));
         assert_eq!(changed.cwd, "/tmp");
         assert_eq!(changed.status, Some(Status::Running));
+        assert_eq!(changed.label.as_deref(), Some("build"));
+        assert_eq!(changed.name, "build");
         assert_eq!(records[&PaneId::from_raw(2)], record(2, "shell"));
     }
 

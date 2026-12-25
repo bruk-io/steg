@@ -9,9 +9,9 @@ Where this says "not confirmed", the intent or the design left a choice open, th
 
 ## Requirements
 
-### R1: The server has a setting `bar-position`, `top` or `side`, which is `top` until changed
+### R1: The server has a setting `bar-position`, `top` or `side`, which is `top` unless a person says otherwise
 
-`steg setting list`, `show`, `set` and `unset` read and change it, as they do any setting. Any other value is refused and changes nothing. `unset` puts it back to `top`. It lasts for the run of the server (decision-9, clause 4).
+`steg setting list`, `show`, `set` and `unset` read and change it, as they do any setting. Any other value is refused and changes nothing. `unset` returns it to the config file's value, or `top` when the file names none (`keep-settings-in-a-python-config.R6`, pull request #439). It lasts for the run of the server (decision-9, clause 4).
 
 The default departs from the design, whose window gives `side`. Not confirmed (C2).
 
@@ -37,9 +37,11 @@ Checked by: window tests of a click in each position, seeing the setting changed
 
 ### R5: The palette moves the bar
 
-The list of actions has "Bar: Move to the side", or "Bar: Move to the top" when it is at the side. It also has "Settings: Bar position", with `top` or `side` at the far end of its row, and Cmd-comma lists it with the other settings. Running either one moves the bar to the other position and closes the palette, as the design's `App` page does. Neither has a key of its own.
+The list of actions has "Bar: Move to the side", or "Bar: Move to the top" when it is at the side. Running it moves the bar to the other position and closes the palette. It also has "Settings: Bar position…", with `top` or `side` at the far end of its row, and Cmd-comma lists it with the other settings. Return on that row opens a follow-up step, as "Settings: Theme…" does, with "Top" and "Side" and "current" on the one in force; choosing one sets it and closes the palette. Neither has a key of its own. The button (R4) and "Bar: Move to …" are the one-press ways.
 
-Checked by: tests of each row in both positions, and that running it sends the other value.
+The settings row, its mark and its step are as `keep-settings-in-a-python-config` (pull request #439) has them for every setting. This follows the design's `States` page, where Return opens a step, and departs from its `App` page, where Return on this row moves the bar at once (C5).
+
+Checked by: tests of each row in both positions, that the action sends the other value, and that the step sends the chosen one.
 
 ### R6: With a server that has no `bar-position`, the window keeps the top bar and offers no way to move it
 
@@ -69,7 +71,7 @@ Checked by: window tests of each click.
 
 ### R10: Everything that can be done with sessions and tabs from the top bar can be done with the side bar showing
 
-That is: show a session and a tab, make a session and a tab, close a tab (asking first when something runs in it), open the palette, and every key and palette action for sessions and tabs, unchanged. The + for a new tab is on the open session's row only.
+That is: show a session and a tab, make a session and a tab, rename them (R20), close a tab (asking first when something runs in it), open the palette, and every key and palette action for sessions and tabs, unchanged. The + for a new tab is on the open session's row only.
 
 Checked by: the window tests of the top bar's clicks and keys, repeated with the side bar.
 
@@ -102,7 +104,7 @@ Checked by: unit tests of where the lights and the first control are in each pos
 
 ### R15: Empty side bar moves the window
 
-Empty side bar is all of it but its rows and buttons, the lights' strip included. Dragging it or double-clicking it does what `a-window-to-work-in.R46` gives empty top bar, and the same rules hold for a press that starts on a row or a button, for keyboard focus and for the palette's scrim.
+Empty side bar is all of it but its rows and buttons, the lights' strip included. Dragging it or double-clicking it does what `rename-tabs-and-sessions-in-the-window.R2` (pull request #430, which replaces `a-window-to-work-in.R46`) gives empty top bar, and the same rules hold for a press that starts on a row or a button, for keyboard focus and for the palette's scrim. The one difference is the names: in the side bar a name is part of its row, so dragging it does not move the window, and a double click on it renames (R20).
 
 Checked by: tests with the window's move replaced by a record of being asked, of a drag and a double click on empty side bar and on each kind of control.
 
@@ -133,6 +135,12 @@ No program is ended, restarted or typed to. The session, tab and pane shown, the
 
 Checked by: a test with a running program in each of two panes that moves the bar both ways and checks the processes, the focus, the layout and the declared sizes.
 
+### R20: Tabs and the open session are renamed in the side bar as in the top bar
+
+A double click on a tab's name or on the open session's name in the side bar, and "Tab: Rename" and "Session: Rename" from the palette, open the field of `rename-tabs-and-sessions-in-the-window.R3` to `R10` (pull request #430) in that row. This holds whichever of the two specs is built second.
+
+Checked by: window tests of each of the four in the side bar, with Return and Escape.
+
 ## Design
 
 **The setting.** `crates/sdk/src/setting.rs` gains a second entry in its registry, `bar-position`, a choice of `top` and `side` with `top` the default. The kernel's store (`crates/kernel/src/setting.rs`) and the server's dispatch (`crates/server/src/dispatch/setting.rs`) work from that registry, and the CLI's `setting` commands come from the description, so R1 needs no new method, verb or wire shape. The name is this spec's own choice.
@@ -143,17 +151,17 @@ Checked by: a test with a running program in each of two panes that moves the ba
 
 **Ending a session that is not open.** `window.rs` asks only about the open session today (`ask_to_end_session`). The question, its reading of tabs and panes (`crates/app/src/closing.rs`) and the close already take a session id, so the row's x asks with its own.
 
-**Palette.** `crates/app/src/actions.rs` gains the two entries and `crates/app/src/palette.rs` shows the value on the settings row. The design's States card draws "Settings: Bar position" with `side`.
+**Palette.** `crates/app/src/actions.rs` gains the two entries and `crates/app/src/palette.rs` shows the value on the settings row and offers the two choices in a step. The design's States card draws "Settings: Bar position" with `side`; the "…" follows "Settings: Theme…".
 
 **Components.** A session row molecule, `crates/ui/src/molecules/session_row.rs` (new). `crates/ui/src/molecules/tab.rs` gains the side form (full width, 28px before the title). `crates/ui/src/atoms/icon.rs` gains the two bar icons and a chevron pointing right. The side bar is arranged in `crates/ui/src/organisms/bar.rs`, and the gallery (`crates/ui/gallery/main.rs`) shows each.
 
 **Values, all from the design.** `nav.side` (232px wide, rows 30px, tabs indented 28px) is already in `crates/ui/design/foundations.json`. From the `Molecules` card "Session row": padding 8px before and 4px after, a 12px chevron with 6px after it, a name at weight 600 open and 500 closed, two 22px slots, a + that is muted until the row is under the pointer, a 14px muted x, the open row's session tint, the hover fill under the pointer and the quiet fill while pressed. From the `App` page: the bar's padding (none above, 10px at each side and below), the 40px strip for the lights, the header's padding (8px before, 4px after, 6px below, 22px high) and label (11px, weight 600, capitals, muted). From the `Organisms` card "Bar, on the side": 4px between the two buttons and 10px below them. The bar has no fill of its own and sits on the window's ground, which takes the session wash as now. The `icon.button` token names sizes for the top bar and pane headers only; the 24px in the side bar is what the `Organisms` card draws.
 
-**What this changes in what is accepted.** It ends `a-window-to-work-in.R45` (one strip at the top) and `a-window-to-work-in.R48` (a smallest window of 350px). `a-window-to-work-in.R46`, `R47`, `R55` and `R56` stay in force for the top bar, and R12, R15 and R16 give the side bar its own. No requirement in `docs/spec` is rewritten. doc-10 R79 makes the design the statement of the window, and R1's default departs from it until the design is changed (C2). doc-10 R80 and decision-9 are followed. No decision record needs to change: decision-10 still holds, and the difference is mended in the design.
+**What this changes in what is accepted.** It ends `a-window-to-work-in.R45` (one strip at the top) and `a-window-to-work-in.R48` (a smallest window of 350px). `rename-tabs-and-sessions-in-the-window.R2`, which replaces `a-window-to-work-in.R46`, and `a-window-to-work-in.R47`, `R55` and `R56` stay in force for the top bar, and R12, R15 and R16 give the side bar its own. No requirement in `docs/spec` is rewritten. doc-10 R79 makes the design the statement of the window, and R1's default departs from it until the design is changed (C2). doc-10 R80 and decision-9 are followed. No decision record needs to change: decision-10 still holds, and the difference is mended in the design.
 
 **When.** This spec being accepted does not start the work. No plan or tasks are cut until Bruk says so (C3).
 
-**Not in this.** Renaming from the bar (`rename-tabs-and-sessions-in-the-window`), keeping the choice after the server stops (`keep-settings-in-a-python-config`), and folding away or resizing the side bar.
+**Not in this.** Keeping the choice after the server stops (`keep-settings-in-a-python-config`), and folding away or resizing the side bar.
 
 ## How each constraint in the intent is met
 
@@ -210,11 +218,12 @@ doc-10 R79 and the design put the side bar in the first release, and Bruk has he
 
 The outcome asks for a button that moves the bar, and the design draws one in the top bar. The constraint asks that the top bar keep working as now. Everything it does still works, but the tabs have 36px less room and the smallest window is 36px wider. Proposed: accept that. The other choice is to move from the top only by the palette and the command line.
 
-### C5: The design is silent or disagrees with itself in three places
+### C5: The design is silent or disagrees with itself in four places
 - owner: Bruk Habtu
 
-- Its `App` page draws a row above the buttons with a colour swatch, "steg" and "local". Its `Organisms` card "Bar, on the side" draws only the buttons. This spec follows the card and leaves the row out: "local" names a host, and there is one until the third release.
+- Its `App` page puts a colour swatch, "steg" and "local" in the same row as the two buttons of the side bar, spaced 8px apart, with 14px below the row. Its `Organisms` card "Bar, on the side" draws only the buttons, 4px apart with 10px below. This spec takes the card's 4px and 10px over those values, and leaves the swatch and the words out: "local" names a host, and there is one until the third release.
+- Its `App` page moves the bar when Return is pressed on "Settings: Bar position". Its `States` page, card "Settings", draws that row and says Return "opens a follow-up step with the choices". This spec follows `States` (R5). For the owner to choose.
 - It says nothing of the side bar in full screen (R16).
 - It says the window cannot be made smaller than its panes, but not what happens to a small window when the bar moves to the side (R18).
 
-None of the three is confirmed.
+None of the four is confirmed.

@@ -23,10 +23,16 @@ Rex, the tool steg follows in spirit, installs a skill and a session hook with `
 
 ## Proposed outcome
 
+From R53 and R54:
+
 - A new Claude Code session started in a steg pane knows it is in steg, and which session, tab and pane it is in, without being told by the person.
 - Asked to, that agent opens a tab, splits a pane, runs a command there and reads the result, using only the `steg` CLI and no instructions beyond what steg installed.
-- With the CLI alone, a command run at a shell in another pane can be waited for, with a time limit, and its exit code and its output are returned. The output holds nothing from earlier commands.
+- With the CLI alone, a command run at a shell in another pane can be waited for, with a time limit.
 - That agent can change the colour of its own session.
+
+Not required by any requirement; the drafter's additions, after Rex:
+
+- Waiting for a command at a shell returns its exit code and its output alone. The output holds nothing from earlier commands.
 - The skill and hook can each be installed, checked and removed with a `steg` command. Installing twice changes nothing the second time, and removing leaves the person's other settings as they were.
 
 ## Affected users and systems
@@ -36,6 +42,7 @@ Rex, the tool steg follows in spirit, installs a skill and a session hook with `
 - The shipped skill and hook, the sdk (the API description), the kernel and server (which hold what is known about a typed command), and the `steg` CLI.
 - The person's Claude Code configuration, which installing writes to.
 - doc-2, which fixes the commands and what `pane wait --for` accepts.
+- Neighbouring intents, proposed separately: `send-a-prompt-or-interrupt-to-a-pane` sends text and Return in one call, which running a command at a shell needs, so it comes first. `move-through-scrollback-from-the-keyboard` adds prompt marks to the same zsh integration. Whichever is built second keeps the other's marks working, and where a command's output lies in the history is recorded once.
 
 ## Constraints
 
@@ -48,7 +55,7 @@ Rex, the tool steg follows in spirit, installs a skill and a session hook with `
 - No code, names or art are copied from Rex.
 - doc-2 is changed before anything that departs from it is built.
 
-Out of scope: opening a viewer for a document (R63, R70), which needs viewers to exist first, and reporting that an agent is waiting for the person (R49).
+Out of scope: opening a viewer for a document (R63), which is `show-a-file-beside-your-work`. Teaching the skill to use it (R70) belongs to whichever of the two is built second. Also out of scope: reporting that an agent is waiting for the person (R49).
 
 ## Open questions
 
@@ -72,7 +79,7 @@ Recommendation: install only when the person runs the command, never on its own;
 
 ### Q5: Should the hook also report that the agent is waiting for the person?
 
-That is the status protocol, R49, not built. Recommendation: not here; take it with R49.
+That is the status protocol, R49, not built. Recommendation: not here. `see-what-a-program-is-doing` builds R49 and, if Claude Code does not report by itself, adds the reporting to the hook made here. The hook is written so that it can be added to.
 
 ### Q6: Is this to be built before the rest of M1?
 

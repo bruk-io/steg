@@ -717,7 +717,7 @@ mod tests {
     /// not a poll for an event, but the independent variable this control
     /// is built to force.
     ///
-    /// At this test's own committed timeout (5s), the 2s delay finishes
+    /// At this test's own committed timeout (10s), the 2s delay finishes
     /// comfortably before the kill fires, so this passes at the head this
     /// test is committed at. Built, and once, temporarily, read back with
     /// this test's own timeout argument lowered to the old `1s` bound
@@ -726,7 +726,7 @@ mod tests {
     /// same panic, same message, same ~30s shape (the kill lands before
     /// the write, so the pid-file poll below exhausts its own 30s bound) -
     /// proving the margin raised above is both necessary (fails at 1s) and
-    /// sufficient (passes at 5s) by construction, not by chance.
+    /// sufficient (passes at the committed bound) by construction, not by chance.
     #[test]
     fn capture_login_environment_tolerates_a_delayed_pid_file_write_from_a_backgrounded_grandchild()
     {
@@ -744,7 +744,8 @@ mod tests {
         let started = std::time::Instant::now();
         let capture = capture_login_environment(
             &test_identity(&fake.path, std::path::Path::new("/tmp")),
-            Duration::from_secs(5),
+            // 8s beyond the 2s delay: at 3s a loaded machine killed the shell before it wrote.
+            Duration::from_secs(10),
         );
         assert!(
             started.elapsed() < Duration::from_secs(15),

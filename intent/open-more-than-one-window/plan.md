@@ -70,7 +70,7 @@ A person can try it: paste a few thousand lines into `cat > file`, press Cmd-Q a
 
 ### Step 2: Each window acts on its own macOS window
 
-Groundwork for R8 in step 3. `smallest_window::our_window` and `traffic_lights::measured_position` take the first macOS window with a close button. Both take the GPUI `Window` instead, which `window.rs` passes as its own, and reach its `NSWindow` through `raw_window_handle::HasWindowHandle` (the `NSView`, then its window). Add `raw-window-handle` 0.6, already in `Cargo.lock` through gpui, to `crates/app/Cargo.toml` and to `[steg-app]` in `boundaries.toml` with the reason. `Limit` keeps what reads the screen and what tells macOS as functions of the window, so tests can record which window each was called with: GPUI's test window has no handle. No behaviour changes with one window.
+Groundwork for R8 in step 4. `smallest_window::our_window` and `traffic_lights::measured_position` take the first macOS window with a close button. Both take the GPUI `Window` instead, which `window.rs` passes as its own, and reach its `NSWindow` through `raw_window_handle::HasWindowHandle` (the `NSView`, then its window). Add `raw-window-handle` 0.6, already in `Cargo.lock` through gpui, to `crates/app/Cargo.toml` and to `[steg-app]` in `boundaries.toml` with the reason. `Limit` keeps what reads the screen and what tells macOS as functions of the window, so tests can record which window each was called with: GPUI's test window has no handle. No behaviour changes with one window.
 
 ### Step 3: A person opens a further window
 - delivers: R1, R2, R3, R4

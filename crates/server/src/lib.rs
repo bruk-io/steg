@@ -29,6 +29,7 @@ mod front;
 mod idle;
 mod listen;
 mod login_env;
+mod mac_env;
 mod outbound;
 mod pane;
 mod paths;

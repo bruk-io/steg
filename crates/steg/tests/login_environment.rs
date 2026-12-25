@@ -278,6 +278,10 @@ fn a_pane_started_by_a_real_on_demand_server_never_inherits_the_launching_client
             .env("STEG_TEST_BINARY", fixture_server_binary())
             .env("STEG_TEST_OUTPUT_PATH", &output_path)
             .env("STEG_TEST_LEAK_MARKER", &marker_value)
+            // What a pane gets from macOS must not be the client's own (R99).
+            .env("LANG", &marker_value)
+            .env("SSH_AUTH_SOCK", &marker_value)
+            .env("TMPDIR", &home.path)
             .env("STEG_TEST_LOGIN_SHELL", "/bin/zsh")
             .env("STEG_TEST_LOGIN_HOME", &home.path)
             .env("STEG_TEST_LOGIN_USER", "steg-test-user")
@@ -335,6 +339,27 @@ fn a_pane_started_by_a_real_on_demand_server_never_inherits_the_launching_client
     }
     assert_var_equals(&text, "TERM", "xterm-256color");
     assert_var_equals(&text, "COLORTERM", "truecolor");
+    // The person's own on this Mac, though neither the client nor the profile gave them. A
+    // Mac with no agent or no such locale gives none, so only the folder is always there.
+    assert!(
+        value_of(&text, "TMPDIR").is_some_and(|folder| {
+            std::path::Path::new(folder).is_dir() && std::path::Path::new(folder) != home.path
+        }),
+        "a pane must get this Mac's own temporary folder, not the client's"
+    );
+    let agent = Command::new("/bin/launchctl")
+        .args(["getenv", "SSH_AUTH_SOCK"])
+        .output()
+        .expect("launchctl should run");
+    let agent = String::from_utf8_lossy(&agent.stdout).trim().to_string();
+    assert!(
+        value_of(&text, "SSH_AUTH_SOCK").unwrap_or_default() == agent,
+        "a pane must get this Mac's own SSH agent, not the client's"
+    );
+    assert!(
+        value_of(&text, "LANG") != Some(marker_value.as_str()),
+        "a pane must not get the client's language"
+    );
     // A real capture happened, not merely the fallback: the throwaway
     // profile's own marker and `PATH` addition are both present - never
     // `fallback_env`'s fixed four variables, and nothing about this
@@ -374,6 +399,12 @@ fn assert_var_absent(dump: &str, name: &str) {
          this message on purpose, since a pane's whole environment dump can carry an unrelated \
          real secret"
     );
+}
+
+/// What `dump` gives `name`. A failure must not print it.
+fn value_of<'a>(dump: &'a str, name: &str) -> Option<&'a str> {
+    dump.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
 }
 
 /// Asserts `dump` defines `name` with exactly `value` - safe to print

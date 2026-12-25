@@ -35,7 +35,7 @@ pub struct LoginShell {
     /// (TASK-1.87's own honest gap: unreproducible on a real account).
     pub user: Option<String>,
     /// The login shell's own exported environment, captured once at
-    /// server start (TASK-1.87) - empty until
+    /// server start (TASK-1.87), and what macOS adds to it - empty until
     /// [`crate::listen::run`] fills it in; never read before then, since
     /// nothing starts a pane before the socket is even bound.
     pub base_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -95,6 +95,9 @@ impl LoginShell {
 /// everything from this call onward is the real path: the real capture,
 /// the real launcher, a real client over a real socket.
 ///
+/// What the login shell sets none of, among the language, the SSH agent and the temporary
+/// folder, comes from macOS (`crate::mac_env`), after a fallback too.
+///
 /// Returns the reason alongside the built `LoginShell` on a fallback,
 /// rather than printing anything itself - this crate does no I/O of that
 /// kind (no `eprintln!`/`println!` appears anywhere in `crates/server/
@@ -105,11 +108,14 @@ pub fn build_login_shell(
     identity: crate::login_env::LoginIdentity,
     environment_timeout: std::time::Duration,
 ) -> (LoginShell, Option<crate::login_env::FallbackReason>) {
-    let (base_env, fallback_reason) =
+    // Asked while the login shell runs, so that it costs a start no time of its own.
+    let mac = std::thread::spawn(crate::mac_env::mac_environment);
+    let (mut base_env, fallback_reason) =
         match crate::login_env::capture_login_environment(&identity, environment_timeout) {
             crate::login_env::Capture::Captured(env) => (env, None),
             crate::login_env::Capture::Fallback(reason, env) => (env, Some(reason)),
         };
+    crate::mac_env::add_missing(&mut base_env, mac.join().unwrap_or_default());
     let login = LoginShell {
         argv0: identity.shell.to_string_lossy().into_owned(),
         home: identity.home.to_string_lossy().into_owned(),

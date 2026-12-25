@@ -8,7 +8,7 @@ author: Bruk Habtu
 
 An agent drafted this intent. Nobody has asked for it in these words: its basis is daily use, inferred by the agent. It rests on a reading of the code and specs, and on Rex's documentation. The app was not run.
 
-Dragging a file from Finder, or a screenshot's thumbnail, onto a pane does nothing: nothing in `crates/` handles a dropped file. To give Claude Code an image this way, its path has to be typed.
+Dragging a file from Finder, or a screenshot's thumbnail, onto a pane does nothing: nothing in `crates/` handles a dropped file. To give a program in a pane a file's path today, a person has to type it, or copy the path elsewhere and paste it as text.
 
 No requirement in `docs/spec/` mentions dropping a file, and no use of it was found in the design's export under `design/`. The nearest requirement is R17 (M1, doc-9): "The app supports text selection, copy, paste, find in scrollback, and clickable links."
 
@@ -36,7 +36,7 @@ doc-1 names coding agents as users of steg: "Claude Code and similar tools runni
 - A drop never runs a command by itself, whatever the file is named.
 - A drop sends input to no pane other than the one shown as receiving it.
 - Pasting text, selecting text, and dragging a split handle keep working as they do now.
-- What a drop does to a pane can also be done through the API (doc-1, principle 3: "every UI action has an API equivalent").
+- What a drop does to a pane can also be done through the API (doc-1, principle 3: "every UI action has an API equivalent"). Sending text as a paste through the API is what `send-a-prompt-or-interrupt-to-a-pane`, proposed separately, adds. This constraint is met by that work, so it comes first or this intent's spec takes that part.
 
 ## Open questions
 

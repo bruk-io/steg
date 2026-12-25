@@ -440,14 +440,6 @@ fn pane_split_with_a_bad_command_leaves_no_new_pane_behind() {
     assert_eq!(counts(&runtime, &api), before);
 }
 
-// `pane_split_inherits_the_live_cwd_...` lives in `src/runtime/start.rs`'s own
-// `#[cfg(test)]` module instead of here: confirming the OSC 7 has landed
-// before splitting needs `PaneHandle::cwd()` directly (rule B's own
-// source of truth), which only internal test code can reach - `pane.show`
-// always reports a pane's *started-in* `Program::cwd()` (kernel-only,
-// pure, by this task's own design), never the live one, so polling it
-// for this can never observe the thing this test is about.
-
 // --- AC #4: the refusal, and --force's stated gap --------------------------
 
 fn session_with_a_long_running_pane(runtime: &Runtime, api: &Description) -> (SessionId, TabId) {

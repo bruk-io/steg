@@ -49,3 +49,30 @@ fn a_stock_zsh_pane_follows_cd_and_names_what_it_runs() {
         assert_eq!(client.shown(&id), ("zsh".to_owned(), work));
     });
 }
+
+/// A stock zsh reports no folder of its own, so what a split or a new tab goes by has to be
+/// what the caption shows.
+#[test]
+fn a_split_and_a_new_tab_open_in_the_folder_the_pane_shows() {
+    let home = Home::new();
+    std::fs::create_dir(home.path.join("work")).unwrap();
+    with_zsh(&home, |client, _| {
+        let (_, id) = first_pane(client);
+        let work = format!("{}/work", home.str());
+        client.type_line(&id, "cd work");
+        client.wait_until(&id, "cwd", &work);
+
+        // The new tab is made with the first pane current, before the split takes its place.
+        let tab = client.call("tab.new", json!({ "target": "1", "program": ["/bin/pwd"] }));
+        let tab = format!("@{}", tab["id"].as_str().unwrap());
+        let split = json!({ "target": id, "direction": "right", "program": ["/bin/pwd"] });
+        let split = client.call("pane.split", split);
+        let panes = client.call("pane.list", json!({ "target": tab }));
+        for pane in [&panes[0], &split] {
+            let pane = format!("@{}", pane["id"].as_str().unwrap());
+            client.call("pane.wait", json!({ "target": pane, "for": "exit" }));
+            let printed = client.call("pane.capture", json!({ "target": pane }));
+            assert_eq!(printed.as_str().unwrap().lines().next(), Some(&*work));
+        }
+    });
+}

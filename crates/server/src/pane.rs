@@ -81,12 +81,6 @@ const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 /// computed guess.
 pub const DEFAULT_PANE_SIZE: (u16, u16) = (80, 24);
 
-/// How long [`PaneHandle::cwd`] waits for the pane's worker thread to
-/// answer before giving up (TASK-1.76 §2) - bounded, so a worker mid-
-/// `vt_write` on a large flood (R19's own worst case) never blocks a
-/// caller holding `Runtime`'s one lock indefinitely.
-const CWD_LOOKUP_TIMEOUT: Duration = Duration::from_millis(200);
-
 /// How long the worker waits to join a run's relay thread once its own
 /// `Exited` has arrived - short, because by that point the relay thread
 /// is already on its way out (`Exited` is the last thing it sends before
@@ -95,10 +89,10 @@ const CWD_LOOKUP_TIMEOUT: Duration = Duration::from_millis(200);
 const RELAY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long [`CaptureSender::capture`] waits for the pane's worker thread
-/// to answer a `pane.capture` request (TASK-1.139, AC #2) - bounded, the
-/// same reasoning [`CWD_LOOKUP_TIMEOUT`] gives, but generous: unlike
-/// `cwd`, a timeout here has no good fallback (there is no stale value to
-/// answer with instead), so this only ever has to be long enough that a
+/// to answer a `pane.capture` request (TASK-1.139, AC #2) - bounded, so
+/// a stuck worker never blocks its caller for good, but generous: a
+/// timeout here has no good fallback (there is no stale value to answer
+/// with), so this only ever has to be long enough that a
 /// busy-but-not-stuck worker still answers within it. The read itself is
 /// a small part of it: [`Terminal::text`] of 9,500 rows, each 1,000
 /// columns of text, takes under 0.1 s in a debug build. The rest is for a
@@ -498,10 +492,6 @@ enum PaneCommand {
     /// Read the terminal's current screen back through this reply
     /// channel.
     Snapshot(Sender<Result<Screen, Error>>),
-    /// Read the terminal's live working directory, as last reported by a
-    /// real OSC 7 (doc-9 R16), back through this reply channel - `None`
-    /// if nothing has reported one yet (TASK-1.76 §2, rule B).
-    Cwd(Sender<Option<String>>),
     /// Reads the terminal's screen, and its scrollback when `scrollback`
     /// is `true`, rendered to plain text, back through this reply channel
     /// (TASK-1.139, `pane.capture`). Handled unconditionally, the same as
@@ -745,31 +735,6 @@ impl PaneHandle {
             .send(PaneCommand::Snapshot(reply_tx))
             .map_err(|_| Error::PaneGone)?;
         reply_rx.recv().map_err(|_| Error::PaneGone)?
-    }
-
-    /// Reads the pane's live working directory - the directory its own
-    /// shell last reported with a real OSC 7 (doc-9 R16), which can
-    /// differ from the directory it *started* in once the program `cd`s
-    /// (TASK-1.76 §2, rule B). `Ok(None)` means nothing has reported one
-    /// yet, not that the pane is gone.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::PaneGone`] if the pane's worker thread is no
-    /// longer there, or did not answer within
-    /// [`CWD_LOOKUP_TIMEOUT`] - treated the same way by every caller
-    /// today (TASK-1.76's `Runtime` falls back to the login shell's home
-    /// directory either way), but returned as its own error rather than
-    /// folded into `Ok(None)`, so a caller that ever needs to tell "no
-    /// cwd yet" apart from "the worker didn't answer" still can.
-    pub fn cwd(&self) -> Result<Option<String>, Error> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.commands
-            .send(PaneCommand::Cwd(reply_tx))
-            .map_err(|_| Error::PaneGone)?;
-        reply_rx
-            .recv_timeout(CWD_LOOKUP_TIMEOUT)
-            .map_err(|_| Error::PaneGone)
     }
 
     /// A cheap, cloneable handle onto just this pane's own command
@@ -1444,9 +1409,6 @@ fn worker_loop(
             PaneCommand::Snapshot(reply) => {
                 let _ = reply.send(terminal.screen().map_err(Error::from));
             }
-            PaneCommand::Cwd(reply) => {
-                let _ = reply.send(terminal.cwd().map(str::to_string));
-            }
             PaneCommand::Capture { scrollback, reply } => {
                 let _ = reply.send(render_capture(&mut terminal, scrollback));
             }
@@ -1944,7 +1906,7 @@ fn look_in_front(front: &mut Front, gate: &RunGate, pane: PaneId, events: &Sende
 /// since the last drain into a [`PaneEvent`], sent on the same `events`
 /// channel [`PaneEvent::Exited`] already uses (TASK-1.84 §1) - not a new
 /// command `Runtime` would have to poll for (the shape
-/// [`PaneCommand::Cwd`] uses), which would give a mark no ordering
+/// [`PaneCommand::Snapshot`] uses), which would give a mark no ordering
 /// relationship to this pane's own eventual `Exited` at all. Because this
 /// pane's one worker thread is the sole sender of every `PaneEvent` it
 /// ever produces, and [`spawn_relay`] only ever sends `Exited` after its

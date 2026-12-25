@@ -272,7 +272,8 @@ impl super::Runtime {
         Ok(())
     }
 
-    /// Rule B, §2: the live directory of the pane this request's target
+    /// Rule B, §2: the directory shown in the caption
+    /// ([`steg_kernel::Pane::cwd`]) of the pane this request's target
     /// inherits from (the pane being split, or the session's current
     /// pane for `tab.new`), falling back to [`LoginShell::home`] in
     /// every case the chain does not produce a real answer -
@@ -297,11 +298,11 @@ impl super::Runtime {
         };
 
         source_pane
-            .and_then(|pane| state.panes.get(&pane))
-            .and_then(|handle| handle.cwd().ok())
-            .flatten()
+            .and_then(|pane| pane_in(&state.tree, pane))
+            .and_then(steg_kernel::Pane::cwd)
             .filter(|cwd| std::path::Path::new(cwd).is_dir())
-            .unwrap_or_else(|| self.login.home.clone())
+            .unwrap_or(&self.login.home)
+            .to_owned()
     }
 
     /// Builds the real spawn request for `program`, resolving
@@ -547,6 +548,7 @@ mod tests {
 
     use super::super::testing::{TEST_GRACE, TEST_TICK, login, test_random};
     use super::super::{LoginShell, Runtime};
+    use super::pane_in;
     use crate::pty::RealLauncher;
 
     /// Launches real programs, and keeps what shows whether the last of them is still there:
@@ -986,15 +988,11 @@ mod tests {
         );
     }
 
-    /// Rule B (§2): the live directory (`Terminal::cwd`, set by a real
-    /// OSC 7) differs from the directory the program *started* in
+    /// Rule B (§2): the live directory (`Pane::cwd`, here set by a
+    /// real OSC 7) differs from the directory the program *started* in
     /// (`Program::cwd`, given at `session.new`) - and it is the live one
-    /// `pane.split` inherits, confirmed through `Runtime::handle`'s own
-    /// public surface for the actions themselves, with only the
-    /// "has the OSC 7 landed yet" wait using `PaneHandle::cwd` directly
-    /// (this crate's own internal access), since `pane.show` always
-    /// reports a pane's started-in `Program::cwd` (pure, by this task's
-    /// own design) and could never observe this.
+    /// `pane.split` inherits. `tests/front.rs` proves the same for a shell
+    /// that reports nothing.
     ///
     /// The reported directory is a real one, created for this test and
     /// removed at the end: review finding 4 added an existence check to
@@ -1049,30 +1047,17 @@ mod tests {
             state.tree.session(session_id).unwrap().tabs()[0].panes()[0].id()
         };
 
-        // Bounded, never a bare wait (review nit): `PaneHandle::cwd` is
-        // itself bounded (`CWD_LOOKUP_TIMEOUT`), so this polls it, not an
-        // unbounded channel - there is no event to wait on instead
-        // (`PaneEvent` only ever carries `Exited`; an event for a changed
-        // cwd is TASK-1.46's own gap, not this task's to close), so the
-        // only alternative to polling a value is blocking forever on one
-        // that may never change.
+        // The tree hears of a folder from the pane's own thread, a little after the output.
         let start = std::time::Instant::now();
         loop {
-            let live = runtime
-                .state
-                .lock()
-                .unwrap()
-                .panes
-                .get(&source_pane)
-                .unwrap()
-                .cwd()
-                .unwrap();
-            if live.as_deref() == Some(live_cwd.to_str().unwrap()) {
+            let shown = pane_in(&runtime.lock().tree, source_pane)
+                .and_then(|pane| pane.cwd().map(str::to_owned));
+            if shown.as_deref() == live_cwd.to_str() {
                 break;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(20),
-                "the real OSC 7 never landed within the bound; last seen: {live:?}"
+                "the reported folder never reached the tree; last seen: {shown:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1181,33 +1166,17 @@ mod tests {
             state.tree.session(session_id).unwrap().tabs()[0].panes()[0].id()
         };
 
-        // Bounded, never a bare wait (review nit): `PaneHandle::cwd` is
-        // itself bounded (`CWD_LOOKUP_TIMEOUT`), so this polls it, not an
-        // unbounded channel - there is no event to wait on instead, since
-        // `PaneEvent` only ever carries `Exited` (events for anything
-        // else, including a changed cwd, are TASK-1.46's own gap, not
-        // this task's to close); the only alternative to polling a value
-        // is blocking forever on one that may never change. Same shape as
-        // this test's own sibling above, waiting for the real OSC 7 to
-        // land before the directory it names is removed out from under
-        // it.
+        // The tree hears of a folder from the pane's own thread, a little after the output.
         let start = std::time::Instant::now();
         loop {
-            let live = runtime
-                .state
-                .lock()
-                .unwrap()
-                .panes
-                .get(&source_pane)
-                .unwrap()
-                .cwd()
-                .unwrap();
-            if live.as_deref() == Some(vanished.to_str().unwrap()) {
+            let shown = pane_in(&runtime.lock().tree, source_pane)
+                .and_then(|pane| pane.cwd().map(str::to_owned));
+            if shown.as_deref() == vanished.to_str() {
                 break;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(20),
-                "the real OSC 7 never landed within the bound; last seen: {live:?}"
+                "the reported folder never reached the tree; last seen: {shown:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

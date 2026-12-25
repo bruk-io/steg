@@ -25,7 +25,7 @@ pub struct LoginShell {
     pub argv0: String,
     /// The default working directory when nothing else applies: no `cwd`
     /// was given, and (rule B, §2) there is no pane to inherit one from,
-    /// or it has not reported one yet.
+    /// or the one it is in is gone.
     pub home: String,
     /// The account's own login name, from the same password-database
     /// lookup as `argv0`/`home` - carried here so

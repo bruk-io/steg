@@ -1,6 +1,6 @@
 # The bar with one session, then with three, one of them with no label and so called by its
-# position, then with that one closed. They are made and closed by calls to the server, as
-# `steg session new` and `steg session close` do.
+# position, then with that one moved to the front, then with it closed. All of it is done by calls
+# to the server, as `steg session new`, `session move` and `session close` do.
 program = ["sh", "-c", "printf ONE; exec sleep 1000"]
 
 [[step]]
@@ -19,6 +19,18 @@ program = ["sh", "-c", "printf THREE; exec sleep 1000"]
 
 [[step]]
 expect_shown_session = { sessions = 3, shown = 1 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+call = "session.move"
+[step.params]
+target = "$last_session"
+position = 1
+
+[[step]]
+expect_shown_session = { sessions = 3, shown = 2 }
 
 [[step]]
 wait_ms = 200

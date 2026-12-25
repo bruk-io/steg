@@ -41,16 +41,10 @@ pub enum TreeEvent {
         label: Option<String>,
         /// Its colour now.
         colour: Colour,
-    },
-    /// `session.focused`.
-    #[serde(rename = "session.focused")]
-    SessionFocused {
-        /// The session on this path.
-        session: SessionId,
-        /// The tab on this path.
-        tab: TabId,
-        /// The pane on this path.
-        pane: PaneId,
+        /// Its one-based position among the sessions now. Absent from a server that
+        /// predates the field.
+        #[serde(default)]
+        position: Option<usize>,
     },
     /// `tab.created`.
     #[serde(rename = "tab.created")]
@@ -105,6 +99,16 @@ pub enum TreeEvent {
     PaneClosed {
         /// The pane's identifier.
         id: PaneId,
+    },
+    /// `pane.changed`.
+    #[serde(rename = "pane.changed")]
+    PaneChanged {
+        /// The pane's identifier.
+        id: PaneId,
+        /// Its label now, if it has one.
+        label: Option<String>,
+        /// The name it goes by now: its label, or else its generated one.
+        name: String,
     },
     /// `pane.focused`.
     #[serde(rename = "pane.focused")]
@@ -282,6 +286,21 @@ mod tests {
     }
 
     #[test]
+    fn a_session_change_from_a_server_that_predates_position_parses() {
+        let id = SessionId::from_raw(1);
+        let body = serde_json::json!({ "id": id.to_string(), "label": null, "colour": "pink" });
+        assert_eq!(
+            TreeEvent::parse("session.changed", body).unwrap(),
+            TreeEvent::SessionChanged {
+                id,
+                label: None,
+                colour: crate::Colour::Pink,
+                position: None,
+            }
+        );
+    }
+
+    #[test]
     fn parsing_an_unknown_name_fails_rather_than_guessing() {
         assert!(TreeEvent::parse("made.up", serde_json::json!({})).is_err());
     }
@@ -326,14 +345,7 @@ mod tests {
                     id: SessionId::from_raw(1),
                     label: None,
                     colour: crate::Colour::Pink,
-                },
-            ),
-            (
-                "session.focused",
-                TreeEvent::SessionFocused {
-                    session: SessionId::from_raw(1),
-                    tab: TabId::from_raw(1),
-                    pane: PaneId::from_raw(1),
+                    position: Some(1),
                 },
             ),
             (
@@ -378,6 +390,14 @@ mod tests {
                 "pane.closed",
                 TreeEvent::PaneClosed {
                     id: PaneId::from_raw(1),
+                },
+            ),
+            (
+                "pane.changed",
+                TreeEvent::PaneChanged {
+                    id: PaneId::from_raw(1),
+                    label: None,
+                    name: "otter".to_string(),
                 },
             ),
             (

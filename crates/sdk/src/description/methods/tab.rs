@@ -16,7 +16,11 @@ pub(super) fn tab_fields() -> Vec<Field> {
     vec![
         field("id", ValueKind::Text, "The tab's full identifier"),
         field("label", ValueKind::Text, "Its label, if it has one"),
-        field("title", ValueKind::Text, "Its title, if it has one"),
+        field(
+            "title",
+            ValueKind::Text,
+            "Its current pane's title, if it has one",
+        ),
         field(
             "position",
             ValueKind::Integer,

@@ -9,15 +9,15 @@ These are doc-10 R27 (M2), "Terminal colour themes are selectable separately for
 
 ### R1: A person can choose one terminal theme for light windows and another for dark ones
 
-Two settings of the server: `terminal-theme-light`, "steg light" by default, and `terminal-theme-dark`, "steg dark" by default. A value is a theme's name. Any theme may be chosen for either, a dark one for light windows included. `steg setting list` and `setting show` read them, `setting set --value` chooses, and `setting unset` goes back to steg's own. A name that is no usable theme is refused and changes nothing. A choice lasts until the server stops, as every setting does (decision-9). Steg writes no file for it.
+Two settings of the server: `terminal-theme-light`, "steg light" by default, and `terminal-theme-dark`, "steg dark" by default. A value is a theme's name. Any theme may be chosen for either, a dark one for light windows included. `steg setting list` and `setting show` read them, `setting set --value` chooses, and `setting unset` clears that choice, going back to the config file's value (R13), or to steg's own where the file names none or there is no file. A name that is no usable theme is refused and changes nothing. A choice lasts until the server stops, as every setting does (decision-9). Steg writes no file for it.
 
 Checked by: kernel and server tests of the defaults, a choice, an unset and a refused name; a CLI test of the four commands.
 
 ### R2: A Ghostty theme file in steg's themes folder is a theme steg offers, named for the file
 
-The folder is `~/.config/steg/themes/`, beside the config file the design mocks (`project/App.dc.html`, `~/.config/steg`), on the server's machine. A person imports a theme by putting its file there. Steg never creates, writes, renames or removes anything in it. The only themes built in are "steg light" and "steg dark"; a file with either name does not replace them. A file added while the server runs is offered without a restart. With no folder, or an empty one, only the built-in two are offered and nothing is reported as wrong.
+The folder is `steg/themes/` under `$XDG_CONFIG_HOME`, or `~/.config/steg/themes/` when that is unset, on the server's machine (doc-13 R60: config follows XDG paths). The variable is taken from the person's login environment, never from the client that started the server, so the folder is beside the config file of `keep-settings-in-a-python-config` R1 (an open spec, not yet accepted). A person imports a theme by putting its file there. Steg never creates, writes, renames or removes anything in it. The only themes built in are "steg light" and "steg dark"; a file with either name does not replace them. A file added while the server runs is offered without a restart. With no folder, or an empty one, only the built-in two are offered and nothing is reported as wrong.
 
-Checked by: server tests with a temporary home, for no folder, an added file, and a file named "steg dark"; a test that the folder's contents are unchanged after every theme method.
+Checked by: server tests with a temporary home, for no folder, an added file, a file named "steg dark", and `XDG_CONFIG_HOME` set in the login environment; a test that the folder's contents are unchanged after every theme method.
 
 ### R3: A theme file gives its background, foreground, selection background and sixteen colours, or it is not usable
 
@@ -39,7 +39,7 @@ Checked by: a CLI test of both, with one good and one broken file.
 
 ### R6: A theme's colours are read when it is chosen
 
-The server keeps the colours it read with the choice. A file that is later edited, removed or broken changes nothing on screen; choosing the theme again reads it again, and a file that is then not usable is refused with the earlier colours kept. `theme show` of a chosen theme gives the colours kept.
+A theme is chosen by `setting set`, and by the config file when the server loads it, at start and at `config reload` (R13). The server keeps the colours it read with the choice. A file that is later edited, removed or broken changes nothing on screen; choosing the theme again reads it again, and a file that is then not usable is refused with the earlier colours kept. `theme show` of a chosen theme gives the colours kept.
 
 Checked by: a server test that chooses, edits, shows, chooses again, and removes.
 
@@ -51,9 +51,9 @@ Checked by: unit tests of the rows and the match; window tests of a choice by ke
 
 ### R8: A choice shows at once in every window of the server, running panes and scrollback included
 
-Whether it was made from the palette, the CLI or the API, no program is restarted and the server sends no screen again. A light window and a dark window on the same pane each use their own choice. A window that is opening reads both choices before it draws its first pane. A window on a server that has no such settings draws steg's own.
+Whether it was made from the palette, the CLI or the API, no program is restarted and the server sends no screen again. A light window and a dark window on the same pane each use their own choice. A window that is opening reads both choices before it draws its first pane. A window on a server that has no such settings draws steg's own. Where the app tells the server the colours it draws with (`trust-full-screen-programs` R14, an open spec), it tells it again when the theme in force changes.
 
-Checked by: window tests of a change from outside, on a live screen and on a page of scrollback, and of an older server; a capture-scenario that chooses a file theme from outside the window, with stills before and after.
+Checked by: window tests of a change from outside, on a live screen and on a page of scrollback, and of an older server; once `trust-full-screen-programs` is built, a test that a program asking after a change is told the new colours; a capture-scenario that chooses a file theme from outside the window, with stills before and after.
 
 ### R9: The sixteen colours are the chosen theme's
 
@@ -96,31 +96,39 @@ The cursor keeps the session's colour, filled or hollow as today, except that un
 
 Checked by: app tests of the colour chosen in each case; stills of an unfocused pane, an ended pane and a find match under a dark file theme in a light window.
 
+### R13: A theme the config file names is read with the file, and an unusable one leaves the rest of the config loaded
+
+This applies once `keep-settings-in-a-python-config` is built, which owns the file, its fields and where its folder is. Its R2 makes the two settings fields of the file. The server reads the colours of each theme the file names when it loads the file, at start and at `config reload`, whether or not a choice made with `setting set` is in force over it, so that `setting unset` can return to them. Where the name is no usable theme (no such file, or a file R3 or R4 refuses), steg's own theme is used for that setting, `theme list` lists the name as not usable with the reason, `config show` gives the reason, and every other field of the file is applied. That differs from that spec's R9, which rejects the whole file for a value its setting refuses; see C6.
+
+Checked by: server tests of a start and a reload with a file naming a good theme, a missing one and a broken one, with a key binding or another setting in the same file still applied; a test of `unset` returning to the file's theme.
+
 ## Design
 
-**The shape and the parser.** `crates/sdk/src/theme.rs` (new) holds a theme's record: name, source, usable, reason and the nineteen colours. `crates/sdk/src/description/methods/theme.rs` (new) adds `theme.list` and `theme.show`, and `description/methods/nouns.rs` the noun. doc-2's nouns table has no `theme` noun; this adds one with verbs it already uses. `crates/kernel/src/theme.rs` (new) turns a file's text into colours or a reason, with no I/O.
+**The shape and the parser.** `crates/sdk/src/theme.rs` (new) holds a theme's record: name, source, usable, reason and the nineteen colours.
 
-**The settings.** `crates/sdk/src/setting.rs` gains two `Text` entries. The kernel's `Settings` (`crates/kernel/src/setting.rs`) accepts any text for that kind, so the server checks the name against the themes before it calls `set`, keeps the colours with the choice, and drops them on `unset`.
+**Steg's own two, for the server.** The server may not depend on `steg-ui` (doc-16), where their colours are today. `tools/src/steg_tools/foundations_generate.py`, which writes `crates/ui/src/foundations/generated.rs` from `crates/ui/design/foundations.json`, also writes each built-in theme's nineteen colours from the same file into `crates/sdk/src/theme_builtin.rs` (new, generated). `just check-foundations` fails when either generated file differs from the data file (doc-17 R121), and runs for a change to either. `theme.list` and `theme.show` answer for the built-in two from the sdk's file. `crates/sdk/src/description/methods/theme.rs` (new) adds `theme.list` and `theme.show`, and `description/methods/nouns.rs` the noun. doc-2's nouns table has no `theme` noun; this adds one with verbs it already uses. `crates/kernel/src/theme.rs` (new) turns a file's text into colours or a reason, with no I/O.
+
+**The settings.** `crates/sdk/src/setting.rs` gains two `Text` entries. The kernel's `Settings` (`crates/kernel/src/setting.rs`) accepts any text for that kind, so the server checks the name against the themes before it calls `set`, keeps the colours with the choice, and drops them on `unset`. A name from the config file does not come through `set`: the load reads its colours as R13 says.
 
 **The server.** `crates/server/src/themes.rs` (new) lists and reads the folder, applying R4 before the parser sees anything. `crates/server/src/dispatch/theme.rs` (new) answers the two methods; `dispatch/setting.rs` gains the check. `setting.changed` already reaches every watcher (`crates/server/src/runtime/events.rs`), and is sent when the same name is chosen again.
 
 **The CLI.** Commands come from the description; `crates/steg/src/cli/output.rs` prints the new records.
 
-**The app.** Nothing new reaches the kernel's screen data: the server already sends a cell's colour number only while the program has not changed that entry (`resolved_cell_style` and `ansi_number`, `crates/kernel/src/terminal.rs`), and the app resolves it from a `TerminalTheme`. `crates/app/src/window.rs` picks `steg_dark` or `steg_light` today; it instead builds the `TerminalTheme` from the chosen colours, read with `theme.show` at the opening (`crates/app/src/startup.rs`) and after `setting.changed`. A file theme's `bg_inactive` equals its `bg`, and its `cursor` is the session's colour. `crates/app/src/window.rs` draws the fill of R11 under `terminal_element`; `crates/app/src/terminal_element.rs` takes R12's colours. `crates/app/src/palette.rs` gains the two actions and their step. The row cache already keys on the resolved colours (`run_key`). `steg-ui` needs no new component; the palette row and input are reused, and `TerminalTheme`'s fields are already public.
+**The app.** Nothing new reaches the kernel's screen data: the server already sends a cell's colour number only while the program has not changed that entry (`resolved_cell_style` and `ansi_number`, `crates/kernel/src/terminal.rs`), and the app resolves it from a `TerminalTheme`. `crates/app/src/window.rs` picks `steg_dark` or `steg_light` today, and still does when the theme in force is steg's own, so what is drawn with nothing chosen does not come over the API. For any other theme it builds the `TerminalTheme` from its colours, read with `theme.show` at the opening (`crates/app/src/startup.rs`) and after `setting.changed`. A file theme's `bg_inactive` equals its `bg`, and its `cursor` is the session's colour. `crates/app/src/window.rs` draws the fill of R11 under `terminal_element`; `crates/app/src/terminal_element.rs` takes R12's colours. `crates/app/src/palette.rs` gains the two actions and their step. The row cache already keys on the resolved colours (`run_key`). `steg-ui` needs no new component; the palette row and input are reused, and `TerminalTheme`'s fields are already public.
 
-**What it leaves alone.** doc-17 puts loading values at run time in M2, which this is; no named value in `crates/ui` changes. `a-window-to-work-in.R6` speaks of `bg` and `bg_inactive` for a pane's fill, which R59 had already overtaken with see-through fills; it is not touched. R61 calls the theme "the only setting for now", which was true when written and is not rewritten. No decision record is changed; see C2 for the one that might need to be.
+**What it leaves alone.** doc-17 puts loading values at run time in M2, which this is; no named value changes. `a-window-to-work-in.R6` speaks of `bg` and `bg_inactive` for a pane's fill, which R59 had already overtaken with see-through fills; it is not touched. R61 calls the theme "the only setting for now", which was true when written and is not rewritten. No decision record is changed; see C2 for the one that might need to be.
 
-**Not in this spec.** Making a theme inside steg, iTerm files, the config file, a session's colour (doc-10 R81), and answering a program that asks for the colours (`trust-full-screen-programs`). The release is M2, built after M1 and, as recommended, after `keep-settings-in-a-python-config`.
+**Not in this spec.** Making a theme inside steg, iTerm files, the config file itself, a session's colour (doc-10 R81), and answering a program that asks for the colours (`trust-full-screen-programs`). The release is M2, built after M1 and, as recommended, after `keep-settings-in-a-python-config`.
 
 ## How each constraint in the intent is met
 
 | Constraint | Met by |
 |---|---|
-| With nothing chosen, the terminal looks as it does now, and works with no config file (doc-10 R22). | R1's defaults; R9 and R11 leave steg's own themes drawn as now; no config is read |
+| With nothing chosen, the terminal looks as it does now, and works with no config file (doc-10 R22). | R1's defaults; R9 and R11 leave steg's own themes drawn as now; no config file is needed |
 | The colours a program sets for itself win over the theme: 24-bit colours, the 240 above the sixteen, and any of the sixteen it has changed (`intent/a-window-to-work-in/spec.md` R27). | R10 |
 | A light window and a dark window on the same pane are both right (the same spec, R26). | R8 and R9 |
 | There is no settings window: a setting is changed from the palette and applies at once (doc-10 R80). | R7 and R8 |
-| Steg never writes to the config file (doc-10 R80, decision-9). | R1 and R2: nothing is written at all |
+| Steg never writes to the config file (doc-10 R80, decision-9). | R1, R2 and R13: nothing is written at all |
 | A choice made in the window can also be made through the API and the CLI (doc-1). | R1 and R5 |
 | No theme or theme file is copied from Rex. | R2: only steg's two are built in, and other files are the person's own |
 | No visual value is invented where the design is silent. | R3 takes every colour from the file; R11 and R12 use only the design's values and the theme's; C4 |
@@ -184,7 +192,12 @@ Until the config file exists. The theme files stay; only which one was chosen is
 
 `project/Details.dc.html` draws only steg's two, on the pane's see-through fill. Under another theme the wash no longer shows behind text, the focused pane loses "the lighter surface" (`project/Organisms.dc.html`) in its terminal area, and the session-coloured cursor may be faint on some backgrounds. R11 and R12 invent no value, but the look is undrawn. Proposed: a drawing of one dark and one light file theme, with two panes, before this is planned.
 
-### C5: A program that asks for the colours is told nothing
+### C5: A program that asks for the colours depends on another spec
 - owner: Bruk
 
-With a dark theme in light windows, a program may pick colours for the wrong ground. `trust-full-screen-programs` proposes the answer; when it is specified it should answer with the chosen theme's colours.
+With a dark theme in light windows, a program may pick colours for the wrong ground. `trust-full-screen-programs` R14 (an open spec) has the server answer a program's colour question with the theme the window draws, which under this spec is the chosen one, provided the app tells the server again when it changes (R8). Until that spec is built, a program that asks is told nothing.
+
+### C6: An unusable theme in the config file is an exception to all-or-nothing loading
+- owner: Bruk
+
+`keep-settings-in-a-python-config` R9 applies the file whole or not at all. R13 proposes one exception, so that a theme file that was moved or broken does not also stop key bindings and plugins from loading, and no name is ever in force with no colours. If that spec is accepted as written, its R9 needs this exception before R13 is built. Whether its `config check` should also report an unusable theme is for that spec.

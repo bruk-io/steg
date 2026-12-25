@@ -15,16 +15,18 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use steg_sdk::{
-    ClientKind, ConnectError, ConnectOptions, Connection, Description, ErrorCode, Follows,
-    Incoming, Method, Response, WireRole, connect_handshaken, description, parse_server_hello,
+    ApiError, ClientKind, ConnectError, ConnectOptions, Connection, Description, ErrorCode,
+    Follows, Incoming, Method, Response, WireRole, connect_handshaken, description,
+    parse_server_hello,
 };
 
+use super::console::{Printed, note, print};
 use super::exit::{
     api_error_status, bad_usage_status, connect_error_status, protocol_refused_status,
 };
 use super::output::render;
 use super::params::extract_params;
-use super::tree::{autostart_flag, json_flag, quiet_flag};
+use super::tree::{autostart_flag, json_flag, quiet_flag, verbose_flag};
 use super::{pane_send, watch};
 
 /// How long [`steg_sdk::connect_handshaken`] may spend finding or
@@ -69,18 +71,17 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
     let autostart = autostart_flag(matches);
     let json = json_flag(matches);
     let quiet = quiet_flag(matches);
+    let verbose = verbose_flag(matches);
 
-    let (mut stream, mut connection) = match connect_and_handshake(autostart) {
+    let (mut stream, mut connection) = match connect_and_handshake(autostart, verbose) {
         Ok(pair) => pair,
         Err(status) => return status,
     };
+    note(verbose, &format!("calling {dotted}"));
 
     let (id, bytes) = match connection.call(&dotted, params) {
         Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("steg: {}", err.message);
-            return api_error_status(api, err.code);
-        }
+        Err(err) => return report_api_error(api, &err),
     };
     if let Err(err) = stream.write_all(&bytes) {
         eprintln!("steg: writing to the server: {err}");
@@ -90,14 +91,11 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
     match block_until_reply(&mut stream, &mut connection, id) {
         Ok(Response::Ok(value)) => match render(&method.returns, &value, json, quiet) {
             Ok(bytes) => {
-                if let Err(err) = std::io::stdout().write_all(&bytes) {
-                    eprintln!("steg: writing to stdout: {err}");
-                    return connect_error_status(&ConnectError::Io(err));
-                }
-                if streams {
+                let printed = print(&bytes);
+                if streams && printed == Printed::All {
                     return watch_events(api, &mut stream, &mut connection, timeout);
                 }
-                0
+                printed.status()
             }
             Err(err) => {
                 eprintln!("steg: {err}");
@@ -111,23 +109,22 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
                 connect_error_status(&ConnectError::Io(std::io::Error::other(err)))
             }
         },
-        Ok(Response::Error(err)) => {
-            eprintln!("steg: {}", err.message);
-            // R9 (`names-for-panes-nobody-named`): `err.candidates` is
-            // already populated server-side for `NoSuchTarget`/
-            // `AmbiguousTarget` (`map_kernel_error`) - this is the one
-            // place that field finally reaches a terminal, one candidate
-            // per line, after the message, only when there are any.
-            for candidate in &err.candidates {
-                eprintln!("{candidate}");
-            }
-            api_error_status(api, err.code)
-        }
+        Ok(Response::Error(err)) => report_api_error(api, &err),
         Err(err) => {
             eprintln!("steg: {err}");
             connect_error_status(&err)
         }
     }
+}
+
+/// Prints a refusal, then what the target could have been, one to a line
+/// (doc-2 section 4), and gives its exit status.
+pub(super) fn report_api_error(api: &Description, err: &ApiError) -> i32 {
+    eprintln!("steg: {}", err.message);
+    for candidate in &err.candidates {
+        eprintln!("{candidate}");
+    }
+    api_error_status(api, err.code)
 }
 
 /// Prints events until something ends the watch, and gives its exit status.
@@ -143,7 +140,8 @@ fn watch_events(
             eprintln!("steg: the watch's own {seconds} second timeout passed");
             api_error_status(api, ErrorCode::TimedOut)
         }
-        watch::Ended::ReaderGone => 0,
+        watch::Ended::ReaderGone => Printed::ReaderGone.status(),
+        watch::Ended::OutputFailed => Printed::Failed.status(),
         watch::Ended::Failed(err) => {
             eprintln!("steg: {err}");
             connect_error_status(&ConnectError::Io(err))
@@ -174,7 +172,10 @@ fn watch_events(
 /// in this crate would be a second place that decides which socket to dial
 /// (`.claude/rules/architecture.md`: the sdk is steg's public interface, and
 /// a consumer only ever supplies the transport).
-pub(super) fn connect_and_handshake(autostart: bool) -> Result<(UnixStream, Connection), i32> {
+pub(super) fn connect_and_handshake(
+    autostart: bool,
+    verbose: bool,
+) -> Result<(UnixStream, Connection), i32> {
     let binary = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => {
@@ -209,9 +210,12 @@ pub(super) fn connect_and_handshake(autostart: bool) -> Result<(UnixStream, Conn
         }
     };
 
-    if let Err(message) = parse_server_hello(&hello_payload) {
-        eprintln!("steg: {message}");
-        return Err(protocol_refused_status());
+    match parse_server_hello(&hello_payload) {
+        Ok(hello) => note(verbose, &format!("connected to {}", hello.server)),
+        Err(message) => {
+            eprintln!("steg: {message}");
+            return Err(protocol_refused_status());
+        }
     }
 
     Ok((stream, Connection::new(WireRole::Client, description())))

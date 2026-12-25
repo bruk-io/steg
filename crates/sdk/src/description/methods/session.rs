@@ -42,7 +42,8 @@ pub(super) fn session_methods() -> Vec<Method> {
         Method {
             name: method("session", "list"),
             summary: "Every session on the host".into(),
-            details: "One record per session, in the server's own order (R6).".into(),
+            // R6's order.
+            details: "One record per session, in the server's own order.".into(),
             params: Vec::new(),
             returns: Returns::Records {
                 fields: session_fields(),
@@ -126,7 +127,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                     "position",
                     ValueKind::Integer,
                     true,
-                    "Where it goes among the server's sessions",
+                    "Where it goes among the server's sessions, counted from 1",
                 ),
             ],
             returns: Returns::Nothing,
@@ -178,9 +179,9 @@ pub(super) fn session_methods() -> Vec<Method> {
         Method {
             name: method("session", "focus"),
             summary: "Ask a client to show this session".into(),
-            details: "A request to one client (R87), not a change to any server-held focus \
-                      (R88). The caller's request succeeds once the event naming the client \
-                      is queued; the server does not wait for it to be obeyed."
+            // R87. No focus the server holds changes (R88).
+            details: "A request to one client. It succeeds once the request is queued: the \
+                      server does not wait for the client to act on it."
                 .into(),
             params: vec![
                 target("The session to show. Defaults to the current session"),

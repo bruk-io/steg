@@ -37,10 +37,10 @@ pub(super) fn api_methods() -> Vec<Method> {
         Method {
             name: method("api", "show"),
             summary: "One method in full, or the whole API with no target".into(),
+            // Served for a client that cannot import the Rust value (decision-1).
             details: "With a method named, its parameters and documentation in full. With no \
-                      target, the whole API description — every method, event and error, and \
-                      the API's own version — in one answer, for a client that cannot import \
-                      the Rust value (decision-1: \"served to anyone who asks\")."
+                      target, the whole API description - every method, event and error, and the \
+                      API's own version - in one answer."
                 .into(),
             params: vec![target_of_kind(
                 ValueKind::Text,
@@ -57,14 +57,13 @@ pub(super) fn api_methods() -> Vec<Method> {
         Method {
             name: method("api", "call"),
             summary: "Call any method by name".into(),
+            // The selector is `method`, not the usual `target`, so that the called method's own
+            // `target` is a different key and travels through untouched (TASK-1.81).
             details: "For an agent, and for a method a plugin adds before the CLI knows it. \
                       Never the documented way to do something that has a command of its own. \
                       `method` names which method to call; every other parameter given is that \
-                      method's own, by its own declared names — nothing is nested under a second \
-                      key, so a method's parameters are never named twice. The selector is \
-                      `method`, not the usual `target`, precisely so that the called method's \
-                      own `target` (where it has one, such as `pane.split` or `setting.show`) \
-                      is a different key and travels through untouched (TASK-1.81)."
+                      method's own, by its own declared name. From the command line they are \
+                      read from standard input, as one JSON object."
                 .into(),
             params: vec![method_target("The method to call, by its dotted name")],
             returns: Returns::Text,

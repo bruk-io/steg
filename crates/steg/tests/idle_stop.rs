@@ -130,24 +130,24 @@ fn an_on_demand_server_with_no_clients_stops_itself_and_a_fresh_connect_afterwar
     // ordinary-timing case).
     let mut second = KillOnDrop::new(
         Command::new(steg_binary())
-            .args(["server", "start", "--on-demand"])
+            .args(["server", "start", "--on-demand", "--verbose"])
             .env("STEG_SERVER", &socket_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("the real steg binary should spawn"),
     );
-    let stdout = second
+    let stderr = second
         .child
-        .stdout
+        .stderr
         .take()
-        .expect("stdout was piped for this child");
+        .expect("stderr was piped for this child");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use std::io::BufRead;
         let mut line = String::new();
-        let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = std::io::BufReader::new(stderr).read_line(&mut line);
         let _ = tx.send(line);
     });
     let first_line = rx
@@ -155,7 +155,7 @@ fn an_on_demand_server_with_no_clients_stops_itself_and_a_fresh_connect_afterwar
         .expect("the second start should print a line within the bound");
     assert_eq!(
         first_line.trim(),
-        "started a new server",
+        "steg: started a new server",
         "a fresh start at the vacated path should become the server, not find one already there"
     );
     second.child.kill().ok();

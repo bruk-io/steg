@@ -212,16 +212,9 @@ fn spawn_steg_server_start(socket_path: &std::path::Path, on_demand: bool) -> Ch
         .expect("the real steg binary should spawn")
 }
 
-fn spawn_steg_server_start_capturing_stdout(
-    socket_path: &std::path::Path,
-    on_demand: bool,
-) -> Child {
-    let mut args = vec!["server", "start"];
-    if on_demand {
-        args.push("--on-demand");
-    }
+fn spawn_verbose_steg_server_start(socket_path: &std::path::Path) -> Child {
     Command::new(steg_binary())
-        .args(&args)
+        .args(["server", "start", "--verbose"])
         .env("STEG_SERVER", socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -287,20 +280,17 @@ fn explicit_start_stays_up_with_no_client_ever_connecting() {
 }
 
 /// AC #5's own exit-status/stdout table, proved by printing and timing: the
-/// moment the "started" line arrives, a single, unretried connect attempt
+/// moment `-v`'s "started" line arrives, a single, unretried connect attempt
 /// must already succeed - `Arbitration::Became` is only ever returned once
 /// `bind_with_mode` has already succeeded, so this would fail intermittently
 /// if that ordering were ever reversed.
 #[test]
 fn started_is_printed_only_after_the_socket_already_accepts() {
     let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
-    let mut server = KillOnDrop::new(spawn_steg_server_start_capturing_stdout(
-        &socket_path,
-        false,
-    ));
-    let stdout = server.child.stdout.take().expect("stdout was piped");
-    let first_line = read_one_line_bounded(stdout, Duration::from_secs(5));
-    assert_eq!(first_line, "started a new server");
+    let mut server = KillOnDrop::new(spawn_verbose_steg_server_start(&socket_path));
+    let stderr = server.child.stderr.take().expect("stderr was piped");
+    let first_line = read_one_line_bounded(stderr, Duration::from_secs(5));
+    assert_eq!(first_line, "steg: started a new server");
 
     // No retry, no wait at all - the connect either already succeeds, right
     // now, or this assertion fails.
@@ -325,14 +315,11 @@ fn a_fresh_start_replaces_the_socket_of_a_server_killed_outright() {
     wait_for_socket(&socket_path, Duration::from_secs(5));
     first.kill_now();
 
-    let mut second = KillOnDrop::new(spawn_steg_server_start_capturing_stdout(
-        &socket_path,
-        false,
-    ));
-    let stdout = second.child.stdout.take().expect("stdout was piped");
-    let first_line = read_one_line_bounded(stdout, Duration::from_secs(5));
+    let mut second = KillOnDrop::new(spawn_verbose_steg_server_start(&socket_path));
+    let stderr = second.child.stderr.take().expect("stderr was piped");
+    let first_line = read_one_line_bounded(stderr, Duration::from_secs(5));
     assert_eq!(
-        first_line, "started a new server",
+        first_line, "steg: started a new server",
         "a fresh start should replace the stale socket, not mistake it for a live one"
     );
 
@@ -374,6 +361,52 @@ fn an_untrusted_existing_file_refuses_with_status_4_and_names_the_reason() {
     );
 
     let _ = std::fs::remove_file(&not_a_socket);
+}
+
+/// doc-2 section 3: `start` prints nothing on success, whether it became the
+/// server or found one there.
+#[test]
+fn server_start_is_silent_on_success() {
+    let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
+    let mut server = KillOnDrop::new(
+        Command::new(steg_binary())
+            .args(["server", "start"])
+            .env("STEG_SERVER", &socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the real steg binary should spawn"),
+    );
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let start_again = |flags: &[&str]| {
+        Command::new(steg_binary())
+            .args(["server", "start"])
+            .args(flags)
+            .env("STEG_SERVER", &socket_path)
+            .output()
+            .expect("the real steg binary should run to completion")
+    };
+    let second = start_again(&[]);
+    assert_eq!(second.status.code(), Some(0));
+    assert!(second.stdout.is_empty() && second.stderr.is_empty());
+
+    let verbose = start_again(&["-v"]);
+    assert_eq!(verbose.status.code(), Some(0));
+    assert!(verbose.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&verbose.stderr),
+        "steg: a server is already running\n"
+    );
+
+    let mut stdout = server.child.stdout.take().expect("stdout was piped");
+    server.kill_now();
+    let mut printed = String::new();
+    stdout
+        .read_to_string(&mut printed)
+        .expect("reading what the first server printed");
+    assert_eq!(printed, "");
 }
 
 /// Real handshake over a real socket, with the sdk's own `Connection` -
@@ -957,12 +990,6 @@ fn typing_on_demand_at_a_shell_prompt_carries_on_attached_with_a_message() {
         "expected the carry-on-attached message, got {message:?}"
     );
 
-    let stdout = fixture.child.stdout.take().expect("stdout was piped");
-    let started_line = read_one_line_bounded(stdout, Duration::from_secs(5));
-    assert_eq!(
-        started_line, "started a new server",
-        "the server should still start - carry on, not refuse"
-    );
     assert!(
         UnixStream::connect(&socket_path).is_ok(),
         "the server should be answering despite not having detached"
@@ -1028,9 +1055,7 @@ fn server_start_no_on_demand_resolves_to_the_explicit_kind_and_never_attempts_to
     let stderr = fixture.child.stderr.take().expect("stderr was piped");
     assert_stream_stays_silent(stderr, Duration::from_millis(500));
 
-    let stdout = fixture.child.stdout.take().expect("stdout was piped");
-    let started_line = read_one_line_bounded(stdout, Duration::from_secs(5));
-    assert_eq!(started_line, "started a new server");
+    wait_for_socket(&socket_path, Duration::from_secs(5));
     assert!(
         UnixStream::connect(&socket_path).is_ok(),
         "the explicit server should be answering"
@@ -1060,9 +1085,7 @@ fn on_demand_given_after_no_on_demand_wins() {
          detach), got {message:?}"
     );
 
-    let stdout = fixture.child.stdout.take().expect("stdout was piped");
-    let started_line = read_one_line_bounded(stdout, Duration::from_secs(5));
-    assert_eq!(started_line, "started a new server");
+    wait_for_socket(&socket_path, Duration::from_secs(5));
 
     fixture.kill_now();
 }
@@ -1079,9 +1102,7 @@ fn no_on_demand_given_after_on_demand_wins() {
     let stderr = fixture.child.stderr.take().expect("stderr was piped");
     assert_stream_stays_silent(stderr, Duration::from_millis(500));
 
-    let stdout = fixture.child.stdout.take().expect("stdout was piped");
-    let started_line = read_one_line_bounded(stdout, Duration::from_secs(5));
-    assert_eq!(started_line, "started a new server");
+    wait_for_socket(&socket_path, Duration::from_secs(5));
     assert!(
         UnixStream::connect(&socket_path).is_ok(),
         "the explicit server should be answering"

@@ -9,6 +9,7 @@
 
 pub mod api_call;
 pub mod connect;
+mod console;
 mod describe;
 pub mod exit;
 mod output;
@@ -19,6 +20,7 @@ mod values;
 mod watch;
 
 pub use connect::run;
+pub use console::{Printed, note, print};
 pub use describe::align_two_columns;
 pub use params::extract_params;
-pub use tree::{NON_METHOD_COMMANDS, build};
+pub use tree::{NON_METHOD_COMMANDS, build, colour_choice, verbose_flag};

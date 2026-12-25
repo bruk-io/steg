@@ -335,3 +335,83 @@ fn every_target_shaped_parameter_help_names_the_forms_a_target_can_take() {
         "no non-target parameter was found in the whole tree - this test proved nothing"
     );
 }
+
+/// Calls `check` with the long help of every command and the words that name it.
+fn for_each_help(command: &mut Command, path: &str, check: &mut impl FnMut(&str, &str)) {
+    let path = format!("{path} {}", command.get_name());
+    check(&path, &command.render_long_help().to_string());
+    for sub in command.get_subcommands_mut() {
+        for_each_help(sub, &path, check);
+    }
+}
+
+/// doc-2 section 5: help is usage for this exact command. Where a rule came
+/// from belongs in a comment.
+#[test]
+fn no_help_cites_a_document_a_task_or_a_requirement() {
+    let cites = |word: &str| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        ["TASK-", "doc-", "decision-", "R"].iter().any(|prefix| {
+            word.strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        }) || word == "orchestrator"
+    };
+    assert!(cites("(TASK-1.46)") && cites("R99).") && !cites("Refuse"));
+    for_each_help(&mut build(&description()), "", &mut |path, help| {
+        let found: Vec<&str> = help.split_whitespace().filter(|word| cites(word)).collect();
+        assert!(found.is_empty(), "{path}: {found:?}");
+    });
+}
+
+#[test]
+fn every_command_and_noun_says_what_it_is() {
+    let api = description();
+    let mut tree = build(&api);
+    let root = tree.render_help().to_string();
+    for noun in api.nouns() {
+        let summary = steg_sdk::noun_summary(noun).expect("every noun has a summary");
+        let first_words: Vec<&str> = summary.split_whitespace().take(4).collect();
+        assert!(root.contains(&first_words.join(" ")), "{noun}: {root}");
+        let own = tree
+            .find_subcommand_mut(noun)
+            .expect("a noun is a command")
+            .render_help()
+            .to_string();
+        assert!(own.starts_with(summary), "{noun}: {own}");
+    }
+}
+
+#[test]
+fn help_shows_what_kind_of_value_a_flag_takes() {
+    let help = |noun: &str, verb: &str| {
+        build(&description())
+            .find_subcommand_mut(noun)
+            .and_then(|noun| noun.find_subcommand_mut(verb))
+            .expect("a described command")
+            .render_help()
+            .to_string()
+    };
+    assert!(help("pane", "split").contains("--cwd <path>"));
+    assert!(help("pane", "swap").contains("--with <target>"));
+    let wait = help("pane", "wait");
+    assert!(
+        wait.contains("--timeout <n>") && wait.contains("seconds"),
+        "{wait}"
+    );
+}
+
+/// doc-2 section 5: every command takes these.
+#[test]
+fn every_command_takes_the_flags_every_command_has() {
+    for flag in [
+        "-v",
+        "--verbose",
+        "--no-color",
+        "--no-input",
+        "-q",
+        "--json",
+    ] {
+        parse(&["session", "list", flag]);
+        parse(&[flag, "session", "list"]);
+    }
+}

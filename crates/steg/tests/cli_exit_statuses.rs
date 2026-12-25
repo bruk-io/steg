@@ -178,6 +178,22 @@ fn no_autostart_with_nothing_running_exits_4() {
     );
 }
 
+/// The reason the started server gave, not a wait for one that never comes.
+#[test]
+fn a_server_that_cannot_start_exits_4_and_says_why() {
+    let (_socket_dir, not_a_socket) = scoped_socket_path("not-a-socket");
+    std::fs::write(&not_a_socket, b"not a socket").expect("writing the plain file");
+    let started = std::process::Command::new(steg_binary())
+        .args(["server", "start"])
+        .env("STEG_SERVER", &not_a_socket)
+        .output()
+        .expect("the real steg binary should run to completion");
+    let listed = run_steg(&["session", "list"], &not_a_socket);
+    assert_eq!(listed.status.code(), Some(4));
+    assert!(stderr_of(&listed).contains("could not start a server: "));
+    assert_eq!(stderr_of(&listed), stderr_of(&started));
+}
+
 // --- status 0, and AC #3 (--json, and its contrast) ------------------------
 
 /// AC #1's success path and AC #3's own criterion in one: a real

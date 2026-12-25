@@ -72,7 +72,7 @@ pub fn render(
 ) -> Result<Vec<u8>, RenderError> {
     match returns {
         Returns::Nothing => render_nothing(),
-        Returns::Identifier { .. } => render_identifier(value, json),
+        Returns::Identifier { .. } => render_identifier(value, json, quiet),
         Returns::Record { fields } => render_record(fields, value, json, quiet),
         Returns::Records { fields } => render_records(fields, value, json, quiet),
         Returns::Text => render_text(value, json, quiet),
@@ -89,21 +89,24 @@ fn render_nothing() -> Result<Vec<u8>, RenderError> {
 
 /// `Returns::Identifier`: the reply is `{"id": "..."}` (confirmed against
 /// `cli_exit_statuses.rs`'s own existing JSON-round-trip test). `--json`
-/// prints that object unchanged; otherwise (`-q` or not - doc-2 section 5:
-/// "where it prints one new identifier, that is unchanged") the bare id
-/// alone on a line.
-fn render_identifier(value: &Value, json: bool) -> Result<Vec<u8>, RenderError> {
-    if json {
+/// prints that object unchanged, or with `-q` an array of the one id;
+/// otherwise (`-q` or not - doc-2 section 5: "where it prints one new
+/// identifier, that is unchanged") the bare id alone on a line.
+fn render_identifier(value: &Value, json: bool, quiet: bool) -> Result<Vec<u8>, RenderError> {
+    if json && !quiet {
         return Ok(json_line(value));
     }
     let id = string_field(value, "id")?;
+    if json {
+        return Ok(json_line(&Value::Array(vec![Value::String(id)])));
+    }
     Ok(line(&id))
 }
 
 /// `Returns::Record`: one object. `--json` prints it unchanged; plain
 /// text is `render_fields`'s own aligned `field: value` lines (R4,
 /// `display_order`'s own order); `-q` reduces to `fields[0]`'s own value
-/// alone (decision 4) - checked directly: `"id"` is already `fields[0]`
+/// alone (decision 4), in an array of one with `--json` - checked directly: `"id"` is already `fields[0]`
 /// everywhere a record has one (`session`/`tab`/`pane`/`client`'s own
 /// `_fields()` functions), so this is a generalisation of "the full
 /// identifier," not a second rule. A record with no declared fields at
@@ -123,7 +126,7 @@ fn render_record(
     if quiet {
         let first = field_value(object, &fields[0].name);
         return Ok(if json {
-            json_line(&first)
+            json_line(&Value::Array(vec![first]))
         } else {
             line(&scalar_text(&first))
         });
@@ -658,17 +661,14 @@ mod tests {
         assert_eq!(as_text(bytes), "{\"id\":\"abc123\"}\n");
     }
 
-    /// Decision 5's own wording ("that is unchanged"): `-q` makes no
-    /// difference to `Identifier`, plain or `--json`.
     #[test]
-    fn identifier_quiet_is_the_same_as_without_quiet_either_way() {
+    fn identifier_quiet_is_unchanged_as_text_and_an_array_of_one_as_json() {
         let returns = Returns::Identifier { of: "pane".into() };
         let value = json!({"id": "abc123"});
-        for json_flag in [false, true] {
-            let with_quiet = render(&returns, &value, json_flag, true).unwrap();
-            let without_quiet = render(&returns, &value, json_flag, false).unwrap();
-            assert_eq!(with_quiet, without_quiet, "json={json_flag}");
-        }
+        let text = render(&returns, &value, false, true).unwrap();
+        assert_eq!(as_text(text), "abc123\n");
+        let json = render(&returns, &value, true, true).unwrap();
+        assert_eq!(as_text(json), "[\"abc123\"]\n");
     }
 
     #[test]
@@ -873,13 +873,13 @@ mod tests {
     }
 
     #[test]
-    fn record_quiet_with_json_prints_fields_zero_as_json() {
+    fn record_quiet_with_json_is_an_array_of_fields_zero_alone() {
         let returns = Returns::Record {
             fields: id_label_fields(),
         };
         let value = json!({"id": "s1", "label": "work"});
         let bytes = render(&returns, &value, true, true).unwrap();
-        assert_eq!(as_text(bytes), "\"s1\"\n");
+        assert_eq!(as_text(bytes), "[\"s1\"]\n");
     }
 
     /// Decision 4's second clause, proved only here - no described method

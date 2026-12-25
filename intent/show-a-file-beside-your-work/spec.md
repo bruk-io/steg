@@ -147,7 +147,8 @@ Checked by: a command-line test of the two help texts.
 - `crates/server/src/viewer.rs` (new): the checks of R5, R11 and R12, the viewer's arguments and environment, and feeding piped content.
 - `crates/server/src/runtime/start.rs` and `dispatch/pane.rs`: split, new tab, reuse and replace. Replacing ends the old viewer before the new one starts.
 - `crates/steg/src/cli/`: resolves a relative path, reads standard input for `--file -`, and refuses the mixes of R19. No command is added.
-- The app is not changed. The pane it draws is an ordinary one, and a search of the design export under `design/` found nothing about viewers.
+- The app is not changed. The pane it draws is an ordinary one.
+- The design artifact (decision-10, version `1798168242-fe7a`): a text search of its twelve pages under `project/` on 2026-12-25 found no drawing of a viewer. The nearest passages are about the config file: `project/States.dc.html`, "Settings", says "the last row opens it in a pane", and `project/App.dc.html`, `openSettingsFile`, adds a tab with a pane titled `config.py`; that is `keep-settings-in-a-python-config` R20, an editor and not a viewer. doc-10's table of what belongs to which release lists "Showing a file in a pane | M2 | doc-12" under "In the design", but no drawing of it was found, so this spec takes no appearance from the design.
 
 **Against the documents.** This delivers doc-12 R64, R67, R68 and R71, and R63 in part: the viewer is built in, not chosen by the file's type, until R69 is built. That also departs, until then, from doc-12 R65's "R63 runs whatever program the config maps to the file's type", and from the same words in doc-2 section 8 and decision-4 A5. doc-2 says a reused pane is left alone; R8 starts an ended one again. None of those documents is edited here, and no decision record needs to change: decision-4 A5's flags are built as written, and its viewer from the config is what R69 adds.
 

@@ -11,7 +11,14 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::error::Error;
 use crate::outbound::Outbound;
+use crate::pty::{LaunchSpec, ProgramLauncher, RealLauncher, SpawnedProgram};
+
+/// The same file the tests under `tests/` use: it needs only what is
+/// imported here, which has the same names on either side.
+#[path = "../tests/support/held_pane.rs"]
+pub(crate) mod held_pane;
 
 /// Runs `body` on its own thread and waits up to `bound` for it to
 /// finish, panicking - naming `what` and `bound` - if it does not. Not a

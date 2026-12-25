@@ -442,8 +442,8 @@ impl Runtime {
     ///
     /// Never blocks on the program: `PaneHandle::send_input` only enqueues
     /// onto the pane's own unbounded command channel (a non-blocking
-    /// `mpsc::Sender::send`) - the pty write itself happens later, on that
-    /// pane's own worker thread, not this one. `Tree::note_input`'s `Err`
+    /// `mpsc::Sender::send`) - the pty write itself happens later, on the
+    /// run's own writer thread (`crate::program_input`), not this one. `Tree::note_input`'s `Err`
     /// (`ClientNotFound`/`ClientNotViewingPane`) is never reached in
     /// practice - `connection.rs`'s own `stream_panes` only ever names a
     /// pane this connection's `client` is currently attached to - but is
@@ -570,6 +570,7 @@ mod tests {
     use crate::runtime::testing::{
         TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, login, test_base_env, test_random,
     };
+    use crate::test_support::held_pane::{HOLDING_SIZE, HoldingLauncher};
 
     // --- `trim_page_to_budget` (the re-review's own finding) -------------
 
@@ -1150,12 +1151,8 @@ mod tests {
     /// busy delays only its own capture, never an unrelated request on a
     /// healthy pane - modelled directly on `runtime::attach::tests::
     /// attach_pane_on_a_busy_panes_own_worker_does_not_stall_an_
-    /// unrelated_requests_lock` (that test's own doc has the full
-    /// reasoning for the flood size: 70MB x 15 sends, the number that
-    /// file's own worker found necessary - a smaller flood let the
-    /// worker catch up before the real check ran, passing for the wrong
-    /// reason, so this reuses the already-measured number rather than
-    /// re-guessing it).
+    /// unrelated_requests_lock`, with the busy pane's worker held the
+    /// same way.
     ///
     /// Negative control, run by hand against this exact test (not
     /// committed as a toggle): editing `capture_and_dispatch` to call
@@ -1171,8 +1168,9 @@ mod tests {
 
         use steg_sdk::Request;
 
+        let launcher = Arc::new(HoldingLauncher::default());
         let runtime = Arc::new(Runtime::new(
-            Arc::new(RealLauncher::default()),
+            Arc::clone(&launcher) as _,
             login(),
             TEST_GRACE,
             TEST_TICK,
@@ -1228,21 +1226,14 @@ mod tests {
             (pane, format!("{busy_session_id}:{}.{pane}", tab.id()))
         };
 
-        // Wedges the busy pane's own worker inside a real `write_all`
-        // (see this test's own doc for the flood size's own provenance).
         {
             let state = runtime.state.lock().unwrap();
-            let handle = state.panes.get(&busy_pane).unwrap();
-            let chunk = vec![b'x'; 70 * 1024 * 1024];
-            for _ in 0..15 {
-                let _ = handle.send_input(chunk.clone());
-            }
+            let (cols, rows) = HOLDING_SIZE;
+            state.panes[&busy_pane].resize(cols, rows).unwrap();
         }
+        launcher.wait_until_held();
 
-        // The wedged pane's own capture, on its own thread - never
-        // joined (there is no bound on how long a program that never
-        // reads its own stdin keeps a `write_all` blocked), abandoned
-        // once this test's own process ends.
+        // The held pane's own capture, on its own thread.
         let stuck_runtime = Arc::clone(&runtime);
         let stuck_description = description.clone();
         let stuck_context = context;
@@ -1282,12 +1273,13 @@ mod tests {
             .unwrap_or_else(|_| {
                 panic!(
                     "an unrelated pane.capture must answer within a bound even while a \
-                     different pane's own worker is stuck on a real write_all"
+                     different pane's own worker is stuck"
                 )
             });
         assert!(
             matches!(response, steg_sdk::Response::Ok(_)),
             "{response:?}"
         );
+        launcher.let_go();
     }
 }

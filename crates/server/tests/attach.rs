@@ -16,7 +16,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -25,11 +25,18 @@ use steg_sdk::{
     Response, ScreenUpdate, TreeEvent, WireRole as Role, description, encode_frame,
     parse_server_hello,
 };
-use steg_server::{LoginShell, ServerConfig, Stopper, serve};
+use steg_server::{
+    Error, LaunchSpec, LoginShell, ProgramLauncher, RealLauncher, ServerConfig, SpawnedProgram,
+    Stopper, serve,
+};
 
 #[path = "support/mod.rs"]
 mod support;
 use support::{ScopedTempDir, run_bounded, scoped_socket_path};
+
+#[path = "support/held_pane.rs"]
+mod held_pane;
+use held_pane::{HOLDING_SIZE, HoldingLauncher};
 
 #[path = "support/resize.rs"]
 mod resize;
@@ -60,11 +67,18 @@ fn test_login() -> LoginShell {
 }
 
 fn start_server() -> (ScopedTempDir, PathBuf, Stopper, std::thread::JoinHandle<()>) {
+    start_server_with(Arc::new(RealLauncher::default()))
+}
+
+fn start_server_with(
+    launcher: Arc<dyn ProgramLauncher>,
+) -> (ScopedTempDir, PathBuf, Stopper, std::thread::JoinHandle<()>) {
     let (socket_dir, socket_path) = scoped_socket_path("s.sock");
     let config = ServerConfig {
         socket_path: Some(socket_path.clone()),
         handshake_timeout: Duration::from_secs(5),
         login: test_login(),
+        launcher,
         ..ServerConfig::default()
     };
     let stop = Stopper::new();
@@ -93,8 +107,8 @@ fn stop_server(stop: &Stopper, handle: std::thread::JoinHandle<()>) {
     // FORCE_JOIN_TIMEOUT` (2s + 2s + 2s = 6s, this file's own comment
     // above `pane_close_force_returns_within_its_bound_even_while_the_
     // panes_own_worker_is_stuck`), plus `force_end`'s own pass 6
-    // (`join_worker`) running sequentially per pane - the flood tests
-    // below stop a server with two panes (`stuck_pane`/`other_pane`),
+    // (`join_worker`) running sequentially per pane - some tests below
+    // stop a server with two panes (`stuck_pane`/`other_pane`),
     // so up to one more `FORCE_JOIN_TIMEOUT` (2s) on top, ~10s nominal
     // worst case for this file's own tests specifically. That same test's
     // own already-reviewed bound for a single force_end-involving wait
@@ -103,9 +117,8 @@ fn stop_server(stop: &Stopper, handle: std::thread::JoinHandle<()>) {
     // itself not quite enough: this exact join measured over 32s once.
     // Applying that same ~5x multiplier to the two-pane nominal (10s)
     // gives ~50s; 90s keeps real margin above both that and the one
-    // measured run, while staying well under `cross_process_flood_
-    // guard`'s own 180s and the 900s per-step ceiling `steg-quiet`
-    // itself imposes (`tools/src/steg_tools/quiet.py`).
+    // measured run, while staying well under the 900s per-step ceiling
+    // `steg-quiet` itself imposes (`tools/src/steg_tools/quiet.py`).
     run_bounded(
         "the server thread to end after stop()",
         Duration::from_secs(90),
@@ -122,7 +135,7 @@ fn stop_server(stop: &Stopper, handle: std::thread::JoinHandle<()>) {
 /// below, is set here once and relied on by every helper in this file
 /// that does not pass its own explicit bound (`call_and_read_reply`,
 /// `reply_within`'s own restore step) - 15s, not the 5s this was before
-/// TASK-1.123, which this file's own sighted flood-test starvation
+/// TASK-1.123, which a starved run of this file's own tests
 /// (this task's own notes) found was the tightest bound in the file:
 /// a liveness margin proving "answers at all" under this machine's own
 /// concurrent CPU contention, the same reasoning this file's own
@@ -1527,165 +1540,31 @@ fn a_frame_on_an_already_detached_stream_closes_the_connection() {
     stop_server(&stop, handle);
 }
 
-/// Floods a non-reading program's pty with enough input to keep that
-/// pane's own worker thread genuinely busy inside a real `write_all` for
-/// a bounded-but-real stretch of wall-clock time - measured directly on
-/// this machine (`pty_block_test2.py`, this task's own scratch script,
-/// not committed): a pty with nobody reading its slave does not refuse
-/// further writes here at any size this task tried (up to 370 MB over
-/// 10 s) - it sustains a steady, bounded throughput (~37 MB/s) instead of
-/// the hard, buffer-exhaustion block a Linux `n_tty` queue gives. Either
-/// shape proves the same thing this task's own plan needs (the worker
-/// thread's `write_all` stays busy, not returned, for a real stretch of
-/// time): 20 chunks of 7 MB (under the wire's own 8 MiB frame cap,
-/// decision-2 section 3), each its own `PaneCommand::Input` behind the
-/// last on the pane's own command queue, keeps that worker busy for
-/// several real seconds - comfortably past every bounded check below,
-/// without making the whole test suite slow.
-fn flood_stdin(stream: &mut UnixStream, connection: &Connection, attachment_stream: u32) {
-    let chunk = vec![b'x'; 7 * 1024 * 1024];
-    for _ in 0..10 {
-        send_input(stream, connection, attachment_stream, &chunk);
-    }
+/// Holds `pane`'s own thread, through an attachment `connection` already has: every command
+/// sent to the pane after this waits until `launcher` lets it go.
+fn hold_pane(
+    launcher: &HoldingLauncher,
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    pane: &str,
+) {
+    let (columns, rows) = HOLDING_SIZE;
+    let response = declare_size(stream, connection, &tab_path_of(pane), columns, rows);
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    launcher.wait_until_held();
+    // `declare_size` leaves its own short timeout on the socket.
+    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
 }
 
-/// Every test that calls [`flood_stdin`] holds this for its own whole
-/// body: `cargo test`'s default thread-per-test parallelism would
-/// otherwise run several of these at once, each assuming close to this
-/// machine's own full measured throughput (`flood_stdin`'s own doc) -
-/// true one at a time, not guaranteed when several compete for the same
-/// underlying pty/socket I/O at once. Every other test in this file is
-/// unaffected: only the handful that actually flood take this lock.
-static FLOOD_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// Where the flood tests' own cross-process lock file lives - outside
-/// every worktree, the same reasoning `tools/src/steg_tools/
-/// quiet.py::lock_directory` already uses for TASK-1.132's own slots:
-/// never `$TMPDIR`/`std::env::temp_dir()` (per-worktree-sandboxed, and
-/// the whole point here is to serialise *across* worktrees, the
-/// opposite of every other path in this file, which is deliberately
-/// unique per test) - `$XDG_CACHE_HOME/steg/test-locks`, else
-/// `$HOME/.cache/steg/test-locks`.
-fn flood_lock_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(
-                std::env::var_os("HOME")
-                    .expect("HOME should be set on any machine this test suite runs on"),
-            )
-            .join(".cache")
-        });
-    base.join("steg")
-        .join("test-locks")
-        .join("attach-flood.lock")
-}
-
-/// Acquires the machine-wide, cross-process flood-test lock, bounded
-/// (TASK-1.123): a watchdog thread does the real, possibly-blocking
-/// `flock` (`nix::fcntl::Flock::lock`, `FlockArg::LockExclusive` - the
-/// same primitive `arbiter.rs` already uses for the arbiter's own lock,
-/// just blocking here instead of non-blocking), and this thread waits
-/// on it through a bounded channel receive (the same `run_bounded`
-/// shape `tests/support/mod.rs` already has) - a wait for the lock
-/// itself fails this test with a message naming what it waited for,
-/// rather than becoming the next unbounded wait this task was meant to
-/// remove.
-///
-/// Released by the OS the instant the returned guard's own fd closes,
-/// for any reason including this process being `SIGKILL`ed -
-/// `nix::fcntl::Flock`'s own `Drop` already unlocks explicitly on an
-/// ordinary exit, and the kernel does the identical thing regardless
-/// once the fd table is torn down
-/// (`tools/src/steg_tools/quiet.py::held_slot`'s own doc states the
-/// same guarantee, for the same reason: "the kernel drops the flock the
-/// instant this process's last reference to that fd closes... There is
-/// no lock, pid, or state file recording who holds a slot, so a killed
-/// run leaves nothing behind to clean up"). No stale-lock detection or
-/// cleanup code is written here because none is needed.
-///
-/// Does not deadlock with TASK-1.132's own two machine-wide cargo
-/// slots: a worktree that already holds one of those two slots never
-/// needs the *other* one to finish its own run, and never releases its
-/// held slot back mid-run for someone else to use - this lock is the
-/// only *additional* resource a flood test ever waits on beyond what it
-/// already, irrevocably holds, so at most one side of this lock is ever
-/// waiting, and the side holding it is never itself waiting on anything
-/// the waiter holds. A cycle needs two resources each side waits on in
-/// opposite order; the slot-then-lock ordering here (a slot is always
-/// acquired before this lock is ever requested, and released only after
-/// this lock already was) rules that out by construction.
-///
-/// # Panics
-/// If the lock could not be acquired within 180s, or failed for a
-/// reason other than contention.
-///
-/// 180s, not 60s (TASK-1.143): the five tests that take this lock run
-/// four-to-a-worktree (the four `steg-server` feature variants `just
-/// check` builds), so one worktree's own run alone can already queue up
-/// to 20 acquisitions of this one machine-wide lock; a second worktree
-/// building at the same time, slowing down whichever process currently
-/// holds it, adds more queue depth on top. Measured directly, not
-/// guessed: TASK-1.143's own bounded experiment ran these four binaries
-/// together twice with two sibling `cargo build --workspace` processes
-/// genuinely overlapping as load - 3 of those 8 runs (2 repetitions x 4
-/// binaries) failed, every one of them
-/// `a_second_connections_control_call_is_not_blocked_by_a_stuck_panes_
-/// lock_held_attach` and no other test in this file, every one of them at
-/// the old 60s bound - while every one of those same 8 runs' own total
-/// suite time (31 tests each, including the other four already-guarded
-/// tests) still finished within about 150s. 180s is comfortably past that
-/// observed worst case, still a liveness bound rather than removed
-/// (AC #4), and still well inside `steg-quiet`'s own 900s per-step
-/// timeout (`tools/src/steg_tools/quiet.py`), the bound that would
-/// otherwise kill this whole test binary first.
-fn cross_process_flood_guard() -> nix::fcntl::Flock<std::fs::File> {
-    let path = flood_lock_path();
-    std::fs::create_dir_all(
-        path.parent()
-            .expect("flood_lock_path always returns a path with a parent"),
-    )
-    .expect("creating the flood lock's own directory should succeed");
-    let file =
-        std::fs::File::create(&path).expect("creating/opening the flood lock file should succeed");
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive);
-        let _ = tx.send(result.map_err(|(_file, errno)| errno));
-    });
-    let bound = Duration::from_secs(180);
-    match rx.recv_timeout(bound) {
-        Ok(Ok(locked)) => locked,
-        Ok(Err(errno)) => {
-            panic!("could not lock the cross-process flood-test lock at {path:?}: {errno}")
-        }
-        Err(_) => panic!(
-            "timed out after {bound:?} waiting for the cross-process flood-test lock at {path:?} - \
-             another worktree's own flood test held it for longer than this bound allows"
-        ),
-    }
-}
-
-/// AC #1's own cost, proven directly (TASK-1.114's plan, §1 and proof
-/// item 9): flooding a program that never reads its stdin at all (`sleep`)
-/// makes that *one* pane's own worker thread stuck in a blocking
-/// `write_all` - proven here, not assumed, by a second `pane.attach` to
-/// the very same pane never getting a reply (it queues behind the stuck
-/// write on that pane's own command channel) - while, on bounded waits,
-/// (a) a plain control call on the *same* connection still answers and
-/// (b) a second, unrelated pane on the same connection still receives
-/// updates. If either (a) or (b) ever failed, that would be a real
-/// regression this plan names nowhere as a limit, not something to
-/// accept - this test's job is to confirm nothing beyond the one named
-/// limit (that stuck pane's own screen freezing) rides along with it.
+/// A pane whose own thread is stuck costs only what is asked of that pane. A second
+/// `pane.attach` to it gets no reply, and, on bounded waits, (a) a second, unrelated pane on the
+/// same connection still receives updates meanwhile, and (b) a plain control call on the same
+/// connection, which reads one request at a time and so waits behind that attach, answers once
+/// the pane goes on.
 #[test]
 fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pane() {
-    let _flood_guard = FLOOD_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _cross_process_guard = cross_process_flood_guard();
-    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let launcher = Arc::new(HoldingLauncher::default());
+    let (_socket_dir, socket_path, stop, handle) = start_server_with(Arc::clone(&launcher) as _);
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
     let stuck_pane = new_pane_running(
@@ -1699,9 +1578,9 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
         vec!["sh", "-c", "while true; do echo flooding; sleep 0.02; done"],
     );
 
-    let attached_stuck = attach(&mut stream, &mut connection, &stuck_pane);
+    let _attached_stuck = attach(&mut stream, &mut connection, &stuck_pane);
     let attached_other = attach(&mut stream, &mut connection, &other_pane);
-    // At least one real update from the other pane before flooding, so
+    // At least one real update from the other pane before the hold, so
     // this test's own later check (another update still arrives) proves
     // something that was genuinely still flowing, not a pane that
     // happened never to produce anything.
@@ -1712,11 +1591,10 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
         Duration::from_secs(5),
     );
 
-    flood_stdin(&mut stream, &connection, attached_stuck.stream);
+    hold_pane(&launcher, &mut stream, &mut connection, &stuck_pane);
 
     // Proof the stuck pane's own worker really is stuck: a second attach
-    // to it, queued behind the flood on that pane's own command channel,
-    // gets no reply within a short, bounded window.
+    // to it gets no reply within a short, bounded window.
     let mut params = Map::new();
     params.insert("target".to_string(), json!(stuck_pane));
     let (stuck_attach_id, bytes) = connection
@@ -1734,16 +1612,24 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
         "the stuck pane's own worker answered a second attach - it was not actually stuck: {reply:?}"
     );
 
-    // (a) a plain control call on the same connection still answers -
+    // (a) the other pane still receives updates while the first is stuck.
+    let _ = next_update(
+        &mut stream,
+        &mut connection,
+        attached_other.stream,
+        Duration::from_secs(15),
+    );
+
+    // (b) a plain control call on the same connection answers once the pane goes on -
     // `reply_within`, not `call_and_read_reply`: the abandoned second
-    // attach's own reply (above) is still outstanding and will arrive on
-    // this same connection at some later, unpredictable point once the
-    // flood drains, so this call must skip past it by id, not assume the
-    // next reply frame is its own.
+    // attach's own reply (above) arrives first on this same connection,
+    // so this call must skip past it by id, not assume the next reply
+    // frame is its own.
     let mut params = Map::new();
     params.insert("target".to_string(), json!(other_pane));
     let (show_id, bytes) = connection.call("pane.show", params).expect("a valid call");
     stream.write_all(&bytes).unwrap();
+    launcher.let_go();
     // 15s, not 5s: this only has to prove the control call answers *at
     // all* (never truly stuck), not race a tight deadline against this
     // machine's own, unrelated CPU contention - `just check` runs several
@@ -1755,17 +1641,8 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
         show_id,
         Duration::from_secs(15),
     )
-    .expect("pane.show must answer within a bound, even with the other pane stuck");
+    .expect("pane.show must answer within a bound once the stuck pane goes on");
     assert!(matches!(response, Response::Ok(_)), "{response:?}");
-
-    // (b) the other pane still receives updates - 15s for the same
-    // contention-margin reason as the control call above.
-    let _ = next_update(
-        &mut stream,
-        &mut connection,
-        attached_other.stream,
-        Duration::from_secs(15),
-    );
 
     stop_server(&stop, handle);
 }
@@ -1777,17 +1654,13 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
 ///
 /// `an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_
 /// another_pane`, above, issues every one of its calls over a single
-/// connection - its own `(a)` check only proves that *this* connection's
-/// read loop eventually gets back around to `pane.show` once the stuck
-/// pane's worker drains (`connection.rs`'s own `run_post_handshake` reads
-/// and handles one request at a time per connection, so that much is true
-/// of a perfectly healthy server too, and would pass even if every other
-/// connection in the process were also frozen).
+/// connection, which reads and handles one request at a time
+/// (`connection.rs`'s own `run_post_handshake`), so its control call waits
+/// for the stuck pane on a perfectly healthy server too.
 ///
 /// This test instead issues `pane.show` from a *second*, otherwise idle
-/// connection, opened only after the first connection's own attach to the
-/// stuck pane is already known-stuck (the same proof `(a)` above uses: no
-/// reply within a short bound). `connection.rs` intercepts `pane.attach`
+/// connection, once the first connection's own attach to the
+/// stuck pane is known to be stuck (no reply within a short bound). `connection.rs` intercepts `pane.attach`
 /// before `Runtime::handle`'s own generic path (`Runtime::attach_pane`),
 /// and `pane.show` reaches that generic path, which needs `Runtime::lock`
 /// the same as everything else - so if `attach_pane` ever holds that lock
@@ -1795,11 +1668,9 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
 /// connection's unrelated `pane.show` queues up behind it too, and this
 /// test fails.
 ///
-/// 2s, not 15s: unlike the "eventually drains" checks above, this one
-/// does not wait on the stuck pane at all if the server is healthy - nothing
-/// here competes with the pty flood for a multi-second event, so a bound
-/// this much tighter than this file's own "eventually drains" margin still
-/// has plenty of room for `just check`'s own concurrent CPU contention.
+/// 2s, not 15s: this one does not wait on the stuck pane at all if the
+/// server is healthy, so a bound this much tighter still has plenty of
+/// room for `just check`'s own concurrent CPU contention.
 ///
 /// Control (TASK-1.114, following TASK-1.47's own review finding that
 /// `Runtime::attach_pane` holds the runtime lock across `PaneHandle::
@@ -1809,25 +1680,10 @@ fn an_unresponsive_panes_own_commands_do_not_stall_the_connection_or_another_pan
 /// held across the wait today. Recorded passing once TASK-1.47's
 /// restructuring (not touched by this task) stops holding the lock across
 /// that wait.
-///
-/// 12x `flood_stdin`'s own batch (840MB, not 70MB), on a dedicated
-/// connection used for nothing else: this measured (an earlier draft of
-/// this test, using `flood_stdin`'s own 70MB) draining well inside the 2s
-/// bound below - too fast to tell a held lock apart from a released one,
-/// since either way the real check would then be answered by a fully
-/// recovered worker, not a stuck one. The sending side itself never
-/// blocks on the pty at all - it is a socket write the server's reader
-/// drains into the pane's own unbounded command channel - so sending 12x
-/// the data does not cost anywhere near 12x the wall-clock time; only the
-/// one pane worker's own serial, blocking pty writes do, and those stay
-/// well behind both bounded checks below.
 #[test]
 fn a_second_connections_control_call_is_not_blocked_by_a_stuck_panes_lock_held_attach() {
-    let _flood_guard = FLOOD_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _cross_process_guard = cross_process_flood_guard();
-    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let launcher = Arc::new(HoldingLauncher::default());
+    let (_socket_dir, socket_path, stop, handle) = start_server_with(Arc::clone(&launcher) as _);
     let (mut stream_a, mut connection_a) = connect_and_handshake(&socket_path);
 
     let stuck_pane = new_pane_running(
@@ -1843,7 +1699,7 @@ fn a_second_connections_control_call_is_not_blocked_by_a_stuck_panes_lock_held_a
     let _attached_other = attach(&mut stream_a, &mut connection_a, &other_pane);
 
     // The second connection used for the real check below, opened and
-    // handshaken *before* the flood starts: a brand new connection's own
+    // handshaken *before* the pane is stuck: a brand new connection's own
     // handshake needs `Runtime::register_subscriber` (TASK-1.46 §7),
     // which takes `Runtime::lock` too, so opening it only after the pane
     // is already stuck would at best conflate "a new connection can even
@@ -1853,24 +1709,11 @@ fn a_second_connections_control_call_is_not_blocked_by_a_stuck_panes_lock_held_a
     // connection's own later `pane.show`, not by its own handshake.
     let (mut stream_b, mut connection_b) = connect_and_handshake(&socket_path);
 
-    // A dedicated connection for the flood, so nothing else this test
-    // does ever shares a socket with it.
-    let (mut flood_stream, mut flood_connection) = connect_and_handshake(&socket_path);
-    let attached_stuck = attach(&mut flood_stream, &mut flood_connection, &stuck_pane);
-    let chunk = vec![b'x'; 7 * 1024 * 1024];
-    for _ in 0..120 {
-        send_input(
-            &mut flood_stream,
-            &flood_connection,
-            attached_stuck.stream,
-            &chunk,
-        );
-    }
+    let _attached_stuck = attach(&mut stream_a, &mut connection_a, &stuck_pane);
+    hold_pane(&launcher, &mut stream_a, &mut connection_a, &stuck_pane);
 
     // Proof the stuck pane's own worker really is stuck, the same shape
-    // as the single-connection test above: a second attach to it, queued
-    // behind the flood on that pane's own command channel, gets no reply
-    // within a short, bounded window.
+    // as the single-connection test above.
     let mut params = Map::new();
     params.insert("target".to_string(), json!(stuck_pane));
     let (stuck_attach_id, bytes) = connection_a
@@ -1888,8 +1731,8 @@ fn a_second_connections_control_call_is_not_blocked_by_a_stuck_panes_lock_held_a
         "the stuck pane's own worker answered a second attach - it was not actually stuck: {reply:?}"
     );
 
-    // The real check: `connection_b`, already connected before the flood
-    // started and never having touched `stuck_pane` at all, issues one
+    // The real check: `connection_b`, already connected before the pane
+    // was stuck and never having touched `stuck_pane` at all, issues one
     // plain control call and must get an answer quickly - never
     // serialized behind a different connection's own worker-bound attach.
     let mut params = Map::new();
@@ -1910,22 +1753,20 @@ fn a_second_connections_control_call_is_not_blocked_by_a_stuck_panes_lock_held_a
     );
     assert!(matches!(response, Response::Ok(_)), "{response:?}");
 
+    launcher.let_go();
     stop_server(&stop, handle);
 }
 
 /// `pane.close --force` returns within its own documented bound
 /// (`force_grace + ESCALATE_CONFIRM_TIMEOUT + FORCE_JOIN_TIMEOUT`) even
-/// while that exact pane's own worker is stuck in a blocking `write_all`.
+/// while that exact pane's own worker is stuck, and stays stuck.
 /// `force_end`'s own six passes (`crates/server/src/runtime/close.rs`) never
 /// wait on the worker thread past a stated timeout; only the final two
 /// (`settle_worker`/`join_worker`) touch it at all, and both are bounded.
 #[test]
 fn pane_close_force_returns_within_its_bound_even_while_the_panes_own_worker_is_stuck() {
-    let _flood_guard = FLOOD_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _cross_process_guard = cross_process_flood_guard();
-    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let launcher = Arc::new(HoldingLauncher::default());
+    let (_socket_dir, socket_path, stop, handle) = start_server_with(Arc::clone(&launcher) as _);
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
     let pane = new_pane_running(
@@ -1933,8 +1774,8 @@ fn pane_close_force_returns_within_its_bound_even_while_the_panes_own_worker_is_
         &mut connection,
         vec!["sh", "-c", "exec sleep 100"],
     );
-    let attached = attach(&mut stream, &mut connection, &pane);
-    flood_stdin(&mut stream, &connection, attached.stream);
+    let _attached = attach(&mut stream, &mut connection, &pane);
+    hold_pane(&launcher, &mut stream, &mut connection, &pane);
 
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane));
@@ -1957,6 +1798,7 @@ fn pane_close_force_returns_within_its_bound_even_while_the_panes_own_worker_is_
          meant to hold regardless"
     );
 
+    launcher.let_go();
     stop_server(&stop, handle);
 }
 
@@ -1967,11 +1809,8 @@ fn pane_close_force_returns_within_its_bound_even_while_the_panes_own_worker_is_
 /// stop`).
 #[test]
 fn stopping_the_server_returns_within_its_bound_even_while_a_panes_worker_is_stuck() {
-    let _flood_guard = FLOOD_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _cross_process_guard = cross_process_flood_guard();
-    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let launcher = Arc::new(HoldingLauncher::default());
+    let (_socket_dir, socket_path, stop, handle) = start_server_with(Arc::clone(&launcher) as _);
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
     let pane = new_pane_running(
@@ -1979,8 +1818,8 @@ fn stopping_the_server_returns_within_its_bound_even_while_a_panes_worker_is_stu
         &mut connection,
         vec!["sh", "-c", "exec sleep 100"],
     );
-    let attached = attach(&mut stream, &mut connection, &pane);
-    flood_stdin(&mut stream, &connection, attached.stream);
+    let _attached = attach(&mut stream, &mut connection, &pane);
+    hold_pane(&launcher, &mut stream, &mut connection, &pane);
 
     let started = Instant::now();
     stop_server(&stop, handle);
@@ -1994,27 +1833,26 @@ fn stopping_the_server_returns_within_its_bound_even_while_a_panes_worker_is_stu
         "stopping the server took {elapsed:?} against a stuck pane's worker - Runtime::stop's \
          own bound is meant to hold regardless"
     );
+    launcher.let_go();
 }
 
 /// TASK-1.125's own race, reproduced over two real connections rather
 /// than inferred from `finish_attach`'s own unit tests (which exercise
 /// `armed: bool` as a given, not the real timing that produces it) - the
 /// end-to-end test TASK-1.125 could not build on its own, now possible
-/// with this task's own flood/stuck-pane machinery plus TASK-1.125's fix.
+/// with this file's own stuck-pane machinery plus TASK-1.125's fix.
 ///
-/// Connection two's own `pane.attach` is deliberately queued behind a
-/// large, deterministic flood on the pane's own worker (the same
-/// technique `a_second_connections_control_call_is_not_blocked_by_a_
-/// stuck_panes_lock_held_attach` uses, and for the same reason: a fixed
-/// small batch risks draining before the race below gets a chance to
-/// run). While it is still queued, connection one force-closes the pane.
+/// Connection two's own `pane.attach` is deliberately queued while the
+/// pane's own worker is held (`hold_pane`), and stays queued until this
+/// test lets go, after the close has answered (so the race below always
+/// runs). While it is still queued, connection one force-closes the pane.
 /// `Runtime`'s own close-and-force removes the pane from its own map
 /// under the lock, synchronously, *before* `force_end`'s signal/kill
 /// passes even run (`crates/server/src/runtime/close.rs`, the `to_force`
 /// extraction ahead of `force_end`) - so the pane is already gone by the
 /// time connection two's queued attach is finally reached. The worker
-/// thread itself is not torn down until `force_end`'s own later passes,
-/// so it drains its backlog and answers that queued attach normally,
+/// thread outlives `force_end`'s own bounded passes, still held, so once
+/// let go it answers that queued attach normally,
 /// unaware the pane it belongs to has already been removed - exactly the
 /// gap between "attach succeeded" and "arm found nothing to arm" TASK-
 /// 1.125 named. `arm_attachment` (runtime/attach.rs) checks the pane is still in
@@ -2036,11 +1874,8 @@ fn stopping_the_server_returns_within_its_bound_even_while_a_panes_worker_is_stu
 /// before being reverted back.
 #[test]
 fn a_pane_that_closes_between_a_queued_attach_and_its_arm_leaves_nothing_to_detach() {
-    let _flood_guard = FLOOD_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _cross_process_guard = cross_process_flood_guard();
-    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let launcher = Arc::new(HoldingLauncher::default());
+    let (_socket_dir, socket_path, stop, handle) = start_server_with(Arc::clone(&launcher) as _);
     let (mut stream_one, mut connection_one) = connect_and_handshake(&socket_path);
 
     let pane = new_pane_running(
@@ -2048,21 +1883,9 @@ fn a_pane_that_closes_between_a_queued_attach_and_its_arm_leaves_nothing_to_deta
         &mut connection_one,
         vec!["sh", "-c", "exec sleep 100"],
     );
-    let attached_one = attach(&mut stream_one, &mut connection_one, &pane);
+    let _attached_one = attach(&mut stream_one, &mut connection_one, &pane);
 
-    // A dedicated, large, synchronous flood - deterministic regardless
-    // of this machine's own real pty throughput (see the lock-contention
-    // test above for the same reasoning): big enough that the worker has
-    // not drained it by the time this test reaches its own real check.
-    let chunk = vec![b'x'; 7 * 1024 * 1024];
-    for _ in 0..120 {
-        send_input(
-            &mut stream_one,
-            &connection_one,
-            attached_one.stream,
-            &chunk,
-        );
-    }
+    hold_pane(&launcher, &mut stream_one, &mut connection_one, &pane);
 
     let (mut stream_two, mut connection_two) = connect_and_handshake(&socket_path);
     let mut params = Map::new();
@@ -2083,12 +1906,12 @@ fn a_pane_that_closes_between_a_queued_attach_and_its_arm_leaves_nothing_to_deta
     );
     assert!(
         reply.is_none(),
-        "connection two's own attach answered before the flood drained - this test's own race \
+        "connection two's own attach answered while the pane was stuck - this test's own race \
          never had a chance to run: {reply:?}"
     );
 
     // Connection one force-closes the pane while connection two's attach
-    // is still queued behind the flood. `reply_within`, not `call_and_
+    // is still queued. `reply_within`, not `call_and_
     // read_reply`: the same reasoning `pane_close_force_returns_within_
     // its_bound_even_while_the_panes_own_worker_is_stuck`'s own comment
     // gives - `call_and_read_reply`'s own underlying socket read uses
@@ -2115,10 +1938,10 @@ fn a_pane_that_closes_between_a_queued_attach_and_its_arm_leaves_nothing_to_deta
     );
 
     // Connection two's own queued attach now resolves - the worker
-    // thread is still alive at this point (torn down only by `force_
-    // end`'s own later passes), so it drains its backlog and answers the
-    // queued command normally, with a real snapshot (truthfully - the
-    // pane was still there when it was read).
+    // thread is let go and answers the queued command normally, with a
+    // real snapshot (truthfully - the
+    // pane was still there when it was asked for).
+    launcher.let_go();
     let reply = reply_within(
         &mut stream_two,
         &mut connection_two,

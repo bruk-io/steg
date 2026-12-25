@@ -566,8 +566,13 @@ fn id_of_session(id: SessionId) -> String {
 /// prompt, completion, a version manager's activation) fork helper
 /// processes that transiently hold the pty's foreground process group
 /// for reasons that have nothing to do with anything this file ever
-/// sent - `session_with_a_foreground_job`'s own debounce exists because
-/// of exactly this, found while building this task.
+/// sent.
+///
+/// Its one file turns `HASH_DIRS` off. A pane has the running program's own directory first in
+/// `PATH`, which here is cargo's `deps`: build output, hundreds of thousands of files in a
+/// checkout that has been used for a while. zsh reads every name in it before its first command,
+/// which `/etc/zshrc` already runs, so a shell took seconds to reach its prompt, and longer than
+/// this file waits on a busy machine.
 struct ThrowawayZshHome {
     path: std::path::PathBuf,
 }
@@ -581,6 +586,7 @@ impl ThrowawayZshHome {
             std::process::id()
         ));
         std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(".zshenv"), "unsetopt HASH_DIRS\n").unwrap();
         Self { path }
     }
 
@@ -590,7 +596,7 @@ impl ThrowawayZshHome {
     /// starts, bare-invoked into a fresh pty - never this file's own
     /// shared `login_for_force_tests()`, which is `/bin/sh`, the shell
     /// whose behaviour here the spec never confirmed), with `HOME`
-    /// pointed at this fixture's own empty directory rather than left
+    /// pointed at this fixture's own directory rather than left
     /// unset (which would fall back to this machine's real account).
     fn login(&self) -> LoginShell {
         LoginShell {
@@ -660,110 +666,28 @@ fn wait_for_marker(runtime: &Runtime, api: &Description, context: &Context, mark
     });
 }
 
-/// How many consecutive `pane.close` refusals, each separated by
-/// [`POLL_INTERVAL`], [`session_with_a_foreground_job`] requires before
-/// it accepts the foreground job as genuinely, stably there - a single
-/// refusal is not enough: a bare-invoked login shell's own startup (zsh
-/// in particular) can itself briefly hold the pty's foreground process
-/// group for its own reasons before it has even read the `sleep 100`
-/// this test sent, which reads identically to a real foreground job for
-/// one check and then clears on the next, well before `sleep` could
-/// possibly have ended on its own.
-const FOREGROUND_JOB_CONFIRMATIONS: u32 = 10;
-
-/// The overall bound [`session_with_a_foreground_job`] gives its own
-/// warm-up backoff - generous, and well past [`POLL_TIMEOUT`], because
-/// what it is waiting out is not this file's own event delivery but a
-/// freshly forked shell actually getting a scheduler timeslice on a
-/// machine that may be running several other builds at once (found
-/// while building this task: under load, a brand `zsh` can go
-/// unscheduled for whole seconds before it ever reads the `sleep 100`
-/// this file just sent it).
-const FOREGROUND_JOB_OVERALL_BOUND: Duration = Duration::from_secs(90);
-
-/// The longest warm-up [`session_with_a_foreground_job`]'s own backoff
-/// grows to between a fresh pane's `sleep 100` and its first check.
-const FOREGROUND_JOB_WARM_UP_CAP: Duration = Duration::from_secs(4);
-
-/// Starts a fresh shell pane, sends it `sleep 100\n`, and returns once
-/// `pane.close` (no `--force`) has refused it with `ProgramRunning`
-/// [`FOREGROUND_JOB_CONFIRMATIONS`] times in a row - the real OS fact R2
-/// depends on (the pty's foreground process group is no longer the
-/// shell's own) takes a moment to land, and a `pane.close` attempt is
-/// the only signal this black-box, `Runtime::handle`-only test file has
-/// for it: `pane.send`'s own delivery is asynchronous (`Runtime::send_
-/// and_dispatch`'s own doc: "a plain, non-blocking `mpsc::Sender::
-/// send`"). Two different false signals look the same from here and are
-/// both handled by retrying with a fresh pane rather than trusting one
-/// lucky refusal: the shell's own startup can transiently hold the
-/// foreground process group for reasons that have nothing to do with
-/// `sleep` (see [`FOREGROUND_JOB_CONFIRMATIONS`]'s own doc), and under
-/// real machine load a freshly forked shell may not even have been
-/// scheduled once yet, so the very first check still finds it idle (see
-/// [`FOREGROUND_JOB_OVERALL_BOUND`]'s own doc - found the hard way while
-/// building this task). Neither is a production bug - task 01's own
-/// `PaneHandle`-level tests already prove the underlying OS fact
-/// directly and synchronously, with no such gap. The wait before each
-/// fresh pane's first check doubles every time the previous one came
-/// back empty (a real, growing wait on the event this file can actually
-/// observe - never a fixed guess), capped at
-/// [`FOREGROUND_JOB_WARM_UP_CAP`]; overall bounded by
-/// [`FOREGROUND_JOB_OVERALL_BOUND`]. Returns the pane in its refused
-/// (still open, still running) state, ready for the caller's own
-/// assertions.
+/// A shell pane running `sleep 100` in the foreground. Returns once the pane itself says that it
+/// blocks a close, which `pane.show` reads with the same check that refuses one.
+///
+/// The shell has printed a word of its own before `sleep` is typed: until it reads its input,
+/// nothing it was sent is running, and a close is right to go through.
 fn session_with_a_foreground_job(
     runtime: &Runtime,
     api: &Description,
 ) -> (SessionId, TabId, Context) {
-    let deadline = std::time::Instant::now() + FOREGROUND_JOB_OVERALL_BOUND;
-    let mut warm_up = POLL_INTERVAL;
-    loop {
-        let (session_id, tab_id) = session_with_a_shell_pane(runtime, api);
-        let context = Context {
-            default_session: Some(session_id),
-            default_tab: Some(tab_id),
-            default_pane: Some(PaneId::from_raw(0)),
-        };
-        ok(runtime.handle(
-            api,
-            &context,
-            &request(
-                "pane.send",
-                vec![("target", json!("1")), ("text", json!("sleep 100\n"))],
-            ),
-        ));
-
-        std::thread::sleep(warm_up);
-
-        let mut confirmed_in_a_row = 0_u32;
-        let confirmed = loop {
-            match runtime.handle(
-                api,
-                &context,
-                &request("pane.close", vec![("target", json!("1"))]),
-            ) {
-                Response::Error(error) if error.code == ErrorCode::ProgramRunning => {
-                    confirmed_in_a_row += 1;
-                    if confirmed_in_a_row == FOREGROUND_JOB_CONFIRMATIONS {
-                        break true;
-                    }
-                    std::thread::sleep(POLL_INTERVAL);
-                }
-                Response::Ok(_) => break false,
-                other => panic!("pane.close failed for an unexpected reason: {other:?}"),
-            }
-        };
-        if confirmed {
-            return (session_id, tab_id, context);
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the foreground job never stayed refused for \
-             {FOREGROUND_JOB_CONFIRMATIONS} checks in a row, within \
-             {FOREGROUND_JOB_OVERALL_BOUND:?}"
-        );
-        warm_up = (warm_up * 2).min(FOREGROUND_JOB_WARM_UP_CAP);
-    }
+    let context = shell_after(runtime, api, "echo 'shell'-'ready'", "shell-ready");
+    type_line(runtime, api, &context, "sleep 100");
+    // One read each time: the job can start between two, which then rightly differ.
+    poll(|| {
+        let show = request("pane.show", vec![("target", json!("1"))]);
+        let shown = ok(runtime.handle(api, &context, &show));
+        (shown["blocks_close"] == json!(true)).then_some(())
+    });
+    (
+        context.default_session.unwrap(),
+        context.default_tab.unwrap(),
+        context,
+    )
 }
 
 /// R1, R2: the three login-shell-dependent behaviours the spec's design
@@ -845,29 +769,12 @@ fn close_rule_behaviours_for_login(login: LoginShell) {
             test_random(),
         );
         let api = description();
-        let (session_id, tab_id) = session_with_a_shell_pane(&runtime, &api);
-        let context = Context {
-            default_session: Some(session_id),
-            default_tab: Some(tab_id),
-            default_pane: Some(PaneId::from_raw(0)),
-        };
-
         // One line, not two: `cmd &` hands the pty back to the shell at
         // once, so the `echo` right after it runs as soon as the shell
         // is back at its own prompt, giving a marker to poll for that
         // needs no assumption about this shell's own prompt string.
-        ok(runtime.handle(
-            &api,
-            &context,
-            &request(
-                "pane.send",
-                vec![
-                    ("target", json!("1")),
-                    ("text", json!("sleep 100 & echo steg-backgrounded-02\n")),
-                ],
-            ),
-        ));
-        wait_for_marker(&runtime, &api, &context, "steg-backgrounded-02");
+        let line = "sleep 100 & echo 'back'-'ground'";
+        let context = shell_after(&runtime, &api, line, "back-ground");
 
         ok(runtime.handle(
             &api,
@@ -1035,15 +942,7 @@ fn an_idle_shell_says_a_close_goes_through() {
 #[test]
 fn a_shell_with_a_foreground_job_and_no_marks_says_a_close_is_refused() {
     let (runtime, api) = runtime();
-    let context = shell_after(&runtime, &api, "echo 'shell'-'ready'", "shell-ready");
-    type_line(&runtime, &api, &context, "sleep 100");
-    // One read each time: the job can start between two, which then rightly differ. That all four
-    // agree is asserted below, once it is running.
-    poll(|| {
-        let show = request("pane.show", vec![("target", json!("1"))]);
-        let shown = ok(runtime.handle(&api, &context, &show));
-        (shown["blocks_close"] == json!(true)).then_some(())
-    });
+    let (_, _, context) = session_with_a_foreground_job(&runtime, &api);
 
     assert_a_close_does_what_the_record_says(&runtime, &api, &context, true);
 }

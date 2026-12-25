@@ -27,14 +27,13 @@ The spec of `a-window-to-work-in` left this for later (its area of concern C-win
 
 - The person using the app, and the coding agents working in terminals that two windows may show at different sizes.
 - The app (`steg-app`): opening and closing windows, and what each one holds.
-- The server: two windows are two clients of it (decision-5), and it already has the rule for a terminal's size to follow.
+- The server: two windows are two clients of it (decision-5), and the size rule they fall under is doc-15 R91.
 
 ## Constraints
 
 - With one window, the app behaves as it does today.
 - Closing a window, or quitting the app, ends no session and no program (doc-8 R2).
 - Which session a window shows stays the app's and is not held by a server (doc-15 R87, decision-5).
-- A program in a pane is never told a size that no window showing its session has for it.
 
 ## Open questions
 

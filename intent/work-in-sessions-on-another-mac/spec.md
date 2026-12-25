@@ -23,7 +23,7 @@ A session made at the other Mac's own screen is listed from this Mac, and the re
 
 ### R4: A saved host is still saved after steg's server or the Mac restarts
 
-A host is a label, the SSH destination it stands for (the label itself when none is given) and, optionally, where `steg` is on that Mac. No configuration file is needed or written. Saved hosts are kept per socket: a server on the default socket and one on any other neither read nor change each other's, as with `know-when-the-server-is-old-or-failing` R20 and `restore-layout-after-restart` R25 (open specs).
+A host is a label, the SSH destination it stands for (the label itself when none is given) and, optionally, where `steg` is on that Mac. No configuration file is needed or written. Saved hosts are kept per socket: a server on the default socket and one on any other neither read nor change each other's, as with `know-when-the-server-is-old-or-failing` R20 and `restore-layout-after-restart` R25.
 
 ### R5: Hosts are listed, shown, saved and forgotten from the CLI and the API
 
@@ -65,7 +65,7 @@ The message names the host, says `steg` was not found, and says to install it th
 
 ### R14: A version mismatch is told apart, with what to do
 
-The message names the host and both versions, says which Mac has the older one, and says what to do there. When the running server is the old side, it says that restarting it ends every program running there, and whether the sessions and layout come back: they do only where that server restores them (`restore-layout-after-restart`, an open spec, which owns this), and the words are true of the build running there (`know-when-the-server-is-old-or-failing` R10). Steg copies, installs, stops and restarts nothing by itself (doc-8 R39).
+The message names the host and both versions, says which Mac has the older one, and says what to do there. When the running server is the old side, it says that restarting it ends every program running there, and whether the sessions and layout come back: they do only where that server restores them (`restore-layout-after-restart`, which owns this), and the words are true of the build running there (`know-when-the-server-is-old-or-failing` R10). Steg copies, installs, stops and restarts nothing by itself (doc-8 R39).
 
 ### R15: A call whose connection drops is never sent again
 
@@ -97,16 +97,16 @@ Keys, pastes, drops and window actions made while the connection is down are dis
 
 ### R22: Reconnecting starts nothing and mistakes no new session for an old one
 
-A reconnect starts no server and makes no session. When the other Mac's server has stopped or been replaced, the window says that every program running there ended. Sessions and layout return when the server there restored them (`restore-layout-after-restart`, an open spec, which owns this and what the window then says). The window applies nothing it remembered by identifier about the old server to the new one. It goes back to the session it was showing only when that session was restored, found by the lasting key that spec gives each session.
+A reconnect starts no server and makes no session. When the other Mac's server has stopped or been replaced, the window says that every program running there ended. Sessions and layout return when the server there restored them (`restore-layout-after-restart`, which owns this and what the window then says). The window applies nothing it remembered by identifier about the old server to the new one. It goes back to the session it was showing only when that session was restored, found by the lasting key that spec gives each session.
 
 ### R23: A dropped or slow connection ends, freezes or delays nothing else
 
 Programs on both Macs run on at full speed, local sessions answer as before, and the window stays responsive, including switching back to this Mac while a connection is being attempted.
 
 ### R24: A program on another Mac does not write this Mac's clipboard
-This is to replace `open-more-than-one-window` R16, the latest form of `a-program-copies-to-clipboard` R3 after `bring-work-in-front-of-the-person` R9. Neither of those specs is merged, so no `replaces` line can name R16 yet: it is added here once they are, before this spec is accepted (C10). The whole rule, restated with what this spec adds:
+- replaces: open-more-than-one-window.R16
 
-With several windows, a program's copy reaches the clipboard only from the session the window in front shows. A copy from a session shown only in another window is dropped, not kept. A session that a command put in a window cannot copy until the person has typed or clicked in that window while it shows that session (`bring-work-in-front-of-the-person` R9). A copy from a session on another Mac is dropped, silently, wherever it is shown.
+With several windows, a program's copy reaches the clipboard only from the session the window in front shows. A program can copy from any pane of that session, in any tab, current or not. When a command put that session there, its programs' copies are dropped until the person has typed or clicked in the window while it shows that session. A program in a session the window in front does not show changes nothing on the clipboard: a copy from a session shown only in another window is dropped, not kept. A copy from a session on another Mac is dropped, silently, wherever it is shown.
 
 The rest of `a-program-copies-to-clipboard` applies to the copies this allows, as the specs that have changed it leave it. The person's own selecting and Cmd-C work on a remote pane as on a local one. Dropping remote copies is the safest behaviour until C1 is decided.
 
@@ -142,7 +142,7 @@ The arguments are `-T`, then `-o` for `BatchMode=yes`, `StrictHostKeyChecking=ye
 
 **The design artifact** (decision-10), version `1798168242-fe7a`, its twelve pages searched: IconSet has "This machine" and "Another machine" icons; App's side bar shows "local" beside the session's name; Organisms says the line quoted above; States draws a stopped server with "Start again". Nothing found draws choosing a host, a lost connection or reconnecting.
 
-**What changes elsewhere.** doc-2 gains `server start --stdio`, the `host` rows of section 8, `--force` on `host set` (R6) and `--host`'s limits (R1). `architecture/` loses `#planned` from the SSH link when it is built. R24 is to end `open-more-than-one-window` R16 (C10). No requirement in `docs/spec` is ended or reworded. No decision record needs changing: this takes the answer decision-4 A6 recommended and left to M3, and see C5 for decision-9.
+**What changes elsewhere.** doc-2 gains `server start --stdio`, the `host` rows of section 8, `--force` on `host set` (R6) and `--host`'s limits (R1). `architecture/` loses `#planned` from the SSH link when it is built. R24 ends `open-more-than-one-window` R16. No requirement in `docs/spec` is ended or reworded. No decision record needs changing: this takes the answer decision-4 A6 recommended and left to M3, and see C5 for decision-9.
 
 ## How each constraint in the intent is met
 
@@ -153,7 +153,7 @@ The arguments are `-T`, then `-o` for `BatchMode=yes`, `StrictHostKeyChecking=ye
 | Steg makes no network call the person did not ask for (R58). | R16 |
 | A dropped or slow connection ends, freezes or delays no program on either Mac, and no local session. | R23, on the server's existing back-pressure (decision-2 section 6) |
 | Whatever the window can do with another Mac's sessions, the CLI can do through the same API (doc-1, principles 1 and 3). | R26; see C6 for choosing what the window shows |
-| The accepted spec documents and decision records keep their requirement numbers. This intent's spec cites them and rewrites none. | They are cited by number and none is rewritten; the one requirement to be ended is an intent's (R24) |
+| The accepted spec documents and decision records keep their requirement numbers. This intent's spec cites them and rewrites none. | They are cited by number and none is rewritten; the one requirement ended is an intent's (R24) |
 
 ## Open questions from intent
 
@@ -175,7 +175,7 @@ Design first, and no window part before it (the recommendation, unconfirmed; R27
 ### Q4: How is steg installed and upgraded on the other Mac?
 - answer: answered
 
-The person installs it; steg only reports (R13, R14; recommendation, unconfirmed). Builds are told apart by the build identity `know-when-the-server-is-old-or-failing` adds. Its spec is not merged as this is written; without it, R14 can name only protocol versions, and two builds that share one work together.
+The person installs it; steg only reports (R13, R14; recommendation, unconfirmed). Builds are told apart by the build identity `know-when-the-server-is-old-or-failing` adds. Until that is built, R14 can name only protocol versions, and two builds that share one work together.
 
 ### Q5: Should the window show that someone else is attached to a session?
 - answer: answered
@@ -244,12 +244,7 @@ R18 to R22 and R25 need boards: choosing a host, the machine's name, a lost conn
 
 doc-15 R91 gives a terminal the size of the client that last typed or declared a new size. A window that reconnects declares its sizes and becomes that client with nobody touching it. Nothing is lost. Proposed: accept it, and revisit if it is seen to disturb.
 
-### C9: Two recommendations rest on work not yet accepted or measured
+### C9: Two recommendations rest on work not yet built or measured
 - owner: Bruk Habtu
 
-`know-when-the-server-is-old-or-failing` (R14) may change before it is merged, and nothing has run the protocol over a real SSH channel (decision-2). Either may force a change here.
-
-### C10: The clipboard rule has to be merged in order
-- owner: Bruk Habtu
-
-`a-program-copies-to-clipboard` R3 is changed by `bring-work-in-front-of-the-person` R9, then by `open-more-than-one-window` R16, then by R24 here, which is M3 and last. A requirement can be replaced only once, so each must replace the one before it. Merge those two specs first, then add `replaces: open-more-than-one-window.R16` to R24. Until then this spec records no replacement, and should not be merged.
+`know-when-the-server-is-old-or-failing` (R14) is not built, and nothing has run the protocol over a real SSH channel (decision-2). Either may force a change here.

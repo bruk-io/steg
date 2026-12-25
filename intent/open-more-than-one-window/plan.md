@@ -47,9 +47,9 @@ kind: plan
 
 **What must land first.** Steps 1 to 7 wait for no other intent. No decision record changes: decision-5 and decision-6 stand, since a declaration that only follows a change is neither input nor a resize.
 
-- Step 8 waits for `a-program-copies-to-clipboard` plan step 3 (the window writes a copy) and `bring-work-in-front-of-the-person` plan step 5 (a session a command put there cannot copy).
+- Step 8 waits for `a-program-copies-to-clipboard` plan step 3 (the window writes a copy) and `bring-work-in-front-of-the-person` plan step 6 (a session a command put there cannot copy).
 - Step 9 waits for `bring-work-in-front-of-the-person` plan step 1 (`last_active`).
-- Step 10 waits for `restore-layout-after-restart` plan step 5 alone, which owns `last_session.rs` and the lasting key its record holds (that intent's R17).
+- Step 10 waits for `restore-layout-after-restart` plan step 8 alone, which owns `last_session.rs` and the lasting key its record holds (that intent's R17).
 
 **Who owns what.** This plan owns `crates/app/src/windows.rs`: which session each window shows and which window is in front. `bring-work-in-front-of-the-person` owns `last_active` and "may this session copy"; steps 8 and 9 change its two functions and add no second one. `restore-layout-after-restart` owns what the remembered record holds. `bind-your-own-keys` owns the list of actions: if `crates/sdk/src/action.rs` is on `main` when step 4 is built, `window.new` goes there and is bound where the quit keys are bound. If `be-told-when-a-pane-needs-you` step 3 is on `main` by then, its choice of window moves into `windows.rs`. `work-in-sessions-on-another-mac` later keys the sessions in `windows.rs` by host and replaces R16.
 
@@ -144,7 +144,7 @@ In the server, bring-work's one function that notes a client active (called from
 ### Step 10: The app reopens the session of the window in front
 - delivers: R12
 
-The record of `restore-layout-after-restart` plan step 5 is written from `windows.rs` alone: when the window in front changes and when the front window shows another session. A window behind no longer writes it. Quitting writes nothing, so closing order does not matter. A Dock click and "New window" with no window open already open `Remembered` (step 3).
+The record of `restore-layout-after-restart` plan step 8 is written from `windows.rs` alone: when the window in front changes and when the front window shows another session. A window behind no longer writes it. Quitting writes nothing, so closing order does not matter. A Dock click and "New window" with no window open already open `Remembered` (step 3).
 
 ## Risks
 

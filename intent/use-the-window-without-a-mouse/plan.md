@@ -116,6 +116,7 @@ A person can try it: rest keyboard focus on "New tab" for half a second.
 
 - `controls.rs`: a pure `described(control, ..)` giving name, role and state as R12's table has them, a state GPUI has no form for being part of the name (running, finished, failed, unavailable).
 - The components of R12 (`tab.rs`, `session_chip.rs`, `icon_button.rs`, `button.rs`, `split_handle.rs`) take that and set `role`, `aria_label`, `aria_selected` or `aria_orientation`, and `on_a11y_action` for Click, a muted button's included (doing nothing), so GPUI never imitates a click. The tab's close button is always in the tree: at rest it is drawn as today, with no pointer listener, and has the role, name, focus handle and press only.
+- The two find buttons are named here too, as their tooltips name them (`caption.rs`, `find_button`); step 8 makes them focusable.
 - A Focus from VoiceOver reaches the control's handle and is adopted as in step 3, ring included.
 - `window.rs` gives each pane a node named as its caption is, saying current and ended, with no child text. Nothing adds `text!` to the terminal, the ended words or the captions.
 

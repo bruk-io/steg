@@ -61,7 +61,7 @@ The refusal without `--force`, and the window's question before it closes someth
 
 ### R14: Filling covers only split panes and hides the floating ones
 
-Only a split pane can fill its tab: asking it of a floating pane is refused. While a pane fills the tab no floating pane is drawn, and each keeps its place, size and state. What ends a fill is as `fill-the-tab-with-one-pane.R10` to `R17` (pull request #431) have it; so focusing a floating pane, or making a new one that takes focus, ends it. Floating the pane that fills the tab ends it too.
+Only a split pane can fill its tab: asking it of a floating pane is refused. While a pane fills the tab no floating pane is drawn, and each keeps its place, size and state. What ends a fill is as `fill-the-tab-with-one-pane.R10` to `R17` have it; so focusing a floating pane, or making a new one that takes focus, ends it. Floating the pane that fills the tab ends it too.
 
 ### R15: A tab's panes are ordered split panes first, then floating panes from back to front
 
@@ -81,7 +81,7 @@ A `pane move` of a floating pane lands as a move of a split pane does. A moved t
 
 ### R19: The window draws the split panes, or only the filled one, and every shown floating pane above them
 
-This replaces `fill-the-tab-with-one-pane.R4` (pull request #431), which itself replaces `a-window-to-work-in.R2`. The `- replaces:` line is added to this requirement once that spec is on `main`, and before this one is merged: until then `asdlc document check` refuses the reference.
+- replaces: fill-the-tab-with-one-pane.R4
 
 With no pane filling the tab, each split pane of the current tab is drawn in its own rectangle from the server's live layout, and every shown floating pane is drawn above them, from the places and sizes the server holds, in its order. A minimised pane is not drawn. While a pane fills the tab, that pane alone is drawn, with its caption, in the rectangle a tab with only one pane would give it; no floating pane is drawn, and no border between panes can be seen, grabbed or dragged.
 
@@ -129,7 +129,7 @@ The declarations are in `crates/sdk/src/description/methods/pane.rs`, `tab.rs` a
 
 **Order of work.** The kernel, API, CLI and events do not wait for the Design artifact, except for the default place and size (R3). The window does. M3 is where R11 sits (doc-1, section 6).
 
-**What this changes in earlier intents' specs.** R19 ends `fill-the-tab-with-one-pane.R4` (its `replaces` line waits for that spec to be on `main`), and R20 ends `a-window-to-work-in.R3`.
+**What this changes in earlier intents' specs.** R19 ends `fill-the-tab-with-one-pane.R4`, and R20 ends `a-window-to-work-in.R3`.
 
 **What this changes in the product's spec documents.** Each is amended openly, with its number kept, when this is built.
 

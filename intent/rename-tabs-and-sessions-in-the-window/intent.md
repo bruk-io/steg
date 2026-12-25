@@ -22,7 +22,7 @@ doc-1 has the principle: "every UI action has an API equivalent", and "Every aut
 - Return keeps the new name, and so does clicking elsewhere.
 - Escape puts the old name back.
 - What is typed in the field does not reach the program in the pane.
-- Keeping an empty field removes the given name. A tab then follows the program in its active pane again.
+- Keeping an empty field removes the given name. A tab then follows the program in its current pane again.
 - A name the server refuses is not kept, and the window says why.
 - A name given in the window is the one the command line shows.
 
@@ -31,10 +31,12 @@ doc-1 has the principle: "every UI action has an API equivalent", and "Every aut
 - The person using the Mac app.
 - `steg-app` and `steg-ui`.
 - The server and the API, only if the answer to Q1 puts tab rename events in this intent.
+- Release: M1, as doc-10 R79 is. This placing is the drafter's.
 
 ## Constraints
 
 - The window renames through the same API the command line uses.
+- After the open session is renamed, quitting and reopening the app comes back to it.
 - The rules for what a name may be (doc-2 section 4) stay as they are.
 - The rest of the empty bar still moves the window, and a double click on it still does what macOS is set to do (R46 of `intent/a-window-to-work-in/spec.md`).
 - A change to how the app looks takes its values from the design artifact, and its pull request carries an image, or a recording when it moves.
@@ -43,7 +45,7 @@ doc-1 has the principle: "every UI action has an API equivalent", and "Every aut
 
 ### Q1: Must a tab renamed from the command line show in an open window as part of this?
 
-The wire protocol (doc-14) names a `tab.changed` event that the server does not send. An audit of the build against the specs planned it as a separate fix. Recommendation: make that fix first, on its own, and keep this intent to renaming in the window.
+The wire protocol (doc-14) names a `tab.changed` event that the server does not send. An audit of the build against the specs planned it as a separate fix. Recommendation: make that fix first, on its own, for both a tab's label and its position, as doc-14 has it. `bring-work-in-front-of-the-person` leaves the event out too, so if the fix has not been made when this intent's spec is written, the event is part of this intent.
 
 ### Q2: A double click on the session's name zooms the window today. Should it rename instead?
 
@@ -61,6 +63,6 @@ The design says "the program in the active pane", which reads as a tab's rule. T
 
 The design is silent. Recommendation: the field stays open with what was typed, and the server's reason is shown; where and how it is drawn needs the design first.
 
-### Q6: Renaming the session called `steg-app` means a later first run or server start makes another of that name. Is that acceptable?
+### Q6: What happens when the session called `steg-app` is renamed?
 
-The app opens the session last used, and `steg-app` when there is none (R23 of the same spec). Recommendation: yes, leave R23 as it is.
+On `main` the app always opens the session labelled `steg-app` and makes one if there is none (`find_or_make_session`, `crates/app/src/startup.rs`), so after a rename the next opening would land in a new, empty session. R23 of `intent/a-window-to-work-in/spec.md` changes this to the session last used, and is accepted but not built. With it, another `steg-app` is made only when there is no last-used session to go back to. Recommendation: build R23's last-used rule before session renaming, and leave R23 as it is.

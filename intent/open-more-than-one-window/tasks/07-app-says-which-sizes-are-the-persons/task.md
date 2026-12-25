@@ -32,5 +32,6 @@ To try it by hand: two windows of different sizes on one session, type in one an
 - A divider dragged in one window ends where it was dropped, with a smaller or larger window open on the same session, including one that had the size before the drag, and each program's size matches a window's layout.
 - Against a server that does not list `follow`, the app sends no such parameter and sizes its panes as before.
 - Task 06's two checks are committed and pass.
+- `two_windows.rs`: closing the window last typed in, and switching it to another session, each give the program the remaining window's size with nothing typed or resized (R15, which task 06 delivers and proves only with raw clients).
 - The pull request says a person still has to see the other window draw the size from its top left, unscaled.
 - `just check` passes.

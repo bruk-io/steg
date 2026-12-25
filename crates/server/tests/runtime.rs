@@ -1037,7 +1037,13 @@ fn a_shell_with_a_foreground_job_and_no_marks_says_a_close_is_refused() {
     let (runtime, api) = runtime();
     let context = shell_after(&runtime, &api, "echo 'shell'-'ready'", "shell-ready");
     type_line(&runtime, &api, &context, "sleep 100");
-    poll(|| (says_it_blocks_a_close(&runtime, &api, &context) == json!(true)).then_some(()));
+    // One read each time: the job can start between two, which then rightly differ. That all four
+    // agree is asserted below, once it is running.
+    poll(|| {
+        let show = request("pane.show", vec![("target", json!("1"))]);
+        let shown = ok(runtime.handle(&api, &context, &show));
+        (shown["blocks_close"] == json!(true)).then_some(())
+    });
 
     assert_a_close_does_what_the_record_says(&runtime, &api, &context, true);
 }

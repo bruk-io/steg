@@ -25,15 +25,15 @@ Spaces and unwritten cells at the end of a row that wraps are part of the line, 
 
 ### R4: A triple-click on any row of a wrapped line selects the whole line
 
-This includes rows of the line that have scrolled above what the window shows and that the server still keeps. Cmd-C never copies text outside the highlighted range.
+This includes rows of the line above and below what the window shows, those it does not yet hold among them, that the server still keeps; the window fetches them. While they are being fetched, and if the fetch fails, the triple-click selects nothing: no part of the line is highlighted and Cmd-C leaves the clipboard as it was. Cmd-C never copies text outside the highlighted range.
 
 ### R5: A double-click selects a whole word that runs over a wrap
 
-A word, as double-click finds it today, that continues from a row that wraps onto the next is selected and copied whole, so an address broken across rows is one word.
+A word, as double-click finds it today, that continues from a row that wraps onto the next is selected and copied whole, so an address broken across rows is one word. Rows of the word that the window does not hold, above or below, are fetched, and a double-click behaves meanwhile and on failure as R4 has a triple-click.
 
 ### R6: Where it is not known that a row wraps, the break is kept
 
-This covers a server too old to say, a row the server sent blank because it was too large for a frame, and a row not held by the window.
+This covers a server too old to say, and a row the server no longer keeps or could not send, such as one it sent blank because it was too large for a frame. A row the window merely does not hold yet is not such a case (R4, R5).
 
 ### R7: `steg pane capture --unwrap` prints each wrapped line as one line
 
@@ -59,7 +59,7 @@ After a program copies, Cmd-V pastes that text into a pane as it would any other
 
 **The fact on the wire.** `Screen`, `ScreenUpdate::Delta` and `Page` in `crates/sdk/src/screen.rs` each gain a defaulted field (`.claude/rules/sdk.md`) listing only the rows that wrap, each with the number of columns its text runs to. The number leaves out the gap before a wide character, so a client pads the row's text with spaces to that column and appends the next row (R3). Rows are named by position in `Screen` and `Delta` and by `RowId` in `Page`. A `Delta` lists every wrapping row of the screen, not only those of the rows it carries, and a change to the list alone is a change to send. `Row` itself and the drawing of rows do not change. An older server sends no field, so nothing is joined (R6).
 
-This is also the fact `open-links-from-a-pane` needs (Q3): whichever is built first adds it in this form.
+This intent adds these fields itself. `open-links-from-a-pane` needs none of them: it joins rows inside the kernel and owns that reading of a logical line (`crates/kernel/src/link.rs`). If it is built first, the join in `Terminal::text` may reuse its reading.
 
 **Files.**
 
@@ -72,7 +72,7 @@ This is also the fact `open-links-from-a-pane` needs (Q3): whichever is built fi
 | `crates/server/src/fit.rs` | Keep the list right when an update is cut into parts or a row is sent blank |
 | `crates/app/src/model.rs`, `crates/app/src/scrollback.rs` | Hold the fact with the rows |
 | `crates/app/src/selection.rs` | Join on copy; extend word and line units across wraps |
-| `crates/app/src/window.rs` | Fetch the earlier rows of a line that a triple-click or double-click reaches above the view (R4, R5) |
+| `crates/app/src/window.rs` | Fetch the rows the window does not hold, above and below the view, of a line or word that a triple-click or double-click reaches, and select only once they are held (R4, R5) |
 
 The CLI's flag comes from the method's description (doc-2 section 2), so no command is written by hand.
 
@@ -104,7 +104,7 @@ Only when asked, with `--unwrap` (R7, R8). This takes the intent's recommendatio
 ### Q3: Which work adds the fact that a line wrapped?
 - answer: answered
 
-Whichever of this and `open-links-from-a-pane` is built first adds it, as under "The fact on the wire". This takes the intent's recommendation; the owner has not confirmed it.
+This one adds the fact to the wire, as under "The fact on the wire"; `open-links-from-a-pane` needs none there. This departs from the intent's recommendation that whichever is built first adds it, because the two need it in different places. The owner has not confirmed it.
 
 ## Areas of concern
 

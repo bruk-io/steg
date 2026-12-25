@@ -95,7 +95,8 @@ impl IdlePredicate {
 
 /// Runs until it decides to stop the server (`Wait::Expired`), is told the
 /// server stays up (`ConnectionEvent::StayUp`), or the channel disconnects
-/// (every sender gone - `listen::run`'s own join bound is derived against exactly that, not a poll interval). The one
+/// (every sender gone - `listen::run`'s own join bound is derived against
+/// exactly that, not a poll interval). The one
 /// production entry point - `run_checker_with_observer` with a no-op
 /// observer, a zero-capture closure the compiler inlines away, not a
 /// per-iteration indirection in the shipped server.

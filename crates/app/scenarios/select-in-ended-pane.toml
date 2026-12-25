@@ -1,0 +1,42 @@
+# Selecting text in a pane whose program has failed, by a drag held above the pane, which scrolls
+# back into history and takes the rows it passes.
+program = ["sh", "-c", "read line; for i in $(seq 1 60); do echo \"line $i\"; done; printf 'error: address already in use'; exit 1"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+wait_ms = 300
+
+# Low in the output, a little to the right of the end of the short lines.
+[[step]]
+mouse = "down"
+x = 200.0
+y = 500.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+# Over the bar, a few rows above the pane.
+[[step]]
+mouse = "move"
+x = 20.0
+y = 10.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+mouse = "up"
+x = 20.0
+y = 10.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100

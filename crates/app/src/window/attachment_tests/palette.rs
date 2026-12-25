@@ -608,6 +608,8 @@ impl<'a> Shown<'a> {
                 palette_pointer: Pointer::default(),
                 find_pointer: Pointer::default(),
                 find_rest: None,
+                drag_position: gpui::Point::default(),
+                drag_scroll: None,
                 tooltips: Tooltips::default(),
                 tooltip_places: Places::default(),
                 tooltip_wait: None,

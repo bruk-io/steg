@@ -281,6 +281,23 @@ fn a_drag_in_an_ended_pane_scrolls_too(cx: &mut TestAppContext) {
     assert_eq!(drag.copied(), Some(lines(end, 102)));
 }
 
+/// Two rows of a full pane make room for what is said under the output, until it is scrolled.
+#[gpui::test]
+fn a_drag_in_a_full_ended_pane_takes_in_the_rows_hidden_there(cx: &mut TestAppContext) {
+    let mut drag = Drag::new([None, None], cx);
+    drag.update(100, (100..160).map(line).collect());
+    drag.end(1);
+    let (from, (top, ..)) = (drag.cell(1, 10, 50), drag.edges());
+    let above = (drag.cell(1, 0, 0).0, top - 1.0);
+    drag.press(from, 1);
+    drag.drag(above);
+    drag.wait(6);
+    drag.release(above);
+    let end = drag.top();
+    assert!(end < 100);
+    assert_eq!(drag.copied(), Some(lines(end, 150)));
+}
+
 /// The space around the text is still the pane, so a line can be selected from its edge.
 #[gpui::test]
 fn a_drag_inside_the_pane_scrolls_nothing(cx: &mut TestAppContext) {

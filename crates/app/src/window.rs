@@ -646,8 +646,8 @@ impl Phase {
     /// task.md's own "two distinct results of one call, never both for one mouse-down"; a
     /// hit on the already-current pane is exactly today's own handling, unchanged, now
     /// keyed to that pane's own state instead of `current_pane_and_writer_mut`'s own
-    /// stale-during-the-gap resolution. A hit on a pane that has already ended only makes it
-    /// current, so that it can be closed or split, and clears its selection.
+    /// stale-during-the-gap resolution. A pane that has already ended is no different, but that
+    /// nothing is reported to it: a click there selects text (`a-window-to-work-in` C-ended).
     fn press(&mut self, event: &MouseDownEvent) -> Pressed {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
@@ -700,17 +700,8 @@ impl Phase {
         let Some(state) = attachment.panes.get_mut(&hit) else {
             return Pressed::default();
         };
-        if state.ended.is_some() {
-            let cleared = press_in_pane(state, event);
-            let is_current = hit == current_pane_for_display(attachment);
-            if !is_current {
-                focus_pane(attachment, hit);
-            }
-            return Pressed {
-                handled: !is_current,
-                repaint: cleared || !is_current,
-            };
-        }
+        let mode = mouse_mode(state);
+        let alternate_screen = state.model.borrow().alternate_screen();
         let current = current_pane_for_display(attachment);
         // The real outcome, decided once and matched on below - `mouse_down_report_bytes`
         // is called with this same value for *both* arms, so a `Focus` outcome's own
@@ -724,8 +715,6 @@ impl Phase {
         let state = panes
             .get_mut(&hit)
             .expect("every leaf of the committed layout has a panes entry");
-        let mode = state.model.borrow().mouse();
-        let alternate_screen = state.model.borrow().alternate_screen();
         // `None` when the clicked pane has never painted (no `last_bounds` yet) or the
         // point lands outside its content area - feeds only the report path below, never
         // gates the `Focus` arm's own `pane.focus` send: a pane with no bounds yet can
@@ -799,8 +788,7 @@ impl Phase {
         let (mode, alternate_screen, top_row, oldest_row) = {
             let model = state.model.borrow();
             (
-                // A program that has ended cannot be told, whatever mode it left on.
-                model.mouse().filter(|_| state.ended.is_none()),
+                mouse_mode(state),
                 model.alternate_screen(),
                 model.top_row(),
                 model.oldest_row(),
@@ -833,6 +821,59 @@ impl Phase {
             Decision::Select => false,
         };
         Some(repaint)
+    }
+
+    /// The pane a selection is being dragged out in, and how many rows the pointer at `position`
+    /// is past its edge: positive above it. `None` if there is no such drag, if the pointer is
+    /// still in the pane, or if there is nothing to scroll into, as on the alternate screen.
+    fn drag_past_edge(&self, position: Point<Pixels>) -> Option<(steg_sdk::PaneId, i64)> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        let pane = capturing_pane(&attachment.panes)?;
+        let state = attachment.panes.get(&pane)?;
+        state.pointer_capture.selecting_cell()?;
+        if state.model.borrow().alternate_screen() {
+            return None;
+        }
+        let rects = layout::pane_rectangles(&drawn_layout(attachment), attachment.content.get());
+        let (_, rect) = rects.into_iter().find(|(id, _)| *id == pane)?;
+        // Not the grid's own edge: the space around the text is still the pane.
+        let area = caption::below_caption(rect);
+        let rows = metrics::rows_past_edge(position.y, area, state.metrics.line_height);
+        (rows != 0).then_some((pane, rows))
+    }
+
+    /// Scrolls the pane a selection is being dragged out in towards the pointer held past its
+    /// edge at `position`, and takes the selection along. `None` once there is no such drag, and
+    /// otherwise whether to repaint.
+    fn scroll_drag(&mut self, position: Point<Pixels>) -> Option<bool> {
+        let (pane, rows) = self.drag_past_edge(position)?;
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        let state = panes.get_mut(&pane)?;
+        // Going on without the rows asked for could leave a hole, which ends a selection.
+        if state.scrollback.borrow().is_request_in_flight() {
+            return Some(false);
+        }
+        let (top_row, oldest_row) = {
+            let model = state.model.borrow();
+            (model.top_row(), model.oldest_row())
+        };
+        let most = i64::from(viewport_rows(state));
+        let before = view_top(state);
+        let moved =
+            state
+                .scrollback
+                .borrow_mut()
+                .scroll_by(rows.clamp(-most, most), top_row, oldest_row);
+        drive_fetch(state, writer);
+        let cell = cell_for_captured_event(state, position);
+        let extended = (state.pointer_capture.moved(cell) || view_top(state) != before)
+            && extend_selection(state, cell);
+        Some(moved || extended)
     }
 
     /// The pointer moving, or its button coming up when `is_held` is false, while a border is
@@ -3013,6 +3054,10 @@ pub struct AppWindow {
     find_pointer: Pointer<find::Button>,
     /// Times find's rest between two passes over new output. A new one ends the one before.
     find_rest: Option<Task<()>>,
+    /// Where the pointer last was in a drag, and what scrolls while a selection is dragged past
+    /// the pane's edge.
+    drag_position: Point<Pixels>,
+    drag_scroll: Option<Task<()>>,
     /// The tooltip of the button the pointer rests on, and where the buttons that have one are.
     tooltips: Tooltips,
     tooltip_places: Places,
@@ -3060,6 +3105,10 @@ type ActAsTitleBar = Rc<dyn Fn(TitleBarAction, &Window)>;
 /// full screen: for two seconds.
 const FULL_SCREEN_CHECK: Duration = Duration::from_millis(100);
 const FULL_SCREEN_CHECKS: usize = 20;
+
+/// How often the view scrolls while a selection is dragged past the pane's edge: 20 times a second,
+/// by a row each time at the edge and by one more for each row beyond it.
+const DRAG_SCROLL: Duration = Duration::from_millis(50);
 
 impl AppWindow {
     /// Builds the window: `program` is the pane program a scenario chooses (R4) - empty
@@ -3121,6 +3170,8 @@ impl AppWindow {
             palette_pointer: Pointer::default(),
             find_pointer: Pointer::default(),
             find_rest: None,
+            drag_position: Point::default(),
+            drag_scroll: None,
             tooltips: Tooltips::default(),
             tooltip_places: Places::default(),
             tooltip_wait: None,
@@ -3870,8 +3921,8 @@ impl Phase {
             return;
         };
         state.ended = Some(reason);
-        // Nothing is left to send a held button's release to.
-        state.pointer_capture.clear();
+        // Nothing is left to send a held button's release to. A selection being dragged goes on.
+        state.pointer_capture.clear_reported();
         // `disarm`, never `stop`: `stop` would end the connection for every other pane.
         attachment.writer.disarm(stream);
         let Some(pane_id) = pane_id else {
@@ -5382,6 +5433,7 @@ impl AppWindow {
         let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
             return;
         };
+        self.drag_scroll = None;
         let effect = release_in_pane(state, event);
         if let Some(bytes) = effect.report {
             writer.send_input(state.stream, bytes);
@@ -5415,6 +5467,39 @@ impl AppWindow {
         if effect.repaint {
             cx.notify();
         }
+        self.scroll_with_drag(event.position, cx);
+    }
+
+    /// Goes on scrolling for as long as a selection is dragged past the pane's edge, though the
+    /// pointer is still and so says nothing. The design is silent on it;
+    /// `a-terminal-to-use-every-day` C5 has a selection dragged up into scrollback.
+    fn scroll_with_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag_position = position;
+        if self.phase.drag_past_edge(position).is_none() {
+            self.drag_scroll = None;
+            return;
+        }
+        if self.drag_scroll.is_some() {
+            return;
+        }
+        self.drag_scroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DRAG_SCROLL).await;
+                let goes_on = this.update(cx, |this, cx| {
+                    let repaint = this.phase.scroll_drag(this.drag_position);
+                    match repaint {
+                        Some(true) => cx.notify(),
+                        Some(false) => {}
+                        None => this.drag_scroll = None,
+                    }
+                    repaint.is_some()
+                });
+                // An error is the window having closed.
+                if !matches!(goes_on, Ok(true)) {
+                    return;
+                }
+            }
+        }));
     }
 }
 
@@ -5425,7 +5510,17 @@ struct GestureEffect {
     repaint: bool,
 }
 
-/// A button going down in a pane that is current, or has ended. Returns whether to repaint.
+/// The mouse mode its program is reported to in. A program that has ended cannot be told,
+/// whatever mode it left on.
+fn mouse_mode(state: &AttachedState) -> Option<steg_sdk::MouseMode> {
+    state
+        .model
+        .borrow()
+        .mouse()
+        .filter(|_| state.ended.is_none())
+}
+
+/// A button going down in the current pane. Returns whether to repaint.
 ///
 /// A left press always clears the pane's selection, even when the press belongs to the
 /// program, and one the app keeps starts a new selection. That one may land in the margin and
@@ -5437,13 +5532,8 @@ fn press_in_pane(state: &mut AttachedState, event: &MouseDownEvent) -> bool {
     let Some(bounds) = state.last_bounds.get() else {
         return cleared;
     };
-    if state.ended.is_some() {
-        return cleared;
-    }
-    let (mode, alternate_screen) = {
-        let model = state.model.borrow();
-        (model.mouse(), model.alternate_screen())
-    };
+    let mode = mouse_mode(state);
+    let alternate_screen = state.model.borrow().alternate_screen();
     let decision = mouse::decide(
         Gesture::Button,
         mode,
@@ -5492,7 +5582,7 @@ fn drag_in_pane(state: &mut AttachedState, event: &MouseMoveEvent) -> GestureEff
         return GestureEffect::default();
     };
     let cell = cell_for_captured_event(state, event.position);
-    if state.ended.is_some() || !state.pointer_capture.moved(cell) {
+    if !state.pointer_capture.moved(cell) {
         return GestureEffect::default();
     }
     if state.pointer_capture.selecting_cell().is_some() {
@@ -5501,10 +5591,8 @@ fn drag_in_pane(state: &mut AttachedState, event: &MouseMoveEvent) -> GestureEff
             repaint: extend_selection(state, cell),
         };
     }
-    let (mode, alternate_screen) = {
-        let model = state.model.borrow();
-        (model.mouse(), model.alternate_screen())
-    };
+    let mode = mouse_mode(state);
+    let alternate_screen = state.model.borrow().alternate_screen();
     let decision = mouse::decide(
         Gesture::Motion,
         mode,
@@ -5525,9 +5613,6 @@ fn drag_in_pane(state: &mut AttachedState, event: &MouseMoveEvent) -> GestureEff
 /// A button coming up. A reported press gets its release, in the mode it went out under; a
 /// selection takes in the last cell and is then finished.
 fn release_in_pane(state: &mut AttachedState, event: &MouseUpEvent) -> GestureEffect {
-    if state.ended.is_some() {
-        return GestureEffect::default();
-    }
     let Some(button) = mouse_button_for_gpui(event.button) else {
         return GestureEffect::default();
     };
@@ -8139,14 +8224,13 @@ mod selection_gesture_tests {
     }
 
     #[test]
-    fn a_left_press_in_an_ended_pane_clears_its_selection_and_starts_none() {
+    fn a_left_press_in_an_ended_pane_clears_its_selection_and_starts_another() {
         let mut state = pane(None);
         select_first_word(&mut state);
         state.ended = Some(EndReason::Closed);
         assert_eq!(text_to_copy(&state).as_deref(), Some("row"));
         assert!(press_in_pane(&mut state, &down(at(5, 1), 2)));
-        assert!(state.selection.borrow().is_none());
-        assert!(!state.pointer_capture.is_held());
+        assert_eq!(text_to_copy(&state).as_deref(), Some("101"));
     }
 
     #[test]

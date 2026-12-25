@@ -178,6 +178,25 @@ pub fn cell_at_point_clamped(
     )
 }
 
+/// How many rows `y` is past the top (positive) or the bottom (negative) edge of `area`, counting
+/// a part of one as a whole. Zero inside.
+pub(crate) fn rows_past_edge(y: Pixels, area: Bounds<Pixels>, line_height: Pixels) -> i64 {
+    let past = if y < area.top() {
+        area.top() - y
+    } else if y > area.bottom() {
+        area.bottom() - y
+    } else {
+        return 0;
+    };
+    let rows = past / line_height;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a pointer is never near i64::MAX rows away, and the cast saturates"
+    )]
+    let whole = (rows.abs().ceil() * rows.signum()) as i64;
+    whole
+}
+
 /// One axis of [`cell_at_point_clamped`] - floors `offset / cell_size` the same way
 /// [`columns_that_fit`] does, but signed (`offset` can be negative: the point is before
 /// `bounds`'s own origin on this axis) and clamped into `0..max` instead of letting a
@@ -543,6 +562,21 @@ mod tests {
             "fewer columns must fit than the floor-held model has: got {visible_columns}"
         );
         assert_eq!((visible_columns, visible_rows), (7, 2));
+    }
+
+    #[test]
+    fn rows_past_an_edge_grow_with_the_distance_and_are_none_inside() {
+        let area = Bounds::new(
+            gpui::point(px(0.0), px(100.0)),
+            gpui::size(px(50.0), px(200.0)),
+        );
+        let rows = |y| rows_past_edge(px(y), area, px(16.0));
+        assert_eq!([rows(100.0), rows(200.0), rows(300.0)], [0; 3]);
+        assert_eq!(
+            [rows(99.0), rows(84.0), rows(83.0), rows(20.0)],
+            [1, 1, 2, 5]
+        );
+        assert_eq!([rows(301.0), rows(316.0), rows(317.0)], [-1, -1, -2]);
     }
 
     // --- terminal_font_features (R4): operator ligatures off by default ----------------

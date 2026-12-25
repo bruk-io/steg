@@ -20,6 +20,7 @@ A person moves the bar from either bar's button or from the palette.
 This is a 5: it touches both bars, the palette, the actions table, the smallest window and many scenarios. It is not split because the top bar's button and the wider smallest window have to land together, so that no build on `main` has four buttons in a window made for three.
 
 - **Button (R4).** Just before the palette's button in each bar: 30px square in the top bar, 24px in the side bar, with the icons of task 02. It sends `setting.set` for `bar-position`; the window moves on the event, not before. In `crates/app/src/tabs.rs`, `beside_the_tabs` and `chips_room` count its 36px when it is offered.
+- **Keyboard and VoiceOver.** The button, in both bars, joins the keyboard order just before the palette's button, is used by Return and Space, and has a name (as its tooltip), the button role and an `on_a11y_action`: add it to `Control` and `described()` in `crates/app/src/controls.rs`.
 - **Top bar's smallest width (R17, top half).** `tabs::smallest_width` becomes 386px, with or without the button, since the window is made before the server is known. Its unit tests and `attachment_tests/palette/smallest.rs` follow. Points in the scenarios that press in the top bar move with what they press: `tab-closed-by-mouse` and `tab-new-by-mouse` certainly do; check `close-asks-first`, `session-new`, `session-switch`, `tab-clicked`, `tabs-scroll`, `tabs-scroll-dark` (all in `crates/app/scenarios/`).
 - **Actions (R5).** `actions.rs` gains "Bar: Move to the side", "Bar: Move to the top" and "Settings: Bar position…" (three more entries), none with a key. `palette.rs` is given the position when opened and on change: it lists only the move that applies, shows `top` or `side` on the settings row (`value_of`), and has a choice step with "Top", "Side" and "current". If `main` already has a choice step that takes the setting, use it; else make one that does, and add no second copy of the theme's. Update the row counts in `palette-actions` and `palette-actions-listed`.
 - **Older server (R6).** With `None`, the button and all three rows are left out.
@@ -30,6 +31,8 @@ The settings row's "not in your config" mark and `steg.Config`'s fields belong t
 ## Done when
 
 - Window tests of a click in each position read the `setting.set` sent (R4).
+- In each bar, window tests that keyboard focus reaches the button and Return sends the same `setting.set`, and a unit test of its `described()` name and role.
+- A person has found and pressed the button in each bar with VoiceOver, recorded on the pull request.
 - `palette.rs` tests of each row in both positions, the value sent by the action and by the step (R5).
 - A window test with a server that refuses `setting.show` for `bar-position`: no button, no rows, top bar (R6).
 - A unit test of each tooltip text and a window test of one tooltip in the side bar (R13).

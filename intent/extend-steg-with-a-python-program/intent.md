@@ -35,7 +35,7 @@ The basis is that the spec requires it. It is not a gap reported from daily use.
 - The server, which runs beside these programs; the CLI; and the app's palette and key bindings.
 - The sdk, which is steg's public interface, and whatever a Python program uses to reach it.
 
-Not in this intent: showing files in viewer panes (R63-R71), the Claude Code skill and hook (R53, R54), and program status (doc-11).
+Not in this intent: showing files in viewer panes (R63-R71), the Claude Code skill and hook (R53, R54), program status (doc-11), and a notification sent by a plugin. R74 allows one, but the API offers none, and `be-told-when-a-pane-needs-you` covers only steg's own waiting and failed statuses. A plugin can show a status once `see-what-a-program-is-doing` is built.
 
 This depends on there being a Python config that lists the programs to run (R40, R48). That is the subject of a separate intent, `keep-settings-in-a-python-config`, which is not merged yet.
 
@@ -53,13 +53,15 @@ This depends on there being a Python config that lists the programs to run (R40,
 
 The recommendations are the drafter's, not the author's.
 
-### Q1: Is the Python library bindings over the sdk, or generated from the API description?
+### Q1: Does steg offer a Python client library, and if so is it bindings over the sdk or generated from the API description?
 
-doc-16 leaves it open "to be decided when M2 is broken down", and R106 keeps bindings possible. Recommendation: the spec decides it after comparing what each costs to install and to keep in step with the API.
+doc-12 leaves open whether steg offers one at all, and doc-16 leaves open which kind, "to be decided when M2 is broken down"; R106 keeps bindings possible. Recommendation: yes, offer one, and the spec decides the kind after comparing what each costs to install and to keep in step with the API.
 
 ### Q2: Can a one-off script that is not a plugin use the same library?
 
 No requirement says. Recommendation: yes. R75 already gives a plugin nothing private, so a script run by hand has no reason to be shut out.
+
+The library's reference pages belong to this intent, since `read-reference-docs-for-the-cli-and-api` leaves Python out. Recommendation: they are made and checked the same way as the CLI and API pages, so they match the build.
 
 ### Q3: Can `action run` also run the window's built-in actions?
 
@@ -67,7 +69,7 @@ doc-2 says an action is "a named operation, built in or from a plugin", but the 
 
 ### Q4: Can an action ask for a line of input, or offer a list to choose from?
 
-Rex's actions can (`rex.ui.input` and `rex.ui.pick`, on its Custom UI page). R74 appears to rule it out, since a plugin cannot draw in the app's interface. Recommendation: keep R74 as written for this intent, and raise it again if a real plugin needs it.
+Rex's actions can (`rex.ui.input` and `rex.ui.pick`, on its Custom UI page). The design's palette already has a follow-up step for "answering what an action asks" (`project/Organisms.dc.html`, Command palette), drawn by steg and shown there for a built-in action. Whether a plugin's action may use it is not said, and R74 forbids only the plugin drawing. Recommendation: leave it out of the first cut by choice, not because R74 forbids it, and raise it again if a real plugin needs it.
 
 ### Q5: How does a person see a plugin's error and traceback?
 

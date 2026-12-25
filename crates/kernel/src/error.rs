@@ -29,7 +29,7 @@ pub enum Error {
     PositionOutOfRange {
         /// How many siblings there are to place it among.
         len: usize,
-        /// The position that was asked for.
+        /// The position that was asked for, counted from zero.
         position: usize,
     },
     /// A label contained `/`, `:` or `.`, began with `@`, was made only of
@@ -170,6 +170,8 @@ impl fmt::Display for Error {
             Error::TabNotFound(id) => write!(f, "no tab with id {id}"),
             Error::PaneNotFound(id) => write!(f, "no pane with id {id}"),
             Error::PositionOutOfRange { len, position } => {
+                // `position` is an index; a person counts from one (doc-2 section 4).
+                let position = position + 1;
                 write!(f, "position {position} is out of range for {len} siblings")
             }
             Error::InvalidLabel(label) => {
@@ -190,7 +192,13 @@ impl fmt::Display for Error {
                 // type instead; every other cause of this same variant
                 // (an empty part, an embedded `:` where none belongs, and
                 // so on) keeps the generic text, unchanged.
-                if path.contains('/') {
+                if path.starts_with("steg://") {
+                    write!(
+                        f,
+                        "{path:?} is not a valid target: the only host steg:// knows is `local`, \
+                         as in `steg://local/work:2`"
+                    )
+                } else if path.contains('/') {
                     write!(
                         f,
                         "{path:?} is not a valid target: use ':' between a session and what \
@@ -207,8 +215,8 @@ impl fmt::Display for Error {
                 // text after `@` fails to parse as hexadecimal at all
                 // (`@zz`, a bare `@`) and when it parses fine but
                 // matches no id. The two are different problems: the
-                // first never ran a search at all, so "matches nothing
-                // among 0 candidate(s)" - true, but reads as though a
+                // first never ran a search at all, so "matches
+                // nothing" - true, but reads as though a
                 // search ran and found nothing, hiding the more useful
                 // fact that the text itself could not even be read as
                 // an id. Told apart here, from `part` alone (no new
@@ -236,6 +244,9 @@ impl fmt::Display for Error {
                         "the text after '@' in `{part}` is not hexadecimal, so it cannot be \
                          read as an identifier"
                     )
+                } else if candidates.is_empty() {
+                    // An identifier has no candidates, so there is nothing to count.
+                    write!(f, "{part:?} matches nothing")
                 } else {
                     write!(
                         f,
@@ -261,7 +272,13 @@ impl fmt::Display for Error {
                 )
             }
             Error::NoSplitInDirection { pane, direction } => {
-                write!(f, "pane {pane} has no split bordering it {direction:?}")
+                let side = match direction {
+                    Direction::Left => "on its left side",
+                    Direction::Right => "on its right side",
+                    Direction::Up => "above it",
+                    Direction::Down => "below it",
+                };
+                write!(f, "pane {pane} has no split {side}")
             }
             Error::TabHasNoSize(tab) => {
                 write!(
@@ -341,5 +358,45 @@ impl std::error::Error for Error {
             | Error::UnknownSetting(_)
             | Error::InvalidSettingValue { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use steg_sdk::{Direction, PaneId};
+
+    use super::Error;
+
+    #[test]
+    fn a_position_out_of_range_is_named_as_a_person_counts_it() {
+        let error = Error::PositionOutOfRange {
+            len: 3,
+            position: 98,
+        };
+        assert_eq!(
+            error.to_string(),
+            "position 99 is out of range for 3 siblings"
+        );
+    }
+
+    #[test]
+    fn a_missing_split_is_named_by_its_side() {
+        let error = Error::NoSplitInDirection {
+            pane: PaneId::from_raw(0x27),
+            direction: Direction::Left,
+        };
+        assert_eq!(
+            error.to_string(),
+            "pane 00000027 has no split on its left side"
+        );
+    }
+
+    #[test]
+    fn a_wrong_host_is_told_which_one_there_is() {
+        let message = Error::InvalidTargetPath("steg://other/@b".into()).to_string();
+        assert!(
+            message.contains("the only host steg:// knows is `local`"),
+            "{message}"
+        );
     }
 }

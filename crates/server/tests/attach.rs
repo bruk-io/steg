@@ -903,7 +903,7 @@ fn detach_ends_the_stream_even_though_the_program_keeps_producing_output() {
 }
 
 #[test]
-fn detaching_a_pane_this_connection_never_attached_to_is_a_bad_request() {
+fn detaching_a_pane_this_connection_never_attached_to_is_not_attached() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
     let (mut stream, mut connection) = connect_and_handshake(&socket_path);
 
@@ -918,7 +918,7 @@ fn detaching_a_pane_this_connection_never_attached_to_is_a_bad_request() {
     let response = call_and_read_reply(&mut stream, &mut connection, "pane.detach", params);
     match response {
         Response::Error(error) => {
-            assert_eq!(error.code, steg_sdk::ErrorCode::BadRequest);
+            assert_eq!(error.code, steg_sdk::ErrorCode::NotAttached);
         }
         Response::Ok(_) => panic!("detaching a pane never attached to must not succeed"),
     }
@@ -1986,9 +1986,9 @@ fn a_pane_that_closes_between_a_queued_attach_and_its_arm_leaves_nothing_to_deta
     // succeed - this connection holds no real attachment to arm or
     // release, and `pane.close --force` already removed the target from
     // the tree too, so the actual code observed is `NoSuchTarget` (the
-    // target itself is gone), not the `BadRequest` a merely-never-
+    // target itself is gone), not the `NotAttached` a merely-never-
     // attached-but-still-live pane would answer with (`detaching_a_pane_
-    // this_connection_never_attached_to_is_a_bad_request`, above) -
+    // this_connection_never_attached_to_is_not_attached`, above) -
     // `connection.rs`'s own already-closed-pane fallback only resolves
     // through this connection's `pane_streams`, which has nothing here
     // either way. Either error code is a correct refusal; `Ok` is the

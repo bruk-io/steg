@@ -27,7 +27,7 @@ use super::exit::{
 use super::output::render;
 use super::params::extract_params;
 use super::tree::{autostart_flag, json_flag, quiet_flag, verbose_flag};
-use super::{pane_send, watch};
+use super::{api_show, pane_send, watch};
 
 /// How long [`steg_sdk::connect_handshaken`] may spend finding or
 /// starting a server, and waiting for its hello reply, per attempt - the
@@ -60,6 +60,7 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
     } else {
         Ok(None)
     };
+    let whole_api = dotted == "api.show" && !params.contains_key("target");
     let timeout = match prepared {
         Ok(timeout) => timeout,
         Err(message) => {
@@ -89,26 +90,33 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
     }
 
     match block_until_reply(&mut stream, &mut connection, id) {
-        Ok(Response::Ok(value)) => match render(&method.returns, &value, json, quiet) {
-            Ok(bytes) => {
-                let printed = print(&bytes);
-                if streams && printed == Printed::All {
-                    return watch_events(api, &mut stream, &mut connection, timeout);
+        Ok(Response::Ok(value)) => {
+            let rendered = if whole_api {
+                api_show::render_whole(&value, json, quiet)
+            } else {
+                render(&method.returns, &value, json, quiet)
+            };
+            match rendered {
+                Ok(bytes) => {
+                    let printed = print(&bytes);
+                    if streams && printed == Printed::All {
+                        return watch_events(api, &mut stream, &mut connection, timeout);
+                    }
+                    printed.status()
                 }
-                printed.status()
+                Err(err) => {
+                    eprintln!("steg: {err}");
+                    // `err` (a `RenderError`) is the `io::Error`'s own
+                    // source, not flattened into a `String` first (.claude/
+                    // rules/rust.md: "add context... never by turning it
+                    // into a string") - `io::Error::other` takes anything
+                    // `Into<Box<dyn Error + Send + Sync>>`, which `RenderError`
+                    // already satisfies through its own `std::error::Error`
+                    // impl.
+                    connect_error_status(&ConnectError::Io(std::io::Error::other(err)))
+                }
             }
-            Err(err) => {
-                eprintln!("steg: {err}");
-                // `err` (a `RenderError`) is the `io::Error`'s own
-                // source, not flattened into a `String` first (.claude/
-                // rules/rust.md: "add context... never by turning it
-                // into a string") - `io::Error::other` takes anything
-                // `Into<Box<dyn Error + Send + Sync>>`, which `RenderError`
-                // already satisfies through its own `std::error::Error`
-                // impl.
-                connect_error_status(&ConnectError::Io(std::io::Error::other(err)))
-            }
-        },
+        }
         Ok(Response::Error(err)) => report_api_error(api, &err),
         Err(err) => {
             eprintln!("steg: {err}");

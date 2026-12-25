@@ -130,27 +130,10 @@ fn every_not_yet_scenario_answers_not_implemented_yet_and_changes_nothing() {
 
 // --- the label switch, across all three nouns that have one (TASK-1.49) ----
 
-/// TASK-1.49's own fix: `label` is now a switch on `unset` (sdk's
-/// `unset_s_label_is_a_switch_not_a_value_taking_flag`), the same shape
-/// `pane.unset`'s own `zoomed` already has - and the same rule already
-/// documented on `dispatch/pane.rs`'s `unset`: it clears regardless of
-/// the switch's own boolean value. Proved directly here, for `label`,
-/// across all three nouns that have one, rather than assumed from the
-/// `zoomed` precedent: `--label` (`true`) clears it, `--no-label`
-/// (`false`) *also* clears it, and leaving the flag out entirely leaves
-/// the label untouched.
-///
-/// **Negative control, run once and not re-run (`dispatch`'s own logic is
-/// untouched by this task - only the description's declared `ValueKind`
-/// changed):** with `crates/server/src/dispatch/session.rs`'s `unset`
-/// temporarily changed from `param_present(request, "label")` to
-/// `param_bool(request, "label") == Some(true)`, the `false`-clears
-/// assertion below failed (the label was left as `"work"`, not cleared) -
-/// confirming this test does distinguish "clears on any presence" from
-/// "clears only when true", not merely that *something* runs. Reverted
-/// before this test was committed.
+/// `--label` clears it; `--no-label` leaves it as it is, as a `--no-` flag
+/// turns its switch off everywhere else (doc-2 section 5); so does neither.
 #[test]
-fn unset_label_clears_on_either_switch_value_and_leaves_it_alone_when_not_given() {
+fn unset_label_clears_only_when_the_switch_is_on() {
     for noun in ["session", "tab", "pane"] {
         let (mut tree, context, api) = fresh();
         let set = format!("{noun}.set");
@@ -202,7 +185,7 @@ fn unset_label_clears_on_either_switch_value_and_leaves_it_alone_when_not_given(
         ));
         assert_eq!(label(&tree), None, "{noun}: --label should clear");
 
-        // `--no-label` (false) *also* clears it - the value is discarded.
+        // `--no-label` (false) leaves it alone.
         ok(dispatch(
             &mut tree,
             &mut Settings::new(),
@@ -220,7 +203,11 @@ fn unset_label_clears_on_either_switch_value_and_leaves_it_alone_when_not_given(
             &request(&unset, vec![("label", json!(false))]),
             moment(0),
         ));
-        assert_eq!(label(&tree), None, "{noun}: --no-label should also clear");
+        assert_eq!(
+            label(&tree),
+            Some("y".to_owned()),
+            "{noun}: --no-label should leave it"
+        );
 
         // Neither flag given: the label is left alone.
         ok(dispatch(

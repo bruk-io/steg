@@ -240,11 +240,11 @@ fn events_has_seventeen_names_each_once() {
 }
 
 #[test]
-fn errors_has_fourteen_codes_with_their_exit_statuses() {
+fn errors_has_sixteen_codes_with_their_exit_statuses() {
     use crate::description::shapes::ErrorCode;
 
     let api = description();
-    assert_eq!(api.errors.len(), 14);
+    assert_eq!(api.errors.len(), 16);
 
     let status_of = |code: ErrorCode| {
         api.errors
@@ -265,6 +265,9 @@ fn errors_has_fourteen_codes_with_their_exit_statuses() {
     assert_eq!(status_of(ErrorCode::ProgramNotRunning), 1);
     assert_eq!(status_of(ErrorCode::SplitTooSmall), 1);
     assert_eq!(status_of(ErrorCode::NoSplitInDirection), 1);
+    // Well formed, and refused for what the tab or the connection lacks.
+    assert_eq!(status_of(ErrorCode::TabHasNoSize), 1);
+    assert_eq!(status_of(ErrorCode::NotAttached), 1);
     assert_eq!(status_of(ErrorCode::PanesNotInSameTab), 1);
     assert_eq!(status_of(ErrorCode::AlreadyInTab), 1);
     assert_eq!(status_of(ErrorCode::NotImplementedYet), 1);
@@ -605,10 +608,7 @@ fn every_method_has_a_target_exactly_as_doc_2_section_8_gives_it() {
 /// TASK-1.49's own fix: `unset --label` used to be a value-taking flag
 /// whose value `dispatch` discarded (`param_present`, not `param_str`),
 /// forcing a script to type one anyway. It is a switch now, like
-/// `pane.unset`'s own `zoomed` already is - `--label`/`--no-label` are
-/// both accepted and both clear it (`dispatch/pane.rs`'s own comment:
-/// "`unset` always clears, regardless of the switch's own boolean
-/// value"), with no value required at all. `session.set`/`tab.set`/
+/// `pane.unset`'s own `zoomed` already is, with no value required at all. `session.set`/`tab.set`/
 /// `pane.set`'s own `label` stays `Flag`/`Text` - only `unset` changes,
 /// since `set` genuinely needs the new label's text.
 #[test]

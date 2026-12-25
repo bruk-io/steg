@@ -219,7 +219,7 @@ fn render_nested(value: &Value) -> Result<Vec<u8>, RenderError> {
 /// Never in practice: serialising a [`Value`] that was itself built by
 /// parsing valid JSON cannot fail - there is no custom `Serialize` impl
 /// here that could return an error.
-fn json_line(value: &Value) -> Vec<u8> {
+pub(super) fn json_line(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_string(value)
         .unwrap_or_else(|err| panic!("serialising a serde_json::Value cannot fail: {err}"))
         .into_bytes();
@@ -238,7 +238,7 @@ fn line(text: &str) -> Vec<u8> {
 /// `Vec` is empty for an empty iterator, never a single blank line
 /// (`Returns::Records` with zero elements prints nothing, doc-2 section
 /// 6's own "nothing printed for zero elements").
-fn lines(texts: impl Iterator<Item = String>) -> Vec<u8> {
+pub(super) fn lines(texts: impl Iterator<Item = String>) -> Vec<u8> {
     let mut bytes = Vec::new();
     for text in texts {
         bytes.extend_from_slice(text.as_bytes());
@@ -507,7 +507,7 @@ fn is_structured(value: &Value) -> bool {
 /// both of which check first) - the `Null`/`Bool`/`Number`/`String` arm
 /// below is unreached in practice, kept only so this match stays
 /// exhaustive over every `Value` variant rather than a `_` catch-all.
-fn push_value_lines(out: &mut Vec<String>, value: &Value, indent: usize) {
+pub(super) fn push_value_lines(out: &mut Vec<String>, value: &Value, indent: usize) {
     match value {
         Value::Object(map) => {
             for (key, child) in map {

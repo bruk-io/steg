@@ -189,15 +189,12 @@ fn tab_show_refuses_a_wrapped_bare_name_with_no_context_the_same_as_unwrapped() 
     ));
 
     assert_eq!(bare.code, ErrorCode::BadRequest);
-    // No specific example: `logs` is a name, and the tree's own first
-    // session (the decoy, position `1`) is not the one it actually
-    // lives in - completing it onto that prefix would name something
-    // that does not exist, so the message stays generic (checked
-    // directly against this exact fixture, not assumed).
+    // `logs` is in the second session, not the tree's own first (the
+    // decoy): the example names where it really is.
     assert_eq!(
         bare.message,
         "target `logs` has no session, and this connection has no session context to fall \
-         back on: give an explicit session:tab prefix, or run this from inside a tab"
+         back on: give an explicit session:tab prefix, such as `2:logs`"
     );
     assert_eq!(
         wrapped.code, bare.code,

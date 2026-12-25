@@ -5,8 +5,8 @@ use steg_sdk::{ApiError, Colour, Request, SessionId, SessionRecord};
 
 use super::outcome::Outcome;
 use super::{
-    Context, bad_request, map_kernel_error, not_implemented_yet, param_i64, param_present,
-    param_str, target_session, wire_position_to_index,
+    Context, bad_request, map_kernel_error, not_implemented_yet, param_bool, param_i64, param_str,
+    target_session, wire_position_to_index,
 };
 
 /// Every `session.*` method this module matches on, checked against
@@ -130,7 +130,7 @@ fn set(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome,
 
 fn unset(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let id = target_session(tree, context, request)?;
-    if param_present(request, "label") {
+    if param_bool(request, "label") == Some(true) {
         let session = session_mut(tree, id)?;
         session.set_label(None).map_err(map_kernel_error)?;
     }

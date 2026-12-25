@@ -25,8 +25,8 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
         ErrorRecord {
             code: ErrorCode::ProgramRunning,
             summary:
-                "A program is still running and --force was not given, or the pane has been run \
-                      again since the run named"
+                "A program is still running, or for `server.stop` a session is still open, and \
+                      --force was not given; or the pane has been run again since the run named"
                     .into(),
             exit_status: 1,
         },
@@ -55,6 +55,16 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
             exit_status: 1,
         },
         ErrorRecord {
+            code: ErrorCode::TabHasNoSize,
+            summary: "The tab has no size yet, so its cells cannot be counted".into(),
+            exit_status: 1,
+        },
+        ErrorRecord {
+            code: ErrorCode::NotAttached,
+            summary: "The connection has no attachment for the request to act on".into(),
+            exit_status: 1,
+        },
+        ErrorRecord {
             code: ErrorCode::PanesNotInSameTab,
             summary: "The two panes named are not in the same tab".into(),
             exit_status: 1,
@@ -71,7 +81,9 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
         },
         ErrorRecord {
             code: ErrorCode::EngineFailed,
-            summary: "The terminal engine failed".into(),
+            summary: "The terminal engine failed, or the answer was too large for one reply. Any \
+                      method may answer with this"
+                .into(),
             exit_status: 1,
         },
         ErrorRecord {

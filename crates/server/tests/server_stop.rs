@@ -116,7 +116,16 @@ fn call_and_read_reply(
     method: &str,
     params: Map<String, Value>,
 ) -> Response {
-    let (id, bytes) = connection.call(method, params).expect("a valid call");
+    let sent = connection.call(method, params).expect("a valid call");
+    send_and_read_reply(stream, connection, sent)
+}
+
+/// Sends a call's own id and bytes, and waits for its reply.
+fn send_and_read_reply(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    (id, bytes): (u64, Vec<u8>),
+) -> Response {
     stream.write_all(&bytes).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -130,7 +139,7 @@ fn call_and_read_reply(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for a reply to {method}"
+            "timed out waiting for reply {id}"
         );
         let mut buf = [0_u8; 65536];
         let n = stream.read(&mut buf).expect("reading the reply");
@@ -199,6 +208,19 @@ fn server_stop_without_force_while_a_session_exists_refuses_and_the_server_keeps
         panic!("expected a refusal while a session exists, got {response:?}");
     };
     assert_eq!(error.code, ErrorCode::ProgramRunning);
+    assert_eq!(
+        error.message,
+        "1 session is open; use --force to stop anyway"
+    );
+
+    // A misspelt parameter is refused as it is for any other method, not ignored.
+    let mut misspelt = Map::new();
+    misspelt.insert("forced".to_string(), json!(true));
+    let bytes = connection.call_unvalidated("server.stop", misspelt);
+    let Response::Error(error) = send_and_read_reply(&mut stream, &mut connection, bytes) else {
+        panic!("a misspelt parameter should be refused");
+    };
+    assert_eq!(error.code, ErrorCode::BadRequest);
 
     // The server is still up: an ordinary request over the same
     // connection still succeeds.

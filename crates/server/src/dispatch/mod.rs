@@ -23,7 +23,7 @@ mod tab;
 
 pub(crate) use api::resolve as resolve_api_call;
 pub(crate) use event::{Filter, resolve_filter, tree_snapshot};
-pub(crate) use kernel_error::map_kernel_error;
+pub(crate) use kernel_error::{map_kernel_error, not_attached};
 pub(crate) use lookup::{
     any_pane_running, find_tab, panes_in_close_scope, param_bool, param_i64, param_present,
     param_str, param_u64, resolve_pane_str, resolve_tab_str, tab_mut, tab_position, target_pane,
@@ -207,6 +207,19 @@ pub(crate) fn program_running() -> ApiError {
     ApiError::new(
         ErrorCode::ProgramRunning,
         "a program is still running; use --force",
+    )
+}
+
+/// `server.stop`'s own refusal: it asks about sessions, not programs (doc-2 section 9).
+pub(crate) fn sessions_open(count: usize) -> ApiError {
+    let open = if count == 1 {
+        "1 session is open".to_owned()
+    } else {
+        format!("{count} sessions are open")
+    };
+    ApiError::new(
+        ErrorCode::ProgramRunning,
+        format!("{open}; use --force to stop anyway"),
     )
 }
 

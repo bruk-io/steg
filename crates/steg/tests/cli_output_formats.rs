@@ -704,21 +704,6 @@ fn nested_pane_attach_renders_as_json_unconditionally_through_a_real_server() {
 /// `"id"` (`crates/sdk/src/description/methods/setting.rs`) - decision
 /// 4's own distinguishing case, through the real binary rather than only
 /// `output.rs`'s own hand-built unit test.
-///
-/// Not `api list`: checked directly first (running the real binary) and
-/// found that `api.list`'s own *real* reply is the raw `Method` struct
-/// array (`name: {noun, verb}`, ...), never the flat `{"method": ...,
-/// "summary": ...}` shape `api_method_fields()` declares - the
-/// description's own module doc (`methods/api.rs`) already names this as
-/// a deliberate, pre-existing exception ("the one place... a served
-/// method's actual JSON has more keys than its declared fields...
-/// exempted from the fields-versus-type cross-check for exactly that
-/// reason"), not something this task's renderer is wrong to read
-/// literally off `fields`. `setting list`'s own reply has no such
-/// exception (checked the same way: its real JSON is exactly
-/// `{"name", "value", "default"}`), so it is the real test of decision
-/// 4 that does not also depend on fixing that pre-existing, unrelated
-/// gap.
 #[test]
 fn quiet_with_no_id_field_prints_the_first_declared_field() {
     let dir = ScopedTempDir::new();
@@ -751,6 +736,59 @@ fn quiet_with_no_id_field_prints_the_first_declared_field() {
     let quiet_text = stdout_of(&quiet);
     let printed: Vec<&str> = quiet_text.lines().collect();
     assert_eq!(printed, expected);
+}
+
+// --- api list and api show ------------------------------------------------------------
+
+/// doc-2 section 8: each method by its dotted name, `api show` with its
+/// details and parameters, and `api show` alone with the whole description.
+#[test]
+fn api_list_and_api_show_name_each_method_and_say_what_it_takes() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("sock");
+    let _guard = ServerAtSocket(socket.clone());
+    let names: Vec<String> = steg_sdk::description()
+        .methods
+        .iter()
+        .map(|method| method.name.dotted())
+        .collect();
+    let printed = |args: &[&str]| {
+        let output = run_steg(args, &socket);
+        assert_success(&output);
+        stdout_of(&output)
+    };
+
+    let list = printed(&["api", "list"]);
+    let first_words: Vec<&str> = list
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(first_words, names);
+    let quiet = printed(&["api", "list", "-q"]);
+    assert_eq!(quiet.lines().collect::<Vec<_>>(), names);
+
+    let split = printed(&["api", "show", "pane.split"]);
+    assert!(
+        split
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("METHOD:") && line.ends_with("pane.split")),
+        "{split}"
+    );
+    assert!(split.contains("name: direction"), "{split}");
+    assert_eq!(
+        printed(&["api", "show", "pane.split", "-q"]),
+        "pane.split\n"
+    );
+
+    assert_eq!(printed(&["api", "show", "-q"]), quiet);
+    let as_json = printed(&["api", "show", "-q", "--json"]);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&as_json).unwrap(),
+        names
+    );
+    assert!(printed(&["api", "show"]).contains("events:"));
 }
 
 // --- Criterion #2: byte-identical through a real pty and a pipe ----------------------

@@ -161,25 +161,35 @@ fn live_example(tree: &Tree, kind: &str) -> Option<String> {
     Some(format!("{session_typed}:{tab_typed}.{}", pane.name()))
 }
 
-/// The real `session` or `session:tab` prefix - built from the live
-/// tree - that would complete a target missing `kind` (`"session"` or
-/// `"tab"`, [`steg_kernel::Error::IncompleteTarget`]'s own two values).
-/// `None` when the tree holds nothing to build one from at all. Used by
-/// [`incomplete_target`], where a part *was* typed: the suggestion is a
-/// prefix for *that* part, not a fresh, unrelated example.
-fn live_prefix(tree: &Tree, kind: &str) -> Option<String> {
-    let session = tree.sessions().first()?;
-    let session_typed = label_or_position(session.label(), 0);
-    if kind == "session" {
-        return Some(session_typed);
+/// Every complete target `part` could be the end of: `part` behind each session, or behind each
+/// tab when that is what is missing (`needs`, [`steg_kernel::Error::IncompleteTarget`]'s own two
+/// values), in the tree's own order. A separator with nothing before it says nothing, so it is
+/// dropped first (doc-2 section 4: `:2` and `.2` mean `2`), and a session `part` names is kept.
+fn completions(tree: &Tree, part: &str, needs: &str) -> Vec<String> {
+    let sessions = || {
+        tree.sessions().iter().enumerate().map(|(index, session)| {
+            let typed = label_or_position(session.label(), index);
+            (session, typed)
+        })
+    };
+    let (named, rest) = part.split_once(':').unwrap_or(("", part));
+    if needs == "session" {
+        return sessions()
+            .map(|(_, session)| format!("{session}:{rest}"))
+            .collect();
     }
-    debug_assert_eq!(
-        kind, "tab",
-        "IncompleteTarget only ever names one of these two kinds"
-    );
-    let tab = session.tabs().first()?;
-    let tab_typed = label_or_position(tab.label(), 0);
-    Some(format!("{session_typed}:{tab_typed}"))
+    let named = (!named.is_empty())
+        .then(|| tree.resolve_session(named).ok())
+        .flatten();
+    let pane = rest.trim_start_matches('.');
+    sessions()
+        .filter(|(session, _)| named.is_none_or(|named| named == session.id()))
+        .flat_map(|(session, typed)| {
+            session.tabs().iter().enumerate().map(move |(index, tab)| {
+                format!("{typed}:{}.{pane}", label_or_position(tab.label(), index))
+            })
+        })
+        .collect()
 }
 
 /// Refused when a request gives no `target` at all, or a partial one that
@@ -249,74 +259,45 @@ fn missing_context(tree: &Tree, kind: &str, method: &str) -> ApiError {
 /// showed one today would read as instructions for a syntax this fix has
 /// no stake in.
 ///
-/// Ends in one concrete, typeable next step, each checked directly
-/// against the kernel's own shape rules rather than assumed
-/// (`a-command-line-a-person-can-read.R9`; the previous parser task's own
-/// three review rounds, items 4 and 5):
+/// Ends in one concrete, typeable next step (`a-command-line-a-person-can-read.R9`):
 ///
-/// - `part` shaped like a full identifier ([`looks_like_a_full_identifier`])
-///   already has a scope-free form that needs no `{kind}` at all: the
-///   same identifier, marked with `@`, resolves from anywhere (R3). The
-///   message points at it directly, naming no live-tree example - typing
-///   `@{part}` is strictly more useful than one, and does not depend on
-///   what else happens to exist on the server.
-/// - Otherwise `part` is shaped like a position (R2/C1: the only other
-///   shape that ever reaches here - checked directly against every call
-///   site in `target.rs`, not assumed), which has no scope-free form at
-///   all: the message says so, and completes `part` itself into one real,
-///   typeable target with [`live_prefix`] when the tree holds enough to
-///   build one.
-///
-/// Neither branch states the position/identifier/name three-way split as
-/// a rule of its own (item 3 of the same reviews: a message that tried
-/// and got it wrong would be worse than one that says nothing about the
-/// boundary) - each simply gives the one suggestion that already follows
-/// from which shape `part` actually is.
-fn incomplete_target(tree: &Tree, part: &str, kind: &str) -> ApiError {
-    // Review of this task's own pull request, second nit: shorter, and
-    // names where the caller would actually be running from (a tab's
-    // own context comes from a pane inside it, same as a session's).
-    const GENERIC_SUGGESTION: &str = "give an explicit session:tab prefix, or run this from \
-                                       inside a tab";
+/// - A lone identifier already has a form that needs no `{kind}`: itself, marked with `@` (R3).
+/// - Otherwise the first of [`completions`] that `resolves`, so what is suggested is really
+///   there, wherever in the tree that is.
+/// - With none, a target of positions alone is still completed, to show the form; a name is not,
+///   since that would say it is somewhere it is not. The server's sessions are listed instead.
+fn incomplete_target(
+    tree: &Tree,
+    part: &str,
+    kind: &str,
+    resolves: impl Fn(&str) -> bool,
+) -> ApiError {
+    let bare = part.trim_start_matches([':', '.']);
+    if looks_like_a_full_identifier(bare) {
+        return bad_request(format!(
+            "target `{part}` has no {kind}, and this connection has no {kind} context to fall \
+             back on: try `@{bare}` instead, which resolves from anywhere with no {kind} needed"
+        ));
+    }
 
-    let suggestion = if looks_like_a_full_identifier(part) {
-        format!("try `@{part}` instead, which resolves from anywhere with no {kind} needed")
-    } else if looks_like_a_position(part) {
-        // A position is the only other shape [`looks_like_a_full_
-        // identifier`] excludes that still has no scope-free form at all
-        // (item 5) - but it is also the *only* shape a fresh example can
-        // safely complete: R10's own invariant guarantees every session
-        // has at least one tab and every tab at least one pane, so a
-        // position typed by the caller always exists under whatever
-        // prefix `live_prefix` picks, regardless of which real session
-        // or tab that happens to be.
-        match live_prefix(tree, kind) {
-            Some(prefix) => {
-                let full = match kind {
-                    "session" => format!("{prefix}:{part}"),
-                    _ => format!("{prefix}.{part}"),
-                };
-                format!("give an explicit session:tab prefix, such as `{full}`")
-            }
-            None => GENERIC_SUGGESTION.to_string(),
-        }
-    } else {
-        // A name (never a `/`-containing part: the kernel refuses that
-        // outright, R1, before this function is ever reached) is not
-        // guaranteed to exist under a prefix built from some other part
-        // of the tree - `live_prefix` only ever picks the *first*
-        // session/tab, which need not be the one the caller's own typed
-        // name or path actually lives in (checked directly: a fixture
-        // with a decoy first session and the real target in a second
-        // one makes this concrete, not hypothetical). A specific but
-        // wrong example is worse than a generic instruction with none
-        // (item 3's own reasoning, extended here).
-        GENERIC_SUGGESTION.to_string()
+    let completions = completions(tree, part, kind);
+    let only_positions = bare.split([':', '.']).all(looks_like_a_position);
+    let example = completions
+        .iter()
+        .find(|target| resolves(target))
+        .or_else(|| completions.first().filter(|_| only_positions));
+    let suggestion = match example {
+        Some(example) => format!("give an explicit session:tab prefix, such as `{example}`"),
+        None => "give an explicit session:tab prefix, or run this from inside a tab".to_owned(),
     };
-    bad_request(format!(
+    let mut error = bad_request(format!(
         "target `{part}` has no {kind}, and this connection has no {kind} context to fall \
          back on: {suggestion}"
-    ))
+    ));
+    if example.is_none() {
+        error.candidates = session_candidates(tree);
+    }
+    error
 }
 
 /// Every described method [`may_default_target`] answers for, paired
@@ -592,7 +573,14 @@ fn resolve_session_str(tree: &Tree, part: &str) -> Result<SessionId, ApiError> {
 /// stripped of a `steg://local/` wrapper, R8 - with `..`; the message
 /// named the target the caller typed, scheme and all, rather than what
 /// the kernel actually could not complete).
-fn map_new_grammar_error(tree: &Tree, error: steg_kernel::Error) -> ApiError {
+///
+/// `resolves` says whether a target names something of the kind being
+/// looked up, with no context at all.
+fn map_new_grammar_error(
+    tree: &Tree,
+    error: steg_kernel::Error,
+    resolves: impl Fn(&str) -> bool,
+) -> ApiError {
     // `if let`, not `match` - a `match` here would need a wildcard arm
     // over `steg_kernel::Error` (`wildcard_enum_match_arm`, denied:
     // rust.md's own "match your own enums without a `_` arm" extends to
@@ -600,7 +588,7 @@ fn map_new_grammar_error(tree: &Tree, error: steg_kernel::Error) -> ApiError {
     // the one variant this file ever treats differently from
     // [`map_kernel_error`]'s own, already-exhaustive match.
     if let steg_kernel::Error::IncompleteTarget { part, needs } = error {
-        incomplete_target(tree, &part, needs)
+        incomplete_target(tree, &part, needs, resolves)
     } else {
         map_kernel_error(error)
     }
@@ -621,7 +609,11 @@ pub(crate) fn resolve_tab_str(
     part: &str,
 ) -> Result<TabId, ApiError> {
     tree.resolve_tab_path_new(part, context.default_session)
-        .map_err(|error| map_new_grammar_error(tree, error))
+        .map_err(|error| {
+            map_new_grammar_error(tree, error, |target| {
+                tree.resolve_tab_path_new(target, None).is_ok()
+            })
+        })
 }
 
 /// Resolves a pane from a target path given as a bare string - the pane
@@ -632,7 +624,11 @@ pub(crate) fn resolve_pane_str(
     part: &str,
 ) -> Result<PaneId, ApiError> {
     tree.resolve_pane_path_new(part, context.default_session, context.default_tab)
-        .map_err(|error| map_new_grammar_error(tree, error))
+        .map_err(|error| {
+            map_new_grammar_error(tree, error, |target| {
+                tree.resolve_pane_path_new(target, None, None).is_ok()
+            })
+        })
 }
 
 /// The session that holds this tab, found by searching every session's

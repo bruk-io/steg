@@ -47,7 +47,8 @@ enum Resolution<Id> {
     /// Exactly one candidate matched.
     Found(Id),
     /// Nothing matched, at any of the four kinds. Carries every candidate
-    /// at this level, so a caller can show what it could have meant.
+    /// at this level, so a caller can show what it could have meant, or
+    /// none when the part was an identifier.
     NotFound(Vec<Candidate>),
     /// More than one candidate matched, at the first kind that matched at
     /// all. Carries only the candidates that matched.
@@ -129,11 +130,9 @@ where
 
     // Kind 3: a one-based position, in `items`' own order - only when the
     // whole part is under eight characters (R2's own guard, built in from
-    // the start). `usize::from_str` already refuses anything that is not
-    // plain ASCII digits (no sign, no whitespace), so the length check
-    // alone is the only addition this kind needs over an ordinary
-    // position match.
-    if part.len() < 8
+    // the start) and nothing but ASCII digits, which `usize::from_str`
+    // alone does not check: it reads `+1` as 1.
+    if crate::label::looks_like_a_position(part)
         && let Ok(position) = part.parse::<usize>()
         && position >= 1
         && let Some(item) = items.get(position - 1)
@@ -142,6 +141,10 @@ where
     }
 
     // No kind 4: the suffix kind does not exist in this matcher.
+    // An identifier that names nothing has no candidates (doc-2 section 4).
+    if crate::label::looks_like_a_full_identifier(part) {
+        return Resolution::NotFound(Vec::new());
+    }
     Resolution::NotFound(candidates_of(&items))
 }
 
@@ -504,7 +507,7 @@ impl Tree {
             let session = self
                 .session(session_id)
                 .ok_or(Error::SessionNotFound(session_id))?;
-            return resolve_pane_within_session(session, pane_part);
+            return resolve_pane_within_session(session, pane_part, path);
         }
 
         // Resolve as much of a scope as an explicit part, or the
@@ -599,24 +602,12 @@ impl Tree {
             // truth is "many panes exist, none had this name."
             0 => Err(Error::TargetNotFound {
                 part: part.to_string(),
-                candidates: self
-                    .all_panes()
-                    .map(|pane| Candidate {
-                        id: pane.id().to_string(),
-                        label: Some(pane.name().to_string()),
-                    })
-                    .collect(),
+                candidates: self.all_panes().map(pane_candidate).collect(),
             }),
             1 => Ok(matches[0].id()),
             _ => Err(Error::TargetAmbiguous {
                 part: part.to_string(),
-                candidates: matches
-                    .iter()
-                    .map(|pane| Candidate {
-                        id: pane.id().to_string(),
-                        label: Some(pane.name().to_string()),
-                    })
-                    .collect(),
+                candidates: matches.into_iter().map(pane_candidate).collect(),
             }),
         }
     }
@@ -834,12 +825,13 @@ fn resolve_tab_within(session: &Session, part: &str) -> Result<TabId, Error> {
 ///
 /// Returns [`Error::TargetNotFound`] (empty candidates) if a sigil's hex
 /// does not parse, or names no pane of this session, or an unmarked
-/// identifier-shaped part names no pane of it, or no pane of it has the
-/// given name; [`Error::TargetAmbiguous`] if more than one pane of it
+/// identifier-shaped part names no pane of it, and with every pane of the
+/// session as its candidates if no pane of it has the given name; [`Error::TargetAmbiguous`] if more than one pane of it
 /// shares the given name; or [`Error::IncompleteTarget`] (naming `"tab"`)
 /// if the part is a position - a session-only prefix never supplies the
-/// one tab a position needs to be counted within.
-fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, Error> {
+/// one tab a position needs to be counted within - with `path`, the whole
+/// target, so what is missing can be put where it belongs.
+fn resolve_pane_within_session(session: &Session, part: &str, path: &str) -> Result<PaneId, Error> {
     let panes = || session.tabs().iter().flat_map(Tab::panes);
 
     if let Some(hex) = part.strip_prefix('@') {
@@ -858,7 +850,7 @@ fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, 
 
     if crate::label::looks_like_a_position(part) {
         return Err(Error::IncompleteTarget {
-            part: part.to_string(),
+            part: path.to_string(),
             needs: "tab",
         });
     }
@@ -869,19 +861,21 @@ fn resolve_pane_within_session(session: &Session, part: &str) -> Result<PaneId, 
     match matches.len() {
         0 => Err(Error::TargetNotFound {
             part: part.to_string(),
-            candidates: Vec::new(),
+            candidates: panes().map(pane_candidate).collect(),
         }),
         1 => Ok(matches[0].id()),
         _ => Err(Error::TargetAmbiguous {
             part: part.to_string(),
-            candidates: matches
-                .iter()
-                .map(|pane| Candidate {
-                    id: pane.id().to_string(),
-                    label: Some(pane.name().to_string()),
-                })
-                .collect(),
+            candidates: matches.into_iter().map(pane_candidate).collect(),
         }),
+    }
+}
+
+/// A pane as a candidate: its identifier, and its current name.
+fn pane_candidate(pane: &Pane) -> Candidate {
+    Candidate {
+        id: pane.id().to_string(),
+        label: Some(pane.name().to_string()),
     }
 }
 
@@ -1486,7 +1480,7 @@ mod tests {
     /// Task 12, item 1: `@zz` (not valid hex), a bare `@` (nothing after
     /// the sigil) and `@-1` (a sign is never a hex digit) all fail to
     /// parse at all - the message says so, not the ordinary "matches
-    /// nothing among 0 candidate(s)" a real, failed *search* gives (the
+    /// nothing" a real, failed *search* gives (the
     /// sibling test right below proves that text is still exactly right
     /// for a sigil that *does* parse).
     #[test]
@@ -1516,10 +1510,7 @@ mod tests {
         tree.new_session(Some("work".to_string())).unwrap();
 
         let error = tree.resolve_session("@00000099").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "\"@00000099\" matches nothing among 0 candidate(s)"
-        );
+        assert_eq!(error.to_string(), "\"@00000099\" matches nothing");
     }
 
     // --- a sigil behind an explicit prefix (decision 1, 2026-12-21) ------
@@ -2249,36 +2240,37 @@ mod tests {
 
     #[test]
     fn both_identifier_shapes_are_truthfully_not_found_when_the_pane_is_in_another_tab() {
-        // The bug this fix closes: before it, the hex-letter shape
-        // (`!chars().all(ascii_digit)`) was wrongly eligible for R6's
-        // whole-server search, so it reported "matches nothing among 0
-        // candidate(s)" - the *name* search's own, always-empty
-        // candidate list - instead of the *scoped* search's real one
-        // (`home`'s own single pane, below). Both shapes must now agree:
-        // scoped, and honest about what was actually searched.
-        let (tree, session, home_tab, home_pane, _logs_tab, decimal_pane, hex_pane) =
+        // Scoped, never R6's whole-server search, and with no candidates:
+        // an identifier that names nothing has none (doc-2 section 4).
+        let (tree, session, home_tab, _home_pane, _logs_tab, decimal_pane, hex_pane) =
             tree_with_decimal_and_hex_letter_panes();
 
         for pane in [decimal_pane, hex_pane] {
             let part = pane.to_string();
-            match tree.resolve_pane_path_new(&part, Some(session), Some(home_tab)) {
+            assert_eq!(
+                tree.resolve_pane_path_new(&part, Some(session), Some(home_tab)),
                 Err(Error::TargetNotFound {
-                    part: got,
-                    candidates,
-                }) => {
-                    assert_eq!(got, part);
-                    assert_eq!(
-                        candidates.len(),
-                        1,
-                        "part {part:?} should report home's own one pane as the only candidate \
-                         actually searched, never the name search's own (always empty) one"
-                    );
-                    assert_eq!(candidates[0].id, home_pane.to_string());
-                }
-                other => {
-                    panic!("expected TargetNotFound scoped to home, got {other:?} for {part:?}")
-                }
-            }
+                    part,
+                    candidates: Vec::new(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_sign_does_not_make_a_position() {
+        let mut tree = Tree::new();
+        let session = tree.new_session(Some("work".to_string())).unwrap();
+
+        assert!(tree.resolve_tab_path_new("1", Some(session)).is_ok());
+        for part in ["+1", "work:+1"] {
+            assert!(
+                matches!(
+                    tree.resolve_tab_path_new(part, Some(session)),
+                    Err(Error::TargetNotFound { .. })
+                ),
+                "{part}"
+            );
         }
     }
 
@@ -2384,7 +2376,7 @@ mod tests {
             if part == "1" {
                 match result {
                     Err(Error::IncompleteTarget { part: got, needs }) => {
-                        assert_eq!(got, part);
+                        assert_eq!(got, path);
                         assert_eq!(needs, "tab");
                     }
                     other => panic!(
@@ -2454,7 +2446,16 @@ mod tests {
         match tree.resolve_pane_path_new("work:nonsense", Some(work), Some(logs_tab)) {
             Err(Error::TargetNotFound { part, candidates }) => {
                 assert_eq!(part, "nonsense");
-                assert_eq!(candidates, Vec::new());
+                let panes: Vec<String> = tree
+                    .session(work)
+                    .unwrap()
+                    .tabs()
+                    .iter()
+                    .flat_map(crate::Tab::panes)
+                    .map(|pane| pane.id().to_string())
+                    .collect();
+                let listed: Vec<String> = candidates.into_iter().map(|c| c.id).collect();
+                assert_eq!(listed, panes, "every pane of the session searched");
             }
             other => panic!("expected TargetNotFound, got {other:?}"),
         }
@@ -2510,7 +2511,7 @@ mod tests {
 
         match tree.resolve_pane_path_new("work:.1", Some(work), Some(logs_tab)) {
             Err(Error::IncompleteTarget { part, needs }) => {
-                assert_eq!(part, "1");
+                assert_eq!(part, "work:.1");
                 assert_eq!(needs, "tab");
             }
             other => panic!("expected IncompleteTarget naming \"tab\", got {other:?}"),

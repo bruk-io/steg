@@ -391,3 +391,131 @@ fn pane_show_with_a_bare_name_matching_nothing_reports_an_honest_candidate_count
     expected.sort_unstable();
     assert_eq!(candidates, expected, "full stderr: {stderr:?}");
 }
+
+/// A separator with nothing before it says nothing (doc-2 section 4), so
+/// `:2` and `.2` are completed as `2` is, and `2.1` behind a session. Every
+/// target suggested is typed back.
+#[test]
+fn an_incomplete_target_is_completed_whatever_its_form() {
+    let (_socket_dir, socket) = scoped_socket_path("target-errors-forms.sock");
+    let _server_guard = ServerAtSocket(socket.clone());
+    for args in [
+        &["session", "new", "--label", "work"][..],
+        &["session", "new", "--label", "other"],
+        &["tab", "new", "other", "--label", "logs"],
+    ] {
+        assert_eq!(run_steg(args, &socket).status.code(), Some(0));
+    }
+
+    let missing = |part: &str, kind: &str, example: &str| {
+        format!(
+            "target `{part}` has no {kind}, and this connection has no {kind} context to fall \
+             back on: give an explicit session:tab prefix, such as `{example}`"
+        )
+    };
+    for (noun, part, kind, example) in [
+        ("tab", "1", "session", "work:1"),
+        ("tab", ":2", "session", "other:2"),
+        ("tab", "logs", "session", "other:logs"),
+        ("pane", ".1", "tab", "work:1.1"),
+        ("pane", "2.1", "session", "other:2.1"),
+        ("pane", "logs.1", "session", "other:logs.1"),
+        ("pane", "other:1", "tab", "other:1.1"),
+    ] {
+        let refused = run_steg(&[noun, "show", part], &socket);
+        assert_refusal(&refused, 2, &missing(part, kind, example));
+        let typed_back = run_steg(&[noun, "show", example], &socket);
+        assert_eq!(typed_back.status.code(), Some(0), "{noun} show {example}");
+    }
+
+    // A name that is nowhere gets no example, and the sessions there are.
+    let nowhere = run_steg(&["tab", "show", "nosuch"], &socket);
+    assert_eq!(nowhere.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&nowhere.stderr);
+    assert!(!stderr.contains("such as"), "{stderr}");
+    assert!(
+        stderr.contains("(work)") && stderr.contains("(other)"),
+        "{stderr}"
+    );
+}
+
+/// doc-2 section 6: a target that matched nothing is 3, a command that ran
+/// and could not is 1, and only a badly formed one is 2.
+#[test]
+fn a_refusal_has_the_status_of_what_went_wrong_and_says_it() {
+    let (_socket_dir, socket) = scoped_socket_path("target-errors-statuses.sock");
+    let _server_guard = ServerAtSocket(socket.clone());
+    let created = run_steg(&["session", "new", "--label", "work"], &socket);
+    assert_eq!(created.status.code(), Some(0));
+    // No `--direction`: it splits to the right.
+    let split = run_steg(&["pane", "split", "work:1.1"], &socket);
+    assert_eq!(split.status.code(), Some(0));
+
+    for (args, status, words) in [
+        (
+            &["session", "move", "work", "--position", "99"][..],
+            2,
+            "position 99 is out of range",
+        ),
+        (
+            &[
+                "pane",
+                "resize",
+                "work:1.1",
+                "--direction",
+                "right",
+                "--by",
+                "3",
+            ],
+            1,
+            "has no size yet",
+        ),
+        (
+            &[
+                "tab",
+                "declare-size",
+                "work:1",
+                "--columns",
+                "80",
+                "--rows",
+                "24",
+            ],
+            1,
+            "a command from the command line never has",
+        ),
+        (
+            &[
+                "pane",
+                "declare-size",
+                "work:1.1",
+                "--columns",
+                "80",
+                "--rows",
+                "24",
+            ],
+            1,
+            "a command from the command line never has",
+        ),
+        (
+            &["pane", "detach", "work:1.1"],
+            1,
+            "a command from the command line never has",
+        ),
+        (&["tab", "show", "work:+1"], 3, "matches nothing"),
+        (
+            &["pane", "show", "steg://other/@1"],
+            2,
+            "the only host steg:// knows is `local`",
+        ),
+        (
+            &["server", "stop"],
+            1,
+            "1 session is open; use --force to stop anyway",
+        ),
+    ] {
+        let refused = run_steg(args, &socket);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(status), "{args:?}: {stderr}");
+        assert!(stderr.contains(words), "{args:?}: {stderr}");
+    }
+}

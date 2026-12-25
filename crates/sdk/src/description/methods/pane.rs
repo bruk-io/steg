@@ -112,8 +112,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 flag(
                     "direction",
                     direction(),
-                    true,
-                    "Which side of the target the new pane takes",
+                    false,
+                    "Which side of the target the new pane takes. Defaults to right",
                 ),
                 flag(
                     "cwd",
@@ -234,9 +234,9 @@ pub(super) fn pane_methods() -> Vec<Method> {
             params: vec![
                 target("The pane to change. Defaults to the current pane"),
                 switch("label", "Clear the pane's label")
-                    .with_off_summary("Clears it too - unset's own switches take no value"),
+                    .with_off_summary("Leave the label as it is (the default)"),
                 switch("zoomed", "The pane goes back to its place in the layout")
-                    .with_off_summary("Clears it too - unset's own switches take no value"),
+                    .with_off_summary("Leave the pane as it is (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -301,6 +301,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
                 ErrorCode::NoSplitInDirection,
+                ErrorCode::TabHasNoSize,
             ],
             follows: Follows::Nothing,
             since: VERSION,
@@ -314,7 +315,9 @@ pub(super) fn pane_methods() -> Vec<Method> {
             details: "The size is the calling client's for the target pane, independent of its \
                       siblings and of any size declared for its tab. A pane uses the size \
                       declared for it; without one it takes its share of its tab's declared \
-                      size, or has no size if the tab has none."
+                      size, or has no size if the tab has none. Refused unless this connection is \
+                      attached to the pane, so from the command line it always fails: a command \
+                      makes a new connection each time."
                 .into(),
             params: vec![
                 target("The pane to declare a size for. Defaults to the current pane"),
@@ -336,6 +339,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
+                ErrorCode::NotAttached,
             ],
             follows: Follows::Nothing,
             since: VERSION,
@@ -367,7 +371,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
             name: method("pane", "send"),
             summary: "Send text or keys to the program in a pane".into(),
             details: "With neither `text` nor `key`, the CLI reads standard input to its end \
-                      and sends that."
+                      and sends that. Over the API one of them is needed."
                 .into(),
             params: vec![
                 target("The pane to send to. Defaults to the current pane"),
@@ -617,9 +621,10 @@ pub(super) fn pane_methods() -> Vec<Method> {
             name: method("pane", "detach"),
             summary: "Ends this connection's attachment to the pane".into(),
             details: "A no-op from the client's own point of view either way - the attachment \
-                      is gone once this returns - but refused with `BadRequest` when this \
-                      connection has no attachment to the target pane at all, so a mistaken \
-                      target is not silently accepted."
+                      is gone once this returns - but refused when this connection has no \
+                      attachment to the target pane at all, so a mistaken target is not silently \
+                      accepted. From the command line it always fails: a command makes a new \
+                      connection each time."
                 .into(),
             params: vec![target("The attached pane. Defaults to the current pane")],
             returns: Returns::Nothing,
@@ -628,6 +633,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
+                ErrorCode::NotAttached,
             ],
             since: VERSION,
         },

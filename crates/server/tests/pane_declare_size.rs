@@ -1463,7 +1463,7 @@ fn a_resize_moves_the_border_and_every_subscriber_hears_the_new_layout() {
     let Response::Error(error) = refused else {
         panic!("a tab with no size has no cells to count: {refused:?}")
     };
-    assert_eq!(error.code, steg_sdk::ErrorCode::BadRequest);
+    assert_eq!(error.code, steg_sdk::ErrorCode::TabHasNoSize);
 
     let sized = declare_tab_size(&mut stream, &mut connection, &tab, 100, 40);
     assert!(matches!(sized, Response::Ok(_)), "{sized:?}");

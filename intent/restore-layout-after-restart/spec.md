@@ -127,7 +127,19 @@ A server started for a test, a capture or a second socket neither restores nor c
 
 **Identifiers.** `Ids` (`crates/kernel/src/ids.rs`) starts at zero in every server. It takes a starting value instead. The server keeps a high-water mark in a file of its own beside the layout, reserves a block above it before minting, and starts at the larger of that mark and the current time in seconds times 256, so that a lost or damaged mark, or an upgrade from a build with none, does not reuse an identifier. `--no-restore` does not remove it.
 
-**Finding the last session again.** Identifiers change (R12), so each session has a lasting key, random, saved and restored, and carried in its record (`SessionRecord`, `crates/sdk/src/record.rs`). It is not a target and names nothing on the command line. The app writes the key of the session it shows to its own state file and looks for it at start (`crates/app/src/startup.rs`). Today `find_or_make_session` only ever looks for `steg-app`: the session-last-shown rule that `a-window-to-work-in` R23 gained on 2026-12-24 is not in the code, so R17 builds it.
+**Finding the last session again.** Identifiers change (R12), so each session has a lasting key,
+random, saved and restored, and carried in its record (`SessionRecord`, `crates/sdk/src/record.rs`).
+It is not a target and names nothing on the command line.
+
+What the app keeps is the record step 45 of the plan of `a-window-to-work-in` defines,
+`~/Library/Application Support/steg/last-session.json`, which holds the server's `started` and the
+session's identifier and so matches only within one run of a server. This spec owns the rule and the
+record from here: in the same file, the lasting key replaces `started` and the identifier, and
+`crates/app/src/startup.rs` looks the key up among the server's sessions. A record in the old form,
+and a server that sends no key, give R17's fallback: the session labelled `steg-app`. Step 45 may be
+built first and is then changed here, or is skipped; until one of the two is built,
+`find_or_make_session` only ever looks for `steg-app`. With several windows, which one "showed last"
+is what `open-more-than-one-window` R12 says: the window that was in front.
 
 **API and CLI.** `PaneRecord` gains a `restored` field and `ServerRecord` what was restored, kept aside or failing. `pane send` gains `--force`. `server start` gains `--no-restore`, which `crates/steg` passes to the server. The app's keystrokes go on the attachment's own stream (`send_input`, `crates/app/src/client.rs`), not `pane.send`, so R13 does not touch them.
 
@@ -227,8 +239,15 @@ The intent says nothing typed is written to disk, and recommends bringing back t
 
 A folder name can name a client or a project, and it stays on disk, and in any backup of the home folder, after the session is closed, in the kept copies of R14, R20 and R23. Required meanwhile: R16, only the process's own folder (R9), and nothing a program printed. One cost: a pane that was in an `ssh` session comes back in the folder of the local shell.
 
-### C3: A script can still reach a restored shell by name
+### C3: Identifiers get longer, and a script can still reach a restored shell by name
 - owner: Bruk
+
+The new identifiers are also longer, for everyone and from the first run of a build that has
+this. They are printed as eight hex digits counting from `00000000` today, such as `00000003`.
+Starting from the time (Design) makes them ten digits with no leading zeros, such as `6b2e04c700`,
+and each is shown by the CLI and typed as a target. Starting from the time only when the high-water
+mark is damaged would not help much: a Mac with no mark yet, which is every one at the upgrade, has
+to start above what earlier builds used, and they kept no record of it.
 
 An identifier is refused (R12), but `@name`, a label or a position finds the same place, as the intent wants. A script that was sending an agent's prompt there would now be typing at a shell, which runs what it is given. Proposed, and required meanwhile: `pane send` is refused until someone has typed there or `--force` is given (R13). That ends `closing-an-idle-pane` R5 for restored panes, which the intent did not ask. `steg api call pane.send` is refused the same way. A held identifier failing is also a cost to scripts, which must look the pane up again.
 

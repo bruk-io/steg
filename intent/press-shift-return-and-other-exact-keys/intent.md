@@ -31,7 +31,7 @@ Read in the code on `main`, 2026-12-25:
 
 ## Constraints
 
-- Keys that reach programs today keep sending the same bytes to a program that has not asked for the protocol.
+- This work changes no bytes sent to a program that has not asked for the protocol. `type-as-in-any-mac-terminal`, proposed separately, does change what Option with a character and Cmd with Left, Right and Backspace send, and its choice about Option should hold under the protocol too.
 - A program is not told the protocol is supported until the keys it asked for are sent that way.
 - No code is read from or adapted from a GPL terminal (doc-13 R59).
 - The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none.
@@ -46,7 +46,7 @@ The protocol has levels: only telling keys apart, and beyond that reporting key 
 
 ### Q2: Must the CLI be able to send these keys too?
 
-doc-1 has it that what the app can do, the CLI can do, and `pane send --key` has no way to say Shift-Return. Recommendation: yes, `pane send` can send a key with modifiers, encoded as the program in the pane has asked, so that an agent driving another pane gets what a person at the keyboard gets.
+doc-1 has it that what the app can do, the CLI can do, and `pane send --key` has no way to say Shift-Return. Recommendation: yes, in two parts. `send-a-prompt-or-interrupt-to-a-pane`, proposed separately, adds the way a modified key is written after `--key`, with Ctrl and a letter and Shift-Tab. This intent adds Shift-Return and the other combinations the protocol tells apart, written the same way, and encodes them as the program in the pane has asked, so that an agent driving another pane gets what a person at the keyboard gets. Whichever is built first changes doc-2 for the way a modified key is written.
 
 ### Q3: Which programs will it be judged with?
 

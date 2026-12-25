@@ -13,10 +13,10 @@ Plan step 7: spec R13, with concern C6. It builds on the settings and kept colou
 
 It also waits for `keep-settings-in-a-python-config` to be built: do not start it until `crates/server/src/config_file.rs` is on `main`. That intent owns the file, its fields and its folder.
 
-- In the loader (`crates/server/src/config_file.rs`), after the file has run and before anything is applied, read every theme the file names, whether or not a `setting set` choice is in force over it. A name that is no usable theme makes the whole load fail (`keep-settings-in-a-python-config.R9`), with the field, the theme's name and the reason; the earlier config and its theme colours stay, and with nothing loaded before, the defaults are in force.
-- If task 03 made the file refuse `terminal-theme-light` and `terminal-theme-dark`, accept them now.
+- Task 03 already has the load (`crates/server/src/config_file.rs`) accept the two fields, read every theme the file names and fail on an unusable one. If task 03 was built before `config_file.rs` was on `main`, that part is built here too: after the file has run and before anything is applied, read every theme it names, whether or not a `setting set` choice is in force over it; a name that is no usable theme fails the whole load (`keep-settings-in-a-python-config.R9`), with the field, the theme's name and the reason.
+- A failed load keeps the earlier config and its theme colours, and with nothing loaded before, the defaults are in force.
 - The file's colours are kept apart from those of a `setting set` choice, so `unset` returns to them. While a choice holds the same name, the choice's copy is the one drawn and shown for both settings.
-- A reload sends `setting.changed` for a theme setting whose colours changed even when its name did not, so windows read them again.
+- A reload sends `setting.changed` for a theme setting whose colours changed even when its name did not, so windows read them again: add that setting to the list of changes given to `settings_changed_locked` (`crates/server/src/runtime/config.rs`).
 - Tests in `crates/server/tests/themes.rs`.
 
 ## Done when

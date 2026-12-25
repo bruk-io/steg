@@ -14,6 +14,7 @@ use steg_sdk::{
     ApiError, ErrorCode, PaneId, PaneRecord, SessionId, Status, TabId, TabRecord, TreeEvent,
 };
 
+use crate::caption::on_one_line;
 use crate::client::CallTag;
 use crate::palette::Question;
 
@@ -363,13 +364,9 @@ fn name(record: &PaneRecord) -> String {
 
 /// `text`, which a program may have set, on one line and no longer than a name may be.
 fn one_line(text: &str) -> String {
-    let spaced: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let line = spaced.trim();
+    let line = on_one_line(text);
     if line.chars().count() <= LONGEST_NAME {
-        return line.to_owned();
+        return line;
     }
     let kept: String = line.chars().take(LONGEST_NAME - 1).collect();
     format!("{}\u{2026}", kept.trim_end())

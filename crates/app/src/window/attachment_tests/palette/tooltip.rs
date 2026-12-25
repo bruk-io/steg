@@ -350,6 +350,26 @@ fn none_comes_while_a_mouse_button_is_held(cx: &mut TestAppContext) {
     shown.assert_it_returns("let go");
 }
 
+/// What moves starts and stops as the setting is switched, though nothing else is drawn.
+#[gpui::test]
+fn reduce_motion_is_read_again_as_soon_as_it_is_switched(cx: &mut TestAppContext) {
+    let mut shown = open(cx);
+    let (switched, changes) = futures::channel::mpsc::unbounded();
+    shown.with(|window, _, cx| {
+        window._accessibility_watch = AppWindow::redraw_at(changes, cx);
+    });
+    for is_on in [true, false] {
+        shown.with(|window, _, _| {
+            window.accessibility.reduce_motion = if is_on { || true } else { || false };
+        });
+        shown.pass(100);
+        assert_eq!(shown.with(|_, _, cx| cx.reduce_motion()), !is_on);
+        switched.unbounded_send(()).expect("the window is open");
+        shown.cx.run_until_parked();
+        assert_eq!(shown.with(|_, _, cx| cx.reduce_motion()), is_on);
+    }
+}
+
 /// A fast pointer leaves with no last move, and GPUI goes on giving its last place inside.
 #[gpui::test]
 fn leaving_the_window_with_no_last_move_is_leaving(cx: &mut TestAppContext) {

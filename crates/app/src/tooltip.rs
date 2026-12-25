@@ -141,12 +141,20 @@ pub(crate) struct Tooltips {
     pointer: Option<Point<Pixels>>,
     on: Option<(Button, Stage)>,
     leaving: Option<Leaving>,
+    /// Whether a mouse button is down. What a drag comes to is not what the pointer rests on, and
+    /// has no tooltip until the pointer has left it and returned.
+    is_held: bool,
 }
 
 impl Tooltips {
     pub(crate) fn pointer_moved(&mut self, to: Point<Pixels>, places: &Places, at: Moment) {
         self.pointer = Some(to);
         self.go_to(places.under(to), at);
+    }
+
+    /// Whether a mouse button is down, as of what is heard next.
+    pub(crate) fn set_held(&mut self, is_held: bool) {
+        self.is_held = is_held;
     }
 
     pub(crate) fn pointer_left_the_window(&mut self, at: Moment) {
@@ -240,7 +248,12 @@ impl Tooltips {
                 since: at.now,
             });
         }
-        self.on = under.map(|button| (button, Stage::Waiting));
+        let stage = if self.is_held {
+            Stage::Spent
+        } else {
+            Stage::Waiting
+        };
+        self.on = under.map(|button| (button, stage));
     }
 }
 
@@ -482,6 +495,22 @@ mod tests {
             tooltips.drawn(&places, false, after(start, 711));
             assert_eq!(opacities(tooltips, &places, after(start, 711)), []);
         }
+    }
+
+    /// As when the layout changes during a drag.
+    #[test]
+    fn a_button_that_comes_under_a_held_pointer_does_not_wait() {
+        let (places, start) = (places(), Instant::now());
+        let mut tooltips = Tooltips::default();
+        tooltips.set_held(true);
+        tooltips.pointer_moved(on(110.0), &Places::default(), after(start, 0));
+        tooltips.drawn(&places, true, after(start, 10));
+        tooltips.set_held(false);
+        tooltips.drawn(&places, true, after(start, 20));
+        assert_eq!(tooltips.waiting(), None);
+        tooltips.pointer_moved(on(50.0), &places, after(start, 30));
+        tooltips.pointer_moved(on(110.0), &places, after(start, 40));
+        assert_eq!(tooltips.waiting(), Some(Button::NewTab));
     }
 
     #[test]

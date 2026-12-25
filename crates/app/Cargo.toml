@@ -33,6 +33,10 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAc
 # Only for `MainThreadMarker`, which `NSTextInputContext` asks for. The version `objc2-app-kit`
 # already resolves to.
 objc2 = { version = "0.6", default-features = false }
+# The notification macOS sends when Reduce Motion is switched, and the block it is heard with
+# (`src/accessibility.rs`). The versions `objc2-app-kit` already resolves to.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSNotification", "NSObject", "NSOperation", "NSString", "block2"] }
+block2 = { version = "0.6.2", default-features = false }
 # `poll`, which the standard library has not: the reader thread waits in it
 # (`client.rs`, `wait_and_read`). Already in the lock file through others.
 rustix = { version = "1.1", default-features = false, features = ["event", "std"] }

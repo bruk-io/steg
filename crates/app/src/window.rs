@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     App, AsyncWindowContext, AvailableSpace, Bounds, ClickEvent, ClipboardItem, Context,
     DispatchPhase, EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyDownEvent,
@@ -3086,6 +3087,7 @@ pub struct AppWindow {
     smallest: smallest_window::Limit,
     /// Looks for the end of a change to or from full screen. It ends by itself.
     full_screen_watch: Option<Task<()>>,
+    _accessibility_watch: Task<()>,
     _bounds_subscription: Subscription,
     _screen_subscriptions: [Subscription; 2],
 }
@@ -3185,9 +3187,31 @@ impl AppWindow {
             drawn_full_screen: false,
             smallest: smallest_window::Limit::new(smallest_window::room_on_screen),
             full_screen_watch: None,
+            _accessibility_watch: Self::watch_accessibility(cx),
             _bounds_subscription: Self::watch_bounds(window, cx),
             _screen_subscriptions: Self::watch_screens(window, cx),
         }
+    }
+
+    /// Hears of Reduce Motion and Increase Contrast being switched on or off.
+    fn watch_accessibility(cx: &Context<Self>) -> Task<()> {
+        let (watch, changes) = accessibility::Watch::start();
+        let redrawing = Self::redraw_at(changes, cx);
+        cx.spawn(async move |_, _| {
+            let _watch = watch;
+            redrawing.await;
+        })
+    }
+
+    /// Draws the window again at each of `changes`: nothing else may be about to.
+    fn redraw_at(mut changes: UnboundedReceiver<()>, cx: &Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while changes.next().await.is_some() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     fn watch_bounds(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
@@ -3377,6 +3401,7 @@ impl AppWindow {
                         pressed.update(cx, |this, cx| {
                             this.strip.press();
                             this.tell_tooltips(window, cx, |tooltips, places, _| {
+                                tooltips.set_held(true);
                                 tooltips.pressed(event.position, places);
                             });
                         });
@@ -3409,6 +3434,7 @@ impl AppWindow {
                                 (this.act_as_title_bar)(action, window);
                             }
                             this.tell_tooltips(window, cx, |tooltips, places, at| {
+                                tooltips.set_held(event.pressed_button.is_some());
                                 tooltips.pointer_moved(event.position, places, at);
                             });
                         });
@@ -3428,7 +3454,10 @@ impl AppWindow {
                 });
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
-                        released.update(cx, |this, _| this.strip.release());
+                        released.update(cx, |this, _| {
+                            this.strip.release();
+                            this.tooltips.set_held(false);
+                        });
                     }
                 });
             },
@@ -4192,8 +4221,9 @@ impl Phase {
     }
 
     /// The server's answer to a close, or to what is running in one it refused, if `tag` is
-    /// either: whether the person is now asked. They are not while the palette or the find field is
-    /// open, then or later. It keeps the keys it has, and the close can be asked for again.
+    /// either: whether the person is now asked. They are not while the palette is open, then or
+    /// later: it keeps the keys it has, and the close can be asked for again. An open find field
+    /// gives way to the question.
     fn handle_close_reply(
         &mut self,
         tag: CallTag,
@@ -4203,7 +4233,7 @@ impl Phase {
             return None;
         };
         let close = attachment.closes.remove(&tag)?;
-        if attachment.palette.is_some() || attachment.find.is_some() {
+        if attachment.palette.is_some() {
             return Some(false);
         }
         match close {
@@ -6446,8 +6476,7 @@ impl Render for AppWindow {
                 attachment.writer.send_input(stream, bytes);
             }
         }
-        // Read at every frame, so turning it on stops what moves at once. What is still when it
-        // is turned off starts at the next frame anything draws.
+        // Read at every frame. `redraw_at` draws one when it is switched.
         cx.set_reduce_motion((self.accessibility.reduce_motion)());
         if std::mem::take(&mut self.composition_dropped) {
             // Not here: the input method may call back into this window as it is told.

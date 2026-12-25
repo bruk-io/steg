@@ -54,7 +54,7 @@ A person can now run `steg pane send <pane> --key ctrl+c` against a `sleep`.
 - delivers: R17, R18, R19
 
 - `crates/server/src/program_input.rs`: `ProgramInput::write` returns whether the piece was taken, telling "too much unread" from "the writer thread has gone". An empty piece counts as taken. The attached-input path ignores the answer, as now.
-- `crates/server/src/pane.rs`: a new `PaneCommand::Send` carrying what to send and a reply channel, and a sender for it beside `CaptureSender`. The pane's thread answers not running (no current run, or the writer gone), not taken (limit reached) or taken. `PaneCommand::Input` stays for attached clients.
+- `crates/server/src/pane.rs`: a new `PaneCommand::Send` carrying what to send and a reply channel, and a sender for it beside `CaptureSender`. What to send is either text or a list of key names (one name until step 5), never finished key bytes: the pane's thread turns names into bytes with `named_key_bytes` and writes them as one piece, so that an encoder which depends on what the program asked for can replace that call. The pane's thread answers not running (no current run, or the writer gone), not taken (limit reached) or taken. `PaneCommand::Input` stays for attached clients.
 - `crates/server/src/runtime/input.rs`: `send_and_dispatch` queues the command while it holds the state lock, so requests keep their order, releases the lock, then waits with a limit equal to `CAPTURE_TIMEOUT`, as `capture_and_dispatch` does. Not running is `ProgramNotRunning`. Not taken is a new code, `InputNotTaken`. A timeout or a dropped reply fails with a message that the input may still arrive (`TimedOut` for the first), not with `map_pane_error`'s `EngineFailed`.
 - `crates/sdk/src/description/shapes.rs` and `methods/errors.rs`: `ErrorCode::InputNotTaken`, exit status 1; `methods/pane.rs` lists it and `TimedOut` for `pane.send`, and its `details` says that ok means the input is queued, not read, and that it waits behind unread input, Ctrl-C included (C3).
 
@@ -64,7 +64,7 @@ A person can now run `steg pane send <pane> --key ctrl+c` against a `sleep`.
 - `crates/sdk/src/paste.rs` (new), exported from `lib.rs`: move `strip_bracketed_paste_end_marker`, `wrap_bracketed_paste` and `pasted_bytes` from `crates/app/src/window.rs` and `normalize_line_endings` from `crates/app/src/ime.rs`, with their pure tests. `window.rs` and `ime.rs` call them. The app sends the same bytes as before.
 - `methods/pane.rs`: two switches on `pane.send`, `paste` and `submit`, each with an off summary. Absent `paste` with `submit` true means paste. The `details` says how R11 refuses. `errors.rs` and `shapes.rs`: a new code, `PasteNotAccepted`, exit status 1.
 - `crates/server/src/dispatch/pane.rs`: refuse `paste` or `submit` true with `key` as `BadRequest` (R15).
-- `runtime/input.rs` and `pane.rs`: `send_bytes` no longer builds finished bytes for text. `PaneCommand::Send` carries the text and the two switches. The pane's thread reads `Terminal::bracketed_paste` at that moment, refuses when the text holds a CR or LF, a paste is asked for and the mode is off (checked on the text as given, before anything is queued), or builds one buffer and writes it as one piece: the paste (none for empty text), then one CR after the end marker for `submit`. With `paste: false` and `submit`, the text unchanged and one CR. With neither, the text unchanged.
+- `runtime/input.rs` and `pane.rs`: `send_bytes` no longer builds finished bytes for text; for keys it has not since step 3. In `PaneCommand::Send`, text now carries the two switches. The pane's thread reads `Terminal::bracketed_paste` at that moment, refuses when the text holds a CR or LF, a paste is asked for and the mode is off (checked on the text as given, before anything is queued), or builds one buffer and writes it as one piece: the paste (none for empty text), then one CR after the end marker for `submit`. With `paste: false` and `submit`, the text unchanged and one CR. With neither, the text unchanged.
 - Standard input needs no change in `crates/steg/src/cli/pane_send.rs`: it is read when neither `--text` nor `--key` is given.
 - Before the pull request is ready, the builder sends `--submit` with a prompt of several lines to Claude Code and to zsh in a steg pane and records the result (C5). If the Return is not taken as a submit, stop: the spec changes first. Do not add a delay or a second write.
 
@@ -78,7 +78,7 @@ Waits for the decision-1 pull request.
 - `shapes.rs`: `Param` gains `repeats: bool` with `#[serde(default)]`, set only on `pane.send`'s `key` in `methods/pane.rs`; `methods/shared.rs` and the `Param` literals in tests (`shapes.rs`, `request.rs`, `wire/connection.rs`) gain the field. Its summary no longer says one key a call.
 - `request.rs`: `validate` takes, for a repeating parameter, one value or a non-empty list, and checks each, so one unknown name refuses the whole call. The refusal lists the names.
 - `crates/steg/src/cli/tree.rs`: a repeating flag appends. `params.rs`: one value is sent as a string, as now, and several as a list.
-- `dispatch/pane.rs`: the `--text` with `--key` and R15 checks test that `key` is present, not that it is a string. `runtime/input.rs`: every name's bytes are joined in order into one piece.
+- `dispatch/pane.rs`: the `--text` with `--key` and R15 checks test that `key` is present, not that it is a string. `runtime/input.rs` hands every name to `PaneCommand::Send` in order, and the pane's thread joins their bytes into one piece.
 
 ## Risks
 
@@ -89,7 +89,7 @@ Waits for the decision-1 pull request.
 - A shell that reads nothing does not get Ctrl-C (C3). `pane close --force` remains.
 - Text ending in a newline, as `echo` makes it, is refused with `--submit` or `--paste` for a program without bracketed paste (C1). This plan builds the refusal the spec requires.
 - A program killed with bracketed paste on leaves the mode on, so R11 can let lines through to the next one (C4).
-- `press-shift-return-and-other-exact-keys` needs its own, later change to decision-1 (a value kind) and moves the key encoding to the sdk; it starts from `send_bytes` as step 5 leaves it.
+- `press-shift-return-and-other-exact-keys` needs its own, later change to decision-1 (a value kind) and moves the key encoding to the sdk; this plan owns `PaneCommand::Send`, which already takes key names to the pane's thread, so that work only swaps the encoder.
 
 ## Proof
 
@@ -98,7 +98,7 @@ Waits for the decision-1 pull request.
 - R3: the same two tests as R1, expecting ESC `[` `Z`.
 - R4: `pane_send.rs`: `alt+x` and `ctrl-c` are `BadRequest`, the message lists the names and nothing arrives; after step 5 also a list with one bad name. `cli_send_and_watch.rs`: exit status 2.
 - R5: `pane_send.rs`: a list of keys arrives in order; `cli_send_and_watch.rs`: two `--key` flags.
-- R6: `pane_send.rs`: two connections send lists at once to a raw reader, and each list arrives unbroken; `input.rs` builds one piece (unit test).
+- R6: `pane_send.rs`: two connections send lists at once to a raw reader, and each list arrives unbroken; a unit test in `pane.rs` sees one write for a list.
 - R7: `pane_send.rs`: a program that turns mode 2004 on and dumps bytes receives the text between the markers; the same program after turning it off does not; empty text gives none.
 - R8: `paste.rs` unit tests, the nested-marker case included.
 - R9: `paste.rs` unit tests: CR LF, LF, a trailing ending.

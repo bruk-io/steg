@@ -2,7 +2,7 @@
 kind: task
 step: 5
 delivers: [R7, R8, R9]
-depends: [02-setting-and-new-panes]
+depends: [02-setting-and-new-panes, 03-raise-running-panes]
 size: 5
 ---
 # Task: Choose the scrollback limit in the palette
@@ -17,8 +17,12 @@ a step with typed input, and counts that change in many scenarios and tests.
   its value from a record or a `TreeEvent`, the four listed values, the words "10,000 lines", and
   the parsing of a typed whole number against `steg_sdk`'s `MAX_SCROLLBACK_LINES`. As
   `theme_setting.rs`.
-- `crates/app/src/startup.rs`: read `setting.show scrollback-lines` beside the theme; a server
-  that does not know it gives no value. The fake server in its tests answers the extra request.
+- `crates/app/src/startup.rs`: if it makes the one `setting.list` call of
+  `type-as-in-any-mac-terminal`, take `scrollback-lines` from that reply by name, with no second
+  call; a reply without the name, or a refused call, gives no value, and the fake server's
+  `setting.list` answer in its tests gains the record. Only if that call is not on `main`, read
+  `setting.show scrollback-lines` beside the theme; a server that does not know it gives no value,
+  and the fake server answers the extra request.
 - `crates/app/src/window.rs`: hold the value, follow `setting.changed` and the reply to its own
   call (as `theme_told_by` does), and send `setting.set`.
 - `crates/app/src/actions.rs`: "Settings: Scrollback…" after "Settings: Theme…". If

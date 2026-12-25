@@ -23,7 +23,7 @@ A session made at the other Mac's own screen is listed from this Mac, and the re
 
 ### R4: A saved host is still saved after steg's server or the Mac restarts
 
-A host is a label, the SSH destination it stands for (the label itself when none is given) and, optionally, where `steg` is on that Mac. No configuration file is needed or written.
+A host is a label, the SSH destination it stands for (the label itself when none is given) and, optionally, where `steg` is on that Mac. No configuration file is needed or written. Saved hosts are kept per socket: a server on the default socket and one on any other neither read nor change each other's, as with `know-when-the-server-is-old-or-failing` R20 and `restore-layout-after-restart` R25 (open specs).
 
 ### R5: Hosts are listed, shown, saved and forgotten from the CLI and the API
 
@@ -35,7 +35,7 @@ A host is a label, the SSH destination it stands for (the label itself when none
 
 ### R7: A hosts file that cannot be read is never overwritten
 
-Every `host` command says where the file is and what is wrong, and changes nothing. A save that fails part way leaves the file as it was.
+Every `host` command says where the file is and what is wrong, and changes nothing. A save that fails part way leaves the file as it was. A file or folder that is a symbolic link, is not of the right kind, is owned by another user or can be written by others is neither read nor written, and is reported the same way.
 
 ### R8: `host check <label>` says whether that Mac can be used
 
@@ -43,19 +43,21 @@ It says one of: usable, SSH failed (with what `ssh` said), `steg` not found, or 
 
 ### R9: Nothing from this Mac's context chooses a target on another Mac
 
-With `--host`, the CLI sends none of `STEG_SESSION`, `STEG_TAB` or `STEG_PANE`, and uses no `STEG_SERVER`. Identifiers count from the same start on every server, so one carried across would name an unrelated pane. A command with `--host` behaves as one run outside any pane (`writes-need-a-real-target` R1).
+With `--host`, the CLI sends none of `STEG_SESSION`, `STEG_TAB` or `STEG_PANE`, and uses no `STEG_SERVER`. An identifier from this Mac names nothing on another server, or could collide with one there and name an unrelated pane. A command with `--host` behaves as one run outside any pane (`writes-need-a-real-target` R1).
 
 ### R10: A saved host cannot add an option to `ssh` or a command to the other Mac's shell
 
 A destination that begins with `-` is refused, the destination is passed after `--`, and a binary path reaches the other Mac as one quoted word. Target strings and text to send travel in the protocol, never on a command line.
 
-### R11: Steg never prompts, and fails saying what SSH needs
+### R11: Steg never prompts for the destination, and fails saying what SSH needs
 
-A password, a passphrase or an unconfirmed host key fails the command with status 4 and a message that says to connect once with `ssh <destination>` or to load the key into the agent. The window says the same.
+For the host that is the destination, a password, a passphrase or an unconfirmed host key fails the command with status 4 and a message that says to connect once with `ssh <destination>` or to load the key into the agent. The window says the same.
 
-### R12: Steg never accepts an unknown or changed host key, and forwards nothing
+### R12: Steg never accepts an unknown or changed host key from the destination, and forwards nothing to it
 
-This holds whatever the SSH config says. Steg's connection forwards no agent, no X11 and no port.
+This holds whatever the SSH config says. Steg's connection forwards no agent, no X11 and no port to the destination.
+
+R11 and R12 do not reach a jump host. For a destination the SSH config reaches through `ProxyJump`, or through a `ProxyCommand` that runs `ssh`, the connection to each jump host follows the person's config alone (ssh(1): settings given on the command line generally apply to the destination and not to jump hosts). It may ask for a password or a passphrase through a terminal or an askpass program where there is one, and it accepts an unknown host key if that config says to. C2 carries this to the owner.
 
 ### R13: A missing `steg` on the other Mac is told apart, with what to do
 
@@ -63,7 +65,7 @@ The message names the host, says `steg` was not found, and says to install it th
 
 ### R14: A version mismatch is told apart, with what to do
 
-The message names the host and both versions, says which Mac has the older one, and says what to do there. When the running server is the old side, it says that restarting it ends its sessions and programs. Steg copies, installs, stops and restarts nothing by itself (doc-8 R39).
+The message names the host and both versions, says which Mac has the older one, and says what to do there. When the running server is the old side, it says that restarting it ends every program running there, and whether the sessions and layout come back: they do only where that server restores them (`restore-layout-after-restart`, an open spec, which owns this), and the words are true of the build running there (`know-when-the-server-is-old-or-failing` R10). Steg copies, installs, stops and restarts nothing by itself (doc-8 R39).
 
 ### R15: A call whose connection drops is never sent again
 
@@ -95,16 +97,18 @@ Keys, pastes, drops and window actions made while the connection is down are dis
 
 ### R22: Reconnecting starts nothing and mistakes no new session for an old one
 
-A reconnect starts no server and makes no session. When the other Mac's server has stopped or been replaced, the window says the sessions and programs ended, and applies nothing it remembered about the old ones to the new.
+A reconnect starts no server and makes no session. When the other Mac's server has stopped or been replaced, the window says that every program running there ended. Sessions and layout return when the server there restored them (`restore-layout-after-restart`, an open spec, which owns this and what the window then says). The window applies nothing it remembered by identifier about the old server to the new one. It goes back to the session it was showing only when that session was restored, found by the lasting key that spec gives each session.
 
 ### R23: A dropped or slow connection ends, freezes or delays nothing else
 
 Programs on both Macs run on at full speed, local sessions answer as before, and the window stays responsive, including switching back to this Mac while a connection is being attempted.
 
 ### R24: A program on another Mac does not write this Mac's clipboard
-- replaces: a-program-copies-to-clipboard.R3
+This is to replace `open-more-than-one-window` R16, the latest form of `a-program-copies-to-clipboard` R3 after `bring-work-in-front-of-the-person` R9. Neither of those specs is merged, so no `replaces` line can name R16 yet: it is added here once they are, before this spec is accepted (C10). The whole rule, restated with what this spec adds:
 
-A program can copy from any pane of a session on this Mac that the window shows. A copy from a session on another Mac is dropped, silently. `a-program-copies-to-clipboard` R1, R2 and R4 to R11 apply to the copies this allows. The person's own selecting and Cmd-C work on a remote pane as on a local one. This is the safest behaviour until C1 is decided.
+With several windows, a program's copy reaches the clipboard only from the session the window in front shows. A copy from a session shown only in another window is dropped, not kept. A session that a command put in a window cannot copy until the person has typed or clicked in that window while it shows that session (`bring-work-in-front-of-the-person` R9). A copy from a session on another Mac is dropped, silently, wherever it is shown.
+
+The rest of `a-program-copies-to-clipboard` applies to the copies this allows, as the specs that have changed it leave it. The person's own selecting and Cmd-C work on a remote pane as on a local one. Dropping remote copies is the safest behaviour until C1 is decided.
 
 ### R25: A file dropped on a remote pane inserts nothing, and the window says why
 
@@ -120,25 +124,25 @@ Choosing a host, showing the machine, the lost and returning connection, a stopp
 
 ## Design
 
-**Order of work.** The CLI slice comes first and is usable alone: R1 to R17 (R17 shown with the CLI and the local window). The window slice is R18 to R27 and waits for the design (C7). Before either, one run on two real Macs checks what nothing has checked: the protocol over a real `ssh` channel (decision-2 section 8, doc-14's open question), the socket the other side finds (R3) and C4.
+**Order of work.** The CLI slice comes first and is usable alone: R1 to R17 (R17 shown with the CLI and the local window). The window slice is R18 to R27 and waits for the design (C7). Before either, one run on two real Macs checks what nothing has checked: the protocol over a real `ssh` channel (decision-2 section 8, doc-14's open question), the socket the other side finds (R3) and C4. One of its runs reaches the other Mac through a jump host (which may be a second name for that Mac), and records what is asked, what an unknown jump host key does and how a failure there is reported, with a key that needs a passphrase and with `StrictHostKeyChecking accept-new` for the jump host.
 
 **Transport.** A new pure module in `crates/sdk` (`crates/sdk/src/ssh.rs`, new) builds the `ssh` argument list and reads how it ended. It does no I/O, so doc-16 R102 and R103 stand as written. The CLI (`crates/steg/src/cli/connect.rs`) and the app (`crates/app/src/startup.rs`) each start `ssh` with one end of a Unix socket pair as its standard input and output, and keep the other. Both already work on a `UnixStream`, so what reads and writes it does not change. Standard error goes to an unlinked, owner-only file, as `complaints_file` in `crates/sdk/src/local_socket.rs` does.
 
-The arguments are `-T`, then `-o` for `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ForwardAgent=no`, `ForwardX11=no`, `ClearAllForwardings=yes`, `PermitLocalCommand=no`, `RemoteCommand=none`, `ControlMaster=no`, `ControlPath=none`, `ConnectTimeout=10`, `ServerAliveInterval=5` and `ServerAliveCountMax=3`, then `--` and the destination. Options on the command line win over the config, and everything else in it, proxies included, applies. A shared control socket is not used, since a master already open carries its own forwardings and was not held to these options.
+The arguments are `-T`, then `-o` for `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ForwardAgent=no`, `ForwardX11=no`, `ClearAllForwardings=yes`, `PermitLocalCommand=no`, `RemoteCommand=none`, `ControlMaster=no`, `ControlPath=none`, `ConnectTimeout=10`, `ServerAliveInterval=5` and `ServerAliveCountMax=3`, then `--` and the destination. Options on the command line win over the config for the destination, and everything else in it, proxies included, applies. They do not reach a jump host (R12). A shared control socket is not used, since a master already open carries its own forwardings and was not held to these options.
 
 **The far side.** The remote command is a short `/bin/sh` script. It takes the saved binary, or else `steg` on `PATH`, `$HOME/Applications/steg.app/Contents/MacOS/steg`, then the same under `/Applications` (`just build-app` puts the binary inside the app, which is on no `PATH`). It runs `steg server start --on-demand --stdio` (a new switch), which finds or starts that Mac's server as any client does and copies bytes both ways, with no protocol code. `--no-autostart` is passed on. An SSH session may lack `TMPDIR`, which `crates/sdk/src/paths.rs` uses to place the socket, so the relay asks macOS for the user's own temporary folder when it and `XDG_RUNTIME_DIR` are unset.
 
 **How an end is read.** `ssh` status 255 is SSH failing or the connection lost. 127 is `steg` not found (R13). A `steg` too old to know `--stdio` exits 2 and is reported as a version mismatch. Status 0 after the hello is the server having closed (R22). A protocol mismatch comes back in the hello as it does locally (`crates/sdk/src/wire/handshake.rs`). Bytes before the hello are reported as something on the other Mac printing on connect.
 
-**Which server answered.** The server hello gains an optional `instance`, new on each server start. decision-2 section 7 lets an unknown key be ignored, so the protocol version stays. The window compares it on reconnect (R22).
+**Which server answered.** The window compares the server hello's `started` on reconnect (R22). The merged plan of `a-window-to-work-in` (step 45) adds it, optional when read, so this adds nothing to the hello; whichever is built first adds it.
 
-**Saved hosts.** The local server owns them, through `host.list`, `host.show`, `host.set`, `host.unset` and `host.check` in the sdk's description. `host.check` is carried out by the calling client, as `server.start` is. The file is `steg/hosts.json` under `XDG_STATE_HOME`, or `~/.local/state`, mode 0600, written whole to a temporary name and renamed (doc-13 R60). A `--host` command asks the local server for the record, then connects.
+**Saved hosts.** The local server owns them, through `host.list`, `host.show`, `host.set`, `host.unset` and `host.check` in the sdk's description. `host.check` is carried out by the calling client, as `server.start` is. The file is in `$XDG_STATE_HOME/steg/`, or `~/.local/state/steg/` when that is unset or not an absolute path (doc-13 R60), with the folder and symbolic link rules of `know-when-the-server-is-old-or-failing` R18: the folder is made with mode 0700 and the file with mode 0600, and R7 says what is refused. It is written whole to a temporary name and renamed. The default socket's file is `hosts.json`; another socket's is `hosts-<hash of the socket path>.json`, so servers on different sockets keep their own (R4). A `--host` command asks the local server for the record, then connects.
 
 **The window.** It holds one client for each server it uses (decision-5, doc-15 R87): this Mac's, and the other's while it shows that host. Everything it keys by session, tab or pane is keyed by host as well. The bar lists one host's sessions at a time, as the design's Organisms page words it ("The sessions on this host, in order"). Copy updates from a remote attachment are ignored in the app (R24).
 
 **The design artifact** (decision-10), version `1798168242-fe7a`, its twelve pages searched: IconSet has "This machine" and "Another machine" icons; App's side bar shows "local" beside the session's name; Organisms says the line quoted above; States draws a stopped server with "Start again". Nothing found draws choosing a host, a lost connection or reconnecting.
 
-**What changes elsewhere.** doc-2 gains `server start --stdio`, the `host` rows of section 8, `--force` on `host set` (R6) and `--host`'s limits (R1). `architecture/` loses `#planned` from the SSH link when it is built. R24 ends `a-program-copies-to-clipboard` R3. No requirement in `docs/spec` is ended or reworded. No decision record needs changing: this takes the answer decision-4 A6 recommended and left to M3, and see C5 for decision-9.
+**What changes elsewhere.** doc-2 gains `server start --stdio`, the `host` rows of section 8, `--force` on `host set` (R6) and `--host`'s limits (R1). `architecture/` loses `#planned` from the SSH link when it is built. R24 is to end `open-more-than-one-window` R16 (C10). No requirement in `docs/spec` is ended or reworded. No decision record needs changing: this takes the answer decision-4 A6 recommended and left to M3, and see C5 for decision-9.
 
 ## How each constraint in the intent is met
 
@@ -149,7 +153,7 @@ The arguments are `-T`, then `-o` for `BatchMode=yes`, `StrictHostKeyChecking=ye
 | Steg makes no network call the person did not ask for (R58). | R16 |
 | A dropped or slow connection ends, freezes or delays no program on either Mac, and no local session. | R23, on the server's existing back-pressure (decision-2 section 6) |
 | Whatever the window can do with another Mac's sessions, the CLI can do through the same API (doc-1, principles 1 and 3). | R26; see C6 for choosing what the window shows |
-| The accepted spec documents and decision records keep their requirement numbers. This intent's spec cites them and rewrites none. | They are cited by number and none is rewritten; the one requirement ended is an intent's (R24) |
+| The accepted spec documents and decision records keep their requirement numbers. This intent's spec cites them and rewrites none. | They are cited by number and none is rewritten; the one requirement to be ended is an intent's (R24) |
 
 ## Open questions from intent
 
@@ -208,7 +212,7 @@ Security. `a-program-copies-to-clipboard` lets any pane of the shown session cop
 ### C2: Steg overrides parts of the person's SSH config
 - owner: Bruk Habtu
 
-Security. R55 says their config is used; R12 refuses unknown host keys even when the config would accept them, turns forwarding off and does not share their control socket, so each command pays for a connection of its own. A person who relies on `accept-new` must first connect once with `ssh`. Panes get the other Mac's own SSH agent, never the client's (doc-8 R99), so work there that needs this Mac's keys will not have them. Proposed: keep it strict.
+Security. R55 says their config is used; R12 refuses the destination's unknown host key even when the config would accept it, turns forwarding off and does not share their control socket, so each command pays for a connection of its own. A person who relies on `accept-new` must first connect once with `ssh`. Panes get the other Mac's own SSH agent, never the client's (doc-8 R99), so work there that needs this Mac's keys will not have them. None of this strictness reaches a jump host (R11, R12): there the person's config decides, so a prompt can appear, or hang a command, and `accept-new` or `no` accepts an unknown key. Making steg's options reach every hop would mean steg working out the hops and building the proxy command itself. Proposed: keep it strict for the destination, and leave jump hosts to the person's config unless the owner wants every hop held to it.
 
 ### C3: Anything that can use steg on this Mac can use the other Mac
 - owner: Bruk Habtu
@@ -228,7 +232,7 @@ This adds `hosts.json`. The spec reads decision-9 as being about settings, and s
 ### C6: Choosing the host a window shows has no command
 - owner: Bruk Habtu
 
-doc-1 principle 3 asks that every UI action have an API equivalent. `session focus --host` can reach a window already connected to that host, through the other Mac's server, but nothing asks a window showing this Mac to go to another. Which session a window shows is the app's (doc-15 R87). Proposed: settle it with `bring-work-in-front-of-the-person`, and add nothing here.
+doc-1 principle 3 asks that every UI action have an API equivalent. `session focus --host` can reach a window already connected to that host, through the other Mac's server, but nothing asks a window showing this Mac to go to another. Which session a window shows is the app's (doc-15 R87). No spec delivers this: the spec of `bring-work-in-front-of-the-person` does not take it, and this one adds nothing for it, so it stands undelivered. The owner decides whether it becomes a requirement here or an intent of its own.
 
 ### C7: The design draws no part of this in the window
 - owner: Bruk Habtu
@@ -244,3 +248,8 @@ doc-15 R91 gives a terminal the size of the client that last typed or declared a
 - owner: Bruk Habtu
 
 `know-when-the-server-is-old-or-failing` (R14) may change before it is merged, and nothing has run the protocol over a real SSH channel (decision-2). Either may force a change here.
+
+### C10: The clipboard rule has to be merged in order
+- owner: Bruk Habtu
+
+`a-program-copies-to-clipboard` R3 is changed by `bring-work-in-front-of-the-person` R9, then by `open-more-than-one-window` R16, then by R24 here, which is M3 and last. A requirement can be replaced only once, so each must replace the one before it. Merge those two specs first, then add `replaces: open-more-than-one-window.R16` to R24. Until then this spec records no replacement, and should not be merged.

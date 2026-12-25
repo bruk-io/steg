@@ -80,7 +80,7 @@ fn stop_server(stop: &Stopper, handle: std::thread::JoinHandle<()>) {
 
 fn connect_and_handshake(socket_path: &std::path::Path) -> (UnixStream, Connection) {
     let mut stream = UnixStream::connect(socket_path).unwrap();
-    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
+    stream.set_read_timeout(Some(LARGE_SCREEN_TIMEOUT)).unwrap();
     let hello_bytes = Connection::send_hello("page-test-client", ClientKind::Cli, None);
     stream.write_all(&hello_bytes).unwrap();
 
@@ -106,9 +106,11 @@ fn call_and_read_reply(
     method: &str,
     params: Map<String, Value>,
 ) -> Response {
+    // `next_update` leaves its own short timeout on the socket, which would end this wait.
+    stream.set_read_timeout(Some(LARGE_SCREEN_TIMEOUT)).unwrap();
     let (id, bytes) = connection.call(method, params).expect("a valid call");
     stream.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20); // above DEFAULT_READ_TIMEOUT (15s)
+    let deadline = Instant::now() + LARGE_SCREEN_TIMEOUT;
     loop {
         match connection.poll() {
             Some(Incoming::Reply {
@@ -186,6 +188,8 @@ fn new_pane_running(
 }
 
 fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> PaneAttached {
+    // `next_update` leaves its own short timeout on the socket, which would end this wait.
+    stream.set_read_timeout(Some(LARGE_SCREEN_TIMEOUT)).unwrap();
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane));
     let (id, bytes) = connection
@@ -193,7 +197,7 @@ fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> P
         .expect("a valid call");
     stream.write_all(&bytes).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + LARGE_SCREEN_TIMEOUT;
     let response = loop {
         match connection.poll() {
             Some(Incoming::Reply {
@@ -313,14 +317,13 @@ fn tab_path_of(pane_path: &str) -> String {
     tab_path.to_string()
 }
 
-const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// About what a window filling a 4K display holds.
 const COLUMNS: u16 = 400;
 const ROWS: u16 = 125;
 
-/// Long enough for an unoptimised build to encode and decode tens of megabytes of JSON.
-const LARGE_SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long any one reply or screen here is waited for: long enough for an unoptimised build to
+/// encode and decode tens of megabytes of JSON. An attach reply carries such a screen too.
+const LARGE_SCREEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn letter(row: u16, column: u16) -> char {
     char::from(b'a' + u8::try_from((u32::from(row) * 7 + u32::from(column)) % 26).unwrap())

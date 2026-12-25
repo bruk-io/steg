@@ -43,6 +43,9 @@ use support::{ScopedTempDir, run_bounded, scoped_socket_path};
 mod resize;
 use resize::declare_and_see_size;
 
+/// How long one read waits, as in `attach.rs`.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// A working `PATH` is required (TASK-1.87) - every program this file
 /// starts is given explicitly (never the caller's own `$SHELL`/`HOME`).
 fn test_login() -> LoginShell {
@@ -107,9 +110,7 @@ fn stop_server(stop: &Stopper, handle: std::thread::JoinHandle<()>) {
 
 fn connect_and_handshake(socket_path: &std::path::Path) -> (UnixStream, Connection) {
     let mut stream = UnixStream::connect(socket_path).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
     let hello_bytes = Connection::send_hello("pane-send-test-client", ClientKind::Cli, None);
     stream.write_all(&hello_bytes).unwrap();
 
@@ -137,9 +138,11 @@ fn call_and_read_reply(
     method: &str,
     params: Map<String, Value>,
 ) -> Response {
+    // `next_update` leaves its own short timeout on the socket, which would end this wait.
+    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
     let (id, bytes) = connection.call(method, params).expect("a valid call");
     stream.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20); // above DEFAULT_READ_TIMEOUT (15s)
     loop {
         match connection.poll() {
             Some(Incoming::Reply {
@@ -174,9 +177,11 @@ fn call_unvalidated_and_read_reply(
     method: &str,
     params: Map<String, Value>,
 ) -> Response {
+    // `next_update` leaves its own short timeout on the socket, which would end this wait.
+    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
     let (id, bytes) = connection.call_unvalidated(method, params);
     stream.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20); // above DEFAULT_READ_TIMEOUT (15s)
     loop {
         match connection.poll() {
             Some(Incoming::Reply {

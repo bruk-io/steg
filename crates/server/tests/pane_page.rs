@@ -117,6 +117,8 @@ fn call_and_read_reply(
     method: &str,
     params: Map<String, Value>,
 ) -> Response {
+    // `next_update` leaves its own short timeout on the socket, which would end this wait.
+    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
     let (id, bytes) = connection.call(method, params).expect("a valid call");
     stream.write_all(&bytes).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20); // above DEFAULT_READ_TIMEOUT (15s)
@@ -200,6 +202,8 @@ fn new_pane_running(
 }
 
 fn attach(stream: &mut UnixStream, connection: &mut Connection, pane: &str) -> PaneAttached {
+    // `next_update` leaves its own short timeout on the socket, which would end this wait.
+    stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT)).unwrap();
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane));
     let (id, bytes) = connection

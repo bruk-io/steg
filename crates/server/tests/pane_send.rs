@@ -772,6 +772,24 @@ fn pane_send_refuses_a_pane_with_no_running_program() {
     );
     assert_eq!(reason, EndReason::ProgramExited { exit_code: 0 });
 
+    // `Ended` is about the stream alone. The pane's own thread sends it, and another thread then
+    // records the exit in the tree, which is what `pane.send` asks: doc-14 puts the two in no
+    // order. `pane.wait` answers from the tree.
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(pane));
+    params.insert("for".to_string(), json!("exit"));
+    params.insert("timeout".to_string(), json!(15));
+    let ended = call_and_read_reply(
+        &mut sender_stream,
+        &mut sender_connection,
+        "pane.wait",
+        params,
+    );
+    let Response::Ok(ended) = ended else {
+        panic!("expected pane.wait to answer with the exit, got {ended:?}")
+    };
+    assert_eq!(ended["exit_code"], 0);
+
     let before = screen_text(&attached.snapshot);
 
     let mut params = Map::new();

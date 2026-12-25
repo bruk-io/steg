@@ -332,17 +332,14 @@ impl ProgramLauncher for RealLauncher {
             .slave
             .spawn_command(command)
             .map_err(|cause| Error::Pty(cause.into()))?;
-        // Dropping the slave is what lets the program's own exit reach the
-        // reader as end-of-file: the pty's slave side only closes once
-        // nothing holds it open, and this process's own copy is the thing
-        // standing in the way (mirrors the spike's `pty.rs`: "The
-        // program ended. The pane and its screen stay: that is R2").
-        drop(pair.slave);
-
         let reader = pair
             .master
             .try_clone_reader()
             .map_err(|cause| Error::Pty(cause.into()))?;
+        let reader = ReleasingReader {
+            slave: Some(pair.slave),
+            reader,
+        };
         let writer = pair
             .master
             .take_writer()
@@ -388,12 +385,44 @@ impl ProgramLauncher for RealLauncher {
 
         Ok(SpawnedProgram {
             writer,
-            reader,
+            reader: Box::new(reader),
             resize,
             foreground_pgid,
             child,
             open_attempts,
         })
+    }
+}
+
+/// Reads a program's output, and lets go of this process's own hold on the
+/// program's side of the terminal only once something is reading.
+///
+/// It has to be let go of at some point: the reader sees end-of-file once
+/// nothing holds that side open. But when the program has already ended, this
+/// hold is the last one, and closing the last one on macOS waits about 0.6 s
+/// for what was printed to be read and then throws the rest away. So a hold
+/// let go of before the first read loses a quick program's output, and keeps
+/// its caller waiting meanwhile.
+///
+/// It is not kept until end-of-file, which would lose nothing at all: a
+/// program killed while its output is stopped (Ctrl-S) then waits for a
+/// reader for good, and its exit is never reported.
+struct ReleasingReader {
+    slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
+    reader: Box<dyn Read + Send>,
+}
+
+impl Read for ReleasingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(slave) = self.slave.take() {
+            // On a thread of its own, since closing it can wait for the read below. That thread
+            // ends once it has: at the latest when the system gives up waiting. If it cannot be
+            // started, `slave` is dropped here instead.
+            let _ = std::thread::Builder::new()
+                .name("steg-pty-release".to_string())
+                .spawn(move || drop(slave));
+        }
+        self.reader.read(buf)
     }
 }
 

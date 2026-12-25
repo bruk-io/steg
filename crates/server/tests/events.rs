@@ -1384,9 +1384,11 @@ fn moving_a_session_tells_the_new_place_of_each_that_shifted() {
     let mut all = connect_and_handshake(&socket_path);
     subscribe(&mut all.0, &mut all.1, None, Some("session.changed"), true);
     let mut places = |count: usize| -> Vec<(String, Option<usize>)> {
-        let place = |event| match event {
-            TreeEvent::SessionChanged { id, position, .. } => (id.to_string(), position),
-            other => panic!("expected session.changed, got {other:?}"),
+        let place = |event| {
+            let TreeEvent::SessionChanged { id, position, .. } = event else {
+                panic!("expected session.changed, got {event:?}");
+            };
+            (id.to_string(), position)
         };
         (0..count)
             .map(|_| place(read_event(&mut all.0, &mut all.1)))

@@ -29,12 +29,14 @@ this.
 
 ### R4: Raising the limit applies to panes that already exist
 
-Output that arrives after the change is kept up to the new limit, in every pane, running or
+This holds for any change that raises the value in force, whether from `set`, `unset` or
+`config reload` (`keep-settings-in-a-python-config` R8). Output that arrives after the change is kept up to the new limit, in every pane, running or
 ended. Nothing already dropped comes back. An ended pane that is run again keeps the new limit.
 
 ### R5: Lowering the limit drops no history
 
-This includes `unset`. A pane that existed before the change keeps the limit it had, for as long
+This holds for any change that lowers the value in force, whether from `set`, `unset` or
+`config reload`. A pane that existed before the change keeps the limit it had, for as long
 as it exists, including when it is run again. Panes made afterwards follow the lower limit.
 
 ### R6: A client can read the limit each pane keeps
@@ -65,7 +67,8 @@ question.
 
 ### R10: A chosen limit lasts until the server stops
 
-No file is written. The next server starts at 10,000.
+Steg writes no file. The next server starts at the config file's value, or 10,000 when the file
+names none; `keep-settings-in-a-python-config` R3 and R6 say how the file applies.
 
 ### R11: Scrolling, finding and selecting reach all the history a pane keeps
 
@@ -77,6 +80,17 @@ it, `pane page` reads it, and a selection that includes it copies it.
 At 50,000 lines of 80 columns of ASCII text it returns every line. When the text is too large to
 send in one reply, it fails with an error that says so. It never returns part of the history as
 though it were all of it.
+
+### R13: Reading a long history holds up neither the pane nor the window
+
+With 50,000 lines of 120 columns kept, one `pane page` read of 100 rows, and one part of a find
+(`a-window-to-work-in.R43`), each take under 100 ms at the oldest end and at the newest (drafter's
+choice of number). Between two reads the pane takes its input and output as usual, and the window
+keeps drawing and taking keys while it waits for one.
+
+Checked by: the time of a page and of a find part at each end of 50,000 lines, recorded on the
+pull request; and a server test on 50,000 lines that input sent between two reads is written
+before the second is answered.
 
 ## Design
 
@@ -97,12 +111,22 @@ help (`crates/steg/src/cli/tree.rs`).
 **Each pane's limit.** `DEFAULT_SCROLLBACK_LINES` in `crates/server/src/pane.rs` goes. A pane's
 limit is held on the kernel's `Pane` (`crates/kernel/src/pane.rs`), set from the setting when the
 pane is made (`crates/kernel/src/tree.rs`) and only ever raised. The server passes it to the
-pane's worker when it starts one (`crates/server/src/runtime/start.rs`). After a `setting set` or
-`unset` that raises it, the runtime (`crates/server/src/runtime/mod.rs`) sends each worker the new
+pane's worker when it starts one (`crates/server/src/runtime/start.rs`). When the value in force rises, whether by `setting set`,
+`setting unset` or `config reload`, the runtime (`crates/server/src/runtime/mod.rs`) sends each worker the new
 number, on the same queue as the worker's other commands, and the kernel's `Terminal` sets it on
 the engine. The engine's `set_scrollback_max_lines`
 (`third_party/ghostty-vt-patched/src/terminal.rs`) takes a new value on a live terminal, and
 `Terminal::split_bound` already reads the limit from the engine each time.
+
+**Reading deep history.** A page is read on the pane's own worker (`crates/server/src/pane.rs`),
+so while it is read the pane does nothing else. The doc comment on `Terminal::page`
+(`crates/kernel/src/terminal.rs`) says each cell is a point lookup that the engine's authors say
+"may require traversing the full scrollback page list"; it was measured at about 10,000 rows and
+is "not promised beyond that depth, which is untested". The comment on `Terminal::text` records
+3.7 s for paging 9,500 rows of 1,000 columns. The limit on one part of a find was also set from
+measurements at 10,000 rows (`a-window-to-work-in.R43`). The plan measures both at 50,000 lines
+before the maximum is built (R13); if either fails, the maximum comes down or the read path
+changes, as for memory (C2).
 
 **The record.** `scrollback_limit` is added to `PaneRecord` (`crates/sdk/src/record.rs`,
 `crates/sdk/src/description/methods/pane.rs`, `crates/server/src/dispatch/pane.rs`). A client
@@ -135,7 +159,7 @@ bytes a line. The plan measures both again (C2, C3).
 | Anything the window can do here, the CLI and the API can do too (doc-1). | R1 and R6; the palette of R7 and R8 uses the same `setting.set`. |
 | There is no settings window, and steg never writes to the config file (R80, decision-9). | R7, R8 and R10. |
 | Every key the app takes for itself holds Cmd, so none is taken from a program (`a-window-to-work-in` Q2). | No key is added. Cmd-comma already opens the settings (`a-window-to-work-in.R61`). |
-| Finding, selecting and capturing text in history keep working within whatever is kept. | Finding and selecting: R11. Capturing: **Not met** for a history too large for one reply, which fails with an error (R12, C3). |
+| Finding, selecting and capturing text in history keep working within whatever is kept. | Finding and selecting: R11 and R13. Capturing: **Not met** for a history too large for one reply, which fails with an error (R12, C3). |
 | The Design artifact (decision-10) says nothing about a scrollback limit: all twelve of its pages were searched on 2026-12-25. Nothing new is drawn without a design for it. | R7 to R9 use only the settings row, the follow-up step and the far-end note already drawn; see C4. |
 
 ## Open questions from intent

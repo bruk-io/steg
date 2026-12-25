@@ -40,7 +40,8 @@ pub(super) fn server_methods() -> Vec<Method> {
             summary: "Start the server, with no clients attached".into(),
             // doc-8 R99. `steg server start --on-demand` is what the sdk's local-socket provider
             // runs (TASK-1.70).
-            details: "Stays up with no clients. With `on_demand`, it is the kind a client starts \
+            details: "Stays up with no clients, and so does a server that was already running, \
+                      however it was started. With `on_demand`, it is the kind a client starts \
                       when it finds no server: it stops itself after 30 seconds with no sessions \
                       and no clients."
                 .into(),

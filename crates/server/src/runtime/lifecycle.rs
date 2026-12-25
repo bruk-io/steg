@@ -76,6 +76,14 @@ impl Runtime {
         self.lock().notify_session_count_changed = Some(notify);
     }
 
+    /// Ends the idle checker, if this server has one, so that it stops only
+    /// when told to (doc-8 R3, R99).
+    pub(crate) fn stay_up(&self) {
+        if let Some(notify) = &self.lock().notify_session_count_changed {
+            let _ = notify.send(ConnectionEvent::StayUp);
+        }
+    }
+
     /// Lets a later `server.stop` request (TASK-1.88, `connection.rs`'s
     /// own interception) reach the same mechanism an idle server already
     /// stops itself through - `Stopper::stop()`, the one public way to

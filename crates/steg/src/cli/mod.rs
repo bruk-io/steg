@@ -20,7 +20,7 @@ mod tree;
 mod values;
 mod watch;
 
-pub use connect::run;
+pub use connect::{keep_server_up, run};
 pub use console::{Printed, note, print};
 pub use describe::align_two_columns;
 pub use params::extract_params;

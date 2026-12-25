@@ -626,3 +626,26 @@ fn an_unrelated_request_behind_a_pending_wait_answers_first_proving_the_reader_w
 
     stop_server(&stop, handle);
 }
+
+/// doc-9 R16: a program ended by a signal has the exit code 128 plus the
+/// signal's number.
+#[test]
+fn a_program_ended_by_a_signal_answers_128_plus_the_signal() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    for (signal, expected) in [("KILL", 137), ("TERM", 143)] {
+        let script = format!("kill -{signal} $$");
+        let pane = new_pane_running(&mut stream, &mut connection, vec!["sh", "-c", &script]);
+        let response = call_and_read_reply(
+            &mut stream,
+            &mut connection,
+            "pane.wait",
+            wait_params(&pane, None),
+        );
+        let Response::Ok(value) = response else {
+            panic!("pane.wait failed: {response:?}");
+        };
+        assert_eq!(value["exit_code"], json!(expected), "SIG{signal}");
+    }
+    stop_server(&stop, handle);
+}

@@ -229,6 +229,37 @@ pub(super) fn connect_and_handshake(
     Ok((stream, Connection::new(WireRole::Client, description())))
 }
 
+/// Asks the server that is already running to stay up with no clients, as one
+/// started explicitly does (doc-8 R3). Starts none, and prints nothing: one
+/// that stops by itself just now is the caller's to replace, not a failure.
+///
+/// # Errors
+/// Whatever kept the server from being asked or from answering.
+pub fn keep_server_up() -> Result<(), ConnectError> {
+    let other = |message: String| ConnectError::Io(std::io::Error::other(message));
+    let options = ConnectOptions {
+        // Never run: `autostart` is off.
+        binary: std::path::PathBuf::new(),
+        socket_path: None,
+        autostart: false,
+        connect_timeout: CONNECT_TIMEOUT,
+    };
+    let client = format!("steg-cli/{}", env!("CARGO_PKG_VERSION"));
+    let (mut stream, hello) =
+        connect_handshaken(&options, &client, ClientKind::Cli, None, None, None, None)?;
+    parse_server_hello(&hello).map_err(other)?;
+
+    let mut connection = Connection::new(WireRole::Client, description());
+    let (id, bytes) = connection
+        .call("server.start", serde_json::Map::new())
+        .map_err(|err| other(err.message))?;
+    stream.write_all(&bytes).map_err(ConnectError::Io)?;
+    match block_until_reply(&mut stream, &mut connection, id)? {
+        Response::Ok(_) => Ok(()),
+        Response::Error(err) => Err(other(err.message)),
+    }
+}
+
 /// Reads from `stream` and polls `connection` until the reply matching
 /// `id` arrives - the same shape `crates/server/tests/attach.rs`'s own
 /// `call_and_read_reply` and `crates/app/src/startup.rs`'s own

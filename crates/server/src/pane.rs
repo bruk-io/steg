@@ -51,6 +51,7 @@
 
 use std::convert::Infallible;
 use std::io::{Read, Write};
+use std::os::unix::process::ExitStatusExt as _;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -1948,6 +1949,24 @@ fn drain_command_marks(
     }
 }
 
+/// The exit code of `child` once it has ended, as [`portable_pty::Child::try_wait`]
+/// gives it, but 128 plus the signal's number for one a signal ended (doc-9
+/// R16). `portable_pty`'s own status keeps only that signal's name and calls
+/// every one of them exit code 1, so the process under it is asked instead. A
+/// child that is not a process has no signal to lose.
+fn try_exit_code(child: &mut dyn portable_pty::Child) -> std::io::Result<Option<i32>> {
+    if let Some(process) = child.downcast_mut::<std::process::Child>() {
+        return Ok(process.try_wait()?.map(|status| {
+            status
+                .code()
+                .or_else(|| status.signal().map(|signal| 128 + signal))
+                .unwrap_or(i32::MAX)
+        }));
+    }
+    let status = child.try_wait()?;
+    Ok(status.map(|status| i32::try_from(status.exit_code()).unwrap_or(i32::MAX)))
+}
+
 /// Spawns the short-lived relay thread for one program run: blocks
 /// reading `reader` and forwards each chunk as [`PaneCommand::PtyBytes`]
 /// until end-of-file, then reaps `child` and forwards the exit code as
@@ -2042,12 +2061,12 @@ fn spawn_relay(
         let mut poll_interval = REAP_POLL_INITIAL_INTERVAL;
         let exit_code = loop {
             let mut state = gate.lock();
-            match child.try_wait() {
-                Ok(Some(status)) => {
+            match try_exit_code(child.as_mut()) {
+                Ok(Some(exit_code)) => {
                     state.clear_if_current(generation);
                     drop(state);
                     gate.changed.notify_all();
-                    break Some(i32::try_from(status.exit_code()).unwrap_or(i32::MAX));
+                    break Some(exit_code);
                 }
                 Ok(None) => {
                     drop(state);

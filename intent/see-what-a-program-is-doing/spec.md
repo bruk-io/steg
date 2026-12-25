@@ -17,7 +17,7 @@ Keys, states, kinds, size limits, whole-record replacement, the `id` hierarchy, 
 
 ### R3: A pane with records shows the most pressing of them
 
-The order is waiting, failed, finished, running. `idle` shows nothing. While a pane has a waiting, running or idle record, the "running" that steg works out by itself (R82) is not shown for it, so a waiting pane does not look as if it is running.
+Among one pane's records the order is waiting, failed, running, finished, so that a record still running is not hidden by one that has finished (a bell: R11; C9). Where several records are in the state shown, the one updated last gives the progress and kind. `idle` shows nothing. While a pane has a waiting, running or idle record, the "running" that steg works out by itself (R82) is not shown for it, so a waiting pane does not look as if it is running.
 
 ### R4: A running or waiting report with progress shows that progress
 
@@ -49,9 +49,11 @@ doc-14 and doc-2 already say this, and neither is built.
 
 Each further ring starts the 30 seconds again. When it ends the pane shows what it would have shown without it. A pane that is waiting or has failed goes on showing that while it rings (C3).
 
+The `pane.bell` event, and its limit of one a second for each pane, are `hear-that-a-program-rang.R1` and `R4` (pull request #435), which is merged first. This replaces that spec's R9: the `- replaces:` line is added to this requirement once that spec is on `main`, and before this one is merged, since `asdlc document check` refuses the reference until then. What R9 keeps still holds: the other events, and a watch with no `--for`, behave as before apart from including `pane.bell`, and a bell changes no pane's or tab's label. What ends is that a bell changes no status or record and draws nothing.
+
 ### R12: A tab shows one ring, for the most pressing of its panes, and the next when that one ends
 
-The order is waiting, failed, bell, finished, running. Between two panes of the same waiting, failed, bell or finished, the newer wins. Among running panes the ring shows the one least far along, and unknown if any is unknown (C4). The selected tab shows no ring, and a session never shows one.
+The order is waiting, failed, bell, finished, running. Between two panes in the same state the newer wins, running panes included, as decision-7 point 3 has it (C4). The selected tab shows no ring, and a session never shows one.
 
 ### R13: Waiting, progress and the bell are drawn and move as the design has them
 
@@ -73,7 +75,7 @@ Each row gives the pane, `id`, state, kind, progress, `app`, `title`, `msg` and 
 
 ### R18: `steg pane set --promoted` gives a pane's status the tab's ring, and `steg pane unset --promoted` takes it back
 
-With no target it is the caller's own pane. While another pane in the tab is waiting or has failed, the ring follows R12. A tab has at most one promoted pane, and promoting another replaces it. Promotion lasts until it is unset or the pane closes. A promoted pane with no status changes nothing.
+With no target it is the caller's own pane. While another pane in the tab is waiting or has failed, the ring follows R12. A tab has at most one promoted pane, and promoting another replaces it. Promotion lasts until it is unset, the pane closes or the server stops: a restored pane is not promoted, since `restore-layout-after-restart.R3` (pull request #450) keeps no status and this adds nothing to what it saves. A promoted pane with no status changes nothing.
 
 ### R19: Text from a report reaches a client only from the listing of R16, with no control, direction or invisible formatting characters
 
@@ -101,7 +103,7 @@ The record and the showing are separate: ending the showing (R9) does not remove
 
 **The shell.** `crates/server/src/zsh/zshenv` sends `133;P` from `_steg_precmd`, before its early return. `move-through-scrollback-from-the-keyboard`'s spec (pull request #444, not merged) asks for the same mark and the same protection on a resize; whichever is built first adds both. `A` is not used, since the engine starts a new line for it.
 
-**Bell.** `hear-that-a-program-rang`'s spec (pull request #435, not merged) carries the bell from the kernel to the server. The status is built on that signal. That spec says a bell changes no status and draws nothing; R11 and R13 end that. If it merges first, this spec needs a `replaces` line for that requirement.
+**Bell.** `hear-that-a-program-rang`'s spec (pull request #435, not merged) carries the bell from the kernel to the server. It merges first and owns `pane.bell` and its limit; the status is built on that signal. It says a bell changes no status and draws nothing; R11 and R13 end that.
 
 **API and CLI.**
 - `crates/sdk/src/status.rs` and `record.rs` gain waiting and bell, progress and kind. A reported failure has no exit code, so `Failed`'s becomes optional. This changes what travels, so R39 applies and the plan says what an older client gets.
@@ -110,9 +112,9 @@ The record and the showing are separate: ending the showing (R9) does not remove
 
 **Window.** `crates/ui/src/atoms/status.rs` has waiting, progress and the bell bar; its ring has no bell form, though `Status.dc.html` draws one, and its flakes are not built. `crates/app/src/tabs.rs`, `caption.rs`, `status_motion.rs` and `palette.rs` map the new values. The app sends `pane.unset` with `status` on a click.
 
-**What this changes in accepted documents.** No requirement in `docs/spec` or in an earlier intent's spec is ended. R49, R52 (listing) and R84 are met, and R50, R82 and R83 extended to their second release. It narrows nothing in `a-window-to-work-in.R24` for a command that reports nothing; one that reports shows what it says (R3). It does what that spec's C-palette left for later. It answers doc-11's two open questions and doc-15's one on the bell. doc-2 needs `status list` and `--promoted` written in its command tables, and doc-14 and doc-15 their status sections brought up to date.
+**What this changes in accepted documents.** No requirement in `docs/spec` is ended. R11 ends `hear-that-a-program-rang.R9`, whose `replaces` line waits for that spec to be on `main`. R49, R52 (listing) and R84 are met, and R50, R82 and R83 extended to their second release. It narrows nothing in `a-window-to-work-in.R24` for a command that reports nothing; one that reports shows what it says (R3). It does what that spec's C-palette left for later. It answers doc-11's two open questions and doc-15's one on the bell. doc-2 needs `status list` and `--promoted` written in its command tables, and doc-14 and doc-15 their status sections brought up to date.
 
-**Decision records.** None is changed here. decision-7 would need a change for R12's order among running panes (C4). Its two "still open" points are answered here. decision-3's table says the engine does not report OSC 7501; that was a finding on its date, which the vendored engine has overtaken.
+**Decision records.** None is changed here. The design's order among running panes would need decision-7 changed first (C4). Its two "still open" points are answered here. decision-3's table says the engine does not report OSC 7501; that was a finding on its date, which the vendored engine has overtaken.
 
 **Not included.** macOS notifications (`be-told-when-a-pane-needs-you`) and OSC 9;4.
 
@@ -179,7 +181,7 @@ doc-15 says the bell can arrive in any state and the pane then returns to what i
 ### C4: decision-7 and the design order two running panes differently
 - owner: Bruk Habtu
 
-decision-7 point 3 says "how pressing, then newest". The design says the ring shows the running pane least far along, and unknown if any is unknown. Both cannot hold for two running panes. R12 follows the design, which is the more exact; decision-7 would need a record saying so.
+decision-7 point 3 says "how pressing, then newest". The design says the ring shows the running pane least far along, and unknown if any is unknown. Both cannot hold for two running panes. R12 follows decision-7, which is in force, so it departs from the design here. To take the design's rule, a pull request holding only a record that amends decision-7 is merged, and R12 is then changed.
 
 ### C5: Claude Code may not report what R22 needs
 - owner: Bruk Habtu
@@ -200,3 +202,8 @@ A waiting report may carry no progress, and the design shows the waiting arc onl
 - owner: Bruk Habtu
 
 Nothing accepted gives a figure for R21. Proposed: ten, which still shows progress moving.
+
+### C9: The order among one pane's own records is new
+- owner: Bruk Habtu
+
+decision-7 and doc-15 speak of one status for each pane, and neither covers several records in one. R3 puts running above finished, so that a deploy with one region done and another at 40% shows the progress, and keeps failed above running. It follows that a finished record is not seen while another in its pane runs, and may stop showing (R9) without having been seen. The listing (R16) still has it.

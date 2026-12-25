@@ -2,14 +2,14 @@
 kind: task
 step: 5
 delivers: [R12, R17, R21]
-depends: [04-server-says-what-a-pane-shows]
+depends: [04-server-says-what-a-pane-shows, 02-record-rules-text-and-flood]
 size: 5
 ---
 # Task: A tab's ring follows what its panes show, and a pane sends at most ten status events a second
 
 ## What to build
 
-Plan step 5 (R12, R17, R21). It is a 5 for the timing: a held change, its deadline and two event kinds sharing one budget. It is not split, since the tab event has to be inside the limit from the day it exists.
+Plan step 5 (R12, R17, R21). Start only once tasks 02 and 04 are on `main`: the report flood of R21 relies on task 02's 100ms batches and `compact` in the pane worker, which bound what reaches the event thread. It is a 5 for the timing: a held change, its deadline and two event kinds sharing one budget. It is not split, since the tab event has to be inside the limit from the day it exists.
 
 - `crates/kernel/src/tab.rs`: `rank` orders waiting, failed, bell, finished, running; ties go to the newer, running panes included (decision-7 point 3; the design differs, spec C4, and decision-7 is followed).
 - `crates/server/src/runtime/events.rs`: task 04's helper also reads what the tab shows and emits `tab.status_changed` (`tab`, `shown_status`) only if the ring's pane changed. `crates/server/src/runtime/arrangement.rs` sends it when a close or a move changes a tab's ring. `tab show` keeps `shown_status`; `crates/sdk/src/description/methods/tab.rs` and `event.rs` describe the event. doc-14 names this event and nothing sends it today.

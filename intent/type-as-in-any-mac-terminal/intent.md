@@ -35,6 +35,7 @@ Rex has a Mac setting, "Option key": "Choose whether the Option key sends Alt or
 - The app's own Cmd shortcuts, including copy, paste and those that move between panes, keep doing what they do, and no program receives them.
 - Steg works with no configuration.
 - Nothing is copied from Rex's code, names or art (doc-13 R59 and the licence rule).
+- `press-shift-return-and-other-exact-keys`, proposed separately, encodes keys for programs that ask for the kitty keyboard protocol. The choice made here about Option holds there too: when Option types a character, the program is sent that character, not Alt. Its constraint that keys keep sending today's bytes to a program that has not asked for the protocol does not cover the keys this intent changes on purpose: Option with a character, and Cmd with Left, Right and Backspace. Whichever is built second keeps the other's outcomes.
 
 ## Open questions
 

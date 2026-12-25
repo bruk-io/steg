@@ -68,7 +68,7 @@ That name is already the choice of light or dark. Recommendation: keep it, and n
 
 ### Q6: Is it enough that the choice is lost when the server stops?
 
-decision-9 has a setting last for one run of the server until the config file exists, and the config file is M2. Recommendation: yes, and do not add a second place to keep settings.
+decision-9 has a setting last for one run of the server until the config file exists, and the config file is M2. Recommendation: do not add a second place to keep settings. This is M2, as the config file is, so build it after `keep-settings-in-a-python-config`, proposed separately, and the chosen themes can be kept in the file. If it is built before, the choice is lost when the server stops.
 
 ### Q7: Is this wanted before the rest of M1?
 

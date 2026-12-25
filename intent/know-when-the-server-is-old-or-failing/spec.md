@@ -39,23 +39,23 @@ Not by the app, the CLI or the server itself, on demand or not.
 
 ### R9: A restart from the window always asks first, and says what will end
 
-It asks even when no program is running. It says how many sessions will end and how many programs are running, counted across the whole server, not only the window's session. Keeping the server is the selected choice, and Escape keeps it, as the design's close question does (`project/States.dc.html`, "Closing something that is still running").
+It asks even when no program is running. It says how many sessions will end and how many programs are running, counted across the whole server, not only the window's session. A program is running when its pane blocks a close (`blocks_close`, `a-window-to-work-in` R40), and the count is worded as R38's is: "2 programs are still running", or that nothing is running. From a server that does not say, or when a read fails, with any pane unknown no exact number is claimed: "At least 2 programs are still running", or "Programs may be running". A count of sessions that could not be read is left out, and the question is still asked. Keeping the server is the selected choice, and Escape keeps it, as the design's close question does (`project/States.dc.html`, "Closing something that is still running").
 
 ### R10: What is said before a restart is true of the build the person has
 
-While layout restore is not built, it says that every session, tab, split and running program ends and that none of them comes back. A change that restores the layout changes these words with it.
+What comes back after a stop is `restore-layout-after-restart`'s to say, and the words here follow the running server, the one that is about to stop, not the app or the CLI. While that server does not restore, they say that every session, tab, split and running program ends and that none of them comes back. Once it does, they say that running programs end and the layout returns; a server that does not say it restores, or says that saving is failing, is not said to bring the layout back. A change that restores the layout changes these words with it.
 
 ### R11: A confirmed restart stops the server and starts the app's own build
 
-The window then opens a session by `a-window-to-work-in` R23's rule. It starts a server here because the person asked. If none can be started, the window says the server has stopped and why, and offers to try again.
+The window then opens a session by the rule for the session shown last (`a-window-to-work-in` R23). It starts a server here because the person asked. If none can be started, the window says the server has stopped and why, and offers to try again.
 
 ### R12: A refused `server stop` says what would end
 
-With sessions and no `--force`, the message says how many sessions and running programs would end, and that they do not come back, as well as naming `--force`. It does so when the refusing server is from an older build. The exit status stays 1.
+With sessions and no `--force`, the message says how many sessions and running programs would end, and what comes back as R10 has it for the refusing server, as well as naming `--force`. It does so when the refusing server is from an older build. Running programs are counted and worded as R9 has it: "at least N" or "programs may be running" when any pane is unknown. When a read behind a count fails, the refusal is still printed, claims no exact number that was not read, and says that programs may be running. The exit status stays 1.
 
 ### R13: The CLI's older-server notice never names a command that ends sessions without asking
 
-It names `steg server stop`, which refuses while a session exists, and says that restarting ends every session and program. It does not print `--force`.
+It names `steg server stop`, which refuses while a session exists, and says what restarting ends as R10 has it for the running server: every session and program while that server does not restore, and every running program, with the layout returning, once it does. It does not print `--force`.
 
 ### R14: A server records when it started and when it stopped
 
@@ -93,7 +93,7 @@ Two slices, the notice first (Q1). R1 to R13 are the notice and the restart; R14
 
 **How it travels.** `ServerHello` (`crates/sdk/src/wire/handshake.rs`) gains an optional build identity. decision-2 section 7 freezes only `steg` and `protocol` and says unknown keys are ignored, so an older client ignores it, a newer client reads its absence as an older server (R3), and `PROTOCOL_VERSION` and doc-8 R39 stay as they are. `ServerRecord` (`crates/sdk/src/record.rs`, `crates/sdk/src/description/methods/server.rs`, `crates/server/src/dispatch/server.rs`) gains the same fields. The comparison of R3 is one pure function in the sdk. No extra request is made on a command's path.
 
-**CLI.** `connect_and_handshake` (`crates/steg/src/cli/connect.rs`) reads the hello it already receives and prints the notice. On a refused `server.stop` the CLI asks `session.list` and `pane.list` for the counts of R12, which every existing server answers.
+**CLI.** `connect_and_handshake` (`crates/steg/src/cli/connect.rs`) reads the hello it already receives and prints the notice. On a refused `server.stop` the CLI counts for R12 by asking `session.list`, then `tab.list` for each session, then `pane.list` for each tab, all of which existing servers answer, though an older one gives no `blocks_close`. If `session.list` fails, the message gives no numbers and says that sessions exist and programs may be running. If a later read fails, it keeps the count of sessions, gives the programs already known as "at least N", or says programs may be running when none is. The window reads the same way for R9.
 
 **Window.** `crates/app/src/startup.rs` already parses the hello and keeps nothing from it; it keeps the identity. The question of R9 is built like the close question (`crates/app/src/closing.rs`). The restart is `server.stop` with `force`, then the start the window already does with the `steg` beside its own binary (`resolve_binary`). A server started explicitly is replaced by one started on demand. A window left open across a rebuild is still the old app talking to the old server, so it shows nothing until the app is reopened or a newer server appears.
 
@@ -115,7 +115,7 @@ Two slices, the notice first (Q1). R1 to R13 are the notice and the restart; R14
 | A client and a server from different builds that work together today still work together (doc-8 R39). | An optional hello field and record fields; the protocol version is unchanged |
 | `--json` and `-q` output on standard output are not changed by the notice. | R4, R5 |
 | The window never starts a server by itself after it has stopped (`a-window-to-work-in` R62). | R11 starts one only after the person confirms; R8 |
-| What the person is told before a restart is true of the build they have. `restore-layout-after-restart` proposes that sessions, tabs and splits come back and that running programs do not. If it is built first, the words say the programs end and the layout returns; if this is built first, that intent changes the words. | R9, R10, R12 |
+| What the person is told before a restart is true of the build they have. `restore-layout-after-restart` proposes that sessions, tabs and splits come back and that running programs do not. If it is built first, the words say the programs end and the layout returns; if this is built first, that intent changes the words. | R9, R10, R12, R13 |
 
 ## Open questions from intent
 

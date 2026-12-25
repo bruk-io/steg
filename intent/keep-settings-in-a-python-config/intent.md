@@ -15,7 +15,7 @@ What the accepted documents already say:
 - R40: "Configuration is a Python file in steg's config directory that builds a config object, a dataclass. It is data".
 - R48: "The config can be validated without applying it, and reloaded without restarting the server or ending a session. A config with errors leaves the previous one in force."
 - decision-9, decided by Bruk on 2026-11-15: the Python config is the only file; a setting changed in the palette "lasts for this run of the server" and is "an override on top of the config"; "steg never writes to the config file"; "When a value differs from the config, the palette says so, and an action opens the config at the right place with the line to add."
-- The design's Settings card (`design/canvas/gen_system.py`): the settings "are the same values the Python config file sets", a row that differs says so beside its value, "for example \"light, not in your config\"", and the palette has a row "Settings: Open the config file".
+- The Settings card in the Design artifact (decision-10), `project/States.dc.html`: the settings "are the same values the Python config file sets", a row that differs says so beside its value, "for example \"light, not in your config\"", and the palette has a row "Settings: Open the config file".
 - doc-2 names the commands `config check` and `config reload` as later additions.
 
 ## Proposed outcome
@@ -55,6 +55,8 @@ Not part of this intent: what key bindings, key modes, viewers and plugins liste
 
 R40 lists key bindings, key modes, viewers and plugins, and names no settings, while decision-9 and the design say the settings are values the file sets. doc-12 leaves the fields open. Recommendation: the file can set every entry of the server's setting registry, under the same names and accepting the same values, and each other intent that adds something to the file adds its own field.
 
+The design's App page (`project/App.dc.html`) draws the file as `~/.config/steg/config.py` with module assignments: `steg.theme`, `steg.bar`, `steg.font`, `steg.font_size`. R40 asks for a dataclass config object, and the server's registry calls the theme setting `appearance`. The spec must say which form and names win, and the owner accepts the departure.
+
 ### Q2: How is the file evaluated?
 
 doc-12 leaves this open and offers "most simply a short-lived process at load and reload that hands its data to the server". Recommendation: take that. It meets R72 and R73.
@@ -81,4 +83,4 @@ The design's card says the last row "opens it in a pane" and names no program. R
 
 ### Q8: Does this wait for the rest of M2?
 
-The release table puts the config in M2, while R80's remembered settings are M1 and the never-built list for M1 is not finished. Recommendation: keep it M2; this intent records it and asks for no change of order.
+The release table puts the config in M2, while R80's remembered settings are M1 and M1 requirements are still unbuilt, such as more than one window (doc-10 R20) and the kitty keyboard protocol (doc-9 R14). Recommendation: keep it M2; this intent records it and asks for no change of order.

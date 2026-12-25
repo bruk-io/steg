@@ -17,7 +17,7 @@ It is a 5 because it has several moving parts (description, kernel, launch, CLI,
 - `crates/kernel/src/pane.rs`, `tree.rs`, `lib.rs`: `Pane` gains `viewing: Option<Viewing>` holding the canonical path. Its `Program::Command` argv is `/usr/bin/less -- <path>` (what the record's `program` and the title show) and its working directory is the file's folder.
 - `crates/server/src/runtime/start.rs` (`Runtime::launch_spec`): for a viewing pane, build the launcher's argv and the environment: the usual one with every `LESS*` variable removed, then `LESSSECURE=1` and `LESSCHARSET=utf-8`. The file is checked before the server's lock; `launch_spec`, which runs under it, is handed the checked handle and opens nothing. See also `runtime/mod.rs`, `dispatch/pane.rs`, `server/src/pane.rs`.
 - `pane start` on a viewer is refused with status 1 until task 04.
-- The server refuses `file` with `program` or `cwd` with `bad_request` (status 2) before anything is made.
+- The server refuses `file` with `program` or `cwd` with `bad_request` (status 2) before anything is made. `--env` (intent `start-a-program-with-its-own-environment`, built earlier in the build order) is expected on `main`: if `env` is on `pane.split`, the server refuses `file` with `env` the same way, so that no given variable reaches the viewer.
 - CLI: new `crates/steg/src/cli/show_file.rs`, called from `connect.rs`, makes a relative `--file` absolute against the CLI's folder. The help of `--file` says it shows a text file read-only and that focus stays.
 - Tests: new `crates/steg/tests/cli_show_file.rs` and `cli_viewer_safety.rs` drive a real server (the launcher is the `steg` binary).
 
@@ -33,6 +33,6 @@ The app's behaviour and appearance do not change.
 - `cli_viewer_safety.rs`: with a hostile `LESS*`, lesskey file, `VISUAL` and `EDITOR` in the server's login environment, sending the edit, examine, shell, pipe and log keys leaves the pane with no new child process and no new or changed file (R15).
 - `cli_viewer_safety.rs`: colour, title, OSC 8, OSC 52 and U+009B content, with `LESS=-r` and then `-r` and `-R` typed, shows escaped on screen, leaves the title unchanged and sends an attached client no copy message (R16).
 - `cli_show_file.rs`: `pane close` of a running viewer is refused without `--force`, and of an ended one succeeds (R17). Closing a running one in the window asks first, tried by a person.
-- `cli_show_file.rs`: `--file` with a program or `--cwd` exits 2 and `pane list` is unchanged (R19).
+- `cli_show_file.rs`: `--file` with a program or `--cwd`, or with `--env` if `pane.split` has it, exits 2 and `pane list` is unchanged (R19).
 - `pane start` on an ended viewer is refused with status 1.
 - `just check` passes.

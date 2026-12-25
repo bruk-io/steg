@@ -40,9 +40,9 @@ Tests in the same file: OSC 52 naming `c`, `s`, `p` and none; line breaks, tabs,
 
 **Who is sent it** (`crates/server/src/runtime/events.rs`). `apply_event_locked` empties the slot and calls one new function, `send_copy`. A client is sent the copy when `Tree::clients_viewing` for the pane's session names it and its subscriber's filter matches. It encodes once with `try_emit_event` and drops the text otherwise. `send_copy` is the only place that decides who receives a copy. The specs that narrow R3 change it and do not add a second test elsewhere (see Risks).
 
-**The queue** (`crates/server/src/outbound.rs`). `Queues` gains one waiting copy, set by a new `Outbound::set_copy`, which replaces any waiting one. `pop_next` gives it after the control queue and before any data stream. It does not count towards `CONTROL_CAP` and never shuts a client down.
+**The queue** (`crates/server/src/outbound.rs`). `Queues` gains one waiting copy, set by a new `Outbound::set_copy`, which replaces any waiting one. `pop_next` gives it after the control queue and before any data stream, with one limit: after it has given a copy, one waiting data frame goes out before the next copy (a flag in `Queues`, cleared when a data frame is given; with no data waiting the copy goes at once). Without this a program that keeps copying large text to a client that is reading would refill the slot after every write, and no screen update, the echo of typing among them, would ever be sent (R10). It does not count towards `CONTROL_CAP` and never shuts a client down.
 
-Tests: unit tests in `outbound.rs` (order, replacement, a full control queue) and in `runtime/events.rs` (a viewer, a subscriber that views nothing, one viewing another session, a filtered one), and socket tests in `crates/server/tests/program_copy.rs`, described under Proof. The test program waits for a line of input before it copies, so that the client is attached first.
+Tests: unit tests in `outbound.rs` (order, replacement, a full control queue, and a slot refilled after every pop while data frames wait, which must all drain) and in `runtime/events.rs` (a viewer, a subscriber that views nothing, one viewing another session, a filtered one), and socket tests in `crates/server/tests/program_copy.rs`, described under Proof. The test program waits for a line of input before it copies, so that the client is attached first.
 
 ### Step 3: The window writes the copy to the clipboard
 - delivers: R1, R5, R6, R9
@@ -76,7 +76,7 @@ After this step Bruk can try it in the real window.
 - R7: kernel tests for an empty request, bad base64 and bad UTF-8.
 - R8: `program_copy.rs`: 1 MiB of control characters arrives byte for byte; an event too large for a frame is not sent, the server keeps running and the client stays connected.
 - R9: the existing selection tests and `just capture-scenario select-text` are unchanged; in `program-copies`, `cmd-v` pastes the program's text.
-- R10: `outbound.rs` unit test that many `set_copy` calls leave one, the last, with the connection open; `program_copy.rs`: a program copies thousands of times while the client does not read, then the client is still connected, the last copy it receives is the last made, and input typed into the pane is echoed.
+- R10: `outbound.rs` unit tests that many `set_copy` calls leave one, the last, with the connection open, and that data still drains while the slot is refilled after every pop; `program_copy.rs`: a program copies thousands of times while the client does not read, then the client is still connected, the last copy it receives is the last made, and input typed into the pane is echoed; and a second case where the client reads all through the flood, types while it runs, and receives the echo within a bound.
 - R11: `program_copy.rs`: a client with `event.watch` and nothing attached is sent no `pane.copied`; unit tests that the `Debug` of the kernel's holder and the server's slot contain no text.
 
 `just check` passes on each step.

@@ -68,6 +68,13 @@ pub const fn malformed_api_call_input_status() -> i32 {
     2
 }
 
+/// Bad usage found after clap has accepted the words (doc-2 section 6):
+/// content or a value the command cannot act on.
+#[must_use]
+pub const fn bad_usage_status() -> i32 {
+    2
+}
+
 #[cfg(test)]
 mod tests {
     use steg_sdk::{ConnectError, description};

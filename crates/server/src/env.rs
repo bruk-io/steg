@@ -19,7 +19,7 @@
 //! five `STEG_*` variables and `PATH`; the caller
 //! (`crate::runtime::Runtime::launch_spec`) is what now composes them
 //! with the captured login shell's own environment underneath, and
-//! `TERM` on top, into the pane's whole environment.
+//! `TERM` and `COLORTERM` on top, into the pane's whole environment.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;

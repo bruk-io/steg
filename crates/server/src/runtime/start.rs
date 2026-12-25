@@ -324,7 +324,7 @@ impl super::Runtime {
     /// **The environment composition (TASK-1.87, doc-8 R99/AC #3): the
     /// captured login shell's own environment first, then
     /// `pane_environment`'s five `STEG_*` variables and `PATH`, then, for
-    /// a zsh shell, what `crate::zsh` adds, then `TERM` - in that order, deliberately**, since
+    /// a zsh shell, what `crate::zsh` adds, then `TERM` and `COLORTERM` - in that order, deliberately**, since
     /// `crate::pty::RealLauncher::spawn`'s own `.env_clear()` plus a
     /// later `.env()` call for an already-set key overwriting the
     /// earlier one (verified directly against `portable_pty`'s own
@@ -371,6 +371,10 @@ impl super::Runtime {
             std::ffi::OsString::from("TERM"),
             std::ffi::OsString::from(PANE_TERM),
         ));
+        env.push((
+            std::ffi::OsString::from("COLORTERM"),
+            std::ffi::OsString::from(PANE_COLORTERM),
+        ));
 
         LaunchSpec {
             argv,
@@ -393,6 +397,10 @@ impl super::Runtime {
 /// flagged here for the engineer to schedule separately rather than
 /// silently dropped.
 const PANE_TERM: &str = "xterm-256color";
+
+/// `COLORTERM` every pane gets: how a program learns that it may use truecolour (doc-9 R14),
+/// which `xterm-256color` does not say.
+const PANE_COLORTERM: &str = "truecolor";
 
 /// The pane id `dispatch` just minted, read back from its own typed
 /// `Outcome` rather than the serialised `Value` wherever that is enough
@@ -728,6 +736,10 @@ mod tests {
                     std::ffi::OsString::from("bogus-term-from-login-shell"),
                 ),
                 (
+                    std::ffi::OsString::from("COLORTERM"),
+                    std::ffi::OsString::from("bogus-colours"),
+                ),
+                (
                     std::ffi::OsString::from("STEG_SERVER"),
                     std::ffi::OsString::from("bogus-server-from-login-shell"),
                 ),
@@ -756,7 +768,7 @@ mod tests {
             &steg_sdk::Request {
                 method: "session.new".to_string(),
                 params: serde_json::json!({
-                    "program": ["sh", "-c", "echo TERM=$TERM; echo STEG_SERVER=$STEG_SERVER"]
+                    "program": ["sh", "-c", "echo TERM=$TERM $COLORTERM; echo STEG_SERVER=$STEG_SERVER"]
                 })
                 .as_object()
                 .unwrap()
@@ -796,8 +808,8 @@ mod tests {
         };
 
         assert!(
-            text.contains("TERM=xterm-256color"),
-            "the server's own TERM must win over the login shell's own base_env: {text}"
+            text.contains("TERM=xterm-256color truecolor"),
+            "the server's own TERM and COLORTERM must win over the login shell's own base_env: {text}"
         );
         assert!(
             !text.contains("bogus-term-from-login-shell"),
@@ -854,7 +866,7 @@ mod tests {
                 .panes
                 .get(&pane)
                 .unwrap()
-                .send_input(b"echo TERM=$TERM\n".to_vec())
+                .send_input(b"echo TERM=$TERM $COLORTERM\n".to_vec())
                 .unwrap();
         }
 
@@ -869,7 +881,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             drop(state);
-            if text.contains("TERM=xterm-256color") {
+            if text.contains("TERM=xterm-256color truecolor") {
                 break text;
             }
             assert!(
@@ -880,8 +892,8 @@ mod tests {
         };
 
         assert!(
-            text.contains("TERM=xterm-256color"),
-            "a shell pane must get the server's own TERM too: {text}"
+            text.contains("TERM=xterm-256color truecolor"),
+            "a shell pane must get the server's own TERM and COLORTERM too: {text}"
         );
     }
 

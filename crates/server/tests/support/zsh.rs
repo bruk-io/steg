@@ -21,8 +21,9 @@ use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
 use crate::support::{ScopedTempDir, run_bounded, scoped_socket_path};
 
-/// How long any one step may take. Loading a machine's own `/etc/zshrc` is the slow one.
-pub const BOUND: Duration = Duration::from_secs(20);
+/// How long any one step may take. Loading a machine's own `/etc/zshrc` is the slow one: over 20
+/// seconds on a loaded machine. A step that is broken never ends at all.
+pub const BOUND: Duration = Duration::from_secs(60);
 
 /// One connection, which both calls and watches.
 pub struct Client {

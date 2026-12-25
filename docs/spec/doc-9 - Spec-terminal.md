@@ -25,7 +25,8 @@ What a pane's terminal does: emulation, scrollback, speed, and the features full
 - R15 (M1). The server keeps scrollback per pane up to a configurable limit, 10,000 lines
   by default.
 - R16 (M1). The server knows each terminal's working directory, title, and its program's
-  exit code, and reports changes as events.
+  exit code, and reports changes as events. A program ended by a signal has the exit code
+  128 plus the signal's number, as shells report it.
 - R116 (M1). A cell says whether it is part of a link, which is enough to draw one. A link's address is not carried with the screen: it is asked for, by cell, when a person acts on the link. Two different links side by side are not told apart until one is asked about.
 - R17 (M1). The app supports text selection, copy, paste, find in scrollback, and
   clickable links.

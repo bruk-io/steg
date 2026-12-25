@@ -59,8 +59,12 @@ Recommendation: no, neither names nor values are shown in a pane's record, lists
 
 ### Q5: What happens when a given variable is one steg sets itself?
 
-The server sets `STEG_SERVER`, `STEG_SESSION`, `STEG_TAB`, `STEG_PANE` and `STEG_BIN_DIR`, and puts its own directory first on `PATH` (doc-2 section 4). Recommendation: refuse the five `STEG_` names, and accept `PATH` with steg's directory still put first.
+The server sets `STEG_SERVER`, `STEG_SESSION`, `STEG_TAB`, `STEG_PANE` and `STEG_BIN_DIR`, and puts its own directory first on `PATH` (doc-2 section 4). It also sets `TERM` and `COLORTERM`, and `ZDOTDIR` for a zsh login shell (`crates/server/src/runtime/start.rs`, `crates/server/src/zsh.rs`). Recommendation: refuse the five `STEG_` names, and accept `PATH` with steg's directory still put first. A given `TERM` or `COLORTERM` replaces steg's. A given `ZDOTDIR` is where the person's own zsh files are read from, with steg's set-up still loaded.
 
 ### Q6: What if the login shell's own startup files set the same variable?
 
 Recommendation: the startup files win, as in any terminal. The given value is what the shell starts with, and the command's help says so.
+
+### Q7: Do the variables come back after the server restarts?
+
+`restore-layout-after-restart` brings panes back as new shells and writes nothing from a pane's environment to disk. Recommendation: no. A restored pane starts without them, because they may be secret.

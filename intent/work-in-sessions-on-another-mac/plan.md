@@ -49,7 +49,7 @@ kind: plan
 - crates/app/src/startup.rs
 - crates/app/src/client.rs
 - crates/app/src/window.rs
-- crates/app/src/palette.rs
+- crates/app/src/palette.rs (only if the board puts the choice of host in the palette)
 - crates/app/src/remote.rs (new)
 - crates/app/src/reconnect.rs (new)
 - crates/app/src/window/attachment_tests/palette.rs
@@ -61,22 +61,28 @@ kind: plan
 - crates/app/scenarios/lost-connection.toml (new)
 - crates/ui/src/organisms/bar.rs
 - docs/spec/doc-2 - Spec-CLI.md
+- docs/spec/doc-14 - Spec-wire-protocol.md
 - architecture/models/landscape.c4
 - architecture/deployment/steg.c4
 
 ## Order of work
 
-Steps 1 to 4 are the command line and leave something to try after each. Steps 5 to 8 are the window and wait on C7.
+Steps 1 to 4 are the command line. Steps 5 to 9 are the window and wait on C7.
+
+What must exist first, and is nobody's task:
+
+- **Before step 2, the owner's run on two real Macs**, which the spec asks for. It needs the owner's machines and keys. With step 1 built, a probe in a throwaway worktree, not committed, prints `ssh.rs`'s arguments, starts `ssh` with them, sends a hello and `server.show`, and attaches to a pane. Record on step 1's pull request: that the protocol crosses the channel unchanged; which socket is found, with a session made at that Mac's screen; that `ssh` returns when the probe ends although a server was left running; whether a program in a server started this way can read the login keychain (C4); and, through a jump host, what is asked, what an unknown jump host key does and how a failure there is reported, with a key that needs a passphrase and with `StrictHostKeyChecking accept-new` for the jump host. If C4 is so, stop and tell the owner before step 3.
+- **Before steps 5 to 9, the boards (C7).** The owner has boards drawn in the design artifact (decision-10) for: how a host is chosen, the machine's name (this Mac and another), a lost connection, a returning one, a stopped remote server, a failed first connection and the refused drop. Each of those steps cites the board and version it builds, and no value is invented (R27).
 
 What neighbouring intents share, and who owns it:
 
-- The state folder (`paths.rs` functions, `server/src/state_dir.rs`), the build identity (`sdk/src/build_info.rs`) and the words for what a restart ends (`sdk/src/ending.rs`) belong to the plan of `know-when-the-server-is-old-or-failing` (its steps 4, 1 and 2). This plan calls them and writes no second copy. If they are not on `main`, step 2 adds the state folder exactly as that step 4 describes it; step 4 names protocol versions only and words a restart as ending every program with nothing coming back.
+- The state folder (`paths.rs` functions, `server/src/state_dir.rs`), the build identity (`sdk/src/build_info.rs`) and the words for what a restart ends (`sdk/src/ending.rs`) belong to the plan of `know-when-the-server-is-old-or-failing` (its steps 4, 1 and 2). This plan calls them and writes no second copy. Step 1 of the plan of `restore-layout-after-restart` also adds the state folder, under the same names, and whichever is built first writes it. If neither is on `main`, step 2 adds it as those two steps describe it; step 4 names protocol versions only and words a restart as ending every program with nothing coming back.
 - Which session a window shows, and the one function that says whether a session may copy, belong to `open-more-than-one-window` and `a-program-copies-to-clipboard`. Step 6 adds one condition to that function.
-- `ServerHello.started` belongs to `a-window-to-work-in` plan step 45. Step 7 adds it, as that step describes, only if it is not there.
-- Drops belong to `drop-a-file-onto-a-pane`. Step 8 adds only the remote refusal.
+- `ServerHello.started` belongs to this plan, and step 8 adds it: optional when read, the moment the server started, as `a-window-to-work-in` plan step 45 described it. The plan of `restore-layout-after-restart` (pull request 479) replaces that step with a lasting key and adds no `started`.
+- Drops belong to `drop-a-file-onto-a-pane`. Step 9 adds only the remote refusal.
 - What a restart restores, and the lasting key, belong to `restore-layout-after-restart`.
 
-### Step 1: The relay on the other Mac, the `ssh` command line, and a run on two real Macs
+### Step 1: The relay on the other Mac and the `ssh` command line
 - delivers: R2, R3
 
 `description/methods/server.rs` gains the switch `stdio` on `server.start`. In `crates/steg/src/main.rs`, `--stdio` goes to `cli/relay.rs` (new) and not to `run_server_start`; without `--on-demand` it is status 2. The relay calls `steg_sdk::connect` with `current_exe`, autostarting unless `--no-autostart`, then copies bytes both ways on two threads with no protocol code, writing and flushing each chunk (standard output is otherwise line-buffered). Nothing else is ever written to standard output. When standard input ends it shuts down its side and exits 0. With no server and `--no-autostart` it exits with a status of its own, a constant in `ssh.rs`, so that `host check` can tell it apart.
@@ -85,9 +91,9 @@ When `TMPDIR` and `XDG_RUNTIME_DIR` are both unset, the relay reads `/usr/bin/ge
 
 `crates/sdk/src/ssh.rs` (new), pure and exported from `lib.rs`: the argument list exactly as the spec's Design gives it (the options, `--`, the destination, one remote command), the `/bin/sh` script, the quoting, and the reading of how `ssh` ended. The script takes the saved binary, else `steg` on `PATH`, else the two app bundle paths, else exits 127. It unsets `STEG_SESSION`, `STEG_TAB`, `STEG_PANE` and `STEG_SERVER`, runs `server start --on-demand --stdio` (with `--no-autostart` when given), and when that exits 2 it also writes the binary's `version` to standard error. The whole remote command is one line, with the script and the binary each quoted as one word for the login shell. A destination that begins with `-` is refused here as well as in step 2.
 
-Then, before step 2, the run the spec asks for, with a probe in a throwaway worktree that is not committed: it prints `ssh.rs`'s arguments, starts `ssh` with them, sends a hello and `server.show`, and attaches to a pane. Record on the pull request: that the protocol crosses the channel unchanged; which socket is found, with a session made at that Mac's screen; that `ssh` returns when the probe ends although a server was left running; whether a program in a server started this way can read the login keychain (C4); and, through a jump host, what is asked, what an unknown jump host key does and how a failure there is reported, with a key that needs a passphrase and with `StrictHostKeyChecking accept-new` for the jump host. If C4 is so, stop and tell the owner before step 3.
+Proved by `cli_relay.rs` and unit tests. What only real Macs show is the owner's run, above.
 
-A person can try: the probe, on their two Macs.
+A person can try: `steg server start --on-demand --stdio`, and the probe on two Macs.
 
 ### Step 2: Save, list and forget hosts
 - delivers: R4, R5, R6, R7, R10, R16
@@ -103,7 +109,7 @@ A person can try: `steg host set work --destination me@work`, restart the server
 ### Step 3: `--host` on every command
 - delivers: R1, R9, R11, R12, R13, R15, R17
 
-`cli/tree.rs` gains the global `--host <label>`. `cli/remote.rs` (new) asks the local server for the record with `host.show` (autostarting it unless `--no-autostart`), then starts `ssh` with `ssh.rs`'s arguments, one end of a `UnixStream::pair` as its standard input and output, and standard error in an unlinked, owner-only file, as `complaints_file` does. `local_socket.rs` makes its existing handshake callable on a stream already connected, with the same time limit; on the limit the `ssh` child is killed. There is no second attempt over SSH. The child is waited for when the command ends.
+`cli/tree.rs` gains the global `--host <label>`. `cli/remote.rs` (new) asks the local server for the record with `host.show` (autostarting it unless `--no-autostart`), then starts `ssh` with `ssh.rs`'s arguments, one end of a `UnixStream::pair` as its standard input and output, and standard error in an unlinked, owner-only file, as `complaints_file` does. `local_socket.rs` makes its existing handshake callable on a stream already connected, with a time limit given by the caller. Over SSH it is 30 seconds, not the local 10: it has to cover `ConnectTimeout=10`, signing in, the remote shell and the relay starting that Mac's server, which has 10 seconds of its own. On the limit the `ssh` child is killed, and its standard error file is read before the failure is worded, so what `ssh` said is kept. There is no second attempt over SSH. The child is waited for when the command ends.
 
 `connect_and_handshake` (`connect.rs`) takes where to connect, so `run`, `api_call::run` and `watch` change in one place. With a host it sends a hello with no session, tab or pane. `STEG_SERVER` still selects which local server's hosts are read, since R4 keeps them per socket; it plays no part in reaching the other Mac (this is how this plan reads R9 with R4). `server start` refuses `--host` with status 2, and so does `api call` of `server.start` or of any `host.` method. `version`, `completion` and help contact no server.
 
@@ -120,35 +126,38 @@ A mismatch, for `check` and for every `--host` command, comes from three places:
 
 A person can try: `steg host check work` against a Mac with an old `steg`, none, and a current one.
 
-### Step 5: The boards for the window
-- delivers: R27
+### Step 5: The app can connect to a saved host
+- delivers: R11, R23, R27
 
-Waits on C7. The owner has boards drawn in the design artifact (decision-10) for: choosing a host, the machine's name (this Mac and another), a lost connection, a returning one, a stopped remote server, a failed first connection and the refused drop. Steps 6 to 8 cite the board and version they build. No repository file changes, and no value is invented here.
+Waits on C7. `app/src/remote.rs` (new) starts `ssh` with `ssh.rs`, as `cli/remote.rs` does, with the same 30 second limit and reading of standard error, and owns the child. `startup.rs` takes where to connect. It runs on its own thread as now, so a slow connection blocks nothing, and `interrupt` also kills the child. For a host it does not call `find_or_make_session`: with no session it hands back the empty window's state, and a session is made only when the person asks. A failed connection shows the sdk's wording from step 3 as drawn. The app still opens on this Mac, and nothing in the window offers a host yet. Window tests use a stand-in `ssh`.
 
-### Step 6: The window chooses a host and works in it
-- delivers: R11, R18, R19, R23, R24, R26
+Nothing to try by hand.
 
-Waits on C7 and on `a-program-copies-to-clipboard` and `open-more-than-one-window` being on `main`.
+### Step 6: The window names the machine and refuses a remote copy
+- delivers: R19, R24, R27
 
-`app/src/remote.rs` (new) starts `ssh` with `ssh.rs`, as `cli/remote.rs` does, and owns the child. `startup.rs` takes where to connect. It runs on its own thread as now, so a slow connection blocks nothing, and `interrupt` also kills the child so that choosing this Mac again is immediate. For a host it does not call `find_or_make_session`: with no session it hands back the empty window's state, and a session is made only when the person asks. The app still opens on this Mac.
+Waits on C7 and on `a-program-copies-to-clipboard` and `open-more-than-one-window` being on `main`. `bar.rs` shows the machine as drawn, for this Mac and for a host. A copy from a remote attachment is refused in the one function that decides whether a session may copy, silently. Both land before a person can reach a remote pane.
 
-`palette.rs` lists This Mac and the hosts of `host.list` from the local server. Each window keeps which host it shows, with one client for that server (decision-5) in addition to its client for this Mac's. Choosing a host drops the old attachment whole, with anything held, pending or remembered by session, tab or pane identifier, so no identifier crosses servers. `bar.rs` shows the machine as drawn, and lists that host's sessions. Window settings (theme, font) stay those of this Mac's server, so another machine cannot change how this window looks; the spec is silent on this. The session remembered for the next launch is written only for this Mac.
+A person can try: see this Mac named in the bar.
 
-A copy from a remote attachment is refused in the one function that decides whether a session may copy, silently. A failed connection shows the sdk's wording from step 3 as drawn. `capture_scenario` gains a host served by a stand-in `ssh` on a temporary `PATH`, for `remote-host.toml`. `architecture/` loses `#planned` from both SSH links.
+### Step 7: The window chooses a host and works in it
+- delivers: R18, R26, R27
+
+Waits on C7. Where a host is chosen comes from the board. If it is the palette, `palette.rs` lists This Mac and the hosts of `host.list` from the local server; if it is the bar or a menu, that file changes instead and `palette.rs` does not. Each window keeps which host it shows, with one client for that server (decision-5) in addition to its client for this Mac's. Choosing a host drops the old attachment whole, with anything held, pending or remembered by session, tab or pane identifier, so no identifier crosses servers; a window test uses two servers whose identifiers collide. Choosing this Mac again is immediate, by step 5's `interrupt`. `bar.rs` lists that host's sessions. Window settings (theme, font) stay those of this Mac's server, so another machine cannot change how this window looks; the spec is silent on this. The session remembered for the next launch is written only for this Mac. `capture_scenario` gains a host served by a stand-in `ssh` on a temporary `PATH`, for `remote-host.toml`. `architecture/` loses `#planned` from both SSH links.
 
 A person can try: choose a saved host, type, split, find, and choose This Mac again.
 
-### Step 7: A lost connection is shown and the window reconnects
-- delivers: R20, R21, R22
+### Step 8: A lost connection is shown and the window reconnects
+- delivers: R20, R21, R22, R27
 
-Waits on C7. `app/src/reconnect.rs` (new), pure: the delays 1, 2, 4, 8, 16 and then 30 seconds, and what a new hello and session list mean against the old ones. In `window.rs`, a `Disconnected` from a remote client enters a reconnecting state in place of `Phase::Disconnected`: the old client and writer are stopped and their queues and every held key, paste, drop and action are dropped, and input made in this state is discarded. Each try runs `ssh` with `--no-autostart`, so it starts no server and makes no session. `ServerAliveInterval` and `ServerAliveCountMax` notice silence in 15 seconds. Choosing another host ends the tries.
+Waits on C7. `app/src/reconnect.rs` (new), pure: the delays 1, 2, 4, 8, 16 and then 30 seconds, and what a new hello and session list mean against the old ones. `wire/handshake.rs` gains `ServerHello.started`, optional when read; `crates/server` reads the clock once as the runtime is made and `connection.rs` puts it in every reply to a hello; doc-14 names it. In `window.rs`, a `Disconnected` from a remote client enters a reconnecting state in place of `Phase::Disconnected`: the old client and writer are stopped and their queues and every held key, paste, drop and action are dropped, and input made in this state is discarded. Each try runs `ssh` with `--no-autostart`, so it starts no server and makes no session. `ServerAliveInterval` and `ServerAliveCountMax` notice silence in 15 seconds. Choosing another host ends the tries.
 
 A hello with the same `started` shows the same session if it is still listed. Another `started`, a missing one, or no server there says that every program running there ended; the window remembers nothing by identifier and returns to the old session only by the lasting key, when `restore-layout-after-restart` is on `main`. A server is started there again only by the person choosing the host again.
 
 A person can try: turn off the other Mac's Wi-Fi, type, turn it on.
 
-### Step 8: A drop on a remote pane says why
-- delivers: R25
+### Step 9: A drop on a remote pane says why
+- delivers: R25, R27
 
 Waits on C7 and on `drop-a-file-onto-a-pane` being on `main`; if this intent's window is built first, that intent's build delivers R25 and this step is its input. In the `on_drop` of `window.rs` that the drop plan adds, a remote pane inserts nothing and shows the refusal as drawn.
 
@@ -156,30 +165,30 @@ A person can try: drop a file on a remote pane.
 
 ## Risks
 
-- Step 6 is the riskiest: `window.rs` and `client.rs` assume one server, and identifiers of two servers collide, so anything left keyed by a bare identifier could act on the wrong pane. Dropping the whole attachment on a change of host is how this is contained.
-- Step 1 is the least known. Nothing has run the protocol over a real SSH channel (C9); if it fails, later steps change.
+- Step 7 is the riskiest: `window.rs` and `client.rs` assume one server, and identifiers of two servers collide, so anything left keyed by a bare identifier could act on the wrong pane. Dropping the whole attachment on a change of host is how this is contained.
+- The owner's run is the least known part. Nothing has run the protocol over a real SSH channel (C9); if it fails, later steps change.
 - The login shell on the other Mac reads the remote command. A shell that does not treat single quotes as `sh` does could break a binary path; step 1 tests `sh`, `zsh`, `bash` and, where present, `fish`.
 - An SSH session and a terminal can disagree on `TMPDIR` if a shell file sets it in only one, and then they reach two servers (R3).
 - An older local server does not know `host.show`; `--host` then says to restart it, with that restart's cost.
 - C1: remote copies are dropped (R24) until the owner decides.
 - C2: strict for the destination, forwarding off, no shared socket; jump hosts follow the person's config, as R12 says. A jump host may prompt, or hang a command until the time limit.
 - C3: R6, R19 and the other Mac's `--force` rules are all that is added.
-- C4: checked in step 1 before anything is built on it. The spec's proposal, that steg says so when it starts a server this way, is the owner's to accept.
+- C4: checked in the owner's run before anything is built on it. The spec's proposal, that steg says so when it starts a server this way, is the owner's to accept.
 - C5: `hosts.json` is state, not configuration. If the owner reads decision-9 otherwise, the change to that record is a pull request of its own, before step 2.
 - C6: nothing is built for choosing a window's host from the CLI.
-- C7: steps 5 to 8 cannot be cut into tasks that build until the boards exist. A remote "Start again" is not built.
+- C7: steps 5 to 9 cannot be cut into tasks that build until the boards exist. A remote "Start again" is not built.
 - C8: accepted as the spec proposes.
-- C9: step 1 checks the channel; the neighbour work R14 rests on may not be built, and step 4 says what is said without it.
+- C9: the owner's run checks the channel; the neighbour work R14 rests on may not be built, and step 4 says what is said without it.
 
 No decision record changes.
 
 ## Proof
 
-The CLI tests use a stand-in `ssh` first on `PATH` that records its arguments and runs the remote command in a second temporary environment, so no network or `sshd` is used. What only real Macs show is in step 1's run and repeated by the owner after steps 4 and 7.
+The CLI tests use a stand-in `ssh` first on `PATH` that records its arguments and runs the remote command in a second temporary environment, so no network or `sshd` is used. What only real Macs show is in the owner's run before step 2, repeated by the owner after steps 4 and 8.
 
 - R1: `cli_remote.rs`: each kind of command (list, show, new, `send`, `api call`, `event watch`) gives the same output, `--json`, `-q` and status with `--host` as run directly; `server start` and `host` commands give 2.
 - R2: `cli_relay.rs`: with no server the relay starts one that listens on its socket only, and with `--no-autostart` starts none. Owner: a Mac with only the `steg` binary, `lsof -i` showing no steg port.
-- R3: `cli_relay.rs`: a session made directly is listed through the relay and the reverse; with `TMPDIR` and `XDG_RUNTIME_DIR` unset the socket is under the user's temporary folder and nothing appears in `/tmp`. Step 1's run with a session made at the screen.
+- R3: `cli_relay.rs`: a session made directly is listed through the relay and the reverse; with `TMPDIR` and `XDG_RUNTIME_DIR` unset the socket is under the user's temporary folder and nothing appears in `/tmp`. The owner's run with a session made at the screen.
 - R4: `cli_hosts.rs`: a saved host after a server restart; two sockets each see only their own; no configuration file exists.
 - R5: `cli_hosts.rs`: `list`, `show`, `set`, `unset --label`, bad labels and `local`.
 - R6: `cli_hosts.rs`: a changing `set` is status 1 and prints what is saved; with `--force` it changes.
@@ -187,14 +196,14 @@ The CLI tests use a stand-in `ssh` first on `PATH` that records its arguments an
 - R8: `cli_remote.rs`: each outcome with its stand-in; no server is left behind by `check`.
 - R9: `cli_remote.rs`: run with `STEG_SESSION`, `STEG_TAB` and `STEG_PANE` set, the hello the far side gets has none and a targetless write is refused as outside a pane.
 - R10: unit tests in `ssh.rs`: the argument list; a destination beginning with `-` refused; binary paths with spaces, quotes, `;` and `$(...)` run through `/bin/sh`, `zsh` and `bash` arrive as one word. `cli_remote.rs`: sent text never appears in `ssh`'s arguments.
-- R11: `cli_remote.rs`: a stand-in that exits 255: status 4 and the advice, with no prompt read. `palette/hosts.rs` window test: the same words. Owner: a locked key and an unknown host.
-- R12: unit test of the exact options in `ssh.rs`; on the pull request, `ssh -G` with those options over a config that says the opposite. Jump hosts: step 1's record.
+- R11: `cli_remote.rs`: a stand-in that exits 255: status 4 and the advice, with no prompt read; one that exits 255 after about 10 seconds gives what it wrote, not a bare timeout; one that is slow but succeeds within the limit works. A window test: the same words, and the same two slow cases. Owner: a locked key and an unknown host.
+- R12: unit test of the exact options in `ssh.rs`; on the pull request, `ssh -G` with those options over a config that says the opposite. Jump hosts: the record of the owner's run.
 - R13: `cli_remote.rs`: a stand-in with no `steg`: status 4, the words.
 - R14: `cli_remote.rs`: a fake server with another protocol version, a `steg` that exits 2 to `--stdio`, and another build identity; each names host, versions and the older side; no stop is sent.
 - R15: `cli_remote.rs`: the stand-in cuts the channel after a `tab new`: status 4, the words, exactly one tab, `ssh` run once; `event watch` cut gives 4.
-- R16: `cli_hosts.rs`: after `set`, `list`, `show` and `unset` the stand-in was never run. `palette/hosts.rs` window test: opening the app and the palette starts no `ssh`.
+- R16: `cli_hosts.rs`: after `set`, `list`, `show` and `unset` the stand-in was never run. A window test: opening the app and the list of hosts starts no `ssh`.
 - R17: `cli_remote.rs`: one client through `ssh` and one direct see each other's label, new pane and output, and the size follows the latest typist.
-- R18: `palette/hosts.rs`: choose a host, each listed action arrives at the second server and none at the first; an empty host makes no session; the app opens local. Stills from `remote-host.toml`.
+- R18: window tests of choosing (in `palette/hosts.rs` if the board puts it in the palette): choose a host, each listed action arrives at the second server and none at the first; an empty host makes no session; the app opens local. Stills from `remote-host.toml`.
 - R19: the same stills, this Mac and another, against the boards.
 - R20: unit tests of `reconnect.rs` for the delays; `palette/reconnect.rs` window test: cut, then restored, layout, screen and scrollback match. Owner: a silenced network noticed within 20 seconds.
 - R21: `palette/reconnect.rs` window test: keys, paste, drop and a split made while cut never reach the server after it returns.

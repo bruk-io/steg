@@ -17,6 +17,8 @@ Plan step 8, the `--timeout` part (R16). Task `10-run-action` built the rest.
 - The invocation is not cancelled and not run again; a late `action.finish` is dropped quietly.
 - Add the flag to doc-2.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages and, if `crates/steg/tests/reference_marks.rs` is there, give each new method parameter an entry in its table (a case that shows its effect, or a pointer to its mark); here that is `--timeout`.
+
 Try it: run an action that sleeps with a one-second timeout.
 
 ## Done when

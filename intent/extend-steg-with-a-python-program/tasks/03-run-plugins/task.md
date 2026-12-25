@@ -25,6 +25,8 @@ Plan step 3, first part: the command, the environment, supervision and states. T
 
 Server tests run real uv with a temporary state folder and cache, `UV_NO_CONFIG=1`, `UV_PYTHON_DOWNLOADS=never` and `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` set to a closed port; the only doubles are a fake uv for slowness and absence.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages. If `crates/sdk/src/environment.rs` is there, add `STEG_PLUGIN_NAME`, `STEG_PLUGIN_TOKEN`, the `PYTHON*` and `UV_*` names and any other capitals-and-underscores literal this task writes to its table, or to its test's list of names that are not variables.
+
 Try it: list a script that loops and one that exits 1, restart the server, run `steg plugin list`, then `steg server stop` and check neither process is left.
 
 ## Done when

@@ -21,6 +21,8 @@ Plan step 10, first part: R21, R26 and R27 for config and shipped keys. Task `14
 
 A visible key is drawn in the cap the row already has; no new drawing.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages and, if `crates/steg/tests/reference_marks.rs` is there, give each new method parameter an entry in its table (a case that shows its effect, or a pointer to its mark) (the `action list` switch).
+
 Try it: bind `cmd-shift-g` in the config; press it with the plugin running, then stopped.
 
 ## Done when

@@ -19,6 +19,8 @@ Plan step 2: R13's `list` only, with name, path and the state `stopped`. Nothing
 - **API and CLI.** `plugin.list` in `crates/sdk/src/description/methods/plugin.rs` (new; register it in `methods/mod.rs`), its record in `record.rs`, the noun in `methods/nouns.rs`, the arm in `crates/server/src/dispatch/plugin.rs` (new; wired in `dispatch/mod.rs`). The CLI command follows the description.
 - Add `plugin list` to `docs/spec/doc-2 - Spec-CLI.md`.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages and, if `crates/steg/tests/reference_marks.rs` is there, give each new method parameter an entry in its table (a case that shows its effect, or a pointer to its mark).
+
 Try it: list a script in the config, restart the server, run `steg plugin list`.
 
 ## Done when

@@ -20,6 +20,8 @@ Plan step 4: R13's `show` and R15's log for output and uncaught tracebacks. A ha
 - **API and CLI.** `plugin.show` beside `plugin.list` (`methods/plugin.rs`, `record.rs`, `dispatch/plugin.rs`) with name, path, state, exit code, last error, recent output and log path. `server show` gains the library's folder (`methods/server.rs`, `dispatch/server.rs`).
 - Add `plugin show` to doc-2.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages and, if `crates/steg/tests/reference_marks.rs` is there, give each new method parameter an entry in its table (a case that shows its effect, or a pointer to its mark). Add any mark the tests ask for on the new reply fields.
+
 Try it: list a script that prints a line and raises, restart the server, run `steg plugin show`.
 
 ## Done when

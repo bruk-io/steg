@@ -22,6 +22,8 @@ Plan step 7: R12, R23 and R13's number of actions. Size 5: several parts across 
 - `plugin.list` gains the number of actions; `plugin show` gains the refused keys, empty for now.
 - doc-2 sections 3 and 8: `action register` and `unregister`. doc-14: `action.changed` as it now applies.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages and, if `crates/steg/tests/reference_marks.rs` is there, give each new method parameter an entry in its table (a case that shows its effect, or a pointer to its mark). `action.register` and `action.unregister` work only from a proven plugin's connection, so their parameter cases run from a plugin that the test server's config lists (only a process the server started holds a token). None of the mark reasons fits "a plugin only": do not mark them; if a case cannot be made this way, stop and tell the owner.
+
 Try it: list a plugin that registers `hello`, reload, run `steg action list`.
 
 ## Done when

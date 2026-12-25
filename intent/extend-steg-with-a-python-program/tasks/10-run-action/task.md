@@ -22,6 +22,8 @@ Plan step 8, without `--timeout` (task `11-action-timeout`): R15's action except
 - **Library.** The `@server.action` handler takes the context and returns a JSON value or None. A raised exception is logged, sent back as the traceback, and the plugin keeps running.
 - doc-2 sections 3 and 8: `action run`'s `--pane` and `action finish`. doc-14: `action.invoked`.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages and, if `crates/steg/tests/reference_marks.rs` is there, give each new method parameter an entry in its table (a case that shows its effect, or a pointer to its mark). `action.finish` works only from a proven plugin's connection, so its parameter cases run from a plugin that the test server's config lists (only a process the server started holds a token). None of the mark reasons fits "a plugin only": do not mark them; if a case cannot be made this way, stop and tell the owner.
+
 Try it: `steg action run git-tools:hello`.
 
 ## Done when

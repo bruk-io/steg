@@ -19,6 +19,8 @@ Plan step 5: R2, R3 and R8's removal by a reload.
 - `plugin.changed` (name and state) goes into `crates/sdk/src/description/methods/event.rs` and `crates/sdk/src/tree_event.rs` and is broadcast from `crates/server/src/runtime/events.rs`.
 - Name `plugin.changed` in `docs/spec/doc-14 - Spec-wire-protocol.md`.
 
+If `read-reference-docs-for-the-cli-and-api` is built on `main` when this is built: run `just generate-reference` and commit the pages (`plugin.changed` is a new event).
+
 Try it: keep `steg event watch --all` open, add and remove entries, run `steg config reload`.
 
 ## Done when
@@ -27,5 +29,6 @@ Try it: keep `steg event watch --all` open, add and remove entries, run `steg co
 - `crates/server/tests/plugins.rs`: a kept plugin keeps its process id, a changed one gets a new one, a config with errors changes none.
 - After editing the config or a plugin's file, or killing a plugin, nothing starts until `config reload`.
 - A removed plugin and its child are gone.
+- With a fake uv that sleeps, `config reload` answers at once.
 - `event watch --all` shows `plugin.changed` when a state changes.
 - `just check` passes.

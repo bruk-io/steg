@@ -2,7 +2,7 @@
 kind: task
 step: 11
 delivers: [R25]
-depends: [07-library-client]
+depends: [14-suggested-keys, 11-action-timeout]
 size: 3
 ---
 # Task: The Python library has a generated reference page

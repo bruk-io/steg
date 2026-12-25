@@ -36,6 +36,12 @@ kind: plan
 - crates/app/src/window/attachment_tests/palette/scroll_keys.rs (new)
 - crates/app/scenarios/palette-actions.toml
 - crates/app/scenarios/palette-actions-listed.toml
+- crates/app/scenarios/palette-help.toml
+- crates/app/scenarios/session-colour.toml
+- crates/app/scenarios/session-colour-dark.toml
+- crates/app/scenarios/session-end.toml
+- crates/app/scenarios/session-wash.toml
+- crates/app/scenarios/session-wash-dark.toml
 - crates/app/scenarios/scroll-keys.toml (new)
 - crates/app/scenarios/jump-by-prompt.toml (new)
 
@@ -98,43 +104,22 @@ wanted first row, keep `show` putting a find match in the middle, and add `put_a
 Top calls it with `oldest_row`.
 
 These keys are not typing: none calls `note_typed` or `send_to_current_pane`. Add the four titles
-to the palette and correct the row counts in the two `palette-actions*.toml` scenarios. Add
+to the palette and correct every row count they change, for `>` and for what is typed after it,
+in `palette-actions.toml`, `palette-actions-listed.toml`, `palette-help.toml`,
+`session-colour.toml`, `session-colour-dark.toml`, `session-end.toml`, `session-wash.toml` and
+`session-wash-dark.toml`.
+`just check` runs no scenario, so run these eight. Add
 `scroll-keys.toml`, which presses `cmd-pageup`, `cmd-home` and `cmd-end`, for the pull request's
 images.
 
-### Step 3: steg's zsh marks where each prompt starts
-- delivers: R3
-
-In `crates/server/src/zsh/zshenv`, one function, `_steg_prompt`, puts `%{` `ESC]133;P BEL` `%}` at
-the start of `PS1` unless it is there already. Never `133;A`, which starts a new line.
-
-- It must run after every hook of the person's that sets `PS1`. At the first prompt,
-  `_steg_precmd` appends it to `precmd_functions`. zsh walks a copy of that array, so the appended
-  hook first runs at the second prompt. For the first one, `_steg_precmd` also does
-  `zmodload zsh/sched && sched +0 _steg_prompt`, which runs after all `precmd` hooks. Both facts
-  were tried on zsh 5.9 with a theme that sets `PS1` in `precmd`, on 2026-12-25. If the module
-  does not load, print the mark from `_steg_precmd` instead.
-- A hook added later runs after it. When `_steg_prompt` finds it is no longer last, it moves
-  itself to the end and schedules itself once more for this prompt.
-- With `prompt_percent` off (tested before `emulate`, which would reset it), take the mark out of
-  `PS1` and print it to `/dev/tty` instead.
-- Keep `$?` as `_steg_precmd`'s first line, and keep it working under `ksharrays` and `nounset`.
-
-`crates/server/tests/zsh_prompt_marks.rs`, on the harness `zsh.rs` uses, compares
-`pane capture --scrollback` with steg's part and with it blocked (`blocked`), for: a two-line
-prompt, a theme that sets `PS1` in `precmd`, a hook added after the first prompt, `prompt_percent`
-off, an empty line, Ctrl-L, `clear`, and `reset-prompt`, then a width change. It also asserts that
-the person's files are unchanged. This is R17's check in a stock zsh. The status tests in
-`zsh.rs` keep passing.
-
-### Step 4: doc-2 lists `pane prompts`
+### Step 3: doc-2 lists `pane prompts`
 - delivers: R16
 
 In `docs/spec/doc-2 - Spec-CLI.md`, add `prompts` to the verb table, `pane prompts` to the table of
 commands, and its row in section 8: `--epoch` and `--offset` together, to go on from an earlier
 answer.
 
-### Step 5: `steg pane prompts <target>` answers where the prompts are
+### Step 4: `steg pane prompts <target>` answers where the prompts are
 - delivers: R4, R14, R15
 
 A person can try this from a terminal. It follows `pane.find` from end to end.
@@ -156,12 +141,57 @@ A person can try this from a terminal. It follows `pane.find` from end to end.
 - Add the time of one part, on a full history with no prompt, to
   `crates/server/tests/kernel_find_time.rs`, at the largest history `main` allows then.
 
+### Step 5: steg's zsh marks where each prompt starts
+- delivers: R3
+
+In `crates/server/src/zsh/zshenv`, one function, `_steg_prompt`, puts `%{` `ESC]133;P BEL` `%}` at
+the start of `PS1` unless it is there already. Never `133;A`, which starts a new line.
+
+- It must run after every hook of the person's that sets `PS1`. At the first prompt,
+  `_steg_precmd` appends it to `precmd_functions`. zsh walks a copy of that array, so the appended
+  hook first runs at the second prompt. For the first one, `_steg_precmd` also does
+  `zmodload zsh/sched && sched +0 _steg_prompt`, which runs after all `precmd` hooks. Both facts
+  were tried on zsh 5.9 with a theme that sets `PS1` in `precmd`, on 2026-12-25. If the module
+  does not load, print the mark from `_steg_precmd` instead.
+- A hook added later runs after it. When `_steg_prompt` finds it is no longer last, it moves
+  itself to the end and schedules itself once more for this prompt.
+- With `prompt_percent` off (tested before `emulate`, which would reset it), take the mark out of
+  `PS1` and print it to `/dev/tty` instead.
+- Keep `$?` as `_steg_precmd`'s first line, and keep it working under `ksharrays` and `nounset`.
+
+`crates/server/tests/zsh_prompt_marks.rs`, on the harness `zsh.rs` uses, compares
+`pane capture --scrollback` with steg's part and with it blocked (`blocked`), for: a two-line
+prompt, a theme that sets `PS1` in `precmd`, a hook added after the first prompt, `prompt_percent`
+off, an empty line, Ctrl-L, `clear`, and `reset-prompt`, then a width change. It also asserts that
+the person's files are unchanged. This is R17's check in a stock zsh.
+
+Those comparisons would pass if no mark were ever written, so each case also asks `pane.prompts`
+(step 4) and reads the named rows with `pane.page`: they are the first row of every prompt drawn,
+the first one included, after the theme's prompt, the later hook, an empty line, Ctrl-L,
+`reset-prompt` and the width change. With `prompt_percent` off, a prompt drawn again is not
+expected (R1). After Ctrl-L and `clear`, the answer names the redrawn prompt and no old copy of
+it (R17).
+
+**`zsh.rs` changes, in the three `..._loads_the_same` tests.** `AT_THE_PROMPT` prints `$PS1`, so
+with steg's part its line starts with the mark, and both the equality with `blocked` and
+`starts_with("mine>  echo hello kept ")` would fail. `loads_the_same` asserts that the `shown`
+line from steg's part starts with the exact bytes `_steg_prompt` adds (`%{`, `ESC]133;P BEL`,
+`%}`), removes that one occurrence, asserts there is no other, and then makes its two assertions
+as they are now. So the mark is there once and is the only difference. `ran` is compared as it
+is. The status tests keep passing unchanged.
+
+This still meets `a-window-to-work-in.R25`, on one reading: the person's configuration loads the
+same (same files, order, `ZDOTDIR` and history file, nothing written), and "the prompt" its check
+compares is the prompt the person sees, which the zero-width mark does not change. The value of
+`$PS1` is no longer byte for byte the person's, and a script of theirs that reads it sees the
+mark.
+
 ### Step 6: Cmd-Up and Cmd-Down jump between prompts
 - delivers: R1, R2, R5, R6, R11, R12, R13
 
 In `actions.rs`, add `ScrollAction::PreviousPrompt` and `NextPrompt` on `up` and `down` under
 `COMMAND`, titled "Pane: Previous prompt" and "Pane: Next prompt". This completes the six in the
-palette.
+palette, so correct the row counts in the eight scenarios step 2 names again.
 
 `crates/app/src/jump.rs` decides the jump without a window. A jump remembers its direction, the
 view's top row when it was asked, how many presses it stands for, the pane, the call's tag and a
@@ -187,13 +217,17 @@ count of the view's moves, which `Scrollback` raises on every `reset`, `scroll_b
 - **Step 1 is the riskiest.** It changes the vendored Zig engine, which steg has not changed
   before. A stale build would look fixed and not be: run step 1's tests in a `target/` built
   before the change. A newer engine must have the patch carried over.
-- **Step 3 runs inside the person's shell.** A `.zshrc` that assigns `precmd_functions` outright
+- **Step 5 changes what `a-window-to-work-in.R25`'s check compares.** `$PS1` holds steg's mark,
+  so `loads_the_same` removes it before comparing (step 5). Merging this plan accepts that as
+  meeting R25. If the owner does not accept it, R25's wording goes to the owner before step 5 is
+  built.
+- **Step 5 runs inside the person's shell.** A `.zshrc` that assigns `precmd_functions` outright
   drops steg's hooks, as it does today. A plugin that rewrites the first row of the prompt later
-  (`reset-prompt` from a `zle -F` handler) could clear the row's mark; step 3's test covers
+  (`reset-prompt` from a `zle -F` handler) could clear the row's mark; step 5's test covers
   `reset-prompt`. A person who exports `PS1` would hand the mark to a child shell. `zsh/sched` is
   loaded into their shell.
 - **A blank row with a mark is kept by reflow** where an unmarked one is trimmed
-  (`PageList.zig`). Step 3's width change is there to show whether R3 sees it.
+  (`PageList.zig`). Step 5's width change is there to show whether R3 sees it.
 - **`bind-your-own-keys`** (plan in pull request 467, not merged) puts every action in
   `crates/sdk/src/action.rs`. If that file is on `main` when steps 2 and 6 are built, they add the
   six there. That plan also says `home`, `end`, `pageup` and `pagedown` show as words; R13 is
@@ -211,7 +245,8 @@ count of the view's moves, which `Scrollback` raises on every `reset`, `scroll_b
   the first prompt included. `scroll_keys.rs`: `cmd-up` puts the answered row at the view's top,
   and twice goes two back.
 - R2: unit tests in `jump.rs` and `scroll_keys.rs`: `cmd-down` to the next one below, and to live.
-- R3: the comparisons in `zsh_prompt_marks.rs`, and `zsh.rs`'s status tests unchanged.
+- R3: the comparisons in `zsh_prompt_marks.rs`, `zsh.rs`'s status tests unchanged, and its
+  `loads_the_same` as step 5 changes it.
 - R4: `pane_prompts.rs`: marks printed by `printf`, in a `sh` pane; continuation and `k=c` rows
   are not answered.
 - R5: `scroll_keys.rs`: no marks, none further, a pruned row and the alternate screen leave the
@@ -232,5 +267,6 @@ count of the view's moves, which `Scrollback` raises on every `reset`, `scroll_b
 - R15: the timing in `kernel_find_time.rs`, and in `scroll_keys.rs` a key typed while a jump's
   answer is awaited reaches the program.
 - R16: the diff of `doc-2`, in a commit before the one that adds the method.
-- R17: step 1's clear test, and Ctrl-L and `clear` in `zsh_prompt_marks.rs`, then a jump to the
-  redrawn prompt and no old copy.
+- R17: step 1's clear test, and Ctrl-L and `clear` in `zsh_prompt_marks.rs`, where
+  `pane.prompts` then names the redrawn prompt and no old copy. `scroll_keys.rs` shows that a
+  jump goes to the row it names.

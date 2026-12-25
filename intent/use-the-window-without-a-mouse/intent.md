@@ -48,8 +48,12 @@ The design pages read for this draft (Details, Tokens, Atoms, Molecules) say to 
 
 ### Q2: What can the pinned GPUI offer VoiceOver?
 
-doc-17 leaves this to be established: "what cannot be done yet is recorded then, not assumed now." Recommendation: establish it on one control first, and record what cannot be done.
+At the pinned commit GPUI has AccessKit support: an element with an id can be given a role, a label and states such as selected, expanded and toggled, and the macOS window installs AccessKit's adapter (`crates/gpui/src/_accessibility.rs`, `elements/div.rs`; `crates/gpui_macos/src/window.rs`). Not checked: what VoiceOver says in steg's window. Recommendation: prove it on one control first and record what cannot be done.
 
 ### Q3: Is VoiceOver reading the terminal's own text included?
 
 R125 speaks of components a person can act on. Recommendation: leave the terminal's text out of this intent and give it its own if it is wanted.
+
+### Q4: How is a split resized from the keyboard?
+
+There is no resize action today. `bind-your-own-keys`, proposed separately, needs one for the resize mode in doc-10 R31. Recommendation: whichever is built first adds the action, listed in the palette, and the other uses it. Here it works with the arrow keys while a split handle has keyboard focus.

@@ -39,7 +39,7 @@ A conformance audit, kept outside this repository, lists clickable links among t
 
 ## Constraints
 
-- A program that has asked for the mouse still receives the clicks it receives today.
+- A program that has asked for the mouse still receives the clicks it receives today, except the gesture that opens a link when it is made on a link (Q2).
 - Selecting and copying text in a pane works as it does today.
 - A link's address is not carried with the screen (R116).
 - Printing a link opens nothing: only a person's own action does.
@@ -53,7 +53,7 @@ The design artifact (decision-10) says nothing about links in a pane: its twelve
 
 ### Q2: Which gesture opens a link?
 
-No requirement says. Recommendation: Command-click, so a plain click keeps its present meaning. The spec also has to settle what Command-click does in a program that has asked for the mouse; the recommendation is that it opens the link.
+No requirement says. Recommendation: Command-click, so a plain click keeps its present meaning. The spec also has to settle what Command-click does in a program that has asked for the mouse; the recommendation is that it opens the link. Today a Command-click reaches such a program as a plain click, so on a link this takes that click away from it.
 
 ### Q3: Which kinds of address may be opened?
 
@@ -66,3 +66,7 @@ R17 says only "clickable links". This draft reads plain addresses into it; no re
 ### Q5: Do file paths count as links?
 
 No requirement says they do. Recommendation: no, leave them for a later intent.
+
+### Q6: Which work adds the fact that a line wrapped?
+
+Nothing on the wire says so today, and `copy-a-wrapped-line-as-one-line`, proposed separately, needs it too. Recommendation: whichever of the two is built first adds it, in a form the other can use.

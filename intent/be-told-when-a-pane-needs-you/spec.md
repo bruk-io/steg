@@ -37,7 +37,7 @@ The title is "Waiting for you" or "Failed". The body is the session's name as th
 
 ### R8: Notifications are raised with every window closed, and once however many windows are open
 
-The app stays in the Dock with no window, and counts as running.
+The app stays in the Dock with no window, and counts as running. The one exception: with no window open and no session on the server, the app closes the connection it hears through, so that an empty on-demand server still stops (doc-8 R99). A session made after that raises nothing until a window reaches a server again, and R9 then applies.
 
 ### R9: Nothing is saved up for when steg was not listening
 
@@ -57,7 +57,7 @@ R83's rules end a status, and nothing new does.
 
 ### R13: A person can turn the waiting and the failed notifications off, each on its own
 
-Two settings, `notify-waiting` and `notify-failed`, each on by default. The palette changes them as "Settings: Notify when waiting" and "Settings: Notify when failed", showing "on" or "off", and `steg setting list`, `show`, `set` and `unset` read and change them. A change applies at once. Turning one off drops anything of that kind held back under R4.
+Two settings, `notify-waiting` and `notify-failed`, each a choice of `on` and `off` with the default `on`, the form `the-cursor-animates-by-default` sets for `cursor-animation`. The palette lists them as "Settings: Notify when waiting…" and "Settings: Notify when failed…", each showing its value and opening the two-choice step the other settings have, and `steg setting list`, `show`, `set` and `unset` read and change them. A change applies at once. Turning one off drops anything of that kind held back under R4.
 
 ### R14: Where macOS gives no permission to notify, steg works as before
 
@@ -74,17 +74,17 @@ doc-11's R51 is labelled M2, and doc-1's release table lists it under M2 and no 
 **The app decides** (doc-15 R90), with no new event, request or wire change.
 
 - A new module, `crates/app/src/notify.rs` (new), holds the rules of R1 to R7 as a function of the events, the statuses last known, whether steg is active, the settings and a clock the tests own.
-- It is fed by one connection for the whole app, not by any window, which meets R8. It watches every session, never attaches to a pane or declares a size, and never starts a server. Statuses in the watch's first snapshot are recorded and raise nothing (R9). It connects again when a window next reaches a server.
+- It is fed by one connection for the whole app, not by any window, which meets R8. It watches every session, never attaches to a pane or declares a size, and never starts a server. Statuses in the watch's first snapshot are recorded and raise nothing (R9). It connects again when a window next reaches a server. With no window open, the app closes it once the server has no session, whether the last window closes on an empty server or the last session ends later, and removes its notifications as it does, their panes being gone.
 - That connection says it is a `cli` client. An `app` client is a window (doc-15 R87), and a command that looks for one must not find this.
 - The session's and pane's names are asked of the server when the notification is raised, so a rename is not missed.
 - The notification's tag carries a mark of this run and connection, the pane and the kind, which gives R4's replacement and R11.
 - A click is handled in the app (`crates/app/src/application.rs`, `window.rs`) by the path the palette uses to go to a pane (`go_to`): the same `pane.focus` call, and keys typed around the change go to that pane or nowhere. The palette and the find field close. This meets doc-15 R88, the click being the person's own act. With more than one window it follows `open-more-than-one-window`.
 
-**The settings** are two boolean entries in the registry in `crates/sdk/src/setting.rs`, kept by the server like `appearance` (decision-9), with rows in `crates/app/src/palette.rs`.
+**The settings** are two entries in the registry, each a choice of `on` and `off`, in `crates/sdk/src/setting.rs`, kept by the server like `appearance` (decision-9), with rows in `crates/app/src/palette.rs`.
 
 **The design artifact** (decision-10) was read. `project/Tokens.dc.html`, "Status", says "Outside the window, only blocked and error notify, only while steg is in the background, and not more than once per pane per state", and that waiting and failed each "notifies in the background". `project/States.dc.html`, "Settings", says settings are actions in the palette. It draws no row for these two, and no page read gives a notification's wording: the Tokens, Status, States, App, Organisms, Molecules, Storyboards and Details pages were searched. The titles, the body and the two row names are this spec's. macOS draws the notification, and no visual value is added.
 
-**What this changes in what is in force.** No requirement of an earlier intent ends. R51 (doc-11) is kept as written and met. R3 and R4 are how "not more than once per pane per state" is read. R10 goes beyond it. R15 changes R51's release, in doc-11 and doc-1. decision-7 needs no change: its point 6 names no release and says what R1, R2, R5 and R6 say. No decision record changes.
+**What this changes in what is in force.** No requirement of an earlier intent ends. doc-8 R99 stands: a connection counts as a client there, so the app holds none with no window and no session (R8). R51 (doc-11) is kept as written and met. R3 and R4 are how "not more than once per pane per state" is read. R10 goes beyond it. R15 changes R51's release, in doc-11 and doc-1. decision-7 needs no change: its point 6 names no release and says what R1, R2, R5 and R6 say. No decision record changes.
 
 **Order.** Waiting cannot be built before `see-what-a-program-is-doing`, and the whole intent is built with it in M2.
 
@@ -176,3 +176,8 @@ doc-1 asks that every action in the app has an API equivalent. This spec reads r
 - owner: Bruk Habtu
 
 Waiting comes with `see-what-a-program-is-doing`, the choice among windows with `open-more-than-one-window`, and the rule that an `app` client is a window is used by `bring-work-in-front-of-the-person`. If any lands differently, R1, R10 or the watching connection's kind must be read against it. Until there is a second window, R10 means the one window.
+
+### C7: A session made while the app has no window and the server had none goes unheard
+- owner: Bruk Habtu
+
+R8 closes the connection then, to leave R99 as it is, so a script or agent that starts a session afterwards raises no notification until a window is opened. The alternative is to keep the connection and narrow R99, so that an on-demand server with no sessions stays up for as long as the app is in the Dock. Proposed, and required meanwhile: close it.

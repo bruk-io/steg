@@ -23,7 +23,7 @@ kind: plan
 
 ## Order of work
 
-**What lands first.** The whole plan is M2 work (spec, Q1 and Design "Order"): nothing here starts while M1 is being built. Steps 1 to 4 need no code from `see-what-a-program-is-doing`. Step 5 needs its waiting status on `main`, in `steg_sdk::Status`, in `pane.status_changed` and in the pane records of `event.watch`'s first reply. No decision record changes.
+**What lands first.** The whole plan is M2 work (spec, Q1 and Design "Order"): nothing here starts while M1 is being built. Steps 1 to 4 need no code from `see-what-a-program-is-doing`. Step 5 needs what a pane shows on `main` (that plan's step 4, pull request 483): the field `shown`, on `pane.status_changed` and on the pane records of `event.watch`'s first reply. Waiting is `shown.state`. `Status` keeps its three values, and `status` is null while a pane waits and for a failure a program reports. No decision record changes.
 
 **What is shared, and who owns it.**
 - Waiting, the bell and what a pane shows belong to `see-what-a-program-is-doing`; `pane.bell` to `hear-that-a-program-rang`. This reads them and adds no event, method or wire field.
@@ -32,9 +32,9 @@ kind: plan
 - `keep-settings-in-a-python-config` reads the registry, so the two new entries need nothing from it.
 
 ### Step 1: A failed command raises a notification
-- delivers: R2, R3, R5, R6, R7, R9, R12, R14
+- delivers: R2, R3, R5, R6, R7, R8, R9, R12, R14
 
-`crates/app/src/notify.rs` (new) holds the decisions, with no socket, window or clock of its own: it takes the watch's first snapshot, then each `TreeEvent`, and whether steg is active, and returns what to ask the server, post or remove. It records the pane, tab and session tree from the snapshot and from `session.created`, `session.closed`, `tab.created`, `tab.closed`, `pane.created`, `pane.closed` and `tab.layout_changed` (whose leaves say where a moved pane is). A pane fails when its state changes to failed: from `pane.status_changed`, or from `pane.exited` with a non-zero code, which the server sends with no status event (`crates/app/src/caption.rs`). The same state again raises nothing. The snapshot only records. Every `match` on `TreeEvent` and `Status` names each variant, so a new one does not compile until it is decided.
+`crates/app/src/notify.rs` (new) holds the decisions, with no socket, window or clock of its own: it takes the watch's first snapshot, then each `TreeEvent`, and whether steg is active, and returns what to ask the server, post or remove. It records the pane, tab and session tree from the snapshot and from `session.created`, `session.closed`, `tab.created`, `tab.closed`, `pane.created`, `pane.closed` and `tab.layout_changed` (whose leaves say where a moved pane is). A pane's state is `shown.state` where the record or event has `shown`, and `status` where it has none (an older server, or before that field is built). A pane fails when its state changes to failed, a failure without an exit code included: from `pane.status_changed`, or from `pane.exited` with a non-zero code, which the server sends with no status event (`crates/app/src/caption.rs`). The same state again raises nothing. The snapshot only records. Every `match` on `TreeEvent`, on `Status` and, once it exists, on the state of `Shown` names each variant, so a new one does not compile until it is decided.
 
 `crates/app/src/notifier.rs` (new) is the shell, one GPUI global for the app. Its thread connects with `autostart: false`, says hello as `ClientKind::Cli`, calls `event.watch` with `all` and then hands the socket to `Client` and `Writer` (`crates/app/src/client.rs`), as `apply_startup_result` does. It never attaches, declares a size or starts a server. Make the handshake helpers of `startup.rs` (`call`, `block_until`, `resolve_binary`) `pub(crate)` rather than copy them.
 
@@ -42,14 +42,16 @@ To raise: call `session.show` and `pane.show` (target `{session}:{tab}.{pane}`),
 
 Whether steg is active is `NSApplication::isActive` (`objc2-app-kit`, already a dependency), behind a function the tests replace; `cx.active_window()` is not used, as it is empty with no window. `application.rs` makes the global in `run`, and `AppWindow::apply_startup_result` (`window.rs`) tells it, if there is one, that a server has been reached; it then connects unless it is connected. `capture_scenario` and the window tests set no global, so they are unchanged.
 
+`notifier.rs` also observes `cx.on_window_closed`. With no window open and no session known, at that moment or when the last `session.closed` arrives later, it removes its notifications and closes the connection (concern 7: this is the behaviour required meanwhile), so that an empty on-demand server still stops (doc-8 R99): the server is not idle while any client is connected (`crates/server/src/idle.rs`). It connects again only when a window reaches a server.
+
 A person can try it: `just build-app`, open `~/Applications/steg.app`, run `sleep 5; false`, go to another app. **This step is also the trial that concern 3 asks for.** Try it on a real Mac where steg has never asked to notify, and write on the pull request whether macOS asked, whether permission could be given to the unsigned bundle, and whether the first notification arrived. If it needs signing, or asking while steg is in front, or the first is lost, stop: that goes to the owner before Step 2.
 
-### Step 2: Windows closed, a busy pane, and a lost server
-- delivers: R4, R8, R11
+### Step 2: A busy pane and a lost server
+- delivers: R4, R11
 
 In `notify.rs`: the time comes in as a parameter. A second entry into the same state by the same pane within 30 seconds of the last post is held, and the answer carries when to look again. At that time it is raised only if the pane is still in that state and steg is in the background. Becoming active drops everything held, so leaving again raises nothing (R5). In `notifier.rs`: one timer on `cx.background_executor()`; `NSApplicationDidBecomeActiveNotification` is heard the way `accessibility.rs` hears Reduce Motion.
 
-`notifier.rs` observes `cx.on_window_closed`. With no window open and no session known, at that moment or when the last `session.closed` arrives later, it removes its notifications and closes the connection (concern 7: this is the behaviour required meanwhile). It connects again only when a window reaches a server. On `ClientEvent::Disconnected` it removes its notifications, forgets everything and takes a new mark. `cx.on_app_quit` removes them too.
+On `ClientEvent::Disconnected` it removes its notifications, forgets everything and takes a new mark. `cx.on_app_quit` removes them too.
 
 A person can try it: close the window, have `steg pane run` fail something from another terminal, then repeat within 30 seconds.
 
@@ -70,7 +72,7 @@ A person can try it: turn failed off in the palette, or `steg setting set notify
 ### Step 5: A pane that starts waiting raises a notification
 - delivers: R1
 
-Needs `see-what-a-program-is-doing`'s waiting status (see above). `notify.rs` adds waiting as the second kind, under its own setting and its own 30 seconds, with the title "Waiting for you"; finished, running and bell map to neither kind, and `pane.bell` raises nothing (R6). A waiting report that is replaced by another raises nothing (R3). No report's `title`, `msg` or `app` is asked for.
+Needs `see-what-a-program-is-doing`'s waiting status (see above). `notify.rs` reads `shown.state` (see Step 1) and adds waiting as the second kind, under its own setting and its own 30 seconds, with the title "Waiting for you"; finished, running and bell map to neither kind, and `pane.bell` raises nothing (R6). A waiting report that is replaced by another raises nothing (R3). A failure a program reports, with `status` null and `shown.state` failed, raises the failed kind of Step 1 (R2). No report's `title`, `msg` or `app` is asked for.
 
 A person can try it: in a pane, run something that sends a waiting report after a pause, in the form that intent's tests use, and go away; or, once Claude Code reports to steg, wait for it to ask for permission.
 
@@ -95,12 +97,12 @@ In `docs/spec/doc-11 - Spec-program-status.md` R51's label becomes M2, its words
 
 Run with `just test`, then `just check`. "Core test" is a test in `crates/app/src/notify.rs` over made-up events and times; "shell test" is one in `crates/app/src/notifier.rs` over a socket pair and GPUI's test platform (`set_app_identity`, `shown_system_notifications`, `dismissed_system_notifications`, `simulate_system_notification_response`). "By a person" is on the `just build-app` bundle, written on the pull request.
 
-- R1: core test, running to waiting and none to waiting each give one post, for a pane in a session no window shows; by a person, Step 5.
-- R2: core test, a status of failed and a `pane.exited` with code 1 each give one post, code 0 none; shell test for the post; by a person, `sleep 5; false` and `steg pane run -- false`.
+- R1: core test, `shown.state` going from running to waiting and from none to waiting each gives one post, for a pane in a session no window shows; by a person, Step 5.
+- R2: core test, a status of failed with no `shown`, a `shown.state` of failed with `status` null and no exit code, and a `pane.exited` with code 1 each give one post, code 0 none; shell test for the post; by a person, `sleep 5; false` and `steg pane run -- false`.
 - R3: core test, the same state twice gives one post; finished or running and then failed or waiting again (31 seconds later) gives a second.
 - R4: core tests with the time passed in: held inside 30 seconds, raised at 30 if still in the state, not if it left or steg was active meanwhile; the two kinds do not hold each other back; shell test, the second post has the first's tag.
 - R5: core test, nothing while active, nothing on becoming inactive, nothing held survives becoming active; a shell test where steg becomes active between the name request and its reply posts nothing.
-- R6: core test over every `Status` variant and `pane.bell`, `pane.closed` and `pane.exited` with 0: no post; a shell test that `actions` is empty; by a person, no sound and no Dock badge.
+- R6: core test over every `Status` variant, every state of `Shown` once it exists, and `pane.bell`, `pane.closed` and `pane.exited` with 0: no post; a shell test that `actions` is empty; by a person, no sound and no Dock badge.
 - R7: shell test, the posted title and body are exactly "Failed" or "Waiting for you" and `name, pane`, for a pane whose title, directory and command are distinct words, none of which appear; a newline in a name is flattened.
 - R8: shell tests: with no window and a session, a failure posts once; with two windows, once; with no window and no session, the connection is closed, and a later window's arrival opens it again. By a person, a Dock-only app notifies, and an on-demand server left empty stops.
 - R9: core test, a snapshot holding failed and waiting panes posts nothing, again after a reconnect; shell test, no server means no connection and no server started.

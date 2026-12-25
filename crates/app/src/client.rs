@@ -1616,18 +1616,27 @@ mod tests {
 
     /// Stopped at about the moment the reader begins to read, which is when macOS can lose the
     /// wake-up ([`wait_and_read`]). Before the reader waited in `poll`, a few in a hundred of
-    /// these never ended.
+    /// these never ended. The bound is on each one, not on all of them: a busy machine takes
+    /// longer over 2000 threads, and one that never ends is what this is about.
     #[test]
     fn stop_ends_a_reader_that_is_only_just_beginning_to_read() {
-        bounded(|| {
-            for turn in 0..2000 {
+        const TURNS: usize = 2000;
+        let (stopped, each_stopped) = mpsc::channel();
+        thread::spawn(move || {
+            for turn in 0..TURNS {
                 let (_server_side, mut client, _receiver) = start_client();
                 for _ in 0..turn % 200 * 20 {
                     std::hint::spin_loop();
                 }
                 client.stop();
+                let _ = stopped.send(());
             }
         });
+        for turn in 0..TURNS {
+            each_stopped
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("reader {turn} did not end when it was stopped"));
+        }
     }
 
     // --- Writer (TASK-1.121 plan §6: "a real socket, no server, no window") -------------

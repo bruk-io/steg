@@ -17,7 +17,7 @@ It is made in a named tab, the current tab by default, with a working directory,
 
 ### R3: A floating pane has a place and a size that the server holds as shares of the tab
 
-Left, top, width and height, each as a share of the tab, never a count of cells or pixels (R95). The whole pane is always inside the tab: a value that would put part of it outside is brought to the nearest value that does not. A pane floated with no place or size given takes the default the Design artifact gives.
+Left, top, width and height, each a share of the tab in thousandths (permille, 0 to 1000), as a split's ratio is, never a count of cells or pixels (R95). The whole pane is always inside the tab: a value that would put part of it outside is brought to the nearest value that does not. A pane floated with no place or size given takes the default the Design artifact gives.
 
 ### R4: A floating pane can be moved and resized
 
@@ -61,7 +61,7 @@ The refusal without `--force`, and the window's question before it closes someth
 
 ### R14: Filling covers only split panes and hides the floating ones
 
-Only a split pane can fill its tab: asking it of a floating pane is refused. While a pane fills the tab no floating pane is drawn, and each keeps its place, size and state. Focusing a floating pane, or making a new one that takes focus, ends the fill. Floating the pane that fills the tab ends the fill.
+Only a split pane can fill its tab: asking it of a floating pane is refused. While a pane fills the tab no floating pane is drawn, and each keeps its place, size and state. What ends a fill is as `fill-the-tab-with-one-pane.R10` to `R17` (pull request #431) have it; so focusing a floating pane, or making a new one that takes focus, ends it. Floating the pane that fills the tab ends it too.
 
 ### R15: A tab's panes are ordered split panes first, then floating panes from back to front
 
@@ -79,11 +79,11 @@ From a split pane, the move looks only at split panes, as now, with wrapping. Fr
 
 A `pane move` of a floating pane lands as a move of a split pane does. A moved tab keeps each floating pane's place, size, order and state.
 
-### R19: The window draws every split pane, and every shown floating pane above them
+### R19: The window draws the split panes, or only the filled one, and every shown floating pane above them
 
-- replaces: a-window-to-work-in.R2
+This replaces `fill-the-tab-with-one-pane.R4` (pull request #431), which itself replaces `a-window-to-work-in.R2`. The `- replaces:` line is added to this requirement once that spec is on `main`, and before this one is merged: until then `asdlc document check` refuses the reference.
 
-Split panes are drawn from the server's live layout, each in its own rectangle. Floating panes are drawn from the places and sizes the server holds, in its order. A minimised pane is not drawn. A pane hidden by a fill is as `fill-the-tab-with-one-pane` will say.
+With no pane filling the tab, each split pane of the current tab is drawn in its own rectangle from the server's live layout, and every shown floating pane is drawn above them, from the places and sizes the server holds, in its order. A minimised pane is not drawn. While a pane fills the tab, that pane alone is drawn, with its caption, in the rectangle a tab with only one pane would give it; no floating pane is drawn, and no border between panes can be seen, grabbed or dragged.
 
 ### R20: A visible gap, never a drawn line, separates each split pane from its neighbours and from the window's edge
 
@@ -113,7 +113,7 @@ The owner has confirmed none of the choices below. Where a choice follows one of
 
 **Model.** `Layout` in `crates/sdk/src/layout.rs` does not change. A tab holds, beside the tree, a list of floating panes from back to front, each with a pane id, left, top, width, height and whether it is minimised. `crates/kernel/src/tab.rs` today keeps `panes` equal to the tree's leaves in order (`panes_match_layout`). That becomes leaves first, then the floating list, so status, closing checks and target positions, which all read `Tab::panes`, include floating panes. The tab also remembers its most recently current split pane (R7, R10). `lost_by` and the size a pane is told take a floating pane's size from its share of the tab's size. The target rules are in `crates/kernel/src/target.rs`, and the cascade in R12 is in `crates/kernel/src/tree.rs`, beside `close_pane` and `move_pane_to_tab`.
 
-**API.** Shares are whole percentages of the tab, 0 to 100, so the flags, the records and the events use one unit and `ValueKind::Integer` carries them.
+**API.** Shares are whole thousandths of the tab (permille), 0 to 1000, the unit of `Layout`'s ratio (`crates/sdk/src/layout.rs`), so the flags, the records and the events use one unit and `ValueKind::Integer` carries them.
 
 - `pane new [tab]` (new method, the verb `new`): makes a floating pane. Flags `--left`, `--top`, `--width`, `--height`, `--cwd`, `--label`, `--focus` and `--no-focus`, and a program after `--`. It prints the pane's identifier.
 - `pane set`: switches `--floating` and `--no-floating`, `--minimised` and `--no-minimised`; flags `--left`, `--top`, `--width`, `--height`; and with `--no-floating`, `--beside <pane>` and `--direction`. One call applies all of it or none. `pane unset --floating` and `--minimised` turn each off, as `--zoomed` does.
@@ -128,6 +128,8 @@ The declarations are in `crates/sdk/src/description/methods/pane.rs`, `tab.rs` a
 **Window.** `crates/app/src/window.rs` attaches floating panes that are shown as it does leaves, and draws them after the tree. It already sends keys only to a pane it has attached; R22 adds the covered case there. An app built before this attaches only leaves, so by its code (read, not run) it draws no floating pane and types into none. `crates/app/src/layout.rs` computes the rectangles. The new parts are in `crates/ui`, shaped by R23.
 
 **Order of work.** The kernel, API, CLI and events do not wait for the Design artifact, except for the default place and size (R3). The window does. M3 is where R11 sits (doc-1, section 6).
+
+**What this changes in earlier intents' specs.** R19 ends `fill-the-tab-with-one-pane.R4` (its `replaces` line waits for that spec to be on `main`), and R20 ends `a-window-to-work-in.R3`.
 
 **What this changes in the product's spec documents.** Each is amended openly, with its number kept, when this is built.
 

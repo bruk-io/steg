@@ -23,6 +23,9 @@ pub struct Client {
     label: Option<String>,
     viewing: Vec<PaneId>,
     declared: Vec<(TabId, Size)>,
+    /// How many columns and rows each pane of a tab loses to what this client draws round its
+    /// terminal, as last seen when it declared that tab's size.
+    lost: Vec<(TabId, Size)>,
     /// `a-window-to-work-in` task 28's own addition: this client's own
     /// declared size for one pane, independent of its siblings - the exact
     /// mirror of `declared` above, but keyed by `PaneId` instead of `TabId`.
@@ -39,6 +42,7 @@ impl Client {
             label,
             viewing: Vec::new(),
             declared: Vec::new(),
+            lost: Vec::new(),
             declared_panes: Vec::new(),
             activity: Vec::new(),
         }
@@ -114,6 +118,21 @@ impl Client {
         }
     }
 
+    /// What each pane of `tab` loses to what this client draws round it: nothing, until seen.
+    #[must_use]
+    pub(crate) fn lost_in(&self, tab: TabId) -> Size {
+        self.lost
+            .iter()
+            .find(|(lost_tab, _)| *lost_tab == tab)
+            .map_or(Size::new(0, 0), |(_, lost)| *lost)
+    }
+
+    /// Records what each pane of `tab` loses, replacing what was seen before.
+    pub(crate) fn note_lost(&mut self, tab: TabId, lost: Size) {
+        self.lost.retain(|(lost_tab, _)| *lost_tab != tab);
+        self.lost.push((tab, lost));
+    }
+
     /// This client's last activity tick in `session`, if it has one.
     #[must_use]
     pub(crate) fn activity_in(&self, session: SessionId) -> Option<u64> {
@@ -144,6 +163,7 @@ impl Client {
     pub(crate) fn forget_tab(&mut self, tab: TabId) {
         self.declared
             .retain(|(declared_tab, _)| *declared_tab != tab);
+        self.lost.retain(|(lost_tab, _)| *lost_tab != tab);
     }
 
     /// The size this client last declared for `pane`, if any - the exact

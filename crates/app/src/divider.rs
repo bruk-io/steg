@@ -33,6 +33,18 @@ pub(crate) fn smallest_pane(grid: Size<Pixels>) -> Size<Pixels> {
     grid.map(|side| side.ceil()).max(&SMALLEST_PANE)
 }
 
+/// Whether a pane drawn `pane` large can be split on `direction`'s side: "A split that would
+/// make either half smaller is refused" (`Organisms.dc.html`, "Pane layout", "at the smallest"),
+/// where a drag stops too. The halves share what the gap between them leaves.
+pub(crate) fn split_fits(pane: Size<Pixels>, direction: Direction, smallest: Size<Pixels>) -> bool {
+    let half = |side: Pixels| (side - PANE_GAP.resting) / 2.0;
+    let half = match direction.orientation() {
+        Orientation::Horizontal => size(half(pane.width), pane.height),
+        Orientation::Vertical => size(pane.width, half(pane.height)),
+    };
+    half.width >= smallest.width && half.height >= smallest.height
+}
+
 /// A split, named by the panes on each side of its gap: the last one before it and the first
 /// one after. A pane made or closed beside the gap makes it another divider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,9 +380,9 @@ fn cursor(divider: Divider) -> CursorStyle {
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, point, px, size};
-    use steg_sdk::{Layout, Orientation, PaneId, Ratio};
+    use steg_sdk::{Direction, Layout, Orientation, PaneId, Ratio};
 
-    use super::{Limits, place_at, ratio_from_drag};
+    use super::{Limits, SMALLEST_PANE, place_at, ratio_from_drag, split_fits};
     use crate::layout::{dividers, pane_rectangles};
 
     fn split(orientation: Orientation, permille: u16, first: Layout, second: Layout) -> Layout {
@@ -384,6 +396,20 @@ mod tests {
 
     fn pane(id: u64) -> Layout {
         Layout::Pane(PaneId::from_raw(id))
+    }
+
+    #[test]
+    fn a_split_fits_while_both_halves_are_at_least_the_smallest_pane() {
+        let fits = |width, height, direction| {
+            split_fits(size(px(width), px(height)), direction, SMALLEST_PANE)
+        };
+        // Two of 200px and the gap, and two of 110px and the gap.
+        assert!(fits(406.0, 110.0, Direction::Right));
+        assert!(!fits(405.0, 110.0, Direction::Right));
+        assert!(!fits(406.0, 109.0, Direction::Right));
+        assert!(fits(200.0, 226.0, Direction::Down));
+        assert!(!fits(200.0, 225.0, Direction::Down));
+        assert!(!fits(199.0, 226.0, Direction::Down));
     }
 
     #[test]

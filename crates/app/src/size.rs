@@ -10,8 +10,6 @@
 //! written twice that could drift apart (`padding-the-design-draws.R1`/`.R2`). It is built
 //! directly from [`inset`], kept here beside it for that reason.
 
-use steg_sdk::{Direction, Layout, Orientation, PaneId, Size};
-
 /// A terminal's size in whole cells. Never zero in either dimension - `grid_size`'s own
 /// floor is what guarantees that, upstream of the server's own refusal of a zero size
 /// (TASK-1.114's plan, "For the engineer" point 6).
@@ -81,30 +79,6 @@ pub(crate) fn padded_bounds(
             gpui::px(inset(f32::from(bounds.size.height), f32::from(vertical))),
         ),
     )
-}
-
-/// Whether the server has room to split `pane`, on `direction`'s side, in a tab declared to be
-/// `tab` large: it refuses when either half would be under the smallest pane. A tab not
-/// declared yet has room, as it does there.
-pub(crate) fn split_fits(
-    layout: &Layout,
-    tab: GridSize,
-    pane: PaneId,
-    direction: Direction,
-) -> bool {
-    if tab.columns == 0 || tab.rows == 0 {
-        return true;
-    }
-    let sizes = layout.leaf_sizes(Size::new(tab.columns, tab.rows));
-    let Some((_, size)) = sizes.into_iter().find(|(leaf, _)| *leaf == pane) else {
-        return true;
-    };
-    // The smaller half: an odd cell goes to the other.
-    let (columns, rows) = match direction.orientation() {
-        Orientation::Horizontal => (size.columns() / 2, size.rows()),
-        Orientation::Vertical => (size.columns(), size.rows() / 2),
-    };
-    columns >= MIN_COLUMNS && rows >= MIN_ROWS
 }
 
 /// One step of the resize coalescer: given the size last actually declared and a freshly
@@ -191,28 +165,7 @@ pub(crate) fn coalesce(
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::Ratio;
-
     use super::*;
-
-    #[test]
-    fn a_split_fits_while_both_halves_are_at_least_the_smallest_pane() {
-        let (left, right) = (PaneId::from_raw(1), PaneId::from_raw(2));
-        let layout = Layout::Split {
-            orientation: Orientation::Horizontal,
-            ratio: Ratio::new(500).expect("a half"),
-            first: Box::new(Layout::Pane(left)),
-            second: Box::new(Layout::Pane(right)),
-        };
-        let fits = |tab, direction| split_fits(&layout, tab, right, direction);
-        assert!(fits(size(80, 8), Direction::Right));
-        assert!(fits(size(80, 8), Direction::Down));
-        assert!(!fits(size(78, 8), Direction::Right));
-        assert!(!fits(size(80, 7), Direction::Down));
-        // Too short already, whichever way it is split.
-        assert!(!fits(size(80, 3), Direction::Right));
-        assert!(fits(size(0, 0), Direction::Right), "not declared yet");
-    }
 
     fn size(columns: u16, rows: u16) -> GridSize {
         GridSize { columns, rows }

@@ -1,0 +1,51 @@
+# A split that would leave a half narrower than the smallest pane, 200px, though each would
+# have more than the 20 columns the server asks for. The border is dragged until pane 1 is under
+# 406px wide, its split right button goes muted, and the key does not split it.
+program = ["sh", "-c", "printf LEFT; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf RIGHT; exec sleep 1000"]
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+mouse = "move"
+x = 455.0
+y = 300.0
+expect_tab = { panes = 2, current = 1, share = 500 }
+
+[[step]]
+mouse = "down"
+x = 455.0
+y = 300.0
+expect_tab = { panes = 2, current = 1, share = 500 }
+
+[[step]]
+mouse = "move"
+x = 375.0
+y = 300.0
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+mouse = "up"
+x = 375.0
+y = 300.0
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+key = "cmd-d"
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+mouse = "move"
+x = 700.0
+y = 20.0
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+wait_ms = 300

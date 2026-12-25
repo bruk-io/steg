@@ -471,6 +471,7 @@ fn a_pane_of_a_tab_about_to_be_left_is_asked_for_and_typing_waits_for_it() {
 #[test]
 fn the_current_pane_is_asked_for_while_a_split_is_on_its_way() {
     let (mut phase, mut server) = window();
+    enlarge(&mut phase);
     phase.act(PaneAction::Split(Direction::Right), false);
     phase.open_palette();
     read_palette(&mut phase, &mut server);

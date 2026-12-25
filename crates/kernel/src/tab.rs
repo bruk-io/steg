@@ -1,6 +1,8 @@
 //! A tab: an ordered page within a session, and its layout tree (R95).
 
-use steg_sdk::{Direction, Layout, Orientation, PaneId, PaneKind, Ratio, Size, Status, TabId};
+use steg_sdk::{
+    Direction, Layout, Orientation, PaneId, PaneKind, ProgramStatus, Ratio, Size, Status, TabId,
+};
 
 use crate::error::Error;
 use crate::label;
@@ -60,6 +62,8 @@ pub struct Tab {
     current: PaneId,
     fill: Option<PaneId>,
     size: Option<Size>,
+    /// What each pane's terminal loses of its share of `size`, to a caption, padding and gaps.
+    lost: Size,
 }
 
 impl Tab {
@@ -75,6 +79,7 @@ impl Tab {
             current: first_pane,
             fill: None,
             size: None,
+            lost: Size::new(0, 0),
         }
     }
 
@@ -205,6 +210,50 @@ impl Tab {
         self.size = Some(size);
     }
 
+    /// Stores how many columns and rows each pane's terminal has fewer than its share of
+    /// [`Tab::size`], as the client whose size that is draws them. R100 judges the terminal.
+    pub(crate) fn set_lost(&mut self, lost: Size) {
+        self.lost = lost;
+    }
+
+    /// How many fewer columns and rows the terminals in `declared` have than their shares of a
+    /// tab `total` large. Shares and terminals are whole cells, so one pane can seem to lose a
+    /// cell more than another: the least is taken. `None` along an axis where nothing says.
+    ///
+    /// A pane whose program has ended is told no new size, so it says nothing, and neither does
+    /// one larger than its share, which was last told its size in another layout.
+    pub(crate) fn lost_by(
+        &self,
+        total: Size,
+        declared: impl Fn(PaneId) -> Option<Size>,
+    ) -> (Option<u16>, Option<u16>) {
+        let seen: Vec<(Size, Size)> = self
+            .layout
+            .leaf_sizes(total)
+            .into_iter()
+            .filter(|(id, _)| {
+                self.pane(*id).is_some_and(|pane| {
+                    !matches!(pane.program_status(), Some(ProgramStatus::Ended { .. }))
+                })
+            })
+            .filter_map(|(id, share)| Some((share, declared(id)?)))
+            .collect();
+        let least = |along: fn(Size) -> u16| {
+            seen.iter()
+                .filter_map(|(share, terminal)| along(*share).checked_sub(along(*terminal)))
+                .min()
+        };
+        (least(Size::columns), least(Size::rows))
+    }
+
+    /// The smallest share of the tab that leaves a terminal at R100's floor.
+    fn least_share(&self) -> Size {
+        Size::new(
+            MIN_COLUMNS.saturating_add(self.lost.columns()),
+            MIN_ROWS.saturating_add(self.lost.rows()),
+        )
+    }
+
     /// Splits `target`'s leaf, putting the already-minted `new_id` on
     /// `direction`'s side of it and making `new_id` this tab's current
     /// pane (AC #1). Refused outright — no mutation — if `self.size` is
@@ -284,9 +333,9 @@ impl Tab {
     }
 
     /// Changes the ratio of the split bordering `pane` on `direction`'s
-    /// side, clamping to the nearest ratio that keeps every leaf in that
-    /// split's subtree at or above R100's floor (if `self.size` is
-    /// known) rather than refusing (R100: "a resize stops at that
+    /// side, clamping to the nearest ratio that takes no terminal in that
+    /// split's subtree under R100's floor (if `self.size` is
+    /// known; see [`clamp_ratio_to_floor`]) rather than refusing (R100: "a resize stops at that
     /// floor" — clamped, always succeeds, as against a split's outright
     /// refusal). Returns the ratio actually applied. Allowed
     /// unconditionally, at the requested ratio, if `self.size` is
@@ -307,14 +356,15 @@ impl Tab {
         };
         let Layout::Split {
             orientation,
+            ratio: held,
             first,
             second,
-            ..
         } = found
         else {
             unreachable!("bordering_split only ever returns a Split variant")
         };
         let orientation = *orientation;
+        let held = *held;
         let first = (**first).clone();
         let second = (**second).clone();
 
@@ -323,7 +373,13 @@ impl Tab {
                 .layout
                 .inherited_size(pane, direction, total)
                 .expect("bordering_split just found this split, so inherited_size must too");
-            clamp_ratio_to_floor(orientation, ratio, inherited, &first, &second)
+            clamp_ratio_to_floor(
+                orientation,
+                (held, ratio),
+                inherited,
+                self.least_share(),
+                (&first, &second),
+            )
         } else {
             ratio
         };
@@ -450,7 +506,11 @@ impl Tab {
             return false; // `target` isn't in this tab; the caller's own check catches that.
         };
         let hypothetical = hypothetical_split(direction, target, new_id);
-        !satisfies_floor_sizes(hypothetical.leaf_sizes(target_size))
+        let least = self.least_share();
+        !hypothetical
+            .leaf_sizes(target_size)
+            .into_iter()
+            .all(|(_, size)| size.columns() >= least.columns() && size.rows() >= least.rows())
     }
 
     /// Removes `target`'s leaf from both `layout` and `panes`, returning
@@ -593,67 +653,55 @@ fn hypothetical_split(direction: Direction, target: PaneId, new_id: PaneId) -> L
     }
 }
 
-/// Whether every leaf size names a pane at or above R100's floor in both
-/// dimensions — not only the one a split or resize divides.
-fn satisfies_floor_sizes(sizes: Vec<(PaneId, Size)>) -> bool {
-    sizes
-        .into_iter()
-        .all(|(_, size)| size.columns() >= MIN_COLUMNS && size.rows() >= MIN_ROWS)
-}
-
-fn satisfies_floor(
-    orientation: Orientation,
-    ratio: Ratio,
-    inherited: Size,
-    first: &Layout,
-    second: &Layout,
-) -> bool {
-    let hypothetical = Layout::Split {
-        orientation,
-        ratio,
-        first: Box::new(first.clone()),
-        second: Box::new(second.clone()),
-    };
-    satisfies_floor_sizes(hypothetical.leaf_sizes(inherited))
-}
-
-/// The nearest ratio to `requested` that keeps every leaf in the split's
-/// subtree at or above R100's floor, searched outward from `requested`
-/// in both directions (bounded: at most 999 steps, trivial cost) — R100:
-/// "a resize stops at that floor", so it stops as close as possible to
-/// what was asked for, on whichever side is nearer. If nothing in range
-/// satisfies the floor (the split's own inherited size is already too
-/// small for it, independent of this resize — R100 tolerates that),
-/// returns `requested` unchanged: nothing here improves on a refusal.
+/// The nearest ratio to the one asked for, on the way from the one `held`, that takes no pane
+/// under `least` along `orientation` - R100: "a resize stops at that floor". A pane under it
+/// already, which a window grown smaller can leave, gets no smaller still, and holds nothing
+/// else up. The other axis is not judged: a resize does not change it.
 fn clamp_ratio_to_floor(
     orientation: Orientation,
-    requested: Ratio,
+    (held, requested): (Ratio, Ratio),
     inherited: Size,
-    first: &Layout,
-    second: &Layout,
+    least: Size,
+    (first, second): (&Layout, &Layout),
 ) -> Ratio {
-    if satisfies_floor(orientation, requested, inherited, first, second) {
+    let along = |size: Size| match orientation {
+        Orientation::Horizontal => size.columns(),
+        Orientation::Vertical => size.rows(),
+    };
+    let extents = |ratio: Ratio| -> Vec<u16> {
+        let split = Layout::Split {
+            orientation,
+            ratio,
+            first: Box::new(first.clone()),
+            second: Box::new(second.clone()),
+        };
+        let sizes = split.leaf_sizes(inherited);
+        sizes.into_iter().map(|(_, size)| along(size)).collect()
+    };
+    let floors: Vec<u16> = extents(held)
+        .into_iter()
+        .map(|extent| extent.min(along(least)))
+        .collect();
+    let is_allowed = |ratio: Ratio| {
+        let mut sides = extents(ratio).into_iter().zip(&floors);
+        sides.all(|(extent, floor)| extent >= *floor)
+    };
+    if is_allowed(requested) {
         return requested;
     }
-
-    let start = requested.permille();
-    for distance in 1..1000 {
-        if let Some(lower) = start.checked_sub(distance)
-            && let Some(candidate) = Ratio::new(lower)
-            && satisfies_floor(orientation, candidate, inherited, first, second)
-        {
-            return candidate;
-        }
-        let higher = start + distance;
-        if higher < 1000
-            && let Some(candidate) = Ratio::new(higher)
-            && satisfies_floor(orientation, candidate, inherited, first, second)
-        {
-            return candidate;
-        }
+    let (from, to) = (requested.permille(), held.permille());
+    let nearest = (1..from.abs_diff(to))
+        .map(|step| if from > to { from - step } else { from + step })
+        .filter_map(Ratio::new)
+        .find(|ratio| is_allowed(*ratio))
+        .unwrap_or(held);
+    // Another ratio for the cell it is on already is no move.
+    let cells = along(inherited);
+    if nearest.first_cells(cells) == held.first_cells(cells) {
+        held
+    } else {
+        nearest
     }
-
-    requested
 }
 
 /// Splices `new_id` into `layout` on `direction`'s side of `target`,
@@ -1242,6 +1290,64 @@ mod tests {
             .unwrap();
 
         assert_eq!(applied, Ratio::new(200).unwrap());
+    }
+
+    /// Two panes in a tab with no room for both at the floor: nothing takes from either.
+    #[test]
+    fn a_resize_with_no_room_for_the_floor_makes_no_pane_smaller() {
+        for direction in [Direction::Right, Direction::Down] {
+            let (mut tab, first) = tab_with_one_pane();
+            tab.split_pane(first, direction, PaneId::from_raw(2), PaneKind::Terminal)
+                .unwrap();
+            tab.set_size(Size::new(30, 6));
+            for by in [1, 100, -1, -100] {
+                let applied = tab.resize_pane_by(first, direction, by).unwrap();
+                assert_eq!(applied, Ratio::new(500).unwrap(), "{direction:?} by {by}");
+            }
+        }
+    }
+
+    /// Too short for the floor, so a resize across still has the floor in columns to stop at.
+    #[test]
+    fn a_pane_too_short_still_stops_a_resize_across_at_the_floor() {
+        let (mut tab, first) = tab_with_one_pane();
+        tab.split_pane(
+            first,
+            Direction::Right,
+            PaneId::from_raw(2),
+            PaneKind::Terminal,
+        )
+        .unwrap();
+        tab.set_size(Size::new(100, 3));
+
+        tab.resize_pane_by(first, Direction::Right, 100).unwrap();
+
+        let columns = tab.layout().leaf_sizes(Size::new(100, 3))[1].1.columns();
+        assert_eq!(columns, 20);
+    }
+
+    /// A pane under the floor can be given room, down to the floor of the one that gives it.
+    #[test]
+    fn a_pane_under_the_floor_can_be_made_larger() {
+        let (mut tab, first) = tab_with_one_pane();
+        tab.split_pane(
+            first,
+            Direction::Right,
+            PaneId::from_raw(2),
+            PaneKind::Terminal,
+        )
+        .unwrap();
+        tab.resize_pane(first, Direction::Right, Ratio::new(100).unwrap())
+            .unwrap();
+        tab.set_size(Size::new(100, 10));
+        let mut columns_after = |by| {
+            tab.resize_pane_by(first, Direction::Right, by).unwrap();
+            tab.layout().leaf_sizes(Size::new(100, 10))[0].1.columns()
+        };
+        assert_eq!(columns_after(-5), 10);
+        assert_eq!(columns_after(5), 15);
+        assert_eq!(columns_after(-1), 15);
+        assert_eq!(columns_after(100), 80);
     }
 
     #[test]

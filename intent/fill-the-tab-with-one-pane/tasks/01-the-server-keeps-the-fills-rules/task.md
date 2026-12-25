@@ -36,6 +36,7 @@ A person can try it: `steg pane set <pane> --zoomed`, then `steg tab show` names
 - `events.rs` shows that focus by direction and by pane, ending a fill, each send `tab.layout_changed` with no `zoomed` and then `pane.focused`; an edge with no wrap, and focusing the filled pane, send no `tab.layout_changed` and leave `zoomed` (R12).
 - Tests show that a split of a filled tab clears the fill, with and without `--no-focus`, and is refused for room judged on the share (R13).
 - Tests show that a split refused for a bad label or for room, or whose program cannot be started, leaves fill and current pane as before, including a split of a pane that is not current in a tab with no fill (R14).
+- A kernel test with nested splits and uneven ratios shows that fill then unfill leaves the layout tree and every ratio equal (R6, for task 02, which delivers it; `fill_pane_does_not_change_the_layout_tree` compares only pane ids and count).
 - Kernel tests show that closing the filled or another pane, and moving a pane out of or into the tab, clear the fill; a server test shows that a close refused for a running program keeps it (R15).
 - A kernel test shows that `record_exit` of a hidden shell keeps the fill and of the filled one clears it (R16).
 - A dispatch test shows that `tab.new`, `tab.focus`, `pane.resize`, `pane.swap`, `pane.send` and `pane.capture` leave `zoomed` (R17).

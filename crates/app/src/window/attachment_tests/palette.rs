@@ -27,6 +27,7 @@ use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 mod closing;
 mod colour;
 mod contrast;
+mod drag_select;
 mod ended;
 mod fills;
 mod find;
@@ -607,6 +608,8 @@ impl<'a> Shown<'a> {
                 palette_pointer: Pointer::default(),
                 find_pointer: Pointer::default(),
                 find_rest: None,
+                drag_position: gpui::Point::default(),
+                drag_scroll: None,
                 tooltips: Tooltips::default(),
                 tooltip_places: Places::default(),
                 tooltip_wait: None,

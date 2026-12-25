@@ -53,7 +53,10 @@ So do:
 
 - ⇧⌘B again.
 - A press of the pointer anywhere, which also does what it does today.
-- Any other bound shortcut, which then does what it does today.
+- Any other bound shortcut, which then does what it does today, except paste. ⌘V, or whatever
+  key is bound to "Pane: Paste", only returns focus to the terminal and pastes nothing (R5); a
+  second press pastes. In the palette's field and the find field it pastes into the field, as
+  today.
 - Using a control, other than a split handle or a find button (R13), once what it does has
   happened. Where it opens the palette, the terminal has the keyboard when the palette closes.
 
@@ -169,6 +172,11 @@ a control has the keyboard, and then nothing falls through to a program. GPUI tu
 and Space on a focused element into a click only when the key is let go
 (`elements/div.rs`); the app must not let that key, or its release, act twice.
 
+**Action names.** In the form `bind-your-own-keys` gives its list, the five actions are
+`window.focus-controls`, `pane.move-border-left`, `pane.move-border-right`,
+`pane.move-border-up` and `pane.move-border-down`. Whichever of the two intents is built second
+adds them to that list.
+
 **Resizing.** R7 and R8 send `pane.resize` with `direction` and `by`, which the drag already
 sends (`window.rs`, `drive_drag`) and the CLI has (doc-2). The limit is the drag's own
 (`crates/app/src/divider.rs`), which is larger than the server's floor. As for a drag, one
@@ -239,8 +247,9 @@ its own if wanted (R15).
 - answer: answered
 
 On the intent's recommendation, not confirmed by the owner: the arrow keys on a focused
-handle (R7), and actions listed in the palette (R8) that `bind-your-own-keys` can bind and
-use for its resize mode. Whichever is built first adds the actions.
+handle (R7), and actions listed in the palette (R8) that `bind-your-own-keys` can bind to
+keys. That intent has no key modes: a resize mode (doc-10 R31) belongs to an intent not yet
+written.
 
 ## Areas of concern
 

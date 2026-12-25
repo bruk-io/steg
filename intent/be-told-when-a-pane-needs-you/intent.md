@@ -16,7 +16,7 @@ Notifications that programs send themselves are dropped: the terminal engine rep
 
 - While steg is in the background, a pane that starts waiting for a person raises one macOS notification that names its session and pane.
 - While steg is in the background, a pane that fails raises one macOS notification that names its session and pane.
-- A pane raises no more than one notification for each state.
+- A pane raises no more than one notification each time it starts waiting or fails, however long that lasts (Q8).
 - No notification is raised while steg is in front.
 - A pane that finishes without failing raises none.
 - Clicking a notification brings steg to the front at that pane.
@@ -38,7 +38,7 @@ The reference product, Rex, has a setting "Show system notifications" ("Send a m
 - A status still ends only by its own rule (R83): raising or clicking a notification is not a new rule for ending one.
 - Anything the app can do, the CLI and Python can do, through the same API (doc-1, principle 1).
 - Steg works with no configuration (doc-1, principle 2).
-- The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none.
+- The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none, except R51's release, if Q1 is answered by moving it.
 
 ## Open questions
 
@@ -46,7 +46,7 @@ The recommendations are the drafter's, not Bruk's.
 
 ### Q1: Should this come forward from M3?
 
-R51 is in M3 and decision-7 puts notifications there. It is most useful when agents run in panes. A failed status is shown from M1 (R82), so the failed half could be built now; waiting needs the status protocol (R49, M2). Recommendation: build it with R49 in M2, or bring the failed half forward only if missed failures are being felt in daily use. Moving it out of M3 needs a new decision record.
+R51 is labelled M3 in doc-11 and listed under M3 in doc-1's release table; decision-7 point 6 names no release. It is most useful when agents run in panes. A failed status is shown from M1 (R82), so the failed half could be built now; waiting needs the status protocol (R49, M2), which is `see-what-a-program-is-doing`, proposed separately, and cannot be built before it. Recommendation: build it with R49 in M2, or bring the failed half forward only if missed failures are being felt in daily use. Moving it out of M3 means changing R51's label and doc-1's release table.
 
 ### Q2: Does a command a person typed that exits with an error notify?
 
@@ -62,7 +62,7 @@ R51 names only those two. The Design artifact gives the rule for when to notify 
 
 ### Q5: Where does a person turn each kind off?
 
-Recommendation: as actions in the command palette, on by default, as decision-9 settles for settings.
+Recommendation: as actions in the command palette, on by default, as decision-9 settles for settings. Until `keep-settings-in-a-python-config` is built, a setting lasts only until the server stops (decision-9), so a kind turned off is on again after a restart. Recommendation: accept that, as the other settings do.
 
 ### Q6: Is anything told when no steg app is running?
 
@@ -71,3 +71,11 @@ Sessions outlive the app. "In the background" in R51 reads as an app that is run
 ### Q7: Are a Dock badge or sounds wanted too?
 
 Rex has both. Neither is in a steg requirement. Recommendation: no, not in this intent.
+
+### Q8: Does "once per pane per state" mean once ever, or once each time the pane enters the state?
+
+R51 and decision-7 do not say. Recommendation: once each time, so an agent that is answered and later waits again notifies again.
+
+### Q9: Which window does a click bring forward?
+
+`open-more-than-one-window` allows several, and the pane's session may be shown in none. Recommendation: a window already showing the session, and otherwise the window last used, which then shows it. The click is the person's own act, so doc-15 R88 allows the change.

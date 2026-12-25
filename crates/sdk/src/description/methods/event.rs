@@ -17,7 +17,8 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
                   (`setting.changed`) reaches every subscriber whose `for` filter allows it \
                   regardless of session, unlike every other event here - a plain `event.watch` \
                   on one session still receives every setting change, since a setting has no \
-                  session of its own to be narrowed by."
+                  session of its own to be narrowed by. `timeout` is kept by the client: the \
+                  server accepts it and leaves the subscription open until the connection ends."
             .into(),
         params: vec![
             target("The session to watch. Defaults to the current session"),
@@ -26,6 +27,12 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
                 ValueKind::Choice(event_names.to_vec()),
                 false,
                 "Which events to keep, filtered on the server. Defaults to every event",
+            ),
+            flag(
+                "timeout",
+                ValueKind::Integer,
+                false,
+                "Stop watching after this many seconds, with status 1",
             ),
             switch("all", "Every session on the host, not just the target's")
                 .with_off_summary("Only the target's own session (the default)"),

@@ -15,14 +15,17 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use steg_sdk::{
-    ClientKind, ConnectError, ConnectOptions, Connection, Description, Incoming, Method, Response,
-    WireRole, connect_handshaken, description, parse_server_hello,
+    ClientKind, ConnectError, ConnectOptions, Connection, Description, ErrorCode, Follows,
+    Incoming, Method, Response, WireRole, connect_handshaken, description, parse_server_hello,
 };
 
-use super::exit::{api_error_status, connect_error_status, protocol_refused_status};
+use super::exit::{
+    api_error_status, bad_usage_status, connect_error_status, protocol_refused_status,
+};
 use super::output::render;
 use super::params::extract_params;
 use super::tree::{autostart_flag, json_flag, quiet_flag};
+use super::{pane_send, watch};
 
 /// How long [`steg_sdk::connect_handshaken`] may spend finding or
 /// starting a server, and waiting for its hello reply, per attempt - the
@@ -39,10 +42,30 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// are read from, since they are `global(true)` on the root command). A
 /// successful reply's own bytes are [`super::output::render`]'s job
 /// (TASK-1.120), not this function's - it only writes whatever that
-/// returns (or nothing, for `Returns::Nothing`'s own empty `Vec`).
+/// returns (or nothing, for `Returns::Nothing`'s own empty `Vec`). A method
+/// that events follow goes on to print those ([`watch::follow`]).
 #[must_use]
 pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
-    let params = extract_params(method, matches);
+    let mut params = extract_params(method, matches);
+    let dotted = method.name.dotted();
+    let streams = matches!(method.follows, Follows::Events(_));
+
+    // Both before any server is found or started: they are bad usage.
+    let prepared = if dotted == "pane.send" {
+        pane_send::fill_text(&mut params, &mut std::io::stdin()).map(|()| None)
+    } else if streams {
+        watch::take_timeout(&mut params)
+    } else {
+        Ok(None)
+    };
+    let timeout = match prepared {
+        Ok(timeout) => timeout,
+        Err(message) => {
+            eprintln!("steg: {message}");
+            return bad_usage_status();
+        }
+    };
+
     let autostart = autostart_flag(matches);
     let json = json_flag(matches);
     let quiet = quiet_flag(matches);
@@ -52,7 +75,6 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
         Err(status) => return status,
     };
 
-    let dotted = method.name.dotted();
     let (id, bytes) = match connection.call(&dotted, params) {
         Ok(pair) => pair,
         Err(err) => {
@@ -71,6 +93,9 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
                 if let Err(err) = std::io::stdout().write_all(&bytes) {
                     eprintln!("steg: writing to stdout: {err}");
                     return connect_error_status(&ConnectError::Io(err));
+                }
+                if streams {
+                    return watch_events(api, &mut stream, &mut connection, timeout);
                 }
                 0
             }
@@ -101,6 +126,27 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
         Err(err) => {
             eprintln!("steg: {err}");
             connect_error_status(&err)
+        }
+    }
+}
+
+/// Prints events until something ends the watch, and gives its exit status.
+fn watch_events(
+    api: &Description,
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    timeout: Option<u64>,
+) -> i32 {
+    match watch::follow(stream, connection, &mut std::io::stdout(), timeout) {
+        watch::Ended::TimedOut => {
+            let seconds = timeout.unwrap_or_default();
+            eprintln!("steg: the watch's own {seconds} second timeout passed");
+            api_error_status(api, ErrorCode::TimedOut)
+        }
+        watch::Ended::ReaderGone => 0,
+        watch::Ended::Failed(err) => {
+            eprintln!("steg: {err}");
+            connect_error_status(&ConnectError::Io(err))
         }
     }
 }

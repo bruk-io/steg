@@ -199,7 +199,7 @@ fn render_text(value: &Value, json: bool, _quiet: bool) -> Result<Vec<u8>, Rende
 /// reply has no `fields` to flatten into a tab-separated row at all
 /// (`shapes.rs`'s own `Nested { of, summary }` carries none), so plain
 /// text and `--json` are the same bytes for every `Nested` method
-/// (`pane.attach`, `event.watch`'s own one-shot reply) - doc-2 section 3's
+/// (`pane.attach`, `event.watch`'s own reply, before its events) - doc-2 section 3's
 /// `pane attach` row already said this for one of them explicitly
 /// ("as JSON", not gated on `--json`); decision 1 generalises it. `-q` has
 /// nothing left to reduce once plain text already *is* the whole reply -

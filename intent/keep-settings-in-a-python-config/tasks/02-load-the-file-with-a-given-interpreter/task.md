@@ -30,5 +30,7 @@ Part of plan Step 1: the Python loader and the server's load at start, with an i
 - A test shows the first request sees the file's value, and that a file which raises, exits or names an unknown field leaves every default.
 - A test shows a file's own `print` does not spoil the reply.
 - With `ServerConfig::default()` no file is read and no process is started.
+- If `scrollback-lines` is on `main`, a server test shows `scrollback_lines=50000` in the file in force at start: a new pane gets that limit.
+- If `program-clipboard` is on `main`, a server test shows `program_clipboard="off"` in the file holds at start, and `unset` of an override returns to it.
 - `tools/tests/unit/test_affected.py` shows a change under `python/` selects `steg-server`.
 - `just check` passes.

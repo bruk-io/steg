@@ -31,6 +31,9 @@ A 5 because it adds a thread, ordering between requests and a reply made apart f
 
 - `crates/steg/tests/cli_config.rs`: `check` and `reload` exit 0 with no output for a good and an absent file, 1 with path and line for a raising one, and `setting show` is unchanged after each failure.
 - `crates/server/tests/config.rs`: a watcher sees `setting.changed`, a running program keeps running, removing the file returns the default, and an override survives a reload.
+- After `config check` and after `config reload`, for a good and for a bad file, the config folder lists what it did before and the file's bytes and modification time are unchanged.
+- If `scrollback-lines` is on `main`, a test shows a reload that raises `scrollback_lines` reaching running panes, and one that lowers it applying to new panes only.
+- If `program-clipboard` is on `main`, a test shows a reload to `program_clipboard="off"` dropping a waiting copy.
 - One case each for unreadable, raises, `sys.exit`, no `config`, unknown field, refused value, one good field beside a bad one and over the limit, with and without an earlier load.
 - Editing the file changes nothing until `reload`, and neither method takes a path (description test).
 - While a slow file loads, `setting show` and pane output answer; two reloads answer in order and the second's values stand.

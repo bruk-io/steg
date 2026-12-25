@@ -21,7 +21,7 @@ It is a 5 because it crosses the server's runtime, the error codes and the CLI, 
 
 Status 0 means the window was asked, not that it changed (spec C3).
 
-To try: with the app open on one session, run `sleep 6; steg session focus <other>` in it and watch it change; run it again and type during the wait.
+To try: with the app open on one session, run `sleep 6; steg session focus <other>` in it and watch it change; run it again and type during the wait. Run it once more with another app in front: the window changes what it shows, and steg neither comes forward nor takes the keyboard (R6). Then the intent's own case (spec Q6), by the owner: an agent in one session shows them another in the open window.
 
 ## Done when
 
@@ -30,4 +30,6 @@ To try: with the app open on one session, run `sleep 6; steg session focus <othe
 - With two windows and a `--all` watch, only the named window receives the event.
 - `crates/steg/tests/cli_session_focus.rs` (new) checks the printed text and exit status, status 2 outside a pane with no session named (even with one session), and the pane's session inside a pane, also after `pane move` to another session.
 - The scenario `crates/app/scenarios/shown-by-command.toml` (new) passes with `just capture-scenario shown-by-command`, and its capture is on the pull request.
+- With another app in front, `steg session focus` changes what the window shows, and steg neither comes forward nor takes the keyboard (R6). The result is recorded on the pull request.
+- The owner has tried the case of an agent in one session showing them another session (spec Q6), and the pull request records it.
 - `just check` passes.

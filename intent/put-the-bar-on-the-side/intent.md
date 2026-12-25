@@ -24,7 +24,8 @@ The Design artifact (decision-10), which doc-10 R79 makes the statement of what 
 - The bar is on the side or along the top, never both.
 - On the side, every session is listed. The open one is tinted in its own colour and its tabs are under it, each with its status. A session shows no status of its own.
 - Everything a person can do with sessions and tabs from the bar along the top can be done from the bar on the side.
-- Where the bar is can also be read and changed from the command line, as doc-1 asks of everything the app can do: "anything the app can do, the CLI and Python can do, through one API." Python is not built yet.
+- On the side, the open session's row has a + that opens a tab, and each session's row has an x, shown under the pointer, that ends the session after asking (Molecules, "Session row").
+- Where the bar is can also be read and changed from the command line, as doc-1 section 3, principle 1, asks of everything the app can do: "Anything the app can do, the CLI and Python can do, through the same API." Python is not built yet.
 
 Not in this intent: the Python config file that could also set this (M2), and any other setting.
 
@@ -58,3 +59,7 @@ doc-10 R79 and the design put it in the window's first release (M1), but Bruk ha
 ### Q3: Is the choice one for every window, or each window's own?
 
 The design calls it a setting, and doc-10 R80 has the server remember a setting. Recommendation: one choice for every window, like the other settings.
+
+### Q4: Is it enough that the choice is lost when the server stops?
+
+decision-9 has a setting last for one run of the server until the config file exists. Recommendation: yes, as for the other settings. `keep-settings-in-a-python-config`, proposed separately, is where it can be kept.

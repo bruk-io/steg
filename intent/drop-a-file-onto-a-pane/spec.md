@@ -15,7 +15,7 @@ A folder is treated as a file. The path arrives as Cmd-V's text does: between th
 
 ### R2: A path with any character but `A-Z a-z 0-9 / . _ -` is sent between single quotes
 
-A single quote inside the path is written `'\''`. A path made only of the listed characters is sent bare. A shell (sh, bash, zsh or fish) receives each path as one argument that is the path, byte for byte.
+A single quote inside the path is written `'\''`, and each backslash `'\\'`: the quotes are closed, two backslashes written and the quotes opened again, because fish reads `\\` and `\'` as escapes inside single quotes. A path made only of the listed characters is sent bare. A shell (sh, bash, zsh or fish) receives each path as one argument that is the path, byte for byte.
 
 ### R3: Several files dropped together arrive as one paste, in the order macOS gives them
 
@@ -71,7 +71,7 @@ Checked on a real Mac, in a shell and in Claude Code, and checked again a few mi
 
 **What is not taken.** The pinned GPUI accepts only `NSFilenamesPboardType`, so a drag that offers a promised file and no path (as some apps do) does nothing, and neither does dragged text. An image on the clipboard is not a drop (intent Q2).
 
-**Tests.** GPUI tests can send the file drop events, so R1 to R10 are tested without Finder. R12, and that a real drag from Finder arrives, need a Mac and a person or a capture on the real app.
+**Tests.** GPUI tests can send the file drop events, so R1 to R10 are tested without Finder. The tests of R2 use names that contain a backslash, two in a row and one at the end, among them a drop of two files whose first name ends in one. That fish needs the backslash written so is reasoned from its quoting rules and has not been run. R12, and that a real drag from Finder arrives, need a Mac and a person or a capture on the real app.
 
 **Order.** First the check on a real Mac (R12, intent Q4) and the design of the mark. Neither needs the other. No drop ships before `pane send --paste` does (see the constraint below).
 

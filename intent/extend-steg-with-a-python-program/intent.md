@@ -37,7 +37,7 @@ The basis is that the spec requires it. It is not a gap reported from daily use.
 
 Not in this intent: showing files in viewer panes (R63-R71), the Claude Code skill and hook (R53, R54), and program status (doc-11).
 
-This depends on there being a Python config that lists the programs to run (R40, R48). That is wanted as a separate intent, expected as `keep-settings-in-a-python-config`, which was not on `origin` when this was drafted.
+This depends on there being a Python config that lists the programs to run (R40, R48). That is the subject of a separate intent, `keep-settings-in-a-python-config`, which is not merged yet.
 
 ## Constraints
 

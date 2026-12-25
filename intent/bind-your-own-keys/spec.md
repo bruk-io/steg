@@ -33,7 +33,7 @@ Checked by: a test that `a`, `shift-a`, `enter`, `alt-b` and `tab` are refused f
 
 ### R5: A bound key is taken from the program, and every other key reaches it as before
 
-A key in force never reaches a program, whether or not its action has anything to do. A key not in force sends a program the bytes it sends on `main` today, a shipped key the config removed included: with Cmd it still sends nothing.
+A key in force never reaches a program, whether or not its action has anything to do. A key not in force sends a program the bytes steg sends for that key when no action is bound to it, which `type-as-in-any-mac-terminal` (pull request #433) and `press-shift-return-and-other-exact-keys` (pull request #436) define, a shipped key the config removed included.
 
 Checked by: app tests that a pane's program receives nothing for a bound `ctrl-k`, receives `0x0b` for it unbound, and receives nothing for Cmd-D once it is removed.
 
@@ -61,11 +61,11 @@ The check that R48 asks for reports the errors of R6 and R8. A load or reload th
 
 Checked by: a server test of a good load then a bad reload, and of a bad first load.
 
-### R10: A window says that the config's bindings were not loaded, and why
+### R10: The palette says that the config's bindings were not loaded, and why
 
-A window open when a load fails, and one opened while the failed load is still the latest, shows that the config was not loaded and the first error. It is the same report the window gives for any other config error. The design draws no such report (C4).
+The report is `keep-settings-in-a-python-config.R23`'s (pull request #439), which that spec owns: while ">settings" is listed, the "Settings: Open the config file" row says the file has an error, with the first binding error (R8) shown with it, and Return opens the file. A binding error that names no line is shown without a line number. A window open when the load fails and one opened afterwards both show it, until a load succeeds. Nothing else in the window reports it (C2).
 
-Checked by: window tests of both, once the appearance is settled.
+Checked by: window tests of both.
 
 ### R11: A reload changes the keys of open windows, with no restart
 
@@ -125,7 +125,7 @@ Checked by: reading both.
 
 **The config.** One field more in the object `keep-settings-in-a-python-config` defines: a mapping from an action's name to a list of keys, such as `{"tab.close": ["cmd-shift-w"], "pane.close": []}`. Keyed by action and not by key, because Python drops a repeated dictionary key without a word, which would hide the clash R6 reports. How the file is written and evaluated is that intent's (C5).
 
-**Server.** The process that evaluates the config hands the mapping over as data. The server validates it with the sdk's functions, holds the keys in force, answers `action.list` (`crates/sdk/src/description/methods/`, `crates/server/src/dispatch/action.rs` (new)) and sends an event when a load changes them.
+**Server.** The process that evaluates the config hands the mapping over as data. The server validates it with the sdk's functions, holds the keys in force, answers `action.list` (`crates/sdk/src/description/methods/`, `crates/server/src/dispatch/action.rs` (new)) and sends `action.changed` when a load changes them. This spec owns `action.list` and `action.changed`; `extend-steg-with-a-python-program` (pull request #447) adds its actions to them.
 
 **App.** `actions.rs` keeps what each name does; its keys come from the server's answer instead of the table, read with the first reads of a connection (`client.rs`, `startup.rs`). `action_for` and `shortcut_of` look them up, and `palette.rs`, `tooltip.rs`, `find.rs`, `empty.rs`, `ended.rs` and `window.rs` ask them instead of holding a key. For quitting, `application.rs` rebinds with GPUI's `clear_key_bindings` and `bind_keys` and sets the menu again. An older server with no `action.list` leaves the shipped keys; a name the app does not know is ignored. `steg-ui` draws the key text it is given.
 
@@ -156,7 +156,7 @@ The intent's recommendation is taken, not confirmed by the owner: opening the pa
 ### Q3: Where is a clash or an unknown action reported?
 - answer: answered
 
-The intent's recommendation is taken, not confirmed by the owner: by the check R48 asks for (R9), and in the window when the config is loaded (R10). What it looks like in the window is carried (C4).
+The intent's recommendation is taken, not confirmed by the owner: by the check R48 asks for (R9), and in the palette's settings after a failed load (R10).
 
 ### Q4: Are the bindings a plugin registers part of this?
 - answer: answered
@@ -170,10 +170,10 @@ The intent's recommendation is taken, not confirmed by the owner: no. The config
 
 The intent says a key of their own for any action, and doc-10 R29 protects only unbound keys. A plain letter or Return bound to an action could no longer be typed, and closing an idle pane asks nothing and loses its history. R4 is the safest rule meanwhile. It refuses some keys a person may want, such as `alt-h`, and still lets `ctrl-c` be taken for an action that closes nothing. Proposed: keep R4, and widen it only when asked.
 
-### C2: A broken config after a server restart brings shipped keys back
+### C2: A broken config after a server restart brings shipped keys back, and says so only in the settings
 - owner: Bruk Habtu
 
-R48 keeps "the previous one", and a server that has just started has none, so a key the person removed or moved, Cmd-W among them, acts again. Keeping the last good keys would need steg to save a second file, which decision-9 forbids. Meanwhile R10 requires the window to say the file was not loaded, and closing something running still asks (`a-window-to-work-in` R37). An idle pane would close without asking.
+R48 keeps "the previous one", and a server that has just started has none, so a key the person removed or moved, Cmd-W among them, acts again. Keeping the last good keys would need steg to save a second file, which decision-9 forbids. The person sees that the file was not loaded only on opening the settings (R10). Closing something running still asks (`a-window-to-work-in` R37); an idle pane closes without asking. If a report that is always in view is wanted, it is added to `keep-settings-in-a-python-config` (pull request #439), which owns the report.
 
 ### C3: A program in a pane can change what the person's keys do
 - owner: Bruk Habtu
@@ -183,7 +183,7 @@ An agent or script runs as the person, so it can edit the config and reload it. 
 ### C4: The design draws no report of a bad binding
 - owner: Bruk Habtu
 
-The artifact (decision-10, version 1798168242-fe7a) was searched on 2026-12-25 in `project/App.dc.html`, `Atoms`, `Molecules`, `Organisms`, `States` and `Storyboards`: none draws a report of a config error, and the file mocked in `App.dc.html` sets no keys. R10 cannot be built until a design says how it looks. `keep-settings-in-a-python-config` needs the same one.
+The artifact (decision-10, version 1798168242-fe7a) was searched on 2026-12-25 in `project/App.dc.html`, `Atoms`, `Molecules`, `Organisms`, `States` and `Storyboards`: none draws a report of a config error, and the file mocked in `App.dc.html` sets no keys. R10 adds nothing to what `keep-settings-in-a-python-config.R23` shows on the palette's drawn row, and that spec carries the same silence.
 
 ### C5: The config this adds to has no accepted spec
 - owner: Bruk Habtu
@@ -193,7 +193,7 @@ That intent is on `main`; its spec is not. The form of the config object (R40's 
 ### C6: `steg action list` is also part of another intent
 - owner: Bruk Habtu
 
-`extend-steg-with-a-python-program` adds `action list` and `action run` for plugin actions (doc-2). R17 needs the list so a person can learn the names to bind. Proposed: whichever is built first adds the method, and the other adds its actions to it.
+`extend-steg-with-a-python-program` adds `action list` and `action run` for plugin actions (doc-2). R17 needs the list so a person can learn the names to bind. This spec owns `action.list` and `action.changed`, and that one adds its actions to them.
 
 ### C7: A written key may not be the key macOS reports
 - owner: Bruk Habtu

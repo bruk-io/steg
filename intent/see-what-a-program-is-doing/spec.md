@@ -46,10 +46,11 @@ Finished stops showing on a key press or click in the pane, or after 10 minutes.
 doc-14 and doc-2 already say this, and neither is built.
 
 ### R11: A bell shows on its pane and ends after 30 seconds, or sooner on a key press or click there
+- replaces: hear-that-a-program-rang.R9
 
 Each further ring starts the 30 seconds again. When it ends the pane shows what it would have shown without it. A pane that is waiting or has failed goes on showing that while it rings (C3).
 
-The `pane.bell` event, and its limit of one a second for each pane, are `hear-that-a-program-rang.R1` and `R4` (pull request #435), which is merged first. This replaces that spec's R9: the `- replaces:` line is added to this requirement once that spec is on `main`, and before this one is merged, since `asdlc document check` refuses the reference until then. What R9 keeps still holds: the other events, and a watch with no `--for`, behave as before apart from including `pane.bell`, and a bell changes no pane's or tab's label. What ends is that a bell changes no status or record and draws nothing.
+The `pane.bell` event, and its limit of one a second for each pane, are `hear-that-a-program-rang.R1` and `R4` (pull request #435). This replaces that spec's R9. What R9 keeps still holds: the other events, and a watch with no `--for`, behave as before apart from including `pane.bell`, and a bell changes no pane's or tab's label. What ends is that a bell changes no status or record and draws nothing.
 
 ### R12: A tab shows one ring, for the most pressing of its panes, and the next when that one ends
 
@@ -101,9 +102,9 @@ One pane sends at most ten status events in a second, and its last state is alwa
 
 The record and the showing are separate: ending the showing (R9) does not remove the record.
 
-**The shell.** `crates/server/src/zsh/zshenv` sends `133;P` from `_steg_precmd`, before its early return. `move-through-scrollback-from-the-keyboard`'s spec (pull request #444, not merged) asks for the same mark and the same protection on a resize; whichever is built first adds both. `A` is not used, since the engine starts a new line for it.
+**The shell.** `crates/server/src/zsh/zshenv` sends `133;P` from `_steg_precmd`, before its early return. `move-through-scrollback-from-the-keyboard`'s spec (pull request #444) asks for the same mark and the same protection on a resize; whichever is built first adds both. `A` is not used, since the engine starts a new line for it.
 
-**Bell.** `hear-that-a-program-rang`'s spec (pull request #435, not merged) carries the bell from the kernel to the server. It merges first and owns `pane.bell` and its limit; the status is built on that signal. It says a bell changes no status and draws nothing; R11 and R13 end that.
+**Bell.** `hear-that-a-program-rang`'s spec (pull request #435) carries the bell from the kernel to the server. It owns `pane.bell` and its limit; the status is built on that signal. It says a bell changes no status and draws nothing; R11 and R13 end that.
 
 **API and CLI.**
 - `crates/sdk/src/status.rs` and `record.rs` gain waiting and bell, progress and kind. A reported failure has no exit code, so `Failed`'s becomes optional. This changes what travels, so R39 applies and the plan says what an older client gets.
@@ -112,7 +113,7 @@ The record and the showing are separate: ending the showing (R9) does not remove
 
 **Window.** `crates/ui/src/atoms/status.rs` has waiting, progress and the bell bar; its ring has no bell form, though `Status.dc.html` draws one, and its flakes are not built. `crates/app/src/tabs.rs`, `caption.rs`, `status_motion.rs` and `palette.rs` map the new values. The app sends `pane.unset` with `status` on a click.
 
-**What this changes in accepted documents.** No requirement in `docs/spec` is ended. R11 ends `hear-that-a-program-rang.R9`, whose `replaces` line waits for that spec to be on `main`. R49, R52 (listing) and R84 are met, and R50, R82 and R83 extended to their second release. It narrows nothing in `a-window-to-work-in.R24` for a command that reports nothing; one that reports shows what it says (R3). It does what that spec's C-palette left for later. It answers doc-11's two open questions and doc-15's one on the bell. doc-2 needs `status list` and `--promoted` written in its command tables, and doc-14 and doc-15 their status sections brought up to date.
+**What this changes in accepted documents.** No requirement in `docs/spec` is ended. R11 ends `hear-that-a-program-rang.R9`. R49, R52 (listing) and R84 are met, and R50, R82 and R83 extended to their second release. It narrows nothing in `a-window-to-work-in.R24` for a command that reports nothing; one that reports shows what it says (R3). It does what that spec's C-palette left for later. It answers doc-11's two open questions and doc-15's one on the bell. doc-2 needs `status list` and `--promoted` written in its command tables, and doc-14 and doc-15 their status sections brought up to date.
 
 **Decision records.** None is changed here. The design's order among running panes would need decision-7 changed first (C4). Its two "still open" points are answered here. decision-3's table says the engine does not report OSC 7501; that was a finding on its date, which the vendored engine has overtaken.
 
@@ -159,7 +160,7 @@ The pane returns to what it had (R11), taking the intent's recommendation, which
 ### Q6: Does another intent have to deliver the bell first?
 - answer: answered
 
-`hear-that-a-program-rang` is now on `main`, so by the intent's own rule this builds on it. Its spec is pull request #435, not merged.
+`hear-that-a-program-rang` is now on `main`, so by the intent's own rule this builds on it. Its spec is on `main` too (pull request #435).
 
 ## Areas of concern
 
@@ -186,7 +187,7 @@ decision-7 point 3 says "how pressing, then newest". The design says the ring sh
 ### C5: Claude Code may not report what R22 needs
 - owner: Bruk Habtu
 
-Q4 rests on strings read in the program, not on a run. The plan runs it early. If Claude Code does not report a permission question, R22 is met by adding reports to the hook of `let-an-agent-drive-steg-unaided` (pull request #437, not merged), which then has to be built first.
+Q4 rests on strings read in the program, not on a run. The plan runs it early. If Claude Code does not report a permission question, R22 is met by adding reports to the hook of `let-an-agent-drive-steg-unaided` (pull request #437), which then has to be built first.
 
 ### C6: Waiting can stay after it stopped being true
 - owner: Bruk Habtu

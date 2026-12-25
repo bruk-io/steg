@@ -19,6 +19,7 @@ The plan says this work does not start before `keep-settings-in-a-python-config`
 ## Done when
 
 - A `window.rs` test has its server send `action.changed`, and the next press and the drawn key follow the new answer.
+- R7: a `window.rs` test, its server answering a list where `cmd-d` is in force for `tab.new` and `pane.split-right` has none: pressing it opens a tab and splits nothing.
 - A reload with a window open changes its keys with no restart.
 - The pull request records the person's check above, key by key, including what the menu shows.
 - `just check` passes.

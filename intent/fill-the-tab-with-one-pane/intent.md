@@ -52,9 +52,9 @@ The intent `a-program-copies-to-clipboard` leaves this out and says it "comes af
 
 The recommendations are the drafter's. Nobody has decided them.
 
-### Q1: What do a directional focus key, a split or a new tab do while a pane fills the tab?
+### Q1: What do a directional focus key, a split, closing another pane or a new tab do while a pane fills the tab?
 
-Neither R96 nor the design's words say. In the code on `main`, only closing the filled pane clears the fill. Recommendation: moving focus to another pane or splitting restores the split first and then does what was asked, so that the current pane is never one that is out of sight. A new tab leaves the fill as it is, and it is still there on return. A focus or split made from the command line would have to follow the same rule.
+R96 does not say. The design's words do not either, but its working mock (`project/App.dc.html`) restores the split when a pane is split or closed (the mock can close only the current pane). In the code on `main`, the fill is cleared only when the filled pane is closed or moved to another tab (or by `--no-zoomed`). Recommendation: moving focus to another pane, splitting or closing a pane restores the split first and then does what was asked, so that the current pane is never one that is out of sight. A new tab leaves the fill as it is, and it is still there on return. A focus, split or close made from the command line would have to follow the same rule.
 
 ### Q2: Which key fills and restores?
 
@@ -62,4 +62,4 @@ The design shows no shortcut, either on the button's tooltip or beside the palet
 
 ### Q3: How does a person learn that a pane out of sight needs them?
 
-The design shows a status in view as a bar in the pane's caption, and out of view as a ring on the tab, and says the selected tab shows no ring. A pane hidden by a fill is out of view while its tab is selected. Recommendation: the selected tab shows the ring for its hidden panes while one pane fills it.
+The design shows a status in view as a bar in the pane's caption, and out of view as a ring on the tab, and says the selected tab shows no ring. doc-15 R90 counts every pane of the current tab as in view, and doc-11 R50 says the selected tab shows no ring, so as written a pane hidden by a fill shows its status nowhere. Recommendation: the selected tab shows the ring for its hidden panes while one pane fills it. This departs from decision-7 point 2 and doc-11 R50, which say the selected tab shows no ring, from doc-15 R90, which counts every pane of the current tab as in view, and from the design's rule, so the owner decides it. It needs a decision record change of its own, and the two specs and the design changed, before it is built. Until then the selected tab shows none. `float-a-pane-above-the-splits` meets the same question for a minimised pane, so one answer should serve both.

@@ -1,0 +1,56 @@
+# A program that finished on the left and one that failed on the right. A click in the failed one
+# dismisses its red bar, and then a key in the finished one its green bar.
+program = ["sh", "-c", "read line; exit 0"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "read line; echo 'error: address already in use'; exit 3"]
+
+[[step]]
+expect_shown_tab = { tabs = 1, shown = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+key = "cmd-alt-left"
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+wait_ms = 400
+
+[[step]]
+mouse = "down"
+x = 700.0
+y = 400.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "up"
+x = 700.0
+y = 400.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 400
+
+[[step]]
+key = "cmd-alt-left"
+expect_tab = { panes = 2, current = 1 }
+
+[[step]]
+key = "a"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 400

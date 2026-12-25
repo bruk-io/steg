@@ -314,6 +314,9 @@ fn unset(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
     if param_bool(request, "zoomed") == Some(true) {
         unfill(tree, id)?;
     }
+    if param_bool(request, "status") == Some(true) {
+        tree.acknowledge_pane(id).map_err(map_kernel_error)?;
+    }
     Ok(Outcome::Nothing)
 }
 

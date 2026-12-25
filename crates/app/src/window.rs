@@ -649,6 +649,7 @@ impl Phase {
     /// keyed to that pane's own state instead of `current_pane_and_writer_mut`'s own
     /// stale-during-the-gap resolution. A pane that has already ended is no different, but that
     /// nothing is reported to it: a click there selects text (`a-window-to-work-in` C-ended).
+    /// A click anywhere in a pane, its caption too, ends its finished or failed status (R83).
     fn press(&mut self, event: &MouseDownEvent) -> Pressed {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
@@ -711,6 +712,7 @@ impl Phase {
         // calls only with an `Ordinary` literal built fresh for the call (which would
         // leave the `Focus(_) => None` arm unreachable here, and the property unproven).
         let outcome = mouse::mouse_down_outcome(hit, current);
+        dismiss_status(attachment, hit);
 
         let Attachment { panes, writer, .. } = &mut **attachment;
         let state = panes
@@ -1251,7 +1253,8 @@ impl Phase {
         self.send_to_current_pane(bytes);
     }
 
-    /// Something was typed for the current pane, whether or not its program has ended.
+    /// Something was typed for the current pane, whether or not its program has ended. The server
+    /// sees what is typed to one that runs, and ends its status; of the others it has to be told.
     fn note_typed(&mut self, typed: ended::Typed) {
         let Self::Attached(attachment) = self else {
             return;
@@ -1260,6 +1263,9 @@ impl Phase {
         if let Some(state) = attachment.panes.get(&pane) {
             let is_line = state.ended.is_some() || !state.model.borrow().alternate_screen();
             attachment.lines.typed(pane, typed, is_line);
+            if state.ended.is_some() {
+                dismiss_status(attachment, pane);
+            }
         }
     }
 
@@ -1314,13 +1320,18 @@ impl Phase {
         }
         .does();
         match does {
-            Does::Nothing => {}
+            // Still held from before the program ended.
+            Does::Nothing if event.is_held => {}
+            Does::Nothing => dismiss_status(attachment, pane),
             Does::EndLine => self.note_typed(ended::Typed::Return),
             Does::ScrollBack => {
                 state.scrollback.borrow_mut().reset();
                 self.note_typed(ended::Typed::Return);
             }
-            Does::Run => run_again(attachment, pane),
+            Does::Run => {
+                run_again(attachment, pane);
+                dismiss_status(attachment, pane);
+            }
         }
         true
     }
@@ -2557,6 +2568,23 @@ fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
         let tag = send_call(attachment, "pane.focus", params);
         attachment.unanswered_focus_request = Some((tag, pane));
         used(attachment, pane);
+    }
+}
+
+/// Tells the server the person has dealt with `pane`, if it has finished or failed (R83; doc-14,
+/// Status). What is drawn follows the server's event, and a server too old to know of it refuses.
+fn dismiss_status(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    let status = attachment
+        .records
+        .get(&pane)
+        .and_then(|record| record.status);
+    match status {
+        Some(steg_sdk::Status::Finished | steg_sdk::Status::Failed { .. }) => {}
+        Some(steg_sdk::Status::Running) | None => return,
+    }
+    if let Some(mut params) = params_for_pane(attachment, pane) {
+        params.insert("status".to_owned(), Value::Bool(true));
+        send_call(attachment, "pane.unset", params);
     }
 }
 
@@ -10460,8 +10488,8 @@ mod attachment_tests {
 
     use futures::channel::mpsc::UnboundedReceiver;
     use gpui::{
-        Bounds, Keystroke, MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, Subscription,
-        Task, TouchPhase, point, px,
+        Bounds, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent,
+        Subscription, Task, TouchPhase, point, px,
     };
     use serde_json::{Map, Value, json};
     use steg_sdk::{
@@ -10475,7 +10503,7 @@ mod attachment_tests {
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, apply_update,
         current_pane_for_display, declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
-        view_top,
+        read_panes, view_top,
     };
     use crate::actions::{PaneAction, SessionAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
@@ -10986,6 +11014,114 @@ mod attachment_tests {
         phase.press(&left_press(450.0, 200.0));
         phase.act(PaneAction::Close, false);
         assert_eq!(server.next(), call_on("pane.close", 2));
+    }
+
+    /// Reads a record of pane 2 with this status, as a fetch of the tab's panes does.
+    fn give_status(phase: &mut Phase, status: Value) {
+        let Phase::Attached(attachment) = phase else {
+            panic!("attached");
+        };
+        let records = json!([pane_record(2, status)]);
+        assert!(read_panes(attachment, Ok(records)));
+    }
+
+    fn dismissal() -> Sent {
+        let Sent::Call(method, mut params) = call_on("pane.unset", 2) else {
+            unreachable!("a call");
+        };
+        params.insert("status".to_owned(), json!(true));
+        Sent::Call(method, params)
+    }
+
+    /// R83: "sooner on a key press or click in that pane".
+    #[test]
+    fn a_click_in_a_finished_or_failed_pane_dismisses_its_status() {
+        for (status, y) in [
+            (json!("finished"), 200.0),
+            (json!({"failed": {"exit_code": 1}}), 200.0),
+            // Its caption.
+            (json!({"failed": {"exit_code": 1}}), 20.0),
+        ] {
+            let (mut phase, mut server) = attached(side_by_side(), 1);
+            give_status(&mut phase, status);
+            phase.press(&left_press(450.0, y));
+            assert_eq!(server.next(), dismissal());
+            assert_eq!(server.next(), call_on("pane.focus", 2));
+            // The one already current, too.
+            phase.press(&left_press(450.0, y));
+            assert_eq!(server.next(), dismissal());
+            // What an older server says.
+            server.answer(&mut phase, "pane.unset", refused());
+            phase.handle_tree_event(&TreeEvent::PaneStatusChanged {
+                pane: pane(2),
+                status: None,
+            });
+            phase.press(&left_press(450.0, y));
+            phase.act(PaneAction::Close, false);
+            while let Sent::Call(method, _) = server.next() {
+                assert_ne!(method, "pane.unset", "nothing is left to dismiss");
+                if method == "pane.close" {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_leaves_a_running_status_and_another_panes_alone() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        give_status(&mut phase, json!("running"));
+        phase.press(&left_press(450.0, 200.0));
+        assert_eq!(server.next(), call_on("pane.focus", 2));
+        give_status(&mut phase, json!("finished"));
+        phase.press(&left_press(100.0, 200.0));
+        assert_eq!(server.next(), call_on("pane.focus", 1));
+    }
+
+    /// Its stream has closed, so no key pressed there reaches the server as input.
+    #[test]
+    fn a_key_in_an_ended_pane_dismisses_its_status() {
+        let failed = || json!({"failed": {"exit_code": 1}});
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        end(&mut phase, 2);
+        for key_name in ["a", "up", "escape"] {
+            give_status(&mut phase, failed());
+            assert!(phase.type_key(&key(key_name)));
+            assert_eq!(server.next(), dismissal(), "{key_name}");
+        }
+        phase.send_typed(b"b".to_vec());
+        assert_eq!(server.next(), dismissal());
+    }
+
+    /// A Return too early to run the program again is still a key press; one held since before
+    /// the program ended is not.
+    #[test]
+    fn a_return_in_an_ended_pane_dismisses_its_status_unless_held() {
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        end(&mut phase, 2);
+        give_status(&mut phase, json!("finished"));
+        let mut press = KeyDownEvent {
+            keystroke: key("enter"),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        assert!(phase.press_return(&press, false, false));
+        press.is_held = false;
+        assert!(phase.press_return(&press, false, false));
+        phase.act(PaneAction::Close, false);
+        assert_eq!(server.next(), dismissal());
+        assert_eq!(server.next(), call_on("pane.close", 2));
+    }
+
+    /// The server sees that key as input, and ends the status itself.
+    #[test]
+    fn a_key_for_a_running_program_asks_nothing_more() {
+        let (mut phase, mut server) = attached(side_by_side(), 2);
+        give_status(&mut phase, json!("finished"));
+        phase.type_key(&key("a"));
+        phase.type_key(&key("b"));
+        assert_eq!(server.next(), typed(8, b"a"));
+        assert_eq!(server.next(), typed(8, b"b"));
     }
 
     fn click(phase: &mut Phase, id: u64, action: PaneAction, click_count: usize) {

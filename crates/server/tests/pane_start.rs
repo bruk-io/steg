@@ -204,7 +204,7 @@ impl Client {
         self.call("event.watch", json!({"all": true})).unwrap();
     }
 
-    fn event(&mut self, what: &str, wanted: impl Fn(&TreeEvent) -> bool) {
+    fn event(&mut self, what: &str, mut wanted: impl FnMut(&TreeEvent) -> bool) {
         self.read_until(what, |incoming| {
             let Incoming::Event { name, body } = incoming else {
                 return None;
@@ -463,4 +463,54 @@ fn what_is_typed_reaches_the_new_run() {
     client
         .call("pane.close", json!({"target": pane, "force": true}))
         .unwrap();
+}
+
+/// R83, and doc-14, Status: `pane.unset` with `status` ends a finished or failed status, says so
+/// once, and leaves everything else, a running status among it.
+#[test]
+fn a_status_can_be_dismissed_once_its_program_has_ended() {
+    let server = Server::new();
+    let mut client = Client::new(&server);
+    let mut watcher = Client::new(&server);
+    watcher.watch();
+    let gate = server.folder().join("go");
+    let script = format!(
+        "until [ -e {} ]; do sleep 0.01; done; exit 3",
+        gate.display()
+    );
+    let pane = client.run(&sh(&script), &server.folder());
+
+    let dismiss = json!({"target": pane, "status": true});
+    client.call("pane.unset", dismiss.clone()).unwrap();
+    assert_eq!(client.show(&pane)["status"], json!("running"));
+
+    touch(gate);
+    assert_eq!(client.wait_for_the_end(&pane), 3);
+    let failed = json!({"failed": {"exit_code": 3}});
+    assert_eq!(client.show(&pane)["status"], failed);
+    let keep = json!({"target": pane, "status": false});
+    client.call("pane.unset", keep).unwrap();
+    client.call("pane.unset", json!({"target": pane})).unwrap();
+    assert_eq!(client.show(&pane)["status"], failed);
+
+    client.call("pane.unset", dismiss.clone()).unwrap();
+    let shown = client.show(&pane);
+    assert_eq!(shown["status"], Value::Null);
+    assert_eq!(shown["exit_code"], json!(3), "how it ended is kept");
+    client.call("pane.unset", dismiss).unwrap();
+
+    // Closing it is the last thing told, so every status event is before it.
+    client.call("pane.close", json!({"target": pane})).unwrap();
+    let mut told = Vec::new();
+    watcher.event("the close", |event| {
+        if let TreeEvent::PaneStatusChanged { status, .. } = event {
+            told.push(*status);
+        }
+        matches!(event, TreeEvent::PaneClosed { .. })
+    });
+    assert_eq!(
+        told.iter().filter(|status| status.is_none()).count(),
+        1,
+        "{told:?}"
+    );
 }

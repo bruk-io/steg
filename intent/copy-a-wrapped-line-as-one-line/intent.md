@@ -39,7 +39,7 @@ What it rests on:
 
 ### Q1: Is the copying half part of M1?
 
-doc-1 puts R17 in M1, and R17 asks for copy without saying how a wrapped line is copied. doc-2 puts `--unwrap` on capture at M2 at the earliest. Recommendation: place the copying half in M1, since a broken command fails when pasted, and leave the capture half where doc-2 has it unless an agent's work needs it sooner.
+doc-1 puts R17 in M1, and R17 asks for copy without saying how a wrapped line is copied. doc-2 puts `--unwrap` on capture at M2 at the earliest. Recommendation: deliver both halves together in M1, since a broken command fails when pasted, and doc-1's first principle requires the CLI to do what the app can. That brings `--unwrap` forward from doc-2's "M2 at the earliest", a departure the owner accepts.
 
 ### Q2: Does a capture join wrapped lines by default, or only when asked?
 

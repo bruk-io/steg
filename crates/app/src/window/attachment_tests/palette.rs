@@ -27,6 +27,7 @@ use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 mod closing;
 mod colour;
 mod contrast;
+mod drag_select;
 mod ended;
 mod fills;
 mod find;

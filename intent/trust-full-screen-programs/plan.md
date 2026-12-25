@@ -7,6 +7,8 @@ kind: plan
 
 - third_party/ghostty-vt-patched/src/render.rs
 - third_party/ghostty-vt-patched/README.md
+- third_party/ghostty-vt-patched/render-held.patch (new)
+- third_party/README.md
 - crates/kernel/src/terminal.rs
 - crates/kernel/src/client.rs
 - crates/kernel/src/session.rs
@@ -19,12 +21,14 @@ kind: plan
 - crates/sdk/src/description/methods/tests.rs
 - crates/server/src/pane.rs
 - crates/server/src/connection.rs
-- crates/server/src/dispatch/session.rs
+- crates/server/src/dispatch/mod.rs
+- crates/server/src/dispatch/lookup.rs
 - crates/server/src/dispatch/kernel_error.rs
 - crates/server/src/runtime/mod.rs
 - crates/server/src/runtime/attach.rs
 - crates/server/src/runtime/input.rs
 - crates/server/src/runtime/lifecycle.rs
+- crates/server/src/runtime/events.rs
 - crates/server/src/runtime/window_facts.rs (new)
 - crates/server/tests/marked_frames.rs (new)
 - crates/server/tests/window_facts.rs (new)
@@ -41,14 +45,14 @@ kind: plan
 
 **What must land first.** Nothing. No other intent has to be built, and no decision record changes on the spec's reading of C4. If Bruk reads C4 the other way, a pull request that changes only `docs/decisions/decision-5 - Focus-is-a-path-in-the-servers-tree-and-a-window-belongs-to-the-app.md` lands before Step 2.
 
-**What this shares with other intents.** This plan owns `session.declare-keyboard`, `session.declare-theme-colours`, the replies for modes 2026 and 1004 and for OSC 10 and 11, and the acceptance document. `choose-terminal-colour-themes` owns the themes: the app here declares whatever it draws with, so a chosen theme is declared with no further work, whichever is built first. `press-shift-return-and-other-exact-keys` owns `CSI ? u`, `a-program-copies-to-clipboard` owns OSC 52, and `open-links-from-a-pane` owns OSC 8; each adds its own lines to the acceptance document and test. `hear-that-a-program-rang` and `a-program-copies-to-clipboard` also edit `drain_events`; the edits are apart, in any order. `read-reference-docs-for-the-cli-and-api`, when built, marks both new methods as not usable from the command line.
+**What this shares with other intents.** This plan owns the held frame, `session.declare-keyboard`, `session.declare-theme-colours`, the replies for modes 2026 and 1004 and for OSC 10 and 11, and the acceptance document. `choose-terminal-colour-themes` owns the themes: the app here declares whatever it draws with, so a chosen theme is declared with no further work, whichever is built first. `press-shift-return-and-other-exact-keys` owns `CSI ? u`, `a-program-copies-to-clipboard` owns OSC 52, and `open-links-from-a-pane` owns OSC 8; each adds its own lines to the acceptance document and test. `hear-that-a-program-rang` and `a-program-copies-to-clipboard` also edit `drain_events`; the edits are apart, in any order. `read-reference-docs-for-the-cli-and-api`, when built, marks both new methods as not usable from the command line.
 
 ### Step 1: A redraw marked as one frame is shown as one frame
 - delivers: R7, R8, R9
 
-In `third_party/ghostty-vt-patched/src/render.rs`, add a way to read a `RenderState` again without updating it (`RenderState::held`, returning the `Snapshot`), and list it in that crate's `README.md`.
+In `third_party/ghostty-vt-patched/src/render.rs`, add a way to read a `RenderState` again without updating it (`RenderState::held`, returning the `Snapshot`), and list it in that crate's `README.md`. Record it as the other changes to that crate are: `render-held.patch`, a changed-file notice at the top of `render.rs`, and in `third_party/README.md` the new patch, the files now changed and the check commands that apply each patch to the pristine crate.
 
-In `crates/kernel/src/terminal.rs`, `render` becomes `Rc<RefCell<RenderState>>`, because the engine's callback must own a handle to it. `Terminal::new` registers `Engine::set_render_hold`. When a hold begins the callback updates that same render state from the engine, and keeps beside it what else a `Screen` needs from that moment: the palettes, mouse mode, bracketed paste, application cursor keys, the alternate screen, the size, a tracked reference to the top row of the viewport (`track_grid_ref`), and a hold number one higher than the last. It does not call `clean`, so the dirty rows carry over and the first delta after the hold covers all that changed. The cursor's blink fact is the one read before the piece being written.
+In `crates/kernel/src/terminal.rs`, `render` becomes `Rc<RefCell<RenderState>>`, because the engine's callback must own a handle to it. `Terminal::new` registers `Engine::set_render_hold`. When a hold begins the callback updates that same render state from the engine, and keeps beside it what else a `Screen` needs from that moment: the palettes, mouse mode, bracketed paste, application cursor keys, the alternate screen, the size, a tracked reference to the top row of the viewport (`track_grid_ref`), and a hold number one higher than the last. If `copy-a-wrapped-line-as-one-line` (pull request 463) is on `main`, its wrap list is taken with the held rows, since live entries over held rows would make copy join the wrong rows; if that lands second, it adds the list to the held frame. The `disambiguate_keys` flag of `press-shift-return-and-other-exact-keys` (pull request 471) stays live, because it says how to send keys and not what is drawn. It does not call `clean`, so the dirty rows carry over and the first delta after the hold covers all that changed. The cursor's blink fact is the one read before the piece being written.
 
 While `mode(Mode::SYNC_OUTPUT)` is on, `screen` and `changes_since` build from the held render state and never update it. `changes_since` gives a `Full` of the held frame when the hold number differs from the one it last reported or the caller is not current, and `Unchanged` otherwise; it does not call `clean`. `top_row` of a held frame comes from the tracked reference after the piece's `reconcile_prune`, or is `oldest_row` if that row was pruned or the alternate screen is up. `text`, `page` and `find` are not changed (the exception R7 states). Add `Terminal::held_frame` (the hold number while holding, else none) and `Terminal::end_hold`, which turns the mode off with `set_mode`. `start_again` already turns 2026 off.
 
@@ -63,11 +67,11 @@ A person can try: `printf '\e[?2026h'; echo held; sleep 5` shows `held` after on
 ### Step 2: A program that asks is told when its pane gains and loses the keyboard
 - delivers: R10, R11, R12, R13
 
-In `crates/sdk/src/description/methods/session.rs`, add `session.declare-keyboard`, a session target and a `keyboard` switch (`ValueKind::Boolean`), shaped as `tab.declare-size` in `tab.rs`. Add it to the pinned lists in `methods/tests.rs`, to `HANDLED` in `crates/server/src/dispatch/session.rs`, and to `docs/spec/doc-2 - Spec-CLI.md` (the verbs one noun owns in section 3, section 8's table, and the paragraph on commands that need an attached client) and `docs/spec/doc-14 - Spec-wire-protocol.md` (beside `tab.declare-size`).
+In `crates/sdk/src/description/methods/session.rs`, add `session.declare-keyboard`, a session target and a `keyboard` switch (`ValueKind::Boolean`), shaped as `tab.declare-size` in `tab.rs`. Add it to the pinned lists in `methods/tests.rs`. It needs a client id, which `dispatch` does not have, so answer it in `crates/server/src/connection.rs` as `tab.declare-size` is: add it to `INTERCEPTED_BEFORE_DISPATCH` and the refusing arm in `crates/server/src/dispatch/mod.rs`, and classify it `false` in `DEFAULTABLE_METHODS` (`dispatch/lookup.rs`). Add it to `docs/spec/doc-2 - Spec-CLI.md` (the verbs one noun owns in section 3, section 8's table, and the paragraph on commands that need an attached client) and `docs/spec/doc-14 - Spec-wire-protocol.md` (beside `tab.declare-size`).
 
 In the kernel, `Client` keeps what it declared for each session, and `Tree` gains `declare_keyboard` and `pane_has_keyboard(pane)`. `declare_keyboard` refuses a client that views no pane of the session with a new `Error::ClientNotViewingSession`, mapped in `dispatch/kernel_error.rs` as `ClientNotViewingTab` is. It records no activity, so no client becomes latest. A declaration goes when its client disconnects or stops viewing the session. `pane_has_keyboard` is none until some window has declared for the pane's session, which the session remembers; after that it is true when the pane is the current pane of the current tab and a viewer has declared true.
 
-`crates/server/src/runtime/window_facts.rs` holds one function that works out each pane's answer from the tree and sends a pane worker a command only when its answer changed. Call it wherever the tree can change: at the end of each branch of `Runtime::handle` (`runtime/mod.rs`), in `detach_pane` (`attach.rs`), after `note_input_locked` (`input.rs`), in `disconnect_client` (`lifecycle.rs`, which `connection.rs` calls), and when a new pane's worker is made.
+`crates/server/src/runtime/window_facts.rs` holds one function that works out each pane's answer from the tree and sends a pane worker a command only when its answer changed. Call it wherever the tree can change or who is latest can: at the end of each branch of `Runtime::handle` (`runtime/mod.rs`), in `detach_pane` (`attach.rs`), after `note_input_locked` (`input.rs`), in `disconnect_client` (`lifecycle.rs`, which `connection.rs` calls), at the end of `apply_event_locked` (`events.rs`, where a shell's own exit closes its pane and makes another current), after `declare_keyboard` and `declare_theme_colours` (neither reaches `Runtime::handle`), after the two size declarations (`runtime/input.rs`), which change who is latest, and when a new pane's worker is made.
 
 In the kernel, `Terminal::set_keyboard` keeps the fact and, when mode 1004 is on and the fact changed, adds `CSI I` or `CSI O` to `replies`. After each piece written, a change of the mode from off to on adds one report of the present fact, or nothing when there is none. `pane.rs` sends these with `send_replies`, so they go through `ProgramInput::reply` and never through `pane.send` or `note_input`. `is_reply_to_pass_on` now also passes `CSI ? 1004 ; n $ y`.
 
@@ -80,15 +84,15 @@ A person can try: `printf '\e[?1004h'; cat -v`, then switch panes and apps and s
 ### Step 3: A program that asks for the text or ground colour is told the window's
 - delivers: R14, R15, R16
 
-Add `ThemeColours { text: Rgb, background: Rgb }` to `crates/sdk/src/screen.rs` and export it. Add `session.declare-theme-colours` with `--text` and `--background`, each exactly `#rrggbb` and refused otherwise, parsed at the boundary into `Rgb`; add it to the same lists and documents as Step 2's method, and dispatch it the same way.
+Add `ThemeColours { text: Rgb, background: Rgb }` to `crates/sdk/src/screen.rs` and export it. Add `session.declare-theme-colours` with `--text` and `--background`, each exactly `#rrggbb` and refused otherwise, parsed at the boundary into `Rgb`; add it to the same lists and documents as Step 2's method, and intercept and classify it the same way.
 
 `Client` keeps the colours it declared for a session and the order of declaring; declaring is not activity. `Tree::session_theme_colours` answers with those of the declaring viewer that is latest by `latest_client`'s order (activity tick, then most recent declaration). The session remembers the last answer, updated before a declaring viewer leaves, so it outlives the window. `window_facts.rs` sends it to every pane of the session, new ones included.
 
-In `crates/kernel/src/terminal.rs`, `Terminal::set_theme_colours` sets `set_default_fg_color` and `set_default_bg_color`, so that the engine answers, and keeps the two values. `drain_events` never passes on the engine's OSC bytes: for each reply beginning `OSC 10 ;` or `OSC 11 ;` it writes its own from the kept numbers, in the engine's `rgb:` form, ending in ST or BEL as the engine's did. So a colour the program set itself changes nothing. With nothing declared it writes nothing. OSC 4, OSC 12 and `CSI ? 996 n` stay unanswered. Check by test that setting the defaults changes no row sent to a client.
+In `crates/kernel/src/terminal.rs`, `Terminal::set_theme_colours` sets `set_default_fg_color` and `set_default_bg_color`, so that the engine answers, and keeps the two values. `drain_events` never passes on the engine's OSC bytes. The engine joins the answers to one sequence into a single write (`colorOperation`, `third_party/ghostty/src/terminal/stream_terminal.zig`), so `OSC 10;?;?` gives one reply holding both: split a colour reply at each terminator, and for each part beginning `OSC 10 ;` or `OSC 11 ;` write one answer from the kept numbers, in the engine's `rgb:` form, ending in ST or BEL as the engine's did. Drop every other part. So a colour the program set itself changes nothing. With nothing declared it writes nothing. OSC 4, OSC 12 and `CSI ? 996 n` stay unanswered. Check by test that setting the defaults changes no row sent to a client.
 
 In the app, `render` declares `terminal_theme.fg` and `terminal_theme.bg` when they or the session differ from what was last declared, which covers a change of light or dark and of the chosen theme.
 
-Tests: kernel tests of each reply and of no reply, `terminal_replies.rs` and `window_facts.rs`.
+Tests: kernel tests of each reply and of no reply, of `OSC 10;?;?`, and of one sequence that also asks for OSC 12 after the program has set a cursor colour, `terminal_replies.rs` and `window_facts.rs`.
 
 A person can try, in a light and a dark window: `printf '\e]11;?\a'; cat -v` shows the theme's background.
 
@@ -99,7 +103,7 @@ A person can try, in a light and a dark window: `printf '\e]11;?\a'; cat -v` sho
 
 `crates/server/tests/full_screen_programs.rs` is one `#[ignore]` test, so `just test` and `just check` never run it. It starts a real server on a socket of its own, with a `LoginShell` whose home is a temporary directory and whose environment holds only `PATH`; tmux gets a socket and `TMUX_TMPDIR` there and no config file. It attaches, declares size, keyboard and colours, and runs vim, htop and tmux in real panes. Machine lines: it starts and draws; it redraws at a new declared size; quitting puts back a marker printed before; and for those that use them, truecolour, mouse, pasted text, focus and colours. vim is the witness for the last two, writing what it was told to a file in the temporary home. htop is sent only its quit key. A missing program or a line that cannot be run is a failed line. It closes its own panes, kills its own tmux server and stops its server, and signals nothing else.
 
-The test builds the record from typed values only (date, commit, version numbers cut to digits and dots, line id, pass, fail or not run), appends it to the results section, then fails if any line failed. It refuses to record on a tree with uncommitted changes. Lines by hand are written "not run". A new recipe `just check-full-screen` runs it with `--ignored`; it is not a dependency of `check`.
+The test builds the record from typed values only (date, commit, version numbers cut to digits and dots, line id, pass, fail or not run), appends it to the results section, then fails if any line failed. It refuses to record on a tree with uncommitted changes, leaving `docs/acceptance/full-screen-programs.md` out of that check, since it cannot change what was tested and each run appends to it. Lines by hand are written "not run". A new recipe `just check-full-screen` runs it with `--ignored`; it is not a dependency of `check`.
 
 A person can try: `just check-full-screen`, then read the new record.
 
@@ -135,7 +139,7 @@ The acceptance document gets the short list, written so Bruk can follow it in th
 - **R8**: a kernel test and a `marked_frames.rs` test of end and begin in one write, over and over, each seen.
 - **R9**: `marked_frames.rs`: a mark never ended shows what was written after about one second and not before; a second `?2026h` does not restart it; resize, reset and program exit each end it with nothing lost.
 - **R10**: `terminal_replies.rs`: a real program asking about 2026 and 1004 is told; asking about another mode is answered as before.
-- **R11**: `window_facts.rs`: one report for each change by pane focus, split, close, tab, session, detach, disconnect and window declaration, from the window and from the CLI; a window test that opening the palette or find declares nothing.
+- **R11**: `window_facts.rs`: one report for each change by pane focus, split, close, a shell's own exit, tab, session, detach, disconnect and window declaration, from the window and from the CLI; a window test that opening the palette or find declares nothing.
 - **R12**: kernel tests of off to on with the fact true, false and absent.
 - **R13**: `window_facts.rs`: after a report the latest client, pane sizes and a pane's status are unchanged, and a pane without the mode is sent nothing.
 - **R14**: `terminal_replies.rs` and `window_facts.rs`: OSC 10 and 11 give the latest window's colours, unchanged by the program's own OSC 10 and 11; a window test that a change of theme declares again.

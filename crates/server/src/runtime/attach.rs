@@ -343,29 +343,26 @@ mod tests {
     use crate::outbound::Outbound;
     use crate::pty::RealLauncher;
     use crate::runtime::testing::{TEST_GRACE, TEST_TICK, login, test_random};
+    use crate::test_support::held_pane::{HOLDING_SIZE, HoldingLauncher};
 
     /// TASK-1.47 review's own Important finding: `attach_pane` used to
     /// call `PaneHandle::attach` - an unbounded wait for the worker's own
     /// reply, since it must answer with the pane's real screen, never a
     /// stale one - while still holding this `Runtime`'s one state lock.
-    /// A pane whose worker is busy (here: flooded with so much stdin
-    /// that it blocks inside a real `write_all`, writing to a program
-    /// that never reads it) held that lock hostage, which every other
+    /// A pane whose worker is busy (here: held by `HoldingLauncher`)
+    /// held that lock hostage, which every other
     /// request on the server needs too - proven here directly on the
     /// lock, not through a real socket: the stuck attach runs on its own
-    /// thread, deliberately never joined (even once fixed, there is no
-    /// bound on how long a program that never reads its own stdin keeps
-    /// a `write_all` blocked - only this test's own process exiting ever
-    /// ends it, which abandoning the thread, rather than joining it,
-    /// costs nothing for); what this asserts is that a completely
+    /// thread, and what this asserts is that a completely
     /// unrelated request, on a healthy pane, answers within a short
     /// bound regardless.
     #[test]
     fn attach_pane_on_a_busy_panes_own_worker_does_not_stall_an_unrelated_requests_lock() {
         use steg_sdk::{ClientKind, Request};
 
+        let launcher = Arc::new(HoldingLauncher::default());
         let runtime = Arc::new(Runtime::new(
-            Arc::new(RealLauncher::default()),
+            Arc::clone(&launcher) as _,
             login(),
             TEST_GRACE,
             TEST_TICK,
@@ -421,26 +418,12 @@ mod tests {
             (pane, format!("{busy_session_id}:{}.{pane}", tab.id()))
         };
 
-        // Floods the busy pane's own worker: `exec sleep 100` never
-        // reads its stdin at all, so the pty's own kernel buffer fills
-        // and the worker's `PaneCommand::Input` handler blocks inside a
-        // real `write_all` - confirmed necessary by this test's own
-        // negative control (reverting `attach_pane` to hold the lock
-        // across its wait makes the assertion below fail, not hang: the
-        // flood itself, independent of that revert, is what the stuck
-        // -ness depends on). Sized generously (TASK-1.114's own worker
-        // found, independently, that a much smaller flood - 70 MB - let
-        // the worker catch up before the real check ran at all, passing
-        // for the wrong reason) so the stuck window comfortably outlasts
-        // this test's own bound, confirmed below rather than assumed.
         {
             let state = runtime.state.lock().unwrap();
-            let handle = state.panes.get(&busy_pane).unwrap();
-            let chunk = vec![b'x'; 70 * 1024 * 1024];
-            for _ in 0..15 {
-                let _ = handle.send_input(chunk.clone());
-            }
+            let (cols, rows) = HOLDING_SIZE;
+            state.panes[&busy_pane].resize(cols, rows).unwrap();
         }
+        launcher.wait_until_held();
 
         let client = runtime.connect_client(ClientKind::Cli, None);
         let outbound = Arc::new(Outbound::new());
@@ -454,14 +437,9 @@ mod tests {
         let stuck_runtime = Arc::clone(&runtime);
         let stuck_description = description.clone();
         let stuck_context = context;
-        // Signals when (if ever, within this test's own lifetime) the
-        // stuck attach finally answers - not joined (there is no bound
-        // on how long a program that never reads its own stdin keeps a
-        // `write_all` blocked, even once this is fixed), but checked
-        // below with a non-blocking `try_recv`, so this test confirms
-        // the stuck attach is genuinely still unanswered at the moment
-        // the real check runs, rather than assuming the flood above was
-        // large enough.
+        // Signals when the stuck attach finally answers, checked below:
+        // unanswered while the real check runs, and answered once the
+        // pane is let go.
         let (done_tx, done_rx) = mpsc::channel::<()>();
         thread::spawn(move || {
             let _ = stuck_runtime.attach_pane(
@@ -486,12 +464,7 @@ mod tests {
         // assumed). Run on its own thread instead, answered through a
         // channel this test waits on with a real, bounded `recv_timeout`
         // - the one thing in `std` that can actually time out a wait on
-        // another thread's own lock. (TASK-1.125 review's own nit: a
-        // `done_rx` check right here, immediately after spawning, would
-        // prove nothing - the spawned thread may not even have started
-        // yet, so it could pass regardless of whether the flood below
-        // ever stuck anything. The one check that matters is after the
-        // real wait, below.)
+        // another thread's own lock.
         let show_request = Request {
             method: "pane.show".to_string(),
             params: serde_json::json!({"target": other_target})
@@ -524,6 +497,10 @@ mod tests {
             "the stuck attach answered during the real check - it was not actually \
              stuck, so this run proves nothing"
         );
+        launcher.let_go();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stuck attach must answer once its pane goes on");
     }
 
     /// TASK-1.47 review: releasing `attach_pane`'s own lock before

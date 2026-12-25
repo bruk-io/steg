@@ -691,9 +691,10 @@ struct StartedRun {
 }
 
 impl PaneHandle {
-    /// Sends bytes to the program's standard input. A no-op, not an
-    /// error, if no program is currently running (between an exit and a
-    /// restart).
+    /// Sends bytes to the program's standard input, without waiting for
+    /// it to read them. A no-op, not an error, if no program is currently
+    /// running (between an exit and a restart), or if too much sent
+    /// before is still unread ([`crate::program_input`]).
     ///
     /// # Errors
     ///
@@ -745,9 +746,8 @@ impl PaneHandle {
     /// own reply is awaited - most importantly, `Runtime`'s state lock,
     /// which a caller reaching this pane through a locked `state.panes.
     /// get(...)` would otherwise still be holding (TASK-1.47 review: a
-    /// pane whose worker is busy, e.g. a program flooding its own stdin
-    /// mid-`write_all`, must never stall every other request on the
-    /// server behind the same lock). Cloning `Sender<PaneCommand>` is
+    /// pane whose worker is busy must never stall every other request on
+    /// the server behind the same lock). Cloning `Sender<PaneCommand>` is
     /// cheap (an `Arc` bump inside `std::sync::mpsc`), and pins the
     /// caller to *this* worker's own channel - even if the pane's own id
     /// is later reused by a new pane after the lock is released, a stale
@@ -773,8 +773,7 @@ impl PaneHandle {
     /// [`PaneHandle::attach_sender`] exists, and the same shape: a caller
     /// clones this out from under `Runtime`'s state lock, drops the lock,
     /// then calls [`CaptureSender::capture`] unlocked, so a pane whose
-    /// worker is busy (a program that never reads its own stdin, wedged
-    /// on one large write) delays only its own capture, never every other
+    /// worker is busy delays only its own capture, never every other
     /// request on the server.
     pub(crate) fn capture_sender(&self) -> CaptureSender {
         CaptureSender(self.commands.clone())
@@ -1049,9 +1048,8 @@ fn send_attach(
 /// (TASK-1.47 review) - see [`PaneHandle::attach_sender`]'s own doc for
 /// why this exists: `Runtime::attach_pane` clones one out from under its
 /// state lock, drops the lock, then calls [`AttachSender::attach`]
-/// unlocked, so a pane whose worker is busy (a program flooding its own
-/// stdin, mid-`write_all`) never holds every other request on the server
-/// hostage behind the same lock.
+/// unlocked, so a pane whose worker is busy never holds every other
+/// request on the server hostage behind the same lock.
 #[derive(Clone)]
 pub(crate) struct AttachSender(Sender<PaneCommand>);
 
@@ -3107,9 +3105,8 @@ mod capture_tests {
     /// end of the channel is indistinguishable, from `CaptureSender::
     /// capture`'s own point of view, from a worker that is genuinely busy
     /// with something ahead of this command in its queue (the real,
-    /// end-to-end proof of *that* - a program that never reads its own
-    /// stdin, wedging a real `write_all` - is `runtime::input::tests::
-    /// capture_and_dispatch_on_a_busy_panes_own_worker_does_not_stall_an_
+    /// end-to-end proof of *that*, with a pane's worker really held, is
+    /// `runtime::input::tests::capture_and_dispatch_on_a_busy_panes_own_worker_does_not_stall_an_
     /// unrelated_requests_lock`, through the real `Runtime`; this test
     /// only needs to prove the bounded-wait mechanism itself). `super::
     /// CaptureSender`'s own field is private to `pane` and its

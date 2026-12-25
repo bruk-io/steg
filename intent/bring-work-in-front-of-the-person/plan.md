@@ -45,9 +45,9 @@ Every step ends with `just check`. One builder, in this order.
 
 **What must be on `main` first.**
 
-- Steps 1 to 3 need nothing.
-- Step 4 should follow a pull request that changes only decision-4 row B1, so that only a new pane or tab takes focus by default (spec C4). That is its own pull request, not written here. The matching edit to doc-2 section 5 follows it.
-- Step 5 needs `a-program-copies-to-clipboard` built. It is not: nothing on `main` sends `pane.copied` or writes a program's copy to the clipboard.
+- Steps 1 to 4 need nothing.
+- Step 5 should follow a pull request that changes only decision-4 row B1, so that only a new pane or tab takes focus by default (spec C4). That is its own pull request, not written here. The matching edit to doc-2 section 5 follows it.
+- Step 6 needs `a-program-copies-to-clipboard` built. It is not: nothing on `main` sends `pane.copied` or writes a program's copy to the clipboard.
 
 **What neighbouring specs share.** This plan owns the addressed request, the four client events and `last_active`. No other intent should add them. `open-more-than-one-window` later replaces R9 (its R16) and R12 (its R17), and `work-in-sessions-on-another-mac` R24 replaces that R16. So keep "may this session copy" and "note that this client was active" in one function each.
 
@@ -75,49 +75,54 @@ In `crates/app`, the new variants join the exhaustive matches in `window.rs` (`n
 
 To try: `steg event watch --all`, then open and close the app.
 
-### Step 3: `session focus` makes a window show a session
-- delivers: R1, R2, R3, R4, R5, R6, R7, R8
+### Step 3: The window knows how to obey a request to show a session
+- delivers: R6, R7, R8
 
-The server and the app land together: an app that obeys without R7 and R8 could send keys to a program the person cannot see.
+The app half comes first, because an app that obeys without R7 and R8 could send keys to a program the person cannot see. Nothing on `main` sends the event until step 4.
 
-Server:
+- `crates/sdk/src/tree_event.rs` and `description/methods/event.rs` gain `session.focus_requested` (`session`, optional `pane`), and the count in `description/methods/tests.rs` becomes 22. Its description says only the addressed window is sent it, so `--for session.focus_requested` prints nothing.
+- `crates/app/src/shown.rs` (new) holds the two times (5 seconds, 1 second) and one pure function from what the window is doing and the time now to obey or drop (R7). Its inputs: the last key, paste or committed text, with the pane it went to if it was Return with no modifier; palette open (which covers an unanswered question); find open; input method composing; a mouse button or split border held; a person's choice on its way (`hold`, `asked_session`, `asked_tab` or `new_session`).
+- `window.rs` records the last input from `on_key_down`, `paste` and `replace_text_in_range`, reading `self.clock`, never `Instant::now`. The new variant joins the matches beside step 2's.
+- On the event, a request for the session already shown does nothing. A dropped one is forgotten. An obeyed one sets `asked_session` without `start_hold`, records a pending request and starts a reconciliation cycle, which reads the session whole before anything changes.
+- **The finished read is not committed where it lands.** The window keeps it, asks for a repaint, and commits it inside `render`, before building the frame's elements, so the commit and the first frame that draws the session are one. Input and drawing run one at a time on the app's main thread, so there is no moment between them.
+- Until that `render`, the old session is shown and takes input. Any key, paste, committed or marked text, or mouse press clears the request, `asked_session` and a read waiting to be committed, then goes on as usual to what is on screen (R8). A read still under way is then stale.
+- For 1 second from that `render`, `on_key_down`, `on_key_up`, `paste`, `replace_text_in_range` and `replace_and_mark_text_in_range` send nothing to a program and keep nothing. A mouse press is not dropped: it lands on the session the person now sees, as R8 names only keys, pastes and committed text.
+- Call nothing that activates, raises or unhides the window (R6).
 
-- `tree_event.rs` and `event.rs` gain `session.focus_requested` (`session`, optional `pane`), and the count becomes 22. Its description says only the addressed window is sent it, so `--for session.focus_requested` prints nothing.
+Tested against the app's fake server. Nothing to try by hand.
+
+### Step 4: `session focus` makes a window show a session
+- delivers: R1, R2, R3, R4, R5
+
+This switches step 3 on.
+
 - `shapes.rs` and `errors.rs` gain an error code `ClientCannotShow` with exit status 1, for a client that is not a window or is not listening (R3). No existing code with status 1 means this.
 - `runtime/show.rs` (new) is called from `Runtime::handle` in `runtime/mod.rs` for `session.focus`, so `api.call` reaches it too. It resolves the session with `target_session`, except that with no target and a `default_pane` still in the tree it takes the session that owns that pane now (R5: a moved pane's `STEG_SESSION` is stale). Outside a pane with no session, `target_session` already refuses with `BadRequest`, status 2; keep `session.focus` as `false` in `dispatch/lookup.rs`.
 - It then chooses the client. With `--client`: `Tree::resolve_client`, then check the kind is `app` and its `Subscriber` has a filter. Without: the only `app` client. None is `NoSuchTarget` and more than one is `AmbiguousTarget`, both status 3, with a message saying which, and one candidate line per window giving identifier, label and the sessions it views.
 - It queues the event on that subscriber alone, past its session and name filters, and answers once queued. `context.default_pane` goes in `pane`. Nothing else is broadcast.
 - The `focus` arm in `dispatch/session.rs` stays `not_implemented_yet`, naming the runtime as `event.watch` does. Update that case and its neighbours in `tests/dispatch/cross_cutting.rs`.
 
-App:
-
-- `crates/app/src/shown.rs` (new) holds the two times (5 seconds, 1 second) and one pure function from what the window is doing and the time now to obey or drop (R7). Its inputs: the last key, paste or committed text, with the pane it went to if it was Return with no modifier; palette open (which covers an unanswered question); find open; input method composing; a mouse button or split border held; a person's choice on its way (`hold`, `asked_session`, `asked_tab` or `new_session`).
-- `window.rs` records the last input from `on_key_down`, `paste` and `replace_text_in_range`, reading `self.clock`, never `Instant::now`.
-- On the event, a request for the session already shown does nothing. A dropped one is forgotten. An obeyed one sets `asked_session` without `start_hold`, records a pending request and starts a reconciliation cycle, which reads the session whole before anything changes.
-- While pending, any key, paste, committed or marked text, or mouse press clears the request and `asked_session`, then goes on as usual (R8). A read already under way is then stale and is not committed.
-- From the commit until 1 second after the first frame that draws the session, `on_key_down`, `on_key_up`, `paste`, `replace_text_in_range` and `replace_and_mark_text_in_range` send nothing to a program and keep nothing.
-- Call nothing that activates, raises or unhides the window (R6).
-
 To try: with the app open on one session, run `sleep 6; steg session focus <other>` in it and watch it change; run it again and type during the wait.
 
-### Step 4: `session new --focus` opens the new session in the window
+### Step 5: `session new --focus` opens the new session in the window
 - delivers: R10, R11
 
-`runtime/show.rs` handles `session.new` when `focus` is present and true: choose the window first, as in step 3, then call `start_and_dispatch`, then queue `session.focus_requested` for the new session, so it follows `session.created`. A refusal makes nothing. If the window leaves between the choice and the send, the session is still made and its identifier returned. Without `focus`, and with `false`, `session.new` is unchanged.
+`runtime/show.rs` handles `session.new` when `focus` is present and true: choose the window first, as in step 4, then call `start_and_dispatch`, then queue `session.focus_requested` for the new session, so it follows `session.created`. A refusal makes nothing. If the window leaves between the choice and the send, the session is still made and its identifier returned. Without `focus`, and with `false`, `session.new` is unchanged.
 
 `description/methods/session.rs`: the help for `session new --focus` says it shows the session in a window and is off unless given. The app's own `session.new` sends no `focus` and stays as it is.
 
 To try: `steg session new --focus` from a pane.
 
-### Step 5: a session a command put in the window cannot copy until the person acts
+### Step 6: a session a command put in the window cannot copy until the person acts
 - delivers: R9
 
 Waits for `a-program-copies-to-clipboard` to be built (see above). `window.rs`: a commit that came from a command marks the shown session. A key, paste or click that is not dropped under step 3 clears the mark; so does the person choosing a session. Where the app handles `pane.copied`, it writes nothing while the mark is set. The text is dropped, not kept. That handler also has to meet the clipboard spec's R3 for any pane of the shown session.
 
 ## Risks
 
-- Step 3 is the riskiest. `window.rs` assumes a change of session is the person's and holds their typing for it; a command's request must take the same reading path with none of that hold. A missed way for a cycle to end would leave a request pending, or input dropped for good. Every end (commit, abandoned read, session closed, disconnect) has to clear it.
-- A key can arrive between the commit and the first frame. The plan drops it rather than undoing the change, so for that frame the window does not "stay as it was" as R8's first sentence says. No key reaches an unseen program either way. The reviewer should judge this.
+- Step 3 is the riskiest. `window.rs` assumes a change of session is the person's and holds their typing for it; a command's request must take the same reading path with none of that hold. A missed way for a cycle to end would leave a request pending, or input dropped for good. Every end (commit, abandoned read, input, session closed, disconnect) has to clear it.
+- The commit waits for `render`, so a window that is not being drawn (minimised, or wholly hidden, if the system stops its frames) shows the session only when it is next drawn. Its conditions under R7 are judged when the request arrives, and the second of dropped input starts at that draw.
+- Plans written before step 3 was split (`open-more-than-one-window`, `read-reference-docs-for-the-cli-and-api`) name this plan's steps by the old numbers: their step 3 is steps 3 and 4 here, their 4 is 5, their 5 is 6.
 - Step 2 changes what every watch receives: each `steg` command now makes two events. Tests that read events in a fixed order, or assert that nothing arrives, will need to skip them (`tests/events.rs`, `tests/runtime.rs`, `cli_send_and_watch.rs`). A watch that falls 256 frames behind is disconnected, and now gets there sooner.
 - R14: the app attaches the new tab's panes before detaching the old, so a tab change sends nothing. Closing every pane it views sends `stopped_viewing` and then `started_viewing`, which R14 allows. Re-attaching a single ended pane detaches first and would send the same pair; test it.
 - An older `steg` cannot read the new error code and will report a bad reply in place of the message.
@@ -135,7 +140,7 @@ Waits for `a-program-copies-to-clipboard` to be built (see above). `window.rs`: 
 - R5: `cli_session_focus.rs`: outside a pane with one session, status 2; with the pane variables set, that pane's session, also after `pane move` to another session.
 - R6: the reviewer reads that the path calls no activate, raise or unhide. The owner checks with another app in front.
 - R7: unit tests in `shown.rs`, one for each condition, both sides of 5 seconds, and the Return exception against another pane, a modifier and a later key. App tests that a dropped request is not applied once the condition ends.
-- R8: app tests with a set clock: a key, a paste and a click while pending leave the old session shown and reach its pane; after the draw, input at 0.9 seconds reaches no program and is not sent later, and at 1.1 seconds it does.
+- R8: app tests with a set clock: a key, a paste and a click while pending leave the old session shown and reach its pane; a key and a click delivered after the read has landed and before the window is drawn do the same; after the draw, input at 0.9 seconds reaches no program and is not sent later, and at 1.1 seconds it does.
 - R9: app tests: a copy after a command's change leaves the test clipboard alone; after a click or key it is written; after the person's own choice it is written.
 - R10: `tests/show.rs`: the identifier comes back, the window receives `session.created` then the request; with no `focus` and with `false` no window receives a request. `cli_session_focus.rs` checks `--focus`, `--no-focus` and neither.
 - R11: `tests/show.rs`: with no window and with two, status 3, and `session list` and the started programs are unchanged.

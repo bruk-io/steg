@@ -162,3 +162,50 @@ fn an_on_demand_server_with_no_clients_stops_itself_and_a_fresh_connect_afterwar
     second.child.wait().ok();
     second.done = true;
 }
+
+/// doc-8 R3, through the real command: `steg server start` keeps a server up
+/// that a client had started and that would have stopped by itself.
+#[test]
+fn server_start_keeps_a_running_on_demand_server_up() {
+    // Long enough for the command to find the server before it stops.
+    let idle = Duration::from_secs(2);
+    let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
+    let mut server = KillOnDrop::new(
+        Command::new(fixture_server_binary())
+            .env("STEG_SERVER", &socket_path)
+            .env("STEG_TEST_IDLE_TIMEOUT_MS", idle.as_millis().to_string())
+            .env("STEG_TEST_LOGIN_SHELL", "/bin/zsh")
+            .env("STEG_TEST_LOGIN_HOME", std::env::temp_dir())
+            .env("STEG_TEST_LOGIN_USER", "steg-test-user")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the fixture_server binary should spawn"),
+    );
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+
+    let mut start = KillOnDrop::new(
+        Command::new(steg_binary())
+            .args(["server", "start"])
+            .env("STEG_SERVER", &socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the real steg binary should spawn"),
+    );
+    let status = wait_bounded(&mut start.child, Duration::from_secs(5));
+    start.done = true;
+    assert!(status.success(), "{status:?}");
+
+    std::thread::sleep(idle + Duration::from_secs(1));
+    assert!(
+        server
+            .child
+            .try_wait()
+            .expect("try_wait should not fail")
+            .is_none(),
+        "the server should still be up well past its idle time"
+    );
+}

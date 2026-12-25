@@ -24,13 +24,9 @@ pub(crate) const SERVER_VERSION: &str = concat!("steg/", env!("CARGO_PKG_VERSION
 pub(super) fn dispatch(tree: &Tree, now: Moment, verb: &str) -> Result<Outcome, ApiError> {
     match verb {
         "show" => Ok(show(tree, now)),
-        // Always `Nothing`, regardless of `on_demand` (AC #4): over the
-        // API you are, by definition, already talking to a running
-        // server, and doc-2 names no `AlreadyRunning` error for this
-        // method (its own `errors` list is `BadRequest` only) - the
-        // plain, consistent reading, not invented. `run_server_start`'s
-        // own CLI-level equivalent already treats "already running" the
-        // same way (exit 0, "a server is already running").
+        // Whoever asks is talking to a running server, so there is nothing to
+        // start and nothing to say. That an explicit start keeps this one up
+        // (doc-8 R3) is `connection.rs`'s: the idle checker is not in the tree.
         "start" => Ok(Outcome::Nothing),
         _ => unreachable!("HANDLED names every verb this match covers"),
     }

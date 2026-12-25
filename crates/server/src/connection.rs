@@ -91,6 +91,9 @@ pub enum ConnectionEvent {
     /// it from in this one case (TASK-1.86's own plan, "Why only the
     /// `PaneEvent::Exited` arm").
     SessionCountChanged,
+    /// An explicit `server.start` reached this server, so it stays up with no
+    /// clients (doc-8 R3) however it was started.
+    StayUp,
     /// `run`'s accept loop hit an `accept()`/`try_clone()` error it
     /// classified as safe to retry (TASK-1.98 AC #1/#4), sent once per
     /// retry, before the loop's own backoff sleep. Not a connection at
@@ -969,6 +972,18 @@ fn handle_request(
             // simply tidier and does not depend on the accept loop
             // noticing in time.
             false
+        }
+        // Answered as any other method is, and here only because the idle
+        // checker is out of `dispatch`'s reach. Told before the reply, so that
+        // a client that has its answer can leave at once.
+        "server.start" => {
+            let response = runtime.handle(description, context, &request);
+            let on_demand = param_bool(&resolved, "on_demand").unwrap_or(false);
+            if matches!(response, Response::Ok(_)) && !on_demand {
+                runtime.stay_up();
+            }
+            let bytes = Connection::reply(id, response);
+            outbound.enqueue_control(bytes).is_ok()
         }
         _ => {
             let response = runtime.handle(description, context, &request);

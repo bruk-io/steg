@@ -4,15 +4,14 @@ use steg_sdk::Colour;
 
 /// Picks the colour a new session should take.
 ///
-/// Scans the five colours in their fixed order (`Colour::ALL`) and returns
-/// the first not already in `in_use` (R26: "a new session takes the next
-/// colour not in use"). When every colour is in use, returns the first one
-/// again (R109) rather than refusing or inventing a sixth.
+/// The first, in their fixed order (`Colour::ALL`), of the colours the fewest
+/// sessions have: one no session has while there is one (R26), and after that
+/// each of the five in turn, and so on round (R109).
 pub(crate) fn next_colour(in_use: impl IntoIterator<Item = Colour>) -> Colour {
     let in_use: Vec<Colour> = in_use.into_iter().collect();
     Colour::ALL
         .into_iter()
-        .find(|colour| !in_use.contains(colour))
+        .min_by_key(|colour| in_use.iter().filter(|used| *used == colour).count())
         .unwrap_or(Colour::ALL[0])
 }
 
@@ -42,6 +41,32 @@ mod tests {
                 Colour::Green,
             ]),
             Colour::Violet
+        );
+    }
+
+    #[test]
+    fn sessions_past_the_fifth_take_the_five_in_turn_and_so_on_round() {
+        let mut in_use = Vec::new();
+        for _ in 0..12 {
+            in_use.push(next_colour(in_use.iter().copied()));
+        }
+        let round = Colour::ALL.into_iter().cycle().take(12);
+        assert_eq!(in_use, round.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_colour_given_up_in_the_second_round_is_the_next_one_taken() {
+        // Seven sessions, of which the one that was the only orange has closed.
+        assert_eq!(
+            next_colour([
+                Colour::Violet,
+                Colour::Pink,
+                Colour::Blue,
+                Colour::Green,
+                Colour::Violet,
+                Colour::Pink,
+            ]),
+            Colour::Orange
         );
     }
 }

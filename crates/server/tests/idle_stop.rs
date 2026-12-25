@@ -24,7 +24,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, Connection, Incoming, Response, WireRole as Role, description, parse_server_hello,
 };
@@ -339,6 +339,60 @@ fn a_genuinely_idle_server_stops_itself_within_a_bound() {
     // No client ever connects after this - the idle checker must decide
     // on its own that there is no one here.
     join_within(server_thread, IDLE_TIMEOUT + MARGIN);
+}
+
+/// Starts an on-demand server, sends it `server.start` with `params` and
+/// leaves. True if it then stops by itself.
+fn stops_by_itself_after_server_start(method: &str, params: Map<String, Value>) -> bool {
+    let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
+    let config = session_config(
+        socket_path,
+        Some(IDLE_TIMEOUT),
+        Arc::new(steg_server::RealLauncher::default()),
+    );
+    let (socket_path, stop, server_thread) = start_server(config);
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let response = call_and_read_reply(&mut stream, &mut connection, method, params);
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    drop(stream);
+
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let waiter = std::thread::spawn(move || {
+        let _ = server_thread.join();
+        let _ = done_tx.send(());
+    });
+    let stopped = done_rx.recv_timeout(IDLE_TIMEOUT + MARGIN).is_ok();
+    if !stopped {
+        // Still stopped by being told to (doc-8 R99).
+        stop.stop();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a server that stays up should still stop when told to");
+    }
+    waiter.join().expect("the waiter thread should not panic");
+    stopped
+}
+
+/// doc-8 R3: started explicitly, it stays up with no clients, though it was
+/// already running as one that stops by itself.
+#[test]
+fn an_explicit_server_start_keeps_an_on_demand_server_up() {
+    assert!(!stops_by_itself_after_server_start(
+        "server.start",
+        Map::new()
+    ));
+    assert!(!stops_by_itself_after_server_start(
+        "api.call",
+        Map::from_iter([("method".to_string(), json!("server.start"))]),
+    ));
+}
+
+#[test]
+fn an_on_demand_server_start_leaves_an_on_demand_server_to_stop_by_itself() {
+    assert!(stops_by_itself_after_server_start(
+        "server.start",
+        Map::from_iter([("on_demand".to_string(), json!(true))]),
+    ));
 }
 
 #[test]

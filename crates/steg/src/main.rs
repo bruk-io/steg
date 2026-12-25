@@ -25,6 +25,7 @@
 use std::io::IsTerminal as _;
 
 use serde_json::Value;
+use steg_sdk::ConnectError;
 use steg_server::Arbitration;
 
 fn main() {
@@ -102,7 +103,8 @@ fn run_generated(argv: Vec<String>) -> i32 {
     }
 }
 
-/// Starts a server, explicitly (`on_demand: false`) or on demand. Prints nothing
+/// Starts a server, explicitly (`on_demand: false`) or on demand. An explicit
+/// start that finds one running has that one stay up instead. Prints nothing
 /// on success (doc-2 section 3), says what happened when `verbose`, and returns the exit status doc-2
 /// section 6 gives for each outcome (the plan's own table).
 fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
@@ -116,7 +118,26 @@ fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
     // the socket is bound.
     config.login = steg_server::LoginShell::resolve_identity(config.login_identity_timeout);
     let socket_path = steg_server::resolve_socket_path(&config);
-    match steg_server::attempt(&config, &socket_path) {
+    let mut tries = 3;
+    let arbitration = loop {
+        let arbitration = steg_server::attempt(&config, &socket_path);
+        if on_demand || !matches!(arbitration, Ok(Arbitration::AlreadyRunning)) {
+            break arbitration;
+        }
+        // The running server may be one that stops by itself, and an explicit
+        // start means one that does not (doc-8 R3).
+        tries -= 1;
+        match steg::cli::keep_server_up() {
+            Ok(()) => break arbitration,
+            Err(err) if tries == 0 || matches!(err, ConnectError::Timeout) => {
+                eprintln!("steg: could not keep the running server up: {err}");
+                return steg::cli::exit::connect_error_status(&err);
+            }
+            // It was stopping as this found it, so start one in its place.
+            Err(_) => {}
+        }
+    };
+    match arbitration {
         Ok(Arbitration::AlreadyRunning) => {
             steg::cli::note(verbose, "a server is already running");
             0

@@ -9,7 +9,9 @@
 //! sessions and no clients. [`ServerConfig::idle_timeout`] is the switch:
 //! `None` for an explicit start, `Some(DEFAULT_IDLE_TIMEOUT)` for an
 //! on-demand one - set explicitly by `crates/steg`'s own entry point, not
-//! by a default shared between the two.
+//! by a default shared between the two. An explicit `server.start` that finds
+//! an on-demand server running turns it into the first kind (R3):
+//! [`ConnectionEvent::StayUp`] ends the checker.
 
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -91,9 +93,10 @@ impl IdlePredicate {
     }
 }
 
-/// Runs until it decides to stop the server (`Wait::Expired`) or the
-/// channel disconnects (every sender gone - `listen::run`'s own join
-/// bound is derived against exactly that, not a poll interval). The one
+/// Runs until it decides to stop the server (`Wait::Expired`), is told the
+/// server stays up (`ConnectionEvent::StayUp`), or the channel disconnects
+/// (every sender gone - `listen::run`'s own join bound is derived against
+/// exactly that, not a poll interval). The one
 /// production entry point - `run_checker_with_observer` with a no-op
 /// observer, a zero-capture closure the compiler inlines away, not a
 /// per-iteration indirection in the shipped server.
@@ -136,6 +139,8 @@ fn run_checker_with_observer(
         match recv_result {
             Ok(ConnectionEvent::Connected) => predicate.client_connected(),
             Ok(ConnectionEvent::Disconnected) => predicate.client_disconnected(),
+            // Nothing is left to decide. Every sender ignores a channel with no reader.
+            Ok(ConnectionEvent::StayUp) => return,
             Ok(_) => {} // any other `ConnectionEvent` variant (`SessionCountChanged`,
             // a future addition from elsewhere) just wakes this loop to
             // re-evaluate on the next `wait()` call - the deliberate trade

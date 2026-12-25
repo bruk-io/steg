@@ -29,17 +29,45 @@ That includes `version`, `completion`, every positional, every flag, both forms 
 
 ### R7: The CLI page gives every exit status `steg` ends with and what each means
 
-The statuses are those of doc-2 section 6: 0, 1, 2, 3, 4 and 130. The CLI takes a status of its own (not a server's error) from the same table the page is made from.
+The statuses are those of doc-2 section 6: 0, 1, 2, 3, 4 and 130. The CLI takes a status of its
+own (not a server's error) from the same table the page is made from, except 130. For that one
+the page says that an interrupt ends `steg` by SIGINT, which a shell reports as 130; `steg` does
+not exit with it, and the test that proves this today
+(`crates/steg/tests/cli_exit_statuses.rs`, `sigint_during_a_hung_call_ends_the_process_by_signal`)
+is what holds it true.
 
-### R8: The CLI page gives the forms a target can take, and the environment variables `steg` reads or sets in a pane
+### R8: The CLI page gives the forms a target can take, and every environment variable `steg` reads or sets in a pane
 
-The variables are `STEG_SERVER`, `STEG_SESSION`, `STEG_TAB`, `STEG_PANE`, `STEG_BIN_DIR` and `NO_COLOR`. Each target form is shown with an example, and a test fails if the server's own target reading does not take that example as the page says.
+The variables are every one in the `steg-sdk` table of them, which holds every one that `steg`,
+its server or its app reads by name and every one the server sets in a pane itself. What a pane
+merely inherits from the login shell is not in it. A test fails when the code reads or sets one
+that is not in the table. Today these include `STEG_SERVER`, `STEG_SESSION`, `STEG_TAB`,
+`STEG_PANE`, `STEG_BIN_DIR`, `STEG_ZDOTDIR` and `NO_COLOR`; `XDG_RUNTIME_DIR`, `TMPDIR` and
+`USER`, read to find the server's socket when `STEG_SERVER` is unset; and `PATH` (with `steg`'s
+own directory first), `TERM`, `COLORTERM` and `ZDOTDIR`, set in a pane. Each target form is
+shown with an example, and a test fails if the server's own target reading does not take that
+example as the page says.
 
 ### R9: The pages give every setting's name, the values it takes, its default and its summary
 
 ### R10: What the build describes but does not do from the command line is marked so on the pages
 
-That is: `session focus` and `tab move --to`, which the server refuses as not built; `tab declare-size`, `pane declare-size` and `pane detach`, which fail from a command because it has nothing attached (doc-2 section 8); and `pane attach`, whose stream has no command-line rendering (doc-2, R32). A test fails if a marked method or flag no longer behaves as marked, or if the server refuses one as not built that is not marked. A mark names no task id and no promised release.
+That is every method or flag the server refuses as not built, every method that fails from a
+command for want of an attachment (doc-2 section 8) or whose stream has no command-line
+rendering (doc-2, R32), every parameter that is accepted and has no effect, and every reply field
+that is always empty. Today these are:
+
+- refused as not built: `session focus` and `tab move --to`;
+- failing for want of an attachment: `tab declare-size`, `pane declare-size` and `pane detach`;
+- with no command-line rendering: `pane attach`;
+- accepted and without effect: `session new --focus` and `--no-focus`;
+- always empty: a client's `last_active`, marked on the API page.
+
+A test fails if a marked item no longer behaves as marked, or if the server refuses one as not
+built that is not marked. Every parameter in the description is checked for being ignored: the
+tests hold, for each, either a case that shows its effect or its mark, and fail when a described
+parameter has neither. A mark names no task id and no promised release. The spec that builds a
+marked item removes its mark.
 
 ### R11: The pages hold nothing read from the machine that made them
 
@@ -69,10 +97,16 @@ A change only to other files under `docs/` or `intent/` still skips it.
 
 **Text that is not in the description.** Held as data in the build, and used by the build:
 
-- Exit statuses: a table in `crates/steg/src/cli/exit.rs`, which the functions there read (R7).
+- Exit statuses: a table in `crates/steg/src/cli/exit.rs`, which the functions there read, all
+  but 130, which no function there can produce (R7).
 - Target forms: a table in `steg-sdk` (new, beside `noun_summary`), with a test in `steg-kernel` (`crates/kernel/src/target.rs`) that reads each example (R8).
-- Environment variables: a table of names and meanings in `steg-sdk`, used where `crates/server/src/env.rs`, `crates/steg/src/cli/connect.rs` and `crates/sdk/src/local_socket.rs` name them now (R8).
-- Marks for R10: a list in `steg-sdk`, outside the `Description` value, so the payload and its format do not change. Server tests hold it to what `crates/server/src/dispatch/` refuses.
+- Environment variables: a table of names and meanings in `steg-sdk`, used wherever the code
+  names one now, among them `crates/server/src/env.rs`, `runtime/start.rs`, `zsh.rs`,
+  `listen.rs`, `crates/steg/src/cli/connect.rs`, `crates/sdk/src/local_socket.rs` and
+  `crates/app/src/startup.rs` (R8).
+- Marks for R10: a list in `steg-sdk`, outside the `Description` value, so the payload and its
+  format do not change. Server tests hold it to what `crates/server/src/dispatch/` refuses and
+  reads.
 - The pages' headings and short introductions: written in the renderer. They name no method, flag or error of their own.
 
 `api.call`'s details in `crates/sdk/src/description/methods/api.rs` speak of plugins, which the build does not have. That sentence is reworded, since the pages may describe nothing planned. Any other such text found while building is treated the same way.

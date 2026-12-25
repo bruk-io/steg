@@ -65,14 +65,19 @@ impl Runtime {
         // one-shot path (AC #1 - "without a client attached"), and
         // `note_input`'s own `ClientNotViewingPane` precondition would
         // refuse a client that is not viewing the pane anyway. No
-        // "latest client"/size reapplication and no status-clearing
-        // happen for this call.
+        // "latest client"/size reapplication happens for this call, but it
+        // is input for the pane, so it ends a finished or failed status
+        // (doc-14, Status) - before the bytes go, so a command they start
+        // cannot have its own status ended.
         if let Some(bytes) = send_bytes(request)
-            && let Some(handle) = state.panes.get(&pane)
+            && state.panes.contains_key(&pane)
         {
-            // A plain, non-blocking `mpsc::Sender::send` - never waits on
-            // the pane's own worker thread, whatever it is doing.
-            let _ = handle.send_input(bytes);
+            super::events::note_sent_locked(&mut state, pane);
+            if let Some(handle) = state.panes.get(&pane) {
+                // A plain, non-blocking `mpsc::Sender::send` - never waits on
+                // the pane's own worker thread, whatever it is doing.
+                let _ = handle.send_input(bytes);
+            }
         }
 
         Response::Ok(serde_json::Value::Null)

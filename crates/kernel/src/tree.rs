@@ -1038,11 +1038,9 @@ impl Tree {
 
     /// Tells the kernel the person has dealt with `pane`'s status - R83's
     /// "a key press or click in that pane" ending, for the half of it
-    /// that is not a key press: `Tree::note_input` already ends a status
-    /// on input, so this is the kernel's own answer to doc-11's open
-    /// question #3 ("a click is not [input the server already sees]") for
-    /// *what the kernel operation is*; how a click reaches the server at
-    /// all is still open there, and in doc-14.
+    /// that is not input from an attached client, which
+    /// `Tree::note_input` already ends a status on: `pane.unset` with
+    /// `status`, and `pane.send` (doc-14, Status).
     ///
     /// Ends whichever status `pane` currently has, `Finished` or `Failed`
     /// alike (decision-7 point 5 names "a key press or click" for both,

@@ -1283,6 +1283,10 @@ mod tests {
         let path = new_pane_path(&runtime, &description, &context);
 
         let (client_writer, _server_reader) = UnixStream::pair().unwrap();
+        // The writer's own socket, as `run_post_handshake` has it: nothing here reads, so only
+        // shutting that down ends a write the shell's output has filled it with, and without
+        // that `drop` waits for the writer forever.
+        let shutdown_handle = client_writer.try_clone().unwrap();
         let outbound = Arc::new(Outbound::new());
         let writer = spawn_writer(Arc::clone(&outbound), client_writer);
 
@@ -1312,12 +1316,11 @@ mod tests {
         wait_for_attachment_count(&runtime, pane, 1);
 
         let pane_streams = RefCell::new(HashMap::from([(pane, (attachment_id, stream))]));
-        let (_shutdown_a, shutdown_b) = UnixStream::pair().unwrap();
         {
             let _cleanup = ConnectionCleanup {
                 outbound,
                 writer: Some(writer),
-                shutdown_handle: shutdown_b,
+                shutdown_handle,
                 runtime: &runtime,
                 client_id,
                 pane_streams: &pane_streams,

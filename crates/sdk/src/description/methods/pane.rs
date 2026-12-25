@@ -237,6 +237,11 @@ pub(super) fn pane_methods() -> Vec<Method> {
                     .with_off_summary("Leave the label as it is (the default)"),
                 switch("zoomed", "The pane goes back to its place in the layout")
                     .with_off_summary("Leave the pane as it is (the default)"),
+                switch(
+                    "status",
+                    "Clear a finished or failed status, as dealt with. A running one stays",
+                )
+                .with_off_summary("Leave the status as it is (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![

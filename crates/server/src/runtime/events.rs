@@ -59,14 +59,52 @@ pub(super) fn note_input_locked(
     client: steg_sdk::ClientId,
     pane: PaneId,
 ) -> Option<steg_kernel::SizeChanged> {
-    let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+    let now = now(state);
     let before = status_of(state, pane, now);
     let change = state.tree.note_input(client, pane).ok().flatten();
+    emit_status_unless(state, pane, before, now);
+    change
+}
+
+/// Ends `pane`'s finished or failed status because `pane.send` typed in it (doc-14, Status), and
+/// says so if there was one.
+pub(super) fn note_sent_locked(state: &mut State, pane: PaneId) {
+    let now = now(state);
+    let before = status_of(state, pane, now);
+    // The one error is a pane that has gone, which has no status to end.
+    let _ = state.tree.acknowledge_pane(pane);
+    emit_status_unless(state, pane, before, now);
+}
+
+/// The pane `request` may be about to end the status of, and that status before it does.
+pub(super) fn status_to_be_unset(
+    state: &State,
+    context: &Context,
+    request: &Request,
+    now: Moment,
+) -> Option<(PaneId, Option<steg_sdk::Status>)> {
+    if request.method != "pane.unset" {
+        return None;
+    }
+    let pane = dispatch::target_pane(&state.tree, context, request).ok()?;
+    Some((pane, status_of(state, pane, now)))
+}
+
+/// Emits `pane.status_changed` unless `pane`'s status is still as it was `before`.
+pub(super) fn emit_status_unless(
+    state: &State,
+    pane: PaneId,
+    before: Option<steg_sdk::Status>,
+    now: Moment,
+) {
     let after = status_of(state, pane, now);
     if before != after {
         emit_pane_status_changed(state, pane, after);
     }
-    change
+}
+
+fn now(state: &State) -> Moment {
+    Moment::new(Instant::now().duration_since(state.clock_origin))
 }
 
 fn status_of(state: &State, pane: PaneId, now: Moment) -> Option<steg_sdk::Status> {
@@ -1558,6 +1596,73 @@ mod tests {
         assert_eq!(
             tab_record["shown_status"],
             serde_json::json!(pane.to_string())
+        );
+    }
+
+    /// Doc-14, Status: input clears a failed status "by an attachment or by `pane.send`", and
+    /// subscribers hear of it. The program sends its second mark only once it has read what was
+    /// sent, so nothing but the send can have ended the first command's status.
+    #[test]
+    fn sending_to_a_pane_ends_the_failed_status_of_its_last_command() {
+        let runtime = Runtime::new(
+            std::sync::Arc::new(RealLauncher::default()),
+            login_for_marks(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        );
+        let (session, tab, pane) = start_real_pane(
+            &runtime,
+            Program::Shell {
+                cwd: "/tmp".to_string(),
+            },
+            vec![
+                "sh",
+                "-c",
+                "printf '\\033]133;C\\007\\033]133;D;3\\007'; read line; \
+                 printf '\\033]133;C\\007'; sleep 100",
+            ],
+        );
+        wait_for_pane_status(&runtime, pane, Some(Status::Failed { exit_code: 3 }));
+        let everything = Filter {
+            name: Some("pane.status_changed".to_owned()),
+            session: None,
+        };
+        let (mut stream, outbound, writer) = {
+            let mut state = runtime.state.lock().unwrap();
+            register_test_subscriber(&mut state, Some(everything))
+        };
+        let mut connection =
+            steg_sdk::Connection::new(steg_sdk::WireRole::Client, steg_sdk::description());
+
+        let send = |text: &str| {
+            let target = format!("{session}:{tab}.{pane}");
+            let params = serde_json::json!({ "target": target, "text": text });
+            let request = steg_sdk::Request {
+                method: "pane.send".to_owned(),
+                params: params.as_object().expect("an object").clone(),
+            };
+            let answer =
+                runtime.handle(&steg_sdk::description(), &crate::Context::none(), &request);
+            assert!(matches!(answer, steg_sdk::Response::Ok(_)), "{answer:?}");
+        };
+        // The line is not ended yet, so the program goes no further.
+        send(" ");
+        assert_eq!(pane_status(&runtime, pane), None);
+        send("\n");
+        wait_for_pane_status(&runtime, pane, Some(Status::Running));
+        for status in [None, Some(Status::Running)] {
+            assert_eq!(
+                read_one_event(&mut stream, &mut connection),
+                TreeEvent::PaneStatusChanged { pane, status }
+            );
+        }
+
+        outbound.close();
+        run_bounded(
+            "the writer thread to end",
+            Duration::from_secs(5),
+            move || writer.join().unwrap(),
         );
     }
 

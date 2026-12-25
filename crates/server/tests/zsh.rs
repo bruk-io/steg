@@ -38,11 +38,14 @@ fn typed_commands_show_their_status(zshrc: &str) {
         client.type_text(&pane, "\u{4}");
         assert_eq!(client.next_status(), FINISHED);
 
+        // What is typed ends the last command's status before the line does anything (R83).
         client.type_line(&pane, "(exit 7)");
+        assert_eq!(client.next_status(), None);
         assert_eq!(client.next_status(), RUNNING);
         assert_eq!(client.next_status(), failed(7));
-        // An empty line does nothing: the next event is the next line's.
+        // So does an empty line, which does nothing else: the next event is the next line's.
         client.type_line(&pane, "");
+        assert_eq!(client.next_status(), None);
         client.type_line(&pane, "true");
         assert_eq!(client.next_status(), RUNNING);
         assert_eq!(client.next_status(), FINISHED);

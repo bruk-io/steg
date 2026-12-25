@@ -11,6 +11,8 @@ size: 3
 
 Plan step 2. Uses `crates/kernel/src/wrap.rs` from task 01.
 
+Do not start if task 01's pull request records a stale-mark case (text joined that is not one line on the screen, spec C1) without the owner's answer.
+
 **The wrap rule** (the plan's, and every step follows it). Row `r` wraps when the engine marks it wrapped (`is_wrapped`) and marks row `r + 1` as its continuation (`is_wrap_continuation`, both in `third_party/ghostty-vt-patched/src/screen.rs`). Asking for both marks keeps the break in doubtful cases (spec C1, R6). The line of a wrapping row runs to the pane's width, or one column short of it when its last cell is `SpacerHead`, the gap before a wide character. Every cell up to there with nothing written in it is one space.
 
 - `crates/sdk/src/screen.rs`: a field `wraps` on `Screen` and `ScreenUpdate::Delta` of `(row position, columns)`, and on `Page` of `(RowId, columns)`, each `#[serde(default, skip_serializing_if = "Vec::is_empty")]`. A `Delta` lists every wrapping row of the screen, not only the rows it carries. Document that an older server sends none. `Row` does not change. Follow `.claude/rules/sdk.md`.

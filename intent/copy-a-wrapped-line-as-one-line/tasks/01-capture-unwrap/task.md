@@ -29,7 +29,7 @@ To try: print a line longer than the pane, then run `steg pane capture --unwrap`
 - `steg pane capture --unwrap`, with and without `--scrollback`, prints a wrapped line as one line, including on the alternate screen (screen only), for a line that began above the screen (it starts at the screen's first row) and on an ended pane; `crates/server/tests/pane_capture.rs` covers each.
 - Without `--unwrap` the output is one line for each row as before: the existing tests in `pane_capture.rs` and `pane.rs` pass unchanged, and a new one captures a wrapped line without the flag.
 - Kernel tests in `terminal.rs` cover these with exact expected text: a line over two and three rows; a space, and unwritten cells, at the end of a wrapping row; a wide character that did not fit; a combined character; a line exactly the width ended by a newline; rows placed one at a time with the cursor.
-- Each stale-mark case listed above has a test asserting the exact joined text, and none joins text that is not one line on the screen (or the case was taken to the owner).
+- Each stale-mark case listed above has a test asserting the exact joined text, and none joins text that is not one line on the screen. The task is not done while any case joins unrelated text, unless the owner's decision is written on the pull request and the case is asserted as decided.
 - Each new test was shown failing with its mechanism removed, and the pull request says so.
 - The timing numbers from `kernel_capture_time.rs` are posted on the pull request.
 - doc-2 lists `--unwrap` in the three places named.

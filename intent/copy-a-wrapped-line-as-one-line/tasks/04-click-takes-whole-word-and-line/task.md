@@ -29,6 +29,8 @@ To try: triple-click and double-click a wrapped address, also one that starts ab
 - `reach.rs` tests cover a line with rows above and below the held ones, short and empty pages, the floor moving, no entries (an older server) and a pruned row above.
 - `reach.rs` and `window.rs` tests cover a word over a wrap, an address over three rows and a word ending at a filled blank.
 - `window.rs` tests show that a triple-click and a double-click needing unheld rows select nothing and Cmd-C leaves the clipboard while pending and after a refusal, then select the whole line or word when the reply arrives.
+- `window.rs` tests show that a reply arriving after each of these, while the gesture was pending, selects nothing and leaves the clipboard alone: a new left press, a change of epoch or of the alternate screen, the pane going, and a change of the pressed row's text.
+- `window.rs` tests show that a word drag and a line drag onto unheld rows leave the range as it was, then extend it when the rows arrive.
 - A negative control with the fetch removed shows part of a line selected.
 - Cmd-C never copies text outside the highlighted range.
 - One to five stills of the highlight over a wrapped line are attached to the pull request.

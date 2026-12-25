@@ -26,7 +26,7 @@ The design artifact (decision-10, version 1798168242-fe7a) draws "The steg serve
 - When the running server is from an older build than the CLI, the CLI says so, without changing what it prints on standard output or its exit status.
 - Restarting the server is a step the person takes on purpose, and before it happens they are told what will end.
 - The server is never restarted or stopped because it is old, unless the person says so.
-- After a server hang or crash, a person can find a log and read what happened.
+- After the server has failed, a person can find a log that shows when it started, from which build, and any error or panic it reported before it ended. A log with no stop recorded shows that it did not end normally.
 - Python and other API clients can learn what the app and the CLI learn about the server's build (doc-1, principle 1).
 
 ## Affected users and systems
@@ -44,6 +44,7 @@ The design artifact (decision-10, version 1798168242-fe7a) draws "The steg serve
 - A client and a server from different builds that work together today still work together (doc-8 R39).
 - `--json` and `-q` output on standard output are not changed by the notice.
 - The window never starts a server by itself after it has stopped (`a-window-to-work-in` R62).
+- What the person is told before a restart is true of the build they have. `restore-layout-after-restart` proposes that sessions, tabs and splits come back and that running programs do not. If it is built first, the words say the programs end and the layout returns; if this is built first, that intent changes the words.
 
 ## Open questions
 
@@ -74,3 +75,5 @@ doc-13 R60 says "Config, state, and sockets follow XDG paths". Recommendation: a
 ### Q7: What goes into the log?
 
 Recommendation: starts and stops with the build, errors and panics. Names of folders, commands and labels can be personal, so the spec says which of them may appear.
+
+A hang or a kill writes nothing by itself. Should the log also record something that lets a person see where a hung server stopped, such as requests that have not finished? Recommendation: not at first; say so plainly in the spec.

@@ -597,21 +597,6 @@ fn a_busy_pane_is_asked_once_at_a_time_and_100_ms_after_the_last_answer(cx: &mut
     assert_eq!(sent(&mut shown), 1);
 }
 
-/// It would take the keys of whoever is typing in the field.
-#[test]
-fn a_close_refused_while_it_is_open_asks_nothing() {
-    let (mut phase, mut server) = window();
-    phase.act(PaneAction::Close, false);
-    phase.open_find();
-    let running = Response::Error(ApiError::new(ErrorCode::ProgramRunning, "running"));
-    answer_next(&mut server, &mut phase, "pane.close", running);
-    assert!(!is_open(&phase));
-    mark(&mut phase);
-    let (calls, _) = server.calls_until_typed();
-    assert_eq!(calls, [], "nor is what to say in the question read");
-    assert_eq!(typed_in(&phase), Some(""));
-}
-
 fn shown_text(shown: &mut Shown) -> Option<String> {
     shown.with(|window, _, _| typed_in(&window.phase).map(ToOwned::to_owned))
 }

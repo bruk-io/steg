@@ -626,6 +626,7 @@ impl<'a> Shown<'a> {
                 drawn_full_screen: false,
                 smallest: smallest_window::Limit::new(|| None),
                 full_screen_watch: None,
+                _accessibility_watch: Task::ready(()),
                 _bounds_subscription: AppWindow::watch_bounds(window, cx),
                 _screen_subscriptions: AppWindow::watch_screens(window, cx),
             }

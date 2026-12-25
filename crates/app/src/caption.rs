@@ -49,17 +49,29 @@ pub(crate) fn caption_props(
         };
     };
     CaptionProps {
-        title: pane_title(record).to_owned(),
-        directory: (!record.cwd.is_empty()).then(|| short_path(&record.cwd, home)),
+        title: pane_title(record),
+        directory: (!record.cwd.is_empty()).then(|| on_one_line(&short_path(&record.cwd, home))),
         status: record.status,
         active,
     }
 }
 
 /// What a pane is called: its title, else its program.
-pub(crate) fn pane_title(record: &PaneRecord) -> &str {
-    let title = record.title.as_deref().filter(|title| !title.is_empty());
-    title.unwrap_or(&record.program)
+pub(crate) fn pane_title(record: &PaneRecord) -> String {
+    let title = record.title.as_deref().map(on_one_line);
+    title
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| on_one_line(&record.program))
+}
+
+/// `text`, which a program or a person may have set, with no line break or other control
+/// character in it, for what is drawn one line high.
+pub(crate) fn on_one_line(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    spaced.trim().to_owned()
 }
 
 /// `path` as the design writes one: `~` for the home folder (`~/src/steg`).
@@ -314,6 +326,26 @@ pub(crate) mod tests {
         let title = |record: &PaneRecord| caption_props(Some(record), true, HOME).title;
         assert_eq!(title(&titled("vim notes")), "vim notes");
         assert_eq!(title(&titled("")), "shell");
+    }
+
+    /// `project/Molecules.dc.html`, card 04: the caption is a strip, one line high.
+    #[test]
+    fn a_line_break_in_a_program_a_title_or_a_folder_is_drawn_as_a_space() {
+        let props = |record: &PaneRecord| caption_props(Some(record), true, HOME);
+        let command = PaneRecord {
+            cwd: "/home/sam/two\nlines".to_owned(),
+            ..record(1, "make\n\ttest\n")
+        };
+        assert_eq!(props(&command).title, "make  test");
+        assert_eq!(props(&command).directory.as_deref(), Some("~/two lines"));
+        let titled = |title: &str| PaneRecord {
+            title: Some(title.to_owned()),
+            ..command.clone()
+        };
+        assert_eq!(props(&titled("vim\r\nnotes")).title, "vim  notes");
+        assert_eq!(props(&titled("\n")).title, "make  test", "as an empty one");
+        let long = "x".repeat(200);
+        assert_eq!(props(&titled(&long)).title, long, "the strip cuts it");
     }
 
     #[test]

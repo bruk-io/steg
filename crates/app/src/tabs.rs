@@ -330,11 +330,10 @@ impl Row {
 /// What a tab is called: its label, else what its `current` pane is. Empty until that pane has
 /// been read.
 pub(crate) fn title(tab: &TabRecord, current: Option<&PaneRecord>) -> String {
-    let label = tab.label.as_deref();
+    let label = tab.label.as_deref().map(caption::on_one_line);
     label
         .or_else(|| current.map(caption::pane_title))
         .unwrap_or_default()
-        .to_owned()
 }
 
 /// The tab `action` asks for while `shown` is shown, if there is one.
@@ -928,5 +927,6 @@ mod tests {
         assert_eq!(title(&record(None), Some(&titled)), "cargo test");
         assert_eq!(title(&record(None), Some(&untitled)), "shell");
         assert_eq!(title(&record(None), None), "");
+        assert_eq!(title(&record(Some("two\nlines")), None), "two lines");
     }
 }

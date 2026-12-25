@@ -211,6 +211,34 @@ fn a_refusal_that_comes_while_the_palette_is_open_asks_nothing(cx: &mut TestAppC
     assert_eq!(shown.closes(), []);
 }
 
+/// Cmd-W, Cmd-F, and only then the refusal, or between it and the reading: only an open palette
+/// keeps the question away (R37). What was being typed into the field answers nothing.
+#[gpui::test]
+fn a_refusal_that_comes_while_find_is_open_closes_it_and_asks(cx: &mut TestAppContext) {
+    for is_found_late in [false, true] {
+        let mut shown = Shown::new(cx);
+        shown.press("cmd-w", false);
+        if is_found_late {
+            shown.answer("pane.close", running());
+        }
+        shown.press("cmd-f", false);
+        shown.press("a", false);
+        if !is_found_late {
+            shown.answer("pane.close", running());
+        }
+        shown.read(&[shell(1, Some("make"))]);
+        let question = shown.question().expect("it asks");
+        assert!(question.starts_with("Close pane: "), "{question}");
+        assert!(shown.with(|window, _, _| window.phase.find().is_none()));
+        shown.press("b", false);
+        assert_eq!(shown.question(), Some(question));
+        shown.later();
+        shown.press("enter", false);
+        assert_eq!(shown.question(), None, "Return keeps it running");
+        assert_eq!(shown.closes(), []);
+    }
+}
+
 /// The Return that ran "Pane: Close" is still down as the question comes.
 #[gpui::test]
 fn a_return_held_through_the_refusal_leaves_the_question_open(cx: &mut TestAppContext) {

@@ -538,12 +538,12 @@ fn a_client_trickling_one_byte_at_a_time_is_still_closed_at_the_deadline() {
 
 /// A hello that legitimately arrives in many small pieces is not
 /// penalised by the deadline - only a connection that never finishes
-/// is. Each byte is sent 5ms apart, comfortably inside the 5s
-/// handshake timeout given below (the hello is well under 1s of bytes
-/// at that rate).
+/// is. A loaded machine can stretch the 5ms between bytes many times over,
+/// so the timeout given is one none of them reaches. That it is enforced
+/// is for the tests on either side of this one to show.
 #[test]
 fn a_hello_sent_one_byte_at_a_time_completing_inside_the_deadline_is_accepted() {
-    let handshake_timeout = Duration::from_secs(5);
+    let handshake_timeout = Duration::from_secs(300);
     let (_socket_dir, socket_path, stop, handle) = start_server(handshake_timeout);
 
     let mut stream = UnixStream::connect(&socket_path).unwrap();

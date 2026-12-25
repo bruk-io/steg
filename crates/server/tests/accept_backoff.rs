@@ -56,7 +56,7 @@
 //! task, was found - measured, not assumed - to only ever produce a brief
 //! burst before the fixture's own accept loop drained it and went idle
 //! waiting for a connection that would never arrive, which both (a) made
-//! AC #4's own rate tests measure nothing over their own 500ms window once
+//! AC #4's own rate tests measure nothing once
 //! nothing throttled how fast the loop could consume it (the zero-backoff
 //! case), and (b), more subtly, meant AC #1/#2's own stop/fatal tests could
 //! pass even with their own fix *removed* - not because the fix worked, but
@@ -332,29 +332,14 @@ impl CountReader {
         }
     }
 
-    /// Blocks until at least one count has arrived - confirms the fixture
-    /// is genuinely retrying (not coincidentally idle) before a test does
-    /// anything that depends on that, never a sleep standing in for it.
-    fn wait_for_first(&self, bound: Duration) -> u64 {
-        self.rx
-            .recv_timeout(bound)
-            .expect("the fixture should report at least one retry within the bound")
-    }
-
-    /// The highest count observed within `window`, measured from the call
-    /// to this method, not from the fixture's own start - every test below
-    /// calls `wait_for_first` first, so the loop is already confirmed
-    /// retrying before this window starts.
-    fn max_within(&self, window: Duration) -> u64 {
-        let deadline = Instant::now() + window;
-        let mut last = 0;
+    /// The first count `reached` accepts, waiting no longer than `bound` for it.
+    fn wait_until(&self, bound: Duration, mut reached: impl FnMut(u64) -> bool) -> Option<u64> {
+        let deadline = Instant::now() + bound;
         loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return last;
-            };
-            match self.rx.recv_timeout(remaining) {
-                Ok(count) => last = count,
-                Err(_) => return last,
+            let left = deadline.saturating_duration_since(Instant::now());
+            let count = self.rx.recv_timeout(left).ok()?;
+            if reached(count) {
+                return Some(count);
             }
         }
     }
@@ -408,36 +393,44 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> std::process::ExitStatu
     }
 }
 
-/// AC #4: with a real, short backoff, the loop's own attempt rate while
-/// descriptors stay exhausted is bounded, not a spin. Measured, not
-/// guessed, with `ConnectionSupply`'s own bounded replenishment (not the
-/// unbounded, review-found-broken design this file's own module doc
-/// names): `ACCEPT_BACKOFF_MS=20` over a 500ms window observes about 22;
-/// `ACCEPT_BACKOFF_MS=0`
-/// (`accept_errors_spin_without_a_backoff_negative_control`, below)
-/// observes on the order of ten thousand in the same window - the bound
-/// below (150) leaves nearly seven times the observed backoff rate for
-/// scheduling jitter, while staying two orders of magnitude under the
-/// observed spin rate.
+/// The backoff the two rate tests compare against.
+const BACKOFF: Duration = Duration::from_millis(20);
+
+/// How long the two rate tests wait for the retries they need. Only a loop that has stopped
+/// retrying takes this long.
+const RETRIES_WITHIN: Duration = Duration::from_secs(60);
+
+/// The most retries a loop that sleeps [`BACKOFF`] after each one can have made in `elapsed`. A
+/// sleep is never shorter than asked, so a slow machine only makes fewer of them.
+fn most_with_a_backoff(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis() / BACKOFF.as_millis()).expect("a short time") + 1
+}
+
+/// AC #4: with a real, short backoff, the loop sleeps between attempts while descriptors stay
+/// exhausted. Every count is held against the time since before the first connection that could
+/// exhaust them, so a delay on the way here only allows for more.
 #[test]
 fn accept_errors_back_off_instead_of_spinning() {
-    const BOUND: u64 = 150;
-
     raise_own_rlimit();
     let (_socket_dir, socket_path) = scoped_socket_path("backoff.sock");
-    let mut fixture = spawn_fixture(&socket_path, &[("ACCEPT_BACKOFF_MS", "20")]);
+    let backoff = BACKOFF.as_millis().to_string();
+    let mut fixture = spawn_fixture(&socket_path, &[("ACCEPT_BACKOFF_MS", &backoff)]);
     wait_until_accepting(&socket_path, Instant::now() + Duration::from_secs(5));
 
+    let began = Instant::now();
     let supply = ConnectionSupply::start(&socket_path);
     let counts = CountReader::spawn(&mut fixture);
-    counts.wait_for_first(Duration::from_secs(5));
-    let observed = counts.max_within(Duration::from_millis(500));
+    let reached = counts.wait_until(RETRIES_WITHIN, |count| {
+        let elapsed = began.elapsed();
+        let most = most_with_a_backoff(elapsed);
+        assert!(
+            count <= most,
+            "{count} attempts in {elapsed:?}, where a {BACKOFF:?} backoff allows {most}"
+        );
+        count >= 50
+    });
+    assert!(reached.is_some(), "the loop stopped retrying");
     let held = supply.stop_and_collect();
-
-    assert!(
-        observed < BOUND,
-        "expected a bounded retry rate with a real backoff, observed {observed} attempts in 500ms"
-    );
 
     // `fixture` first: its `Drop` kills and waits (bounded) the process,
     // closing its stdout - only then is `counts`'s own reader thread
@@ -451,28 +444,28 @@ fn accept_errors_back_off_instead_of_spinning() {
 
 /// The negative control for the test above, run for real against the same
 /// fixture rather than asserted from memory: with no backoff at all, the
-/// same 500ms window produces far more attempts, proving this harness can
-/// actually distinguish a spin from a backoff.
+/// loop makes several times the attempts a backoff allows, so the harness
+/// can tell a spin from a backoff. How soon it gets there is the machine's
+/// business; a loop that did back off never would.
 #[test]
 fn accept_errors_spin_without_a_backoff_negative_control() {
-    const BOUND: u64 = 150;
-
     raise_own_rlimit();
     let (_socket_dir, socket_path) = scoped_socket_path("spin.sock");
     let mut fixture = spawn_fixture(&socket_path, &[("ACCEPT_BACKOFF_MS", "0")]);
     wait_until_accepting(&socket_path, Instant::now() + Duration::from_secs(5));
 
+    let began = Instant::now();
     let supply = ConnectionSupply::start(&socket_path);
     let counts = CountReader::spawn(&mut fixture);
-    counts.wait_for_first(Duration::from_secs(5));
-    let observed = counts.max_within(Duration::from_millis(500));
+    let spun = counts.wait_until(RETRIES_WITHIN, |count| {
+        count > most_with_a_backoff(began.elapsed()) * 3
+    });
     let held = supply.stop_and_collect();
 
     assert!(
-        observed > BOUND * 3,
-        "expected a spin to blow well past the bounded test's own threshold, observed only \
-         {observed} attempts in 500ms - the bounded test's own pass would not be meaningful \
-         if this harness could not tell the difference"
+        spun.is_some(),
+        "a loop with no backoff never passed three times what a {BACKOFF:?} backoff allows, so \
+         the test above could not tell the two apart"
     );
 
     drop(fixture);

@@ -837,14 +837,14 @@ mod tests {
         /// Like `polling_program`, but prints exactly 61 `x`s once,
         /// first - used only for `first_pane`'s own program, to prove
         /// the terminal's column width directly (see this test's own
-        /// module doc), before the polling loop's own output has a
-        /// chance to scroll that line away.
+        /// module doc). It then waits for a line, so that the polling
+        /// loop's output cannot scroll that one away before it is seen.
         fn polling_program_with_column_marker() -> Vec<&'static str> {
             vec![
                 "sh",
                 "-c",
                 "printf '%s\n' \"$(printf 'x%.0s' $(seq 1 61))\"; \
-                 while :; do stty size; sleep 0.05; done",
+                 read -r _; while :; do stty size; sleep 0.05; done",
             ]
         }
 
@@ -954,13 +954,10 @@ mod tests {
         };
         runtime.apply_size_changed(&initial_change);
 
-        // The terminal's own column width, proven once, checked first
-        // and with a short bound: the polling loop's own output scrolls
-        // this marker line away within about a second (20 rows at one
-        // line every 50ms), so this has to win that race, not the other
-        // way around. Bounded sleep-polling, not an event wait, for the
-        // same reason as `wait_for_reported_size` above: no event exists
-        // for a snapshot's text changing.
+        // The terminal's own column width, proven once, before the
+        // program is told to start its loop. Bounded sleep-polling, not
+        // an event wait, for the same reason as `wait_for_reported_size`
+        // above: no event exists for a snapshot's text changing.
         {
             let start = std::time::Instant::now();
             loop {
@@ -974,11 +971,13 @@ mod tests {
                     break;
                 }
                 assert!(
-                    start.elapsed() < Duration::from_millis(800),
-                    "never saw the 61-column marker row before it would have scrolled away"
+                    start.elapsed() < Duration::from_secs(20),
+                    "never saw the 61-column marker row"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let state = runtime.state.lock().unwrap();
+            state.panes[&first_pane].send_input(b"\n".to_vec()).unwrap();
         }
 
         wait_for_reported_size(&runtime, first_pane, (61, 20));

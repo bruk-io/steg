@@ -2760,8 +2760,10 @@ mod foreground_job_tests {
     use crate::pty::{LaunchSpec, RealLauncher};
 
     /// Bounded, never a bare wait - the same reasoning every other real-
-    /// process wait in this crate gives.
-    const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// process wait in this crate gives. An interactive zsh runs the
+    /// machine's own `/etc/zshrc` first, which alone can take over ten
+    /// seconds on a loaded one.
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// A tiny `attach_tick` for every `start` in this module - none of
     /// these tests attach to a pane.

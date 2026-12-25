@@ -1,5 +1,5 @@
-# Increase Contrast in a light window: a line round each pane, the tabs' track and the palette, and
-# a thicker one in the session's colour round the current pane.
+# Increase Contrast in a light window: a line round each pane, the tabs' track, the other
+# session's chip and the palette, and a thicker one in the session's colour round the current pane.
 increase_contrast = true
 program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
 
@@ -10,9 +10,14 @@ direction = "right"
 focus = false
 program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
 
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf 'THREE '; exec sleep 1000"]
+
 [[step]]
 wait_ms = 1000
 
 [[step]]
 key = "cmd-p"
-expect_palette = { typed = "", rows = 2 }
+expect_palette = { typed = "", rows = 3 }

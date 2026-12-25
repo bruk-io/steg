@@ -6,7 +6,7 @@
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, IntoElement, Pixels, ScrollHandle, SharedString, Size,
-    Window, div, point, prelude::*, px, size,
+    Window, div, point, prelude::*, px, relative, size,
 };
 
 use crate::atoms::outline::{self, Around};
@@ -85,6 +85,8 @@ pub fn render(
         .rounded(foundations::RADIUS_SURFACE)
         .bg(theme.surface_overlay())
         .text_size(foundations::UI_BODY.size)
+        // `project/App.dc.html`, the page's own `line-height: 1.4`, which nothing in the box changes.
+        .line_height(relative(1.4))
         .text_color(theme.text())
         .child(input)
         .child(list)

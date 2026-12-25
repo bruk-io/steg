@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use crate::atoms::fill;
+use crate::atoms::outline::{self, Around};
 use crate::foundations::{self, Theme};
 
 /// The space either side of the name (the same card: `padding: 0 12px`).
@@ -63,6 +64,11 @@ pub fn render(
                 .overflow_hidden()
                 .text_ellipsis()
                 .child(name.into()),
-        );
+        )
+        .children(outline::render(
+            Around::Surface,
+            foundations::RADIUS_TRACK,
+            theme,
+        ));
     fill::fading(id, chip, background)
 }

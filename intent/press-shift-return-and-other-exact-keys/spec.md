@@ -13,7 +13,8 @@ there has asked for level 1. `CSI` is the two bytes `ESC [`.
 ### R1: A program that asks whether the protocol is there is told that level 1, and no other, is on
 
 `CSI ? u` is answered `CSI ? 1 u` when the protocol is in force and `CSI ? 0 u` when it is
-not, however many flags the program asked for.
+not, however many flags the program asked for. A program that has not asked is told 0, also
+when an earlier program ended without turning the protocol off.
 
 ### R2: A program turns the protocol on and off as the publication gives, on each screen separately
 
@@ -43,7 +44,9 @@ The arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12 send the
 publication's form with its modifier number, Insert and the function keys included, which
 drop their modifiers today. Without a modifier they send what they send today, the
 application cursor form of `a-terminal-to-use-every-day.R10` included.
-Cmd combinations still reach no program, with the protocol in force or not.
+This work adds no Cmd combination. Which of them reach a program is as the requirements in
+force have it, `type-as-in-any-mac-terminal`'s three among them once it is accepted, and the
+protocol changes none of their bytes.
 
 ### R7: Typing text sends the same bytes with the protocol in force as without it
 
@@ -51,17 +54,17 @@ A character typed with no modifier or with Shift alone, one composed by a dead k
 method, and one that Option types where Option is set to type characters, are sent as their
 own text. Where Option acts as Alt, as it does today, it counts as Alt in R3 to R6.
 
-### R8: A program that has not asked for the protocol gets today's bytes for every key, modified keys included
+### R8: A program that has not asked for the protocol is sent the bytes it would be sent without this work
 
-- replaces: a-terminal-to-use-every-day.R9
+With Ctrl, Alt or Shift held with an arrow, Home, End, Page Up, Page Down or Delete, it is
+sent the xterm form: `CSI 1 ; n <letter>` for the arrows, Home and End, and `CSI <code> ; n ~`
+for the others. Alt alone with Left, Right and Backspace sends `ESC b`, `ESC f` and
+`ESC DEL`. Shift-Tab sends `CSI Z`. What Option with a printable key sends is what
+`type-as-in-any-mac-terminal.R2` to `.R4` say. Every other key sends what the requirements in
+force give it. With the protocol in force, R3 to R6 hold instead.
 
-This keeps all of that requirement for such a program, and ends it only for one with the
-protocol in force, where R3 to R6 hold instead. With an arrow, Home, End, Page Up, Page Down
-or Delete, Ctrl, Alt and Shift send the xterm form: `CSI 1 ; n <letter>` for the arrows, Home
-and End, and `CSI <code> ; n ~` for the others. Alt alone with Left, Right and Backspace
-sends `ESC b`, `ESC f` and `ESC DEL`. Shift-Tab sends `CSI Z`. Alt with a printable key sends
-`ESC` and the key. Every other key sends what it sends today. A later accepted spec that changes some of these on purpose, as
-`type-as-in-any-mac-terminal` proposes, changes them here too.
+This restates `type-as-in-any-mac-terminal.R5` for a program that has not asked, and ends it
+for one that has (Design, what this does to other specs).
 
 ### R9: Once the program that asked is no longer in front, keys are sent as if it had never asked
 
@@ -69,15 +72,22 @@ After it has ended, crashed, been killed or been stopped and the shell in the pa
 front, every key typed there sends what R8 gives, with nothing for the person to do: Ctrl-C
 interrupts, and Ctrl-D and Ctrl-R work, as before it ran. This holds in a shell with steg's
 prompt marks and in one without them. A stopped program that is brought back has the protocol
-as it left it. A program on another host, or one that shares its process group with what
-stays in front, is in C3.
+as it left it, also when other commands were run while it was stopped. A program on another
+host, or one that shares its process group with what stays in front, is in C3.
 
-### R10: `pane send --key` accepts the modified keys that the protocol tells apart
+Proved by, among others: a program that asked is stopped with Ctrl-Z, a key typed at the
+prompt sends what R8 gives, another command is run, the program is brought back with `fg`, and
+Shift-Return is `CSI 13 ; 2 u` without the program asking again.
 
-A modified key is written as `ctrl`, `alt` and `shift`, each joined to what follows by `+`,
-in front of one of today's key names or one printable ASCII character: `shift+enter`,
-`ctrl+i`, `ctrl+shift+c`, `alt+left`. Anything else is bad usage, status 2, and the message
-says what is accepted. The same names work through the API.
+### R10: `pane send --key` accepts the modified keys that the protocol tells apart, and refuses any other name
+
+The names and the `+` spelling are those of `send-a-prompt-or-interrupt-to-a-pane`, widened:
+`ctrl`, `alt` and `shift`, each joined to what follows by `+`, in front of one of the named
+keys or one printable ASCII character, such as `shift+enter`, `ctrl+i`, `ctrl+shift+c` or
+`alt+left`. Any other name is refused with status 2 and a message that says what is accepted.
+This holds for any one name among several, and nothing at all is sent. The same names work
+through the API. This takes the place of `send-a-prompt-or-interrupt-to-a-pane.R4`, under
+which `alt` and most modified keys are unknown names.
 
 ### R11: `pane send` of a key to a program with the protocol in force sends what the keyboard would
 
@@ -96,6 +106,18 @@ command fails with status 1, saying why. A modified key that has its own bytes (
 Run directly in a steg pane, not inside tmux, with Claude Code 2.1.269 or later and nothing
 set up by the person. Checked by the owner in the running app.
 
+### R14: With the protocol not in force, `ctrl+a` to `ctrl+z` each send one control byte
+
+Each sends the byte a person's Ctrl and that letter sends without the protocol: `ctrl+a` is
+0x01, `ctrl+c` is 0x03, `ctrl+z` is 0x1a, and `ctrl+i`, `ctrl+j` and `ctrl+m` are tab, line
+feed and Return. With the protocol in force, R11 holds instead. This takes the place of
+`send-a-prompt-or-interrupt-to-a-pane.R1`.
+
+### R15: With the protocol not in force, `shift+tab` sends `CSI Z`
+
+With the protocol in force, R11 holds instead. This takes the place of
+`send-a-prompt-or-interrupt-to-a-pane.R3`.
+
 ## Design
 
 The intent draws nothing and changes no layout, so nothing here comes from the design
@@ -104,17 +126,35 @@ artifact.
 **What a program has asked for.** The engine already keeps the protocol's flags for each
 screen (`third_party/ghostty-vt-patched/src/terminal.rs`, `kitty_keyboard_flags`) and already
 answers `CSI ? u`. `is_reply_to_pass_on` in `crates/kernel/src/terminal.rs` drops that answer
-today. It will pass it on with every flag but 1 cleared (R1). `start_again` in the same file
-already clears the flags when a pane's program is run again.
+today. It will pass it on as `CSI ? 1 u` when the protocol is in force and `CSI ? 0 u` when it
+is not (R1). `start_again` in the same file already clears the flags when a pane's program is
+run again.
 
 **Which program asked (R9).** The publication keeps Enter, Tab and Backspace unchanged so
 that `reset` can still be typed after a crash, but Ctrl-C and Ctrl-D do change, so level 1
 alone does not meet the intent's third outcome. The server can already read a pane's
-foreground process group (`crates/server/src/pty.rs`, `foreground_pgid`). It notes the group
-in front when the flags came to be, and treats the protocol as in force only while that group
-is in front. steg's zsh integration also reports the end of a command
-(`crates/server/src/zsh/zshenv`, `OSC 133;D`). There the flags are dropped outright, which
-covers a program that exited before the server read what it wrote.
+foreground process group (`crates/server/src/pty.rs`, `foreground_pgid`). For each screen the
+kernel keeps, beside each entry of the engine's stack of flags, the group that asked for it:
+a push adds one, a set renames the top one, a pop removes. The group is noted on every push or
+set request, whether or not the flags' value changes. The engine reports no event for these
+requests today, so the kernel has to be told of them, by an addition to the patched wrapper or
+by recognising the three requests itself. The plan chooses.
+
+The kernel does no I/O. Before it reads a piece of a pane's output, the server hands it, as
+plain values, the group in front, the pane's own group, and which of the noted groups have no
+process left. The kernel pops the entries of groups that are gone, so that a later program
+does not inherit them. The protocol is in force when the flags have 1 and the top entry's
+group is the one in front; the kernel's answer to `CSI ? u` and the flag sent to the app both
+come from that test. A program that runs while another is stopped is therefore told 0, and if
+it asks and then pops, the stopped program's entry is on top again.
+
+steg's zsh integration also marks where a command stops running in front
+(`crates/server/src/zsh/zshenv`, `_steg_precmd`, `OSC 133;D`). It carries an exit code when the
+command ended and none when it was only stopped, as by Ctrl-Z. At either form, the entries
+noted against the pane's own group are dropped: they were written by a program that had left
+the front before the server read what it wrote. No other group's entry is dropped for the
+mark, so a stopped program keeps its flags, through other commands and their marks, and has
+them again after `fg`. While the shell is in front the group test keeps the protocol off.
 
 **Telling the app.** `Screen` and the `Delta` update in `crates/sdk/src/screen.rs` gain one
 boolean, "the protocol is in force", carried as `application_cursor_keys` already is, through
@@ -131,27 +171,35 @@ own (MIT). The app may not depend on the kernel (doc-16), so it is not called fr
 but its output is what the sdk's encoder is checked against in kernel tests, along with the
 publication. No GPL terminal's code is read.
 
-**Key names.** `pane.send`'s `key` is a closed list of choices today
+**Key names.** `send-a-prompt-or-interrupt-to-a-pane` owns `pane send --key` and the `+`
+spelling, and this work widens its names. `pane.send`'s `key` is a closed list of choices today
 (`crates/sdk/src/description/methods/pane.rs`). With modifiers the list is too long to print,
-so the description needs a kind that states the modifiers and the names. If the spec of
-`send-a-prompt-or-interrupt-to-a-pane` is accepted first with another way of writing a
-modified key, R10 follows it and that way replaces this one.
+so the description needs a new value kind that states the modifiers and the names. decision-1
+gives the value kinds as a closed set, so it changes first, by a pull request that holds
+nothing else, in step with the change to it that `send-a-prompt-or-interrupt-to-a-pane` needs
+for a parameter that repeats. This spec changes no decision record.
 
 **Order.** The answer to `CSI ? u` must not reach programs before the app and `pane send`
 encode the keys, so it ships with them or after them.
 
-**What this does to the product specs.** doc-9 R14 stays, and this builds level 1 of the
-protocol it lists. doc-10 R29 stays and is served. doc-1's rule that the CLI can do what the
-app can is met by R10 and R11. doc-2 section 9 fixes the list of names `--key` takes and
-section 5 lists the flag, so doc-2 needs a change (C1). No requirement in `docs/spec/` is
-ended. No decision record needs changing: decision-3 already records that the engine handles
-the protocol.
+**What this does to other specs.** doc-9 R14 stays, and this builds level 1 of the protocol
+it lists. doc-10 R29 stays and is served. doc-1's rule that the CLI can do what the app can is
+met by R10 and R11. doc-2 section 9 fixes the list of names `--key` takes and section 5 lists
+the flag, so doc-2 needs a change (C1). No requirement in `docs/spec/` is ended. decision-3
+already records that the engine handles the protocol; decision-1 does need a change (above).
+
+This spec is to be accepted after `type-as-in-any-mac-terminal` and
+`send-a-prompt-or-interrupt-to-a-pane`, and it ends four of their requirements in part: R8
+takes the place of `type-as-in-any-mac-terminal.R5` (which itself ends
+`a-terminal-to-use-every-day.R9`), R10 of `send-a-prompt-or-interrupt-to-a-pane.R4`, R14 of
+its R1 and R15 of its R3. The `replaces` lines are not written yet, because `asdlc document
+check` refuses one that names a requirement no accepted spec has (C7).
 
 ## How each constraint in the intent is met
 
 | Constraint | Met by |
 |---|---|
-| This work changes no bytes sent to a program that has not asked for the protocol. `type-as-in-any-mac-terminal`, proposed separately, does change what Option with a character and Cmd with Left, Right and Backspace send, and its choice about Option should hold under the protocol too. | R8 and R9; R7 for Option under the protocol. R12 sends nothing in the one case it refuses, which no `pane send` can ask for today |
+| This work changes no bytes sent to a program that has not asked for the protocol. `type-as-in-any-mac-terminal`, proposed separately, does change what Option with a character and Cmd with Left, Right and Backspace send, and its choice about Option should hold under the protocol too. | R6, R8 and R9; R7 for Option under the protocol. R12 sends nothing in the one case it refuses, which no `pane send` can ask for today |
 | A program is not told the protocol is supported until the keys it asked for are sent that way. | R1 answers with level 1 alone, and Design (order). C4 is the case of an older app |
 | No code is read from or adapted from a GPL terminal (doc-13 R59). | Design (one encoder): written from the publication and checked against the MIT-licensed engine already vendored |
 | The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none. | This spec cites them and rewrites none. doc-2 still needs a later change of its own, C1 |
@@ -197,8 +245,9 @@ Whether `modifyOtherKeys` is added is carried to C6.
 
 doc-2 section 9 gives `--key` a closed list and calls any other name bad usage. R10 adds to
 it. The intent says accepted spec documents stay as they are, and its Q2 says whichever of the
-two intents is built first changes doc-2. Proposed: read the constraint as "this spec rewrites
-none", and have the plan change doc-2 in a pull request the owner merges before R10 is built.
+two intents is built first changes doc-2; `send-a-prompt-or-interrupt-to-a-pane.R21` changes it
+for its own names. Proposed: read the constraint as "this spec rewrites none", and have the
+plan add the wider names to doc-2 in a pull request the owner merges before R10 is built.
 
 ### C2: A modified key sent to a program that did not ask could run or send something by accident
 - owner: Bruk Habtu
@@ -240,3 +289,13 @@ Vim and tmux use xterm's `modifyOtherKeys`, which steg does not send, so in them
 and Ctrl-I stay as today, Claude Code inside tmux included. The intent leaves it to Bruk
 whether the other way is added. Proposed: not in this intent; a further one if he uses either
 this way.
+
+### C7: Four `replaces` lines have to be added once the two other specs are accepted
+- owner: Bruk Habtu
+
+Merged as it stands, this spec ends nothing, and `type-as-in-any-mac-terminal.R5` and
+`send-a-prompt-or-interrupt-to-a-pane.R1`, `.R3` and `.R4` would stay in force beside R3 to R6,
+R10, R14 and R15, which contradict them for a program with the protocol in force. Proposed:
+merge those two specs first, then add under R8, R10, R14 and R15 the `replaces` line that
+Design names, before this one is merged. If either of them is closed or changes its numbers,
+this spec is revised.

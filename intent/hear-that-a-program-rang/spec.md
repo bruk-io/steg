@@ -19,7 +19,7 @@ A title, or any other OSC sequence, ended by BEL sends no `pane.bell`, also when
 
 ### R4: One pane sends at most one `pane.bell` in any second
 
-A ring from a pane that has sent none in the last second is reported at once. Rings after it, within that second, are reported together, by one more `pane.bell`, when the second ends. The limit is each pane's own: one pane ringing does not delay another's report.
+A ring from a pane that has sent none in the last second is reported at once. Rings after it, within that second, are reported together, by one more `pane.bell`, when the second ends. The limit is each pane's own: one pane ringing does not delay another's report. The one exception to one a second is a report still held when the program ends, which is sent at once (R5). A run started again in the pane does not inherit the limit: its first ring is reported at once.
 
 ### R5: No ring goes unreported
 
@@ -46,7 +46,7 @@ The other events, and a watch with no `--for`, behave as before apart from now i
 The bell is carried the way a command mark is carried today: from the engine, through the kernel's terminal, to the pane's worker, to the server's one event thread.
 
 - `crates/kernel/src/terminal.rs`: `drain_events` drops `Event::Bell` today. It records that a ring happened, one flag however many rings, and `Terminal::take_bell` (a new method) answers and clears it. `Terminal::start_again` writes its sequences with the `ESC \` terminator, so a restart records nothing (R3).
-- `crates/server/src/bell.rs` (new): the one-a-second rule of R4 for one pane, given the time as a value: whether a ring is to be sent now, and if held, when it is due.
+- `crates/server/src/bell.rs` (new): the one-a-second rule of R4 for one pane, given the time as a value: whether a ring is to be sent now, and if held, when it is due. The end of a program releases a held report and forgets when the last was sent (R4).
 - `crates/server/src/pane.rs`: a `PaneEvent::Bell` variant. The pane's worker asks `take_bell` after `Terminal::write`, and adds the held report's time to the deadlines it already waits on (the screen tick and the look at what is in front). As with that look, the time is also checked before every command, because a program that never stops printing leaves no gap. There is a deadline only while a report is held, so an idle pane still never wakes. A held report is sent before `PaneEvent::Exited` (R5).
 - `crates/server/src/runtime/events.rs`: `apply_event_locked` turns it into `TreeEvent::PaneBell` with `emit_pane_event`, which already scopes an event to the pane's session and says nothing for a pane that has closed.
 - `crates/sdk/src/description/methods/event.rs`: the summary of `pane.bell` says that rings close together are one event, so `api show` says it too.

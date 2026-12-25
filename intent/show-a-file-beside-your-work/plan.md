@@ -47,10 +47,31 @@ The app's behaviour and appearance do not change. The spec records that the desi
 
 ## Order of work
 
-### Step 1: Show a text file beside you, safely
-- delivers: R1, R3, R4, R5, R6, R15, R16, R17
+Nothing that shows a file ships without the safety work: step 1 builds the escaper and the
+checks before anything calls them, and step 2 carries the safety tests of the whole path.
 
-`steg pane split --file notes.txt` works and can be tried. Safety ships in this step, not later.
+### Step 1: The escaper and the file checks
+- delivers: R5, R16
+
+Groundwork: nothing calls it yet. `crates/server/src/viewer.rs` (new, declared in `lib.rs`) gets
+the two pure parts, with their unit tests.
+
+**The content is escaped, for files too** (the spec's first way; turning option keys off was not
+found in `man less`). One pure function, streaming: every C0 control but newline
+and tab, DEL, U+0080 to U+009F and any byte that is not UTF-8 are written as visible text (`^[`,
+`<9B>`). The CR of a CRLF pair is dropped. A character split across chunks is carried over.
+
+**The checks (R5).** The path must be absolute; open it once with `O_NONBLOCK`; require a regular
+file from the open handle (so a named pipe or device cannot hang the server); read 64 KiB and
+require no zero byte and UTF-8, a cut last character allowed. The function returns that open
+handle, which is what is fed to the viewer. Refusals use `program_failed` (status 1) with a
+message that says which; widen that code's summary in `errors.rs`.
+
+### Step 2: Show a text file beside you
+- delivers: R1, R3, R4, R5, R6, R15, R16, R17, R19
+
+`steg pane split --file notes.txt` works and can be tried. R19 here is `--file` with a program or
+`--cwd`.
 
 **What was tried, and changes the spec's design.** macOS `/usr/bin/less` (less 668) was run in
 a pseudo-terminal on 2026-12-25, outside steg.
@@ -78,16 +99,8 @@ needed:
   or the run ends, removes the name and the folder, then copies in chunks. No open or write
   happens under the server's lock.
 
-**The content is escaped, for files too** (the spec's first way; turning option keys off was not
-found in `man less`). One pure function in `viewer.rs`, streaming: every C0 control but newline
-and tab, DEL, U+0080 to U+009F and any byte that is not UTF-8 are written as visible text (`^[`,
-`<9B>`). The CR of a CRLF pair is dropped. A character split across chunks is carried over.
-
-**The checks (R5).** Before the lock: the path must be absolute; open it once with `O_NONBLOCK`;
-require a regular file from the open handle (so a named pipe or device cannot hang the server);
-read 64 KiB and require no zero byte and UTF-8, a cut last character allowed. The writer reads
-that same handle. Refusals use `program_failed` (status 1) with a message that says which; widen
-that code's summary in `errors.rs`.
+Both the escaper and the check of step 1 are used here. The check is made before the server's
+lock, and `launch_spec`, which runs under it, is handed the checked handle and opens nothing.
 
 **The API and the pane.** `pane.rs` (sdk): `file` (path) on `pane.split`; `direction` stops being
 required in the description, and dispatch still refuses a split with neither `direction` nor
@@ -97,15 +110,37 @@ required in the description, and dispatch still refuses a split with neither `di
 is `/usr/bin/less -- <path>`, which is what the record's `program` and the title show, and its
 working directory is the file's folder. `Runtime::launch_spec` (`runtime/start.rs`) builds the
 launcher's argv and the environment for a viewing pane: the usual one with every `LESS*` variable
-removed, then `LESSSECURE=1` and `LESSCHARSET=utf-8`. Because `run_again` goes through
-`launch_spec`, `pane start` and Return show the file again, checked again first.
+removed, then `LESSSECURE=1` and `LESSCHARSET=utf-8`. `pane start` on a viewer is refused with status 1
+until step 3.
+
+The server refuses `file` with `program` or `cwd` with `bad_request` (status 2), before anything
+is made.
 
 **CLI.** `crates/steg/src/cli/show_file.rs`, called from `connect.rs`, makes a relative `--file`
 absolute against the CLI's folder. The help of `--file` says it shows a text file read-only and
 that focus stays.
 
-### Step 2: A new tab, and reuse of the pane already showing a file
-- delivers: R2, R7, R8
+### Step 3: Start an ended viewer again
+- delivers: R8
+
+`pane start`, and Return in an ended viewer, show the file again, checked again first. Only the
+pane holds the viewer's path, and `try_run_again` (`runtime/start.rs`) takes the state lock before
+it finds the pane, so a viewer takes two locks:
+
+1. Under the lock, find the pane, make today's checks, and read its `viewing` path and run number.
+2. Release the lock. Open and check the file.
+3. Take the lock again. Confirm that the pane is still there, its path and run number are the
+   same and it is still ended; otherwise refuse, as for a pane that is gone or running. Then
+   start, handing `launch_spec` the checked handle.
+
+No open or read of the file happens under the lock, so a file on a hung mount stalls only its own
+request. The two halves are two functions, so that a test can close or restart the pane between
+them. A command pane that is not a viewer keeps today's single lock.
+
+### Step 4: A new tab, and reuse of the pane already showing a file
+- delivers: R2, R7, R8, R19
+
+R19 here is `--tab` with `--direction`, and `--tab` or `--reuse` without `--file`.
 
 `--tab` and `--reuse`/`--no-reuse` switches on `pane.split` (`reuse` defaults on). `--tab` uses
 `Tree::new_tab` in the target pane's session, keeps the current tab unless `--focus`, and emits
@@ -113,10 +148,13 @@ that focus stays.
 
 Reuse: under the server's one lock, the first pane of the target's tab, in `Tab::panes` order,
 whose `viewing` is the same canonical path. A running one is returned untouched. An ended one is
-started again through the same code as `run_again`, keeping identifier and place. Finding and
+started again as in step 3, keeping identifier and place, with the handle this request already
+checked before the lock. Finding and
 making happen under one lock acquisition, so two requests at once make one pane.
 
-### Step 3: Replace what a viewer pane shows
+The server refuses `tab` with `direction`, and `tab` or `reuse` given without `file`, with status 2.
+
+### Step 5: Replace what a viewer pane shows
 - delivers: R9, R10
 
 `--file` on `pane.set`, handled in `runtime/mod.rs` as a method that starts a program, not by the
@@ -137,8 +175,10 @@ plain `dispatch` arm. In order:
 `pane.wait` on the old viewer ends with its exit code, and `pane.exited` is emitted, as for any
 ended run.
 
-### Step 4: Show what is piped in
-- delivers: R11, R12, R13, R14
+### Step 6: Show what is piped into a new pane
+- delivers: R11, R12, R13, R14, R19
+
+`pane split --file -`. R19 here is the mixes of `--type` and `--file -` on `pane split`.
 
 Needs first, as its own pull request: a change to decision-1's parameter table adding a field
 `stdin` (boolean, false by default): "the CLI declares no flag; it fills this from standard
@@ -147,7 +187,7 @@ line and lets `--type` be used without `--file -`. A field that defaults to fals
 `Role`, so an older reader of a description still reads it.
 
 Then: `stdin` on `Param` (`shapes.rs`, `shared.rs`), skipped by `add_param` in `cli/tree.rs`;
-`content` (text, `stdin`) and `type` (text) on `pane.split` and `pane.set`; a shared
+`content` (text, `stdin`) and `type` (text) on `pane.split`; a shared
 `MAX_VIEWER_CONTENT` of 1 MiB in the sdk. `show_file.rs` turns `--file -` into `content`: it
 requires `--type` before reading, never reads a terminal, reads at most one byte over the limit,
 and refuses over-limit or non-UTF-8 input with status 1. The server checks size and zero bytes
@@ -155,27 +195,34 @@ again for API callers.
 
 The kernel holds only `Viewing::Piped { type }`. The bytes are an `Arc<[u8]>` on the pane's
 `PaneHandle` (`server/src/pane.rs`), so every way of closing a pane, a replacement and a server
-stop drop them. The writer of step 1 escapes and feeds them; nothing writes them to a file or a
+stop drop them. The writer of step 2 escapes and feeds them; nothing writes them to a file or a
 log, and no error message repeats them. The argv shown is `/usr/bin/less`, the folder is home.
-Reuse never applies to content. `pane start` feeds the same bytes again.
+Reuse never applies to content. `pane start` feeds the same bytes again, with no file to check.
 
 1 MiB escaped as JSON is at most about 6 MiB, under `MAX_PAYLOAD`.
 
-### Step 5: Records, wrong flag mixes and help
-- delivers: R18, R19, R20
+The server refuses with status 2: `content` with `program`, `cwd` or `file`; `content` without
+`type` or the reverse. `show_file.rs`
+refuses, with status 2 and before reading input, `--file -` without `--type` and `--type` without
+`--file -`.
+
+### Step 7: Replace a viewer pane's content with what is piped in
+- delivers: R11, R12, R13, R19
+
+`pane set --file -`. `content` and `type` on `pane.set`, with the refusals and limits of step 6,
+replacing through step 5's path. The replaced bytes are dropped.
+
+### Step 8: Records and help
+- delivers: R18, R20
 
 `PaneRecord` and `pane_fields` gain `file` (the resolved path), `piped` (true for piped content)
 and `type`, added after the existing fields; `record_for` fills them. Content is in no record or
-event. The server refuses with `bad_request` (status 2), before anything is made: `file` or
-`content` with `program` or `cwd`; both together; `tab` with `direction`; `content` without
-`type` or the reverse; `tab` or `reuse` without either. `show_file.rs` refuses, with status 2 and
-before reading input, `--file -` without `--type` and `--type` without `--file -`. Finish the
-help of both commands: what `--file` shows, that focus does not move by default with it, and how
-`-` and `--type` are used; reword `--focus`, whose help says it is on by default.
+event. Finish the help of both commands: what `--file` shows, that focus does not move by default
+with it, and how `-` and `--type` are used; reword `--focus`, whose help says it is on by default.
 
 ## Risks
 
-- **Riskiest: step 3.** A stale exit of the replaced run, or a close arriving while the lock is
+- **Riskiest: step 5.** A stale exit of the replaced run, or a close arriving while the lock is
   dropped, would leave a live viewer marked ended or a process with no pane. Test both.
 - **The launcher.** The server runs its own binary with `__viewer`. The intent forbids a new
   verb; this is not offered as one, but it is an argument the binary accepts. A binary replaced
@@ -199,7 +246,7 @@ help of both commands: what `--file` shows, that focus does not move by default 
   of a floating pane, `--file` included; `let-an-agent-drive-steg-unaided` adds R70 to its skill.
   `send-a-prompt-or-interrupt-to-a-pane` also adds a field to `Param` (`repeats`); the two are
   independent, and each needs its own row in decision-1.
-- **What must land first.** Only the decision-1 change, and only before step 4.
+- **What must land first.** Only the decision-1 change, and only before step 6.
 
 ## Proof
 
@@ -219,7 +266,9 @@ code. `just check` passes at each step.
 - R6: `cli_show_file.rs`: no extension, an unknown one, empty, `.md`.
 - R7: `cli_show_file.rs`: same path, a symlink and a `..` path; another tab; `--no-reuse`;
   `--tab`; two concurrent requests make one pane; two panes showing it, the first wins.
-- R8: `cli_show_file.rs`: send `q`, wait for exit, show again, read it from the same identifier.
+- R8: `cli_show_file.rs`: send `q`, wait for exit, `pane start` (step 3) and show again (step 4), read it
+  from the same identifier. A `runtime/start.rs` test closes the pane, and another restarts it,
+  between the two locks: the request is refused and nothing is started.
 - R9: `cli_show_file.rs`: replace a running and an ended viewer, a changed file, each refusal
   with `--label` leaving the label; replace many times in a row and concurrently, and close
   during a replacement, then no `less` or `cat` is left and the pane says running.
@@ -239,5 +288,6 @@ code. `just check` passes at each step.
   an ended one succeeds. A person closes one in the window and is asked.
 - R18: `cli_show_file.rs` and `cli_show_piped.rs` read `pane show` and `pane list` as JSON, and
   call `pane.split` and `pane.set` through `api call`.
-- R19: `cli_show_piped.rs`: each mix exits 2 and `pane list` is unchanged.
+- R19: each mix exits 2 and `pane list` is unchanged: `cli_show_file.rs` for those of steps 2 and 4,
+  `cli_show_piped.rs` for those of steps 6 and 7.
 - R20: `cli_show_piped.rs`: the two help texts; `cli_drift.rs` checks no `--content` flag.

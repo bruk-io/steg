@@ -2,7 +2,7 @@
 kind: task
 step: 6
 delivers: [R1, R2, R5, R6, R11, R12, R13]
-depends: [02-paging-keys, 04-pane-prompts]
+depends: [02-paging-keys, 04-pane-prompts, 05-zsh-prompt-mark]
 size: 5
 ---
 # Task: Cmd-Up and Cmd-Down jump between prompts
@@ -51,6 +51,7 @@ and jumps both ways. Window tests go in
 - `cmd-up` puts the previous prompt's first row at the view's top, and twice goes two back.
 - `cmd-down` goes to the next prompt below the view's top, and returns to live when that prompt
   is on the live screen.
+- In a stock zsh pane with a throwaway home, using steg's own mark (task 05) and none printed by a test, `cmd-up` reaches the previous prompt, including one drawn again after Ctrl-L.
 - With no marks, none further in that direction, a pruned row or the alternate screen, the view
   does not move and the program receives nothing.
 - An answer that arrives after the view moved, or after a resize changed the epoch, moves

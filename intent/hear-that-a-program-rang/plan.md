@@ -25,7 +25,7 @@ This plan owns the bell signal: `Terminal::take_bell`, the limit in `crates/serv
 Groundwork for step 3, and the measurement C4 asks for, made before any bell code. In `crates/steg/tests/cli_send_and_watch.rs`, beside `start_cat` and `wait_for_screen`, add a test with two panes in one session: one whose program is `/bin/sh -c 'exec tr "\0" a </dev/zero'`, one running `/bin/cat`. After the flood has run for a few seconds, assert with `steg event watch` and `steg pane capture` that:
 
 - a key sent to the `cat` pane is on its screen within 1 second;
-- Ctrl-C sent to the flooding pane (`steg pane send` with a key) brings its `pane.exited` within 1 second.
+- Ctrl-C sent to the flooding pane brings its `pane.exited` within 1 second. `--key` has no `ctrl` name (`key_names` in `crates/sdk/src/keys.rs`), so send the byte: `steg pane send <pane> --text` with the one character U+0003 as the argument. `send_bytes` in `crates/server/src/runtime/input.rs` passes text through as it is, so this waits for nothing from `send-a-prompt-or-interrupt-to-a-pane`.
 
 Write the flooding program and the timing as a helper that takes the byte to flood, so step 3 reuses it with byte 7. Run it with `just test` and record the two times on the pull request. If the ordinary flood misses 1 second, stop: C4 says that is a fault of its own for the owner, not one to mend here, and R7 cannot be shown until it is mended. Do not raise the bound.
 

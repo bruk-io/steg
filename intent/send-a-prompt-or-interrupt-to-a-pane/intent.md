@@ -20,14 +20,14 @@ Rex's CLI reference has `rex send --submit` ("Paste TEXT, then press Enter") and
 ## Proposed outcome
 
 - One `steg` command sends Ctrl-C to a pane by name, and the program running there is interrupted as if a person had pressed it.
-- One command pastes text of several lines into a program that accepts bracketed paste, and then presses Return. The program receives the text as one paste, followed by the Return.
+- One command pastes text of several lines into a program that accepts bracketed paste, and then presses Return. The program receives the text as one paste, followed by the Return, with no other sender's input between them.
 - Several keys can be sent in one call, and arrive in the order given.
 - An unknown key name is refused, and the refusal lists the names that are accepted.
 - The same can be done through the API, by a client that is not the CLI.
 
 ## Affected users and systems
 
-- A person scripting steg, and the coding agents that drive programs in other panes (doc-1, section 1).
+- A person scripting steg, and the coding agents that drive programs in other panes (doc-1, section 2).
 - The sdk (the API description and the key names), the server (which writes to the program and knows what it asked of its terminal) and the `steg` CLI.
 - doc-2, which fixes the `pane send` flags and the key names.
 
@@ -55,7 +55,7 @@ It fixes the key names, refuses `--text` together with `--key`, and says a call 
 
 ### Q3: Which modified keys are named?
 
-Recommendation: Ctrl with a letter, which covers Ctrl-C, Ctrl-D and Ctrl-Z, and Shift-Tab. Leave Alt and other combinations until someone needs them.
+Recommendation: Ctrl with a letter, which covers Ctrl-C, Ctrl-D and Ctrl-Z, and Shift-Tab. Shift-Return and the other combinations that need the kitty keyboard protocol belong to `press-shift-return-and-other-exact-keys`, proposed separately. The way a modified key is written is chosen once, so that intent can add names to it without changing these. Leave Alt until someone needs it.
 
 ### Q4: What happens to several lines when the program has not asked for bracketed paste?
 

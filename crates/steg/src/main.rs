@@ -5,8 +5,7 @@
 //!
 //! `server start [--on-demand]` (TASK-1.77) stays the one hand-written case
 //! for what it *does* (TASK-1.49's own dependency note): starting a server
-//! calls `steg_server::attempt`/`run`/`detach` directly and prints doc-2's
-//! own outcome lines, which a command that is *calling* a method (generated,
+//! calls `steg_server::attempt`/`run`/`detach` directly, which a command that is *calling* a method (generated,
 //! `steg::cli::build`) never does - a server being started never had a
 //! server to connect to in the first place. But there is only one parser:
 //! the generated tree reads every invocation, including `server start`'s
@@ -22,6 +21,8 @@
 //! remaining command reaches `steg::cli::run`, which really connects and
 //! calls now (TASK-1.119 AC #1, replacing that task's own placeholder
 //! outright).
+
+use std::io::IsTerminal as _;
 
 use serde_json::Value;
 use steg_server::Arbitration;
@@ -40,7 +41,8 @@ fn main() {
 /// and `--help`ed by the one generated tree, same as every other method.
 fn run_generated(argv: Vec<String>) -> i32 {
     let api = steg_sdk::description();
-    let tree = steg::cli::build(&api);
+    let colour = steg::cli::colour_choice(&argv, std::io::stdout().is_terminal());
+    let tree = steg::cli::build(&api).color(colour);
     let matches = tree.get_matches_from(argv);
 
     match matches.subcommand() {
@@ -50,24 +52,19 @@ fn run_generated(argv: Vec<String>) -> i32 {
                 .into_iter()
                 .map(|noun| (noun, steg_sdk::noun_summary(noun).unwrap_or_default()))
                 .collect();
-            print!("{}", steg::cli::align_two_columns(&rows));
-            0
+            steg::cli::print(steg::cli::align_two_columns(&rows).as_bytes()).status()
         }
         Some(("version", _)) => {
-            println!(env!("CARGO_PKG_VERSION"));
-            0
+            steg::cli::print(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes()).status()
         }
         Some(("completion", sub)) => {
             let shell = *sub
                 .get_one::<clap_complete::Shell>("shell")
                 .expect("required");
-            clap_complete::generate(
-                shell,
-                &mut steg::cli::build(&api),
-                "steg",
-                &mut std::io::stdout(),
-            );
-            0
+            // Into memory first: `generate` panics when its writer fails.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut steg::cli::build(&api), "steg", &mut script);
+            steg::cli::print(&script).status()
         }
         Some((noun, noun_matches)) => match noun_matches.subcommand() {
             None => {
@@ -76,8 +73,7 @@ fn run_generated(argv: Vec<String>) -> i32 {
                     .iter()
                     .map(|method| (method.name.verb.as_str(), method.summary.as_str()))
                     .collect();
-                print!("{}", steg::cli::align_two_columns(&rows));
-                0
+                steg::cli::print(steg::cli::align_two_columns(&rows).as_bytes()).status()
             }
             Some((verb, verb_matches)) => {
                 let dotted = format!("{noun}.{verb}");
@@ -95,7 +91,7 @@ fn run_generated(argv: Vec<String>) -> i32 {
                         .get("on_demand")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    run_server_start(on_demand)
+                    run_server_start(on_demand, steg::cli::verbose_flag(verb_matches))
                 } else if dotted == "api.call" {
                     steg::cli::api_call::run(&api, verb_matches)
                 } else {
@@ -106,10 +102,10 @@ fn run_generated(argv: Vec<String>) -> i32 {
     }
 }
 
-/// Starts a server, explicitly (`on_demand: false`) or on demand. Prints doc-2's
-/// own outcome lines on standard output/error and returns the exit status doc-2
+/// Starts a server, explicitly (`on_demand: false`) or on demand. Prints nothing
+/// on success (doc-2 section 3), says what happened when `verbose`, and returns the exit status doc-2
 /// section 6 gives for each outcome (the plan's own table).
-fn run_server_start(on_demand: bool) -> i32 {
+fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
     let mut config = steg_server::ServerConfig::default();
     // The login identity (doc-8 R99, TASK-1.87) - cheap (a local
     // passwd lookup, no child process), so resolved here, before the
@@ -122,7 +118,7 @@ fn run_server_start(on_demand: bool) -> i32 {
     let socket_path = steg_server::resolve_socket_path(&config);
     match steg_server::attempt(&config, &socket_path) {
         Ok(Arbitration::AlreadyRunning) => {
-            println!("a server is already running");
+            steg::cli::note(verbose, "a server is already running");
             0
         }
         Ok(Arbitration::Refuse(reason)) => {
@@ -134,11 +130,11 @@ fn run_server_start(on_demand: bool) -> i32 {
             4
         }
         Ok(Arbitration::Became(handle)) => {
-            // Printed strictly after `attempt` has already bound the listener
+            // Said strictly after `attempt` has already bound the listener
             // (`Arbitration::Became` is only ever returned once `bind_with_mode`
             // has already succeeded) - a client connecting the instant this
-            // line is printed is guaranteed to succeed, not racing the bind.
-            println!("started a new server");
+            // line appears is guaranteed to succeed, not racing the bind.
+            steg::cli::note(verbose, "started a new server");
             if on_demand && let Err(err) = steg_server::detach() {
                 eprintln!(
                     "steg: could not detach from this terminal ({err}); continuing \

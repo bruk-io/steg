@@ -39,7 +39,7 @@ pub(super) fn pane_fields() -> Vec<Field> {
         field(
             "status",
             ValueKind::Text,
-            "What steg knows about its program right now (doc-11), if anything",
+            "What steg knows about its program right now, if anything",
         ),
         field(
             "size",
@@ -68,7 +68,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "list"),
             summary: "The panes of a tab".into(),
-            details: "In R112's order: the layout tree's leaves, left to right.".into(),
+            // R112's order: the layout tree's leaves.
+            details: "In the order they are laid out, left to right.".into(),
             params: vec![target(
                 "The tab whose panes are listed. Defaults to the current tab",
             )],
@@ -102,10 +103,10 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "split"),
             summary: "Split a pane and run a program in the new one".into(),
-            details: "Divides the target pane in the given direction and starts a program in \
-                      the new pane. The new pane's identifier is the result, so a script can \
-                      capture it. Focus does not move unless it is asked for."
-                .into(),
+            details: "Divides the target pane in the given direction and starts a program in the \
+                      new pane. The new pane's identifier is the result, so a script can capture \
+                      it."
+            .into(),
             params: vec![
                 target("The pane to split. Defaults to the current pane"),
                 flag(
@@ -174,7 +175,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                     "run",
                     ValueKind::Integer,
                     false,
-                    "Refuse if this is not the pane's latest run",
+                    "Refuse if this is not the pane's latest run, counted from 1",
                 ),
             ],
             returns: Returns::Nothing,
@@ -307,16 +308,13 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "declare-size"),
             summary: "Declare the caller's own size for a pane".into(),
-            details: "The size is the calling client's for the target pane, independent of \
-                      its siblings and of any size declared for its tab. A pane's effective \
-                      size is its own declared size once a client has declared one directly; \
-                      otherwise it is the tab's own declared size (`tab.declare-size`) divided \
-                      among its leaves by ratio, if the tab has one, or no size at all \
-                      otherwise - the same rule doc-15 R91/decision-6 already state for a \
-                      tab, applied per pane (decided by the orchestrator on 2026-12-22, task \
-                      a-window-to-work-in/28-pane-declare-size: a client that draws several \
-                      panes itself is the authority on each one's own real size, which the \
-                      server's ratio arithmetic cannot know)."
+            // doc-15 R91 and decision-6's rule for a tab, applied per pane: a client that draws
+            // several panes itself is the authority on each one's real size, which the server's
+            // ratio arithmetic cannot know (task a-window-to-work-in/28-pane-declare-size).
+            details: "The size is the calling client's for the target pane, independent of its \
+                      siblings and of any size declared for its tab. A pane uses the size \
+                      declared for it; without one it takes its share of its tab's declared \
+                      size, or has no size if the tab has none."
                 .into(),
             params: vec![
                 target("The pane to declare a size for. Defaults to the current pane"),
@@ -378,8 +376,9 @@ pub(super) fn pane_methods() -> Vec<Method> {
                     "key",
                     ValueKind::Choice(crate::keys::key_names()),
                     false,
-                    "A key to send, by name. In M1 a call sends at most one key - doc-2's \
-                     own 'may be given more than once' waits on a list-valued flag kind",
+                    // doc-2's "may be given more than once" waits on a
+                    // list-valued flag kind.
+                    "A key to send, by name. One key for each call",
                 ),
             ],
             returns: Returns::Nothing,
@@ -395,18 +394,13 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "capture"),
             summary: "Print a pane's screen, and scrollback when asked".into(),
-            details: "Each row is plain text, trailing whitespace trimmed, rows joined by a \
-                      single newline. Without `scrollback`, only the current screen. With it, \
-                      scrollback rows come first, oldest to newest, ahead of the screen - \
-                      today's scrollback is read whole, bounded by how many rows the server is \
-                      currently keeping (doc-9 R15), not paged or addressed by row identity; \
-                      fetching scrollback in pages, by absolute row identity, is TASK-1.115's \
-                      own. `scrollback` returns nothing while a full-screen program has the \
-                      alternate screen active: the primary screen's own scrollback cannot be \
-                      read then, and the alternate screen's own rows are never returned in \
-                      its place - ask again once the pane's program leaves the alternate \
-                      screen. Works on a pane whose program has already ended (doc-2 section \
-                      6): its last screen and scrollback stay readable."
+            // How much is kept is doc-9 R15; that an ended pane stays readable is doc-2 section 6.
+            details: "Each row is plain text, with trailing whitespace trimmed, and rows are \
+                      joined by a single newline. With `scrollback`, every scrollback row the \
+                      server keeps comes first, oldest to newest, ahead of the screen; \
+                      `pane.page` fetches scrollback a part at a time. `scrollback` returns \
+                      nothing while a full-screen program has the alternate screen up: ask again \
+                      once it has left. Works on a pane whose program has ended."
                 .into(),
             params: vec![
                 target("The pane to capture. Defaults to the current pane"),
@@ -543,17 +537,11 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "wait"),
             summary: "Block until a named condition, then exit".into(),
-            details: "Exits 0 once the condition is met; a wait that times out is status 1, \
-                      which is a script's one way to tell \"the wait failed\" from \"the \
-                      program failed\" (doc-2 section 6). doc-2 section 8 gives `--for` one \
-                      value in the first release, `exit`, for which section 6 says this \
-                      prints the program's own exit code. `exit` is this method's own word for \
-                      that condition, not the dotted `pane.exited` event name event.watch's \
-                      `--for` uses - doc-2 section 5 says both draw from \"the API description's \
-                      event records\", but section 8's own row for this method writes `exit` \
-                      literally, so that is what is declared here rather than guessed; if a \
-                      shared vocabulary across the two commands is intended, that is doc-2's \
-                      to settle, not this description's to invent."
+            // `exit` is a condition of this method's own, not an event name such as event.watch's
+            // `for` takes (doc-2 section 5).
+            details: "Exits 0 once the condition is met, and prints the program's own exit code. \
+                      A wait that times out is status 1, so a script can tell \"the wait \
+                      failed\" from \"the program failed\"."
                 .into(),
             params: vec![
                 target("The pane to wait on. Defaults to the current pane"),
@@ -561,13 +549,13 @@ pub(super) fn pane_methods() -> Vec<Method> {
                     "for",
                     ValueKind::Choice(vec!["exit".into()]),
                     true,
-                    "What to wait for. The first release has one condition, `exit`",
+                    "What to wait for. `exit` is the pane's program ending",
                 ),
                 flag(
                     "timeout",
                     ValueKind::Integer,
                     false,
-                    "Give up after this long, with status 1",
+                    "Give up after this many seconds, with status 1. 0 checks once and answers at once",
                 ),
             ],
             returns: Returns::Record {
@@ -589,17 +577,16 @@ pub(super) fn pane_methods() -> Vec<Method> {
         Method {
             name: method("pane", "attach"),
             summary: "Opens a stream to the pane's screen".into(),
+            // The end of a stream is doc-14's "The end of a pane, on its stream". The command
+            // exists because every method has one (R32); the stream is for the app and plugins
+            // (decision-2, doc-16 R101).
             details: "The reply is the stream's id, its opening snapshot and `run`, the number \
-                      of the run it shows, counted from 1; updates that \
-                      follow arrive on that stream, not as this call's own output. The last \
-                      update the stream ever carries is `Ended`, sent once the pane's program \
-                      exits or the pane itself is closed, after which the stream is closed on \
-                      both sides (doc-14, \"The end of a pane, on its stream\"). `steg pane \
-                      attach` exists for completeness (R32) and for scripting through `api \
-                      call` - it prints the id and the snapshot once and exits, the same as \
-                      any other command; a program that wants the stream itself (the app, a \
-                      plugin) uses the sdk's `Connection` directly, as decision-2 and doc-16 \
-                      R101 already describe."
+                      of the run it shows, counted from 1; updates that follow arrive on that \
+                      stream, not as this call's own output. The last update is `Ended`, sent \
+                      once the pane's program exits or the pane is closed, after which the \
+                      stream is closed on both sides. `steg pane attach` prints the id and the \
+                      snapshot once and exits; a program that wants the stream itself uses the \
+                      sdk's `Connection`."
                 .into(),
             params: vec![target(
                 "The pane to attach to. Defaults to the current pane",

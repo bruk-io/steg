@@ -9,12 +9,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use steg_sdk::{Connection, Incoming};
 
+use super::console::{Printed, print_to};
+
 /// Why a watch ended by itself. An interruption ends the process instead.
 #[derive(Debug)]
 pub(super) enum Ended {
     TimedOut,
     /// Whoever was reading the output has gone.
     ReaderGone,
+    /// The output could not be written, and standard error says why.
+    OutputFailed,
     Failed(std::io::Error),
 }
 
@@ -56,14 +60,11 @@ pub(super) fn follow(
             // An event newer than this build is still an event.
             Some(Incoming::Event { name, body } | Incoming::UnknownEvent { name, body }) => {
                 let line = format!("{}\n", json!({ "event": name, "data": body }));
-                if let Err(err) = out.write_all(line.as_bytes()).and_then(|()| out.flush()) {
-                    return if err.kind() == ErrorKind::BrokenPipe {
-                        Ended::ReaderGone
-                    } else {
-                        Ended::Failed(err)
-                    };
+                match print_to(out, line.as_bytes()) {
+                    Printed::All => continue,
+                    Printed::ReaderGone => return Ended::ReaderGone,
+                    Printed::Failed => return Ended::OutputFailed,
                 }
-                continue;
             }
             Some(Incoming::Malformed(message)) => {
                 return Ended::Failed(std::io::Error::other(message));

@@ -8,17 +8,13 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
     vec![Method {
         name: method("event", "watch"),
         summary: "Subscribe to events, after reading the tree once".into(),
+        // The tree is a `TreeSnapshot`, the sdk's own type for it (decision-1, TASK-1.46).
         details: "The reply is the tree: every session, with its tabs, each with its panes, \
-                  as of the moment this subscription began (TASK-1.46) - a `TreeSnapshot` \
-                  (decision-1: the sdk's own type is the single definition of its real \
-                  shape). Every event after that reply, with no further request, is one of \
-                  this method's own stream items: which event fired, and its own fields, as \
-                  one record. The only stream in the first release. A setting change \
-                  (`setting.changed`) reaches every subscriber whose `for` filter allows it \
-                  regardless of session, unlike every other event here - a plain `event.watch` \
-                  on one session still receives every setting change, since a setting has no \
-                  session of its own to be narrowed by. `timeout` is kept by the client: the \
-                  server accepts it and leaves the subscription open until the connection ends."
+                      as of the moment the watch began. Every event after it is one record: \
+                      which event it is, and its own fields. A setting has no session of its \
+                      own, so a setting change reaches every watch whose `for` allows it, \
+                      whatever session is watched. `timeout` is kept by the client: the server \
+                      accepts it and leaves the subscription open until the connection ends."
             .into(),
         params: vec![
             target("The session to watch. Defaults to the current session"),
@@ -211,7 +207,7 @@ pub(super) fn events() -> Vec<Event> {
         },
         Event {
             name: "pane.status_changed".into(),
-            summary: "A pane's status changed (doc-11)".into(),
+            summary: "A pane's status changed".into(),
             fields: vec![
                 field("pane", ValueKind::Text, "The pane"),
                 field(

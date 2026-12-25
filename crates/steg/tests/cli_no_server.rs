@@ -211,6 +211,30 @@ fn bare_noun_lists_its_verbs_and_exits_0_and_contacts_no_server() {
     let _ = std::fs::remove_file(&socket);
 }
 
+/// `steg ... | head` and the like: the reader of standard output has gone
+/// before anything is printed.
+#[test]
+fn a_reader_that_has_gone_is_a_quiet_end() {
+    let commands: [&[&str]; 5] = [
+        &[],
+        &["pane"],
+        &["version"],
+        &["completion", "zsh"],
+        &["pane", "--help"],
+    ];
+    for args in commands {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        let output = Command::new(steg_binary())
+            .args(args)
+            .stdout(writer)
+            .output()
+            .expect("the real steg binary should run to completion");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
+    }
+}
+
 /// Negative control for `assert_never_accepted` itself: a command that
 /// *does* reach for a connection (this task's own placeholder, which
 /// never does - so this proves the mechanism on a method we know is

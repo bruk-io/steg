@@ -189,3 +189,24 @@ fn api_call_prints_json_with_no_json_flag_given() {
         serde_json::from_slice(&output.stdout).expect("api call prints JSON with no --json given");
     assert!(parsed.is_array(), "session.list's own reply is an array");
 }
+
+/// doc-2 section 4: a target that matches nothing lists what there is, for a
+/// method called by name as for a command.
+#[test]
+fn api_call_lists_the_candidates_a_missing_target_has() {
+    let (_socket_dir, socket) = scoped_socket_path("api-call-cand.sock");
+    let _server_guard = ServerAtSocket(socket.clone());
+    let created = run_steg(&["session", "new", "--label", "work"], &socket);
+    assert_eq!(created.status.code(), Some(0));
+
+    let command = run_steg(&["session", "show", "nosuch"], &socket);
+    let call = run_steg_with_stdin(
+        &["api", "call", "session.show"],
+        &socket,
+        r#"{"target": "nosuch"}"#,
+    );
+    assert_eq!(call.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&call.stderr);
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
+    assert_eq!(stderr, String::from_utf8_lossy(&command.stderr));
+}

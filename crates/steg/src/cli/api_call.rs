@@ -12,16 +12,17 @@
 //! comment) - so there is nothing for `output::render`'s own `fields[0]`
 //! rule to read a reduction from.
 
-use std::io::Read;
 use std::io::Write as _;
+use std::io::{IsTerminal as _, Read};
 
 use clap::ArgMatches;
 use serde_json::Value;
 use steg_sdk::{ConnectError, Description, MAX_PAYLOAD, Response};
 
-use super::connect::{block_until_reply, connect_and_handshake};
-use super::exit::{api_error_status, connect_error_status, malformed_api_call_input_status};
-use super::tree::autostart_flag;
+use super::connect::{block_until_reply, connect_and_handshake, report_api_error};
+use super::console::{note, print};
+use super::exit::{connect_error_status, malformed_api_call_input_status};
+use super::tree::{autostart_flag, verbose_flag};
 
 /// How much of [`MAX_PAYLOAD`] standard input may use, leaving the rest as
 /// margin for the frame's own wrapper around it (the `Control::Request`
@@ -57,6 +58,11 @@ pub fn run(api: &Description, matches: &ArgMatches) -> i32 {
         .expect("api.call's own target is required")
         .clone();
 
+    // steg never reads from a terminal (doc-2 section 5's `--no-input`).
+    if std::io::stdin().is_terminal() {
+        eprintln!("steg: put the method's parameters on standard input, as one JSON object");
+        return malformed_api_call_input_status();
+    }
     let mut input = String::new();
     if let Err(err) = std::io::stdin().read_to_string(&mut input) {
         eprintln!("steg: reading standard input: {err}");
@@ -80,13 +86,16 @@ pub fn run(api: &Description, matches: &ArgMatches) -> i32 {
         eprintln!("steg: standard input must be a JSON object");
         return malformed_api_call_input_status();
     };
+    let calling = format!("calling {method_name}");
     params.insert("method".to_owned(), Value::String(method_name));
 
     let autostart = autostart_flag(matches);
-    let (mut stream, mut connection) = match connect_and_handshake(autostart) {
+    let verbose = verbose_flag(matches);
+    let (mut stream, mut connection) = match connect_and_handshake(autostart, verbose) {
         Ok(pair) => pair,
         Err(status) => return status,
     };
+    note(verbose, &calling);
 
     let (id, bytes) = connection.call_unvalidated("api.call", params);
     if let Err(err) = stream.write_all(&bytes) {
@@ -97,14 +106,8 @@ pub fn run(api: &Description, matches: &ArgMatches) -> i32 {
     match block_until_reply(&mut stream, &mut connection, id) {
         // `api call`'s own output is always JSON (doc-2 section 3), never
         // gated on `--json` - the stated exception to the generic path.
-        Ok(Response::Ok(value)) => {
-            println!("{value}");
-            0
-        }
-        Ok(Response::Error(err)) => {
-            eprintln!("steg: {}", err.message);
-            api_error_status(api, err.code)
-        }
+        Ok(Response::Ok(value)) => print(format!("{value}\n").as_bytes()).status(),
+        Ok(Response::Error(err)) => report_api_error(api, &err),
         Err(err) => {
             eprintln!("steg: {err}");
             connect_error_status(&err)

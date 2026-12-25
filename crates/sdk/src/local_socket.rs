@@ -29,10 +29,13 @@
 )]
 
 use std::env;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,6 +77,8 @@ pub enum ConnectError {
     NoServerRunning,
     /// `binary` could not be spawned at all.
     Spawn(std::io::Error),
+    /// A server was spawned and gave up: what it said about why.
+    StartFailed(String),
     /// A server was spawned but its socket never answered within
     /// `connect_timeout`.
     Timeout,
@@ -100,6 +105,7 @@ impl std::fmt::Display for ConnectError {
         match self {
             Self::NoServerRunning => write!(f, "no steg server is running"),
             Self::Spawn(err) => write!(f, "could not start a steg server: {err}"),
+            Self::StartFailed(reason) => write!(f, "{reason}"),
             Self::Timeout => write!(f, "timed out waiting for the steg server's socket"),
             Self::ClosedBeforeHello => write!(
                 f,
@@ -113,7 +119,10 @@ impl std::fmt::Display for ConnectError {
 impl std::error::Error for ConnectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NoServerRunning | Self::Timeout | Self::ClosedBeforeHello => None,
+            Self::NoServerRunning
+            | Self::StartFailed(_)
+            | Self::Timeout
+            | Self::ClosedBeforeHello => None,
             Self::Spawn(err) | Self::Io(err) => Some(err),
         }
     }
@@ -138,7 +147,7 @@ fn resolve_path(options: &ConnectOptions) -> PathBuf {
 /// Connects to a running server, or - with `autostart` and none running -
 /// spawns one and waits for its socket.
 ///
-/// This never waits on the spawned process (below): a bad `binary` - one
+/// This never blocks on the spawned process (below): a bad `binary` - one
 /// that does not exist, or exists but cannot be executed - is reported as
 /// [`ConnectError::Spawn`] as soon as the spawn itself fails, without
 /// waiting out `connect_timeout`. A consumer that calls this with
@@ -151,8 +160,9 @@ fn resolve_path(options: &ConnectOptions) -> PathBuf {
 /// # Errors
 /// [`ConnectError::NoServerRunning`] when nothing is listening and
 /// `autostart` is `false`; [`ConnectError::Spawn`] when `binary` could not
-/// be run at all; [`ConnectError::Timeout`] when a spawned server's socket
-/// never answers within `connect_timeout`.
+/// be run at all; [`ConnectError::StartFailed`] when the server it became
+/// gave up; [`ConnectError::Timeout`] when a spawned server's socket never
+/// answers within `connect_timeout`.
 pub fn connect(options: &ConnectOptions) -> Result<UnixStream, ConnectError> {
     let path = resolve_path(options);
 
@@ -168,29 +178,81 @@ pub fn connect(options: &ConnectOptions) -> Result<UnixStream, ConnectError> {
     command
         .args(["server", "start", "--on-demand"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
+    let complaints = complaints_file();
+    match complaints.as_ref().and_then(|file| file.try_clone().ok()) {
+        Some(file) => command.stderr(file),
+        None => command.stderr(Stdio::null()),
+    };
     if let Some(socket_path) = &options.socket_path {
         command.env("STEG_SERVER", socket_path);
     }
     // R99's detaching, re-parenting or double-fork, and stopping are the
-    // server's own code; this drops the `Child` handle once spawn
-    // succeeds and never wait()s on it. `spawn()` itself still fails
+    // server's own code; this only asks whether the child has already
+    // ended, and never waits for it to. `spawn()` itself still fails
     // synchronously when `binary` cannot be exec'd at all (missing, or
     // not executable) - the OS reports that before this call returns, so
     // `?` here returns `ConnectError::Spawn` immediately, before the
     // retry loop and its deadline below are ever reached.
-    command.spawn().map_err(ConnectError::Spawn)?;
+    let mut child = command.spawn().map_err(ConnectError::Spawn)?;
 
     let deadline = Instant::now() + options.connect_timeout;
     loop {
+        // Before the socket is tried, so that one more try follows an end:
+        // another process may have become the server meanwhile.
+        let failed = child
+            .try_wait()
+            .ok()
+            .flatten()
+            .filter(|status| !status.success());
         if let Ok(stream) = UnixStream::connect(&path) {
             return Ok(stream);
+        }
+        if let Some(status) = failed {
+            return Err(ConnectError::StartFailed(start_failure(complaints, status)));
         }
         if Instant::now() >= deadline {
             return Err(ConnectError::Timeout);
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Where a spawned server's standard error goes, with no name left to clean
+/// up. A file and not a pipe: the server outlives this process, and a write to
+/// a pipe nobody reads fails. `None` when there is nowhere to put it, which
+/// costs only the reason.
+fn complaints_file() -> Option<File> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let suffix = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!(".steg-start-{}-{suffix}", std::process::id()));
+    // `create_new`, so that nothing already there is followed or written to.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    std::fs::remove_file(&path).ok()?;
+    Some(file)
+}
+
+/// Why a spawned server ended, in its own words if it left any.
+fn start_failure(complaints: Option<File>, status: ExitStatus) -> String {
+    let mut said = Vec::new();
+    if let Some(mut file) = complaints {
+        // The server moved the position the two handles share.
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut said));
+    }
+    let said = String::from_utf8_lossy(&said);
+    let said = said.trim();
+    if said.is_empty() {
+        format!("the steg server ended as it started ({status})")
+    } else {
+        said.strip_prefix("steg: ").unwrap_or(said).to_owned()
     }
 }
 

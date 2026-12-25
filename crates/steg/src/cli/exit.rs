@@ -43,6 +43,7 @@ pub const fn connect_error_status(err: &ConnectError) -> i32 {
     match err {
         ConnectError::NoServerRunning
         | ConnectError::Spawn(_)
+        | ConnectError::StartFailed(_)
         | ConnectError::Timeout
         | ConnectError::ClosedBeforeHello
         | ConnectError::Io(_) => 4,
@@ -125,6 +126,10 @@ mod tests {
         assert_eq!(connect_error_status(&ConnectError::NoServerRunning), 4);
         assert_eq!(
             connect_error_status(&ConnectError::Spawn(std::io::Error::other("boom"))),
+            4
+        );
+        assert_eq!(
+            connect_error_status(&ConnectError::StartFailed("boom".into())),
             4
         );
         assert_eq!(connect_error_status(&ConnectError::Timeout), 4);

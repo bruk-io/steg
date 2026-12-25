@@ -149,11 +149,11 @@ fn starts_one_and_waits_when_nothing_is_listening_and_autostart_is_true() {
 #[test]
 fn gives_up_with_a_timeout_when_nothing_ever_binds() {
     let dir = SocketDir::new();
-    // `/bin/sh` is a real, spawnable program that exits immediately
-    // without touching the socket, standing in for a server that never
-    // answers.
+    // A real, spawnable program that ends at once, successfully and without
+    // touching the socket: a start that found a server already there exits
+    // 0 too, so it is no reason to stop waiting for one.
     let options = ConnectOptions {
-        binary: PathBuf::from("/bin/sh"),
+        binary: PathBuf::from("/usr/bin/true"),
         socket_path: Some(dir.socket()),
         autostart: true,
         connect_timeout: Duration::from_millis(100),
@@ -202,4 +202,23 @@ fn spawn_fails_when_the_binary_exists_but_is_not_executable() {
         connect_timeout: Duration::from_secs(5),
     };
     assert!(matches!(connect(&options), Err(ConnectError::Spawn(_))));
+}
+
+/// A spawned server that gives up says why, and its reason arrives at once
+/// rather than as a timeout. `/bin/ls` stands in for it: given `server start
+/// --on-demand` it fails and says so on standard error.
+#[test]
+fn a_server_that_gives_up_is_reported_promptly_in_its_own_words() {
+    let dir = SocketDir::new();
+    let options = ConnectOptions {
+        binary: PathBuf::from("/bin/ls"),
+        socket_path: Some(dir.socket()),
+        autostart: true,
+        connect_timeout: Duration::from_secs(60),
+    };
+    let result = connect(&options);
+    assert!(
+        matches!(&result, Err(ConnectError::StartFailed(reason)) if reason.contains("server")),
+        "{result:?}"
+    );
 }

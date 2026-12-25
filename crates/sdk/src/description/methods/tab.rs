@@ -30,7 +30,7 @@ pub(super) fn tab_fields() -> Vec<Field> {
         field(
             "layout",
             ValueKind::Text,
-            "Its layout tree, as its own JSON shape (doc-14)",
+            "Its layout tree, as its own JSON shape",
         ),
         field(
             "shown_status",
@@ -100,7 +100,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                     "position",
                     ValueKind::Integer,
                     false,
-                    "Where among its siblings the new tab goes. Defaults to the end",
+                    "Where among its siblings the new tab goes, counted from 1. Defaults to the end",
                 ),
                 switch(
                     "focus",
@@ -148,7 +148,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                     "position",
                     ValueKind::Integer,
                     false,
-                    "Where it goes among its siblings",
+                    "Where it goes among its siblings, counted from 1",
                 ),
                 flag(
                     "to",
@@ -205,7 +205,8 @@ pub(super) fn tab_methods() -> Vec<Method> {
         Method {
             name: method("tab", "focus"),
             summary: "Make a tab the current tab of its session".into(),
-            details: "Does not change the tab's own current pane (decision-5).".into(),
+            // decision-5.
+            details: "Does not change the tab's own current pane.".into(),
             params: vec![target("The tab to focus. Defaults to the current tab")],
             returns: Returns::Nothing,
             errors: vec![
@@ -219,11 +220,11 @@ pub(super) fn tab_methods() -> Vec<Method> {
         Method {
             name: method("tab", "declare-size"),
             summary: "Declare the caller's own size for the tab".into(),
-            details: "The size is the calling client's for the target tab, in whole cells. \
-                      The terminal's actual size follows doc-15 R91/decision-6 (the latest \
-                      client - the last one to send input or declare a size - wins); every \
-                      attached client is told the size in force on its own attachment's \
-                      stream once it changes, not only the caller (TASK-1.114)."
+            // doc-15 R91, decision-6, TASK-1.114.
+            details: "The size is the calling client's for the target tab, in whole cells. The \
+                      terminal takes the size of the latest client: the last one to send input \
+                      or declare a size. Every attached client is told the size in force on its \
+                      own attachment's stream once it changes, not only the caller."
                 .into(),
             params: vec![
                 target("The tab to declare a size for. Defaults to the current tab"),

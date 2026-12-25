@@ -305,18 +305,10 @@ fn identifier_renders_the_bare_id_plain_and_is_unchanged_by_quiet() {
     );
     assert_success(&quiet_and_json);
     let quiet_and_json_value = json_of(&quiet_and_json);
+    let ids = quiet_and_json_value.as_array().expect("a JSON array");
     assert!(
-        quiet_and_json_value
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .is_some(),
-        "-q together with --json should still be the full {{\"id\": ...}} object, unchanged \
-         (decision 5's own reasoning), got {quiet_and_json_value}"
-    );
-    assert_eq!(
-        quiet_and_json_value.as_object().map(|object| object.len()),
-        json_value.as_object().map(|object| object.len()),
-        "-q must not drop or add fields to --json's own object shape for Identifier"
+        matches!(ids.as_slice(), [id] if id.is_string()),
+        "-q --json should be an array of the one new identifier, got {quiet_and_json_value}"
     );
 }
 
@@ -450,6 +442,10 @@ fn record_renders_quiet_through_a_real_server() {
     let quiet = run_steg(&["session", "show", &session_id, "-q"], &socket);
     assert_success(&quiet);
     assert_eq!(stdout_of(&quiet), format!("{session_id}\n"));
+
+    let quiet_and_json = run_steg(&["session", "show", &session_id, "-q", "--json"], &socket);
+    assert_success(&quiet_and_json);
+    assert_eq!(json_of(&quiet_and_json), serde_json::json!([session_id]));
 }
 
 /// Decision 6, through the real binary: a session's own `label`

@@ -3,7 +3,7 @@
 //! function per shape, so the generator reads as the mapping it is, never
 //! as a method's own case.
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, ColorChoice, Command};
 use steg_sdk::{Description, Method, Param, Role, ValueKind};
 
 use super::values::value_parser_for;
@@ -30,6 +30,8 @@ const JSON_ID: &str = "json";
 /// TASK-1.120's own flag: doc-2 section 5 restricts short flags to
 /// `-h`/`-q`/`-v`, so `-q` is the one short form this task introduces.
 const QUIET_ID: &str = "quiet";
+const VERBOSE_ID: &str = "verbose";
+const NO_COLOR_FLAG: &str = "no-color";
 
 /// Builds the whole tree. Neither `steg` alone nor `steg <noun>` alone
 /// requires a subcommand (decision 1 in this task's own plan: doc-2
@@ -50,7 +52,7 @@ pub fn build(api: &Description) -> Command {
                 .action(ArgAction::SetTrue)
                 .global(true)
                 .overrides_with(NO_AUTOSTART_ID)
-                .help("Start a server that is not running (doc-2 section 5; on by default)"),
+                .help("Start a server that is not running (the default)"),
         )
         .arg(
             Arg::new(NO_AUTOSTART_ID)
@@ -73,7 +75,30 @@ pub fn build(api: &Description) -> Command {
                 .long("quiet")
                 .action(ArgAction::SetTrue)
                 .global(true)
-                .help("Print less: identifiers only (doc-2 section 5)"),
+                .help("Print less: identifiers only"),
+        )
+        .arg(
+            Arg::new(VERBOSE_ID)
+                .short('v')
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Say more about what is being done, on standard error"),
+        )
+        .arg(
+            Arg::new(NO_COLOR_FLAG)
+                .long(NO_COLOR_FLAG)
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Print no colour. Also off when standard output is not a terminal"),
+        )
+        .arg(
+            // Nothing reads it: what it asks for is always so.
+            Arg::new("no-input")
+                .long("no-input")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Never read from the terminal (the default)"),
         );
 
     for noun in api.nouns() {
@@ -104,8 +129,32 @@ pub fn quiet_flag(matches: &clap::ArgMatches) -> bool {
     matches.get_flag(QUIET_ID)
 }
 
+/// Reads `-v`/`--verbose` back off a leaf `ArgMatches`.
+#[must_use]
+pub fn verbose_flag(matches: &clap::ArgMatches) -> bool {
+    matches.get_flag(VERBOSE_ID)
+}
+
+/// Whether help and usage errors, the only output with any colour, may have
+/// it. Read from `args` before they are parsed, since clap prints both itself
+/// while parsing; it looks at `NO_COLOR` too.
+#[must_use]
+pub fn colour_choice(args: &[String], stdout_is_terminal: bool) -> ColorChoice {
+    let flag = format!("--{NO_COLOR_FLAG}");
+    let refused = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| *arg == flag);
+    if refused || !stdout_is_terminal {
+        ColorChoice::Never
+    } else {
+        ColorChoice::Auto
+    }
+}
+
 fn noun_command(api: &Description, noun: &str) -> Command {
     let mut command = Command::new(noun.to_owned())
+        .about(steg_sdk::noun_summary(noun).unwrap_or_default())
         .disable_help_subcommand(true)
         .subcommand_required(false)
         .arg_required_else_help(false);
@@ -141,6 +190,7 @@ fn add_param(command: Command, param: &Param) -> Command {
         Role::Flag => command.arg(
             Arg::new(param.name.clone())
                 .long(param.flag())
+                .value_name(value_name(&param.value))
                 .required(param.required)
                 // Otherwise `--by -5` reads as a flag called `-5`.
                 .allow_negative_numbers(param.value == ValueKind::Integer)
@@ -159,6 +209,19 @@ fn add_param(command: Command, param: &Param) -> Command {
                 .value_parser(value_parser_for(&param.value))
                 .help(help),
         ),
+    }
+}
+
+/// What a flag's value is, as its help shows it (doc-2 section 5).
+const fn value_name(kind: &ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Text => "text",
+        ValueKind::Integer => "n",
+        ValueKind::Boolean => "true or false",
+        ValueKind::Choice(_) => "name",
+        ValueKind::Target => "target",
+        ValueKind::Path => "path",
+        ValueKind::Argv => "program",
     }
 }
 
@@ -241,7 +304,26 @@ fn completion_command() -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{autostart_flag, build, json_flag, quiet_flag};
+    use clap::ColorChoice;
+
+    use super::{autostart_flag, build, colour_choice, json_flag, quiet_flag};
+
+    #[test]
+    fn colour_needs_a_terminal_and_no_refusal() {
+        let args = |words: &[&str]| {
+            words
+                .iter()
+                .map(|&word| word.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = args(&["steg", "pane", "--help"]);
+        let refused = args(&["steg", "pane", "--no-color", "--help"]);
+        let programs_own = args(&["steg", "session", "new", "--", "ls", "--no-color"]);
+        assert_eq!(colour_choice(&plain, true), ColorChoice::Auto);
+        assert_eq!(colour_choice(&plain, false), ColorChoice::Never);
+        assert_eq!(colour_choice(&refused, true), ColorChoice::Never);
+        assert_eq!(colour_choice(&programs_own, true), ColorChoice::Auto);
+    }
 
     /// `--no-autostart`'s own `global(true)` is the one part clap's docs
     /// don't spell out as working from *any* level - checked here rather

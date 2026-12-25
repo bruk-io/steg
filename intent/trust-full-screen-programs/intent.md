@@ -16,7 +16,6 @@ Read on `main`, 2026-12-25:
 - A program can mark a redraw as one frame (synchronised output, mode 2026). Steg does nothing with the mark: the kernel drops the engine's notice of it (`Event::RenderHold` in `crates/kernel/src/terminal.rs`), so a redraw may be shown half drawn. This was read in the code; no one is recorded as having seen it. A program that asks whether the mode is supported gets no answer either.
 - A program can ask to be told when its pane gains or loses focus (mode 1004). The mode is accepted and nothing is ever sent. `intent/a-window-to-work-in/spec.md` left it out of its scope (area of concern C-focus-report).
 - A program can ask what the text and ground colours are, to choose light or dark colours. Steg gives no answer, so a program may choose dark colours in a light window. The same spec notes that an answer "needs a rule for a pane shown in a light and a dark window at once".
-- doc-9 R19 (M1) says "Printing a 100 MB file does not freeze the app or delay input to other panes". The measurements found for this are from spikes (decision-2, decision-3); no check of steg as built was found.
 
 ## Proposed outcome
 
@@ -24,9 +23,8 @@ Read on `main`, 2026-12-25:
 - A redraw that a program marks as one frame is shown as one frame, and a program that never ends its mark does not leave its pane frozen.
 - A program that asks to be told is told when its pane gains or loses focus.
 - A program that asks what the text and ground colours are is told.
-- While one pane prints a 100 MB file, the window still responds and typing in another pane is not delayed.
 
-Not in this intent: the kitty keyboard protocol, OSC 8 links and OSC 52 clipboard, also in R14 (copying has its own intent, `a-program-copies-to-clipboard`), and typing delay as R19 measures it on a quiet machine, which is a separate piece of conformance work.
+Not in this intent: the kitty keyboard protocol (`press-shift-return-and-other-exact-keys`), OSC 8 links (`open-links-from-a-pane`) and OSC 52 clipboard (`a-program-copies-to-clipboard`), also in R14. Each of those adds its own lines to the check made here, and R14 is met only when the check passes with all of them. Also not in this intent: everything in doc-9 R19 (typing delay, and a 100 MB file printed in one pane), which no intent covers yet. `a-window-to-work-in` Q7 leaves the latency budget and the key-to-paint measurement open (the old board's tasks 1.56 and 1.122), and R19 needs an intent of its own before M1 is finished.
 
 ## Affected users and systems
 

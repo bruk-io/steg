@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use steg_kernel::{Moment, Tree};
 use steg_sdk::{ApiError, Description, PaneId, Request, Response, SessionId};
 
+use super::arrangement::{self, Arrangement};
 use super::tree::session_owning_tab;
 use super::{FORCE_JOIN_TIMEOUT, Runtime, State, broadcast, reapply_every_sized_tab};
 use crate::dispatch::{self, Context, Outcome};
@@ -77,6 +78,7 @@ impl Runtime {
             Ok(pre) => pre,
             Err(error) => return Response::Error(error),
         };
+        let before = Arrangement::of(&state.tree);
 
         let outcome = {
             // See `start_and_dispatch`'s own comment: one explicit deref
@@ -117,6 +119,7 @@ impl Runtime {
         // for `pane.close`/`tab.close`'s own cascades) before consuming
         // it into the reply's own value, below.
         emit_close_events(&state, request.method.as_str(), &pre, &scope, &outcome);
+        arrangement::emit_changes(&state, &before);
 
         let response = Response::Ok(outcome.into_value());
 

@@ -264,6 +264,7 @@ mod tests {
             current_pane: PaneId::from_raw(1),
             layout: steg_sdk::Layout::Pane(PaneId::from_raw(1)),
             shown_status: None,
+            zoomed: None,
         }
     }
 

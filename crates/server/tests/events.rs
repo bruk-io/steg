@@ -239,50 +239,6 @@ fn session_new_emits_session_created_tab_created_and_pane_created_in_order() {
     stop_server(&stop, handle);
 }
 
-/// `tab.new`'s own creation cascade (`tab.created` then `pane.created`) is
-/// already exercised by the filter tests below; `pane.split`'s own single
-/// `pane.created` had no dedicated test until the second review round's
-/// own systematic pass over every kernel function that creates or removes
-/// a session, tab or pane found the gap.
-#[test]
-fn pane_split_emits_pane_created_only() {
-    let (_socket_dir, socket_path, stop, handle) = start_server();
-    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
-    let session_id = ok_id(call(
-        &mut client_stream,
-        &mut client_connection,
-        "session.new",
-        Map::new(),
-    ));
-
-    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
-    subscribe(&mut sub_stream, &mut sub_connection, None, None, true);
-
-    let mut split_params = Map::new();
-    split_params.insert("target".to_string(), json!(format!("{session_id}:1.1")));
-    split_params.insert("direction".to_string(), json!("right"));
-    let response = call(
-        &mut client_stream,
-        &mut client_connection,
-        "pane.split",
-        split_params,
-    );
-    assert!(matches!(response, Response::Ok(_)), "{response:?}");
-
-    let first = read_event(&mut sub_stream, &mut sub_connection);
-    assert!(
-        matches!(first, TreeEvent::PaneCreated { .. }),
-        "expected pane.created, got {first:?}"
-    );
-    assert_nothing_arrives_within(
-        &mut sub_stream,
-        &mut sub_connection,
-        Duration::from_millis(300),
-    );
-
-    stop_server(&stop, handle);
-}
-
 // --- AC #2: closure, innermost first ---------------------------------------
 
 #[test]
@@ -433,6 +389,9 @@ fn pane_close_on_the_last_pane_of_a_tab_that_is_not_the_last_tab_closes_the_tab_
         panic!("expected tab.closed second, got {second:?}");
     };
     assert_eq!(id.to_string(), second_tab);
+    // The tab closed was the current one (R114).
+    let third = read_event(&mut sub_stream, &mut sub_connection);
+    assert!(matches!(third, TreeEvent::TabFocused { .. }), "{third:?}");
     assert_nothing_arrives_within(
         &mut sub_stream,
         &mut sub_connection,
@@ -552,8 +511,7 @@ fn tab_close_on_the_last_tab_closes_its_panes_then_the_tab_then_the_session() {
 /// `Tree::move_pane_to_tab`'s `source_tab_closed`) - here the session the
 /// tab belonged to still holds another tab, so only `tab.closed` fires,
 /// never `session.closed`. No `pane.closed` either: the pane is not
-/// closed, it has moved into another tab - a change this task's own plan
-/// does not cover (TASK-1.109's, see the notes).
+/// closed, it has moved into another tab, whose new layout says so.
 #[test]
 fn pane_move_emptying_a_tab_that_is_not_the_sessions_last_closes_only_the_tab() {
     let (_socket_dir, socket_path, stop, handle) = start_server();
@@ -602,9 +560,19 @@ fn pane_move_emptying_a_tab_that_is_not_the_sessions_last_closes_only_the_tab() 
 
     let first = read_event(&mut sub_stream, &mut sub_connection);
     let TreeEvent::TabClosed { id } = first else {
-        panic!("expected tab.closed, nothing else, got {first:?}");
+        panic!("expected tab.closed first, got {first:?}");
     };
     assert_eq!(id.to_string(), first_tab);
+    let gained = read_event(&mut sub_stream, &mut sub_connection);
+    assert!(
+        matches!(gained, TreeEvent::TabLayoutChanged { .. }),
+        "{gained:?}"
+    );
+    let current = read_event(&mut sub_stream, &mut sub_connection);
+    assert!(
+        matches!(current, TreeEvent::PaneFocused { .. }),
+        "{current:?}"
+    );
     assert_nothing_arrives_within(
         &mut sub_stream,
         &mut sub_connection,
@@ -659,6 +627,16 @@ fn pane_move_emptying_the_sessions_last_tab_closes_the_tab_then_the_session() {
         panic!("expected session.closed second, got {second:?}");
     };
     assert_eq!(id.to_string(), source_session);
+    let gained = read_event(&mut sub_stream, &mut sub_connection);
+    assert!(
+        matches!(gained, TreeEvent::TabLayoutChanged { .. }),
+        "{gained:?}"
+    );
+    let current = read_event(&mut sub_stream, &mut sub_connection);
+    assert!(
+        matches!(current, TreeEvent::PaneFocused { .. }),
+        "{current:?}"
+    );
     assert_nothing_arrives_within(
         &mut sub_stream,
         &mut sub_connection,
@@ -1048,7 +1026,7 @@ fn the_snapshots_reply_always_precedes_any_event_under_a_real_race() {
         // and pane - `session.new` mints all three atomically, so either
         // the whole triple is in the snapshot or none of it is) is
         // already in the snapshot (it won the race to the lock), or its
-        // own three creation events arrive right after (never zero,
+        // own three creation events and its focus arrive right after (never zero,
         // never duplicated).
         let in_snapshot = snapshot
             .sessions
@@ -1064,6 +1042,8 @@ fn the_snapshots_reply_always_precedes_any_event_under_a_real_race() {
             assert!(matches!(second, TreeEvent::TabCreated { .. }), "{second:?}");
             let third = read_event(&mut sub_stream, &mut sub_connection);
             assert!(matches!(third, TreeEvent::PaneCreated { .. }), "{third:?}");
+            let fourth = read_event(&mut sub_stream, &mut sub_connection);
+            assert!(matches!(fourth, TreeEvent::TabFocused { .. }), "{fourth:?}");
         }
         assert_nothing_arrives_within(
             &mut sub_stream,
@@ -1383,5 +1363,277 @@ fn session_changed_reaches_every_watching_client_and_only_when_something_changed
         "{other:?}"
     );
     assert_eq!(read_event(&mut all.0, &mut all.1), last);
+    stop_server(&stop, handle);
+}
+
+// --- Every change of layout and of focus, whatever caused it (doc-14, R38) ---
+
+/// One client that changes a session and one that watches it.
+struct Watched {
+    client: (UnixStream, Connection),
+    watcher: (UnixStream, Connection),
+    session: String,
+}
+
+impl Watched {
+    /// A session of one tab with one pane, already watched. Returns that pane too.
+    fn start(socket_path: &std::path::Path) -> (Self, String) {
+        let mut client = connect_and_handshake(socket_path);
+        let made = call(&mut client.0, &mut client.1, "session.new", Map::new());
+        let session = ok_id(made);
+        let mut watcher = connect_and_handshake(socket_path);
+        subscribe(&mut watcher.0, &mut watcher.1, Some(&session), None, false);
+        let mut watched = Self {
+            client,
+            watcher,
+            session,
+        };
+        let pane = watched.current_pane("1");
+        (watched, pane)
+    }
+
+    fn ask(&mut self, method: &str, params: &Value) -> Value {
+        let params = params.as_object().expect("named parameters").clone();
+        match call(&mut self.client.0, &mut self.client.1, method, params) {
+            Response::Ok(value) => value,
+            Response::Error(error) => panic!("{method} failed: {error:?}"),
+        }
+    }
+
+    fn tab(&mut self, tab: &str) -> Value {
+        let target = format!("{}:{tab}", self.session);
+        self.ask("tab.show", &json!({ "target": target }))
+    }
+
+    fn current_pane(&mut self, tab: &str) -> String {
+        text(&self.tab(tab)["current_pane"])
+    }
+
+    /// What the watcher hears next, in short, up to `wanted` of them. What a shell says of
+    /// itself as it starts is left out.
+    fn hear(&mut self, wanted: usize) -> Vec<String> {
+        let mut heard = Vec::new();
+        while heard.len() < wanted {
+            let event = read_event(&mut self.watcher.0, &mut self.watcher.1);
+            heard.extend(in_short(&event));
+        }
+        heard
+    }
+
+    /// Makes a change, and returns its answer and everything the watcher heard of it: what
+    /// arrives before a change of the session's label that is made straight after.
+    fn after(&mut self, method: &str, params: &Value) -> (Value, Vec<String>) {
+        let answer = self.ask(method, params);
+        let session = self.session.clone();
+        self.ask("session.set", &json!({ "target": session, "label": "z" }));
+        self.ask(
+            "session.unset",
+            &json!({ "target": session, "label": true }),
+        );
+        let mut heard = Vec::new();
+        let mut ends = 0;
+        while ends < 2 {
+            let event = read_event(&mut self.watcher.0, &mut self.watcher.1);
+            if matches!(event, TreeEvent::SessionChanged { .. }) {
+                ends += 1;
+            } else {
+                heard.extend(in_short(&event));
+            }
+        }
+        (answer, heard)
+    }
+}
+
+/// A pane as a target that resolves from anywhere.
+fn at(pane: &str) -> String {
+    format!("@{pane}")
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().expect("text").to_owned()
+}
+
+/// An event as its name and what of it these tests are about.
+fn in_short(event: &TreeEvent) -> Option<String> {
+    let (name, body) = event.to_wire();
+    Some(match event {
+        TreeEvent::PaneStatusChanged { .. }
+        | TreeEvent::PaneTitleChanged { .. }
+        | TreeEvent::PaneCwdChanged { .. } => return None,
+        TreeEvent::TabLayoutChanged { tab, layout, .. } => {
+            let leaves: Vec<String> = layout.leaves().iter().map(ToString::to_string).collect();
+            let zoomed = body["zoomed"].as_str().unwrap_or("none");
+            format!("{name} {tab} [{}] zoomed {zoomed}", leaves.join(" "))
+        }
+        TreeEvent::TabFocused { tab, pane, .. } | TreeEvent::PaneFocused { tab, pane, .. } => {
+            format!("{name} {tab} {pane}")
+        }
+        TreeEvent::SessionCreated { .. }
+        | TreeEvent::SessionClosed { .. }
+        | TreeEvent::SessionChanged { .. }
+        | TreeEvent::SessionFocused { .. }
+        | TreeEvent::TabCreated { .. }
+        | TreeEvent::TabClosed { .. }
+        | TreeEvent::PaneCreated { .. }
+        | TreeEvent::PaneClosed { .. }
+        | TreeEvent::PaneBell { .. }
+        | TreeEvent::PaneExited { .. }
+        | TreeEvent::SettingChanged { .. } => name,
+    })
+}
+
+#[test]
+fn splitting_swapping_and_closing_tell_the_whole_layout_and_the_new_focus() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let tab = text(&on.tab("1")["id"]);
+    let split = json!({ "target": at(&first), "direction": "right" });
+
+    let (made, heard) = on.after("pane.split", &split);
+    let second = text(&made["id"]);
+    assert_eq!(
+        heard,
+        [
+            "pane.created".to_owned(),
+            format!("tab.layout_changed {tab} [{first} {second}] zoomed none"),
+            format!("pane.focused {tab} {second}"),
+        ]
+    );
+
+    let swap = json!({ "target": at(&first), "with": at(&second) });
+    let swapped = format!("tab.layout_changed {tab} [{second} {first}] zoomed none");
+    assert_eq!(on.after("pane.swap", &swap).1, [swapped]);
+
+    let close = json!({ "target": at(&second), "force": true });
+    assert_eq!(
+        on.after("pane.close", &close).1,
+        [
+            "pane.closed".to_owned(),
+            format!("tab.layout_changed {tab} [{first}] zoomed none"),
+            format!("pane.focused {tab} {first}"),
+        ]
+    );
+
+    let mut unfocused = split;
+    unfocused["focus"] = json!(false);
+    let (made, heard) = on.after("pane.split", &unfocused);
+    let third = text(&made["id"]);
+    let changed = format!("tab.layout_changed {tab} [{first} {third}] zoomed none");
+    assert_eq!(heard, ["pane.created".to_owned(), changed]);
+
+    stop_server(&stop, handle);
+}
+
+/// R96: which pane fills a tab can be read, and a change of it is told of.
+#[test]
+fn a_zoomed_pane_can_be_read_and_is_told_of_once() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let tab = text(&on.tab("1")["id"]);
+    let (made, _) = on.after(
+        "pane.split",
+        &json!({ "target": at(&first), "direction": "right" }),
+    );
+    let second = text(&made["id"]);
+    assert_eq!(on.tab("1").get("zoomed"), Some(&Value::Null));
+
+    let zoom = json!({ "target": at(&first), "zoomed": true });
+    let told =
+        |zoomed: &str| format!("tab.layout_changed {tab} [{first} {second}] zoomed {zoomed}");
+    assert_eq!(on.after("pane.set", &zoom).1, [told(&first)]);
+    assert_eq!(on.tab("1")["zoomed"], json!(first));
+    assert_eq!(on.after("pane.set", &zoom).1, [""; 0], "it already was");
+
+    let unzoom = json!({ "target": at(&first), "zoomed": false });
+    assert_eq!(on.after("pane.set", &unzoom).1, [told("none")]);
+    assert_eq!(on.tab("1")["zoomed"], Value::Null);
+
+    stop_server(&stop, handle);
+}
+
+#[test]
+fn moving_a_pane_tells_both_tabs_layouts() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let here = text(&on.tab("1")["id"]);
+    let (made, _) = on.after(
+        "pane.split",
+        &json!({ "target": at(&first), "direction": "right" }),
+    );
+    let second = text(&made["id"]);
+    let session = on.session.clone();
+    let (made, _) = on.after("tab.new", &json!({ "target": session, "focus": false }));
+    let there = text(&made["id"]);
+    let third = on.current_pane("2");
+
+    let to = json!({ "target": at(&second), "to": format!("{session}:{there}") });
+    assert_eq!(
+        on.after("pane.move", &to).1,
+        [
+            format!("tab.layout_changed {here} [{first}] zoomed none"),
+            format!("tab.layout_changed {there} [{third} {second}] zoomed none"),
+            format!("pane.focused {here} {first}"),
+            format!("pane.focused {there} {second}"),
+        ]
+    );
+
+    stop_server(&stop, handle);
+}
+
+/// R114 and R115. A tab made without focus moves none.
+#[test]
+fn making_and_closing_a_tab_tells_which_is_current() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let tab = text(&on.tab("1")["id"]);
+    let session = on.session.clone();
+    let created = ["tab.created", "pane.created"];
+
+    let (made, heard) = on.after("tab.new", &json!({ "target": session }));
+    let second = text(&made["id"]);
+    let pane = on.current_pane("2");
+    assert_eq!(heard[..2], created);
+    assert_eq!(heard[2..], [format!("tab.focused {second} {pane}")]);
+
+    let unfocused = json!({ "target": session, "focus": false });
+    assert_eq!(on.after("tab.new", &unfocused).1, created);
+
+    let on_first = json!({ "target": format!("{session}:{tab}") });
+    let back = format!("tab.focused {tab} {first}");
+    assert_eq!(on.after("tab.focus", &on_first).1, [back]);
+
+    let close = json!({ "target": format!("{session}:{tab}"), "force": true });
+    let (_, heard) = on.after("tab.close", &close);
+    assert_eq!(heard[..2], ["pane.closed", "tab.closed"]);
+    assert_eq!(heard[2..], [format!("tab.focused {second} {pane}")]);
+
+    stop_server(&stop, handle);
+}
+
+#[test]
+fn a_shell_that_exits_tells_the_layout_and_focus_it_leaves() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let tab = text(&on.tab("1")["id"]);
+    let (made, _) = on.after(
+        "pane.split",
+        &json!({ "target": at(&first), "direction": "right" }),
+    );
+    let second = text(&made["id"]);
+
+    on.ask(
+        "pane.send",
+        &json!({ "target": at(&second), "text": "exit 0\r" }),
+    );
+    assert_eq!(
+        on.hear(4),
+        [
+            "pane.exited".to_owned(),
+            "pane.closed".to_owned(),
+            format!("tab.layout_changed {tab} [{first}] zoomed none"),
+            format!("pane.focused {tab} {first}"),
+        ]
+    );
+
     stop_server(&stop, handle);
 }

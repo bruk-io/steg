@@ -1189,6 +1189,7 @@ mod tests {
             current_pane,
             layout,
             shown_status: None,
+            zoomed: None,
         })
         .expect("TabRecord always serialises")
     }
@@ -1233,6 +1234,7 @@ mod tests {
                         current_pane: pane_id,
                         layout: steg_sdk::Layout::Pane(pane_id),
                         shown_status: None,
+                        zoomed: None,
                     },
                     panes: vec![steg_sdk::PaneRecord {
                         id: pane_id,

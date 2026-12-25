@@ -11,6 +11,7 @@ use steg_sdk::{
     Status, TabId, TreeEvent, validate,
 };
 
+use super::arrangement::{self, Arrangement};
 use super::tree::session_owning_tab;
 use super::{
     State, broadcast, emit_pane_event, emit_pane_status_changed, pane_in, reapply_every_sized_tab,
@@ -62,6 +63,7 @@ impl super::Runtime {
             ));
         }
 
+        let before = Arrangement::of(&state.tree);
         let response = {
             // See `handle`'s own comment: one explicit deref so the two
             // `&mut` arguments below project to disjoint fields of a
@@ -166,6 +168,7 @@ impl super::Runtime {
                 // pane without a subscriber having to wait for separate
                 // events to learn the shape of what was just created.
                 emit_creation_events(&state, request.method.as_str(), new_pane, request);
+                arrangement::emit_changes(&state, &before);
                 Response::Ok(value)
             }
             Err(error) => {

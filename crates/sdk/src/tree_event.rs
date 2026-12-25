@@ -85,6 +85,10 @@ pub enum TreeEvent {
         tab: TabId,
         /// Its new layout, whole.
         layout: Layout,
+        /// The pane that fills the tab, if any. Absent from a server that
+        /// predates the field.
+        #[serde(default)]
+        zoomed: Option<PaneId>,
     },
     /// `pane.created`.
     #[serde(rename = "pane.created")]
@@ -264,6 +268,20 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_change_from_a_server_that_predates_zoomed_parses() {
+        let layout = crate::layout::Layout::Pane(PaneId::from_raw(1));
+        let body = serde_json::json!({ "tab": TabId::from_raw(1).to_string(), "layout": layout });
+        assert_eq!(
+            TreeEvent::parse("tab.layout_changed", body).unwrap(),
+            TreeEvent::TabLayoutChanged {
+                tab: TabId::from_raw(1),
+                layout,
+                zoomed: None,
+            }
+        );
+    }
+
+    #[test]
     fn parsing_an_unknown_name_fails_rather_than_guessing() {
         assert!(TreeEvent::parse("made.up", serde_json::json!({})).is_err());
     }
@@ -345,6 +363,7 @@ mod tests {
                 TreeEvent::TabLayoutChanged {
                     tab: TabId::from_raw(1),
                     layout: crate::layout::Layout::Pane(PaneId::from_raw(1)),
+                    zoomed: None,
                 },
             ),
             (

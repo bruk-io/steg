@@ -17,8 +17,9 @@ owner (C1).
 
 With nothing set up by the person, the view's top row becomes the first row of the nearest prompt
 that starts above the view's present top row. Every prompt zsh drew counts, including one drawn
-after an empty line. Pressed again, it goes one prompt further back. Stock means macOS's zsh where
-steg adds its integration, as `a-window-to-work-in.R24` has it.
+after an empty line, and one that zsh draws again after Ctrl-L. The one exception is a prompt drawn
+again with zsh's `prompt_percent` option off (Design). Pressed again, it goes one prompt further
+back. Stock means macOS's zsh where steg adds its integration, as `a-window-to-work-in.R24` has it.
 
 ### R2: Cmd-Down moves the view to the next shell prompt
 
@@ -101,6 +102,15 @@ This holds with a pane's history full, and when the history holds no prompt at a
 
 Its verb table and its table of commands each name it.
 
+### R17: Clearing the screen keeps no extra history on account of a prompt mark
+
+Ctrl-L at a prompt, and `clear`, leave a pane's screen and history as they leave them in a pane with
+no prompt marks, whoever sent the mark. This is part of R3.
+
+Checked by: in a stock zsh pane with history, press Ctrl-L at a prompt and compare the screen's and
+the history's text with the same steps without steg's marks; the same for `clear`; then run a
+command and see that Cmd-Up reaches the prompt Ctrl-L drew again, and lands on no old copy of it.
+
 ## Design
 
 Read on `main` at `cac30b60`. This implements doc-9 R18 and uses R14's prompt marks. It ends no
@@ -116,17 +126,27 @@ reads every sender's mark. `command_mark_from` in `crates/kernel/src/terminal.rs
 `A` and `B` as events, which R14 does not need. This records nothing about where a command's output
 starts or ends; `let-an-agent-drive-steg-unaided` can add that beside it.
 
-**zsh.** `crates/server/src/zsh/zshenv` sends a prompt-start mark from `_steg_precmd`, before its
-early return, so that every prompt gets one. It should be `133;P` rather than `133;A`: the engine's
-`A` first starts a new line when the cursor is not at the left edge (`semanticPromptFreshLine` in
-`third_party/ghostty/src/terminal/Terminal.zig`), which R3 does not allow. A person's `precmd`
-hooks run after steg's, so what they print is part of that prompt, and a jump lands on it.
+**zsh.** `crates/server/src/zsh/zshenv` puts a prompt-start mark at the start of the prompt itself,
+as a zero-width escape (`%{...%}`) in `PS1`, so that every prompt zsh draws carries it: after an
+empty line, and when zle draws the prompt again after Ctrl-L or `reset-prompt`, neither of which
+runs `precmd`. A mark printed from `_steg_precmd` alone would miss those. A person's `precmd` hooks
+run after steg's today and may set `PS1` again, so the hook that adds the mark has to run after
+theirs; what their hooks print stays above the prompt. The mark should be `133;P` rather than
+`133;A`: the engine's `A` first starts a new line when the cursor is not at the left edge
+(`semanticPromptFreshLine` in `third_party/ghostty/src/terminal/Terminal.zig`), which R3 does not
+allow. With `prompt_percent` off, `%{...%}` is not read, so the mark is printed from the hook and a
+prompt drawn again has none (R1). The plan proves this with a theme that sets `PS1` in `precmd`.
 
-**Resizing.** By default the engine empties the prompt and input rows at the cursor on a resize,
-for a shell that draws them again (`clearPromptForRedraw` in `Screen.zig`;
+**Resizing and clearing.** By default the engine empties the prompt and input rows at the cursor on
+a resize, for a shell that draws them again (`clearPromptForRedraw` in `Screen.zig`;
 `shell_redraws_prompt` starts true in `Terminal.zig`). The kernel turns this off for every pane
-(R7). The plan chooses how, possibly with a further change to the vendored engine, and tests it
-with a mark that carries no `redraw` option, one that asks for redraw, and a full reset between.
+(R7). A mark has a second effect: when the screen is erased (`eraseDisplay`, `.complete`, in
+`Terminal.zig`) and the last row with text is a prompt or its input, the engine first scrolls the
+screen into history (`scrollClear`). Ctrl-L and `clear` erase the screen that way, so steg's mark
+would add rows to history in every zsh pane. That is turned off for every pane too (R17). Both were
+read in the code, not run. The plan chooses how, possibly with a further change to the vendored
+engine, and tests resizing with a mark that carries no `redraw` option, one that asks for redraw,
+and a full reset between.
 
 **The query.** A `pane.prompts` method in `crates/sdk/src/description/methods/pane.rs`, shaped
 like `pane.find` (`crates/sdk/src/find.rs`): a row to search back from, an answer in parts, and an
@@ -217,6 +237,10 @@ This spec requires the safest behaviour meanwhile: a resize erases nothing on ac
 above the one the shell draws again, which is what steg's zsh panes can show today. The proposal
 is to keep R7. If the owner wants the engine's clearing for zsh panes, it needs its own rule for
 the cases above.
+
+R17 has a cost too. A pane whose own shell already sends marks keeps the old screen in history on
+Ctrl-L or `clear` today, and would no longer. The other choice is to let every zsh pane do that,
+which narrows R3.
 
 ### C2: A client can find a prompt but cannot move the window to it
 - owner: Bruk Habtu

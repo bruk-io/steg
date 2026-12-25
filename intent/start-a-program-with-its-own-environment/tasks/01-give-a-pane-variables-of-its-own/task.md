@@ -24,6 +24,8 @@ Step 1 of `intent/start-a-program-with-its-own-environment/plan.md`; the require
 - `crates/server/src/program_param.rs`: a pure `variables_from_request`. It reads a string or a list, splits at the first `=`, lets a later name replace an earlier one, and refuses no `=`, an empty name, a zero byte, and the names `STEG_SERVER`, `STEG_SESSION`, `STEG_TAB`, `STEG_PANE`, `STEG_BIN_DIR` and `STEG_ZDOTDIR`. A refusal is `BadRequest` (status 2) and names the variable by its place ("variable 2"), and by name only for those six. No message holds any other part of what was given.
 - `crates/server/src/runtime/start.rs`: `start_and_dispatch` calls it beside the `cwd` check, before `dispatch` mints anything, and stores the result right after `tree.start_program`. `launch_spec` takes the pane's variables as an argument and appends them to a copy of `self.login.base_env`; that copy is what `zsh::variables` and the current `PATH` are read from and what the final list starts with. `try_run_again` passes `pane.variables()`.
 - Same file, failures: for a pane with given variables, both the `pane::start` error arm and `handle.restart`'s replace the error with a message that names the program (the command's first word, or the shell) and not the cause.
+- If the server log is on `main` (`crates/server/src/log.rs`): a failed start of a pane with given variables is never recorded from the source error. What is recorded is at most the fixed wording of the replaced message, without the program's name, since the log holds no commands (R16 of `know-when-the-server-is-old-or-failing`). The plan says to record the replaced message; the name is left out for that reason. No record holds a given name or value.
+- If `restore-layout-after-restart` is on `main`: `GivenVariables` stays out of its saved file and out of anything else it writes.
 - If `--file` is on `pane split` or `tab new` when this is built, refuse `--env` with `--file` as bad usage.
 
 Nothing here reads a value from a file or standard input, shows a name or value back, writes one to disk, or changes how a shell pane is started (the spec's C1 to C4).
@@ -40,6 +42,6 @@ Nothing here reads a value from a file or standard input, shows a name or value 
 - A command reads its variable on its first run and on two `pane.start` runs.
 - A marked name and value appear in no `list` or `show` reply (with and without `--json`) and nothing `event.watch` sends.
 - No refusal, and no failure to start or run again a command with a marked `PATH`, puts a given value in the message or on stderr.
-- `env_param.rs` finds the marked value in no file beside the socket, and `GivenVariables` is written nowhere.
+- `env_param.rs` makes a pane with a marked name and value, fails to start one, and lets the layout be saved; it then finds neither in any file beside the socket, and `GivenVariables` is written nowhere. If `ServerConfig.state_dir` is on `main`, the test sets it to a temporary folder and searches every file there too, the log and the saved layout among them.
 - doc-2 sections 5 and 8 name `--env`.
 - `just check` passes.

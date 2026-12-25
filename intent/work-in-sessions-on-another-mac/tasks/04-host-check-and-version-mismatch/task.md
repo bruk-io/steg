@@ -19,6 +19,8 @@ Step 4 of `intent/work-in-sessions-on-another-mac/plan.md` (R8, R14, R16 in `spe
 
 `build_info.rs` and `ending.rs` belong to steps 1 and 2 of the plan of `know-when-the-server-is-old-or-failing`; call them and write no second copy. If they are not on `main`, name protocol versions only and word a restart as ending every program with nothing coming back.
 
+If `read-reference-docs-for-the-cli-and-api` is on `main` (`crates/steg/tests/reference_marks.rs` exists), run `just generate-reference`, commit the pages, and add its cases for `host.check`, whose "not implemented" answer from the server is deliberate.
+
 ## Done when
 
 - `cli_remote.rs` shows each `host check` outcome with its stand-in `ssh`, and `check` leaves no server behind.

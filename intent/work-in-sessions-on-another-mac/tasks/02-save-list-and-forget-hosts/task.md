@@ -30,6 +30,8 @@ The global `--host` flag does not exist yet; task 03 adds it and refuses it on `
 
 It is a 5 for a new noun through the sdk, server and CLI and a file with safety rules for links, owners, modes, failed writes and two writers. It is not split: the methods cannot be tried without the file, and the file rules are its main risk and are judged through the methods.
 
+If `read-reference-docs-for-the-cli-and-api` is on `main` (`crates/steg/tests/reference_marks.rs` exists), run `just generate-reference`, commit the pages, and add its cases for the `host` methods and their parameters.
+
 ## Done when
 
 - `host set work --destination me@work`, a server restart, then `host list` shows it.

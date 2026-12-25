@@ -53,7 +53,8 @@ pub struct LaunchSpec {
 
 /// What spawning a [`LaunchSpec`] gives back: the pieces a pane's worker
 /// thread needs, already split so each can move to a different thread -
-/// the writer and the resize closure stay on the pane's own thread, the
+/// the resize closure stays on the pane's own thread, the writer moves to
+/// the thread `crate::program_input` spawns for this one run, the
 /// reader and the child move to the short relay thread `crate::pane`
 /// spawns for this one run.
 pub struct SpawnedProgram {

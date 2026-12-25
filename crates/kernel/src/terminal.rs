@@ -225,6 +225,33 @@ pub struct Terminal {
     /// written bytes - so nothing outside `write` needs to drain this
     /// list.
     command_marks: Vec<CommandMark>,
+    /// What the program is owed for its questions since [`Terminal::take_replies`].
+    replies: Vec<u8>,
+}
+
+/// Whether a reply the engine made is one to pass on to the program. A reply is a promise, so
+/// this lists the ones steg keeps: whether the terminal is well and where its cursor is (DSR),
+/// what it is (DA1, DA2 and DA3), and its size in cells, asked for or in reports (mode 2048).
+///
+/// The engine also answers for what steg does not do or has not decided, and those stay unsaid:
+/// the kitty keyboard protocol, whose keys the app does not send; colours, which are the
+/// window's (C-program-colours, `intent/a-window-to-work-in/spec.md`); pictures and the
+/// clipboard; and sizes in pixels, which the kernel does not know (doc-16 R102).
+fn is_reply_to_pass_on(reply: &[u8]) -> bool {
+    if reply.starts_with(b"\x1bP!|") {
+        return true;
+    }
+    let Some(sequence) = reply.strip_prefix(b"\x1b[") else {
+        return false;
+    };
+    match sequence.last() {
+        Some(b'R' | b'c') => true,
+        Some(b'n') => sequence == b"0n",
+        Some(b't') => [&b"8;"[..], b"9;", b"48;"]
+            .iter()
+            .any(|kind| sequence.starts_with(kind)),
+        _ => false,
+    }
 }
 
 /// Puts right what a program can have changed on the screen that is up: DECSTR for the margins,
@@ -331,6 +358,8 @@ impl Terminal {
         engine
             .set_scrollback_max_bytes(None)
             .map_err(Error::Engine)?;
+        // The engine answers no question about its size until it has been given one this way.
+        engine.resize(cols, rows, 0, 0).map_err(Error::Engine)?;
         let render = RenderState::new().map_err(Error::Engine)?;
         Ok(Self {
             engine,
@@ -345,6 +374,7 @@ impl Terminal {
             seq: 0,
             last_reported: None,
             command_marks: Vec::new(),
+            replies: Vec::new(),
         })
     }
 
@@ -859,8 +889,12 @@ impl Terminal {
                         self.command_marks.push(mark);
                     }
                 }
-                Event::PtyWrite(_)
-                | Event::Bell
+                Event::PtyWrite(reply) => {
+                    if is_reply_to_pass_on(&reply) {
+                        self.replies.extend_from_slice(&reply);
+                    }
+                }
+                Event::Bell
                 | Event::ClipboardWrite(_)
                 | Event::DesktopNotification { .. }
                 | Event::ProgressReport { .. }
@@ -1366,9 +1400,9 @@ impl Terminal {
     /// this a real client size).
     ///
     /// Pixel geometry is passed as zero: the kernel holds no pixel sizes
-    /// (R102, R105 - pixels are the app's). CSI 14/16/18 t answers and
-    /// mode-2048 size reports will be wrong until TASK-1.42 plumbs a real
-    /// pixel size through; a known, named gap, not fixed here.
+    /// (R102, R105 - pixels are the app's). So a program that asks for a
+    /// size in pixels (CSI 14 t, CSI 16 t) is not answered, and the pixels
+    /// in a mode-2048 size report are zero.
     ///
     /// Drains events the same way [`Terminal::write`] does
     /// ([`Terminal::drain_events`]): a resize with mode 2048 (in-band size
@@ -1493,6 +1527,7 @@ impl Terminal {
         self.cwd = None;
         self.reported = Reported::default();
         self.command_marks.clear();
+        self.replies.clear();
         self.blink_request = CursorBlinkRequest::new();
     }
 
@@ -1674,6 +1709,13 @@ impl Terminal {
     /// nothing asked in between.
     pub fn take_command_marks(&mut self) -> Vec<CommandMark> {
         std::mem::take(&mut self.command_marks)
+    }
+
+    /// What to write to the program's standard input, in order, for what it has asked the
+    /// terminal since the last call (doc-9 R14). Both [`Terminal::write`] and
+    /// [`Terminal::resize`] can add to it.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.replies)
     }
 
     /// A test-only accessor
@@ -3533,6 +3575,79 @@ mod tests {
             "resize must drain what it queues itself, not leave it for the next write/resize \
              to see: {leftover:?}"
         );
+    }
+
+    #[test]
+    fn a_question_steg_can_answer_is_answered() {
+        for (question, reply) in [
+            ("\x1b[5n", "\x1b[0n"),
+            ("\x1b[2;4H\x1b[6n", "\x1b[2;4R"),
+            ("\x1b[2;4H\x1b[?6n", "\x1b[?2;4;1R"),
+            ("\x1b[c", "\x1b[?62;22c"),
+            ("\x1b[>c", "\x1b[>1;10;0c"),
+            ("\x1b[=c", "\x1bP!|00000000\x1b\\"),
+            ("\x1b[18t", "\x1b[8;3;10t"),
+            ("\x1b[?2048h", "\x1b[48;3;10;0;0t"),
+        ] {
+            let mut term = Terminal::new(10, 3, 100).unwrap();
+            term.write(question.as_bytes());
+            let replies = String::from_utf8(term.take_replies()).unwrap();
+            assert_eq!(replies, reply, "{question:?}");
+            assert_eq!(term.take_replies(), b"", "{question:?} is answered once");
+        }
+    }
+
+    #[test]
+    fn a_question_about_what_steg_does_not_do_is_not_answered() {
+        for (question, about) in [
+            ("\x1b[?u", "the kitty keyboard protocol"),
+            (
+                "\x1b[>1u\x1b[?u",
+                "the kitty keyboard protocol, once asked for",
+            ),
+            (
+                "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07",
+                "the main colours",
+            ),
+            (
+                "\x1b]11;#102030\x07\x1b]11;?\x07",
+                "a colour the program set",
+            ),
+            ("\x1b]4;1;?\x07", "a palette colour"),
+            ("\x1b]21;foreground=?\x07", "a colour, asked kitty's way"),
+            ("\x1b[?996n", "a light or a dark window"),
+            ("\x1b]52;c;?\x07", "the clipboard"),
+            ("\x1b_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", "pictures"),
+            ("\x1b[14t\x1b[16t", "pixels"),
+        ] {
+            let mut term = Terminal::new(10, 3, 100).unwrap();
+            term.write(question.as_bytes());
+            let replies = String::from_utf8(term.take_replies()).unwrap();
+            assert_eq!(replies, "", "{about}");
+        }
+    }
+
+    #[test]
+    fn a_resize_reports_the_new_size_to_a_program_that_asked_for_reports() {
+        let mut term = Terminal::new(10, 3, 100).unwrap();
+        term.resize(12, 4).unwrap();
+        assert_eq!(term.take_replies(), b"", "not asked for");
+        term.write(b"\x1b[?2048h");
+        term.take_replies();
+
+        term.resize(20, 5).unwrap();
+
+        assert_eq!(term.take_replies(), b"\x1b[48;5;20;0;0t");
+    }
+
+    #[test]
+    fn a_new_program_is_not_sent_what_the_last_one_was_owed() {
+        let mut term = Terminal::new(10, 3, 100).unwrap();
+        term.write(b"\x1b[?2048h\x1b[6n");
+
+        term.start_again(20, 5);
+
+        assert_eq!(term.take_replies(), b"");
     }
 
     #[test]

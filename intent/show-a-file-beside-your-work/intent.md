@@ -5,7 +5,7 @@ author: Bruk Habtu
 # Intent: A person or agent can show a file in a pane beside the current one
 
 An agent drafted this intent. Bruk asked for the missing intents to be captured; he has not
-worded this one. It rests on requirements already in the specs (doc-12 R63, R64, R67 to R69
+worded this one. It rests on requirements already in the specs (doc-12 R63, R64, R67, R68
 and R71, all M2) and on what decision-4 already answered (A5 and B1). Its open questions and
 the recommendations under them are the agent's.
 
@@ -20,25 +20,27 @@ reuses a pane that already shows the file, or shows content that is piped in and
 
 ## Proposed outcome
 
-- One CLI command shows a file in a new pane beside the pane the command ran in, in a viewer
-  chosen by the file's type. It can be put in a new tab instead. (R63)
+- One CLI command shows a file in a new pane beside the pane the command ran in, in a read-only viewer that steg chooses. It can be put in a new tab instead. (R63)
 - Keyboard focus stays where it was unless focus is asked for, "so an agent showing something
   does not interrupt typing". (R64)
 - Showing a file that is already shown in the same tab reuses that pane. (R67)
 - From the CLI, a viewer's content can be replaced with another file, and its pane closed. (R67)
 - Content can be given on standard input in place of a file, with its type named. (R68)
-- Which viewer handles which file type can be set in the config, so a viewer can be added or
-  replaced without changing steg. (R69)
 - Nothing shown this way can be edited from the viewer. (R71)
 
 Not in this intent: viewers that steg packages itself (R65), a viewer that follows its file as it
-changes (R66), editing in a viewer, and teaching the Claude Code skill to open a viewer (R70).
+changes (R66), setting which viewer handles which file type in the config (R69), which follows
+once the Python config exists (`keep-settings-in-a-python-config`, pull request 406) and needs an
+owner, and editing in a viewer. Teaching the Claude Code skill to open a viewer (R70) belongs to
+whichever of this intent and `let-an-agent-drive-steg-unaided`, which makes the skill, is built
+second.
 
 ## Affected users and systems
 
 - A person at a steg window, and the coding agents working in their terminals.
 - The `steg` command, the sdk's API description, and the kernel and server that open the pane.
-- The Python config, which is where R40 and R69 put the choice of viewer. It is not built.
+- The Python config, which is where R40 and R69 put the choice of viewer. It is not built,
+  and this intent does not build it.
 
 ## Constraints
 
@@ -55,9 +57,13 @@ changes (R66), editing in a viewer, and teaching the Claude Code skill to open a
 
 ### Q1: How does this arrive when there is no config yet?
 
-R69 puts the choice of viewer in the Python config (R40), which is not built. The recommendation
-is to build this without waiting for the config, with a built-in choice that the config can later
-override. Waiting for the config is the other way.
+R69 puts the choice of viewer in the Python config (R40), which is not built. That config is the
+subject of `keep-settings-in-a-python-config`, proposed separately, which leaves what viewers
+listed in the file then do (R69) to other work. The recommendation is to build this without
+waiting for the config, with a built-in choice that the config can later override. That order
+delivers R63 only in part, since R65 says that until steg packages viewers R63 runs the program
+the config maps to the file's type. The alternative is to wait for the config and include R69 in
+this intent.
 
 ### Q2: Which program is the default viewer?
 

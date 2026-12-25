@@ -106,7 +106,14 @@ pub(crate) fn run_checker(
     session_count: impl Fn() -> usize,
     idle_timeout: Duration,
 ) {
-    run_checker_with_observer(rx, stop, session_count, idle_timeout, |_wait| {});
+    run_checker_with_observer(
+        rx,
+        stop,
+        session_count,
+        idle_timeout,
+        Instant::now,
+        |_wait| {},
+    );
 }
 
 /// `observe` is called once per loop iteration with the [`Wait`] just
@@ -114,7 +121,10 @@ pub(crate) fn run_checker(
 /// a no-op; a test passes a recording closure instead, so "how many times
 /// did this block with no timeout, how many times with a bounded one, in
 /// what order" is counted through a real hook, never inferred from
-/// wall-clock timing. Private: an integration test under `tests/` cannot
+/// wall-clock timing. `now` is read once per iteration, just before that:
+/// production passes `Instant::now`, a test the times it wants the
+/// predicate to see, so a thread the machine runs late cannot change what
+/// is decided. Private: an integration test under `tests/` cannot
 /// reach it, so its own test lives in this module's `#[cfg(test)]` below,
 /// not in a separate file.
 fn run_checker_with_observer(
@@ -122,11 +132,12 @@ fn run_checker_with_observer(
     stop: Stopper,
     session_count: impl Fn() -> usize,
     idle_timeout: Duration,
+    mut now: impl FnMut() -> Instant,
     mut observe: impl FnMut(&Wait),
 ) {
     let mut predicate = IdlePredicate::new();
     loop {
-        let wait = predicate.wait(Instant::now(), session_count(), idle_timeout);
+        let wait = predicate.wait(now(), session_count(), idle_timeout);
         observe(&wait);
         let recv_result = match wait {
             Wait::Forever => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
@@ -286,67 +297,96 @@ mod tests {
         );
     }
 
-    /// Drives [`run_checker_with_observer`] directly - no thread, no real
-    /// server, no process - synchronised entirely through the recording
-    /// channel itself (never a sleep): the feeder only sends its next
-    /// event once it has actually seen the observation that should
-    /// precede it.
+    /// Only how long a test waits before it calls a checker hung. Nothing is
+    /// measured against it, so it is long enough for a very busy machine.
+    const HUNG: Duration = Duration::from_secs(60);
+
+    /// The checker's clock for a test: each reading is the next of `offsets`
+    /// after one fixed instant. The checker reads it once for each time round
+    /// its loop, so a reading too many is a wake-up nothing explains.
+    fn scripted_clock(offsets: &[Duration]) -> impl FnMut() -> Instant + use<> {
+        let t0 = base();
+        let mut offsets = offsets.to_vec().into_iter();
+        move || t0 + offsets.next().expect("the checker woke once too often")
+    }
+
+    /// Runs the checker to its own end over `events`, all of them already
+    /// waiting when it starts: a waiting event is taken before any timeout is
+    /// looked at, so none can come too late however slowly the thread runs.
+    /// `keep_sender` holds the channel open, as a running server does; without
+    /// it the checker ends once it has taken every event. Gives back every
+    /// [`Wait`] in order, and whether the server was told to stop.
+    fn run_over(
+        events: Vec<ConnectionEvent>,
+        keep_sender: bool,
+        idle_timeout: Duration,
+        clock: &[Duration],
+    ) -> (Vec<Wait>, bool) {
+        let (signal_tx, signal_rx) = mpsc::channel();
+        for event in events {
+            signal_tx.send(event).expect("the receiver is still here");
+        }
+        let kept = keep_sender.then_some(signal_tx);
+        let now = scripted_clock(clock);
+        crate::test_support::run_bounded("the checker to end", HUNG, move || {
+            let stop = Stopper::new();
+            let mut observed = Vec::new();
+            run_checker_with_observer(
+                signal_rx,
+                stop.clone(),
+                || 0,
+                idle_timeout,
+                now,
+                |wait| observed.push(*wait),
+            );
+            drop(kept);
+            (observed, stop.should_stop())
+        })
+    }
+
+    /// The feeder sends its next event only once it has seen the observation
+    /// that should precede it. The idle period is an hour, and the checker's
+    /// clock stands still, so no real timeout can end between two of them.
     #[test]
-    fn the_checker_blocks_with_no_timeout_while_ineligible_and_waits_exactly_once_while_eligible() {
-        let idle_timeout = Duration::from_millis(50);
+    fn the_checker_blocks_with_no_timeout_while_a_client_is_connected() {
+        let idle_timeout = Duration::from_secs(3600);
         let (signal_tx, signal_rx) = mpsc::channel::<ConnectionEvent>();
         let (observed_tx, observed_rx) = mpsc::channel::<Wait>();
-        let stop = Stopper::new();
+        let now = scripted_clock(&[Duration::ZERO; 3]);
 
-        let checker = std::thread::spawn({
-            let stop = stop.clone();
-            move || {
-                run_checker_with_observer(
-                    signal_rx,
-                    stop,
-                    || 0,
-                    idle_timeout,
-                    move |wait| {
-                        let _ = observed_tx.send(*wait);
-                    },
-                );
-            }
+        let checker = std::thread::spawn(move || {
+            run_checker_with_observer(
+                signal_rx,
+                Stopper::new(),
+                || 0,
+                idle_timeout,
+                now,
+                move |wait| {
+                    let _ = observed_tx.send(*wait);
+                },
+            );
         });
 
-        // First observation: eligible from construction (no clients, no
-        // sessions) - `Wait::Until(idle_timeout)`.
         assert_eq!(
             observed_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HUNG)
                 .expect("the first observation"),
             Wait::Until(idle_timeout)
         );
-        // Send `Connected` now that the checker is confirmed blocked on
-        // its own bounded `recv_timeout` - it will wake, update, and loop
-        // back to `Wait::Forever`.
         signal_tx
             .send(ConnectionEvent::Connected)
             .expect("the checker is still running");
         assert_eq!(
             observed_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HUNG)
                 .expect("the second observation"),
             Wait::Forever
         );
-        // Held here, genuinely idle-ineligible, for several multiples of
-        // what a periodic-poll design would use as its own interval -
-        // asserting *nothing* arrives on the observer channel during this
-        // real window is this test's own direct proof of "no wake-up
-        // while ineligible": a `recv_timeout` that times out, the same
-        // established idiom this crate's own tests already use to prove
-        // an absence (never a bare sleep followed by a guess). A reverted
-        // periodic-poll design would show up here as an early, spurious
-        // `Wait::Forever` observation instead of a timeout. Matched
-        // against the `Timeout` variant specifically, not `.is_err()`:
-        // a review nit found the checker thread ending early (dropping
-        // its own sender, disconnecting this channel) would also make
-        // this `Err`, passing the assertion for the wrong reason - the
-        // one outcome this line should never quietly accept.
+        // Nothing may arrive while the checker is blocked: one that polled
+        // would show here as another `Wait::Forever`. A busy machine cannot
+        // fail this, only make a poll arrive later, where the next
+        // observation below would be it. `Timeout` and not `.is_err()`: a
+        // checker that had ended would also be an error.
         assert!(
             matches!(
                 observed_rx.recv_timeout(Duration::from_millis(300)),
@@ -355,107 +395,77 @@ mod tests {
             "no observation should arrive while the checker is blocked with no timeout - and \
              the checker thread itself must still be running, not merely gone"
         );
-        // Now disconnect - the checker wakes from its untimed `recv()`,
-        // updates, and loops back to a *fresh* full `Wait::Until`.
         signal_tx
             .send(ConnectionEvent::Disconnected)
             .expect("the checker is still running");
         assert_eq!(
             observed_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HUNG)
                 .expect("the third observation"),
             Wait::Until(idle_timeout)
         );
-        // No further event: the bounded wait above times out, `wait()` is
-        // called a fourth time and returns `Expired`, the checker calls
-        // `stop.stop()` and returns.
-        assert_eq!(
-            observed_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the fourth observation"),
-            Wait::Expired
-        );
-        assert!(
-            observed_rx.recv_timeout(Duration::from_secs(5)).is_err(),
-            "exactly four observations for this script - a fifth would mean an \
-             extra, unexplained wake-up"
-        );
 
-        crate::test_support::run_bounded(
-            "the checker thread to end",
-            Duration::from_secs(5),
-            move || checker.join().expect("the checker thread should not panic"),
+        drop(signal_tx);
+        crate::test_support::run_bounded("the checker thread to end", HUNG, move || {
+            checker.join().expect("the checker thread should not panic");
+        });
+        assert_eq!(
+            observed_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "exactly three observations - a fourth would be an unexplained wake-up"
         );
     }
 
-    /// TASK-1.98's own addition to this shared channel (section 5 of this
-    /// task's plan, "coordination") - an accept retried after a
-    /// recoverable error is not a client arriving, and this catch-all's
-    /// own reasoning (section 5) says it should be treated the same as
-    /// any other event it does not specifically care about: wake the
-    /// loop, update nothing on the predicate, let `session_count()` be
-    /// re-read fresh on the next `wait()`. Checked directly, not assumed.
+    /// The last client leaves and nothing else happens: one bounded wait, for
+    /// the whole period in real time, and then the server is told to stop.
+    #[test]
+    fn the_checker_waits_out_the_idle_period_exactly_once_and_then_stops_the_server() {
+        let idle_timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let (observed, stopped) = run_over(
+            vec![ConnectionEvent::Connected, ConnectionEvent::Disconnected],
+            true,
+            idle_timeout,
+            &[Duration::ZERO, Duration::ZERO, Duration::ZERO, idle_timeout],
+        );
+        assert_eq!(
+            observed,
+            [
+                Wait::Until(idle_timeout),
+                Wait::Forever,
+                Wait::Until(idle_timeout),
+                Wait::Expired
+            ]
+        );
+        assert!(stopped, "the server should have been told to stop");
+        assert!(
+            started.elapsed() >= idle_timeout,
+            "the checker should have waited the whole period, not returned early"
+        );
+    }
+
+    /// TASK-1.98's own addition to this shared channel: an accept retried
+    /// after a recoverable error is not a client arriving. It wakes the
+    /// checker and changes nothing, so the *same* clock is still running:
+    /// 10 of the 30 seconds are left, never `Wait::Forever` (a client
+    /// arrived) and never a fresh 30 (one came and went).
     #[test]
     fn a_recoverable_accept_retry_does_not_count_as_a_client_arriving() {
-        let idle_timeout = Duration::from_millis(50);
-        let (signal_tx, signal_rx) = mpsc::channel::<ConnectionEvent>();
-        let (observed_tx, observed_rx) = mpsc::channel::<Wait>();
-        let stop = Stopper::new();
-
-        let checker = std::thread::spawn({
-            let stop = stop.clone();
-            move || {
-                run_checker_with_observer(
-                    signal_rx,
-                    stop,
-                    || 0,
-                    idle_timeout,
-                    move |wait| {
-                        let _ = observed_tx.send(*wait);
-                    },
-                );
-            }
-        });
-
-        assert_eq!(
-            observed_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the first observation"),
-            Wait::Until(idle_timeout)
-        );
-        signal_tx
-            .send(ConnectionEvent::AcceptRetried(
+        let (observed, stopped) = run_over(
+            vec![ConnectionEvent::AcceptRetried(
                 crate::listen::RecoverableAcceptError::DescriptorsExhausted,
-            ))
-            .expect("the checker is still running");
-        // Woken, but still eligible, with the *same* clock still running -
-        // the catch-all this event falls into (`run_checker_with_observer`'s
-        // own `Ok(_) => {}` arm) updates nothing on the predicate at all, so
-        // this is `Wait::Until` with a little *less* remaining than before
-        // (time has passed, nothing reset it), never `Wait::Forever` (what a
-        // real client arriving would have produced instead, test 2's own
-        // shape) and never a fresh full period either (what `Connected`
-        // then `Disconnected` produces, test 4's own shape) - a retry is
-        // neither.
-        match observed_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the second observation")
-        {
-            Wait::Until(remaining) => assert!(
-                remaining < idle_timeout,
-                "the clock should have kept running, not reset: {remaining:?} should be \
-                 less than {idle_timeout:?}"
-            ),
-            other @ (Wait::Forever | Wait::Expired) => {
-                panic!("expected Wait::Until with some time still left, got {other:?}")
-            }
-        }
-
-        drop(signal_tx);
-        crate::test_support::run_bounded(
-            "the checker thread to end",
-            Duration::from_secs(5),
-            move || checker.join().expect("the checker thread should not panic"),
+            )],
+            false,
+            Duration::from_secs(30),
+            &[Duration::ZERO, Duration::from_secs(20)],
         );
+        assert_eq!(
+            observed,
+            [
+                Wait::Until(Duration::from_secs(30)),
+                Wait::Until(Duration::from_secs(10))
+            ]
+        );
+        assert!(!stopped, "a retry is no reason to stop the server");
     }
 }

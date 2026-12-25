@@ -25,6 +25,7 @@ use crate::outbound::Outbound;
 use crate::pane::{PaneEvent, PaneHandle};
 use crate::pty::ProgramLauncher;
 
+mod arrangement;
 mod attach;
 mod close;
 mod events;
@@ -32,13 +33,13 @@ mod input;
 mod lifecycle;
 mod login;
 mod moving;
-mod resizing;
 mod start;
 #[cfg(test)]
 mod testing;
 mod tree;
 mod wait;
 
+use arrangement::Arrangement;
 use events::{
     apply_event_locked, broadcast, emit_focus_event, emit_pane_event, emit_pane_status_changed,
     emit_setting_changed_event, pane_in,
@@ -331,7 +332,6 @@ impl Runtime {
             }
             "pane.start" => self.run_again(description, context, &resolved),
             "pane.list" | "pane.show" => self.read_panes(description, context, &resolved),
-            "pane.resize" => self.resize_and_dispatch(description, context, &resolved),
             "pane.move" => self.move_and_dispatch(description, context, &resolved),
             "pane.send" => self.send_and_dispatch(description, context, &resolved),
             "pane.capture" => self.capture_and_dispatch(description, context, &resolved),
@@ -349,6 +349,7 @@ impl Runtime {
                 let state: &mut State = &mut guard;
                 let now = Moment::new(Instant::now().duration_since(state.clock_origin));
                 let session = events::session_to_be_changed(state, context, &resolved);
+                let before = Arrangement::of(&state.tree);
                 let response = dispatch::dispatch(
                     &mut state.tree,
                     &mut state.settings,
@@ -359,7 +360,11 @@ impl Runtime {
                 );
                 if matches!(response, Response::Ok(_)) {
                     reapply_every_sized_tab(state);
-                    emit_focus_event(state, context, &resolved);
+                    if matches!(resolved.method.as_str(), "tab.focus" | "pane.focus") {
+                        emit_focus_event(state, context, &resolved);
+                    } else {
+                        arrangement::emit_changes(state, &before);
+                    }
                     emit_setting_changed_event(state, &resolved);
                     if let Some(before) = session {
                         events::emit_session_changed_event(state, &before);

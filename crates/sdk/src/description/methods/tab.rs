@@ -37,6 +37,11 @@ pub(super) fn tab_fields() -> Vec<Field> {
             ValueKind::Text,
             "The pane whose status this tab's ring stands for, if any",
         ),
+        field(
+            "zoomed",
+            ValueKind::Text,
+            "The pane that fills this tab, if any",
+        ),
     ]
 }
 

@@ -4033,7 +4033,7 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
-        if let steg_sdk::TreeEvent::TabLayoutChanged { tab, layout } = event {
+        if let steg_sdk::TreeEvent::TabLayoutChanged { tab, layout, .. } = event {
             return self.handle_layout_changed(*tab, layout);
         }
         note_rerun(attachment, event);
@@ -4066,19 +4066,23 @@ impl Phase {
         repaint
     }
 
-    /// The borders of a tab's panes moved, by this window or another client. The event has the
-    /// layout whole, so nothing is fetched: a drag elsewhere sends many of these. A layout with
-    /// other panes than the ones shown is a change this window has yet to fetch, and leaves it
-    /// to that. What a fetch already under way has read may be older than this, so another
-    /// follows it.
+    /// A tab's layout changed, by this window or another client. The event has it whole, so when
+    /// only borders moved nothing is fetched: a drag elsewhere sends many of these. One with
+    /// other panes than the ones known here, or in another order, is fetched. What a fetch
+    /// already under way has read may be older than this, so another follows it.
     fn handle_layout_changed(&mut self, tab: steg_sdk::TabId, layout: &steg_sdk::Layout) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
         };
-        if !matches!(attachment.reconciliation, Reconciliation::Idle)
-            && may_follow_tab(attachment, tab)
-        {
-            attachment.reconciliation_pending = true;
+        let is_shown = tab == attachment.tab_id;
+        let has_other_panes = (is_shown && attachment.layout.leaves() != layout.leaves())
+            || followed_tabs(attachment)
+                .any(|known| known.id == tab && known.layout.leaves() != layout.leaves());
+        if !matches!(attachment.reconciliation, Reconciliation::Idle) {
+            attachment.reconciliation_pending |= may_follow_tab(attachment, tab);
+        } else if has_other_panes {
+            self.begin_reconciliation_cycle();
+            return false;
         }
         if let Reconciliation::AwaitingAttaches { fresh, .. } = &mut attachment.reconciliation {
             take_borders(tab, layout, fresh.id, &mut fresh.layout);
@@ -4854,10 +4858,9 @@ impl Phase {
             &fresh_leaves,
             |state: &AttachedState| state.ended.is_some(),
         );
-        for pane_id in mark_layout_gone {
-            if let Some(state) = attachment.panes.get_mut(&pane_id) {
-                state.layout_gone = true;
-            }
+        // One moved to another tab and back is here again.
+        for (pane_id, state) in &mut attachment.panes {
+            state.layout_gone = mark_layout_gone.contains(pane_id);
         }
         for pane_id in remove_now {
             if let Some(state) = attachment.panes.remove(&pane_id) {
@@ -9632,6 +9635,7 @@ mod reconciliation_cycle_tests {
                 second: Box::new(Layout::Pane(pane(2))),
             },
             shown_status: None,
+            zoomed: None,
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
@@ -9725,6 +9729,7 @@ mod reconciliation_cycle_tests {
                 second: Box::new(Layout::Pane(pane(2))),
             },
             shown_status: None,
+            zoomed: None,
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
@@ -9799,6 +9804,7 @@ mod reconciliation_cycle_tests {
             current_pane: pane(1),
             layout: Layout::Pane(pane(1)),
             shown_status: None,
+            zoomed: None,
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
@@ -9878,6 +9884,7 @@ mod reconciliation_cycle_tests {
             current_pane: pane(2),
             layout: layout.clone(),
             shown_status: None,
+            zoomed: None,
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
@@ -9935,6 +9942,7 @@ mod reconciliation_cycle_tests {
             current_pane: pane(1),
             layout: Layout::Pane(pane(1)),
             shown_status: None,
+            zoomed: None,
         };
 
         let mut consecutive_uncommitted_cycles = 0_u8;
@@ -10001,6 +10009,7 @@ mod reconciliation_cycle_tests {
                 second: Box::new(Layout::Pane(pane(2))),
             },
             shown_status: None,
+            zoomed: None,
         };
         let committed = run_cycle(
             &mut server_side,
@@ -10043,6 +10052,7 @@ mod reconciliation_cycle_tests {
                 }),
             },
             shown_status: None,
+            zoomed: None,
         };
         let committed = run_cycle(
             &mut server_side,
@@ -10115,6 +10125,7 @@ mod reconciliation_cycle_tests {
             current_pane: new_current,
             layout: Layout::Pane(new_current),
             shown_status: None,
+            zoomed: None,
         };
 
         let committed = run_cycle(
@@ -10183,6 +10194,7 @@ mod reconciliation_cycle_tests {
                 second: Box::new(Layout::Pane(pane(2))),
             },
             shown_status: None,
+            zoomed: None,
         };
 
         let committed = run_cycle(
@@ -10471,6 +10483,7 @@ mod attachment_tests {
             current_pane: pane(current),
             layout,
             shown_status: None,
+            zoomed: None,
         }
     }
 
@@ -11616,6 +11629,7 @@ mod attachment_tests {
         let (mut phase, mut server) = attached(side_by_side(), 1);
         let busy = TabRecord {
             shown_status: Some(pane(3)),
+            zoomed: None,
             ..second_tab()
         };
         phase.handle_tree_event(&focused(1));
@@ -12950,6 +12964,7 @@ mod attachment_tests {
             TreeEvent::TabLayoutChanged {
                 tab,
                 layout: Layout::Pane(elsewhere),
+                zoomed: None,
             },
             TreeEvent::PaneTitleChanged {
                 pane: elsewhere,
@@ -13146,6 +13161,7 @@ mod attachment_tests {
     fn borders_moved(ratio: Ratio) -> TreeEvent {
         TreeEvent::TabLayoutChanged {
             tab: TabId::from_raw(1),
+            zoomed: None,
             layout: Layout::Split {
                 orientation: Orientation::Horizontal,
                 ratio,
@@ -13326,8 +13342,67 @@ mod attachment_tests {
         let other = TreeEvent::TabLayoutChanged {
             tab: TabId::from_raw(2),
             layout: side_by_side(),
+            zoomed: None,
         };
         assert!(!phase.handle_tree_event(&other), "a tab that is not shown");
+    }
+
+    /// `steg pane swap`, and a pane moved out of or into the tab shown or another in the bar:
+    /// nothing else says so.
+    #[test]
+    fn a_layout_with_its_panes_changed_elsewhere_is_fetched_at_once() {
+        let swapped = split(
+            Orientation::Horizontal,
+            Layout::Pane(pane(2)),
+            Layout::Pane(pane(1)),
+        );
+        for (tab, layout) in [
+            (1, swapped.clone()),
+            (1, Layout::Pane(pane(1))),
+            (2, side_by_side()),
+        ] {
+            let (mut phase, mut server) = two_sized_panes();
+            attachment_of(&mut phase).tabs = vec![
+                tab_record(1, side_by_side(), 1),
+                tab_record(2, Layout::Pane(pane(4)), 4),
+            ];
+            phase.handle_tree_event(&TreeEvent::TabLayoutChanged {
+                tab: TabId::from_raw(tab),
+                layout,
+                zoomed: None,
+            });
+            mark(&mut phase);
+            let asked = call_of("session.list", String::new());
+            assert_eq!(server.calls_until_typed().0, [asked], "tab {tab}");
+        }
+
+        let (mut phase, mut server) = two_sized_panes();
+        phase.handle_tree_event(&TreeEvent::TabLayoutChanged {
+            tab: TabId::from_raw(1),
+            layout: swapped.clone(),
+            zoomed: None,
+        });
+        assert_eq!(server.next(), list_sessions());
+        server.show(&mut phase, swapped.clone(), 1);
+        assert_eq!(attachment_of(&mut phase).layout, swapped);
+        assert_sizes_match_what_is_drawn(&mut phase);
+    }
+
+    #[test]
+    fn a_pane_moved_away_and_back_still_shows_how_its_program_ended() {
+        let (mut phase, mut server) = attached(side_by_side(), 1);
+        for layout in [Layout::Pane(pane(1)), side_by_side()] {
+            phase.handle_tree_event(&TreeEvent::TabLayoutChanged {
+                tab: TabId::from_raw(1),
+                layout: layout.clone(),
+                zoomed: None,
+            });
+            while server.next() != list_sessions() {}
+            server.show(&mut phase, layout, 1);
+        }
+        phase.handle_ended(8, EndReason::ProgramExited { exit_code: 3 });
+        let exited = Some(EndReason::ProgramExited { exit_code: 3 });
+        assert_eq!(said_of(&phase, 2), exited);
     }
 
     /// Another client's move can reach this window before the list the server read ahead of it.

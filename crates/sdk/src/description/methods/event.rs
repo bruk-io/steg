@@ -120,19 +120,27 @@ pub(super) fn events() -> Vec<Event> {
         },
         Event {
             name: "tab.focused".into(),
-            summary: "A tab became the current tab of its session".into(),
+            summary: "A tab became the current tab of its session, whatever caused it".into(),
             fields: path_fields(),
             since: VERSION,
         },
         Event {
             name: "tab.layout_changed".into(),
-            summary: "The border between two of a tab's panes moved".into(),
+            summary:
+                "A tab's layout changed: a split, a close, a move, a swap, a resize, or a pane \
+                      filling the tab or no longer filling it"
+                    .into(),
             fields: vec![
                 field("tab", ValueKind::Text, "The tab"),
                 field(
                     "layout",
                     ValueKind::Text,
                     "Its new layout, whole, as its own JSON shape",
+                ),
+                field(
+                    "zoomed",
+                    ValueKind::Text,
+                    "The pane that fills the tab, if any",
                 ),
             ],
             since: VERSION,
@@ -155,7 +163,9 @@ pub(super) fn events() -> Vec<Event> {
         },
         Event {
             name: "pane.focused".into(),
-            summary: "A pane became the current pane of its tab".into(),
+            summary: "A pane became the current pane of its tab, whatever caused it. When its tab \
+                      became current with it, `tab.focused` says both"
+                .into(),
             fields: path_fields(),
             since: VERSION,
         },

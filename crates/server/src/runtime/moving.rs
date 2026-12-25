@@ -10,6 +10,7 @@ use std::time::Instant;
 use steg_kernel::Moment;
 use steg_sdk::{Description, Request, Response};
 
+use super::arrangement::{self, Arrangement};
 use super::tree::session_owning_tab;
 use super::{Runtime, State, broadcast, reapply_every_sized_tab};
 use crate::dispatch::{self, Context, Outcome};
@@ -47,6 +48,8 @@ impl Runtime {
             .expect("target_pane just resolved this pane; it is in the tree");
         let source_session = session_owning_tab(&state.tree, source_tab);
 
+        let before = Arrangement::of(&state.tree);
+
         let outcome = {
             let state: &mut State = &mut state;
             let now = Moment::new(Instant::now().duration_since(state.clock_origin));
@@ -82,6 +85,7 @@ impl Runtime {
 
         let response = Response::Ok(outcome.into_value());
         reapply_every_sized_tab(&mut state);
+        arrangement::emit_changes(&state, &before);
         response
     }
 }

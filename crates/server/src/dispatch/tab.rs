@@ -66,6 +66,7 @@ pub(super) fn record_for(
         shown_status: tree
             .tab_shown_status(id, now)
             .expect("this tab is in the tree right now"),
+        zoomed: tab.fill(),
     }
 }
 

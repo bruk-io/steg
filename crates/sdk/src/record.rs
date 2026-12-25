@@ -173,6 +173,10 @@ pub struct TabRecord {
     /// The pane whose status this tab's ring stands for, if any
     /// (doc-11 R50, decision-7; `Tree::tab_shown_status`).
     pub shown_status: Option<PaneId>,
+    /// The pane that fills this tab, if any (R96). Absent from a server that
+    /// predates the field.
+    #[serde(default)]
+    pub zoomed: Option<PaneId>,
 }
 
 /// One setting, as `setting.list`/`setting.show` return it: its name, its
@@ -598,7 +602,18 @@ mod tests {
             current_pane: PaneId::from_raw(1),
             layout: Layout::Pane(PaneId::from_raw(1)),
             shown_status: None,
+            zoomed: None,
         }
+    }
+
+    #[test]
+    fn a_tab_from_a_server_that_predates_zoomed_has_no_zoomed_pane() {
+        let mut value = serde_json::to_value(tab_example()).unwrap();
+        value.as_object_mut().unwrap().remove("zoomed").unwrap();
+        assert_eq!(
+            serde_json::from_value::<TabRecord>(value).unwrap(),
+            tab_example()
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use steg_kernel::{CommandEnded, CommandOutputStarted, ExitOutcome, Moment};
 use steg_sdk::{Connection, PaneId, Request, SessionId};
 
 use super::State;
+use super::arrangement::{self, Arrangement};
 use super::tree::session_owning_tab;
 use crate::connection::ConnectionEvent;
 use crate::dispatch::{self, Context};
@@ -90,7 +91,8 @@ pub(super) fn pane_in(tree: &steg_kernel::Tree, pane: PaneId) -> Option<&steg_ke
 /// fact still finds the same tab (focusing never moves a pane to another
 /// tab), and that tab's own `current()` is whichever pane the operation
 /// actually left focused, direction or not. Every other successful
-/// method is a no-op here (`None` match arm) - nothing else changes focus.
+/// method is a no-op here (`None` match arm): what else changes focus is
+/// told of by `arrangement::emit_changes`.
 ///
 /// **`session.focused` is never emitted here, named as a gap rather than
 /// guessed at**: decision-5 gives a session no "current" of its own at the
@@ -180,6 +182,7 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
                 .tree
                 .tab_of_pane(pane)
                 .map(|tab| session_owning_tab(&state.tree, tab));
+            let before = Arrangement::of(&state.tree);
             match state.tree.record_exit(pane, exit_code, now) {
                 Ok(outcome) => {
                     // TASK-1.140: every `pane.wait` pending on `pane`
@@ -196,6 +199,7 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
                         );
                         if let ExitOutcome::Closed(closed) = &outcome {
                             super::close::emit_close_cascade(state, closed, scope);
+                            arrangement::emit_changes(state, &before);
                         }
                     }
                     if let ExitOutcome::Closed(closed) = outcome {

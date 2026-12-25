@@ -1265,6 +1265,7 @@ pub(crate) mod tests {
             current_pane: PaneId::from_raw(current),
             layout: Layout::Pane(PaneId::from_raw(current)),
             shown_status: None,
+            zoomed: None,
         }
     }
 

@@ -617,6 +617,7 @@ mod tests {
             current_pane: PaneId::from_raw(2),
             layout: Layout::Pane(PaneId::from_raw(2)),
             shown_status: None,
+            zoomed: None,
         }
     }
 

@@ -111,9 +111,9 @@ Checked by: review of the change, and a test that searches the files steg writes
 
 ## Design
 
-**The API.** `session.new`, `tab.new` and `pane.split` gain one optional parameter, `env`: a list of `NAME=value` texts. It is a `flag` of the `argv` value kind, which is already "a list of strings" (`crates/sdk/src/description/shapes.rs`, `request.rs`), so the description gains no new kind. A JSON object of names to values was the other choice; a list needs no new kind and reads as the command line does. Declared in `crates/sdk/src/description/methods/{session,tab,pane,shared}.rs`. A server from before this refuses the unknown parameter (`validate`), so a pane is never started without variables a client thought it had given. The API's minor version is settled by the plan.
+**The API.** `session.new`, `tab.new` and `pane.split` gain one optional parameter, `env`: one `NAME=value` text or a list of them. It is a `text` flag with `repeats` set, the field `send-a-prompt-or-interrupt-to-a-pane` (pull request 421, not accepted) adds to a parameter for `--key`. There is one mechanism for a flag given more than once, that spec owns it, and this one depends on it. A JSON object of names to values was the other choice; a list reads as the command line does. Declared in `crates/sdk/src/description/methods/{session,tab,pane,shared}.rs`. A server from before this refuses the unknown parameter (`validate`), so a pane is never started without variables a client thought it had given. The API's minor version is settled by the plan.
 
-**The command line.** `crates/steg/src/cli/tree.rs` and `params.rs` learn a flag that may be given more than once: a `flag` of kind `argv`. Today such a flag keeps one value. Its value is shown as `NAME=value`, and a refusal of that kind of flag says a list of texts, not "a program and its arguments". `--key` stays one key a call (doc-2 section 7).
+**The command line.** `--env` repeats as pull request 421 makes `crates/steg/src/cli/tree.rs` and `params.rs` let a `repeats` flag repeat; this spec adds no second rule. Its value is shown as `NAME=value`. The `NAME=value` check is the server's (below), and no refusal made while reading the parameter repeats a value (R16).
 
 **Where they are kept.** The kernel's `Pane` (`crates/kernel/src/pane.rs`) holds them in a field of their own, not in `Program`, which is part of a pane's record. Their `Debug` form shows nothing, and they have no serialised form.
 
@@ -127,7 +127,7 @@ Checked by: review of the change, and a test that searches the files steg writes
 
 **Documents.** doc-2 section 5's table of recurring flags gains `--env NAME=value`, and section 8 gains it on the three commands.
 
-**What this ends or changes.** No requirement is ended or replaced. It builds the "and environment" of doc-9 R13. doc-8 R99 stands: a pane still takes its environment from a login shell and not from the client; only what a request names is added. `a-window-to-work-in` R50 and R52 are extended by R14, and keep what they say. No decision record needs changing: decision-1's list of value kinds is unchanged.
+**What this ends or changes.** No requirement is ended or replaced. It builds the "and environment" of doc-9 R13. doc-8 R99 stands: a pane still takes its environment from a login shell and not from the client; only what a request names is added. `a-window-to-work-in` R50 and R52 are extended by R14, and keep what they say. This spec asks for no decision record change of its own. It depends on the change to decision-1 that pull request 421 names, for a parameter that repeats, made by a pull request of its own before either is built.
 
 ## How each constraint in the intent is met
 

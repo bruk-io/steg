@@ -5,7 +5,7 @@ kind: spec
 
 An agent drafted this spec. Where it takes a recommendation, the owner has not confirmed it.
 
-It builds R41 to R47 and R72 to R77 of doc-12 (`docs/spec/doc-12 - Spec-Python-config-and-plugins.md`). It narrows doc-8 R99 (R7 below) and adds to doc-2, doc-14 and doc-16. It depends on two specs that are not accepted. `keep-settings-in-a-python-config` owns the config file, how uv and Python are found, and the Python module `steg`. `bind-your-own-keys` owns `action.list`, its record, the event for a change of keys (`action.changed` here; its Design leaves it unnamed) and the list of actions in `crates/sdk/src/action.rs`. R26 and R27 replace two of its requirements. See C1.
+It builds R41 to R47 and R72 to R77 of doc-12 (`docs/spec/doc-12 - Spec-Python-config-and-plugins.md`). It narrows doc-8 R99 (R7 below) and adds to doc-2, doc-14 and doc-16. It depends on two accepted specs. `keep-settings-in-a-python-config` owns the config file, how uv and Python are found, and the Python module `steg`. `bind-your-own-keys` owns `action.list`, its record, `action.changed` and the list of actions in `crates/sdk/src/action.rs`. R26 and R27 replace two of its requirements.
 
 ## Requirements
 
@@ -110,12 +110,14 @@ With no plugin listed, neither is looked for (R47). With one listed and uv not f
 They are generated from the library itself and the API description, and `just check` fails when they differ from what the build would generate.
 
 ### R26: A binding may name the action of a plugin the config lists, and any other binding that names no action is an error
+- replaces: bind-your-own-keys.R8
 
-This takes the place of `bind-your-own-keys.R8` (C1). A full name `<plugin>:<name>` whose plugin the config lists is not an error, whether or not the plugin is running or has registered it. One whose plugin is not listed is. So is any other name that is no action (reported with the nearest names), a key that is not of `bind-your-own-keys.R3`'s form, and a binding that breaks its R4. The report says which action or key, and why, and all the errors of the bindings are reported at once.
+A full name `<plugin>:<name>` whose plugin the config lists is not an error, whether or not the plugin is running or has registered it. One whose plugin is not listed is. So is any other name that is no action (reported with the nearest names), a key that is not of `bind-your-own-keys.R3`'s form, and a binding that breaks its R4. The report says which action or key, and why, and all the errors of the bindings are reported at once.
 
 ### R27: Any client can list every action with its title and the keys in force, and none can set one
+- replaces: bind-your-own-keys.R17
 
-This takes the place of `bind-your-own-keys.R17` (C1). The API has a method that returns them, and `steg action list` prints it, `--json` included. It works with no window open. Keys come from the shipped list, the config and, for a plugin's own action, the key a running plugin suggests under R22. No other request sets a key.
+The API has a method that returns them, and `steg action list` prints it, `--json` included. It works with no window open. Keys come from the shipped list, the config and, for a plugin's own action, the key a running plugin suggests under R22. No other request sets a key.
 
 ## Design
 
@@ -195,10 +197,10 @@ No program has been named. See C12.
 
 ## Areas of concern
 
-### C1: The two specs this depends on are not accepted
+### C1: A misspelt action of a listed plugin is not reported
 - owner: Bruk Habtu
 
-The list of plugins (R1), reload (R3), finding uv (R4) and the `steg` module (R10) need `keep-settings-in-a-python-config`; keys and `action list` (R16, R21, R22, R26, R27) need `bind-your-own-keys`. Their intents are merged and their specs are not. This should be accepted and planned after both. R26 and R27 take the place of `bind-your-own-keys.R8` and R17. `asdlc document check` refuses a `replaces` line for a requirement that is not yet on `main`, so the two are said in words; the lines are added when that spec is accepted. R26 means a misspelt action of a listed plugin is not reported, since the check runs no plugin: the key does nothing (R21).
+R26 accepts any action name of a listed plugin, since the check runs no plugin: a misspelt one is not an error, and the key does nothing (R21). This work also needs `keep-settings-in-a-python-config` and `bind-your-own-keys` built (R1, R3, R4, R10, R16, R21, R22, R26, R27), so it should be planned after both.
 
 ### C2: A plugin is not sandboxed, and can destroy work
 - owner: Bruk Habtu

@@ -57,7 +57,7 @@ The Design artifact says nothing about it. Recommendation: the design draws the 
 
 ### Q3: Where does a minimised pane go, and how does a person know it is there?
 
-Recommendation: the design decides where. Whatever it draws, a minimised pane is still listed by the CLI, can be restored from the command palette, and still counts towards its tab's status, so a program waiting for a person is not hidden.
+Recommendation: the design decides where. Whatever it draws, a minimised pane is still listed by the CLI, can be restored from the command palette, and still counts towards its tab's status, so a program waiting for a person is not hidden. The selected tab shows no ring today (decision-7 point 2, doc-11 R50), so a pane minimised in the tab on screen would still be hidden. `fill-the-tab-with-one-pane` Q3 asks the same about panes behind a filled one. One answer should serve both, and it needs a change to decision-7.
 
 ### Q4: Can a floating pane go back into the splits, and where does it land?
 

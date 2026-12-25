@@ -83,14 +83,17 @@ in the one parser that already follows the engine's grammar:
   New plain-value methods take the group in front, the pane's own group and the groups that
   are gone, and list the noted groups. Gone groups lose their entries. A command-ended mark,
   with or without a code, drops the entries noted against the pane's own group and no other.
-  `start_again` empties both stacks. Groups never given compare as equal, so a terminal in a
-  test needs none.
+  `start_again` empties both stacks. `write` takes a group source, a closure that answers the
+  group in front and the pane's own, and asks it at the moment it applies a push or a set, so
+  the first request is already noted against a known group (as `Front::output` takes a
+  closure for what it may not need). Only in a terminal built with no group source do groups
+  never given compare as equal, so a terminal in a test needs none.
 - `crates/server/src/signal.rs`: whether a group still has a process (`killpg` with no
   signal; only "no such process" means gone, a stopped group counts as there).
-- `crates/server/src/pane.rs`: in the `PtyBytes` arm, before `terminal.write`, hand over
-  `gate.groups()` and the gone groups. Do the same after `look_in_front`, and arm a tick when
+- `crates/server/src/pane.rs`: in the `PtyBytes` arm, pass `terminal.write` that source over
+  `gate.groups()`, and before it hand over the gone groups. Do the same after `look_in_front`, and arm a tick when
   whether it is in force changed, so a program brought back by `fg` is not missed. When
-  nothing has been asked, do no extra system call.
+  nothing has been asked and the piece holds no request, do no extra system call.
 
 Nothing reads the answer yet, so there is nothing to try by hand.
 
@@ -169,8 +172,15 @@ Then:
   modifiers left off, and send none of the call's keys. That is the safer behaviour of C2.
   A new error code, status 1, in `description/methods/errors.rs` and `shapes.rs`, says which
   key and why. Change `dispatch/pane.rs` only as far as the other intent has not already.
-- `shift+` with a printable character that is not a letter depends on the keyboard layout,
-  which the server does not know. It is refused by the same rule, with the protocol or not.
+- A printable character that is not a letter, with Ctrl or Alt held beside Shift and the
+  protocol in force, is sent as the named character's code with the modifiers (R4, R11):
+  `ctrl+shift+1` is `CSI 49 ; 6 u`. With the protocol not in force R12's rule applies to it as
+  to any key.
+- **Open, for Bruk before step 5 is cut:** `shift+` alone with such a character
+  (`shift+1`). What the keyboard would send depends on its layout, which the server does not
+  know, and R10 and R11 accept the name and promise the keyboard's bytes. Proposed: amend R10
+  and R11 to leave it out. Until then the plan has it refused with status 1 and nothing sent,
+  with the protocol or not.
 
 To try: `steg pane send <pane> --key shift+enter` at a shell is refused; at Claude Code it
 starts a new line.
@@ -220,13 +230,15 @@ starts a new line.
   pushes, is stopped with Ctrl-Z, the flag on the attached screen goes false, another command
   runs, `fg` brings it back and the flag is true without a second push; the same program
   killed leaves it false. The same with `/bin/sh` without marks. A kernel test for a gone
-  group under the top of the stack.
+  group under the top of the stack. A kernel test that the first push into a new terminal
+  with a group source is noted against the group in front, and that its entry goes when that
+  group is gone.
 - R10: `request.rs` tests for accepted and refused names; `crates/server/tests/pane_send.rs`
   for one bad name among good ones, nothing received, through the API; the CLI exits 2.
 - R11: `pane_send.rs`: after the program in the pane pushes 1, the bytes it reads for
-  `shift+enter`, `escape`, `ctrl+c` and `alt+left` are those of the sdk table.
+  `shift+enter`, `escape`, `ctrl+c`, `alt+left` and `ctrl+shift+1` are those of the sdk table.
 - R12: `pane_send.rs`: without a push, `shift+enter`, `ctrl+tab` and `ctrl+shift+c` exit 1,
-  also beside a good key, and the program reads nothing; `ctrl+c`, `shift+tab` and `ctrl+i`
+  also beside a good key, and the program reads nothing; `ctrl+shift+1` and `shift+1` likewise; `ctrl+c`, `shift+tab` and `ctrl+i`
   arrive.
 - R13: the owner, in the rebuilt app, with Claude Code 2.1.269 or later outside tmux:
   Shift-Return starts a new line.

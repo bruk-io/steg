@@ -21,11 +21,13 @@ kind: plan
 - crates/app/src/caption.rs
 - crates/app/src/tooltip.rs
 - crates/ui/src/atoms/icon.rs
+- crates/ui/src/atoms/icon_button.rs
 - crates/ui/gallery/main.rs
 - crates/app/src/window/attachment_tests/palette.rs
 - crates/app/src/window/attachment_tests/palette/fill_tab.rs (new)
 - crates/app/src/window/attachment_tests/palette/strip.rs
 - crates/app/scenarios/fill-the-tab.toml (new)
+- crates/app/scenarios/caption-narrow.toml
 - crates/app/scenarios/palette-actions.toml
 - crates/app/scenarios/palette-actions-listed.toml
 - crates/app/scenarios/palette-help.toml
@@ -62,9 +64,9 @@ In `crates/kernel/src/tree.rs`:
 - `Tree::record_exit` closes a shell's pane through `Tree::close_pane` today. Move that body into a private helper that `record_exit` calls, and have only the public `close_pane` clear the tab's fill on top of it. `Tab::close_pane` stays as it is: it already clears the fill when the filled pane goes, and leaves it otherwise (R15, R16).
 - `Tree::move_pane_to_tab` checks the floor before it touches either tab already, so a refused move keeps both fills.
 
-Rollbacks of a split that failed (R14), each putting back the fill read before the split with `Tree::fill_pane`, which also restores the current pane:
-- `split` in `crates/server/src/dispatch/pane.rs`, after its rollback for a refused label.
-- `rollback_mint` in `crates/server/src/runtime/start.rs`, for a program that cannot be started. `dispatch` has cleared the fill by then, so read it from the `Arrangement` taken before (`before`), with a small accessor in `crates/server/src/runtime/arrangement.rs`.
+Rollbacks of a split that failed (R14), each leaving the current pane and the fill as they were before the split:
+- `split` in `crates/server/src/dispatch/pane.rs`, for a refused label. It already restores the current pane; after that, put back the fill read before the split with `Tree::fill_pane`.
+- `rollback_mint` in `crates/server/src/runtime/start.rs`, for a program that cannot be started. Its `Tree::close_pane` makes the split target current, and `dispatch` has cleared the fill by then. So whether or not the tab was filled, restore the tab's current pane from the `Arrangement` taken before (`before`) with `Tree::set_tab_current_pane`, then call `Tree::fill_pane` if a fill was set, with a small accessor in `crates/server/src/runtime/arrangement.rs` for the two.
 
 Telling clients. `crates/server/src/runtime/mod.rs` sends `pane.focus` through `emit_focus_event` alone, not `arrangement::emit_changes`, so a focus that ends a fill would send no `tab.layout_changed` and every window would go on drawing it. In `arrangement.rs`, split the layout loop of `emit_changes` into `emit_layout_changes`, and call it in `mod.rs` before `emit_focus_event`. Splits, closes, moves and `pane.set` already go through `emit_changes`.
 
@@ -101,9 +103,9 @@ A person can now fill and restore with no command line.
 - `crates/app/src/palette.rs`: the palette is told whether the tab is filled, when it opens and when that changes while it is open, and lists the action as "Pane: Restore the split" then, matched by that name.
 - `crates/app/src/caption.rs`: `action_of` answers `IconKind::Expand` with the action, and `button` draws `IconKind::Restore` while filled. `steg_ui`'s pane caption already asks for the button and drops it under 200px.
 - `crates/app/src/tooltip.rs`: a `Button` for it, reading "Fill the tab" or "Restore the split" with no shortcut.
-- `crates/ui/src/atoms/icon.rs` and `crates/ui/gallery/main.rs`: `IconKind::Restore`. Its strokes are those of the "Restore" glyph in the artifact's `project/IconSet.dc.html` (version `1798168242-fe7a`), on the 16 grid at width 2: `M13 3L9.5 6.5`, `M9.5 3.5v3h3`, `M3 13l3.5-3.5`, `M6.5 12.5v-3h-3`. The words are those of `project/App.dc.html` (`zoomLabel` and the palette's list). The export under `design/` does not hold these pages, so read the artifact.
+- `crates/ui/src/atoms/icon.rs`, `crates/ui/src/atoms/icon_button.rs` (`icon_size` matches every kind; `Restore` takes the usual size) and `crates/ui/gallery/main.rs`: `IconKind::Restore`. Its strokes are those of the "Restore" glyph in the artifact's `project/IconSet.dc.html` (version `1798168242-fe7a`), on the 16 grid at width 2: `M13 3L9.5 6.5`, `M9.5 3.5v3h3`, `M3 13l3.5-3.5`, `M6.5 12.5v-3h-3`. The words are those of `project/App.dc.html` (`zoomLabel` and the palette's list). The export under `design/` does not hold these pages, so read the artifact.
 
-The new button moves the two split buttons 24px to the left and adds a palette row. Update the pointer positions and row counts in the scenarios listed above, `the_buttons_of_a_panes_caption_touch` in `strip.rs`, and the listings tested in `actions.rs` and `palette.rs`. Add the scenario `crates/app/scenarios/fill-the-tab.toml`: split, fill by the button, restore by the palette. It is what the pull request's pictures come from, run with `just capture-scenario fill-the-tab`.
+The new button moves the two split buttons 24px to the left and adds a palette row. Update the pointer positions and row counts in the scenarios listed above, `the_buttons_of_a_panes_caption_touch` in `strip.rs`, and the listings tested in `actions.rs` and `palette.rs`. In `caption-narrow.toml`, move the press on the muted Split right button, and the move before it, from x = 602 to x = 578: with the new button, 602 is Split down, which would make a fourth pane. Add the scenario `crates/app/scenarios/fill-the-tab.toml`: split, fill by the button, restore by the palette. It is what the pull request's pictures come from, run with `just capture-scenario fill-the-tab`.
 
 ## Risks
 
@@ -114,7 +116,6 @@ The new button moves the two split buttons 24px to the left and adds a palette r
 - C3: the Restore glyph is built as R2 has it. Changing it is one line in `caption.rs`.
 - C4: a busy agent's split or close restores a person's fill, as R13 and R15 require.
 - R9 rests on a window declaring the size. With no window open, a fill from the command line resizes no terminal until a window draws the tab.
-- `rollback_mint` leaves the split target current when an unfilled tab's split fails to start a program. That is so today and is not changed here.
 
 ## Proof
 
@@ -129,9 +130,9 @@ The new button moves the two split buttons 24px to the left and adds a palette r
 - R9: window test that the filled pane declares the whole tab's size, and its share again on restore.
 - R10: kernel and dispatch tests that filling a pane that is not current makes it current and leaves the session's current tab.
 - R11: window tests in `fill_tab.rs`: keys, pasted text, wheel and press reach only the drawn pane; a held button is released when a fill hides its pane; with `zoomed` naming a pane that is not current the split is drawn.
-- R12: `events.rs`: focus by direction and by pane each send `tab.layout_changed ... zoomed none` then `pane.focused`; an edge with no wrap and focusing the filled pane send neither.
+- R12: `events.rs`: focus by direction and by pane each send `tab.layout_changed ... zoomed none` then `pane.focused`; an edge with no wrap and focusing the filled pane send no `tab.layout_changed` and leave `zoomed` as it was (`pane.focused` is still sent, as today).
 - R13: kernel test that a split of a filled tab clears it, with and without `--no-focus` (dispatch test), and is refused by the share's room.
-- R14: dispatch test for a refused label, kernel test for room, and an `events.rs` test for a program that cannot start: fill and current pane as before.
+- R14: dispatch test for a refused label, kernel test for room, and `events.rs` tests for a program that cannot start: fill and current pane as before, and, in a tab with no fill, a split of a pane that is not current leaves the current pane unchanged.
 - R15: kernel tests for close of the filled and of another pane and for moves both ways; a server test that a close refused for a running program keeps the fill.
 - R16: kernel test that `record_exit` of a hidden shell keeps the fill and of the filled one clears it.
 - R17: dispatch test that `tab.new`, `tab.focus`, `pane.resize`, `pane.swap`, `pane.send` and `pane.capture` leave `zoomed`.

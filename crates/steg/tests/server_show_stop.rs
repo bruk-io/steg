@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::scoped_socket_path;
 
 fn steg_binary() -> PathBuf {
@@ -94,7 +96,7 @@ fn spawn_steg_server_start_on_demand(socket_path: &std::path::Path) -> Child {
         .args(["server", "start", "--on-demand"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket_path)
+        .steg_server(socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -110,7 +112,7 @@ fn run_steg(args: &[&str], socket: &std::path::Path) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .output()
         .expect("the real steg binary should run to completion")
 }
@@ -155,6 +157,20 @@ fn server_show_and_server_stop_work_through_the_real_binary() {
             .is_some_and(|clients| clients >= 1),
         "{value}"
     );
+    assert_eq!(value["version"], serde_json::json!("steg/0.1.0"));
+    assert!(value["build_commit"].is_string(), "{value}");
+    assert!(value["build_changed"].is_boolean(), "{value}");
+    assert!(value["build_time"].is_u64(), "{value}");
+
+    let plain = run_steg(&["server", "show"], &socket_path);
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    let text = stdout_of(&plain);
+    for name in ["VERSION:", "BUILD_COMMIT:", "BUILD_CHANGED:", "BUILD_TIME:"] {
+        assert!(
+            text.lines().any(|line| line.starts_with(name)),
+            "no {name} line in {text:?}"
+        );
+    }
 
     let stop = run_steg(&["server", "stop"], &socket_path);
     assert_eq!(stop.status.code(), Some(0), "{stop:?}");

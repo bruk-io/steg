@@ -117,6 +117,10 @@ fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
     // environment is deliberately *not* done here - see below, after
     // the socket is bound.
     config.login = steg_server::LoginShell::resolve_identity(config.login_identity_timeout);
+    let xdg_state_home = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    config.state_dir = steg_sdk::state_dir(xdg_state_home.as_deref(), home.as_deref());
+    config.ids_from_clock = true;
     let socket_path = steg_server::resolve_socket_path(&config);
     let mut tries = 3;
     let arbitration = loop {

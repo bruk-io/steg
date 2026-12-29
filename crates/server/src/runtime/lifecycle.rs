@@ -19,7 +19,9 @@ impl Runtime {
     /// backing at all (its own doc named wiring a real model in as this
     /// task's job). Self-locking, same shape as [`Runtime::apply_size_changed`].
     pub fn connect_client(&self, kind: ClientKind, label: Option<String>) -> ClientId {
-        self.lock().tree.connect_client(kind, label)
+        let id = self.lock().tree.connect_client(kind, label);
+        self.keep_id_mark_ahead();
+        id
     }
 
     /// Disconnects a client this `Runtime` minted (TASK-1.45 §1), applying

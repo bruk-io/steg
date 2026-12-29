@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_info::BuildIdentity;
 use crate::client_kind::ClientKind;
 use crate::ids::ClientId;
 
@@ -111,6 +112,9 @@ pub struct ServerHello {
     /// "Clients"), minted by the caller through the kernel before
     /// `Connection::accept_or_refuse` is called - never minted here.
     pub client: ClientId,
+    /// Which build the server is. `None` from a server that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildIdentity>,
 }
 
 /// The server's answer when they cannot.
@@ -358,10 +362,25 @@ mod tests {
             server: "steg/0.1.0".into(),
             api: "1.0".into(),
             client: crate::ids::ClientId::from_raw(1),
+            build: Some(crate::build_info::BUILD),
         };
         let payload = serde_json::to_vec(&hello).unwrap();
         let parsed = super::parse_server_hello(&payload).unwrap();
         assert_eq!(parsed.client, crate::ids::ClientId::from_raw(1));
+        assert_eq!(parsed.build, Some(crate::build_info::BUILD));
+    }
+
+    #[test]
+    fn a_server_hello_with_no_build_decodes() {
+        let payload = serde_json::to_vec(&json!({
+            "steg": "steg",
+            "protocol": 1,
+            "server": "steg/0.1.0",
+            "api": "1.0",
+            "client": crate::ids::ClientId::from_raw(1),
+        }))
+        .unwrap();
+        assert_eq!(super::parse_server_hello(&payload).unwrap().build, None);
     }
 
     #[test]

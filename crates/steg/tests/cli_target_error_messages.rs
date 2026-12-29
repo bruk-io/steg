@@ -17,6 +17,8 @@ use std::process::{Command, Output};
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::scoped_socket_path;
 
 fn steg_binary() -> PathBuf {
@@ -28,7 +30,7 @@ fn run_steg(args: &[&str], socket: &std::path::Path) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .output()
         .expect("the real steg binary should run to completion")
 }

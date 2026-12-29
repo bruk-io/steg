@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::scoped_socket_path;
 
 fn steg_binary() -> PathBuf {
@@ -124,7 +126,7 @@ fn run_steg(args: &[&str], socket: &std::path::Path) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .output()
         .expect("the real steg binary should run to completion")
 }
@@ -134,7 +136,7 @@ fn run_steg_with_stdin(args: &[&str], socket: &std::path::Path, stdin: &str) -> 
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -185,7 +187,7 @@ fn a_server_that_cannot_start_exits_4_and_says_why() {
     std::fs::write(&not_a_socket, b"not a socket").expect("writing the plain file");
     let started = std::process::Command::new(steg_binary())
         .args(["server", "start"])
-        .env("STEG_SERVER", &not_a_socket)
+        .steg_server(&not_a_socket)
         .output()
         .expect("the real steg binary should run to completion");
     let listed = run_steg(&["session", "list"], &not_a_socket);
@@ -623,6 +625,7 @@ fn spawn_hello_then_silent_fixture(path: PathBuf) -> mpsc::Receiver<()> {
             "steg-test-server",
             "1.0",
             ClientId::from_raw(1),
+            None,
         );
         let _ = stream.write_all(&bytes);
         // Never answers anything further - the client's own call read
@@ -649,7 +652,7 @@ fn sigint_during_a_hung_call_ends_the_process_by_signal() {
             .args(["session", "list"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("STEG_SERVER", &socket)
+            .steg_server(&socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

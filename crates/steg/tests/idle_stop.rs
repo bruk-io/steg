@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::scoped_socket_path;
 
 fn fixture_server_binary() -> PathBuf {
@@ -88,7 +90,7 @@ fn an_on_demand_server_with_no_clients_stops_itself_and_a_fresh_connect_afterwar
     let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
     let mut server = KillOnDrop::new(
         Command::new(fixture_server_binary())
-            .env("STEG_SERVER", &socket_path)
+            .steg_server(&socket_path)
             .env("STEG_TEST_IDLE_TIMEOUT_MS", IDLE_TIMEOUT_MS.to_string())
             .env("STEG_TEST_LOGIN_SHELL", "/bin/zsh")
             .env("STEG_TEST_LOGIN_HOME", std::env::temp_dir())
@@ -131,7 +133,7 @@ fn an_on_demand_server_with_no_clients_stops_itself_and_a_fresh_connect_afterwar
     let mut second = KillOnDrop::new(
         Command::new(steg_binary())
             .args(["server", "start", "--on-demand", "--verbose"])
-            .env("STEG_SERVER", &socket_path)
+            .steg_server(&socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -172,7 +174,7 @@ fn server_start_keeps_a_running_on_demand_server_up() {
     let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
     let mut server = KillOnDrop::new(
         Command::new(fixture_server_binary())
-            .env("STEG_SERVER", &socket_path)
+            .steg_server(&socket_path)
             .env("STEG_TEST_IDLE_TIMEOUT_MS", idle.as_millis().to_string())
             .env("STEG_TEST_LOGIN_SHELL", "/bin/zsh")
             .env("STEG_TEST_LOGIN_HOME", std::env::temp_dir())
@@ -188,7 +190,7 @@ fn server_start_keeps_a_running_on_demand_server_up() {
     let mut start = KillOnDrop::new(
         Command::new(steg_binary())
             .args(["server", "start"])
-            .env("STEG_SERVER", &socket_path)
+            .steg_server(&socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

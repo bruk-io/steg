@@ -18,6 +18,7 @@
 //! value (decision-1): every method, event and error, and `validate`, the
 //! protocol logic that checks a request against it with no I/O.
 
+mod build_info;
 mod client_kind;
 mod colour;
 mod description;
@@ -34,6 +35,7 @@ mod status;
 mod tree_event;
 mod wire;
 
+pub use build_info::{BUILD, BuildIdentity, ServerAge, compare_builds};
 pub use client_kind::ClientKind;
 pub use colour::Colour;
 pub use description::{
@@ -73,4 +75,4 @@ pub use local_socket::{
 };
 
 mod paths;
-pub use paths::socket_path;
+pub use paths::{socket_file_stem, socket_path, state_dir};

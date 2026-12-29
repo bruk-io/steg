@@ -360,6 +360,14 @@ to four (`steady_requested`/`animation_enabled`/`reduce_motion`/`ended`), restor
 shape the table test had (R5's fact and the setting both real inputs) before this plan split
 Design's own slices apart.
 
+**As built (task 06).** The app had by then gained the subscription this step describes below,
+for the `appearance` setting: `attach_over` calls `event.watch` for every event and `drain`
+passes `setting.changed` on as `ClientEvent::Tree`, tolerating events it does not know. So the
+step adds no second subscription, no `ClientEvent::Setting` and no change to `drain`. It reads
+`setting.show cursor-animation` after `event.watch`, so a change made between the two is among
+the buffered events, and the window applies `TreeEvent::SettingChanged` through
+`resolved_cursor_animation_enabled`. R2 to R4 are unchanged.
+
 **The app's own subscription.** `crates/app/src/startup.rs`'s `attach_over` (`:224-377`)
 gains two more blocking control requests, in the same sequence, before `pane.attach`
 (`:300-324`): `setting.show cursor-animation` (seeding the starting value - `event.watch`'s

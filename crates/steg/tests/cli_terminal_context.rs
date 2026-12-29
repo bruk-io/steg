@@ -46,7 +46,9 @@ use serde_json::Value;
 
 #[path = "support/mod.rs"]
 mod support;
+
 use support::ScopedTempDir;
+use support::StegServer;
 
 fn steg_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_steg"))
@@ -140,7 +142,7 @@ fn run_steg(args: &[&str], socket: &std::path::Path) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .output()
         .expect("the real steg binary should run to completion")
 }
@@ -156,7 +158,7 @@ fn run_steg_with_env(args: &[&str], socket: &std::path::Path, extra: &[(&str, &s
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket);
+        .steg_server(socket);
     for (key, value) in extra {
         command.env(key, value);
     }

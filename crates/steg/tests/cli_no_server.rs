@@ -31,6 +31,8 @@ fn steg_binary() -> PathBuf {
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::scoped_socket_path;
 
 /// Runs `args` against the real binary with `STEG_SERVER` pointed at
@@ -39,7 +41,7 @@ use support::scoped_socket_path;
 fn run_with_a_real_listener_at(args: &[&str], socket: &Path) -> Output {
     Command::new(steg_binary())
         .args(args)
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .output()
         .expect("the real steg binary should run to completion")
 }

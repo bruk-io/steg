@@ -689,6 +689,7 @@ mod tests {
                             "steg-test-server",
                             "1.0",
                             ClientId::from_raw(1),
+                            None,
                         );
                         let _ = stream.write_all(&bytes);
                         if matches!(behaviour, Behaviour::CooperativeHeldOpen) {
@@ -935,6 +936,7 @@ mod tests {
             "steg-test-server",
             "1.0",
             ClientId::from_raw(1),
+            None,
         );
         bytes
     }

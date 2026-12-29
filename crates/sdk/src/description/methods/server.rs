@@ -18,6 +18,21 @@ pub(super) fn server_fields() -> Vec<Field> {
             ValueKind::Integer,
             "How many clients are connected",
         ),
+        field(
+            "build_commit",
+            ValueKind::Text,
+            "The commit it was built from, empty outside a git checkout",
+        ),
+        field(
+            "build_changed",
+            ValueKind::Boolean,
+            "Whether its source had uncommitted changes",
+        ),
+        field(
+            "build_time",
+            ValueKind::Integer,
+            "When it was built, in milliseconds since 1970",
+        ),
     ]
 }
 

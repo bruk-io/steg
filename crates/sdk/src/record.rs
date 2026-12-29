@@ -151,18 +151,13 @@ pub struct WaitResult {
 /// One tab, as `tab.list`/`tab.show` return it (TASK-1.89), with the same
 /// fields `description::methods::tab_fields` declares - the shape
 /// TASK-1.46's own nested-tree snapshot embeds as-is.
-///
-/// `title` is always `None`, same reasoning as [`PaneRecord::title`]: no
-/// part of the kernel's tree holds one yet, and this record never polls
-/// for one to appear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabRecord {
     /// The tab's full identifier.
     pub id: TabId,
     /// Its label, if it has one.
     pub label: Option<String>,
-    /// Its title, if it has one. Always `None` until a later task wires
-    /// one through.
+    /// Its current pane's title, if that has one.
     pub title: Option<String>,
     /// Its one-based position among its session's tabs (doc-15 R10).
     pub position: usize,
@@ -209,6 +204,16 @@ pub struct ServerRecord {
     pub sessions: usize,
     /// How many clients are connected.
     pub clients: usize,
+    /// The commit it was built from ([`crate::BuildIdentity::commit`]). This and the two
+    /// below are `None` from a server that predates them, and then left out of the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_commit: Option<String>,
+    /// Whether its source had uncommitted changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_changed: Option<bool>,
+    /// When it was built, in milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_time: Option<u64>,
 }
 
 /// One tab with its panes embedded (TASK-1.46, AC #1) — `TabRecord`'s own
@@ -747,6 +752,9 @@ mod tests {
             uptime: 42,
             sessions: 2,
             clients: 3,
+            build_commit: Some("abc".to_string()),
+            build_changed: Some(false),
+            build_time: Some(1),
         }
     }
 
@@ -755,6 +763,16 @@ mod tests {
         let record = server_example();
         let json = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ServerRecord>(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn a_server_record_with_no_build_keys_decodes() {
+        let json = r#"{"version":"steg/0.1.0","uptime":1,"sessions":0,"clients":1}"#;
+        let record = serde_json::from_str::<ServerRecord>(json).unwrap();
+        assert_eq!(
+            (record.build_commit, record.build_changed, record.build_time),
+            (None, None, None)
+        );
     }
 
     /// Ties `ServerRecord`'s own shape to the description's, the same way

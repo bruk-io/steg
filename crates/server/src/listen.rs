@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nix::errno::Errno;
 
@@ -20,6 +20,7 @@ use crate::arbiter::{self, Arbitration};
 use crate::config::ServerConfig;
 use crate::connection::{self, ConnectionEvent};
 use crate::error::Error;
+use crate::id_mark;
 use crate::idle;
 use crate::runtime::Runtime;
 
@@ -170,7 +171,7 @@ impl Stopper {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    fn should_stop(&self) -> bool {
+    pub(crate) fn should_stop(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
 
@@ -400,6 +401,20 @@ pub fn run(
     // string `launch_spec` used to hand `pane_environment`.
     runtime.bind_server_address(socket_path);
 
+    // Before the accept loop, so before any identifier is minted: they start
+    // above everything an earlier server on this socket used, and the mark
+    // that says so is on disk first. The lock `handle` holds keeps any other
+    // server on this socket off the same file.
+    // With no folder there is no mark, and the clock alone does this.
+    if config.ids_from_clock || config.state_dir.is_some() {
+        let name = steg_sdk::socket_file_stem("ids", socket_path, &socket_path_given(None));
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let (first, mark) = id_mark::reserve(config.state_dir.as_deref(), &name, since_epoch);
+        runtime.start_ids_at(first, mark);
+    }
+
     // Built before the loop, same reasoning as `runtime` above - only
     // `Some` when `config.idle_timeout` is (TASK-1.86); `None` for an
     // explicit start spawns nothing and costs nothing.
@@ -567,6 +582,9 @@ pub fn run(
     // this point, which this line itself proves: it would not compile
     // otherwise.
     runtime.stop();
+    // Before the lock is released, so that a write still under way cannot
+    // land on top of the next server's mark.
+    runtime.finish_id_mark();
 
     // The checker's channel is, by this line, fully disconnected: the
     // `move |scope| { ... }` closure above returned (dropping its own
@@ -606,11 +624,17 @@ pub fn resolve_socket_path(config: &ServerConfig) -> std::path::PathBuf {
         return path.clone();
     }
     let explicit = std::env::var_os("STEG_SERVER").map(std::path::PathBuf::from);
+    socket_path_given(explicit.as_deref())
+}
+
+/// `steg_sdk::socket_path` over this process's own environment, with
+/// `explicit` as the override: `None` gives the default socket.
+fn socket_path_given(explicit: Option<&Path>) -> PathBuf {
     let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
     let tmp_dir = std::env::var_os("TMPDIR").map(std::path::PathBuf::from);
     let user = std::env::var("USER").ok();
     steg_sdk::socket_path(
-        explicit.as_deref(),
+        explicit,
         xdg_runtime_dir.as_deref(),
         tmp_dir.as_deref(),
         user.as_deref(),

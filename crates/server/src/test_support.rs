@@ -91,6 +91,36 @@ impl Drop for ClosingWriterGuard {
     }
 }
 
+/// A fresh directory of one test's own, removed when it is dropped.
+pub(crate) struct ScopedTempDir(std::path::PathBuf);
+
+impl ScopedTempDir {
+    pub(crate) fn new(label: &str) -> Self {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "steg-{label}-{}-{}-{nanos}",
+            std::process::id(),
+            MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).expect("making a fresh temporary directory");
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::run_bounded;

@@ -466,6 +466,8 @@ capture-scenario name: zig-deps-seeded
     fi
     sock_dir="$(mktemp -d)"
     export STEG_SERVER="$sock_dir/s.sock"
+    # Nothing a capture's server saves lands in the person's own state folder.
+    export XDG_STATE_HOME="$sock_dir/state"
     zsh_home="$sock_dir/home"
     run_log=".quiet/capture-scenario-{{name}}.log"
     # Ends this run's own server, removes its socket directory, and reaches the scenario

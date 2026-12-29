@@ -198,6 +198,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             watching: true,
             pane_records: Vec::new(),
             theme_setting: ThemeSetting::Dark,
+            cursor_animation_enabled: true,
             pending_tree_events: events.chain([last]).collect(),
         };
         shown.with(|window, gpui_window, cx| {

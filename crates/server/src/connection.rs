@@ -16,8 +16,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use steg_sdk::{
-    ClientId, Connection, Description, EndReason, Handshake, Incoming, PROTOCOL_VERSION, PaneId,
-    Request, Response, WireRole as Role, check_hello, description, validate,
+    BUILD, ClientId, Connection, Description, EndReason, Handshake, Incoming, PROTOCOL_VERSION,
+    PaneId, Request, Response, WireRole as Role, check_hello, description, validate,
 };
 
 use crate::dispatch::{
@@ -1032,8 +1032,13 @@ pub fn handle(
                 ),
                 Handshake::Refuse(_) => (ClientId::from_raw(0), Context::none()),
             };
-            let (handshake, reply) =
-                Connection::accept_or_refuse(&hello_payload, server_version, &api, client_id);
+            let (handshake, reply) = Connection::accept_or_refuse(
+                &hello_payload,
+                server_version,
+                &api,
+                client_id,
+                Some(&BUILD),
+            );
             use std::io::Write;
             let _ = stream.write_all(&reply);
             if matches!(handshake, Handshake::Accept { .. }) {

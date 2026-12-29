@@ -131,16 +131,6 @@ pub(super) fn pane_in(tree: &steg_kernel::Tree, pane: PaneId) -> Option<&steg_ke
 /// actually left focused, direction or not. Every other successful
 /// method is a no-op here (`None` match arm): what else changes focus is
 /// told of by `arrangement::emit_changes`.
-///
-/// **`session.focused` is never emitted here, named as a gap rather than
-/// guessed at**: decision-5 gives a session no "current" of its own at the
-/// tree level at all ("each session has a current tab, and each tab has a
-/// current pane" - focus is a path *down* the tree; a session is the
-/// path's root, not a level something else makes current within it).
-/// Nothing in this task's own criteria or in decision-5 names what tree
-/// mutation would produce it; `session.focus` (R87) is a different verb
-/// entirely, addressed to a client, not a tree change, and owned by
-/// TASK-1.109 under its own event name (`session.focus_requested`).
 pub(super) fn emit_focus_event(state: &State, context: &Context, request: &Request) {
     use steg_sdk::TreeEvent;
 
@@ -384,49 +374,6 @@ pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
             // event stream yet, because none exists yet.
         }
     }
-}
-
-/// What of a session `session.changed` tells of.
-#[derive(PartialEq)]
-pub(super) struct Shown {
-    id: SessionId,
-    label: Option<String>,
-    colour: steg_sdk::Colour,
-}
-
-fn shown(state: &State, id: SessionId) -> Option<Shown> {
-    let session = state.tree.session(id)?;
-    Some(Shown {
-        id,
-        label: session.label().map(str::to_owned),
-        colour: session.colour(),
-    })
-}
-
-/// The session `request` is about to change the label or the colour of, as it is before that.
-pub(super) fn session_to_be_changed(
-    state: &State,
-    context: &Context,
-    request: &Request,
-) -> Option<Shown> {
-    if !matches!(request.method.as_str(), "session.set" | "session.unset") {
-        return None;
-    }
-    let id = dispatch::target_session(&state.tree, context, request).ok()?;
-    shown(state, id)
-}
-
-/// Emits `session.changed` if the session is not now as it was `before`.
-pub(super) fn emit_session_changed_event(state: &State, before: &Shown) {
-    let Some(now) = shown(state, before.id).filter(|now| now != before) else {
-        return;
-    };
-    let event = steg_sdk::TreeEvent::SessionChanged {
-        id: now.id,
-        label: now.label,
-        colour: now.colour,
-    };
-    broadcast(state, &event, now.id);
 }
 
 /// Emits `setting.changed` (this task's own §6) for `"setting.set"`/

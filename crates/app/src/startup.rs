@@ -56,6 +56,7 @@ use steg_sdk::{
 
 use crate::client::ClientEvent;
 use crate::theme_setting::{self, ThemeSetting};
+use crate::window::{CURSOR_ANIMATION, resolved_cursor_animation_enabled};
 
 /// The label every session this app makes or finds carries (TASK-1.117's plan §"For the
 /// engineer" point 5): plain, and distinguishable from anything a person or script makes
@@ -154,6 +155,8 @@ pub struct Attached {
     /// The server's `appearance` setting as it was after `event.watch`: a later change is among
     /// the events.
     pub theme_setting: ThemeSetting,
+    /// The server's `cursor-animation` setting, read as `theme_setting` is.
+    pub cursor_animation_enabled: bool,
     /// Every tree event this connection actually received while `attach_over`'s own
     /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
     /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
@@ -434,21 +437,24 @@ fn attach_over(
         .flat_map(|tab| tab.panes)
         .collect();
 
-    let setting = call(
+    let theme_setting = setting_value(
         &mut stream,
         &mut connection,
         &mut pending_tree_events,
-        "setting.show",
-        params(&[("target", json!(theme_setting::NAME))]),
-    )?;
-    let theme_setting = match setting {
-        Response::Ok(value) => serde_json::from_value::<SettingRecord>(value).ok(),
-        // A server that does not know it.
-        Response::Error(_) => None,
-    };
-    let theme_setting = theme_setting
-        .map(|record| ThemeSetting::from_wire(&record.value))
-        .unwrap_or_default();
+        theme_setting::NAME,
+    )?
+    .map(|value| ThemeSetting::from_wire(&value))
+    .unwrap_or_default();
+
+    // A server that does not say is one that animates, as this app always has.
+    let cursor_animation_enabled = setting_value(
+        &mut stream,
+        &mut connection,
+        &mut pending_tree_events,
+        CURSOR_ANIMATION,
+    )?
+    .and_then(|value| resolved_cursor_animation_enabled(CURSOR_ANIMATION, &value))
+    .unwrap_or(true);
 
     let tabs = ok_value(call(
         &mut stream,
@@ -565,7 +571,30 @@ fn attach_over(
         watching,
         pane_records,
         theme_setting,
+        cursor_animation_enabled,
         pending_tree_events,
+    })
+}
+
+/// The server's value of the setting `name`, or `None` from a server that does not know it.
+fn setting_value(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    pending_tree_events: &mut Vec<ClientEvent>,
+    name: &str,
+) -> Result<Option<String>, StartupError> {
+    let response = call(
+        stream,
+        connection,
+        pending_tree_events,
+        "setting.show",
+        params(&[("target", json!(name))]),
+    )?;
+    Ok(match response {
+        Response::Ok(value) => serde_json::from_value::<SettingRecord>(value)
+            .ok()
+            .map(|record| record.value),
+        Response::Error(_) => None,
     })
 }
 
@@ -916,9 +945,15 @@ mod tests {
         }
     }
 
-    /// The server's answer about the `appearance` setting, which follows every `event.watch`.
+    /// The server's answers about the two settings, which follow every `event.watch`.
     fn answer_setting(server_side: &mut UnixStream, server_connection: &mut Connection) {
         let record = json!({"name": "appearance", "value": "system", "default": "system"});
+        answer_one(server_side, server_connection, "setting.show", record);
+        answer_cursor_setting(server_side, server_connection);
+    }
+
+    fn answer_cursor_setting(server_side: &mut UnixStream, server_connection: &mut Connection) {
+        let record = json!({"name": "cursor-animation", "value": "on", "default": "on"});
         answer_one(server_side, server_connection, "setting.show", record);
     }
 
@@ -934,6 +969,7 @@ mod tests {
                         "steg-test",
                         "0.1.0",
                         steg_sdk::ClientId::from_raw(1),
+                        None,
                     );
                     server_side
                         .write_all(&bytes)
@@ -1707,6 +1743,7 @@ mod tests {
                 server_side
                     .write_all(&Connection::reply(id, answer))
                     .expect("write the reply");
+                answer_cursor_setting(server_side, connection);
             },
         );
         attached.expect("the window opens")
@@ -1741,6 +1778,42 @@ mod tests {
                     if ThemeSetting::told_by(event) == Some(ThemeSetting::Light)),
                 "{kept:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_cursor_setting_is_read_and_a_server_that_does_not_say_counts_as_on() {
+        let shown = |value: &str| {
+            Response::Ok(json!({"name": "cursor-animation", "value": value, "default": "on"}))
+        };
+        let refused = Response::Error(steg_sdk::ApiError::new(
+            steg_sdk::ErrorCode::NoSuchTarget,
+            "no",
+        ));
+        for (answer, expected) in [
+            (shown("off"), false),
+            (shown("on"), true),
+            (shown("sepia"), true),
+            (refused, true),
+        ] {
+            let attached = attach_fully(
+                |server_side, _connection, id| {
+                    let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
+                    server_side.write_all(&bytes).expect("write the reply");
+                },
+                |server_side, connection| {
+                    let record =
+                        json!({"name": "appearance", "value": "system", "default": "system"});
+                    answer_one(server_side, connection, "setting.show", record);
+                    let (id, params) = read_one_request(server_side, connection, "setting.show");
+                    assert_eq!(params.get("target"), Some(&json!("cursor-animation")));
+                    server_side
+                        .write_all(&Connection::reply(id, answer))
+                        .expect("write the reply");
+                },
+            )
+            .expect("the window opens");
+            assert_eq!(attached.cursor_animation_enabled, expected);
         }
     }
 

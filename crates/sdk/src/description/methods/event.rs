@@ -60,10 +60,8 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
 
 /// doc-8 R38's M1 events: session, tab and pane created, closed and
 /// focused; terminal working directory, title, bell, exit and program
-/// status changed; a session's label or colour changed. Fifteen records; TASK-1.46 fills in behaviour, not
-/// this list. `setting.changed` and `tab.layout_changed` were added later
-/// and are not among R38's own M1 names; doc-14 ("Pane layout") asks for
-/// the second.
+/// status changed; a session's label or colour changed. `setting.changed`, `tab.layout_changed`
+/// and `pane.changed` are not among R38's own M1 names; doc-14 asks for the last two.
 pub(super) fn events() -> Vec<Event> {
     let path_fields = || {
         vec![
@@ -91,18 +89,17 @@ pub(super) fn events() -> Vec<Event> {
         },
         Event {
             name: "session.changed".into(),
-            summary: "A session's label or colour changed".into(),
+            summary: "A session's label, colour or position changed".into(),
             fields: vec![
                 field("id", ValueKind::Text, "The session's identifier"),
                 field("label", ValueKind::Text, "Its label now, if it has one"),
                 field("colour", super::session::colour(), "Its colour now"),
+                field(
+                    "position",
+                    ValueKind::Integer,
+                    "Its one-based position among the sessions now",
+                ),
             ],
-            since: VERSION,
-        },
-        Event {
-            name: "session.focused".into(),
-            summary: "A session became the current session of its path".into(),
-            fields: path_fields(),
             since: VERSION,
         },
         Event {
@@ -162,6 +159,20 @@ pub(super) fn events() -> Vec<Event> {
             name: "pane.closed".into(),
             summary: "A pane ended, and with it whatever ran in it".into(),
             fields: vec![field("id", ValueKind::Text, "The pane's identifier")],
+            since: VERSION,
+        },
+        Event {
+            name: "pane.changed".into(),
+            summary: "A pane's label changed".into(),
+            fields: vec![
+                field("id", ValueKind::Text, "The pane's identifier"),
+                field("label", ValueKind::Text, "Its label now, if it has one"),
+                field(
+                    "name",
+                    ValueKind::Text,
+                    "The name it goes by now: its label, or else its generated one",
+                ),
+            ],
             since: VERSION,
         },
         Event {

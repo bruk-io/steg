@@ -21,6 +21,7 @@ use steg_sdk::{ClientId, Description, PaneId, Request, Response};
 
 use crate::connection::ConnectionEvent;
 use crate::dispatch::{self, Context, Filter};
+use crate::id_mark::IdMark;
 use crate::outbound::Outbound;
 use crate::pane::{PaneEvent, PaneHandle};
 use crate::pty::ProgramLauncher;
@@ -171,6 +172,9 @@ pub struct Runtime {
     // fans out a screen update - threaded to every `pane::start` call
     // below, the same injected-not-read shape `force_grace` already uses.
     attach_tick: Duration,
+    // `None` for a server that keeps nothing on disk. Its own lock, so that
+    // nothing about the mark is done under the state lock.
+    id_mark: Option<Mutex<IdMark>>,
 }
 
 /// The production default for [`Runtime::new`]'s own `force_grace`
@@ -288,6 +292,31 @@ impl Runtime {
             drain: Some(drain),
             force_grace,
             attach_tick,
+            id_mark: None,
+        }
+    }
+
+    /// Has identifiers minted from `first` on, and `mark`, if the server
+    /// could make one, kept ahead of them. Called before any is minted.
+    pub(crate) fn start_ids_at(&mut self, first: u64, mark: Option<IdMark>) {
+        self.lock().tree.set_first_id(first);
+        self.id_mark = mark.map(Mutex::new);
+    }
+
+    /// Waits, for a bounded time, for a write of the mark still under way,
+    /// and writes no more.
+    pub(crate) fn finish_id_mark(&mut self) {
+        self.id_mark = None;
+    }
+
+    /// Run after everything that can mint an identifier: a request and a
+    /// new client.
+    fn keep_id_mark_ahead(&self) {
+        if let Some(mark) = &self.id_mark {
+            let next = self.lock().tree.next_id();
+            mark.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keep_ahead(next);
         }
     }
 
@@ -324,6 +353,7 @@ impl Runtime {
         };
 
         let response = self.answer(description, context, &resolved);
+        self.keep_id_mark_ahead();
         // decision-1: a method's `errors` are the codes it can answer with.
         if let Response::Error(error) = &response {
             debug_assert!(
@@ -363,7 +393,6 @@ impl Runtime {
                 // which it can split-borrow normally.
                 let state: &mut State = &mut guard;
                 let now = Moment::new(Instant::now().duration_since(state.clock_origin));
-                let session = events::session_to_be_changed(state, context, resolved);
                 let status = events::status_to_be_unset(state, context, resolved, now);
                 let before = Arrangement::of(&state.tree);
                 let response = dispatch::dispatch(
@@ -382,9 +411,6 @@ impl Runtime {
                         arrangement::emit_changes(state, &before);
                     }
                     emit_setting_changed_event(state, resolved);
-                    if let Some(before) = session {
-                        events::emit_session_changed_event(state, &before);
-                    }
                     if let Some((pane, before)) = status {
                         events::emit_status_unless(state, pane, before, now);
                     }
@@ -419,8 +445,10 @@ impl Drop for Runtime {
 mod tests {
     use super::Runtime;
     use super::testing::{TEST_GRACE, TEST_TICK, login, test_random};
+    use crate::id_mark::{self, BLOCK};
     use crate::pty::RealLauncher;
-    use crate::test_support::run_bounded;
+    use crate::test_support::{ScopedTempDir, run_bounded};
+    use std::time::Duration;
 
     /// What a panic inside one connection's call to `Runtime::handle`
     /// (TASK-1.45 §5) actually rests on: `Runtime::lock`'s own existing
@@ -478,6 +506,59 @@ mod tests {
                 panic!("expected Ok after recovering from the poison, got {error:?}")
             }
         }
+    }
+
+    /// A runtime whose identifiers have used half of the block its mark
+    /// reserves, with that mark's file and the first identifier reserved.
+    fn with_half_a_block_used(temp: &ScopedTempDir) -> (Runtime, std::path::PathBuf, u64) {
+        let mut runtime = Runtime::new(
+            std::sync::Arc::new(RealLauncher::default()),
+            login(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        );
+        let folder = temp.path().join("steg");
+        let (first, mark) = id_mark::reserve(Some(&folder), "ids", Duration::from_secs(1));
+        runtime.start_ids_at(first, mark);
+        runtime.lock().tree.set_first_id(first + BLOCK / 2);
+        (runtime, folder.join("ids"), first)
+    }
+
+    #[test]
+    fn a_request_keeps_the_identifier_mark_ahead() {
+        let temp = ScopedTempDir::new("mark-after-request");
+        let (mut runtime, file, first) = with_half_a_block_used(&temp);
+
+        let _ = runtime.handle(
+            &steg_sdk::description(),
+            &crate::dispatch::Context::none(),
+            &steg_sdk::Request {
+                method: "session.list".to_string(),
+                params: serde_json::Map::new(),
+            },
+        );
+        runtime.finish_id_mark(); // waits for the write
+
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            (first + BLOCK / 2 + BLOCK).to_string()
+        );
+    }
+
+    #[test]
+    fn a_new_client_keeps_the_identifier_mark_ahead() {
+        let temp = ScopedTempDir::new("mark-after-client");
+        let (mut runtime, file, first) = with_half_a_block_used(&temp);
+
+        let _ = runtime.connect_client(steg_sdk::ClientKind::Cli, None);
+        runtime.finish_id_mark(); // waits for the write
+
+        // The client took one identifier before the mark was looked at.
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            (first + BLOCK / 2 + 1 + BLOCK).to_string()
+        );
     }
 
     #[test]

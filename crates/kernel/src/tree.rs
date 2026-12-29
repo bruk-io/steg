@@ -210,6 +210,18 @@ impl Tree {
         self.shell_name = name;
     }
 
+    /// Has every identifier from now on minted from `first` or above. It
+    /// never moves the sequence back, so none is minted twice.
+    pub fn set_first_id(&mut self, first: u64) {
+        self.ids = Ids::starting_at(first.max(self.ids.next_value()));
+    }
+
+    /// The value the next identifier of any kind is minted from.
+    #[must_use]
+    pub const fn next_id(&self) -> u64 {
+        self.ids.next_value()
+    }
+
     /// Advances the tree's own activity counter and returns the new tick -
     /// the kernel's own state, not a clock (`.claude/rules/kernel.md`).
     fn tick(&mut self) -> u64 {
@@ -2743,6 +2755,19 @@ mod tests {
         let session = tree.session(session_id).unwrap();
         assert_eq!(session.label(), Some("work"));
         assert_eq!(session.colour(), Colour::Green);
+    }
+
+    #[test]
+    fn a_first_id_moves_the_sequence_forward_and_never_back() {
+        let mut tree = Tree::new();
+
+        tree.set_first_id(1000);
+        let session = tree.new_session(None).unwrap();
+        assert_eq!(session.into_raw(), 1000);
+
+        let next = tree.next_id();
+        tree.set_first_id(0);
+        assert_eq!(tree.next_id(), next);
     }
 
     #[test]

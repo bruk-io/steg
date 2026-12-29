@@ -102,13 +102,41 @@ mod tests {
     use steg_kernel::Settings;
     use steg_sdk::{ErrorCode, Request};
 
-    use super::dispatch;
+    use super::{Outcome, SettingRecord, dispatch};
 
     fn request(method: &str, pairs: Vec<(&str, serde_json::Value)>) -> Request {
         Request {
             method: method.into(),
             params: pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
         }
+    }
+
+    #[test]
+    fn list_and_show_give_cursor_animation_as_the_registry_has_it() {
+        let mut settings = Settings::new();
+        let expected = SettingRecord {
+            name: "cursor-animation".to_owned(),
+            value: "on".to_owned(),
+            default: "on".to_owned(),
+        };
+
+        let shown = dispatch(
+            &mut settings,
+            &request("setting.show", vec![("target", json!("cursor-animation"))]),
+            "show",
+        )
+        .expect("a registered setting");
+        let Outcome::SettingRecord(shown) = shown else {
+            panic!("show gives one record");
+        };
+        assert_eq!(shown, expected);
+
+        let listed = dispatch(&mut settings, &request("setting.list", vec![]), "list")
+            .expect("list never refuses");
+        let Outcome::SettingRecords(listed) = listed else {
+            panic!("list gives records");
+        };
+        assert!(listed.contains(&expected), "{listed:?}");
     }
 
     #[test]

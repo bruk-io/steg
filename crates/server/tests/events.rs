@@ -1167,6 +1167,44 @@ fn setting_set_broadcasts_setting_changed_to_every_subscriber_regardless_of_sess
     stop_server(&stop, handle);
 }
 
+/// `the-cursor-animates-by-default` R4: the same, for `cursor-animation`.
+#[test]
+fn setting_set_on_cursor_animation_broadcasts_setting_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        None,
+        Some("setting.changed"),
+        true,
+    );
+
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    let mut set_params = Map::new();
+    set_params.insert("target".to_string(), json!("cursor-animation"));
+    set_params.insert("value".to_string(), json!("off"));
+    let response = call(
+        &mut client_stream,
+        &mut client_connection,
+        "setting.set",
+        set_params,
+    );
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let event = read_event(&mut sub_stream, &mut sub_connection);
+    assert_eq!(
+        event,
+        TreeEvent::SettingChanged {
+            name: "cursor-animation".into(),
+            value: "off".into(),
+        }
+    );
+
+    stop_server(&stop, handle);
+}
+
 /// The other verb §5 names: `setting.unset` reverts `appearance` to its
 /// own registry default (`system`, `crates/kernel/src/setting.rs`'s own
 /// `unset_after_set_reverts_to_the_default`) - and broadcasts that

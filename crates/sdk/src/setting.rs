@@ -35,7 +35,8 @@ pub struct Setting {
 
 /// Every setting steg remembers, in the first release.
 ///
-/// One entry today: `appearance` (R24), seeded here as the first concrete
+/// `cursor-animation` is `the-cursor-animates-by-default`'s own (R2).
+/// `appearance` (R24) was seeded here as the first concrete
 /// instance of R80's generic "a setting is changed from the palette" — no
 /// accepted document fixes this exact wire name, so it is this module's
 /// own choice, cheap to change in one place if it isn't the right one.
@@ -43,13 +44,22 @@ pub struct Setting {
 /// the obvious next entries, added by whichever task first needs them.
 #[must_use]
 pub fn settings() -> Vec<Setting> {
-    vec![Setting {
-        name: "appearance",
-        value: ValueKind::Choice(vec!["system".into(), "light".into(), "dark".into()]),
-        default: "system",
-        summary: "Whether the app follows the system's light or dark setting, or is \
-                  pinned to one (R24)",
-    }]
+    vec![
+        Setting {
+            name: "appearance",
+            value: ValueKind::Choice(vec!["system".into(), "light".into(), "dark".into()]),
+            default: "system",
+            summary: "Whether the app follows the system's light or dark setting, or is \
+                      pinned to one (R24)",
+        },
+        Setting {
+            name: "cursor-animation",
+            value: ValueKind::Choice(vec!["on".into(), "off".into()]),
+            default: "on",
+            summary: "Whether a focused, visible block cursor dissolves when idle, unless the \
+                      program has asked for a steady one (R1, R5)",
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -70,6 +80,21 @@ mod tests {
         );
         assert_eq!(appearance.default, "system");
         assert!(!appearance.summary.is_empty());
+    }
+
+    #[test]
+    fn cursor_animation_is_a_closed_choice_of_on_and_off_defaulting_to_on() {
+        let cursor_animation = settings()
+            .into_iter()
+            .find(|setting| setting.name == "cursor-animation")
+            .expect("cursor-animation is a registered setting");
+
+        assert_eq!(
+            cursor_animation.value,
+            ValueKind::Choice(vec!["on".into(), "off".into()])
+        );
+        assert_eq!(cursor_animation.default, "on");
+        assert!(!cursor_animation.summary.is_empty());
     }
 
     #[test]

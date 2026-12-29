@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::state_dir::StateDir;
 
 /// How many identifiers a written mark reserves.
-const BLOCK: u64 = 1 << 20;
+pub(crate) const BLOCK: u64 = 1 << 20;
 
 /// A mark above this is taken as damaged: the clock is nowhere near it, and
 /// counting up from it could run out.
@@ -56,10 +56,14 @@ pub(crate) struct IdMark {
 }
 
 /// Gives the first identifier this server may mint, and writes the mark that
-/// reserves a block from there. The mark is `None` when the folder cannot be
-/// used; the identifier then comes from the clock alone.
-pub(crate) fn reserve(folder: &Path, name: &str, since_epoch: Duration) -> (u64, Option<IdMark>) {
-    let Ok(dir) = StateDir::open(folder) else {
+/// reserves a block from there. The mark is `None` when there is no folder or
+/// it cannot be used; the identifier then comes from the clock alone.
+pub(crate) fn reserve(
+    folder: Option<&Path>,
+    name: &str,
+    since_epoch: Duration,
+) -> (u64, Option<IdMark>) {
+    let Some(Ok(dir)) = folder.map(StateDir::open) else {
         return (first_id(None, since_epoch), None);
     };
     let mark = dir
@@ -150,10 +154,10 @@ mod tests {
         for bad in ["", "not a number", "-1", "18446744073709551615"] {
             let temp = ScopedTempDir::new("mark-unreadable");
             let folder = temp.path().join("steg");
-            drop(reserve(&folder, "ids", NOW));
+            drop(reserve(Some(&folder), "ids", NOW));
             fs::write(folder.join("ids"), bad).unwrap();
 
-            let (first, _mark) = reserve(&folder, "ids", NOW);
+            let (first, _mark) = reserve(Some(&folder), "ids", NOW);
 
             assert_eq!(first, NOW_ID, "mark {bad:?}");
             assert_eq!(
@@ -168,9 +172,9 @@ mod tests {
         let temp = ScopedTempDir::new("mark-restart");
         let folder = temp.path().join("steg");
 
-        let (first, mark) = reserve(&folder, "ids", NOW);
+        let (first, mark) = reserve(Some(&folder), "ids", NOW);
         drop(mark);
-        let (second, _mark) = reserve(&folder, "ids", NOW);
+        let (second, _mark) = reserve(Some(&folder), "ids", NOW);
 
         assert_eq!(first, NOW_ID);
         assert_eq!(second, NOW_ID + BLOCK);
@@ -182,7 +186,15 @@ mod tests {
         let folder = temp.path().join("steg");
         fs::write(&folder, "a file, not a folder").unwrap();
 
-        let (first, mark) = reserve(&folder, "ids", NOW);
+        let (first, mark) = reserve(Some(&folder), "ids", NOW);
+
+        assert_eq!(first, NOW_ID);
+        assert!(mark.is_none());
+    }
+
+    #[test]
+    fn no_folder_leaves_the_time_and_no_mark() {
+        let (first, mark) = reserve(None, "ids", NOW);
 
         assert_eq!(first, NOW_ID);
         assert!(mark.is_none());
@@ -202,7 +214,7 @@ mod tests {
     fn the_next_block_is_written_once_half_is_used() {
         let temp = ScopedTempDir::new("mark-ahead");
         let folder = temp.path().join("steg");
-        let (first, mark) = reserve(&folder, "ids", NOW);
+        let (first, mark) = reserve(Some(&folder), "ids", NOW);
         let mut mark = mark.unwrap();
 
         mark.keep_ahead(first + BLOCK / 2);

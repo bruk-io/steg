@@ -405,12 +405,13 @@ pub fn run(
     // above everything an earlier server on this socket used, and the mark
     // that says so is on disk first. The lock `handle` holds keeps any other
     // server on this socket off the same file.
-    if let Some(folder) = &config.state_dir {
+    // With no folder there is no mark, and the clock alone does this.
+    if config.ids_from_clock || config.state_dir.is_some() {
         let name = steg_sdk::socket_file_stem("ids", socket_path, &socket_path_given(None));
         let since_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let (first, mark) = id_mark::reserve(folder, &name, since_epoch);
+        let (first, mark) = id_mark::reserve(config.state_dir.as_deref(), &name, since_epoch);
         runtime.start_ids_at(first, mark);
     }
 

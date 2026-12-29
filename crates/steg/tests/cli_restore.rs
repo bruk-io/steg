@@ -113,14 +113,24 @@ fn two_servers_in_a_row_share_no_identifier(remove_the_mark: bool) {
     let dir = ScopedTempDir::new();
     let socket = dir.path("s.sock");
     let _server = ServerAtSocket(socket.clone());
-    let run = |args: &[&str]| steg(args, &socket);
+    assert_no_identifier_is_shared(&socket, &|args| steg(args, &socket), &|| {
+        if remove_the_mark {
+            std::fs::remove_dir_all(state_home(&socket)).expect("the mark was written");
+        }
+    });
+}
 
-    let first = mint(&run);
-    stop(&run, &socket);
-    if remove_the_mark {
-        std::fs::remove_dir_all(state_home(&socket)).expect("the mark was written");
-    }
-    let second = mint(&run);
+/// Mints on one server, stops it, calls `between`, mints on the next, and
+/// holds an identifier from the first against it.
+fn assert_no_identifier_is_shared(
+    socket: &Path,
+    run: &dyn Fn(&[&str]) -> Output,
+    between: &dyn Fn(),
+) {
+    let first = mint(run);
+    stop(run, socket);
+    between();
+    let second = mint(run);
 
     let all: HashSet<&String> = first.iter().chain(&second).collect();
     assert_eq!(all.len(), 6, "first {first:?}, second {second:?}");
@@ -142,6 +152,29 @@ fn a_restarted_server_uses_no_identifier_again() {
 #[test]
 fn a_restarted_server_with_no_mark_uses_no_identifier_again() {
     two_servers_in_a_row_share_no_identifier(true);
+}
+
+/// With neither variable there is no folder to keep a mark in, and the clock
+/// alone keeps the two servers apart.
+#[test]
+fn a_restarted_server_with_no_state_folder_uses_no_identifier_again() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+
+    assert_no_identifier_is_shared(
+        &socket,
+        &|args| {
+            Command::new(steg_binary())
+                .args(args)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("STEG_SERVER", &socket)
+                .output()
+                .expect("the real steg binary should run to completion")
+        },
+        &|| {},
+    );
 }
 
 #[test]

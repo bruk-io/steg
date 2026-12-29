@@ -86,10 +86,15 @@ pub struct ServerConfig {
     /// `Some(path)` is a test's own temporary path, used directly.
     pub socket_path: Option<PathBuf>,
     /// The folder the server keeps what it saves in
-    /// (`steg_sdk::state_dir`). `None` writes nothing, and identifiers then
-    /// start at zero: what a test or an example that runs a server in its
-    /// own process wants. `crates/steg` sets it for a real server.
+    /// (`steg_sdk::state_dir`). `None` writes nothing: what a test or an
+    /// example that runs a server in its own process wants. `crates/steg`
+    /// sets it for a real server, and leaves it `None` when its environment
+    /// names no folder.
     pub state_dir: Option<PathBuf>,
+    /// Start identifiers from the clock even with no `state_dir`, so that an
+    /// earlier server's are not used again. `crates/steg` sets it for a real
+    /// server; off, a server with no folder starts them at zero.
+    pub ids_from_clock: bool,
     /// How long a connection has to complete its handshake before this
     /// task closes it (AC #4).
     pub handshake_timeout: Duration,
@@ -160,6 +165,7 @@ impl Default for ServerConfig {
         Self {
             socket_path: None,
             state_dir: None,
+            ids_from_clock: false,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             arbitration_timeout: DEFAULT_ARBITRATION_TIMEOUT,
             launcher: Arc::new(RealLauncher::default()),
@@ -184,6 +190,7 @@ impl std::fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("socket_path", &self.socket_path)
             .field("state_dir", &self.state_dir)
+            .field("ids_from_clock", &self.ids_from_clock)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("arbitration_timeout", &self.arbitration_timeout)
             .field("launcher", &"<dyn ProgramLauncher>")

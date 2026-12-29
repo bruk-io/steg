@@ -3055,6 +3055,19 @@ pub(crate) fn pane_is_current(pane_id: steg_sdk::PaneId, current_pane: steg_sdk:
     pane_id == current_pane
 }
 
+/// The server's setting for the cursor's dissolve.
+pub(crate) const CURSOR_ANIMATION: &str = "cursor-animation";
+
+/// What the setting `name` at `value` says about the cursor's dissolve, if it says anything.
+/// Another setting, or a value this app does not know, leaves things as they are.
+pub(crate) fn resolved_cursor_animation_enabled(name: &str, value: &str) -> Option<bool> {
+    match (name, value) {
+        (CURSOR_ANIMATION, "on") => Some(true),
+        (CURSOR_ANIMATION, "off") => Some(false),
+        _ => None,
+    }
+}
+
 pub struct AppWindow {
     phase: Phase,
     focus_handle: FocusHandle,
@@ -3064,6 +3077,8 @@ pub struct AppWindow {
     macos: Appearance,
     /// The server's setting, which may say otherwise. It outlives the connection.
     theme_setting: ThemeSetting,
+    /// The server's `cursor-animation` setting.
+    cursor_animation_enabled: bool,
     /// Joined as soon as [`startup::spawn`]'s own oneshot resolves, or by
     /// `on_window_should_close` if the window closes first - either way, before the
     /// window's own lifetime ends (TASK-1.117's plan: every thread started is joined on
@@ -3201,6 +3216,7 @@ impl AppWindow {
             tab_focus: cx.focus_handle(),
             macos: appearance_from(read_appearance(window)),
             theme_setting: ThemeSetting::default(),
+            cursor_animation_enabled: true,
             startup_thread: Some(startup_thread),
             startup_shutdown,
             _startup_task: startup_task,
@@ -3538,6 +3554,7 @@ impl AppWindow {
         };
 
         self.theme_setting = attached.theme_setting;
+        self.cursor_animation_enabled = attached.cursor_animation_enabled;
 
         // The font's own shaped metrics are one value for the whole window (no per-pane
         // font settings exist yet) - measured once and cloned into every pane's own
@@ -3876,6 +3893,12 @@ impl AppWindow {
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         if let Some(setting) = self.phase.theme_told_by(&event) {
             self.theme_setting = setting;
+            cx.notify();
+        }
+        if let ClientEvent::Tree(steg_sdk::TreeEvent::SettingChanged { name, value }) = &event
+            && let Some(enabled) = resolved_cursor_animation_enabled(name, value)
+        {
+            self.cursor_animation_enabled = enabled;
             cx.notify();
         }
         match event {
@@ -6770,6 +6793,7 @@ impl Render for AppWindow {
                             }
                         }),
                         pane_focused,
+                        self.cursor_animation_enabled,
                     );
                     // The strip is see-through, so the pane's own fill goes behind it. What is
                     // left under it is `caption::below_caption`. The strip rounds its own fill to
@@ -7057,6 +7081,32 @@ pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
     }
     cx.activate(true);
     Ok(())
+}
+
+#[cfg(test)]
+mod cursor_animation_tests {
+    use super::resolved_cursor_animation_enabled;
+
+    #[test]
+    fn only_on_and_off_of_cursor_animation_say_anything() {
+        let resolved = resolved_cursor_animation_enabled;
+        assert_eq!(resolved("cursor-animation", "off"), Some(false));
+        assert_eq!(resolved("cursor-animation", "on"), Some(true));
+        assert_eq!(resolved("cursor-animation", "sepia"), None);
+        assert_eq!(resolved("appearance", "dark"), None);
+    }
+
+    #[test]
+    fn hearing_a_value_again_changes_nothing() {
+        for value in ["on", "off"] {
+            for before in [true, false] {
+                let apply = |held| {
+                    resolved_cursor_animation_enabled("cursor-animation", value).unwrap_or(held)
+                };
+                assert_eq!(apply(apply(before)), apply(before), "{value} from {before}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

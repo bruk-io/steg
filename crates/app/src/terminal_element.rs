@@ -252,6 +252,7 @@ pub(crate) fn terminal(
     // a few lines below, and `paint_cursor`'s own doc on the one that used to stand in for
     // this before this task).
     pane_focused: bool,
+    cursor_animation_enabled: bool,
 ) -> impl IntoElement {
     div()
         .size_full()
@@ -400,6 +401,7 @@ pub(crate) fn terminal(
                             &cursor_fade,
                             ended,
                             pane_focused,
+                            cursor_animation_enabled,
                             &entity,
                         );
                     }
@@ -873,12 +875,17 @@ enum CursorPaint {
 /// being unfocused separately, exactly as `should_show_cursor_fade`'s own two now-deleted
 /// tests did.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one term of the gate, and the table test names them one by one"
+)]
 fn cursor_paint_plan(
     shape: CursorShape,
     visible: bool,
     window_active: bool,
     pane_focused: bool,
     steady_requested: bool,
+    animation_enabled: bool,
     reduce_motion: bool,
     ended: bool,
 ) -> CursorPaint {
@@ -893,7 +900,7 @@ fn cursor_paint_plan(
         CursorShape::BlockHollow => return CursorPaint::Hollow,
         CursorShape::Block => {}
     }
-    if focused && !steady_requested && !reduce_motion {
+    if focused && !steady_requested && animation_enabled && !reduce_motion {
         return CursorPaint::Dissolve;
     }
     if !focused {
@@ -1440,6 +1447,12 @@ impl Default for CursorFadeState {
 }
 
 impl CursorFadeState {
+    /// Test-only: whether a next frame of the dissolve is waited for.
+    #[cfg(test)]
+    pub(crate) fn is_waking(&self) -> bool {
+        self.scheduled_wake.is_some()
+    }
+
     /// A key press (or a committed IME composition) shows the cursor whole at once and
     /// restarts the cycle (AC#2) - drops whatever wake was pending (it was targeting a
     /// boundary of a cycle that no longer applies) and starts a fresh one from now; the
@@ -1537,6 +1550,8 @@ fn paint_cursor(
     // panes apart, only ever answered "does the window have GPUI focus", the same
     // question `window_active` below already answers).
     pane_focused: bool,
+    // The server's `cursor-animation` setting, as the window last heard it.
+    animation_enabled: bool,
     entity: &Entity<AppWindow>,
 ) {
     let cursor = model.cursor();
@@ -1578,6 +1593,7 @@ fn paint_cursor(
         window_active,
         pane_focused,
         matches!(cursor.blink_request, BlinkRequest::Steady),
+        animation_enabled,
         cx.reduce_motion(),
         ended,
     );
@@ -1967,6 +1983,7 @@ mod tests {
                 true,
                 pane_focused,
                 false,
+                true,
                 false,
                 false,
             );
@@ -2443,28 +2460,36 @@ mod tests {
     // --- cursor_paint_plan (R1, R2, R3): the pure plan, against the engineer's own table,
     // --- in the same style as piece_states_at_matches_the_engineers_own_table above ----
 
-    const EVERY_COMBO_OF_THREE: [(bool, bool, bool); 8] = [
-        (false, false, false),
-        (false, false, true),
-        (false, true, false),
-        (false, true, true),
-        (true, false, false),
-        (true, false, true),
-        (true, true, false),
-        (true, true, true),
+    const EVERY_COMBO_OF_FOUR: [(bool, bool, bool, bool); 16] = [
+        (false, false, false, false),
+        (false, false, false, true),
+        (false, false, true, false),
+        (false, false, true, true),
+        (false, true, false, false),
+        (false, true, false, true),
+        (false, true, true, false),
+        (false, true, true, true),
+        (true, false, false, false),
+        (true, false, false, true),
+        (true, false, true, false),
+        (true, false, true, true),
+        (true, true, false, false),
+        (true, true, false, true),
+        (true, true, true, false),
+        (true, true, true, true),
     ];
 
     #[test]
     fn cursor_paint_plan_matches_the_engineers_own_table() {
         // shape = Block, focused (window_active && pane_focused both true): R1/R5 - every
         // row reveals the character, either by Dissolve (the new default: no explicit
-        // steady request, Reduce Motion off) or Steady (an explicit steady request, or
-        // Reduce Motion). An ended pane has no cursor, whatever else is true.
+        // steady request, the setting on, Reduce Motion off) or Steady (an explicit steady
+        // request, the setting off, or Reduce Motion). An ended pane has no cursor, whatever else is true.
         let unless_ended = |ended, plan| if ended { CursorPaint::Hidden } else { plan };
-        for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+        for &(steady_requested, animation_enabled, reduce_motion, ended) in &EVERY_COMBO_OF_FOUR {
             let expected = if ended {
                 CursorPaint::Hidden
-            } else if !steady_requested && !reduce_motion {
+            } else if !steady_requested && animation_enabled && !reduce_motion {
                 CursorPaint::Dissolve
             } else {
                 CursorPaint::Steady
@@ -2476,12 +2501,13 @@ mod tests {
                     true,
                     true,
                     steady_requested,
+                    animation_enabled,
                     reduce_motion,
                     ended,
                 ),
                 expected,
                 "focused (true, true), steady_requested={steady_requested}, \
-                 reduce_motion={reduce_motion}, ended={ended}"
+                 animation_enabled={animation_enabled}, reduce_motion={reduce_motion}, ended={ended}"
             );
         }
 
@@ -2494,7 +2520,8 @@ mod tests {
         // other dimension, including reduce_motion = true (R2, Q4 - unfocused is hollow
         // either way).
         for &(window_active, pane_focused) in &[(false, true), (true, false), (false, false)] {
-            for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            for &(steady_requested, animation_enabled, reduce_motion, ended) in &EVERY_COMBO_OF_FOUR
+            {
                 assert_eq!(
                     cursor_paint_plan(
                         CursorShape::Block,
@@ -2502,23 +2529,26 @@ mod tests {
                         window_active,
                         pane_focused,
                         steady_requested,
+                        animation_enabled,
                         reduce_motion,
                         ended,
                     ),
                     unless_ended(ended, CursorPaint::Hollow),
                     "window_active={window_active}, pane_focused={pane_focused}, \
-                     steady_requested={steady_requested}, reduce_motion={reduce_motion}, \
+                     steady_requested={steady_requested}, \
+                     animation_enabled={animation_enabled}, reduce_motion={reduce_motion}, \
                      ended={ended}"
                 );
             }
         }
 
         // shape = BlockHollow: Hollow for every other input (unchanged) - every focus
-        // combination crossed with every (steady_requested, reduce_motion, ended) row.
+        // combination crossed with every (steady_requested, animation_enabled, reduce_motion, ended) row.
         for &(window_active, pane_focused) in
             &[(true, true), (false, true), (true, false), (false, false)]
         {
-            for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            for &(steady_requested, animation_enabled, reduce_motion, ended) in &EVERY_COMBO_OF_FOUR
+            {
                 assert_eq!(
                     cursor_paint_plan(
                         CursorShape::BlockHollow,
@@ -2526,12 +2556,14 @@ mod tests {
                         window_active,
                         pane_focused,
                         steady_requested,
+                        animation_enabled,
                         reduce_motion,
                         ended,
                     ),
                     unless_ended(ended, CursorPaint::Hollow),
                     "BlockHollow, window_active={window_active}, pane_focused={pane_focused}, \
-                     steady_requested={steady_requested}, reduce_motion={reduce_motion}, \
+                     steady_requested={steady_requested}, \
+                     animation_enabled={animation_enabled}, reduce_motion={reduce_motion}, \
                      ended={ended}"
                 );
             }
@@ -2542,7 +2574,8 @@ mod tests {
         for &(window_active, pane_focused) in
             &[(true, true), (false, true), (true, false), (false, false)]
         {
-            for &(steady_requested, reduce_motion, ended) in &EVERY_COMBO_OF_THREE {
+            for &(steady_requested, animation_enabled, reduce_motion, ended) in &EVERY_COMBO_OF_FOUR
+            {
                 assert_eq!(
                     cursor_paint_plan(
                         CursorShape::Underline,
@@ -2550,6 +2583,7 @@ mod tests {
                         window_active,
                         pane_focused,
                         steady_requested,
+                        animation_enabled,
                         reduce_motion,
                         ended,
                     ),
@@ -2562,6 +2596,7 @@ mod tests {
                         window_active,
                         pane_focused,
                         steady_requested,
+                        animation_enabled,
                         reduce_motion,
                         ended,
                     ),
@@ -2578,7 +2613,7 @@ mod tests {
             CursorShape::Bar,
         ] {
             assert_eq!(
-                cursor_paint_plan(shape, false, true, true, true, false, false),
+                cursor_paint_plan(shape, false, true, true, true, true, false, false),
                 CursorPaint::Hidden,
                 "visible = false, shape = {shape:?}"
             );
@@ -2694,8 +2729,8 @@ mod tests {
     #[test]
     fn a_closed_gate_clears_any_pending_wake_for_every_named_case() {
         // Each row isolates exactly one way the gate can be closed (window not active,
-        // pane not focused, cursor hidden, an explicit steady request, Reduce Motion on,
-        // ended) - every other input in the row is left at the value that would
+        // pane not focused, cursor hidden, an explicit steady request, the setting off,
+        // Reduce Motion on, ended) - every other input in the row is left at the value that would
         // otherwise leave the gate open, so a row proves its own named term, not some
         // other one that happens to also be unfavourable.
         //
@@ -2713,19 +2748,21 @@ mod tests {
         // fails (asserts a now-open gate is closed), and rows 5/6 pass for the wrong
         // reason (closed by the stale `steady_requested = true` they'd carry, not by
         // reduce_motion/ended alone).
-        let closed_gate_cases: &[(bool, bool, bool, bool, bool, bool)] = &[
-            (false, true, true, false, false, false),
-            (true, false, true, false, false, false),
-            (true, true, false, false, false, false),
-            (true, true, true, true, false, false),
-            (true, true, true, false, true, false),
-            (true, true, true, false, false, true),
+        let closed_gate_cases: &[(bool, bool, bool, bool, bool, bool, bool)] = &[
+            (false, true, true, false, true, false, false),
+            (true, false, true, false, true, false, false),
+            (true, true, false, false, true, false, false),
+            (true, true, true, true, true, false, false),
+            (true, true, true, false, false, false, false),
+            (true, true, true, false, true, true, false),
+            (true, true, true, false, true, false, true),
         ];
         for &(
             window_active,
             pane_focused,
             cursor_visible,
             steady_requested,
+            animation_enabled,
             reduce_motion,
             ended,
         ) in closed_gate_cases
@@ -2736,6 +2773,7 @@ mod tests {
                 window_active,
                 pane_focused,
                 steady_requested,
+                animation_enabled,
                 reduce_motion,
                 ended,
             );
@@ -2752,13 +2790,13 @@ mod tests {
                 !should_run,
                 "a closed gate must never decide to run, case {gate:?} \
                  ({window_active}, {pane_focused}, {cursor_visible}, {steady_requested}, \
-                 {reduce_motion}, {ended})"
+                 {animation_enabled}, {reduce_motion}, {ended})"
             );
             assert!(
                 fade.borrow().scheduled_wake.is_none(),
                 "a closed gate must clear any pending wake, case {gate:?} \
                  ({window_active}, {pane_focused}, {cursor_visible}, {steady_requested}, \
-                 {reduce_motion}, {ended})"
+                 {animation_enabled}, {reduce_motion}, {ended})"
             );
         }
     }

@@ -27,6 +27,7 @@ use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 mod closing;
 mod colour;
 mod contrast;
+mod cursor_setting;
 mod drag_select;
 mod ended;
 mod fills;
@@ -595,6 +596,7 @@ impl<'a> Shown<'a> {
                 tab_focus: cx.focus_handle(),
                 macos: steg_ui::foundations::Appearance::Dark,
                 theme_setting: ThemeSetting::default(),
+                cursor_animation_enabled: true,
                 startup_thread: None,
                 startup_shutdown: Arc::new(Mutex::new(Slot::Pending)),
                 _startup_task: Task::ready(()),

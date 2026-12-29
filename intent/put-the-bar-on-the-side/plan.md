@@ -9,6 +9,7 @@ No decision record changes. To land first:
 
 - Before step 3: `rename-tabs-and-sessions-in-the-window.R12` and `R13` (`tab.changed`). Without it a tab renamed from another client does not show at once (R7). That plan owns the event.
 - Before step 8: that spec's name field (R3 to R10). Its session half also waits for what its C5 names.
+- Before step 5: `a-window-to-work-in`'s step 48 (`confirm-end-session`, its R63 and R64). R11 follows that setting.
 - Before step 5: `use-the-window-without-a-mouse`'s keyboard traversal (R2, R10), for the "with keyboard focus" halves of R8 and R11. That plan owns how focus moves; this one adds the side bar's controls to its order.
 
 Neighbours' property, not written here: the settings row's "not in your config" mark, its keeping row and `steg.Config`'s fields belong to `keep-settings-in-a-python-config`, which reads them from the registry. Whichever is second calls the other's code.
@@ -95,7 +96,7 @@ Connecting or disconnected: with `side` remembered, the bar with the lights' str
 ### Step 5: Everything the top bar does, and ending a session from its row
 - delivers: R10, R11, R12, R15
 
-**The x.** A row's slot shows it under the pointer or with keyboard focus. `tabs::Click::EndSession(SessionId)` reaches `ask_to_end_session`, which takes the session as an argument; "Session: End" passes the open one. `closing.rs` and `send_close` already take any session id, and `Target::is_closed_by` already drops the question when the session ends by itself. The question keeps its rules: always asked, "Keep the session" selected, a held key ignored (C1).
+**The x.** A row's slot shows it under the pointer or with keyboard focus. `tabs::Click::EndSession(SessionId)` reaches `ask_to_end_session`, which takes the session as an argument; "Session: End" passes the open one. `closing.rs` and `send_close` already take any session id, and `Target::is_closed_by` already drops the question when the session ends by itself. The question keeps its rules: "Keep the session" selected, a held key ignored (C1). With `confirm-end-session` off no question opens: the x takes the path step 48 of `a-window-to-work-in` gave "Session: End", with the row's session, and a repeat of a key held on it ends no second one.
 
 **Scrolling.** `side_bar.rs` gets a vertical `Column` like `tabs::Row`, decided with no window: rows never shrink, the buttons and header stay, the current tab is brought whole into view by the shortest way, held back while the pointer is over the bar. A click made before the tabs of a newly opened session arrive must not land elsewhere.
 
@@ -132,7 +133,7 @@ Waits for the name field (see the top). Put it in the tab's side form and the op
 - R18 resizes the window from the app, which steg has not done. macOS may leave a grown window partly off screen; check by hand near the right edge. With several windows, `smallest_window::our_window` finds the first; `open-more-than-one-window` owns that.
 - **For Bruk:** on the first connect of a run the position is not yet known, so only the lights are drawn until the server answers, where R14 asks for the strip or the side bar with them. The lights are in the same place in both. If that is not acceptable, R14 is amended, or the app is given somewhere to keep the position, which the spec does not provide.
 - `window.rs` and `palette.rs` are also changed by the font, theme and rename plans; rebase, one kind of palette step for each setting.
-- C1: the x can end programs in a session out of view. Built to R11; whether closed rows keep it is Bruk's.
+- C1: the x can end programs in a session out of view, in one click when `confirm-end-session` is off. Built to R11; whether closed rows keep it is Bruk's.
 - C2: the default is `top`, not the design's `side`.
 - C4: tabs lose 36px and the smallest window widens. C5: the card's 4px and 10px, no swatch or "local", and Return opens a step.
 
@@ -150,7 +151,7 @@ Steps that draw carry stills; `just check` passes on each.
 - R8: tests of the ring, hover, focus and selected states of a tab, and of a session row with a tab in each status; stills.
 - R9: window tests of a click on a closed row, the open row and a tab.
 - R10: the parity tests of step 5.
-- R11: window tests pressing the x of the open session and another, keeping then ending each, and reading the calls sent; one where `session.closed` arrives first.
+- R11: window tests pressing the x of the open session and another, keeping then ending each, and reading the calls sent; one where `session.closed` arrives first; with the setting off, the x of another session sends one forced `session.close` for it and asks nothing.
 - R12: `Column` unit tests at both ends with forty rows; window tests of a scroll and of a tab chosen by key out of view.
 - R13: a unit test of each text; one window test of a tooltip in the side bar.
 - R14: window tests of the connecting state: with `side` remembered the side bar and no rows, with `top` the strip and no tabs, and on a first connect neither bar; unit tests of the first control's place in each position; stills with a session and with none; the lights by hand.

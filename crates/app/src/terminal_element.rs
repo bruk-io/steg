@@ -875,6 +875,10 @@ enum CursorPaint {
 /// being unfocused separately, exactly as `should_show_cursor_fade`'s own two now-deleted
 /// tests did.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one term of the gate, and the table test names them one by one"
+)]
 fn cursor_paint_plan(
     shape: CursorShape,
     visible: bool,

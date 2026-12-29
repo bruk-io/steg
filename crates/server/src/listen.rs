@@ -170,7 +170,7 @@ impl Stopper {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    fn should_stop(&self) -> bool {
+    pub(crate) fn should_stop(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
 

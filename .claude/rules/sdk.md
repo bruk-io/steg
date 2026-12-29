@@ -20,6 +20,9 @@ dependencies and its tests; this file is the judgement `boundaries.toml` and the
   scoped to that module - nowhere else in the crate gets that expectation. An `#[expect]` that
   never fires is itself an error, so if the module stops doing real I/O this breaks the build
   and demands cleanup, rather than going stale.
+- The build script (`crates/sdk/build.rs`) is the other thing beside that provider that does
+  I/O: it runs git and reads the clock at build time, to stamp the build identity, and carries
+  its own `#![expect]`.
 - `crates/sdk/clippy.toml`'s disallowed lists are a curated, non-exhaustive set of `std` paths,
   not a provable total ban on I/O - don't go hunting for the one function that slipped through
   instead of trusting the mechanism; widen the list if a real gap turns up.

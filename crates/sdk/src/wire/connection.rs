@@ -22,6 +22,7 @@ use super::frame::{CONTROL_STREAM, Decoder, Frame, FrameError, Kind, encode_fram
 use super::handshake::{
     ClientHello, Handshake, PROTOCOL_VERSION, STEG_MAGIC, ServerHello, check_hello,
 };
+use crate::build_info::BuildIdentity;
 use crate::client_kind::ClientKind;
 use crate::description::{ApiError, Description, ErrorCode, Request, Response, validate};
 use crate::ids::ClientId;
@@ -457,6 +458,8 @@ impl Connection {
     /// through the kernel (`Ids::next_client`, TASK-1.42) before this is
     /// called - this type never mints one itself, since deciding the next
     /// id is the kernel's behaviour, not a shape (`ids.rs`'s own doc).
+    /// `build` is what the hello says the server is, [`BUILD`][crate::BUILD]
+    /// for a real one.
     ///
     /// # Panics
     /// Never in practice: a `ServerHello`/`Refused` stays far under the 8
@@ -467,6 +470,7 @@ impl Connection {
         server_name: &str,
         api: &str,
         client_id: ClientId,
+        build: Option<&BuildIdentity>,
     ) -> (Handshake, Vec<u8>) {
         let handshake = check_hello(payload, PROTOCOL_VERSION);
         let hello_payload = match &handshake {
@@ -476,6 +480,7 @@ impl Connection {
                 server: server_name.to_owned(),
                 api: api.to_owned(),
                 client: client_id,
+                build: build.cloned(),
             })
             .expect("ServerHello always serializes to JSON"),
             Handshake::Refuse(refusal) => {

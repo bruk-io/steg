@@ -62,7 +62,7 @@ fn a_client_and_server_connection_shake_hands_and_exchange_a_call_in_memory() {
         panic!("expected the client's hello");
     };
     let (handshake, server_hello_bytes) =
-        Connection::accept_or_refuse(&payload, "steg/0.1.0", "1.0", ClientId::from_raw(1));
+        Connection::accept_or_refuse(&payload, "steg/0.1.0", "1.0", ClientId::from_raw(1), None);
     assert!(matches!(handshake, Handshake::Accept { .. }));
 
     client.receive(&server_hello_bytes);
@@ -114,7 +114,7 @@ fn a_version_mismatch_is_refused_naming_both_versions() {
     let hello = steg_sdk::ClientHello::new("old-client", 0, ClientKind::Cli, None);
     let payload = serde_json::to_vec(&hello).unwrap();
     let (handshake, refusal_bytes) =
-        Connection::accept_or_refuse(&payload, "steg/0.1.0", "1.0", ClientId::from_raw(1));
+        Connection::accept_or_refuse(&payload, "steg/0.1.0", "1.0", ClientId::from_raw(1), None);
     let Handshake::Refuse(refusal) = handshake else {
         panic!("expected a refusal");
     };

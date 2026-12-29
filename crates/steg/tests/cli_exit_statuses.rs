@@ -623,6 +623,7 @@ fn spawn_hello_then_silent_fixture(path: PathBuf) -> mpsc::Receiver<()> {
             "steg-test-server",
             "1.0",
             ClientId::from_raw(1),
+            None,
         );
         let _ = stream.write_all(&bytes);
         // Never answers anything further - the client's own call read

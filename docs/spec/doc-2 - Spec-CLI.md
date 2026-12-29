@@ -321,7 +321,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `pane wait` | pane | `--for exit`, `--timeout` |
 | `pane attach` | pane | Opens a stream to the pane's screen: the reply carries the stream's identifier and a snapshot, and screen updates follow on that stream. The exception to R32 |
 | `pane detach` | pane | Ends this connection's attachment to the pane. Needs an attached client (below the table) |
-| `server show` | none | Version, uptime, sessions, clients |
+| `server show` | none | Version, uptime, sessions, clients, and the build the server is: `build_commit`, `build_changed` (uncommitted changes) and `build_time` (milliseconds since 1970) |
 | `server start` | none | Stays up with no clients. With `--on-demand` it is the kind a client starts when it finds no server: it stops itself after 30 seconds with no sessions and no clients (doc-8 R99). `steg server start --on-demand` is what the sdk's local-socket provider runs |
 | `server stop` | none | `--force` if sessions exist |
 | `event watch` | session | `--for <event>` to filter on the server; all sessions with `--all`. The only stream in M1 |

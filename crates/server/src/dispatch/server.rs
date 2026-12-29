@@ -7,7 +7,7 @@
 //! `pane.detach`/`tab.declare-size` are).
 
 use steg_kernel::{Moment, Tree};
-use steg_sdk::{ApiError, ServerRecord};
+use steg_sdk::{ApiError, BUILD, ServerRecord};
 
 use super::outcome::Outcome;
 
@@ -42,6 +42,9 @@ fn show(tree: &Tree, now: Moment) -> Outcome {
         uptime: now.since_origin().as_secs(),
         sessions: tree.sessions().len(),
         clients: tree.clients().len(),
+        build_commit: Some(BUILD.commit.into_owned()),
+        build_changed: Some(BUILD.changed),
+        build_time: Some(BUILD.built),
     })
 }
 
@@ -79,6 +82,12 @@ mod tests {
         );
         assert_eq!(record.sessions, 2);
         assert_eq!(record.clients, 1);
+        assert_eq!(
+            record.build_commit.as_deref(),
+            Some(&*steg_sdk::BUILD.commit)
+        );
+        assert_eq!(record.build_changed, Some(steg_sdk::BUILD.changed));
+        assert_eq!(record.build_time, Some(steg_sdk::BUILD.built));
     }
 
     #[test]

@@ -53,11 +53,87 @@ pub fn socket_path(
     PathBuf::from(format!("/tmp/steg-{}.sock", user.unwrap_or("unknown")))
 }
 
+/// The folder steg keeps what it saves in: `$XDG_STATE_HOME/steg`, or
+/// `~/.local/state/steg` when that is unset or not an absolute path. `None`
+/// when it is needed and `home` is unset or not absolute either.
+#[must_use]
+pub fn state_dir(xdg_state_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = xdg_state_home.filter(|dir| dir.is_absolute()) {
+        return Some(dir.join("steg"));
+    }
+    home.filter(|home| home.is_absolute())
+        .map(|home| home.join(".local/state/steg"))
+}
+
+/// The name, less any extension, of a file kept for the server on
+/// `socket`: `stem` alone for `default_socket` - what [`socket_path`] gives
+/// with no explicit value - and `stem` with a hash of the path for any
+/// other, so that two sockets never share a file.
+#[must_use]
+pub fn socket_file_stem(stem: &str, socket: &Path, default_socket: &Path) -> String {
+    if socket == default_socket {
+        stem.to_string()
+    } else {
+        format!(
+            "{stem}-{:016x}",
+            fnv1a(socket.as_os_str().as_encoded_bytes())
+        )
+    }
+}
+
+/// 64-bit FNV-1a, written out because the hashes in std may change between
+/// releases, and a file named by one must still be found after an upgrade.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::socket_path;
+    use super::{fnv1a, socket_file_stem, socket_path, state_dir};
+
+    #[test]
+    fn the_state_folder_is_under_xdg_state_home_when_that_is_absolute() {
+        let dir = state_dir(Some(Path::new("/x/state")), Some(Path::new("/home/b")));
+        assert_eq!(dir.as_deref(), Some(Path::new("/x/state/steg")));
+    }
+
+    #[test]
+    fn an_unset_or_relative_xdg_state_home_gives_the_folder_under_home() {
+        for xdg in [None, Some(Path::new("state")), Some(Path::new(""))] {
+            let dir = state_dir(xdg, Some(Path::new("/home/b")));
+            assert_eq!(dir.as_deref(), Some(Path::new("/home/b/.local/state/steg")));
+        }
+    }
+
+    #[test]
+    fn there_is_no_state_folder_without_either() {
+        assert_eq!(state_dir(None, None), None);
+        assert_eq!(state_dir(None, Some(Path::new(""))), None);
+    }
+
+    #[test]
+    fn the_default_socket_has_the_bare_stem_and_any_other_a_hash() {
+        let default = Path::new("/tmp/t/steg.sock");
+        assert_eq!(socket_file_stem("ids", default, default), "ids");
+
+        let one = socket_file_stem("ids", Path::new("/tmp/one.sock"), default);
+        let two = socket_file_stem("ids", Path::new("/tmp/two.sock"), default);
+        assert!(one.starts_with("ids-"), "{one}");
+        assert_ne!(one, two);
+    }
+
+    /// The published FNV-1a test values: a change to the hash would lose
+    /// every file named by it.
+    #[test]
+    fn the_hash_is_fnv_1a() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    }
 
     #[test]
     fn an_explicit_override_wins_over_everything_else() {

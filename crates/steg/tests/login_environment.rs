@@ -102,7 +102,9 @@ use std::time::{Duration, Instant};
 
 #[path = "support/mod.rs"]
 mod support;
+
 use support::ScopedTempDir;
+use support::StegServer;
 
 fn fixture_server_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fixture_server"))
@@ -274,7 +276,7 @@ fn a_pane_started_by_a_real_on_demand_server_never_inherits_the_launching_client
 
     let mut client = KillOnDrop::new(
         Command::new(env_leak_client_binary())
-            .env("STEG_SERVER", &socket_path)
+            .steg_server(&socket_path)
             .env("STEG_TEST_BINARY", fixture_server_binary())
             .env("STEG_TEST_OUTPUT_PATH", &output_path)
             .env("STEG_TEST_LEAK_MARKER", &marker_value)

@@ -18,6 +18,38 @@
 //! that needs one *and* uses this module, so there is nothing yet to
 //! consolidate.
 
+/// How every test that runs the `steg` binary points it at a socket: with a
+/// state folder beside that socket, in the test's own temporary directory, so
+/// that nothing a test's server saves lands in the person's own.
+#[allow(
+    dead_code,
+    reason = "not every file that includes this module runs steg"
+)]
+pub trait StegServer {
+    fn steg_server(&mut self, socket: impl AsRef<std::path::Path>) -> &mut Self;
+}
+
+impl StegServer for std::process::Command {
+    fn steg_server(&mut self, socket: impl AsRef<std::path::Path>) -> &mut Self {
+        let socket = socket.as_ref();
+        self.env("STEG_SERVER", socket)
+            .env("XDG_STATE_HOME", state_home(socket))
+    }
+}
+
+/// The `XDG_STATE_HOME` of the server on `socket`.
+///
+/// # Panics
+/// If `socket` is not an absolute path inside some directory.
+#[must_use]
+pub fn state_home(socket: &std::path::Path) -> std::path::PathBuf {
+    assert!(socket.is_absolute(), "{socket:?} is not absolute");
+    socket
+        .parent()
+        .expect("a socket path has a directory")
+        .join("state")
+}
+
 /// Budget `path`'s length must stay under: `sockaddr_un`'s 104-byte
 /// `sun_path` on macOS, minus 4 bytes of slack - `crates/server/src/
 /// bind.rs`'s own `temp_name`/`unique_path` and `crates/sdk/src/paths.rs::

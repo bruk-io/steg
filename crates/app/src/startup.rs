@@ -1035,6 +1035,7 @@ mod tests {
                         "steg-test",
                         "0.1.0",
                         steg_sdk::ClientId::from_raw(1),
+                        None,
                     );
                     server_side
                         .write_all(&bytes)

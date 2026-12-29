@@ -208,6 +208,9 @@ mod tests {
             uptime: 42,
             sessions: 2,
             clients: 3,
+            build_commit: Some("abc".to_string()),
+            build_changed: Some(true),
+            build_time: Some(1),
         };
 
         let value = Outcome::ServerRecord(record.clone()).into_value();

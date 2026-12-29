@@ -33,6 +33,7 @@ mod tab;
 mod target;
 mod terminal;
 mod tree;
+mod wrap;
 
 pub use client::Client;
 pub use error::Error;

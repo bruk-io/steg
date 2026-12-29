@@ -55,7 +55,9 @@ use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
 };
-use ghostty_vt::screen::{CellWide, Screen as EngineScreen, TrackedGridRef};
+use ghostty_vt::screen::{
+    CellContentTag, CellWide, RowRef, Screen as EngineScreen, TrackedGridRef,
+};
 use ghostty_vt::style::{
     RgbColor as EngineRgb, Style as EngineStyle, StyleColor, Underline as EngineUnderline,
 };
@@ -70,6 +72,7 @@ use crate::byte_scan::find_byte;
 use crate::cursor_blink_request::CursorBlinkRequest;
 use crate::error::Error;
 use crate::find;
+use crate::wrap;
 
 /// A terminal: ghostty's VT engine, plus the facts the kernel reports that
 /// the engine does not hold across calls (`cwd`, `title`).
@@ -1341,16 +1344,7 @@ impl Terminal {
         if self.alternate_screen()? {
             return Ok(String::new());
         }
-        let options = FormatterOptions::new()
-            .with_format(Format::Plain)
-            .with_unwrap(false)
-            .with_trim(false);
-        // Not `format_alloc`, which fails when there is nothing to write.
-        let mut written = Vec::new();
-        Formatter::new(&self.engine, options)
-            .and_then(|mut formatter| formatter.format_to(&mut written))
-            .map_err(Error::Engine)?;
-        let written = String::from_utf8_lossy(&written);
+        let written = self.formatted_rows()?;
         // The engine leaves out the blank rows at the end. Its own trimming is off, since it
         // takes a space for blank even with a combining mark on it, and drops the mark.
         let total = self.engine.total_rows().map_err(Error::Engine)?;
@@ -1363,6 +1357,122 @@ impl Terminal {
             text.push_str(lines.next().unwrap_or_default().trim_end());
         }
         Ok(text)
+    }
+
+    /// As [`Terminal::text`], but a line that wrapped is one line: nothing is put between a
+    /// row that wraps and the next, and each blank cell at its end is a space
+    /// (`copy-a-wrapped-line-as-one-line` R3, R7). Trailing whitespace is trimmed from each
+    /// line so formed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Terminal::text`], and if the engine could not read a row or a cell.
+    pub fn joined_text(&self) -> Result<String, Error> {
+        if self.alternate_screen()? {
+            return Ok(String::new());
+        }
+        let written = self.formatted_rows()?;
+        let total = self.engine.total_rows().map_err(Error::Engine)?;
+        let mut lines = written.split('\n');
+        let mut joined = Joined::default();
+        for y in 0..total {
+            let line = lines.next().unwrap_or_default();
+            let row = u32::try_from(y).unwrap_or(u32::MAX);
+            let at = Point::Screen(PointCoordinate { x: 0, y: row });
+            match wrap::line_columns(&self.engine, at)? {
+                Some(columns) => {
+                    // The engine writes only as far as suits it, so the spaces that end
+                    // the row are counted from its cells instead.
+                    joined.line.push_str(line.trim_end_matches(' '));
+                    let spaces = self.spaces_ending(at, columns)?;
+                    joined.line.extend(std::iter::repeat_n(' ', spaces));
+                }
+                None => {
+                    joined.line.push_str(line);
+                    joined.end_line();
+                }
+            }
+        }
+        Ok(joined.finish())
+    }
+
+    /// The rows of the active screen alone, joined as [`Terminal::joined_text`] joins them.
+    /// It reads the alternate screen while that is up, and a line that began above the
+    /// screen starts at the screen's first row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not report its size or read a cell.
+    pub fn joined_screen_text(&self) -> Result<String, Error> {
+        let cols = self.cols()?;
+        let mut joined = Joined::default();
+        for y in 0..self.rows()? {
+            let at = Point::Active(PointCoordinate {
+                x: 0,
+                y: u32::from(y),
+            });
+            let wraps = wrap::line_columns(&self.engine, at)?;
+            let cells = RowRef::new(&self.engine, at).map_err(Error::Engine)?;
+            for x in 0..wraps.unwrap_or(cols) {
+                let cell = cells.at_column(x).map_err(Error::Engine)?;
+                let wide = cell
+                    .cell()
+                    .and_then(ghostty_vt::screen::Cell::wide)
+                    .map_err(Error::Engine)?;
+                if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                    continue;
+                }
+                let text = graphemes_at(&cell)?;
+                joined
+                    .line
+                    .push_str(if text.is_empty() { " " } else { &text });
+            }
+            if wraps.is_none() {
+                joined.end_line();
+            }
+        }
+        Ok(joined.finish())
+    }
+
+    /// Every row kept as the engine writes it: unjoined and untrimmed.
+    fn formatted_rows(&self) -> Result<String, Error> {
+        let options = FormatterOptions::new()
+            .with_format(Format::Plain)
+            .with_unwrap(false)
+            .with_trim(false);
+        // Not `format_alloc`, which fails when there is nothing to write.
+        let mut written = Vec::new();
+        Formatter::new(&self.engine, options)
+            .and_then(|mut formatter| formatter.format_to(&mut written))
+            .map_err(Error::Engine)?;
+        Ok(String::from_utf8_lossy(&written).into_owned())
+    }
+
+    /// How many cells ending at `columns`, on the row at `at`, are blank or hold a space
+    /// with nothing on it.
+    fn spaces_ending(&self, at: Point, columns: u16) -> Result<usize, Error> {
+        let cells = RowRef::new(&self.engine, at).map_err(Error::Engine)?;
+        let mut spaces = 0;
+        for x in (0..columns).rev() {
+            let cell = cells
+                .at_column(x)
+                .and_then(|at| at.cell())
+                .map_err(Error::Engine)?;
+            let blank = match cell.wide().map_err(Error::Engine)? {
+                CellWide::Narrow => {
+                    let codepoint = cell.codepoint().map_err(Error::Engine)?;
+                    let marked = cell.content_tag().map_err(Error::Engine)?
+                        == CellContentTag::CodepointGrapheme;
+                    codepoint == 0 || (codepoint == u32::from(' ') && !marked)
+                }
+                CellWide::Wide | CellWide::SpacerTail | CellWide::SpacerHead => false,
+            };
+            if !blank {
+                break;
+            }
+            spaces += 1;
+        }
+        Ok(spaces)
     }
 
     /// The address of the hyperlink at the given viewport cell, or `None`
@@ -1845,6 +1955,29 @@ fn top_row_of(engine: &Engine, epoch: u64, rows_scrolled_off: u64) -> Result<Row
         epoch,
         offset: rows_scrolled_off + above_the_fold,
     })
+}
+
+/// Text being joined: the lines that have ended, and the one still being read.
+#[derive(Default)]
+struct Joined {
+    text: String,
+    line: String,
+    ended: usize,
+}
+
+impl Joined {
+    fn end_line(&mut self) {
+        if self.ended > 0 {
+            self.text.push('\n');
+        }
+        self.text.push_str(self.line.trim_end());
+        self.line.clear();
+        self.ended += 1;
+    }
+
+    fn finish(self) -> String {
+        self.text
+    }
 }
 
 /// Walks every row the given snapshot holds (the viewport, plus whatever
@@ -7339,5 +7472,410 @@ mod tests {
         let mut term = Terminal::new(10, 3, 100).unwrap();
         term.write(b"before\r\n\x1b[?1049hfull");
         assert_eq!(term.text().unwrap(), "");
+    }
+
+    fn written(cols: u16, rows: u16, bytes: &str) -> Terminal {
+        let mut terminal = Terminal::new(cols, rows, 100).unwrap();
+        terminal.write(bytes.as_bytes());
+        terminal
+    }
+
+    #[test]
+    fn a_line_over_two_rows_is_joined_as_one() {
+        let terminal = written(10, 4, "abcdefghijklmno");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn a_line_over_three_rows_is_joined_as_one() {
+        let terminal = written(10, 4, "abcdefghijklmnopqrstuvw");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijklmnopqrstuvw\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijklmnopqrstuvw\n"
+        );
+    }
+
+    #[test]
+    fn a_space_that_ends_a_wrapping_row_is_part_of_the_line() {
+        let terminal = written(10, 4, "abcdefghi jk");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghi jk\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghi jk\n\n");
+    }
+
+    #[test]
+    fn unwritten_cells_that_end_a_wrapping_row_are_spaces() {
+        let terminal = written(10, 4, "abc\x1b[1;10H kl");
+        assert_eq!(terminal.joined_text().unwrap(), "abc       kl\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abc       kl\n\n");
+    }
+
+    #[test]
+    fn the_gap_before_a_wide_character_that_did_not_fit_adds_nothing() {
+        let terminal = written(10, 4, "abcdefghi\u{4e16}x");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghi\u{4e16}x\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghi\u{4e16}x\n\n"
+        );
+    }
+
+    #[test]
+    fn a_space_before_the_gap_left_by_a_wide_character_is_part_of_the_line() {
+        let terminal = written(10, 4, "abcdefgh \u{4e16}x");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefgh \u{4e16}x\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefgh \u{4e16}x\n\n"
+        );
+    }
+
+    #[test]
+    fn a_combined_character_at_the_wrap_is_kept() {
+        let terminal = written(10, 4, "abcdefghie\u{301}kl");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghie\u{301}kl\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghie\u{301}kl\n\n"
+        );
+    }
+
+    #[test]
+    fn a_space_with_a_combining_mark_that_ends_a_wrapping_row_is_text() {
+        let terminal = written(10, 4, "abcdefghi \u{301}kl");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghi \u{301}kl\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghi \u{301}kl\n\n"
+        );
+    }
+
+    #[test]
+    fn a_line_exactly_the_width_then_a_newline_keeps_its_break() {
+        let terminal = written(10, 4, "abcdefghij\r\nkl");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nkl\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\nkl\n\n");
+    }
+
+    #[test]
+    fn rows_placed_one_at_a_time_by_the_cursor_keep_their_breaks() {
+        let terminal = written(10, 4, "\x1b[1;1Habcdefghij\x1b[2;1Hklmno");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn joined_screen_text_starts_a_line_from_above_at_the_first_row() {
+        let terminal = written(10, 2, "abcdefghijklmnopqrstuvw");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "klmnopqrstuvw");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijklmnopqrstuvw");
+    }
+
+    #[test]
+    fn on_the_alternate_screen_only_the_screen_is_joined() {
+        let terminal = written(10, 3, "\x1b[?1049habcdefghijklmno");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghijklmno\n");
+        assert_eq!(terminal.joined_text().unwrap(), "");
+    }
+
+    #[test]
+    fn scrolling_the_screen_up_keeps_the_line_one_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[S");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "klmno\n\n\n");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijklmno\n\n\n");
+    }
+
+    #[test]
+    fn rewriting_part_of_the_first_row_keeps_the_line_one_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1HXYZ");
+        assert_eq!(terminal.joined_text().unwrap(), "XYZdefghijklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "XYZdefghijklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_the_end_of_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;4H\x1b[KXYZ");
+        assert_eq!(terminal.joined_text().unwrap(), "abcXYZ\nklmno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcXYZ\nklmno\n\n");
+    }
+
+    #[test]
+    fn erasing_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[2KXYZ");
+        assert_eq!(terminal.joined_text().unwrap(), "XYZ\nklmno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "XYZ\nklmno\n\n");
+    }
+
+    #[test]
+    fn erasing_the_start_of_the_first_row_keeps_the_blanks_in_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;5H\x1b[1K");
+        assert_eq!(terminal.joined_text().unwrap(), "     fghijklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "     fghijklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_the_start_of_the_second_row_keeps_the_blanks_in_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;3H\x1b[1K");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij   no\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij   no\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_characters_to_the_end_of_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;5H\x1b[20X");
+        assert_eq!(terminal.joined_text().unwrap(), "abcd\nklmno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcd\nklmno\n\n");
+    }
+
+    #[test]
+    fn erasing_every_character_of_the_second_row_leaves_the_first() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[20X");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\n\n");
+    }
+
+    #[test]
+    fn erasing_the_display_leaves_no_mark() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2J\x1b[1;1Hnew\x1b[2;1Hrows");
+        assert_eq!(terminal.joined_text().unwrap(), "new\nrows\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "new\nrows\n\n");
+    }
+
+    #[test]
+    fn erasing_the_display_from_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;4H\x1b[JXY\x1b[2;1Hrows");
+        assert_eq!(terminal.joined_text().unwrap(), "abcXY\nrows\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcXY\nrows\n\n");
+    }
+
+    #[test]
+    fn inserting_a_line_inside_a_wrapped_line_breaks_it() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[Lstatus");
+        assert_eq!(
+            terminal.joined_text().unwrap(),
+            "abcdefghij\nstatus\nklmno\n"
+        );
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nstatus\nklmno\n"
+        );
+    }
+
+    #[test]
+    fn inserting_a_line_above_a_wrapped_line_breaks_it() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[Lstatus");
+        assert_eq!(
+            terminal.joined_text().unwrap(),
+            "status\nabcdefghij\nklmno\n"
+        );
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "status\nabcdefghij\nklmno\n"
+        );
+    }
+
+    #[test]
+    fn deleting_the_first_row_leaves_the_second_alone() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[M");
+        assert_eq!(terminal.joined_text().unwrap(), "klmno\n\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "klmno\n\n\n");
+    }
+
+    #[test]
+    fn deleting_the_second_row_leaves_the_first_alone() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[M");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\n\n\n");
+    }
+
+    #[test]
+    fn inserting_characters_in_the_first_row_keeps_the_mark() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[3@");
+        assert_eq!(terminal.joined_text().unwrap(), "   abcdefgklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "   abcdefgklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn inserting_characters_in_the_second_row_keeps_the_mark() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[3@");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij   klmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij   klmno\n\n"
+        );
+    }
+
+    #[test]
+    fn deleting_characters_in_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[3P");
+        assert_eq!(terminal.joined_text().unwrap(), "defghij\nklmno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "defghij\nklmno\n\n");
+    }
+
+    #[test]
+    fn deleting_characters_in_the_second_row_keeps_the_line_one_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[3P");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghijno\n\n");
+    }
+
+    #[test]
+    fn scrolling_up_inside_a_region_breaks_the_line_at_its_edge() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;4r\x1b[4;1H\nnext");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n\n\nnext");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\n\n\nnext"
+        );
+    }
+
+    #[test]
+    fn scrolling_down_inside_a_region_breaks_the_line_at_its_edge() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;4r\x1b[2;1H\x1bMnext");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nnext\nklmno\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nnext\nklmno\n"
+        );
+    }
+
+    #[test]
+    fn scrolling_the_screen_down_keeps_the_line_one_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[T\x1b[1;1Htop");
+        assert_eq!(terminal.joined_text().unwrap(), "top\nabcdefghij\nklmno\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "top\nabcdefghij\nklmno\n"
+        );
+    }
+
+    #[test]
+    fn resizing_the_primary_screen_reflows_and_keeps_the_line_one_line() {
+        for (cols, breaks) in [(5, 3), (8, 4), (12, 4), (20, 5)] {
+            let mut terminal = written(10, 6, "abcdefghijklmno\r\nzz");
+            terminal.resize(cols, 6).unwrap();
+            let want = format!("abcdefghijklmno\nzz{}", "\n".repeat(breaks - 1));
+            assert_eq!(terminal.joined_text().unwrap(), want, "{cols} columns");
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                want,
+                "{cols} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn resizing_the_alternate_screen_wider_keeps_the_break() {
+        for cols in [12, 20] {
+            let mut terminal = written(10, 6, "\x1b[?1049habcdefghijklmno\r\nzz");
+            terminal.resize(cols, 6).unwrap();
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                "abcdefghij\nklmno\nzz\n\n\n",
+                "{cols} columns"
+            );
+        }
+    }
+
+    // The cases from here to the end of the module fail: the engine keeps its wrap marks, so
+    // text that is not one line on the screen is joined. They are for the owner (spec C1).
+
+    #[test]
+    fn resizing_the_alternate_screen_narrower_breaks_the_line() {
+        for (cols, first) in [(5, "abcde"), (8, "abcdefgh")] {
+            let mut terminal = written(10, 6, "\x1b[?1049habcdefghijklmno\r\nzz");
+            terminal.resize(cols, 6).unwrap();
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                format!("{first}\nklmno\nzz\n\n\n"),
+                "{cols} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn rewriting_the_whole_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1HMENU  ONE ");
+        assert_eq!(terminal.joined_text().unwrap(), "MENU  ONE\nklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "MENU  ONE\nklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn rewriting_the_second_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1Hstatus");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nstatus\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nstatus\n\n"
+        );
+    }
+
+    #[test]
+    fn redrawing_both_rows_by_the_cursor_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1HMENU\x1b[2;1Hstatus");
+        assert_eq!(terminal.joined_text().unwrap(), "MENUefghij\nstatus\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "MENUefghij\nstatus\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_the_end_of_the_second_row_and_writing_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[Kstatus");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nstatus\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nstatus\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_the_second_row_and_writing_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[2Kstatus");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nstatus\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nstatus\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_the_display_from_the_second_row_and_writing_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[Jrows");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nrows\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nrows\n\n"
+        );
+    }
+
+    #[test]
+    fn erasing_the_display_up_to_the_first_row_and_writing_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;10H\x1b[1J\x1b[1;1Hnew");
+        assert_eq!(terminal.joined_text().unwrap(), "new\nklmno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "new\nklmno\n\n");
     }
 }

@@ -50,8 +50,8 @@ use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
     ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
-    SessionId, SettingRecord, TabId, TabRecord, TreeEvent, WireRole, connect, description,
-    parse_server_hello,
+    SessionId, SettingRecord, TabId, TabRecord, TreeEvent, WaitError, WireRole, connect,
+    description, parse_server_hello, wait_for,
 };
 
 use crate::client::ClientEvent;
@@ -348,17 +348,7 @@ fn attach_over(
         &mut stream,
         &mut connection,
         &mut pending_tree_events,
-        |incoming| match incoming {
-            Incoming::Hello(payload) => Some(payload),
-            Incoming::Request { .. }
-            | Incoming::Reply { .. }
-            | Incoming::Event { .. }
-            | Incoming::UnknownEvent { .. }
-            | Incoming::StreamControl { .. }
-            | Incoming::Data { .. }
-            | Incoming::UnknownStream { .. }
-            | Incoming::Malformed(_) => None,
-        },
+        Incoming::into_hello,
     )?;
     parse_server_hello(&hello_reply)
         .map_err(|err| StartupError::Protocol(format!("hello: {err}")))?;
@@ -426,21 +416,7 @@ fn attach_over(
         &mut stream,
         &mut connection,
         &mut pending_tree_events,
-        |incoming| match incoming {
-            Incoming::Reply {
-                id: reply_id,
-                response,
-            } if reply_id == watch_id => Some(response),
-            Incoming::Reply { .. }
-            | Incoming::Hello(_)
-            | Incoming::Request { .. }
-            | Incoming::Event { .. }
-            | Incoming::UnknownEvent { .. }
-            | Incoming::StreamControl { .. }
-            | Incoming::Data { .. }
-            | Incoming::UnknownStream { .. }
-            | Incoming::Malformed(_) => None,
-        },
+        |incoming| incoming.into_reply_to(watch_id),
     )?;
     let snapshot = match watch_response {
         // Refused (an old server, or any future error): best-effort, not fatal.
@@ -517,21 +493,7 @@ fn attach_over(
             &mut stream,
             &mut connection,
             &mut pending_tree_events,
-            |incoming| match incoming {
-                Incoming::Reply {
-                    id: reply_id,
-                    response,
-                } if reply_id == id => Some(response),
-                Incoming::Reply { .. }
-                | Incoming::Hello(_)
-                | Incoming::Request { .. }
-                | Incoming::Event { .. }
-                | Incoming::UnknownEvent { .. }
-                | Incoming::StreamControl { .. }
-                | Incoming::Data { .. }
-                | Incoming::UnknownStream { .. }
-                | Incoming::Malformed(_) => None,
-            },
+            |incoming| incoming.into_reply_to(id),
         )?;
         let attached_value = ok_value(response)?;
         let attached: PaneAttached = serde_json::from_value(attached_value)
@@ -826,79 +788,51 @@ fn call(
         .call(method, params)
         .map_err(|err| StartupError::Protocol(format!("{method}: {err:?}")))?;
     write_all(stream, &bytes)?;
-    block_until(
-        stream,
-        connection,
-        pending_tree_events,
-        |incoming| match incoming {
-            Incoming::Reply {
-                id: reply_id,
-                response,
-            } if reply_id == id => Some(response),
-            Incoming::Reply { .. }
-            | Incoming::Hello(_)
-            | Incoming::Request { .. }
-            | Incoming::Event { .. }
-            | Incoming::UnknownEvent { .. }
-            | Incoming::StreamControl { .. }
-            | Incoming::Data { .. }
-            | Incoming::UnknownStream { .. }
-            | Incoming::Malformed(_) => None,
-        },
-    )
+    block_until(stream, connection, pending_tree_events, |incoming| {
+        incoming.into_reply_to(id)
+    })
 }
 
-/// Reads from `stream` and polls `connection` until `want` recognises something, ignoring
-/// everything else it decodes along the way (this bare startup sequence makes one call at
-/// a time and waits for its own reply, same as every call site above) - with one
-/// exception, review finding 2 on `a-window-to-work-in` task 10's own pull request: a
-/// tree event (`Incoming::Event`/`Incoming::UnknownEvent`) is never handed to `want` at
-/// all, intercepted here first and either decoded into `pending_tree_events` (the same
-/// decode-or-skip rule `client.rs`'s own `drain` applies to the exact same two variants,
-/// kept in step with it by hand, not by sharing code: this module has no dependency on
-/// `client`'s own `drain` and shouldn't gain one just to reuse four lines) or skipped,
-/// before the loop continues - so every `want` closure above still lists both variants in
-/// its own exhaustive match (needed for the type, `Incoming` being what it is) but neither
-/// is ever actually reachable there any more than `Malformed` already was before this
-/// task, which this same function already intercepted first.
+/// [`wait_for`] over `stream`, for the one call at a time this bare startup sequence
+/// makes, with one exception, review finding 2 on `a-window-to-work-in` task 10's own
+/// pull request: a tree event (`Incoming::Event`/`Incoming::UnknownEvent`) is never handed
+/// to `want` at all, but either decoded into `pending_tree_events` (the same decode-or-skip
+/// rule `client.rs`'s own `drain` applies to the exact same two variants, kept in step
+/// with it by hand, not by sharing code: this module has no dependency on `client`'s own
+/// `drain` and shouldn't gain one just to reuse four lines) or skipped.
 fn block_until<T>(
     stream: &mut UnixStream,
     connection: &mut Connection,
     pending_tree_events: &mut Vec<ClientEvent>,
     mut want: impl FnMut(Incoming) -> Option<T>,
 ) -> Result<T, StartupError> {
-    loop {
-        if let Some(incoming) = connection.poll() {
-            if let Incoming::Malformed(message) = &incoming {
-                return Err(StartupError::Protocol(format!(
-                    "malformed frame: {message}"
-                )));
-            }
-            if let Incoming::Event { name, body } = &incoming {
-                if let Ok(event) = TreeEvent::parse(name, body.clone()) {
+    wait_for(
+        |buf| stream.read(buf),
+        connection,
+        |incoming| match incoming {
+            Incoming::Event { name, body } => {
+                if let Ok(event) = TreeEvent::parse(&name, body) {
                     pending_tree_events.push(ClientEvent::Tree(event));
                 }
-                continue;
+                None
             }
-            if matches!(incoming, Incoming::UnknownEvent { .. }) {
-                continue;
-            }
-            if let Some(value) = want(incoming) {
-                return Ok(value);
-            }
-            continue;
-        }
-        let mut buf = [0_u8; 65536];
-        let n = stream
-            .read(&mut buf)
-            .map_err(|err| StartupError::Protocol(format!("reading from the server: {err}")))?;
-        if n == 0 {
-            return Err(StartupError::Protocol(
-                "the server closed the connection during startup".into(),
-            ));
-        }
-        connection.receive(&buf[..n]);
-    }
+            Incoming::UnknownEvent { .. } => None,
+            other @ (Incoming::Hello(_)
+            | Incoming::Request { .. }
+            | Incoming::Reply { .. }
+            | Incoming::StreamControl { .. }
+            | Incoming::Data { .. }
+            | Incoming::UnknownStream { .. }
+            | Incoming::Malformed(_)) => want(other),
+        },
+    )
+    .map_err(|err| {
+        StartupError::Protocol(match err {
+            WaitError::Malformed(message) => format!("malformed frame: {message}"),
+            WaitError::Io(err) => format!("reading from the server: {err}"),
+            WaitError::Closed => "the server closed the connection during startup".into(),
+        })
+    })
 }
 
 #[cfg(test)]

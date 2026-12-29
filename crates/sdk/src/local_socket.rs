@@ -40,8 +40,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::client_kind::ClientKind;
+use crate::description::description;
 use crate::paths::socket_path;
-use crate::wire::{Connection, Decoder, Kind};
+use crate::wire::{Connection, Incoming, Role};
 
 /// How to reach, or start, the local server.
 #[derive(Debug, Clone)]
@@ -364,6 +365,51 @@ fn one_handshake_attempt(
     }
 }
 
+/// Why [`wait_for`] gave up.
+#[derive(Debug)]
+pub enum WaitError {
+    /// Reading failed, a timeout included.
+    Io(std::io::Error),
+    /// The server closed the connection first.
+    Closed,
+    /// What arrived could not be decoded.
+    Malformed(String),
+}
+
+/// Reads and decodes until `want` takes something, blocking: the one loop a
+/// client waits for a hello or a reply in. `read` fills a buffer from the
+/// caller's own transport and gives how much of it, `0` for the end.
+/// Everything `want` answers `None` to is dropped, so a caller that must keep
+/// something, an event say, takes it out of what `want` is given.
+///
+/// Bytes read past what was wanted stay in `connection`.
+///
+/// # Errors
+/// [`WaitError::Io`] as `read` gave it, [`WaitError::Closed`] at the end of
+/// the connection, [`WaitError::Malformed`] for [`Incoming::Malformed`], which
+/// `want` is never given.
+pub fn wait_for<T>(
+    mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    connection: &mut Connection,
+    mut want: impl FnMut(Incoming) -> Option<T>,
+) -> Result<T, WaitError> {
+    let mut buf = [0_u8; 65536];
+    loop {
+        match connection.poll() {
+            Some(Incoming::Malformed(message)) => return Err(WaitError::Malformed(message)),
+            Some(incoming) => {
+                if let Some(value) = want(incoming) {
+                    return Ok(value);
+                }
+            }
+            None => match read(&mut buf).map_err(WaitError::Io)? {
+                0 => return Err(WaitError::Closed),
+                n => connection.receive(&buf[..n]),
+            },
+        }
+    }
+}
+
 /// The handshake protocol itself, over anything that can [`send`][HandshakeSocket::send],
 /// [`recv`][HandshakeSocket::recv] and set its own two timeouts - generic
 /// so a test can run this exact logic over a deterministic double
@@ -418,51 +464,41 @@ fn handshake_over<S: HandshakeSocket>(
         return Ok(None);
     }
 
-    let mut decoder = Decoder::new();
-    let mut buf = [0_u8; 65536];
-    loop {
-        match decoder.next_frame() {
-            Ok(Some(frame)) if frame.kind == Kind::Hello => {
-                // The handshake has already succeeded - a real hello was
-                // decoded. A failure here is this function's own
-                // housekeeping (clearing both bounds before handing the
-                // stream back), not a sign the peer is gone, so it is
-                // never folded into `Ok(None)` and never retried: it
-                // ends the whole call with a genuine `ConnectError::Io`,
-                // rather than silently handing back a stream that still
-                // carries this attempt's own read or write timeout with
-                // nothing said about it.
-                stream.set_read_timeout(None).map_err(ConnectError::Io)?;
-                stream.set_write_timeout(None).map_err(ConnectError::Io)?;
-                return Ok(Some(frame.payload));
-            }
-            // A frame that is not the hello, arriving before it ever
-            // could in a correct server - ignored rather than treated as
-            // fatal, since this function only cares about the hello.
-            Ok(Some(_)) => continue,
-            Ok(None) => {} // need more bytes
-            // Malformed bytes arriving before any complete hello - the
-            // same treatment as every other failure in this window.
-            Err(_) => return Ok(None),
+    let mut connection = Connection::new(Role::Client, description());
+    match wait_for(
+        |buf| stream.recv(buf),
+        &mut connection,
+        // A frame that is not the hello, arriving before it ever could in a
+        // correct server, is ignored: only the hello matters here.
+        Incoming::into_hello,
+    ) {
+        Ok(payload) => {
+            // The handshake has already succeeded - a real hello was
+            // decoded. A failure here is this function's own housekeeping
+            // (clearing both bounds before handing the stream back), not a
+            // sign the peer is gone, so it is never folded into `Ok(None)`
+            // and never retried: it ends the whole call with a genuine
+            // `ConnectError::Io`, rather than silently handing back a stream
+            // that still carries this attempt's own read or write timeout
+            // with nothing said about it.
+            stream.set_read_timeout(None).map_err(ConnectError::Io)?;
+            stream.set_write_timeout(None).map_err(ConnectError::Io)?;
+            Ok(Some(payload))
         }
-        match stream.recv(&mut buf) {
-            Ok(0) => return Ok(None), // EOF before any complete hello
-            Ok(n) => decoder.push(&buf[..n]),
-            // The read's own, explicit way of saying "nothing arrived
-            // within `connect_timeout`" - the one outcome in this whole
-            // function that is not itself a sign the peer is already
-            // gone, so the one error this function still reports as a
-            // real `ConnectError` rather than folding into a retry.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(ConnectError::Timeout);
-            }
-            Err(_) => return Ok(None),
+        // The read's own, explicit way of saying "nothing arrived within
+        // `connect_timeout`" - the one outcome here that is not itself a sign
+        // the peer is already gone, so the one error this function still
+        // reports as a real `ConnectError` rather than folding into a retry.
+        Err(WaitError::Io(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(ConnectError::Timeout)
         }
+        // EOF, a failed read, or malformed bytes before any complete hello.
+        Err(_) => Ok(None),
     }
 }
 

@@ -20,11 +20,12 @@ use serde_json::{Map, Value};
 use super::control::Control;
 use super::frame::{CONTROL_STREAM, Decoder, Frame, FrameError, Kind, encode_frame};
 use super::handshake::{
-    ClientHello, Handshake, PROTOCOL_VERSION, STEG_MAGIC, ServerHello, check_hello,
+    ClientHello, Handshake, PROTOCOL_VERSION, Refusal, STEG_MAGIC, ServerHello, check_hello,
 };
 use crate::client_kind::ClientKind;
 use crate::description::{ApiError, Description, ErrorCode, Request, Response, validate};
 use crate::ids::ClientId;
+use crate::screen::{EndReason, ScreenUpdate};
 
 /// Which end of a connection this value is driving. Nothing here changes
 /// what can be *decoded* - decoding is symmetric - only which `send_*`
@@ -77,6 +78,44 @@ pub enum Incoming {
     /// one gives the identical `Malformed` again, for ever - the caller is
     /// expected to drop the connection, not keep polling it.
     Malformed(String),
+}
+
+impl Incoming {
+    /// The payload of a hello, `None` for anything else.
+    #[must_use]
+    pub fn into_hello(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Hello(payload) => Some(payload),
+            Self::Request { .. }
+            | Self::Reply { .. }
+            | Self::Event { .. }
+            | Self::UnknownEvent { .. }
+            | Self::StreamControl { .. }
+            | Self::Data { .. }
+            | Self::UnknownStream { .. }
+            | Self::Malformed(_) => None,
+        }
+    }
+
+    /// The response of the reply to the call `id`, `None` for anything else.
+    #[must_use]
+    pub fn into_reply_to(self, id: u64) -> Option<Response> {
+        match self {
+            Self::Reply {
+                id: reply_id,
+                response,
+            } if reply_id == id => Some(response),
+            Self::Hello(_)
+            | Self::Request { .. }
+            | Self::Reply { .. }
+            | Self::Event { .. }
+            | Self::UnknownEvent { .. }
+            | Self::StreamControl { .. }
+            | Self::Data { .. }
+            | Self::UnknownStream { .. }
+            | Self::Malformed(_) => None,
+        }
+    }
 }
 
 /// The multiplexed connection: open streams, and the one place bytes
@@ -487,6 +526,47 @@ impl Connection {
         (handshake, bytes)
     }
 
+    /// Refuses a first frame that was never a hello, so that [`check_hello`]
+    /// had no payload to decide on: a malformed-hello refusal naming this
+    /// server's version. R39's "both versions" has no client version to name
+    /// here.
+    ///
+    /// # Panics
+    /// Never in practice: a refusal stays far under the 8 MiB frame cap,
+    /// unless `reason` is pathologically large.
+    #[must_use]
+    pub fn refuse_malformed(reason: String) -> Vec<u8> {
+        let refusal = Refusal::Malformed {
+            reason,
+            server: PROTOCOL_VERSION,
+        };
+        let payload =
+            serde_json::to_vec(&refusal.to_wire()).expect("Refused always serializes to JSON");
+        encode_frame(&Frame::hello(payload)).expect("a refusal fits under the frame cap")
+    }
+
+    /// Frames a screen update already encoded as `payload` for an
+    /// attachment's stream. The payload is the caller's, since the server
+    /// splits a large update into several.
+    ///
+    /// # Errors
+    /// [`FrameError::TooLarge`] when `payload` is over the frame cap.
+    pub fn stream_control(stream: u32, payload: Vec<u8>) -> Result<Vec<u8>, FrameError> {
+        encode_frame(&Frame::control(stream, payload))
+    }
+
+    /// Builds the last update of an attachment's stream,
+    /// [`ScreenUpdate::Ended`].
+    ///
+    /// # Panics
+    /// Never in practice: the update is a few bytes.
+    #[must_use]
+    pub fn stream_ended(stream: u32, reason: EndReason) -> Vec<u8> {
+        let payload = serde_json::to_vec(&ScreenUpdate::Ended { reason })
+            .expect("ScreenUpdate always serializes to JSON");
+        Self::stream_control(stream, payload).expect("an Ended update fits under the frame cap")
+    }
+
     /// Answers a request, matched by id, with its result or its error
     /// (AC #5).
     ///
@@ -561,11 +641,12 @@ impl Connection {
 mod tests {
     use serde_json::json;
 
-    use super::{Connection, Incoming, Kind, Role};
+    use super::{Connection, EndReason, Incoming, Kind, Role, ScreenUpdate};
     use crate::description::{
-        Description, Event, Follows, Method, MethodName, Param, Returns, Role as ParamRole,
-        ValueKind, Version,
+        Description, Event, Follows, Method, MethodName, Param, Response, Returns,
+        Role as ParamRole, ValueKind, Version,
     };
+    use crate::wire::parse_server_hello;
 
     /// This crate's `tests/connection.rs` integration test covers the
     /// full client/server handshake-and-call round trip (AC #2, #4, #5)
@@ -730,6 +811,44 @@ mod tests {
     fn send_data_refuses_an_unregistered_stream() {
         let connection = Connection::new(Role::Client, description_with_one_method_and_one_event());
         assert!(connection.send_data(2, b"hi").is_err());
+    }
+
+    #[test]
+    fn a_refused_first_frame_reads_back_as_a_refusal_naming_the_server_version() {
+        let mut client = Connection::new(Role::Client, description_with_one_method_and_one_event());
+        client.receive(&Connection::refuse_malformed("not a hello".into()));
+        let payload = client
+            .poll()
+            .and_then(Incoming::into_hello)
+            .expect("a hello");
+        let message = parse_server_hello(&payload).expect_err("a refusal");
+        assert!(message.contains("not a hello"), "{message}");
+    }
+
+    #[test]
+    fn an_ended_stream_update_arrives_on_its_own_stream() {
+        let mut client = Connection::new(Role::Client, description_with_one_method_and_one_event());
+        client.open_stream(3);
+        client.receive(&Connection::stream_ended(3, EndReason::Closed));
+        let Some(Incoming::StreamControl { stream: 3, payload }) = client.poll() else {
+            panic!("expected a stream update");
+        };
+        assert_eq!(
+            serde_json::from_slice::<ScreenUpdate>(&payload).expect("a screen update"),
+            ScreenUpdate::Ended {
+                reason: EndReason::Closed
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_reply_to_the_call_asked_about_is_taken() {
+        let mut client = Connection::new(Role::Client, description_with_one_method_and_one_event());
+        let reply = Connection::reply(2, Response::Ok(json!(null)));
+        client.receive(&reply);
+        client.receive(&reply);
+        assert!(client.poll().expect("a reply").into_reply_to(1).is_none());
+        assert!(client.poll().expect("a reply").into_reply_to(2).is_some());
     }
 
     #[test]

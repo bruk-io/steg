@@ -188,6 +188,12 @@ Read, not changed:
 - crates/app/src/model.rs (`Model`, already shaped per-attachment; no field changes needed)
 - crates/app/src/keys.rs (`key_to_bytes`, pure, unchanged throughout)
 - crates/app/CLAUDE.md, crates/ui/CLAUDE.md (testing/level rules, read, not edited)
+- crates/sdk/src/setting.rs
+- crates/kernel/src/setting.rs
+- crates/server/tests/dispatch/setting.rs
+- crates/app/src/end_session_setting.rs (new)
+- crates/app/src/window/attachment_tests/palette/end_session.rs (new)
+- crates/app/scenarios/session-end-setting.toml (new)
 
 ## Order of work
 
@@ -952,9 +958,24 @@ Proof, in `attachment_tests/palette/stopped.rs` unless it says otherwise:
 
 Stills of `server-stopped.toml` and `server-stopped-dark.toml`, compared with the card. `just check`, then the owner's app is rebuilt. They are told to try `steg server stop --force` with the window open, which ends everything running in that server.
 
+### Step 48: Ending a session can be set not to ask
+- delivers: R63, R64, R65
+
+Needs nothing that is not on `main`. One task: the setting alone shows nothing to try in the window.
+
+**The setting.** `settings()` in `crates/sdk/src/setting.rs` gains `confirm-end-session`, `ValueKind::Boolean`, default `true`. The kernel, dispatch and CLI work from the registry. The tests that count the registry follow.
+
+**The app.** New `crates/app/src/end_session_setting.rs`, shaped like `theme_setting.rs`, where anything but `false` asks. `startup.rs` reads it after the theme's, or from the one `setting.list` if `type-as-in-any-mac-terminal`'s step 1 is on `main`. A refusal asks. `window.rs` follows `setting.changed`.
+
+**Ending.** `ask_to_end_session` sends the forced `session.close` through `send_close`, with no question and no reading, when the setting is off. A held key or a repeat of it sends no second close. If `put-the-bar-on-the-side`'s step 5 is on `main`, the side bar's x goes the same way; if not, that step does it.
+
+**The palette.** `actions.rs` gains "Settings: Confirm ending a session…" after "Settings: Theme…", with no key. `palette.rs` shows "on" or "off" on the row and offers "On" and "Off" in a step. The step for a setting with a fixed list of choices is `type-as-in-any-mac-terminal`'s (its step 2): use it if it is on `main`, else make it here so that nothing in it names this setting. With a server that does not answer for the setting, the row is left out. The row counts in the scenarios that list the actions go up by one.
+
+Proof: R64's and R65's window tests in `attachment_tests/palette/end_session.rs`; the palette's row, choices and refusal in `palette.rs`; R63's in the kernel and `dispatch/setting.rs`. `session-end-setting.toml` shows the row and the step, turns it off and ends a session running `sleep`, with a `session.list` readback and stills. `just check`, then the owner's app is rebuilt. Their server has to be restarted once to have the setting, which ends what runs in it.
+
 ## Which of the remaining steps depend on which
 
-They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42, 47 needs 45 and 46. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41, 42, 44, 45 and 46 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
+They are built one at a time in the order written. Real dependencies only: Step 12 needs 10; 14 needs 12; 15 needs 10; 16 needs 11 and 15. 21 needs 20. 23 needs 22. 25 needs 24, 26 needs 25, 27 needs 26. 28 needs 27, 29 needs 28, 31 needs 29 and 30, 32 needs 31, 33 needs 29, 35 needs 34, 36 needs 35, 39 needs 38, 43 needs 42, 47 needs 45 and 46. Steps 11, 17, 18, 19, 20, 22, 24, 30, 34, 37, 38, 40, 41, 42, 44, 45, 46 and 48 need nothing that is not already on `main`. Step 13 is only ever a proof dependency, for the pictures of a click or a drag outside the terminal grid in Steps 12, 14, 16 and 17.
 
 ## Risks
 
@@ -1059,4 +1080,5 @@ They are built one at a time in the order written. Real dependencies only: Step 
 - **R59**: Step 43's tests of the values, of contrast and of a fill painted once, and the stills of `session-wash.toml` and `session-wash-dark.toml`.
 - **R60**: Step 44's unit tests of light or dark, its window tests of the event, the opening and macOS changing, and the stills of `theme-by-server-call.toml`.
 - **R61**: Step 44's tests in `palette.rs` and `attachment_tests/palette/theme.rs`, and the stills of `theme.toml` and `theme-dark.toml`.
+- **R63 to R65**: Step 48's tests in the kernel, `dispatch/setting.rs`, `palette.rs` and `attachment_tests/palette/end_session.rs`, and the stills of `session-end-setting.toml`.
 - **R62**: Step 47's tests in `attachment_tests/palette/stopped.rs` and `startup.rs`, and the stills of `server-stopped.toml` and `server-stopped-dark.toml`.

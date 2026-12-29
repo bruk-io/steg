@@ -14,6 +14,8 @@ use serde_json::Value;
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::{run_bounded, scoped_socket_path};
 
 /// Longer than any step here should need, short enough to fail by name.
@@ -69,7 +71,7 @@ fn steg(args: &[&str], socket: &Path) -> Command {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -221,7 +223,7 @@ fn send_refuses_a_terminal_instead_of_waiting_for_it() {
     let mut child = command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", &socket)
+        .steg_server(&socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::scoped_socket_path;
 
 fn steg_binary() -> PathBuf {
@@ -94,7 +96,7 @@ fn spawn_steg_server_start_on_demand(socket_path: &std::path::Path) -> Child {
         .args(["server", "start", "--on-demand"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket_path)
+        .steg_server(socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -110,7 +112,7 @@ fn run_steg(args: &[&str], socket: &std::path::Path) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("STEG_SERVER", socket)
+        .steg_server(socket)
         .output()
         .expect("the real steg binary should run to completion")
 }

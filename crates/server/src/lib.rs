@@ -26,6 +26,7 @@ mod env;
 mod error;
 mod fit;
 mod front;
+mod id_mark;
 mod idle;
 mod listen;
 mod login_env;
@@ -40,6 +41,7 @@ mod pty;
 mod random;
 mod runtime;
 mod signal;
+mod state_dir;
 #[cfg(test)]
 mod test_support;
 mod zsh;

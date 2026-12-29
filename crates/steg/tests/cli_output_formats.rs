@@ -24,6 +24,8 @@ use std::time::Duration;
 
 #[path = "support/mod.rs"]
 mod support;
+
+use support::StegServer;
 use support::{ScopedTempDir, run_bounded, wait_for_socket};
 
 fn steg_binary() -> PathBuf {
@@ -87,7 +89,7 @@ fn run_steg(args: &[&str], socket: &std::path::Path) -> Output {
                     .args(&args)
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin")
-                    .env("STEG_SERVER", &socket)
+                    .steg_server(&socket)
                     .output()
                     .expect("the real steg binary should run to completion")
             }
@@ -869,7 +871,7 @@ fn run_steg_via_pty(args: &[&str], socket: &std::path::Path, dir: &ScopedTempDir
                     .args(&script_args)
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin")
-                    .env("STEG_SERVER", &socket)
+                    .steg_server(&socket)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

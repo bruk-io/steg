@@ -72,4 +72,4 @@ pub use local_socket::{
 };
 
 mod paths;
-pub use paths::socket_path;
+pub use paths::{socket_file_stem, socket_path, state_dir};

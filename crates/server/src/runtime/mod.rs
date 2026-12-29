@@ -21,6 +21,7 @@ use steg_sdk::{ClientId, Description, PaneId, Request, Response};
 
 use crate::connection::ConnectionEvent;
 use crate::dispatch::{self, Context, Filter};
+use crate::id_mark::IdMark;
 use crate::outbound::Outbound;
 use crate::pane::{PaneEvent, PaneHandle};
 use crate::pty::ProgramLauncher;
@@ -171,6 +172,9 @@ pub struct Runtime {
     // fans out a screen update - threaded to every `pane::start` call
     // below, the same injected-not-read shape `force_grace` already uses.
     attach_tick: Duration,
+    // `None` for a server that keeps nothing on disk. Its own lock, so that
+    // nothing about the mark is done under the state lock.
+    id_mark: Option<Mutex<IdMark>>,
 }
 
 /// The production default for [`Runtime::new`]'s own `force_grace`
@@ -288,6 +292,31 @@ impl Runtime {
             drain: Some(drain),
             force_grace,
             attach_tick,
+            id_mark: None,
+        }
+    }
+
+    /// Has identifiers minted from `first` on, and `mark`, if the server
+    /// could make one, kept ahead of them. Called before any is minted.
+    pub(crate) fn start_ids_at(&mut self, first: u64, mark: Option<IdMark>) {
+        self.lock().tree.set_first_id(first);
+        self.id_mark = mark.map(Mutex::new);
+    }
+
+    /// Waits, for a bounded time, for a write of the mark still under way,
+    /// and writes no more.
+    pub(crate) fn finish_id_mark(&mut self) {
+        self.id_mark = None;
+    }
+
+    /// Run after everything that can mint an identifier: a request and a
+    /// new client.
+    fn keep_id_mark_ahead(&self) {
+        if let Some(mark) = &self.id_mark {
+            let next = self.lock().tree.next_id();
+            mark.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keep_ahead(next);
         }
     }
 
@@ -324,6 +353,7 @@ impl Runtime {
         };
 
         let response = self.answer(description, context, &resolved);
+        self.keep_id_mark_ahead();
         // decision-1: a method's `errors` are the codes it can answer with.
         if let Response::Error(error) = &response {
             debug_assert!(

@@ -70,7 +70,8 @@ pub use wire::{
 mod local_socket;
 #[cfg(feature = "local-socket")]
 pub use local_socket::{
-    ConnectError, ConnectOptions, connect, connect_handshaken, run_fake_server_for_tests,
+    ConnectError, ConnectOptions, WaitError, connect, connect_handshaken,
+    run_fake_server_for_tests, wait_for,
 };
 
 mod paths;

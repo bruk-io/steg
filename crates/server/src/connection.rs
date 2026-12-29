@@ -16,9 +16,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use steg_sdk::{
-    BUILD, ClientId, Connection, Description, EndReason, Frame, Handshake, Incoming,
-    PROTOCOL_VERSION, PaneId, Refusal, Request, Response, ScreenUpdate, WireRole as Role,
-    check_hello, description, encode_frame, validate,
+    BUILD, ClientId, Connection, Description, EndReason, Handshake, Incoming, PROTOCOL_VERSION,
+    PaneId, Request, Response, WireRole as Role, check_hello, description, validate,
 };
 
 use crate::dispatch::{
@@ -269,25 +268,6 @@ fn first_frame(
         Some(Incoming::Hello(payload)) => FirstFrame::Hello(payload),
         Some(other) => FirstFrame::NotAHello(describe_non_hello(&other)),
     }
-}
-
-/// Builds the bytes of a malformed-hello refusal for a first frame that
-/// never reached the sdk's own `check_hello` at all (there was no hello
-/// payload to hand it) - the same shape `Connection::accept_or_refuse`
-/// would have written had `check_hello` decided this itself
-/// (`Refusal::Malformed`, naming the server's version; R39's "both
-/// versions named" has no client version to name here, which is
-/// `Refusal::Malformed`'s own documented case, not something this adds).
-/// Built from the sdk's own public `Refusal`/`Frame`/`encode_frame` -
-/// nothing added to the sdk for this.
-fn malformed_hello_reply(reason: String) -> Vec<u8> {
-    let refusal = Refusal::Malformed {
-        reason,
-        server: PROTOCOL_VERSION,
-    };
-    let payload =
-        serde_json::to_vec(&refusal.to_wire()).expect("Refused always serialises to JSON");
-    encode_frame(&Frame::hello(payload)).expect("a refusal fits under the frame cap")
 }
 
 /// Joins the writer thread and disconnects the minted client on every
@@ -650,12 +630,7 @@ fn finish_attach(
             .borrow_mut()
             .insert(pane, (attachment_id, stream));
     } else {
-        let payload = serde_json::to_vec(&ScreenUpdate::Ended {
-            reason: EndReason::Closed,
-        })
-        .expect("ScreenUpdate always serialises to JSON");
-        let bytes = encode_frame(&Frame::control(stream, payload))
-            .expect("an Ended update fits under the frame cap");
+        let bytes = Connection::stream_ended(stream, EndReason::Closed);
         let _ = outbound.end_stream(stream, bytes);
         connection.close_stream(stream);
     }
@@ -1089,7 +1064,7 @@ pub fn handle(
         }
         FirstFrame::NotAHello(reason) => {
             use std::io::Write;
-            let reply = malformed_hello_reply(reason);
+            let reply = Connection::refuse_malformed(reason);
             let _ = stream.write_all(&reply);
         }
     }
@@ -1131,13 +1106,13 @@ mod tests {
 
     use super::{
         Arc, Connection, ConnectionCleanup, ConnectionState, HashMap, Outbound, RefCell, Role,
-        Runtime, UnixStream, encode_frame, finish_attach, handle_request,
+        Runtime, UnixStream, finish_attach, handle_request,
     };
     use crate::dispatch::Context;
     use crate::outbound::spawn_writer;
     use crate::pty::RealLauncher;
     use crate::runtime::{Attaching, LoginShell, Waiting};
-    use steg_sdk::{ClientKind, ErrorCode, Frame, Incoming, Request, Response};
+    use steg_sdk::{ClientKind, ErrorCode, Frame, Incoming, Request, Response, encode_frame};
 
     const TEST_GRACE: Duration = Duration::from_millis(30);
     const TEST_TICK: Duration = Duration::from_millis(1);

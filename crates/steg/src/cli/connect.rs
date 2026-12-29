@@ -16,8 +16,8 @@ use std::time::Duration;
 use clap::ArgMatches;
 use steg_sdk::{
     ApiError, ClientKind, ConnectError, ConnectOptions, Connection, Description, ErrorCode,
-    Follows, Incoming, Method, Response, WireRole, connect_handshaken, description,
-    parse_server_hello,
+    Follows, Method, Response, WaitError, WireRole, connect_handshaken, description,
+    parse_server_hello, wait_for,
 };
 
 use super::console::{Printed, note, print};
@@ -260,45 +260,21 @@ pub fn keep_server_up() -> Result<(), ConnectError> {
     }
 }
 
-/// Reads from `stream` and polls `connection` until the reply matching
-/// `id` arrives - the same shape `crates/server/tests/attach.rs`'s own
-/// `call_and_read_reply` and `crates/app/src/startup.rs`'s own
-/// `block_until` already use: glue code reading bytes and driving
-/// `Connection::poll`, not protocol logic of its own (doc-16 R101 is
-/// about not holding a second copy of the handshake/encoding/decoding
-/// logic itself, which this does not).
+/// Reads from `stream` until the reply to the call `id` arrives.
 pub(super) fn block_until_reply(
     stream: &mut UnixStream,
     connection: &mut Connection,
     id: u64,
 ) -> Result<Response, ConnectError> {
-    loop {
-        if let Some(incoming) = connection.poll() {
-            match incoming {
-                Incoming::Reply {
-                    id: reply_id,
-                    response,
-                } if reply_id == id => return Ok(response),
-                Incoming::Malformed(message) => {
-                    return Err(ConnectError::Io(std::io::Error::other(message)));
-                }
-                Incoming::Reply { .. }
-                | Incoming::Hello(_)
-                | Incoming::Request { .. }
-                | Incoming::Event { .. }
-                | Incoming::UnknownEvent { .. }
-                | Incoming::StreamControl { .. }
-                | Incoming::Data { .. }
-                | Incoming::UnknownStream { .. } => continue,
-            }
-        }
-        let mut buf = [0_u8; 65536];
-        let n = stream.read(&mut buf).map_err(ConnectError::Io)?;
-        if n == 0 {
-            return Err(ConnectError::Io(std::io::Error::other(
-                "the server closed the connection before answering",
-            )));
-        }
-        connection.receive(&buf[..n]);
-    }
+    let other = |message: String| ConnectError::Io(std::io::Error::other(message));
+    wait_for(
+        |buf| stream.read(buf),
+        connection,
+        |incoming| incoming.into_reply_to(id),
+    )
+    .map_err(|err| match err {
+        WaitError::Io(err) => ConnectError::Io(err),
+        WaitError::Malformed(message) => other(message),
+        WaitError::Closed => other("the server closed the connection before answering".into()),
+    })
 }

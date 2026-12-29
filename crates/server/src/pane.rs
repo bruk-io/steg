@@ -60,8 +60,8 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
 use steg_sdk::{
-    EndReason, FindPosition, Found, Frame, MAX_PAYLOAD, Page, PaneId, RowId, Screen, ScreenUpdate,
-    Size, encode_frame,
+    Connection, EndReason, FindPosition, Found, MAX_PAYLOAD, Page, PaneId, RowId, Screen,
+    ScreenUpdate, Size,
 };
 
 use crate::error::Error;
@@ -423,7 +423,7 @@ fn frames_of(stream: u32, payloads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     payloads
         .into_iter()
         .map(|payload| {
-            encode_frame(&Frame::control(stream, payload))
+            Connection::stream_control(stream, payload)
                 .expect("fit::payloads keeps every payload within MAX_PAYLOAD")
         })
         .collect()
@@ -1633,10 +1633,7 @@ fn worker_loop(
                             let frames = update_frames(attachment.stream, &full, knows_size);
                             let _ = outbound.enqueue_data_parts(attachment.stream, frames);
                         }
-                        let payload = serde_json::to_vec(&ScreenUpdate::Ended { reason })
-                            .expect("ScreenUpdate always serialises to JSON");
-                        let bytes = encode_frame(&Frame::control(attachment.stream, payload))
-                            .expect("an Ended update fits under the frame cap");
+                        let bytes = Connection::stream_ended(attachment.stream, reason);
                         let _ = outbound.end_stream(attachment.stream, bytes);
                     }
                 } else if let Some(attachment) = attachments.iter_mut().find(|a| a.id == id) {
@@ -1875,14 +1872,11 @@ fn flush_ended(
 ) {
     run_tick(terminal, tracked_seq, attachments);
 
-    let payload = serde_json::to_vec(&ScreenUpdate::Ended { reason })
-        .expect("ScreenUpdate always serialises to JSON");
     attachments.retain(|attachment| {
         let Some(outbound) = attachment.outbound.clone() else {
             return true; // not yet armed - leave it for `Arm` to find
         };
-        let bytes = encode_frame(&Frame::control(attachment.stream, payload.clone()))
-            .expect("an Ended update fits under the frame cap");
+        let bytes = Connection::stream_ended(attachment.stream, reason);
         let _ = outbound.end_stream(attachment.stream, bytes);
         false // delivered - nothing more to do for this one
     });

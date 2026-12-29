@@ -287,9 +287,9 @@ The server decides what is running, as now (doc-15 R127): an idle prompt or an e
 
 Checked by: tests that a refusal opens it, that each way of keeping sends nothing, and that "Close anyway" closes that pane or tab and no other; a test of the words for a marked shell, an unmarked shell, a command pane, a tab with a marked and an unmarked one beside an idle shell, and one where all has ended since; a test that confirming after "Nothing is running in it now" sends no force, and that a refusal then asks again, names what started and ends nothing until that is confirmed; the same words from a server that does not say; a test of Cmd-W, then Cmd-P, then the refusal, then Down and Return, which goes to the listed pane and sends no forced close; a test of "Pane: Close" run with Return held through the refusal, which leaves the question open; a capture-scenario closing a tab that runs `sleep`, kept and then closed; a still.
 
-### R38: A whole session can be ended from the window, and it always asks
+### R38: A whole session can be ended from the window, and it asks first
 
-"Session: End" joins R36's list. It asks as R37 does, even when nothing is running: "Keep the session" selected, "End it" with how many tabs it closes. R37's rule for a key already down holds here too. Ended, the window shows R33.
+"Session: End" joins R36's list. Unless a person has turned the question off (R63), it asks as R37 does, even when nothing is running: "Keep the session" selected, "End it" with how many tabs it closes. R37's rule for a key already down holds here too. Ended, the window shows R33.
 
 The footer counts as R37 does: "2 programs are still running", or "Nothing is running in it", idle prompts included. Until the panes have been read it says "Programs may be running in it". From an older server it says "At least 2 programs are still running" or "Programs may be running in it" when any pane is unknown.
 
@@ -512,6 +512,29 @@ Decided by Bruk, 2026-12-24. Until now the window says "disconnected: the server
 
 Checked by: tests against a real server that is stopped under the window: the words, the button, a "+" that does nothing, a new session after a click and after Cmd-N, no server started without either, nothing typed before that reaching the new pane, and what is typed after it reaching it in order; a test of a start that fails, then one that works; stills in light and in dark.
 
+### R63: The server has a setting `confirm-end-session`, which is on unless a person says otherwise
+
+Decided by Bruk, 2026-12-29: ending a session asks by default, and a setting turns that off. It takes `true` or `false` and is `true` by default. `steg setting list`, `show`, `set` and `unset` read and change it, as they do any setting; any other value is refused and changes nothing. A change lasts for the run of the server (decision-9, clause 4). The config file can set it, as `confirm_end_session`, once `keep-settings-in-a-python-config` is built (its R2). The name is the drafter's choice.
+
+Checked by: tests of the kernel's store and of each of the four methods; the commands against a running server.
+
+### R64: With `confirm-end-session` off, ending a session from the window ends it at once
+
+This covers "Session: End" (R38) and any other control of the window that ends a whole session, such as the side bar's x (`put-the-bar-on-the-side.R11`). No question opens. The window sends `session.close` with force, running programs or not, and ends that session and no other. What shows next is as after "End it" (R33).
+
+- **One press ends one session.** A key held down, or a repeat of it, ends no second one.
+- **Every window follows the setting at once**, whichever client changed it. A question already open stays, and is answered as drawn.
+- **When in doubt, it asks:** before the setting has been read, with a server that does not have it, and with a value the window does not know.
+- **Nothing else changes.** Closing a pane or a tab asks as R37 has it, the close of a session's last tab included. `steg session close` never asks and still needs `--force` for a running program.
+
+Checked by: window tests with the setting off of "Session: End" with a program running (one forced `session.close`, no question, no reading), of Return held from the list, of a change from outside in both directions and of a server without the setting; a test that closing a running pane and tab still asks.
+
+### R65: The palette turns the question off and on
+
+The list of actions has "Settings: Confirm ending a session…", with "on" or "off" at the far end of its row, and Cmd-comma lists it with the other settings (R61). It has no key. Return on it opens a follow-up step, as "Settings: Theme…" does, with "On" and "Off" and "current" on the one in force; choosing one sets it and closes the palette. With a server that does not have the setting, the row is not listed. The design draws no such row and is silent: this takes the form of its theme row and step, and the words are the drafter's choice.
+
+Checked by: tests of the row and its value, the two choices, the value sent, a refusal and a server without the setting; a still of the row and one of the step.
+
 ## Design
 
 ### Sessions in the window (R29 to R33)
@@ -611,6 +634,10 @@ Two slices, each usable alone: choose a colour, from the command line and the wi
 - **The ground:** drawn once, behind everything. The translucent fills are for drawing only: whatever computes with a pane's background, such as inverse text or the letter under the cursor, keeps the opaque value.
 
 Decided by an Opus agent for the owner: extending this intent; `--colour` now, where doc-2 had it later, since the window needs the same call; one event for label and colour, so a session renamed from the command line shows at once too; the palette waiting for the server's answer, where the mock closes at once, so that a refusal is seen; the words for a refusal; and the wash at the mock's own strength. The mock has it on by default, though the design still calls it "being explored".
+
+### Ending a session without the question (R63 to R65)
+
+`crates/sdk/src/setting.rs` gains a registry entry, `confirm-end-session`, of `ValueKind::Boolean` with `true` the default; the kernel's store, the server's dispatch and the CLI work from the registry, so no method or wire shape is new. The app reads it at start and follows `setting.changed`, as it does `appearance` (R60). `ask_to_end_session` (`crates/app/src/window.rs`) sends the forced close instead of opening the question when the setting is off. The palette's row and step are those of any setting with a fixed list of choices.
 
 ### The theme (R60, R61)
 
@@ -904,6 +931,11 @@ The headless capture tool draws no macOS window: no lights, no moving, no double
 
 - **What macOS draws itself**, such as the window's three lights, keeps the system's look while the window is pinned to the other one. The capture tool cannot show it, so look at it by hand.
 - **It is forgotten when the server stops**, until the config file exists (M2).
+
+### C-confirm-off: The design says ending a session always asks
+- owner: Bruk
+
+Three places in the Design artifact of decision-10 say so: the "Session row" card (`project/Molecules.dc.html`, "Ending a session always asks first, whether or not anything is running in it"), card "Closing something that is still running" (`project/States.dc.html`, "a session") and the layout rules (`project/Tokens.dc.html`). They were read on 2026-12-29 from a saved copy of the version before the proposed drawings (`1798168242-fe7a`), not from the artifact itself. Bruk's decision of 2026-12-29 (R63) lets a person turn that off. The default agrees with the design. Proposed: change the design to say "unless turned off", and draw the settings row (R65). With it off, one press ends every program in the session, with no way back.
 
 ### C-carried: Q1 and Q7 are carried unchanged
 - owner: Bruk

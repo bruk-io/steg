@@ -75,11 +75,11 @@ That is: show a session and a tab, make a session and a tab, rename them (R20), 
 
 Checked by: the window tests of the top bar's clicks and keys, repeated with the side bar.
 
-### R11: Each session row has an x, shown under the pointer or with keyboard focus, that asks before ending that session
+### R11: Each session row has an x, shown under the pointer or with keyboard focus, that ends that session, asking first
 
-The question is the one "Session: End" asks (`a-window-to-work-in.R38`): it always asks, even when nothing runs, "Keep the session" is selected, and a key already held down does not answer it. It names the row's session, open or not, counts that session's tabs and programs, and "End it" ends that session and no other. Ending a session that is not open leaves the open one showing. If the session ends by itself while the question is up, the question goes and nothing else ends.
+While `confirm-end-session` is on, as it is by default (`a-window-to-work-in.R63`), the x asks before anything ends. The question is the one "Session: End" asks (`a-window-to-work-in.R38`): it asks even when nothing runs, "Keep the session" is selected, and a key already held down does not answer it. It names the row's session, open or not, counts that session's tabs and programs, and "End it" ends that session and no other. Ending a session that is not open leaves the open one showing. If the session ends by itself while the question is up, the question goes and nothing else ends. With the setting off, one press of the x ends the row's session at once, as `a-window-to-work-in.R64` has it.
 
-Checked by: window tests that press the x of the open session and of another, keep and then end each, and check which sessions and programs are left; one in which the session ends first.
+Checked by: window tests that press the x of the open session and of another, keep and then end each, and check which sessions and programs are left; one in which the session ends first; one with the setting off that presses the x of a session that is not open and finds that one alone ended, with no question.
 
 ### R12: A list too long for the side bar scrolls, and the current tab is brought into view
 
@@ -201,7 +201,7 @@ Yes, as for the other settings (decision-9, clause 4), as the intent recommends.
 ### C1: The x on a session row can end programs
 - owner: Bruk Habtu
 
-Ending a session ends every program in it, and the x puts that one click and one answer away, beside the +, on rows for sessions that are not in view. The design draws it and says ending always asks. The safest behaviour is required meanwhile (R11): it always asks, names the session, has "Keep the session" selected, ignores a held key, and ends only that session. For the owner: whether that is enough, or the x should be left off closed sessions.
+Ending a session ends every program in it, and the x puts that one click and one answer away, beside the +, on rows for sessions that are not in view. The design draws it and says ending always asks. Decided by Bruk, 2026-12-29: ending a session asks by default, and a setting turns that off (`a-window-to-work-in.R63`). With the question on, R11 has it name the session, has "Keep the session" selected, ignores a held key, and ends only that session. With it off, one click beside the + ends a session that may be out of view. R11 keeps the x on closed sessions; the decision did not speak to leaving it off them. The design's "always asks" is to be changed (`a-window-to-work-in`, C-confirm-off).
 
 ### C2: The default is not the design's
 - owner: Bruk Habtu

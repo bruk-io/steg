@@ -2256,12 +2256,12 @@ fn note_rerun(attachment: &mut Attachment, event: &steg_sdk::TreeEvent) {
         steg_sdk::TreeEvent::SessionCreated { .. }
         | steg_sdk::TreeEvent::SessionClosed { .. }
         | steg_sdk::TreeEvent::SessionChanged { .. }
-        | steg_sdk::TreeEvent::SessionFocused { .. }
         | steg_sdk::TreeEvent::TabCreated { .. }
         | steg_sdk::TreeEvent::TabClosed { .. }
         | steg_sdk::TreeEvent::TabFocused { .. }
         | steg_sdk::TreeEvent::TabLayoutChanged { .. }
         | steg_sdk::TreeEvent::PaneCreated { .. }
+        | steg_sdk::TreeEvent::PaneChanged { .. }
         | steg_sdk::TreeEvent::PaneFocused { .. }
         | steg_sdk::TreeEvent::PaneCwdChanged { .. }
         | steg_sdk::TreeEvent::PaneTitleChanged { .. }
@@ -2690,8 +2690,8 @@ fn qualifies_for_reconciliation(attachment: &Attachment, event: &steg_sdk::TreeE
         // ring reports, and only the server ranks them.
         steg_sdk::TreeEvent::PaneExited { pane, .. }
         | steg_sdk::TreeEvent::PaneStatusChanged { pane, .. } => may_follow_pane(attachment, *pane),
-        steg_sdk::TreeEvent::SessionFocused { .. }
-        | steg_sdk::TreeEvent::TabLayoutChanged { .. }
+        steg_sdk::TreeEvent::TabLayoutChanged { .. }
+        | steg_sdk::TreeEvent::PaneChanged { .. }
         | steg_sdk::TreeEvent::PaneCwdChanged { .. }
         | steg_sdk::TreeEvent::PaneTitleChanged { .. }
         | steg_sdk::TreeEvent::PaneBell { .. }

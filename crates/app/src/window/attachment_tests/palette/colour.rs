@@ -217,6 +217,7 @@ fn a_changed_session_is_drawn_as_it_now_is(cx: &mut TestAppContext) {
             id: changed.id,
             label: changed.label.clone(),
             colour: changed.colour,
+            position: Some(changed.position),
         });
     }
     let sessions = serde_json::to_value(&now).expect("sessions serialise");
@@ -239,6 +240,7 @@ fn another_clients_change_is_seen_at_the_step(cx: &mut TestAppContext) {
         id: session(1),
         label: None,
         colour: Colour::Blue,
+        position: Some(1),
     };
     let is_drawn = shown.with(|window, _, _| window.phase.handle_tree_event(&event));
     assert!(is_drawn);

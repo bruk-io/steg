@@ -151,18 +151,13 @@ pub struct WaitResult {
 /// One tab, as `tab.list`/`tab.show` return it (TASK-1.89), with the same
 /// fields `description::methods::tab_fields` declares - the shape
 /// TASK-1.46's own nested-tree snapshot embeds as-is.
-///
-/// `title` is always `None`, same reasoning as [`PaneRecord::title`]: no
-/// part of the kernel's tree holds one yet, and this record never polls
-/// for one to appear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabRecord {
     /// The tab's full identifier.
     pub id: TabId,
     /// Its label, if it has one.
     pub label: Option<String>,
-    /// Its title, if it has one. Always `None` until a later task wires
-    /// one through.
+    /// Its current pane's title, if that has one.
     pub title: Option<String>,
     /// Its one-based position among its session's tabs (doc-15 R10).
     pub position: usize,

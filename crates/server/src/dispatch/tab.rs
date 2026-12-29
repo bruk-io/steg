@@ -56,7 +56,9 @@ pub(super) fn record_for(
     TabRecord {
         id,
         label: tab.label().map(str::to_string),
-        title: None,
+        title: tab
+            .pane(tab.current())
+            .and_then(|current| super::pane::title_of(tree, current)),
         position,
         current_pane: tab.current(),
         layout: tree

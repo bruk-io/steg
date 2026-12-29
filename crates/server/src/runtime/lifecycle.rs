@@ -164,8 +164,14 @@ impl Runtime {
     /// `Runtime` can no longer track - stopping is meant to be the last
     /// thing done with one.
     pub fn stop(&mut self) {
-        let panes = {
+        // Taken, so that nothing is written after this once: by the second
+        // call every program has ended, and the layout would be empty.
+        let layout_file = self.layout_file.take();
+        let (panes, layout) = {
             let mut state = self.lock();
+            // Read before any program is ended, since a pane whose shell ends
+            // is closed.
+            let layout = layout_file.map(|file| (file, state.tree.arrangement()));
             // Drops this `Runtime`'s own clone of the idle checker's
             // notifier (TASK-1.86), if any - one of the senders
             // `listen::run`'s own join bound (section 6 of this task's
@@ -175,8 +181,13 @@ impl Runtime {
             // its channel disconnecting, which needs every sender into
             // it gone, this one included.
             state.notify_session_count_changed = None;
-            std::mem::take(&mut state.panes)
+            (std::mem::take(&mut state.panes), layout)
         };
+        // Outside the lock. A write that fails leaves the old file, and the
+        // stop goes on.
+        if let Some((file, arrangement)) = layout {
+            let _ = file.save(&arrangement);
+        }
         force_end(panes.into_iter().collect(), self.force_grace);
 
         // Dropping every clone of `events` (this one, the last) is what

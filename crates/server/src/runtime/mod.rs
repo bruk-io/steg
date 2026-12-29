@@ -25,6 +25,7 @@ use crate::id_mark::IdMark;
 use crate::outbound::Outbound;
 use crate::pane::{PaneEvent, PaneHandle};
 use crate::pty::ProgramLauncher;
+use crate::saved::LayoutFile;
 
 mod arrangement;
 mod attach;
@@ -175,6 +176,9 @@ pub struct Runtime {
     // `None` for a server that keeps nothing on disk. Its own lock, so that
     // nothing about the mark is done under the state lock.
     id_mark: Option<Mutex<IdMark>>,
+    // Where the layout is written at a stop. `None` for a server that keeps
+    // nothing on disk, and once it has been written.
+    layout_file: Option<LayoutFile>,
 }
 
 /// The production default for [`Runtime::new`]'s own `force_grace`
@@ -293,6 +297,7 @@ impl Runtime {
             force_grace,
             attach_tick,
             id_mark: None,
+            layout_file: None,
         }
     }
 
@@ -307,6 +312,11 @@ impl Runtime {
     /// and writes no more.
     pub(crate) fn finish_id_mark(&mut self) {
         self.id_mark = None;
+    }
+
+    /// Has the layout written to `file` when this `Runtime` stops.
+    pub(crate) fn save_layout_to(&mut self, file: LayoutFile) {
+        self.layout_file = Some(file);
     }
 
     /// Run after everything that can mint an identifier: a request and a

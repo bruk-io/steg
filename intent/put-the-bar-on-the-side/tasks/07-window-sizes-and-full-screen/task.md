@@ -9,7 +9,7 @@ size: 5
 
 ## What to build
 
-**Do not build this until Bruk says so** (spec C3, `intent/put-the-bar-on-the-side/spec.md`). Merging this task accepts its wording; it is not permission to build.
+On 2026-12-29 Bruk decided to go ahead with the side bar, in its place in the build order (spec C3, `intent/put-the-bar-on-the-side/spec.md`).
 
 Read first: `intent/put-the-bar-on-the-side/spec.md` (the requirements this delivers) and step 7 of `intent/put-the-bar-on-the-side/plan.md`.
 

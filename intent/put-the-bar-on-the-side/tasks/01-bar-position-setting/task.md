@@ -8,15 +8,15 @@ size: 2
 
 ## What to build
 
-**Do not build this until Bruk says so** (spec C3, `intent/put-the-bar-on-the-side/spec.md`). Merging this task accepts its wording; it is not permission to build.
+On 2026-12-29 Bruk decided to go ahead with the side bar, in its place in the build order (spec C3, `intent/put-the-bar-on-the-side/spec.md`).
 
 Read first: `intent/put-the-bar-on-the-side/spec.md` (the requirements this delivers) and step 1 of `intent/put-the-bar-on-the-side/plan.md`.
 
 Add the server setting `bar-position` (R1). The window does not move yet.
 
-- `crates/sdk/src/setting.rs`, `settings()`: add `bar-position`, `ValueKind::Choice` of `top` and `side`, default `top`. The default departs from the design's `side` (spec C2); keep `top`. Update the doc comments there.
+- `crates/sdk/src/setting.rs`, `settings()`: append `bar-position` to the end of the list, `ValueKind::Choice` of `top` and `side`, default `top`. The default departs from the design's `side` (spec C2); keep `top`. Update the doc comments there.
 - The kernel store (`crates/kernel/src/setting.rs`), the dispatch (`crates/server/src/dispatch/setting.rs`) and the CLI's `setting` commands work from the registry, so add no method, verb or wire shape.
-- Update the tests in `crates/server/tests/dispatch/setting.rs` that count one setting, and cover the four methods for the new one.
+- In `crates/server/tests/dispatch/setting.rs`, raise whatever count of settings the `setting.list` test has on `main` by one (it is 2 as this is written, and pull request #540 makes it 3), assert the new record last, and cover the four methods for the new one.
 - Add kernel tests in `crates/kernel/src/setting.rs` for set, unset and a refused value.
 - `crates/steg/tests/cli_settings.rs`: run `setting list`, `show`, `set`, `unset` against a real server. The file does not exist today; if another plan has made it by now, add to it.
 

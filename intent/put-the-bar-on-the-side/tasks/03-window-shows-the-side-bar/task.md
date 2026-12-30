@@ -9,7 +9,7 @@ size: 5
 
 ## What to build
 
-**Do not build this until Bruk says so** (spec C3, `intent/put-the-bar-on-the-side/spec.md`). Merging this task accepts its wording; it is not permission to build.
+On 2026-12-29 Bruk decided to go ahead with the side bar, in its place in the build order (spec C3, `intent/put-the-bar-on-the-side/spec.md`).
 
 Read first: `intent/put-the-bar-on-the-side/spec.md` (the requirements this delivers) and step 3 of `intent/put-the-bar-on-the-side/plan.md`.
 
@@ -21,7 +21,7 @@ Before you start: `tab.changed` (`rename-tabs-and-sessions-in-the-window.R12` an
 
 This is a 5 because the pane area is assumed to start below a top bar in layout, pointer hit tests, scroll routing and size declaration, and a missed caller gives clicks that land a row or a column off. It is not split: following the setting without the layout and the bar shows nothing a person can try.
 
-**The setting in the app.** New `crates/app/src/bar_setting.rs`, shaped like `theme_setting.rs`: `BarPosition` (`Top`, `Side`), `from_wire`, `to_wire`, `told_by`. `startup.rs` reads it with a second `setting.show` after the theme's (if `main` has since moved to one `setting.list` read, use that); a refusal is `None`, which draws the top bar. Test fixtures that answer `setting.show` answer both. `window.rs` keeps `Option<BarPosition>`, follows `setting.changed` in `apply_client_event`, and keeps the last value while disconnected. The app also remembers the last position it was told, in a global made in `application.rs`, so a window opened later in the same run starts with the bar there while it connects (R2).
+**The setting in the app.** New `crates/app/src/bar_setting.rs`, shaped like `theme_setting.rs`: `BarPosition` (`Top`, `Side`), `from_wire`, `to_wire`, `told_by`. `startup.rs` reads it the way `main` reads settings when this is built. As this is written that is one `setting.show` for each of `appearance` and `cursor-animation`, so add one for `bar-position`; pull request #540 replaces them with one `setting.list`, and if it has merged, take `bar-position` from that reply by name. Either way, a name missing from `setting.list`, or a refused `setting.show`, is `None` (an older server), not the default `top`: do not give it the `unwrap_or_default` the other settings have. `None` draws the top bar, and step 6 offers no move for it. Test fixtures answer every setting read `startup.rs` makes. `window.rs` keeps `Option<BarPosition>`, follows `setting.changed` in `apply_client_event`, and keeps the last value while disconnected. The app also remembers the last position it was told, in a global made in `application.rs`, so a window opened later in the same run starts with the bar there while it connects (R2).
 
 **Layout.** In `tabs.rs`, `pane_area` and `is_over_bar` take the position. Side: the area starts at x = 232 - `PANE_GAP` and y = 0, so `pane_rectangles` puts panes at 232 from the left and 6 from the other edges; over the bar is x < 232. Every caller in `window.rs` passes it, including `on_resize` and the `hear_first` handlers. A change of position does what `on_resize` does (recompute content, `declare_drawn_sizes`), since macOS sends no resize. `empty.rs` starts its area beside the side bar rather than below the top one.
 
@@ -31,7 +31,7 @@ Scenarios are new files under `crates/app/scenarios/` only as needed for stills;
 
 ## Done when
 
-- A `setting.changed` sent from outside moves the bar both ways in a window test; a `startup.rs` test attaches with `side`; a later window still connecting has the side bar (R2).
+- A `setting.changed` sent from outside moves the bar both ways in a window test; `startup.rs` tests attach with `side`, and with a server that does not know `bar-position`, which gives `None`; a later window still connecting has the side bar (R2).
 - Unit tests give the pane area in both positions, and there is no strip along the top with the side bar (R3).
 - Unit tests of the rows for several sessions, and a window test of session and tab events from outside, a tab rename included (R7).
 - Window tests of a click on a closed row, the open row and a tab (R9).

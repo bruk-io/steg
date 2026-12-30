@@ -9,7 +9,7 @@ size: 5
 
 ## What to build
 
-**Do not build this until Bruk says so** (spec C3, `intent/put-the-bar-on-the-side/spec.md`). Merging this task accepts its wording; it is not permission to build.
+On 2026-12-29 Bruk decided to go ahead with the side bar, in its place in the build order (spec C3, `intent/put-the-bar-on-the-side/spec.md`).
 
 Read first: `intent/put-the-bar-on-the-side/spec.md` (the requirements this delivers) and step 5 of `intent/put-the-bar-on-the-side/plan.md`.
 
@@ -21,7 +21,7 @@ This is a 5: it has four moving parts (the x, scrolling, window dragging, parity
 
 Before you start: the keyboard traversal of `use-the-window-without-a-mouse` (R2, R10) has to be on `main`, for the "with keyboard focus" halves of R8 and R11. If it is not, stop and say so. That plan's names, roles and states (its task `09-names-roles-and-states`) come with it; if `described()` in `crates/app/src/controls.rs` is not on `main`, stop and say so too.
 
-**The x (R11).** A row's slot shows it under the pointer or with keyboard focus. `tabs::Click::EndSession(SessionId)` reaches `ask_to_end_session` in `window.rs`, which takes the session as an argument; "Session: End" passes the open one. `closing.rs` and `send_close` already take any session id, and `Target::is_closed_by` already drops the question when the session ends by itself. The question keeps its rules: always asked, names the row's session and counts its tabs and programs, "Keep the session" selected, a held key ignored, only that session ended, and the open one stays showing if another is ended (spec C1 is Bruk's: whether closed rows keep the x).
+**The x (R11).** A row's slot shows it under the pointer or with keyboard focus. `tabs::Click::EndSession(SessionId)` reaches `ask_to_end_session` in `window.rs`, which takes the session as an argument; "Session: End" passes the open one. Today `ask_to_end_session` returns early when `may_act_on_tabs` is false, which is so when the open session has ended and none is open, while the other sessions still have rows. Keep that part of the guard for "Session: End" only, so the x on another row still asks. `closing.rs` and `send_close` already take any session id, and `Target::is_closed_by` already drops the question when the session ends by itself. The question keeps its rules: always asked, names the row's session and counts its tabs and programs, "Keep the session" selected, a held key ignored, only that session ended, and the open one stays showing if another is ended. Every session row, open or closed, has the x, ending always asks, and there is no setting that turns the question off (spec C1, decided by Bruk on 2026-12-29).
 
 **Focus, names and states.** Finish the focus states of tabs and rows if task 04 left them: a tab whose button or close button has focus shows the close button in its slot (R8), and a row shows its x (R11). Every side bar control joins the keyboard order as drawn, top to bottom, each tab followed by its close button and each session row by its own buttons; Return or Space does what a click does. Each also gets a name, role and state: extend `described()` in `crates/app/src/controls.rs` and wire `role`, `aria_label`, `aria_selected` and `on_a11y_action` for the session row (the session's whole name; selected when open), its x ("End session") and + ("New tab"), the side tab and its close button (as the top bar's), the new-session button and the palette button. The move button is task 06's.
 
@@ -33,7 +33,7 @@ Before you start: the keyboard traversal of `use-the-window-without-a-mouse` (R2
 
 ## Done when
 
-- Window tests press the x of the open session and of another, keep then end each, and check the calls sent and what is left; one has `session.closed` arrive first (R11).
+- Window tests press the x of the open session and of another, keep then end each, and check the calls sent and what is left; one has `session.closed` arrive first; one, with the open session ended and none open, presses the x of another row and gets the question (R11).
 - Window tests that keyboard focus reaches every side bar control in order, both ways round; that a focused tab shows the close button in its slot; and that a focused session row shows its x, and Return on the x asks the question.
 - Unit tests of `described()` for each side bar control and state.
 - A person has walked the side bar with VoiceOver and pressed each control; what was said is on the pull request.

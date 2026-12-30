@@ -9,13 +9,13 @@ size: 3
 
 ## What to build
 
-**Do not build this until Bruk says so** (spec C3, `intent/put-the-bar-on-the-side/spec.md`). Merging this task accepts its wording; it is not permission to build.
+On 2026-12-29 Bruk decided to go ahead with the side bar, in its place in the build order (spec C3, `intent/put-the-bar-on-the-side/spec.md`).
 
 Read first: `intent/put-the-bar-on-the-side/spec.md` (the requirements this delivers) and step 4 of `intent/put-the-bar-on-the-side/plan.md`.
 
 The design is the Design artifact of decision-10, read with the Artifact tool. The spec and plan cite version `1798168242-fe7a`: `project/App.dc.html` (`nav`, "Sessions and tabs"), the "Session row" card of `project/Molecules.dc.html`, "Bar, on the side" of `project/Organisms.dc.html`. Invent no visual value; where the design is silent, say so on the pull request.
 
-**Have this before starting:** Bruk's answer to what a first connect draws ("For Bruk" under "Risks" in the plan). The plan draws the lights and no bar in either position, which is not what R14 says. Unless he has accepted that departure and this task has been amended to say so, build what is below, which keeps R14 for the default.
+**What a first connect draws does not block this task.** The plan ("For Bruk" under "Risks") draws the lights and no bar in either position, which is not what R14 says, and Bruk has not answered it. Build what is below, which keeps R14 for the default. A later answer that accepts the departure amends this task.
 
 Wire the side bar's controls and draw its states, in `crates/app/src/side_bar.rs` (and `window.rs` where it draws it).
 

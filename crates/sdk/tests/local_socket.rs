@@ -22,6 +22,7 @@
 )]
 
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +133,42 @@ fn refuses_to_start_one_when_autostart_is_false() {
         connect(&options),
         Err(ConnectError::NoServerRunning)
     ));
+}
+
+#[test]
+fn a_socket_its_server_left_behind_is_no_server() {
+    let dir = SocketDir::new();
+    let socket_path = dir.socket();
+    drop(UnixListener::bind(&socket_path).unwrap());
+    let options = ConnectOptions {
+        binary: binary_path_that_does_not_exist(),
+        socket_path: Some(socket_path),
+        autostart: false,
+        connect_timeout: Duration::from_secs(2),
+    };
+    assert!(matches!(
+        connect(&options),
+        Err(ConnectError::NoServerRunning)
+    ));
+}
+
+#[test]
+fn a_server_that_cannot_be_reached_is_not_reported_as_none_running() {
+    let dir = SocketDir::new();
+    let socket_path = dir.socket();
+    let _listener = UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let options = ConnectOptions {
+        binary: binary_path_that_does_not_exist(),
+        socket_path: Some(socket_path),
+        autostart: false,
+        connect_timeout: Duration::from_secs(2),
+    };
+    let result = connect(&options);
+    assert!(
+        matches!(&result, Err(ConnectError::Io(err)) if err.kind() == ErrorKind::PermissionDenied),
+        "{result:?}"
+    );
 }
 
 #[test]

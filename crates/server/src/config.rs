@@ -59,14 +59,11 @@ pub const DEFAULT_LOGIN_IDENTITY_TIMEOUT: Duration = Duration::from_secs(2);
 /// starts, so it delays a client's first request, never its `connect()`.
 pub const DEFAULT_LOGIN_ENVIRONMENT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How often a pane's worker thread (with at least one attachment, and
-/// something it has not yet reported) computes and fans out a screen
-/// update (TASK-1.47; decision-2 section 9: "the tick is unsettled...
-/// the answer wants a GPUI client in front of it"). A provisional default,
-/// not a measured answer - decision-2 section 4.1's own 8 ms row, chosen
-/// over its 1 ms row because 1 ms costs resynchronisations under a flood
-/// in that same measurement, revisited once the app has a real window to
-/// measure frames against.
+/// The least time between two screen updates a pane's output costs, and
+/// the longest that output waits to be sent (TASK-1.47, doc-9 R19). Output
+/// that pauses is sent sooner (`pane.rs`'s `output_deadline`); a resize or a
+/// new attachment waits this long. 8 ms rather than 1 ms because 1 ms
+/// costs resynchronisations under a flood (decision-2 section 4.1).
 pub const DEFAULT_ATTACH_TICK: Duration = Duration::from_millis(8);
 
 /// How long an on-demand server waits with no sessions and no clients

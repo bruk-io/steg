@@ -506,6 +506,8 @@ enum PaneCommand {
     Capture {
         /// Whether to include scrollback ahead of the screen.
         scrollback: bool,
+        /// Whether a line that wrapped is one line.
+        unwrap: bool,
         /// Where the rendered text (or an engine failure) is sent back.
         reply: Sender<Result<String, Error>>,
     },
@@ -1084,11 +1086,17 @@ impl CaptureSender {
     /// Returns [`Error::PaneGone`] if the pane's worker thread is no
     /// longer there, [`Error::Timeout`] if it did not answer within
     /// `timeout`, or whatever the terminal itself failed with.
-    pub(crate) fn capture(&self, scrollback: bool, timeout: Duration) -> Result<String, Error> {
+    pub(crate) fn capture(
+        &self,
+        scrollback: bool,
+        unwrap: bool,
+        timeout: Duration,
+    ) -> Result<String, Error> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.0
             .send(PaneCommand::Capture {
                 scrollback,
+                unwrap,
                 reply: reply_tx,
             })
             .map_err(|_| Error::PaneGone)?;
@@ -1183,12 +1191,18 @@ impl FindSender {
 
 /// Renders a pane's terminal to plain text (TASK-1.139, `pane.capture`): the current screen
 /// alone, or - with `scrollback` - everything the terminal is keeping ([`Terminal::text`]),
-/// in one read, so there is no seam between scrollback and screen to get wrong.
-fn render_capture(terminal: &mut Terminal, scrollback: bool) -> Result<String, Error> {
-    if scrollback {
-        Ok(terminal.text()?)
-    } else {
-        Ok(render_rows(terminal.screen()?.rows))
+/// in one read, so there is no seam between scrollback and screen to get wrong. With
+/// `unwrap`, the kernel's joining form of each, which knows the width of every cell.
+fn render_capture(
+    terminal: &mut Terminal,
+    scrollback: bool,
+    unwrap: bool,
+) -> Result<String, Error> {
+    match (scrollback, unwrap) {
+        (true, false) => Ok(terminal.text()?),
+        (true, true) => Ok(terminal.joined_text()?),
+        (false, false) => Ok(render_rows(terminal.screen()?.rows)),
+        (false, true) => Ok(terminal.joined_screen_text()?),
     }
 }
 
@@ -1411,8 +1425,12 @@ fn worker_loop(
             PaneCommand::Snapshot(reply) => {
                 let _ = reply.send(terminal.screen().map_err(Error::from));
             }
-            PaneCommand::Capture { scrollback, reply } => {
-                let _ = reply.send(render_capture(&mut terminal, scrollback));
+            PaneCommand::Capture {
+                scrollback,
+                unwrap,
+                reply,
+            } => {
+                let _ = reply.send(render_capture(&mut terminal, scrollback, unwrap));
             }
             PaneCommand::Page {
                 first,
@@ -3062,7 +3080,7 @@ mod capture_tests {
         let text = loop {
             let text = handle
                 .capture_sender()
-                .capture(false, EVENT_TIMEOUT)
+                .capture(false, false, EVENT_TIMEOUT)
                 .unwrap();
             if text.contains("hello capture") {
                 break text;
@@ -3105,7 +3123,7 @@ mod capture_tests {
 
         let text = handle
             .capture_sender()
-            .capture(false, EVENT_TIMEOUT)
+            .capture(false, false, EVENT_TIMEOUT)
             .expect("capture must still answer after the program has ended (doc-2 section 6)");
         assert!(
             text.contains("before exit"),
@@ -3136,7 +3154,7 @@ mod capture_tests {
         // gone", the exact distinction `Error::Timeout` exists for.
 
         let began = std::time::Instant::now();
-        let result = sender.capture(false, Duration::from_millis(100));
+        let result = sender.capture(false, false, Duration::from_millis(100));
         let elapsed = began.elapsed();
 
         assert!(
@@ -3181,7 +3199,7 @@ mod capture_tests {
         });
 
         let began = std::time::Instant::now();
-        let result = sender.capture(false, Duration::from_secs(10));
+        let result = sender.capture(false, false, Duration::from_secs(10));
         let elapsed = began.elapsed();
 
         assert!(

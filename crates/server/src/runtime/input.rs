@@ -121,7 +121,7 @@ impl Runtime {
         context: &Context,
         request: &Request,
     ) -> Response {
-        let (capture_sender, scrollback) = {
+        let (capture_sender, scrollback, unwrap) = {
             let mut state = self.lock();
             let outcome = {
                 let state: &mut State = &mut state;
@@ -158,10 +158,11 @@ impl Runtime {
                 ));
             };
             let scrollback = dispatch::param_bool(request, "scrollback").unwrap_or(false);
-            (handle.capture_sender(), scrollback)
+            let unwrap = dispatch::param_bool(request, "unwrap").unwrap_or(false);
+            (handle.capture_sender(), scrollback, unwrap)
         };
 
-        match capture_sender.capture(scrollback, CAPTURE_TIMEOUT) {
+        match capture_sender.capture(scrollback, unwrap, CAPTURE_TIMEOUT) {
             Ok(text) => Response::Ok(serde_json::Value::String(text)),
             Err(error) => Response::Error(map_pane_error(error)),
         }

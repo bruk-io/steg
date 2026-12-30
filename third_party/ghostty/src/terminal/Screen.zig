@@ -1839,6 +1839,8 @@ pub fn clearRows(
                 // We need to preserve other row attributes since we only
                 // cleared unprotected cells.
                 row.cells = cells_offset;
+                // steg: cells at its edges may have gone.
+                row.wrap_continuation = false;
             } else {
                 self.clearCells(page, row, cells);
                 row.* = .{ .cells = cells_offset };
@@ -2224,6 +2226,9 @@ pub inline fn resize(
         self.cursor.hyperlink = null;
     }
 
+    // steg: see the end of this function.
+    const steg_cut = !opts.reflow and opts.cols < self.pages.cols;
+
     // Perform the resize operation.
     try tw.check(.pages);
     try self.pages.resize(.{
@@ -2244,6 +2249,13 @@ pub inline fn resize(
 
     // Resizing moves image placements, so mark their geometry as dirty.
     if (comptime build_options.kitty_graphics) self.kitty_images.markDirty();
+
+    // steg: narrowed without reflow, every row lost its right edge, so no
+    // row continues the one above it any longer.
+    if (steg_cut) {
+        var it = self.pages.rowIterator(.right_down, .{ .screen = .{} }, null);
+        while (it.next()) |p| p.rowAndCell().row.wrap_continuation = false;
+    }
 
     // If we have no scrollback and we shrunk our rows, we must explicitly
     // erase our history. This is because PageList always keeps at least

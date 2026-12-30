@@ -11,7 +11,9 @@ use crate::error::Error;
 /// line ends there. The point's own column is not used.
 ///
 /// A row wraps when the engine marks it wrapped and marks the row under it as its
-/// continuation. Both are asked for, so that a doubtful case keeps its break (R6). The line
+/// continuation. Both are asked for, so that a doubtful case keeps its break (R6); steg's
+/// patch to the engine clears the second when a row's edge is rewritten
+/// (`third_party/ghostty-wrap-marks.patch`). The line
 /// runs to the terminal's width, or a column short of it where the last cell is the gap the
 /// engine leaves before a wide character that did not fit.
 ///

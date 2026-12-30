@@ -7627,12 +7627,12 @@ mod tests {
     }
 
     #[test]
-    fn erasing_the_start_of_the_second_row_keeps_the_blanks_in_the_line() {
+    fn erasing_the_start_of_the_second_row_breaks_the_line() {
         let terminal = written(10, 4, "abcdefghijklmno\x1b[2;3H\x1b[1K");
-        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij   no\n\n");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n   no\n\n");
         assert_eq!(
             terminal.joined_screen_text().unwrap(),
-            "abcdefghij   no\n\n"
+            "abcdefghij\n   no\n\n"
         );
     }
 
@@ -7705,10 +7705,10 @@ mod tests {
     }
 
     #[test]
-    fn deleting_characters_in_the_second_row_keeps_the_line_one_line() {
+    fn deleting_characters_in_the_second_row_breaks_the_line() {
         let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[3P");
-        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijno\n\n");
-        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghijno\n\n");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nno\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\nno\n\n");
     }
 
     #[test]
@@ -7769,8 +7769,8 @@ mod tests {
         }
     }
 
-    // The cases from here to the end of the module fail: the engine keeps its wrap marks, so
-    // text that is not one line on the screen is joined. They are for the owner (spec C1).
+    // The cases from here hold because of steg's patch to the engine
+    // (third_party/ghostty-wrap-marks.patch): upstream keeps its wrap marks through them.
 
     #[test]
     fn resizing_the_alternate_screen_narrower_breaks_the_line() {
@@ -7889,6 +7889,96 @@ mod tests {
         assert_eq!(
             terminal.joined_screen_text().unwrap(),
             "abcdefghij\n   klmno\n\n"
+        );
+    }
+
+    #[test]
+    fn redrawing_a_whole_wrapped_line_keeps_it_one_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1HABCDEFGHIJKLMNO");
+        assert_eq!(terminal.joined_text().unwrap(), "ABCDEFGHIJKLMNO\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "ABCDEFGHIJKLMNO\n\n"
+        );
+    }
+
+    #[test]
+    fn wrapping_onto_a_row_that_holds_a_wide_character_joins_the_line() {
+        let terminal = written(10, 4, "\x1b[2;1H字\x1b[1;1Habcdefghijklmno");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn wrapping_in_insert_mode_joins_the_line() {
+        let terminal = written(10, 4, "\x1b[4habcdefghijklmno");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghijklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn rewriting_the_middle_of_both_rows_keeps_the_line_one_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;4HX\x1b[2;3HY");
+        assert_eq!(terminal.joined_text().unwrap(), "abcXefghijklYno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcXefghijklYno\n\n"
+        );
+    }
+
+    #[test]
+    fn writing_over_the_last_cell_of_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;10HX");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghiX\nklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghiX\nklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn writing_over_half_a_wide_character_at_the_start_of_a_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghij字klm\x1b[2;2Hx");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n xklm\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\n xklm\n\n"
+        );
+    }
+
+    #[test]
+    fn deleting_a_line_inside_side_margins_breaks_the_line() {
+        let terminal = written(
+            10,
+            4,
+            "abcdefghijklmno\r\nzz\x1b[?69h\x1b[1;5s\x1b[2;1H\x1b[M",
+        );
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nzz\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\nzz\n\n");
+    }
+
+    #[test]
+    fn a_shell_that_returns_to_the_second_row_while_a_command_is_typed_breaks_it() {
+        let terminal = written(10, 4, "abcdefghij \r\x1b[Kk\rkl");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nkl\n\n");
+        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\nkl\n\n");
+    }
+
+    /// Only the mark the join reads is cleared: the engine reflows from the other one, so
+    /// widening the pane lays the two rows out as it did before the patch.
+    #[test]
+    fn widening_after_the_second_row_was_rewritten_reflows_as_one_line() {
+        let mut terminal = written(10, 4, "abcdefghijklmno\x1b[2;1Hstatus");
+        terminal.resize(20, 4).unwrap();
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijstatus\n\n\n"
         );
     }
 }

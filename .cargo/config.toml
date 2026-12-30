@@ -22,3 +22,8 @@
 [env]
 GHOSTTY_SOURCE_DIR = { value = "third_party/ghostty", relative = true }
 ZIG_GLOBAL_CACHE_DIR = { value = "target/zig-global-cache", relative = true }
+# `ghostty-vt-sys` does not watch the engine's source files, so an edit there leaves a warm
+# `target/` linking the old engine. It does watch this variable, which it otherwise reads only
+# to download the source, never done while `GHOSTTY_SOURCE_DIR` is set. It names steg's patch
+# to the engine by its hash: a changed patch rebuilds the engine (third_party/README.md).
+GHOSTTY_SOURCE_URL = "vendored+ghostty-wrap-marks.patch:sha256:3332c8e36355334c6c0ee4fefddbf8051378bbc839c6dbffcb420199db74bbe2"

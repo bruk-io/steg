@@ -80,6 +80,11 @@ colors: Colors,
 /// char CSI (ESC [ <n> b).
 previous_char: ?u21 = null,
 
+/// steg: set by printWrap, so that the write of the character that wrapped
+/// keeps the continuation mark printWrap has just made. Every cell written
+/// clears it.
+steg_fresh_wrap: bool = false,
+
 /// The modes that this terminal currently has active.
 modes: modespkg.ModeState = .{},
 
@@ -1245,6 +1250,12 @@ fn printSliceFill(
             assert(k % cells_per_cp == 0);
             cursor.page_row.dirty = true;
             if (style_id != style.default_id) cursor.page_row.styled = true;
+
+            // steg: see stegCellsChanged.
+            if (!self.steg_fresh_wrap) self.stegCellsChanged(cursor.x, cursor.x + k)
+            else if (cursor.x + k >= self.cols) self.stegBreakBelow();
+            self.steg_fresh_wrap = false;
+
             self.previous_char = @intCast(cps[printed + k / cells_per_cp - 1]);
             printed += k / cells_per_cp;
 
@@ -1576,7 +1587,12 @@ pub fn print(self: *Terminal, c: u21) !void {
     if (self.modes.get(.insert) and
         self.screens.active.cursor.x + width < self.cols)
     {
+        // steg: the blanks are made for this character, so they are not
+        // an edit of the row it has just wrapped onto. Its own write is
+        // what judges the continuation mark.
+        const continued = self.screens.active.cursor.page_row.wrap_continuation;
         self.insertBlanks(width);
+        self.screens.active.cursor.page_row.wrap_continuation = continued;
     }
 
     switch (width) {
@@ -1684,6 +1700,21 @@ fn writeCell(
     // TODO: spacers should use a bgcolor only cell
 
     const cell = self.screens.active.cursor.page_cell;
+
+    // steg: see stegCellsChanged. Writing over half of a wide character at
+    // an edge blanks the other half, which is the edge cell.
+    {
+        const x = self.screens.active.cursor.x;
+        if (x == 0 or (x == 1 and cell.wide == .spacer_tail and wide != .spacer_tail)) {
+            if (!self.steg_fresh_wrap) self.stegBreakAbove();
+        }
+        if (x == self.cols - 1 or
+            (x + 2 == self.cols and cell.wide == .wide and wide != .wide))
+        {
+            self.stegBreakBelow();
+        }
+        self.steg_fresh_wrap = false;
+    }
 
     // If the wide property of this cell is the same, then we don't
     // need to do the special handling here because the structure will
@@ -1820,6 +1851,35 @@ fn writeCell(
     }
 }
 
+// steg: a row and the one above it are joined by an embedder only while the
+// row carries wrap_continuation (and the one above carries wrap). Upstream
+// keeps both marks when a program rewrites either row by placing the cursor,
+// so text that is not one line on the screen would be joined. steg clears the
+// continuation mark, and only that one, when the cell at either side of the
+// join is replaced or removed. Reflow follows `wrap`, which is left alone.
+
+/// steg: the cursor's row no longer continues the row above it.
+fn stegBreakAbove(self: *Terminal) void {
+    self.screens.active.cursor.page_row.wrap_continuation = false;
+}
+
+/// steg: the row under the cursor's no longer continues it.
+fn stegBreakBelow(self: *Terminal) void {
+    const screen: *Screen = self.screens.active;
+    // Without `wrap` there is no join to break, and printWrap sets the
+    // continuation mark again whenever it sets `wrap`.
+    if (!screen.cursor.page_row.wrap) return;
+    if (screen.cursor.page_pin.down(1)) |next| {
+        next.rowAndCell().row.wrap_continuation = false;
+    }
+}
+
+/// steg: the cells [start, end) of the cursor's row were replaced or removed.
+fn stegCellsChanged(self: *Terminal, start: usize, end: usize) void {
+    if (start == 0) self.stegBreakAbove();
+    if (end >= self.cols) self.stegBreakBelow();
+}
+
 fn printWrap(self: *Terminal) !void {
     // We only mark that we soft-wrapped if we're at the edge of our
     // full screen. We don't mark the row as wrapped if we're in the
@@ -1854,6 +1914,7 @@ fn printWrap(self: *Terminal) !void {
         // Always mark the row as a continuation
         row.wrap_continuation = true;
     }
+    self.steg_fresh_wrap = true;
 
     // Assure that our screen is consistent
     self.screens.active.assertIntegrity();
@@ -3216,6 +3277,17 @@ pub fn insertLines(self: *Terminal, count: usize) void {
             if (!left_right) cur_row.reset();
         }
 
+        // steg: with left or right margins only part of the row moved, so
+        // its marks were kept above. An edge inside the margins changed.
+        if (left_right) {
+            if (self.scrolling_region.left == 0) {
+                cur_p.rowAndCell().row.wrap_continuation = false;
+            }
+            if (self.scrolling_region.right == self.cols - 1) {
+                if (cur_p.down(1)) |next| next.rowAndCell().row.wrap_continuation = false;
+            }
+        }
+
         // Mark the row as dirty
         cur_p.markDirty();
 
@@ -3384,6 +3456,17 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
             if (!left_right) cur_row.reset();
         }
 
+        // steg: with left or right margins only part of the row moved, so
+        // its marks were kept above. An edge inside the margins changed.
+        if (left_right) {
+            if (self.scrolling_region.left == 0) {
+                cur_p.rowAndCell().row.wrap_continuation = false;
+            }
+            if (self.scrolling_region.right == self.cols - 1) {
+                if (cur_p.down(1)) |next| next.rowAndCell().row.wrap_continuation = false;
+            }
+        }
+
         // Mark the row as dirty
         cur_p.markDirty();
 
@@ -3426,6 +3509,12 @@ pub fn insertBlanks(self: *Terminal, count: usize) void {
     //     self.eraseLine(.right, false);
     //     return;
     // }
+
+    // steg: the cells from the cursor to the right margin all move.
+    self.stegCellsChanged(
+        self.screens.active.cursor.x,
+        @as(usize, self.scrolling_region.right) + 1,
+    );
 
     // left is just the cursor position but as a multi-pointer
     const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
@@ -3510,6 +3599,12 @@ pub fn deleteChars(self: *Terminal, count_req: usize) void {
     if (self.screens.active.cursor.x < self.scrolling_region.left or
         self.screens.active.cursor.x > self.scrolling_region.right) return;
 
+    // steg: the cells from the cursor to the right margin all move.
+    self.stegCellsChanged(
+        self.screens.active.cursor.x,
+        @as(usize, self.scrolling_region.right) + 1,
+    );
+
     // left is just the cursor position but as a multi-pointer
     const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
     var page = self.screens.active.cursor.page_pin.node.page();
@@ -3574,6 +3669,12 @@ pub fn eraseChars(self: *Terminal, count_req: usize) void {
     // least `clearUnprotectedCells` handle boundary conditions...
     self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
     self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
+
+    // steg: see stegCellsChanged.
+    self.stegCellsChanged(
+        self.screens.active.cursor.x,
+        @as(usize, self.screens.active.cursor.x) + count,
+    );
 
     // Reset our row's soft-wrap.
     self.screens.active.cursorResetWrap();
@@ -3651,6 +3752,9 @@ pub fn eraseLine(
             return;
         },
     };
+
+    // steg: see stegCellsChanged.
+    self.stegCellsChanged(start, end);
 
     // All modes will clear the pending wrap state and we know we have
     // a valid mode at this point.
@@ -12526,7 +12630,9 @@ test "Terminal: deleteLines wide character spacer head left scroll margin" {
         const unwrapped_str = try t.plainStringUnwrapped(testing.allocator);
         defer testing.allocator.free(unwrapped_str);
         try testing.expectEqualStrings("AABB\nBBCCC\n\u{1F600}", str);
-        try testing.expectEqualStrings("AABB BBCCC\u{1F600}", unwrapped_str);
+        // steg: the last cell of the first row changed, so the
+        // continuation mark is cleared and the blank is not carried over.
+        try testing.expectEqualStrings("AABBBBCCC\u{1F600}", unwrapped_str);
     }
 }
 
@@ -12568,7 +12674,9 @@ test "Terminal: deleteLines wide character spacer head right scroll margin" {
         const unwrapped_str = try t.plainStringUnwrapped(testing.allocator);
         defer testing.allocator.free(unwrapped_str);
         try testing.expectEqualStrings("BBBBA\n\u{1F600}CC\n    C", str);
-        try testing.expectEqualStrings("BBBBA\u{1F600}CC     C", unwrapped_str);
+        // steg: the first cell of the second row changed, so the
+        // continuation mark is cleared and one blank is not carried over.
+        try testing.expectEqualStrings("BBBBA\u{1F600}CC    C", unwrapped_str);
     }
 }
 

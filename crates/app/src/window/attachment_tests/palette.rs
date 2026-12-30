@@ -30,6 +30,7 @@ mod contrast;
 mod cursor_setting;
 mod drag_select;
 mod ended;
+mod fill_tab;
 mod fills;
 mod find;
 mod option_key;

@@ -2,11 +2,6 @@
 //! (`copy-a-wrapped-line-as-one-line` R7). It prints and compares nothing, for the reason
 //! `kernel_find_time.rs` gives.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "this whole file is a test; see routing.rs's own comment"
-)]
-
 use std::time::{Duration, Instant};
 
 use steg_kernel::Terminal;

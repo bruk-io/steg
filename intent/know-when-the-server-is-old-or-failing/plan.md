@@ -47,6 +47,7 @@ kind: plan
 - crates/steg/tests/fixtures/panic_fixture.rs (new)
 - crates/steg/Cargo.toml
 - crates/steg/tests/cli_api_call.rs
+- crates/steg/tests/cli_restore.rs
 - crates/steg/tests/cli_connection_arbitration.rs
 - crates/steg/tests/cli_error_candidates.rs
 - crates/steg/tests/cli_exit_statuses.rs

@@ -152,6 +152,56 @@ impl StateDir {
         Ok(Some(bytes))
     }
 
+    /// The length of the file `name`, nothing when there is none.
+    pub(crate) fn size(&self, name: &str) -> Result<u64, Error> {
+        self.check_folder()?;
+        Ok(self.check_file(name)?.map_or(0, |metadata| metadata.len()))
+    }
+
+    /// The file `name` as it is, checked, or `None` when there is none.
+    fn check_file(&self, name: &str) -> Result<Option<fs::Metadata>, Error> {
+        match fs::symlink_metadata(self.path.join(name)) {
+            Ok(metadata) => {
+                trust(Kind::File, &metadata)?;
+                Ok(Some(metadata))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Adds `bytes` to the end of the file `name`, making it if need be.
+    pub(crate) fn append(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.check_folder()?;
+        let opened = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(FILE_MODE)
+            // `O_NONBLOCK`, so that a pipe left at this path fails instead
+            // of being waited on for a reader.
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(self.path.join(name));
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(Errno::ELOOP as i32) => {
+                return Err(Error::Refused(Refusal::Link));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        trust(Kind::File, &file.metadata()?)?;
+        // Ours, so safe to change: as `open` does for the folder.
+        file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+        Ok(file.write_all(bytes)?)
+    }
+
+    /// Moves the file `from` over `to`. Both are checked first.
+    pub(crate) fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
+        self.check_folder()?;
+        self.check_file(from)?;
+        self.check_file(to)?;
+        Ok(fs::rename(self.path.join(from), self.path.join(to))?)
+    }
+
     /// Replaces the file `name` with `bytes`, so that a reader, or the next
     /// server after a crash, finds the old file or the new one and never a
     /// part of either.
@@ -171,11 +221,7 @@ impl StateDir {
 
         self.check_folder()?;
         let target = self.path.join(name);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) => trust(Kind::File, &metadata)?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        self.check_file(name)?;
 
         let temporary = self.path.join(format!(
             ".{name}.{}.{}.tmp",
@@ -305,6 +351,21 @@ mod tests {
     }
 
     #[test]
+    fn an_appended_file_is_made_0600_and_only_grows() {
+        let temp = ScopedTempDir::new("state-append");
+        let path = temp.path().join("steg");
+        let dir = StateDir::open(&path).unwrap();
+        assert_eq!(dir.size("log").unwrap(), 0);
+
+        dir.append("log", b"one").unwrap();
+        dir.append("log", b"two").unwrap();
+
+        assert_eq!(mode(&path.join("log")), 0o600);
+        assert_eq!(dir.size("log").unwrap(), 6);
+        assert_eq!(dir.read("log").unwrap().as_deref(), Some(&b"onetwo"[..]));
+    }
+
+    #[test]
     fn a_missing_file_reads_as_none() {
         let temp = ScopedTempDir::new("state-missing");
         let dir = StateDir::open(&temp.path().join("steg")).unwrap();
@@ -334,6 +395,7 @@ mod tests {
 
         assert_eq!(refusal(dir.read("ids")), Refusal::Link);
         assert_eq!(refusal(dir.write("ids", b"ours")), Refusal::Link);
+        assert_eq!(refusal(dir.append("ids", b"ours")), Refusal::Link);
         assert_eq!(fs::read_to_string(&target).unwrap(), "theirs");
     }
 
@@ -376,6 +438,10 @@ mod tests {
 
         assert_eq!(refusal(dir.read("ids")), Refusal::WritableByOthers);
         assert_eq!(refusal(dir.write("ids", b"new")), Refusal::WritableByOthers);
+        assert_eq!(
+            refusal(dir.append("ids", b"new")),
+            Refusal::WritableByOthers
+        );
         assert_eq!(fs::read(path.join("ids")).unwrap(), b"kept");
     }
 
@@ -392,5 +458,7 @@ mod tests {
 
         assert_eq!(refusal(dir.read("ids")), Refusal::WrongKind);
         assert_eq!(refusal(dir.write("ids", b"new")), Refusal::WrongKind);
+        // With no reader the open itself fails, at once.
+        assert!(dir.append("ids", b"new").is_err());
     }
 }

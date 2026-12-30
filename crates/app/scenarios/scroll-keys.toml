@@ -1,0 +1,27 @@
+# The keys that move the view through history (`move-through-scrollback-from-the-keyboard` R8, R9):
+# a page back, the oldest row, and the live screen again.
+program = ["sh", "-c", "for i in $(seq 1 400); do echo \"line $i\"; done; printf '\\e[2 q'; exec cat"]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "cmd-pageup"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "cmd-home"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "cmd-end"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 500

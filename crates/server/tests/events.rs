@@ -1622,6 +1622,14 @@ fn in_short(event: &TreeEvent) -> Option<String> {
         TreeEvent::TabFocused { tab, pane, .. } | TreeEvent::PaneFocused { tab, pane, .. } => {
             format!("{name} {tab} {pane}")
         }
+        TreeEvent::TabChanged {
+            id,
+            label,
+            position,
+        } => format!(
+            "{name} {id} {} {position}",
+            label.as_deref().unwrap_or("none")
+        ),
         TreeEvent::SessionCreated { .. }
         | TreeEvent::SessionClosed { .. }
         | TreeEvent::SessionChanged { .. }
@@ -1881,4 +1889,64 @@ fn a_shell_that_exits_tells_the_layout_and_focus_it_leaves() {
     );
 
     stop_server(&stop, handle);
+}
+
+/// What the watcher heard of tabs having another label or place.
+fn tab_changes(heard: Vec<String>) -> Vec<String> {
+    heard
+        .into_iter()
+        .filter(|event| event.starts_with("tab.changed"))
+        .collect()
+}
+
+/// A label set or cleared is told of once, and each tab a move shifts once. A call that changes
+/// nothing tells of none, and neither does a tab made or closed.
+#[test]
+fn tab_changed_tells_the_label_and_place_only_when_one_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, _) = Watched::start(&socket_path);
+    let session = on.session.clone();
+    let first = text(&on.tab("1")["id"]);
+    let mut ids = vec![first.clone()];
+    for _ in 0..2 {
+        let (made, heard) = on.after("tab.new", &json!({ "target": session }));
+        assert_eq!(tab_changes(heard), [""; 0]);
+        ids.push(text(&made["id"]));
+    }
+    let (second, third) = (ids[1].clone(), ids[2].clone());
+    let told =
+        |tab: &str, label: &str, position: usize| format!("tab.changed {tab} {label} {position}");
+    let mut changes = |method: &str, params: Value| tab_changes(on.after(method, &params).1);
+
+    let set = json!({ "target": at_tab(&second), "label": "build" });
+    assert_eq!(changes("tab.set", set.clone()), [told(&second, "build", 2)]);
+    assert_eq!(changes("tab.set", set), [""; 0]);
+    let unset = json!({ "target": at_tab(&second), "label": true });
+    assert_eq!(
+        changes("tab.unset", unset.clone()),
+        [told(&second, "none", 2)]
+    );
+    assert_eq!(changes("tab.unset", unset), [""; 0]);
+
+    let to_front = json!({ "target": at_tab(&third), "position": 1 });
+    assert_eq!(
+        changes("tab.move", to_front.clone()),
+        [
+            told(&third, "none", 1),
+            told(&first, "none", 2),
+            told(&second, "none", 3),
+        ]
+    );
+    assert_eq!(changes("tab.move", to_front), [""; 0]);
+
+    let close = json!({ "target": at_tab(&first), "force": true });
+    assert_eq!(changes("tab.close", close), [""; 0]);
+    let set = json!({ "target": at_tab(&second), "label": "last" });
+    assert_eq!(changes("tab.set", set), [told(&second, "last", 2)]);
+    stop_server(&stop, handle);
+}
+
+/// A tab as a target that resolves from anywhere.
+fn at_tab(tab: &str) -> String {
+    format!("@{tab}")
 }

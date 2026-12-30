@@ -31,7 +31,7 @@ use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
 use crate::accessibility::{self, Accessibility};
-use crate::actions::{Action, PaneAction, SessionAction, TabAction, action_for};
+use crate::actions::{Action, PaneAction, ScrollAction, SessionAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
@@ -172,6 +172,10 @@ struct Attachment {
     tab_target: String,
     layout: steg_sdk::Layout,
     current_pane: steg_sdk::PaneId,
+    /// The pane the server says fills the tab shown. Which fill is drawn is [`drawn_fill`]'s to say.
+    zoomed: Option<steg_sdk::PaneId>,
+    /// The fill the panes' sizes and held input last followed ([`follow_fill`]).
+    followed_fill: Option<steg_sdk::PaneId>,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
     /// The font's measurements, taken once and given to each pane: with no session open there is
@@ -673,7 +677,6 @@ impl Phase {
         if attachment.hold.is_some() || attachment.ended_name.is_some() {
             return Pressed::default();
         }
-        let content = attachment.content.get();
         // No other button does anything while a border is held.
         if attachment.drag.is_some_and(|drag| drag.is_held) {
             return Pressed {
@@ -681,9 +684,7 @@ impl Phase {
                 repaint: false,
             };
         }
-        let layout = drawn_layout(attachment);
-        if let Some(place) = divider::place_at(&layout::dividers(&layout, content), event.position)
-        {
+        if let Some(place) = divider::place_at(&drawn_dividers(attachment), event.position) {
             // Without events there would be no telling where the server put the border.
             let takes_hold = event.button == gpui::MouseButton::Left && attachment.watching;
             if takes_hold {
@@ -694,7 +695,7 @@ impl Phase {
                 repaint: takes_hold,
             };
         }
-        let rects = layout::pane_rectangles(&layout, content);
+        let rects = drawn_panes(attachment);
         let Some(hit) = mouse::pane_at_point(event.position, &rects) else {
             return Pressed::default();
         };
@@ -789,7 +790,7 @@ impl Phase {
                 state.scroll_carry.set(0.0);
             }
         }
-        let rects = layout::pane_rectangles(&drawn_layout(attachment), attachment.content.get());
+        let rects = drawn_panes(attachment);
         let hit = mouse::pane_at_point(event.position, &rects)?;
         let Attachment { panes, writer, .. } = &mut **attachment;
         let state = panes.get_mut(&hit)?;
@@ -844,7 +845,7 @@ impl Phase {
         if state.model.borrow().alternate_screen() {
             return None;
         }
-        let rects = layout::pane_rectangles(&drawn_layout(attachment), attachment.content.get());
+        let rects = drawn_panes(attachment);
         let (_, rect) = rects.into_iter().find(|(id, _)| *id == pane)?;
         // Not the grid's own edge: the space around the text is still the pane.
         let area = caption::below_caption(rect);
@@ -1164,6 +1165,57 @@ impl Phase {
         self.act_on(current, action) || is_closed
     }
 
+    /// Does what a key that moves the view asked of the current pane, which may have ended.
+    /// Nothing is typed and nothing reaches the program. `is_held` is a key repeating, which
+    /// waits for the rows asked for, so that none are passed over unseen. Returns whether to
+    /// repaint.
+    fn move_view(&mut self, action: ScrollAction, is_held: bool) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if attachment.palette.is_some() || attachment.hold.is_some() {
+            return false;
+        }
+        let is_closed = attachment.find.take().is_some();
+        let pane = current_pane_for_display(attachment);
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        let Some(state) = panes.get_mut(&pane) else {
+            return is_closed;
+        };
+        let (alternate_screen, top_row, oldest_row) = {
+            let model = state.model.borrow();
+            (
+                model.alternate_screen(),
+                model.top_row(),
+                model.oldest_row(),
+            )
+        };
+        let is_page = matches!(action, ScrollAction::PageUp | ScrollAction::PageDown);
+        let is_waiting = is_page && is_held && state.scrollback.borrow().is_request_in_flight();
+        if alternate_screen || is_waiting {
+            return is_closed;
+        }
+        let visible_rows = viewport_rows(state);
+        let page = i64::from(visible_rows);
+        let before = view_top(state);
+        let moved = {
+            let mut scrollback = state.scrollback.borrow_mut();
+            match action {
+                ScrollAction::PageUp => scrollback.scroll_by(page, top_row, oldest_row),
+                ScrollAction::PageDown => scrollback.scroll_by(-page, top_row, oldest_row),
+                ScrollAction::Top => {
+                    scrollback.put_at_top(oldest_row, top_row, oldest_row, visible_rows)
+                }
+                ScrollAction::Bottom => {
+                    scrollback.reset();
+                    true
+                }
+            }
+        };
+        drive_fetch(state, writer);
+        follow_view(state, before) || moved || is_closed
+    }
+
     /// Does what a click on a button in a caption asked of that caption's pane, current or
     /// not. The second click of a double click does nothing: the pane now under the pointer
     /// may be another one. Returns whether to repaint.
@@ -1244,6 +1296,7 @@ impl Phase {
                 close_pane(attachment, pane);
                 false
             }
+            PaneAction::MoveBorder(direction) => move_border(attachment, pane, direction),
             PaneAction::Focus(direction) => {
                 let layout = &attachment.layout;
                 let Some(next) = layout
@@ -2106,7 +2159,55 @@ fn drawn_layout(attachment: &Attachment) -> steg_sdk::Layout {
         .unwrap_or_else(|| attachment.layout.clone())
 }
 
-/// Whether `pane` can be split on `direction`'s side, as it is drawn. One that is not drawn is
+/// The fill that is drawn: the server's, only while it names the pane typing goes to (R11). A
+/// window that has only part of the news of a change draws the split.
+fn drawn_fill(attachment: &Attachment) -> Option<steg_sdk::PaneId> {
+    let current = current_pane_for_display(attachment);
+    attachment.zoomed.filter(|pane| *pane == current)
+}
+
+/// Where each pane on screen is drawn. Nothing typed or pointed goes by any other rectangles.
+fn drawn_panes(attachment: &Attachment) -> Vec<(steg_sdk::PaneId, Bounds<Pixels>)> {
+    layout::drawn_rectangles(
+        &drawn_layout(attachment),
+        attachment.content.get(),
+        drawn_fill(attachment),
+    )
+}
+
+/// The borders on screen: none while a pane fills the tab.
+fn drawn_dividers(attachment: &Attachment) -> Vec<divider::Place> {
+    if drawn_fill(attachment).is_some() {
+        return Vec::new();
+    }
+    layout::dividers(&drawn_layout(attachment), attachment.content.get())
+}
+
+/// To be called whenever [`drawn_fill`] may have changed. Before panes go out of sight, what is
+/// held in them is let go of and a find field in one is closed; then the sizes are declared.
+fn follow_fill(attachment: &mut Attachment) {
+    let fill = drawn_fill(attachment);
+    if fill == attachment.followed_fill {
+        return;
+    }
+    attachment.followed_fill = fill;
+    if let Some(filled) = fill {
+        let leaves = attachment.layout.leaves();
+        let is_hidden = |pane: steg_sdk::PaneId| pane != filled && leaves.contains(&pane);
+        if attachment
+            .find
+            .as_ref()
+            .and_then(Find::pane)
+            .is_some_and(is_hidden)
+        {
+            close_find(attachment);
+        }
+        let_go(attachment);
+    }
+    declare_drawn_sizes(attachment);
+}
+
+/// Whether `pane` can be split on `direction`'s side, by its share of the split. One that is not drawn is
 /// left to the server.
 fn split_fits(
     attachment: &Attachment,
@@ -2151,6 +2252,35 @@ fn take_hold(attachment: &mut Attachment, place: &divider::Place, event: &MouseD
     drive_drag(attachment);
 }
 
+/// Moves a border of `pane` one cell towards `direction`, as a drag of it would. Returns
+/// whether it moved: with no border that way, or at the smallest pane, nothing is asked.
+fn move_border(
+    attachment: &mut Attachment,
+    pane: steg_sdk::PaneId,
+    direction: steg_sdk::Direction,
+) -> bool {
+    let Some(divider) = divider::border_to_move(&attachment.layout, pane, direction) else {
+        return false;
+    };
+    let places = layout::dividers(&attachment.layout, attachment.content.get());
+    let Some(place) = places.iter().find(|place| place.divider == divider) else {
+        return false;
+    };
+    let mut drag = Drag::unheld(place, attachment.drag);
+    let moved = drag.nudge(
+        &attachment.layout,
+        &places,
+        attachment.declared_tab_size.get(),
+        smallest_pane(attachment),
+        direction,
+    );
+    if moved {
+        attachment.drag = Some(drag);
+        drive_drag(attachment);
+    }
+    moved
+}
+
 /// Does what a drag still owes: gives the panes the sizes they are drawn at, and asks the server
 /// to move the border there. Nothing while an earlier request is out, whose answer comes back
 /// here, so there is never more than one and the last one is for where the border was left.
@@ -2185,8 +2315,13 @@ fn drive_drag(attachment: &mut Attachment) -> bool {
 
 /// Gives every pane, and the tab, the size it is drawn at.
 fn declare_drawn_sizes(attachment: &mut Attachment) {
-    declare_sizes_for_layout(
+    let rects = layout::sized_rectangles(
         &drawn_layout(attachment),
+        attachment.content.get(),
+        drawn_fill(attachment),
+    );
+    declare_sizes_for_layout(
+        &rects,
         attachment.content.get(),
         &mut attachment.panes,
         &mut attachment.writer,
@@ -2284,6 +2419,7 @@ fn note_rerun(attachment: &mut Attachment, event: &steg_sdk::TreeEvent) {
         | steg_sdk::TreeEvent::SessionClosed { .. }
         | steg_sdk::TreeEvent::SessionChanged { .. }
         | steg_sdk::TreeEvent::TabCreated { .. }
+        | steg_sdk::TreeEvent::TabChanged { .. }
         | steg_sdk::TreeEvent::TabClosed { .. }
         | steg_sdk::TreeEvent::TabFocused { .. }
         | steg_sdk::TreeEvent::TabLayoutChanged { .. }
@@ -2501,6 +2637,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     }
     attachment.layout = fresh.layout;
     attachment.current_pane = fresh.current_pane;
+    attachment.zoomed = fresh.zoomed;
     // Everything asked of the old tab's panes is moot.
     attachment.unanswered_focus_request = None;
     attachment.granted_focus = None;
@@ -2511,15 +2648,8 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
         columns: 0,
         rows: 0,
     });
-    declare_sizes_for_layout(
-        &attachment.layout,
-        attachment.content.get(),
-        &mut attachment.panes,
-        &mut attachment.writer,
-        &attachment.tab_target,
-        &attachment.declared_tab_size,
-        attachment.current_pane,
-    );
+    follow_fill(attachment);
+    declare_drawn_sizes(attachment);
 }
 
 /// Stops showing these panes: lets go of a held button, detaches them and forgets them.
@@ -2595,6 +2725,7 @@ fn focus_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
         let tag = send_call(attachment, "pane.focus", params);
         attachment.unanswered_focus_request = Some((tag, pane));
         used(attachment, pane);
+        follow_fill(attachment);
     }
 }
 
@@ -2711,6 +2842,7 @@ fn qualifies_for_reconciliation(attachment: &Attachment, event: &steg_sdk::TreeE
                     .is_some_and(|cycle| cycle.session == *session)
         }
         steg_sdk::TreeEvent::PaneCreated { tab, .. }
+        | steg_sdk::TreeEvent::TabChanged { id: tab, .. }
         | steg_sdk::TreeEvent::TabClosed { id: tab } => may_follow_tab(attachment, *tab),
         steg_sdk::TreeEvent::PaneClosed { id } => may_follow_pane(attachment, *id),
         // A status changes no tab or pane, but it does change which of a tab's panes its
@@ -2869,8 +3001,7 @@ fn take_pending_cycle(pending: &mut bool) -> bool {
     std::mem::take(pending)
 }
 
-/// Recomputes every leaf's own rectangle (`layout::pane_rectangles`) against `content`
-/// and redeclares each one's own size, then the tab-wide one - `a-window-to-work-in`
+/// Redeclares each pane's size from its rectangle in `rects` ([`layout::sized_rectangles`]), then the tab-wide one - `a-window-to-work-in`
 /// task 04's own call order (`on_resize`'s own doc on why: a pane's own call needs no
 /// tab-wide size to exist first, and a later tab-wide declaration never changes a pane
 /// that already has its own). Pulled out of `on_resize` (`a-window-to-work-in` task 11)
@@ -2884,7 +3015,7 @@ fn take_pending_cycle(pending: &mut bool) -> bool {
 /// stand in for, and every test of this function's own wire-level effect already needs a
 /// real `Writer` (`writer_and_server()`) regardless.
 fn declare_sizes_for_layout(
-    layout: &steg_sdk::Layout,
+    rects: &[(steg_sdk::PaneId, Bounds<Pixels>)],
     content: Bounds<Pixels>,
     panes: &mut HashMap<steg_sdk::PaneId, AttachedState>,
     writer: &mut Writer,
@@ -2892,8 +3023,7 @@ fn declare_sizes_for_layout(
     declared_tab_size: &Cell<GridSize>,
     current_pane: steg_sdk::PaneId,
 ) {
-    let rects = layout::pane_rectangles(layout, content);
-    for (pane_id, rect) in rects {
+    for &(pane_id, rect) in rects {
         let Some(state) = panes.get_mut(&pane_id) else {
             continue;
         };
@@ -2970,7 +3100,7 @@ fn end_attachment(client: &mut Client, writer: &mut Writer) {
     writer.stop();
 }
 
-/// Pairs every leaf of `layout` with its own rectangle ([`layout::pane_rectangles`]) and
+/// Pairs every leaf of `layout` that is drawn with its rectangle ([`layout::drawn_rectangles`]) and
 /// the state `panes` holds for it, in [`steg_sdk::Layout::leaves`]'s own order (doc-15
 /// R112) - never the map's own insertion or iteration order, which a `HashMap` makes no
 /// promise about at all. `Render::render` is the one real caller; pulled out as its own
@@ -2986,9 +3116,10 @@ fn end_attachment(client: &mut Client, writer: &mut Writer) {
 fn panes_in_layout_order<'a, V>(
     layout: &steg_sdk::Layout,
     content: Bounds<Pixels>,
+    filled: Option<steg_sdk::PaneId>,
     panes: &'a HashMap<steg_sdk::PaneId, V>,
 ) -> Vec<(steg_sdk::PaneId, Bounds<Pixels>, &'a V)> {
-    layout::pane_rectangles(layout, content)
+    layout::drawn_rectangles(layout, content, filled)
         .into_iter()
         .filter_map(|(pane_id, rect)| panes.get(&pane_id).map(|state| (pane_id, rect, state)))
         .collect()
@@ -3641,8 +3772,11 @@ impl AppWindow {
         // is why each pane's own `padded_bounds` call below composes the content padding
         // *alone*, never `PANE_GAP.resting + content padding` a second time.
         let content = tabs::pane_area(window.viewport_size());
+        let filled = attached
+            .zoomed
+            .filter(|pane| *pane == attached.current_pane);
         let rects: HashMap<steg_sdk::PaneId, Bounds<Pixels>> =
-            layout::pane_rectangles(&attached.layout, content)
+            layout::sized_rectangles(&attached.layout, content, filled)
                 .into_iter()
                 .collect();
 
@@ -3811,6 +3945,8 @@ impl AppWindow {
             tab_target: attached.tab_target,
             layout: attached.layout,
             current_pane: attached.current_pane,
+            zoomed: attached.zoomed,
+            followed_fill: filled,
             streams,
             panes,
             metrics,
@@ -4157,8 +4293,13 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return false;
         };
-        if let steg_sdk::TreeEvent::TabLayoutChanged { tab, layout, .. } = event {
-            return self.handle_layout_changed(*tab, layout);
+        if let steg_sdk::TreeEvent::TabLayoutChanged {
+            tab,
+            layout,
+            zoomed,
+        } = event
+        {
+            return self.handle_layout_changed(*tab, layout, *zoomed);
         }
         note_rerun(attachment, event);
         // Kept true for the panes of other sessions too, for when they are shown.
@@ -4194,7 +4335,12 @@ impl Phase {
     /// only borders moved nothing is fetched: a drag elsewhere sends many of these. One with
     /// other panes than the ones known here, or in another order, is fetched. What a fetch
     /// already under way has read may be older than this, so another follows it.
-    fn handle_layout_changed(&mut self, tab: steg_sdk::TabId, layout: &steg_sdk::Layout) -> bool {
+    fn handle_layout_changed(
+        &mut self,
+        tab: steg_sdk::TabId,
+        layout: &steg_sdk::Layout,
+        zoomed: Option<steg_sdk::PaneId>,
+    ) -> bool {
         let Self::Attached(attachment) = self else {
             return false;
         };
@@ -4208,15 +4354,21 @@ impl Phase {
             self.begin_reconciliation_cycle();
             return false;
         }
-        if let Reconciliation::AwaitingAttaches { fresh, .. } = &mut attachment.reconciliation {
-            take_borders(tab, layout, fresh.id, &mut fresh.layout);
+        if let Reconciliation::AwaitingAttaches { fresh, .. } = &mut attachment.reconciliation
+            && take_borders(tab, layout, fresh.id, &mut fresh.layout)
+        {
+            fresh.zoomed = zoomed;
         }
         for record in &mut attachment.tabs {
-            take_borders(tab, layout, record.id, &mut record.layout);
+            if take_borders(tab, layout, record.id, &mut record.layout) {
+                record.zoomed = zoomed;
+            }
         }
         if !take_borders(tab, layout, attachment.tab_id, &mut attachment.layout) {
             return false;
         }
+        attachment.zoomed = zoomed;
+        follow_fill(attachment);
         if attachment.drag.is_some() {
             drive_drag(attachment);
         } else {
@@ -4769,6 +4921,7 @@ impl Phase {
             }
             attachment.current_pane = current;
         }
+        follow_fill(attachment);
         true
     }
 
@@ -4994,6 +5147,7 @@ impl Phase {
             }
         }
         attachment.layout = fresh.layout;
+        attachment.zoomed = fresh.zoomed;
         let was_current = current_pane_for_display(attachment);
         if let Some(state) = attachment.panes.get(&settled.current_pane) {
             attachment.current_pane = settled.current_pane;
@@ -5006,6 +5160,7 @@ impl Phase {
         attachment.drag = attachment
             .drag
             .filter(|drag| drag.divider.ratio_in(&attachment.layout).is_some());
+        follow_fill(attachment);
         declare_drawn_sizes(attachment);
         drive_drag(attachment);
         true
@@ -5369,6 +5524,11 @@ impl AppWindow {
             Action::Find => {
                 if !is_held {
                     self.minding_composition(|this| this.phase.open_find());
+                    cx.notify();
+                }
+            }
+            Action::Scroll(action) => {
+                if self.minding_composition(|this| this.phase.move_view(action, is_held)) {
                     cx.notify();
                 }
             }
@@ -6679,9 +6839,12 @@ impl Render for AppWindow {
                 let takes_keys = attachment.palette.is_none()
                     && attachment.find.is_none()
                     && attachment.hold.is_none();
-                for (pane_id, rect, state) in
-                    panes_in_layout_order(&layout, content, &attachment.panes)
-                {
+                for (pane_id, rect, state) in panes_in_layout_order(
+                    &layout,
+                    content,
+                    drawn_fill(attachment),
+                    &attachment.panes,
+                ) {
                     // `a-window-to-work-in` task 05 (R6): whether this pane is the one
                     // `current_pane_for_display` names - the fill (`terminal_element::
                     // terminal`'s own `pane_focused` parameter) and the cursor (through
@@ -6886,7 +7049,7 @@ impl Render for AppWindow {
                 self.empty_pointer.retain(|()| !is_open);
                 container = container.children(no_session);
                 let places = if is_open {
-                    layout::dividers(&layout, content)
+                    drawn_dividers(attachment)
                 } else {
                     Vec::new()
                 };
@@ -7197,7 +7360,7 @@ mod panes_in_layout_order_tests {
         let panes: HashMap<PaneId, &str> =
             HashMap::from([(pane(1), "one"), (pane(2), "two"), (pane(3), "three")]);
 
-        let ordered = panes_in_layout_order(&layout, content(), &panes);
+        let ordered = panes_in_layout_order(&layout, content(), None, &panes);
         let ids: Vec<PaneId> = ordered.iter().map(|(id, _, _)| *id).collect();
         let values: Vec<&str> = ordered.iter().map(|(_, _, state)| **state).collect();
         assert_eq!(ids, vec![pane(3), pane(1), pane(2)]);
@@ -7220,7 +7383,7 @@ mod panes_in_layout_order_tests {
         let layout = Layout::Pane(pane(1));
         let panes: HashMap<PaneId, &str> = HashMap::new();
         assert_eq!(
-            panes_in_layout_order(&layout, content(), &panes),
+            panes_in_layout_order(&layout, content(), None, &panes),
             Vec::new()
         );
     }
@@ -9269,7 +9432,7 @@ mod declare_sizes_for_layout_tests {
         });
 
         declare_sizes_for_layout(
-            &layout,
+            &crate::layout::pane_rectangles(&layout, content),
             content,
             &mut panes,
             &mut writer,
@@ -9315,7 +9478,7 @@ mod declare_sizes_for_layout_tests {
         });
 
         declare_sizes_for_layout(
-            &layout,
+            &crate::layout::pane_rectangles(&layout, content),
             content,
             &mut panes,
             &mut writer,
@@ -9329,7 +9492,7 @@ mod declare_sizes_for_layout_tests {
         let _ = read_one(&mut server_side, &mut server_connection);
 
         declare_sizes_for_layout(
-            &layout,
+            &crate::layout::pane_rectangles(&layout, content),
             content,
             &mut panes,
             &mut writer,
@@ -9732,7 +9895,7 @@ mod reconciliation_cycle_tests {
                 *current_pane = settled.current_pane;
             }
             declare_sizes_for_layout(
-                layout,
+                &crate::layout::pane_rectangles(layout, content),
                 content,
                 panes,
                 writer,
@@ -10689,6 +10852,8 @@ mod attachment_tests {
             tab_target: target_of(1),
             layout,
             current_pane,
+            zoomed: None,
+            followed_fill: None,
             streams: panes
                 .iter()
                 .map(|(id, state)| (state.stream, *id))
@@ -11667,7 +11832,7 @@ mod attachment_tests {
         if let Phase::Attached(attachment) = &mut phase {
             // Already the size the new tab will be told: it must be told all the same.
             declare_sizes_for_layout(
-                &attachment.layout,
+                &crate::layout::pane_rectangles(&attachment.layout, attachment.content.get()),
                 attachment.content.get(),
                 &mut attachment.panes,
                 &mut attachment.writer,

@@ -58,7 +58,7 @@ rule and doc-2's own principles pull in different directions.
 | B5 | `event watch` is the only stream in M1, with `--for` and a target | doc-3's recommendation; Rex's behaviour is not documented here |
 | B6 | `pane focus --direction <left, right, up or down>`. At the edge focus does not move and the command exits 0. `--wrap` continues from the other side, as Rex's does | steg's grammar for the shape; Rex for `--wrap` |
 | B7 | A pane started with a command stays when the command ends, and `pane show` reports its exit code. A pane started as a plain shell closes when the shell exits. This differs from Rex, which closes unless `--keep-open` is given | The app design, doc-7 D91 to D93 |
-| B8 | `--autostart` and `--no-autostart` on every command, `--autostart` the default; `--no-autostart` exits 4 | Rex |
+| B8 | `--autostart` and `--no-autostart` on every command, `--autostart` the default; `--no-autostart` exits 4. Amended on 2026-12-29: Bruk accepted one exception, `steg server stop`. With no server running it starts none, says so and exits 0; `--autostart` there is accepted and starts nothing | Rex; the exception is Bruk's |
 | B9 | The server puts the directory of its own binary at the front of PATH in every terminal it opens, and sets `STEG_BIN_DIR` | Rex |
 
 Answered by Bruk on 2026-11-15:
@@ -313,6 +313,10 @@ wants to know whether steg is running starts it by asking.
 
 - **Recommended:** add `--autostart` and `--no-autostart` to the universal flags, with
   `--autostart` the default. `--no-autostart` exits 4 instead of starting a server.
+  **Amended on 2026-12-29:** Bruk accepted an exception for `steg server stop`. With no
+  server running it starts none, since there is nothing to stop: it says so and exits 0.
+  `--autostart` is still accepted there and starts nothing. `--no-autostart` still exits
+  4, and every other command keeps `--autostart` as its default.
 - **Alternative:** leave it, and let `server show` be the one command that does not start
   a server. That is a special case in section 5 rather than a flag.
 - **Cost of the wrong choice:** small, but it bites in exactly the place steg cares about:

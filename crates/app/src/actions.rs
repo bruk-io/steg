@@ -13,6 +13,8 @@ pub(crate) enum Action {
     Paste,
     /// Open the field that finds text in the current pane, or empty an open one.
     Find,
+    /// Move the current pane's view through its history.
+    Scroll(ScrollAction),
     Pane(PaneAction),
     Tab(TabAction),
     Session(SessionAction),
@@ -49,6 +51,19 @@ pub(crate) enum SessionAction {
     Next,
 }
 
+/// Where a key moves the current pane's view. A page key repeats while it is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollAction {
+    /// Back by as many rows as the pane shows.
+    PageUp,
+    /// Forward by as many, following the live screen on reaching it.
+    PageDown,
+    /// The oldest row the pane keeps, at the top of the view.
+    Top,
+    /// The live screen.
+    Bottom,
+}
+
 /// What a key asks of the current pane, or a button in a caption of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneAction {
@@ -57,14 +72,17 @@ pub(crate) enum PaneAction {
     Close,
     /// Move to the pane on this side of it, or round to the far edge when there is none.
     Focus(Direction),
+    /// Move a border of it one cell this way.
+    MoveBorder(Direction),
 }
 
 impl PaneAction {
-    /// Whether holding the key down does it again. Only a move does: a key held a moment too
+    /// Whether holding the key down does it again. Only a move does, of the keyboard or of a
+    /// border: a key held a moment too
     /// long must not close several panes, or fill the tab with new ones.
     pub(crate) fn repeats(self) -> bool {
         match self {
-            Self::Focus(_) => true,
+            Self::Focus(_) | Self::MoveBorder(_) => true,
             Self::Split(_) | Self::Close => false,
         }
     }
@@ -127,7 +145,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 29] = [
+pub(crate) static TABLE: [Entry; 37] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -135,9 +153,17 @@ pub(crate) static TABLE: [Entry; 29] = [
     listed(COMMAND_OPTION, "right", Action::Pane(PaneAction::Focus(Direction::Right)), "Pane: Go right"),
     listed(COMMAND_OPTION, "up", Action::Pane(PaneAction::Focus(Direction::Up)), "Pane: Go up"),
     listed(COMMAND_OPTION, "down", Action::Pane(PaneAction::Focus(Direction::Down)), "Pane: Go down"),
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Left)), title: Some("Pane: Move border left") },
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Right)), title: Some("Pane: Move border right") },
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Up)), title: Some("Pane: Move border up") },
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Down)), title: Some("Pane: Move border down") },
     listed(COMMAND, "c", Action::Copy, "Pane: Copy"),
     listed(COMMAND, "v", Action::Paste, "Pane: Paste"),
     listed(COMMAND, "f", Action::Find, "Pane: Find\u{2026}"),
+    listed(COMMAND, "pageup", Action::Scroll(ScrollAction::PageUp), "Pane: Page up"),
+    listed(COMMAND, "pagedown", Action::Scroll(ScrollAction::PageDown), "Pane: Page down"),
+    listed(COMMAND, "home", Action::Scroll(ScrollAction::Top), "Pane: Scroll to top"),
+    listed(COMMAND, "end", Action::Scroll(ScrollAction::Bottom), "Pane: Scroll to bottom"),
     listed(COMMAND, "t", Action::NewTab, "Tab: New"),
     Entry { key: None, action: Action::CloseTab, title: Some("Tab: Close") },
     // Cmd-Shift-[ and Cmd-Shift-]: macOS gives the shifted character, with shift already
@@ -173,6 +199,10 @@ impl Entry {
             "up" => (modifiers.shift, "\u{2191}"),
             "right" => (modifiers.shift, "\u{2192}"),
             "down" => (modifiers.shift, "\u{2193}"),
+            "pageup" => (modifiers.shift, "\u{21de}"),
+            "pagedown" => (modifiers.shift, "\u{21df}"),
+            "home" => (modifiers.shift, "\u{2196}"),
+            "end" => (modifiers.shift, "\u{2198}"),
             other => (modifiers.shift, other),
         };
         let held = [
@@ -207,11 +237,11 @@ mod tests {
     use steg_sdk::Direction;
 
     use super::{
-        Action, COMMAND, COMMAND_CONTROL, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, SessionAction,
-        TABLE, TabAction, action_for,
+        Action, COMMAND, COMMAND_CONTROL, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, ScrollAction,
+        SessionAction, TABLE, TabAction, action_for,
     };
 
-    const BINDINGS: [(&str, Modifiers, Action); 18] = [
+    const BINDINGS: [(&str, Modifiers, Action); 22] = [
         (
             "up",
             COMMAND_CONTROL,
@@ -231,6 +261,10 @@ mod tests {
         ("c", COMMAND, Action::Copy),
         ("v", COMMAND, Action::Paste),
         ("f", COMMAND, Action::Find),
+        ("pageup", COMMAND, Action::Scroll(ScrollAction::PageUp)),
+        ("pagedown", COMMAND, Action::Scroll(ScrollAction::PageDown)),
+        ("home", COMMAND, Action::Scroll(ScrollAction::Top)),
+        ("end", COMMAND, Action::Scroll(ScrollAction::Bottom)),
         (
             "d",
             COMMAND,
@@ -304,9 +338,17 @@ mod tests {
             ("Pane: Go right", "⌥⌘→"),
             ("Pane: Go up", "⌥⌘↑"),
             ("Pane: Go down", "⌥⌘↓"),
+            ("Pane: Move border left", ""),
+            ("Pane: Move border right", ""),
+            ("Pane: Move border up", ""),
+            ("Pane: Move border down", ""),
             ("Pane: Copy", "⌘C"),
             ("Pane: Paste", "⌘V"),
             ("Pane: Find…", "⌘F"),
+            ("Pane: Page up", "⌘⇞"),
+            ("Pane: Page down", "⌘⇟"),
+            ("Pane: Scroll to top", "⌘↖"),
+            ("Pane: Scroll to bottom", "⌘↘"),
             ("Tab: New", "⌘T"),
             ("Tab: Close", ""),
             ("Tab: Previous", "⇧⌘["),

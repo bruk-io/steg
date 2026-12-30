@@ -136,6 +136,8 @@ pub struct Attached {
     /// again until the reconciliation tasks (10-11) land, the same interim limit
     /// `current_pane` states above.
     pub layout: steg_sdk::Layout,
+    /// The pane the tab's record says fills it.
+    pub zoomed: Option<PaneId>,
     /// One entry per leaf of the tab's layout, in [`steg_sdk::Layout::leaves`]'s own
     /// order (doc-15 R112) - never empty (doc-15 R94: a tab always has at least one
     /// pane).
@@ -486,6 +488,7 @@ fn attach_over(
     let tab_record_id = tab_record.id;
     let current_pane = tab_record.current_pane;
     let layout = tab_record.layout;
+    let zoomed = tab_record.zoomed;
 
     // `a-window-to-work-in` task 03's own "What to build": one `pane.attach` call per
     // leaf, in `Layout::leaves()`'s own order (doc-15 R112), over the one connection
@@ -571,6 +574,7 @@ fn attach_over(
         tab_id: tab_record_id,
         current_pane,
         layout,
+        zoomed,
         panes,
         watching,
         pane_records,

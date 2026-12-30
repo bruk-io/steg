@@ -9,8 +9,8 @@ pub(super) const FIRST: Version = Version { major: 1, minor: 0 };
 
 /// The API this build of steg speaks. An addition raises `minor`, and is
 /// given that version as its `since`. 1.1 added the `structured` value kind
-/// and the identifier result's `field`.
-pub(super) const VERSION: Version = Version { major: 1, minor: 1 };
+/// and the identifier result's `field`; 1.2 the `tab.changed` event.
+pub(super) const VERSION: Version = Version { major: 1, minor: 2 };
 
 pub(super) fn method(noun: &str, verb: &str) -> MethodName {
     MethodName {

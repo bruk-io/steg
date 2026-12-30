@@ -1,0 +1,293 @@
+# "Pane: Move border right" and "left" from the palette move the gap one cell a choice
+# (`use-the-window-without-a-mouse` task 02, R8), and "down", with no border that way, moves
+# nothing. Each `share` is read back with `tab.show` over the tool's own connection, so it is what
+# a second client reads: the tab is 111 cells across, and the left pane goes from 55 of them to
+# 65 and back to 64, a cell a choice. "r r" lists "border right" alone, and "r l" "border left".
+program = ["sh", "-c", "printf LEFT; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf RIGHT; exec sleep 1000"]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+mouse = "move"
+x = 700.0
+y = 20.0
+expect_tab = { panes = 2, current = 1, share = 500 }
+
+# The four rows, after "Pane: Go down" in the table and with no key.
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "b"
+expect_palette = { typed = ">b", rows = 9 }
+
+[[step]]
+key = "o"
+expect_palette = { typed = ">bo", rows = 5 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">bor", rows = 4 }
+
+[[step]]
+key = "escape"
+expect_palette = false
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 505 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 514 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 523 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 532 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 541 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 550 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 559 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 568 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 577 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r r", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 586 }
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "l"
+expect_palette = { typed = ">r l", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 577 }
+
+# "down": no border below either pane.
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 28 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 11 }
+
+[[step]]
+key = "space"
+expect_palette = { typed = ">r ", rows = 11 }
+
+[[step]]
+key = "d"
+expect_palette = { typed = ">r d", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_tab = { panes = 2, current = 1, share = 577 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+mouse = "move"
+x = 700.0
+y = 30.0
+expect_tab = { panes = 2, current = 1, share = 577 }

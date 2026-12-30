@@ -1,5 +1,5 @@
-//! How every tab is laid out, which tabs and panes are current, and what sessions and panes are
-//! called and in what order, compared from before a change to after it: the one place that says
+//! How every tab is laid out, which tabs and panes are current, and what sessions, tabs and panes
+//! are called and in what order, compared from before a change to after it: the one place that says
 //! any of it has changed, whatever changed it (doc-14, R38).
 
 use steg_kernel::Tree;
@@ -20,10 +20,22 @@ struct SessionArrangement {
 
 struct TabArrangement {
     id: TabId,
+    label: Option<String>,
     current: PaneId,
     layout: Layout,
     zoomed: Option<PaneId>,
     panes: Vec<PaneNaming>,
+}
+
+impl SessionArrangement {
+    /// Whether both hold the same tabs, in whatever order.
+    fn has_the_tabs_of(&self, other: &Self) -> bool {
+        self.tabs.len() == other.tabs.len()
+            && self
+                .tabs
+                .iter()
+                .all(|tab| other.tabs.iter().any(|was| was.id == tab.id))
+    }
 }
 
 struct PaneNaming {
@@ -41,6 +53,7 @@ impl Arrangement {
         };
         let tab = |tab: &steg_kernel::Tab| TabArrangement {
             id: tab.id(),
+            label: tab.label().map(str::to_owned),
             current: tab.current(),
             layout: tree
                 .tab_layout(tab.id())
@@ -84,6 +97,7 @@ impl Arrangement {
 pub(super) fn emit_changes(state: &State, before: &Arrangement) {
     let now = Arrangement::of(&state.tree);
     emit_session_changes(state, before, &now);
+    emit_tab_changes(state, before, &now);
     emit_pane_changes(state, before, &now);
     let tab_before = |id| {
         before
@@ -164,6 +178,32 @@ fn emit_session_changes(state: &State, before: &Arrangement, now: &Arrangement) 
             position: Some(index + 1),
         };
         broadcast(state, &event, session.id);
+    }
+}
+
+/// Says which tabs that were there `before` have another label or place. As with sessions, only a
+/// move gives a tab another place to tell of: one that shifts because another tab of its session
+/// was made or closed is told of by that.
+fn emit_tab_changes(state: &State, before: &Arrangement, now: &Arrangement) {
+    for session in &now.0 {
+        let Some(was) = before.0.iter().find(|was| was.id == session.id) else {
+            continue;
+        };
+        let may_have_moved = session.has_the_tabs_of(was);
+        for (index, tab) in session.tabs.iter().enumerate() {
+            let Some(was_at) = was.tabs.iter().position(|was| was.id == tab.id) else {
+                continue;
+            };
+            if was.tabs[was_at].label == tab.label && (was_at == index || !may_have_moved) {
+                continue;
+            }
+            let event = TreeEvent::TabChanged {
+                id: tab.id,
+                label: tab.label.clone(),
+                position: index + 1,
+            };
+            broadcast(state, &event, session.id);
+        }
     }
 }
 

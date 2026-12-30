@@ -214,7 +214,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `-v`, `--verbose` | Diagnostics on stderr |
 | `--no-color` | No colour. Colour is also off when stdout is not a terminal or `NO_COLOR` is set |
 | `--no-input` | Never read from the terminal. This is already the default |
-| `--autostart`, `--no-autostart` | Start a server that is not running, which is the default, or exit 4 without starting one |
+| `--autostart`, `--no-autostart` | Start a server that is not running, which is the default, or exit 4 without starting one. `server stop` never starts one (section 8) |
 | `--host <label>` | Act on a saved host in place of the one in the context (M3) |
 
 `steg version` prints the version and contacts no server.
@@ -326,7 +326,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `pane detach` | pane | Ends this connection's attachment to the pane. Needs an attached client (below the table) |
 | `server show` | none | Version, uptime, sessions, clients, and the build the server is: `build_commit`, `build_changed` (uncommitted changes) and `build_time` (milliseconds since 1970) |
 | `server start` | none | Stays up with no clients. With `--on-demand` it is the kind a client starts when it finds no server: it stops itself after 30 seconds with no sessions and no clients (doc-8 R99). `steg server start --on-demand` is what the sdk's local-socket provider runs |
-| `server stop` | none | `--force` if sessions exist |
+| `server stop` | none | `--force` if sessions exist. It never starts a server: with none running (no socket, or one nothing listens on) it says so on stderr and exits 0, or 4 with `--no-autostart`. A socket it cannot connect to for any other reason is an error, status 4 |
 | `event watch` | session | `--for <event>` to filter on the server; all sessions with `--all`. The only stream in M1 |
 | `client list` | none | Every client connected to the server. Command line clients only with `--all` |
 | `client show` | client | What it is, and the sessions it views |

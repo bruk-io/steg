@@ -750,6 +750,80 @@ fn pane_send_delivers_each_named_key_with_its_documented_bytes() {
     stop_server(&stop, handle);
 }
 
+/// The cursor keys take the form the program asked for (DECSET 1, DECCKM), as
+/// a key typed in the window does (`a-terminal-to-use-every-day` R10).
+#[test]
+fn pane_send_follows_the_programs_cursor_key_mode() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec![
+            "sh",
+            "-c",
+            "stty -icanon -echo -icrnl min 1 time 0; printf '\\033[?1hREADY\\n'; \
+             while :; do dd bs=1 count=1 2>/dev/null | od -An -tx1; done",
+        ],
+    );
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot;
+    declare_and_see_size(
+        &mut observer_stream,
+        &mut observer_connection,
+        &tab_path_of(&pane),
+        attached.stream,
+        &mut held,
+        (80, 100),
+    );
+    wait_for_exact_line(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "READY",
+        Duration::from_secs(15),
+    );
+
+    let mut expected: Vec<String> = Vec::new();
+    for (name, bytes) in [
+        ("up", "\x1bOA"),
+        ("down", "\x1bOB"),
+        ("right", "\x1bOC"),
+        ("left", "\x1bOD"),
+        ("home", "\x1bOH"),
+        ("end", "\x1bOF"),
+        ("delete", "\x1b[3~"),
+    ] {
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(pane));
+        params.insert("key".to_string(), json!(name));
+        let response = call_and_read_reply(
+            &mut sender_stream,
+            &mut sender_connection,
+            "pane.send",
+            params,
+        );
+        assert!(
+            matches!(response, Response::Ok(Value::Null)),
+            "pane.send --key {name}: {response:?}"
+        );
+        expected.extend(bytes.bytes().map(|b| format!("{b:02x}")));
+        wait_for_hex_line_count(
+            &mut observer_stream,
+            &mut observer_connection,
+            &mut held,
+            attached.stream,
+            expected.len(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(hex_lines(&held), expected, "key {name:?}");
+    }
+
+    stop_server(&stop, handle);
+}
+
 #[test]
 fn pane_send_refuses_a_pane_with_no_running_program() {
     let (_socket_dir, socket_path, stop, handle) = start_server();

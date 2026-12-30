@@ -9,7 +9,8 @@
 //! `cli_exit_statuses.rs` rather than shared, the convention every file in
 //! this crate's `tests/` already follows.
 
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -186,4 +187,58 @@ fn server_show_and_server_stop_work_through_the_real_binary() {
     // finds nothing to talk to (doc-2 section 6's status 4).
     let show_after = run_steg(&["server", "show", "--no-autostart"], &socket_path);
     assert_eq!(show_after.status.code(), Some(4), "{show_after:?}");
+}
+
+/// `steg server stop` with no server running starts none: there is nothing to
+/// stop. With `--no-autostart` it keeps status 4, as every command does.
+#[test]
+fn server_stop_with_no_server_starts_none() {
+    let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
+    let _cleanup = ServerAtSocket(socket_path.clone());
+
+    for args in [
+        &["server", "stop"][..],
+        &["server", "stop", "--force"],
+        &["server", "stop", "--autostart"],
+    ] {
+        let stop = run_steg(args, &socket_path);
+        assert_eq!(stop.status.code(), Some(0), "{args:?}: {stop:?}");
+        assert!(stop.stdout.is_empty(), "{args:?}: {stop:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&stop.stderr),
+            "steg: no steg server is running\n",
+            "{args:?}"
+        );
+        // A server, had one been started, would have left its socket and its state.
+        assert!(!socket_path.exists(), "{args:?} left a socket");
+        assert!(
+            !support::state_home(&socket_path).exists(),
+            "{args:?} started a server"
+        );
+    }
+
+    let stop = run_steg(&["server", "stop", "--no-autostart"], &socket_path);
+    assert_eq!(stop.status.code(), Some(4), "{stop:?}");
+}
+
+/// A server that is running and cannot be reached is not reported stopped, and a socket
+/// whose server is gone is no server at all.
+#[test]
+fn server_stop_reports_a_server_it_cannot_reach_as_a_failure() {
+    let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    for args in [&["server", "stop"][..], &["server", "stop", "--force"]] {
+        let stop = run_steg(args, &socket_path);
+        assert_eq!(stop.status.code(), Some(4), "{args:?}: {stop:?}");
+        let said = String::from_utf8_lossy(&stop.stderr);
+        assert!(said.contains("Permission denied"), "{args:?}: {said}");
+        assert!(!said.contains("no steg server"), "{args:?}: {said}");
+    }
+
+    drop(listener);
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let stop = run_steg(&["server", "stop"], &socket_path);
+    assert_eq!(stop.status.code(), Some(0), "{stop:?}");
 }

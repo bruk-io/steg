@@ -30,7 +30,7 @@
 
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -160,19 +160,30 @@ fn resolve_path(options: &ConnectOptions) -> PathBuf {
 ///
 /// # Errors
 /// [`ConnectError::NoServerRunning`] when nothing is listening and
-/// `autostart` is `false`; [`ConnectError::Spawn`] when `binary` could not
+/// `autostart` is `false`; [`ConnectError::Io`] when `autostart` is `false` and the socket
+/// could not be connected to for any other reason; [`ConnectError::Spawn`] when `binary` could not
 /// be run at all; [`ConnectError::StartFailed`] when the server it became
 /// gave up; [`ConnectError::Timeout`] when a spawned server's socket never
 /// answers within `connect_timeout`.
 pub fn connect(options: &ConnectOptions) -> Result<UnixStream, ConnectError> {
     let path = resolve_path(options);
 
-    if let Ok(stream) = UnixStream::connect(&path) {
-        return Ok(stream);
-    }
-
-    if !options.autostart {
-        return Err(ConnectError::NoServerRunning);
+    match UnixStream::connect(&path) {
+        Ok(stream) => return Ok(stream),
+        // Only a socket that is not there, or that nothing listens on, is no server. Any
+        // other failure may be a running one that cannot be reached.
+        Err(err) if !options.autostart => {
+            let gone = matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            );
+            return Err(if gone {
+                ConnectError::NoServerRunning
+            } else {
+                ConnectError::Io(err)
+            });
+        }
+        Err(_) => {}
     }
 
     let mut command = Command::new(&options.binary);

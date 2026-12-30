@@ -53,6 +53,16 @@ impl From<io::Error> for Error {
     }
 }
 
+/// The steps of a write, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Create,
+    Write,
+    Flush,
+    Rename,
+    FlushFolder,
+}
+
 /// What a path is expected to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -146,6 +156,17 @@ impl StateDir {
     /// server after a crash, finds the old file or the new one and never a
     /// part of either.
     pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.write_in_stages(name, bytes, |_| Ok(()))
+    }
+
+    /// [`StateDir::write`], with `before` run ahead of each stage, so that a
+    /// test can fail any one of them.
+    fn write_in_stages(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        before: impl Fn(Stage) -> io::Result<()>,
+    ) -> Result<(), Error> {
         static WRITES: AtomicU64 = AtomicU64::new(0);
 
         self.check_folder()?;
@@ -161,8 +182,10 @@ impl StateDir {
             std::process::id(),
             WRITES.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = write_new(&temporary, bytes).and_then(|()| {
+        let written = write_new(&temporary, bytes, &before).and_then(|()| {
+            before(Stage::Rename)?;
             fs::rename(&temporary, &target)?;
+            before(Stage::FlushFolder)?;
             File::open(&self.path)?.sync_all()
         });
         if written.is_err() {
@@ -174,7 +197,12 @@ impl StateDir {
 }
 
 /// Makes `path`, which must not exist, with `bytes` in it and on the disk.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_new(
+    path: &Path,
+    bytes: &[u8],
+    before: impl Fn(Stage) -> io::Result<()>,
+) -> io::Result<()> {
+    before(Stage::Create)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -183,7 +211,9 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(path)?;
     // A umask can only have taken bits away; give the owner's back.
     file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+    before(Stage::Write)?;
     file.write_all(bytes)?;
+    before(Stage::Flush)?;
     file.sync_all()
 }
 
@@ -193,7 +223,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
-    use super::{Error, Kind, Refusal, StateDir, check};
+    use super::{Error, Kind, Refusal, Stage, StateDir, check};
     use crate::test_support::ScopedTempDir;
 
     fn mode(path: &Path) -> u32 {
@@ -238,6 +268,40 @@ mod tests {
             1,
             "no temporary file is left behind"
         );
+    }
+
+    /// Writes `new` over `old`, failing at `stage`, and gives what the file
+    /// then holds. No temporary file may be left.
+    fn after_a_failure_at(stage: Stage) -> Vec<u8> {
+        let temp = ScopedTempDir::new("state-failed-write");
+        let path = temp.path().join("steg");
+        let dir = StateDir::open(&path).unwrap();
+        dir.write("layout", b"old").unwrap();
+
+        let written = dir.write_in_stages("layout", b"new", |at| {
+            if at == stage {
+                Err(std::io::Error::other("injected"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(matches!(written, Err(Error::Io(_))), "{written:?}");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        dir.read("layout").unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_write_that_fails_before_the_rename_leaves_the_old_file() {
+        for stage in [Stage::Create, Stage::Write, Stage::Flush, Stage::Rename] {
+            assert_eq!(after_a_failure_at(stage), b"old", "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_flushing_the_folder_leaves_the_whole_new_file() {
+        // The rename is done by then: there is no old file left to keep.
+        assert_eq!(after_a_failure_at(Stage::FlushFolder), b"new");
     }
 
     #[test]

@@ -23,6 +23,7 @@ use crate::error::Error;
 use crate::id_mark;
 use crate::idle;
 use crate::runtime::Runtime;
+use crate::saved::LayoutFile;
 
 /// Why `run`'s accept loop treats one `accept()`/`try_clone()` error as safe
 /// to retry rather than as a reason to stop the whole server (TASK-1.98 AC
@@ -400,6 +401,16 @@ pub fn run(
     // real `STEG_SERVER` (TASK-1.146), never the placeholder empty
     // string `launch_spec` used to hand `pane_environment`.
     runtime.bind_server_address(socket_path);
+
+    // Named by the socket, so that servers on different sockets never share a
+    // file.
+    if let Some(folder) = &config.state_dir {
+        runtime.save_layout_to(LayoutFile::new(
+            folder,
+            socket_path,
+            &socket_path_given(None),
+        ));
+    }
 
     // Before the accept loop, so before any identifier is minted: they start
     // above everything an earlier server on this socket used, and the mark

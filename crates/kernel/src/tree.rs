@@ -268,7 +268,8 @@ impl Tree {
         let first_tab = self.ids.next_tab();
         let first_pane = self.ids.next_pane();
 
-        let mut session = Session::new(id, colour, first_tab, first_pane, PaneKind::Terminal);
+        let key = name::key(self.random.as_ref());
+        let mut session = Session::new(id, colour, first_tab, first_pane, PaneKind::Terminal, key);
         session.set_label(label).expect("already validated above");
         self.sessions.push(session);
         self.mint_and_assign_pane_name(first_pane);

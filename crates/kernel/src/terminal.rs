@@ -7644,13 +7644,6 @@ mod tests {
     }
 
     #[test]
-    fn erasing_every_character_of_the_second_row_leaves_the_first() {
-        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[20X");
-        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n\n");
-        assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\n\n");
-    }
-
-    #[test]
     fn erasing_the_display_leaves_no_mark() {
         let terminal = written(10, 4, "abcdefghijklmno\x1b[2J\x1b[1;1Hnew\x1b[2;1Hrows");
         assert_eq!(terminal.joined_text().unwrap(), "new\nrows\n\n");
@@ -7702,26 +7695,6 @@ mod tests {
         let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[M");
         assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n\n\n");
         assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\n\n\n");
-    }
-
-    #[test]
-    fn inserting_characters_in_the_first_row_keeps_the_mark() {
-        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[3@");
-        assert_eq!(terminal.joined_text().unwrap(), "   abcdefgklmno\n\n");
-        assert_eq!(
-            terminal.joined_screen_text().unwrap(),
-            "   abcdefgklmno\n\n"
-        );
-    }
-
-    #[test]
-    fn inserting_characters_in_the_second_row_keeps_the_mark() {
-        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[3@");
-        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij   klmno\n\n");
-        assert_eq!(
-            terminal.joined_screen_text().unwrap(),
-            "abcdefghij   klmno\n\n"
-        );
     }
 
     #[test]
@@ -7877,5 +7850,45 @@ mod tests {
         let terminal = written(10, 4, "abcdefghijklmno\x1b[1;10H\x1b[1J\x1b[1;1Hnew");
         assert_eq!(terminal.joined_text().unwrap(), "new\nklmno\n\n");
         assert_eq!(terminal.joined_screen_text().unwrap(), "new\nklmno\n\n");
+    }
+
+    #[test]
+    fn erasing_every_character_of_the_second_row_and_writing_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[20Xstatus");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nstatus\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nstatus\n\n"
+        );
+    }
+
+    #[test]
+    fn deleting_every_character_of_the_second_row_and_writing_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[20Pstatus");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nstatus\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nstatus\n\n"
+        );
+    }
+
+    #[test]
+    fn inserting_characters_in_the_first_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[1;1H\x1b[3@");
+        assert_eq!(terminal.joined_text().unwrap(), "   abcdefg\nklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "   abcdefg\nklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn inserting_characters_in_the_second_row_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[2;1H\x1b[3@");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\n   klmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\n   klmno\n\n"
+        );
     }
 }

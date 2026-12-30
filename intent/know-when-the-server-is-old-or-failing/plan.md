@@ -90,7 +90,7 @@ A person can try: `steg server show --json` gives the three fields.
 ### Step 2: The CLI says which side is older
 - delivers: R4, R5, R8, R13
 
-`connect_and_handshake` (`crates/steg/src/cli/connect.rs`) compares the hello it already parses and writes one line to standard error when the two are not the same build. Every command that talks to a server, `api call` and `event watch` included, goes through it once, so there is one notice per invocation. No request is added, and nothing on standard output or the exit status changes. For an older server the line names `steg server stop`, never `--force`, and says what a restart ends. For a newer one it says the CLI is older and names no step.
+`connect_and_handshake` (`crates/steg/src/cli/connect.rs`) compares the hello it already parses and writes one line to standard error when the two are not the same build. Every command that talks to a server, `api call` and `event watch` included, goes through it once, so there is one notice per invocation; `server start` with a server already running is the exception, and `keep_server_up`, which asks that server to stay up, says the same line. No request is added, and nothing on standard output or the exit status changes. For an older server the line names `steg server stop`, never `--force`, and says what a restart ends. For a newer one it says the CLI is older and names no step.
 
 What a restart ends and what comes back is worded by one pure function in `crates/sdk/src/ending.rs` (new), used here, in step 3 and by the window. It takes what the running server says comes back. Today the only value is "nothing": every session, tab, split and running program ends. `restore-layout-after-restart` owns the rule, and its work adds the other values.
 

@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use steg_sdk::{
-    ApiError, ClientKind, ConnectError, ConnectOptions, Connection, Description, ErrorCode,
-    Follows, Method, Response, WaitError, WireRole, connect_handshaken, description,
-    parse_server_hello, wait_for,
+    ApiError, BUILD, ClientKind, ComesBack, ConnectError, ConnectOptions, Connection, Description,
+    ErrorCode, Follows, Method, Response, ServerAge, ServerHello, WaitError, WireRole,
+    compare_builds, connect_handshaken, description, parse_server_hello, wait_for,
+    what_a_restart_ends,
 };
 
 use super::console::{Printed, note, print};
@@ -219,7 +220,10 @@ pub(super) fn connect_and_handshake(
     };
 
     match parse_server_hello(&hello_payload) {
-        Ok(hello) => note(verbose, &format!("connected to {}", hello.server)),
+        Ok(hello) => {
+            note(verbose, &format!("connected to {}", hello.server));
+            tell_server_age(&hello);
+        }
         Err(message) => {
             eprintln!("steg: {message}");
             return Err(protocol_refused_status());
@@ -229,9 +233,35 @@ pub(super) fn connect_and_handshake(
     Ok((stream, Connection::new(WireRole::Client, description())))
 }
 
+/// Says on standard error, in one line, that the server and this `steg` are different builds,
+/// and which is older. One nobody can read is not worth failing over.
+fn tell_server_age(hello: &ServerHello) {
+    if let Some(notice) = age_notice(compare_builds(&BUILD, hello.build.as_ref())) {
+        let _ = writeln!(std::io::stderr(), "steg: {notice}");
+    }
+}
+
+/// The notice for `age`, or none when the two are the same build. It never names `--force`,
+/// which would end sessions without asking.
+fn age_notice(age: ServerAge) -> Option<String> {
+    match age {
+        ServerAge::Same => None,
+        // No server says yet what it brings back.
+        ServerAge::ServerOlder => Some(format!(
+            "the running server is an older build than this steg; restart it with \
+             `steg server stop`: {}",
+            what_a_restart_ends(ComesBack::default())
+        )),
+        ServerAge::ServerNewer => {
+            Some("this steg is an older build than the running server".to_owned())
+        }
+    }
+}
+
 /// Asks the server that is already running to stay up with no clients, as one
-/// started explicitly does (doc-8 R3). Starts none, and prints nothing: one
-/// that stops by itself just now is the caller's to replace, not a failure.
+/// started explicitly does (doc-8 R3). Starts none, and prints nothing but that
+/// the server is another build: one that stops by itself just now is the
+/// caller's to replace, not a failure.
 ///
 /// # Errors
 /// Whatever kept the server from being asked or from answering.
@@ -247,7 +277,7 @@ pub fn keep_server_up() -> Result<(), ConnectError> {
     let client = format!("steg-cli/{}", env!("CARGO_PKG_VERSION"));
     let (mut stream, hello) =
         connect_handshaken(&options, &client, ClientKind::Cli, None, None, None, None)?;
-    parse_server_hello(&hello).map_err(other)?;
+    let hello = parse_server_hello(&hello).map_err(other)?;
 
     let mut connection = Connection::new(WireRole::Client, description());
     let (id, bytes) = connection
@@ -255,7 +285,10 @@ pub fn keep_server_up() -> Result<(), ConnectError> {
         .map_err(|err| other(err.message))?;
     stream.write_all(&bytes).map_err(ConnectError::Io)?;
     match block_until_reply(&mut stream, &mut connection, id)? {
-        Response::Ok(_) => Ok(()),
+        Response::Ok(_) => {
+            tell_server_age(&hello);
+            Ok(())
+        }
         Response::Error(err) => Err(other(err.message)),
     }
 }

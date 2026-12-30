@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, flag, method, program, switch, target};
+use super::shared::{FIRST, field, flag, method, program, switch, target};
 
 /// The five words of [`crate::Colour`], which `methods::tests` holds them to.
 pub(super) fn colour() -> ValueKind {
@@ -50,7 +50,7 @@ pub(super) fn session_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "show"),
@@ -68,7 +68,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "new"),
@@ -93,10 +93,11 @@ pub(super) fn session_methods() -> Vec<Method> {
             ],
             returns: Returns::Identifier {
                 of: "session".into(),
+                field: "id".into(),
             },
             errors: vec![ErrorCode::BadRequest, ErrorCode::ProgramFailed],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "close"),
@@ -115,7 +116,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::ProgramRunning,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "move"),
@@ -138,7 +139,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::PositionOutOfRange,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "set"),
@@ -156,7 +157,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "unset"),
@@ -174,7 +175,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("session", "focus"),
@@ -201,7 +202,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::NotImplementedYet,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

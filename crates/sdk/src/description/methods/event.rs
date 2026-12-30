@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Event, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, flag, method, switch, target};
+use super::shared::{FIRST, field, flag, method, switch, target};
 
 pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
     vec![Method {
@@ -44,7 +44,7 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
                 field("event", ValueKind::Text, "The event's name"),
                 field(
                     "data",
-                    ValueKind::Text,
+                    ValueKind::Structured,
                     "The event's own fields, as a JSON object",
                 ),
             ],
@@ -54,7 +54,7 @@ pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
             ErrorCode::NoSuchTarget,
             ErrorCode::AmbiguousTarget,
         ],
-        since: VERSION,
+        since: FIRST,
     }]
 }
 
@@ -79,13 +79,13 @@ pub(super) fn events() -> Vec<Event> {
                 field("id", ValueKind::Text, "The new session's identifier"),
                 field("label", ValueKind::Text, "Its label, if it has one"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "session.closed".into(),
             summary: "A session ended, and with it every tab and pane in it".into(),
             fields: vec![field("id", ValueKind::Text, "The session's identifier")],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "session.changed".into(),
@@ -100,7 +100,7 @@ pub(super) fn events() -> Vec<Event> {
                     "Its one-based position among the sessions now",
                 ),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "tab.created".into(),
@@ -110,19 +110,19 @@ pub(super) fn events() -> Vec<Event> {
                 field("session", ValueKind::Text, "The session it was created in"),
                 field("label", ValueKind::Text, "Its label, if it has one"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "tab.closed".into(),
             summary: "A tab ended, and with it every pane in it".into(),
             fields: vec![field("id", ValueKind::Text, "The tab's identifier")],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "tab.focused".into(),
             summary: "A tab became the current tab of its session, whatever caused it".into(),
             fields: path_fields(),
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "tab.layout_changed".into(),
@@ -134,7 +134,7 @@ pub(super) fn events() -> Vec<Event> {
                 field("tab", ValueKind::Text, "The tab"),
                 field(
                     "layout",
-                    ValueKind::Text,
+                    ValueKind::Structured,
                     "Its new layout, whole, as its own JSON shape",
                 ),
                 field(
@@ -143,7 +143,7 @@ pub(super) fn events() -> Vec<Event> {
                     "The pane that fills the tab, if any",
                 ),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.created".into(),
@@ -153,13 +153,13 @@ pub(super) fn events() -> Vec<Event> {
                 field("tab", ValueKind::Text, "The tab it was created in"),
                 field("label", ValueKind::Text, "Its label, if it has one"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.closed".into(),
             summary: "A pane ended, and with it whatever ran in it".into(),
             fields: vec![field("id", ValueKind::Text, "The pane's identifier")],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.changed".into(),
@@ -173,7 +173,7 @@ pub(super) fn events() -> Vec<Event> {
                     "The name it goes by now: its label, or else its generated one",
                 ),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.focused".into(),
@@ -181,7 +181,7 @@ pub(super) fn events() -> Vec<Event> {
                       became current with it, `tab.focused` says both"
                 .into(),
             fields: path_fields(),
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.cwd_changed".into(),
@@ -190,7 +190,7 @@ pub(super) fn events() -> Vec<Event> {
                 field("pane", ValueKind::Text, "The pane"),
                 field("cwd", ValueKind::Path, "Its new working directory"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.title_changed".into(),
@@ -199,13 +199,13 @@ pub(super) fn events() -> Vec<Event> {
                 field("pane", ValueKind::Text, "The pane"),
                 field("title", ValueKind::Text, "Its new title"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.bell".into(),
             summary: "A pane's program rang the bell".into(),
             fields: vec![field("pane", ValueKind::Text, "The pane")],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.exited".into(),
@@ -214,7 +214,7 @@ pub(super) fn events() -> Vec<Event> {
                 field("pane", ValueKind::Text, "The pane"),
                 field("exit_code", ValueKind::Integer, "The program's exit code"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "pane.status_changed".into(),
@@ -223,11 +223,11 @@ pub(super) fn events() -> Vec<Event> {
                 field("pane", ValueKind::Text, "The pane"),
                 field(
                     "status",
-                    ValueKind::Text,
+                    ValueKind::Structured,
                     "The new status, as its own JSON shape, or none",
                 ),
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Event {
             name: "setting.changed".into(),
@@ -236,7 +236,7 @@ pub(super) fn events() -> Vec<Event> {
                 field("name", ValueKind::Text, "The setting's name"),
                 field("value", ValueKind::Text, "Its new value"),
             ],
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

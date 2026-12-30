@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, method, required_target, switch};
+use super::shared::{FIRST, field, method, required_target, switch};
 
 pub(super) fn client_fields() -> Vec<Field> {
     vec![
@@ -15,7 +15,7 @@ pub(super) fn client_fields() -> Vec<Field> {
         field("label", ValueKind::Text, "Its label, if it has one"),
         field(
             "sessions",
-            ValueKind::Text,
+            ValueKind::Structured,
             "The sessions it views, as a JSON array of identifiers",
         ),
         field(
@@ -34,14 +34,14 @@ pub(super) fn client_methods() -> Vec<Method> {
             details: String::new(),
             params: vec![
                 switch("all", "Command line clients as well, not just the app's")
-                    .with_off_summary("Only the app's own clients (the default)"),
+                    .with_off_summary("Every client but the command line's (the default)"),
             ],
             returns: Returns::Records {
                 fields: client_fields(),
             },
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("client", "show"),
@@ -57,7 +57,7 @@ pub(super) fn client_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

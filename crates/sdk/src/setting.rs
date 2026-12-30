@@ -115,7 +115,7 @@ mod tests {
             assert!(
                 !matches!(
                     setting.value,
-                    ValueKind::Target | ValueKind::Path | ValueKind::Argv
+                    ValueKind::Target | ValueKind::Path | ValueKind::Argv | ValueKind::Structured
                 ),
                 "{} declares {:?}, which is not a value a setting can hold inline",
                 setting.name,

@@ -647,3 +647,24 @@ fn a_sessions_colour_is_set_with_the_words_of_the_five() {
     assert_eq!(colour.value, ValueKind::Choice(words.to_vec()));
     assert!(!colour.required);
 }
+
+/// `since` says when a thing was added, so one added after the first version
+/// cannot claim to have been in it, nor any a version not yet spoken.
+#[test]
+fn since_is_the_first_version_for_what_was_in_it_and_later_for_the_rest() {
+    let api = description();
+    let first = crate::description::Version { major: 1, minor: 0 };
+    let original = doc_2_section_8_plus_pane_page_and_pane_find();
+    for method in &api.methods {
+        let was_first = original.contains(&(method.name.noun.as_str(), method.name.verb.as_str()));
+        assert_eq!(method.since == first, was_first, "{}", method.name.dotted());
+    }
+    for since in api
+        .methods
+        .iter()
+        .map(|m| m.since)
+        .chain(api.events.iter().map(|e| e.since))
+    {
+        assert!((since.major, since.minor) <= (api.api_version.major, api.api_version.minor));
+    }
+}

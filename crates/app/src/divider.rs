@@ -102,6 +102,37 @@ impl Divider {
     }
 }
 
+/// The border of `pane` that a move towards `direction` moves: for left and right the one on its
+/// right, or on its left where it has none there, and for up and down the one below it, or above.
+/// `None` where `pane` has no border that way.
+pub(crate) fn border_to_move(
+    layout: &Layout,
+    pane: PaneId,
+    direction: Direction,
+) -> Option<Divider> {
+    let (after, before) = match direction.orientation() {
+        Orientation::Horizontal => (Direction::Right, Direction::Left),
+        Orientation::Vertical => (Direction::Down, Direction::Up),
+    };
+    let split = layout
+        .bordering_split(pane, after)
+        .or_else(|| layout.bordering_split(pane, before))?;
+    let Layout::Split {
+        orientation,
+        first,
+        second,
+        ..
+    } = split
+    else {
+        return None;
+    };
+    Some(Divider {
+        before: *first.leaves().last()?,
+        after: *second.leaves().first()?,
+        orientation: *orientation,
+    })
+}
+
 /// Where a divider is on screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Place {
@@ -198,7 +229,31 @@ fn ratio_from_drag(
         .unwrap_or(start)
 }
 
-/// A divider being dragged, or let go of while the server has yet to put it where it was left.
+/// The ratio one cell from `from` towards `direction`, or `None` where the side that gives up
+/// the cell would pass its limit. Only that side is asked about, so that a side already under the
+/// smallest pane can still be made larger.
+fn ratio_one_cell_on(
+    from: Ratio,
+    direction: Direction,
+    cells: u16,
+    limits: Limits,
+) -> Option<Ratio> {
+    let cell = from.first_cells(cells);
+    let next = if direction.is_before() {
+        cell.checked_sub(1)?
+    } else {
+        cell.checked_add(1).filter(|next| *next < cells)?
+    };
+    let ratio = Ratio::at_cell(next, cells);
+    let is_within = if direction.is_before() {
+        fraction(ratio) >= limits.least
+    } else {
+        fraction(ratio) <= limits.most
+    };
+    (is_within && ratio.first_cells(cells) == next).then_some(ratio)
+}
+
+/// A divider being dragged, or moved from the palette, or let go of while the server has yet to put it where it was left.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Drag {
     pub(crate) divider: Divider,
@@ -237,6 +292,50 @@ impl Drag {
             asked: earlier.and_then(|drag| drag.asked),
             tries: 0,
         }
+    }
+
+    /// The divider at `place`, to be moved by [`Self::nudge`] with no button held: `earlier`
+    /// itself if it is for the same divider, so that moves add up.
+    pub(crate) fn unheld(place: &Place, earlier: Option<Self>) -> Self {
+        let same = earlier.filter(|drag| drag.divider == place.divider);
+        Self {
+            is_held: false,
+            ..same.unwrap_or_else(|| Self {
+                divider: place.divider,
+                from: (place.ratio, 0.0),
+                wanted: place.ratio,
+                is_held: false,
+                asked: earlier.and_then(|drag| drag.asked),
+                tries: 0,
+            })
+        }
+    }
+
+    /// Moves the border one cell towards `direction` from where it is drawn. Returns whether it
+    /// moved: it does not where the side it takes from would be under what a drag allows.
+    pub(crate) fn nudge(
+        &mut self,
+        layout: &Layout,
+        places: &[Place],
+        tab: GridSize,
+        smallest: Size<Pixels>,
+        direction: Direction,
+    ) -> bool {
+        let Some(place) = places.iter().find(|place| place.divider == self.divider) else {
+            return false;
+        };
+        let (Some(cells), Some(limits)) = (
+            self.divider.cells(layout, tab),
+            limits(layout, place, smallest),
+        ) else {
+            return false;
+        };
+        let Some(wanted) = ratio_one_cell_on(self.wanted, direction, cells, limits) else {
+            return false;
+        };
+        self.wanted = wanted;
+        self.tries = 0;
+        true
     }
 
     /// Follows the pointer to `point`. Returns whether the border moved.
@@ -382,8 +481,11 @@ mod tests {
     use gpui::{Bounds, point, px, size};
     use steg_sdk::{Direction, Layout, Orientation, PaneId, Ratio};
 
-    use super::{Limits, SMALLEST_PANE, place_at, ratio_from_drag, split_fits};
+    use super::{
+        Divider, Drag, Limits, SMALLEST_PANE, border_to_move, place_at, ratio_from_drag, split_fits,
+    };
     use crate::layout::{dividers, pane_rectangles};
+    use crate::size::GridSize;
 
     fn split(orientation: Orientation, permille: u16, first: Layout, second: Layout) -> Layout {
         Layout::Split {
@@ -435,6 +537,97 @@ mod tests {
             most: 0.4,
         };
         assert_eq!(ratio_from_drag(half, 80.0, 800.0, 100, none), half);
+    }
+
+    fn border(layout: &Layout, id: u64, direction: Direction) -> Option<(u64, u64)> {
+        let divider = border_to_move(layout, PaneId::from_raw(id), direction)?;
+        Some((divider.before.into_raw(), divider.after.into_raw()))
+    }
+
+    /// 1 beside 2, beside 3, with 4 under all three.
+    #[test]
+    fn the_border_moved_is_the_one_after_the_pane_or_else_the_one_before() {
+        let across = Orientation::Horizontal;
+        let three = split(across, 500, split(across, 500, pane(1), pane(2)), pane(3));
+        let layout = split(Orientation::Vertical, 500, three, pane(4));
+        for direction in [Direction::Left, Direction::Right] {
+            assert_eq!(border(&layout, 1, direction), Some((1, 2)));
+            // The border on its right is that of the split further out.
+            assert_eq!(border(&layout, 2, direction), Some((2, 3)));
+            // Nothing on its right, so the one on its left.
+            assert_eq!(border(&layout, 3, direction), Some((2, 3)));
+        }
+        for direction in [Direction::Up, Direction::Down] {
+            // The one below, for a pane above, and the one above for the pane at the bottom.
+            assert_eq!(border(&layout, 2, direction), Some((3, 4)));
+            assert_eq!(border(&layout, 4, direction), Some((3, 4)));
+        }
+    }
+
+    #[test]
+    fn a_pane_with_no_border_that_way_has_none_to_move() {
+        let layout = split(Orientation::Horizontal, 500, pane(1), pane(2));
+        for direction in [Direction::Up, Direction::Down] {
+            assert_eq!(border(&layout, 1, direction), None);
+        }
+        assert_eq!(border(&pane(1), 1, Direction::Right), None);
+    }
+
+    /// The ratios a nudge of pane 1's right border goes through, in cells, until it stops.
+    fn nudged(layout: &Layout, direction: Direction) -> Vec<u16> {
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(618.0), px(400.0)));
+        let places = dividers(layout, content);
+        let divider = border_to_move(layout, PaneId::from_raw(1), direction).expect("a border");
+        let place = places
+            .iter()
+            .find(|place| place.divider == divider)
+            .expect("it is drawn");
+        let tab = GridSize {
+            columns: 60,
+            rows: 24,
+        };
+        let cells = divider_cells(divider, layout, tab);
+        let mut drag = Drag::unheld(place, None);
+        let mut stops = Vec::new();
+        while drag.nudge(layout, &places, tab, SMALLEST_PANE, direction) {
+            stops.push(drag.wanted.first_cells(cells));
+            assert!(stops.len() <= usize::from(cells), "it stops");
+        }
+        stops
+    }
+
+    fn divider_cells(divider: Divider, layout: &Layout, tab: GridSize) -> u16 {
+        divider.cells(layout, tab).expect("the split is there")
+    }
+
+    /// 600px for the two panes and the gap, so the smallest, 200px and half the gap, is 203px:
+    /// 21 of the 60 columns at the least, and 39 at the most.
+    #[test]
+    fn a_nudge_goes_one_cell_at_a_time_and_stops_at_the_smallest_pane() {
+        let layout = split(Orientation::Horizontal, 500, pane(1), pane(2));
+        assert_eq!(
+            nudged(&layout, Direction::Right),
+            (31..=39).collect::<Vec<_>>()
+        );
+        let left: Vec<_> = (21..=29).rev().collect();
+        assert_eq!(nudged(&layout, Direction::Left), left);
+    }
+
+    #[test]
+    fn a_side_already_under_the_smallest_pane_can_be_made_larger_and_no_smaller() {
+        let layout = split(Orientation::Horizontal, 200, pane(1), pane(2));
+        assert_eq!(nudged(&layout, Direction::Left), Vec::<u16>::new());
+        assert_eq!(nudged(&layout, Direction::Right).first(), Some(&13));
+    }
+
+    /// Pane 2 is itself split across, so it needs twice the room.
+    #[test]
+    fn a_nudge_stops_where_a_split_inside_has_no_more_room() {
+        let across = Orientation::Horizontal;
+        let inner = split(across, 500, pane(2), pane(3));
+        let layout = split(across, 300, pane(1), inner);
+        // From 18 columns; alone, pane 2 would let it go on to 39.
+        assert_eq!(nudged(&layout, Direction::Right), [19]);
     }
 
     /// 1 beside 2 over 3, with 3 itself beside 4: three splits, three gaps.

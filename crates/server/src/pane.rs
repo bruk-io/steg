@@ -3694,13 +3694,13 @@ mod attach_tests {
             .arm(attachment_id, Arc::clone(&frames.outbound))
             .unwrap();
 
-        // The pty's own line discipline echoes this, and `cat` relays it
-        // back too - either way, "hello" lands on the screen, possibly
-        // over more than one update (the two echoes, or the tick simply
-        // catching the write mid-flight) - applied here exactly as a real
-        // client would, onto its own held copy, rather than assumed to
-        // land whole in the very first frame.
-        handle.send_input(b"hello\r\n".to_vec()).unwrap();
+        // The pty's own line discipline echoes this, and `cat` then writes
+        // it back: two lines, in one update or several, applied here as a
+        // real client would onto its own held copy. Both have to land
+        // before the detach below. `cat`'s copy, left unread, is an update
+        // sent while still attached, which the quiet check after the
+        // detach would take for one sent after it.
+        handle.send_input(b"hello\n".to_vec()).unwrap();
 
         let mut held = attached_screen;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3712,12 +3712,13 @@ mod attach_tests {
             );
             assert_eq!(frame_stream, stream);
             apply_update(&mut held, update);
-            if screen_text(&held).contains("hello") {
+            // Both lines and the cursor under them: nothing is left to come.
+            if screen_text(&held).matches("hello").count() == 2 && held.cursor.y == 2 {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "never saw the echoed input land, holding: {:?}",
+                "never saw both copies of the input land, holding: {:?}",
                 screen_text(&held)
             );
         }

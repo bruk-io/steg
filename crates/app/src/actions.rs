@@ -72,14 +72,17 @@ pub(crate) enum PaneAction {
     Close,
     /// Move to the pane on this side of it, or round to the far edge when there is none.
     Focus(Direction),
+    /// Move a border of it one cell this way.
+    MoveBorder(Direction),
 }
 
 impl PaneAction {
-    /// Whether holding the key down does it again. Only a move does: a key held a moment too
+    /// Whether holding the key down does it again. Only a move does, of the keyboard or of a
+    /// border: a key held a moment too
     /// long must not close several panes, or fill the tab with new ones.
     pub(crate) fn repeats(self) -> bool {
         match self {
-            Self::Focus(_) => true,
+            Self::Focus(_) | Self::MoveBorder(_) => true,
             Self::Split(_) | Self::Close => false,
         }
     }
@@ -142,7 +145,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 33] = [
+pub(crate) static TABLE: [Entry; 37] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -150,6 +153,10 @@ pub(crate) static TABLE: [Entry; 33] = [
     listed(COMMAND_OPTION, "right", Action::Pane(PaneAction::Focus(Direction::Right)), "Pane: Go right"),
     listed(COMMAND_OPTION, "up", Action::Pane(PaneAction::Focus(Direction::Up)), "Pane: Go up"),
     listed(COMMAND_OPTION, "down", Action::Pane(PaneAction::Focus(Direction::Down)), "Pane: Go down"),
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Left)), title: Some("Pane: Move border left") },
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Right)), title: Some("Pane: Move border right") },
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Up)), title: Some("Pane: Move border up") },
+    Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Down)), title: Some("Pane: Move border down") },
     listed(COMMAND, "c", Action::Copy, "Pane: Copy"),
     listed(COMMAND, "v", Action::Paste, "Pane: Paste"),
     listed(COMMAND, "f", Action::Find, "Pane: Find\u{2026}"),
@@ -331,6 +338,10 @@ mod tests {
             ("Pane: Go right", "⌥⌘→"),
             ("Pane: Go up", "⌥⌘↑"),
             ("Pane: Go down", "⌥⌘↓"),
+            ("Pane: Move border left", ""),
+            ("Pane: Move border right", ""),
+            ("Pane: Move border up", ""),
+            ("Pane: Move border down", ""),
             ("Pane: Copy", "⌘C"),
             ("Pane: Paste", "⌘V"),
             ("Pane: Find…", "⌘F"),

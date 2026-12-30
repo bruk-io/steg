@@ -171,7 +171,10 @@ where
     let id = (name, pane.into_raw());
     let state = match action {
         PaneAction::Split(direction) if !split_fits(direction) => icon_button::State::CannotBeUsed,
-        PaneAction::Split(_) | PaneAction::Close | PaneAction::Focus(_) => pointer.state(button),
+        PaneAction::Split(_)
+        | PaneAction::Close
+        | PaneAction::Focus(_)
+        | PaneAction::MoveBorder(_) => pointer.state(button),
     };
     Some(control(
         id,

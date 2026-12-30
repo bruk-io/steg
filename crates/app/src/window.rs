@@ -4271,10 +4271,10 @@ impl Phase {
             self.begin_reconciliation_cycle();
             return false;
         }
-        if let Reconciliation::AwaitingAttaches { fresh, .. } = &mut attachment.reconciliation {
-            if take_borders(tab, layout, fresh.id, &mut fresh.layout) {
-                fresh.zoomed = zoomed;
-            }
+        if let Reconciliation::AwaitingAttaches { fresh, .. } = &mut attachment.reconciliation
+            && take_borders(tab, layout, fresh.id, &mut fresh.layout)
+        {
+            fresh.zoomed = zoomed;
         }
         for record in &mut attachment.tabs {
             if take_borders(tab, layout, record.id, &mut record.layout) {
@@ -9807,7 +9807,7 @@ mod reconciliation_cycle_tests {
                 *current_pane = settled.current_pane;
             }
             declare_sizes_for_layout(
-                &crate::layout::pane_rectangles(&layout, content),
+                &crate::layout::pane_rectangles(layout, content),
                 content,
                 panes,
                 writer,

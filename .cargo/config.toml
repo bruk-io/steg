@@ -26,4 +26,4 @@ ZIG_GLOBAL_CACHE_DIR = { value = "target/zig-global-cache", relative = true }
 # `target/` linking the old engine. It does watch this variable, which it otherwise reads only
 # to download the source, never done while `GHOSTTY_SOURCE_DIR` is set. It names steg's patch
 # to the engine by its hash: a changed patch rebuilds the engine (third_party/README.md).
-GHOSTTY_SOURCE_URL = "vendored+ghostty-wrap-marks.patch:sha256:52220f0cf91e13e4c6f8725fcde96278d9725b0039252d7e3c5acc4d60be1157"
+GHOSTTY_SOURCE_URL = "vendored+ghostty-wrap-marks.patch:sha256:cc0ede661f5add55b06edca272d2f54e02a9ae4793cadf07cd5533ec97bf6bdc"

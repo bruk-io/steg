@@ -1771,6 +1771,12 @@ pub inline fn scrollClear(self: *Screen) !void {
         self.cursorReload();
     }
 
+    // steg: a screen with no scrollback discards rows from its own top, so
+    // the last row kept above it would be joined to whatever comes there.
+    if (self.no_scrollback) {
+        if (self.pages.getTopLeft(.active).up(1)) |p| p.rowAndCell().row.wrap = false;
+    }
+
     if (comptime build_options.kitty_graphics) {
         // No matter what, scrolling marks our image state as dirty since
         // it could move placements. If there are no placements or no images
@@ -2236,7 +2242,7 @@ pub inline fn resize(
     }
 
     // steg: see the end of this function.
-    const steg_cut = !opts.reflow and opts.cols < self.pages.cols;
+    const steg_resized = !opts.reflow and opts.cols != self.pages.cols;
 
     // Perform the resize operation.
     try tw.check(.pages);
@@ -2259,11 +2265,15 @@ pub inline fn resize(
     // Resizing moves image placements, so mark their geometry as dirty.
     if (comptime build_options.kitty_graphics) self.kitty_images.markDirty();
 
-    // steg: narrowed without reflow, every row lost its right edge, so no
-    // row continues the one above it any longer.
-    if (steg_cut) {
+    // steg: with a new width and no reflow, no row ends where it did, so none
+    // wraps onto the next any longer.
+    if (steg_resized) {
         var it = self.pages.rowIterator(.right_down, .{ .screen = .{} }, null);
-        while (it.next()) |p| p.rowAndCell().row.wrap_continuation = false;
+        while (it.next()) |p| {
+            const row = p.rowAndCell().row;
+            row.wrap = false;
+            row.wrap_continuation = false;
+        }
     }
 
     // If we have no scrollback and we shrunk our rows, we must explicitly

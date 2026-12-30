@@ -85,6 +85,14 @@ previous_char: ?u21 = null,
 /// clears it.
 steg_fresh_wrap: bool = false,
 
+/// steg: the cell last written in a last column, and what was written there.
+/// A pending wrap outlives a scroll and a cursor restore, so printWrap joins
+/// only where the cell it leaves is still this one. The pointer is compared and
+/// never read.
+steg_edge: ?StegEdge = null,
+/// steg: steg_edge as it was when the cursor was last saved.
+steg_saved_edge: ?StegEdge = null,
+
 /// The modes that this terminal currently has active.
 modes: modespkg.ModeState = .{},
 
@@ -1042,7 +1050,11 @@ fn printSliceFill(
                 }
                 cursor.page_row.dirty = true;
                 if (style_id != style.default_id) cursor.page_row.styled = true;
+                // steg: see stegCellsChanged.
+                self.stegCellsChanged(cursor.x, cursor.x + 1);
                 cells[0] = spacer;
+                // steg: see steg_edge.
+                if (right_limit == self.cols) self.stegWroteEdge(&cells[0]);
                 try self.printWrap();
                 continue :outer;
             }
@@ -1251,10 +1263,13 @@ fn printSliceFill(
             cursor.page_row.dirty = true;
             if (style_id != style.default_id) cursor.page_row.styled = true;
 
-            // steg: see stegCellsChanged.
-            if (!self.steg_fresh_wrap) self.stegCellsChanged(cursor.x, cursor.x + k)
-            else if (cursor.x + k >= self.cols) self.stegBreakBelow();
+            // steg: see stegCellsChanged, and steg_edge. The write that
+            // wrapped is not an edit of the row it wrapped onto.
+            const continued = cursor.page_row.wrap_continuation;
+            self.stegCellsChanged(cursor.x, cursor.x + k);
+            if (self.steg_fresh_wrap) cursor.page_row.wrap_continuation = continued;
             self.steg_fresh_wrap = false;
+            if (cursor.x + k == self.cols) self.stegWroteEdge(&cells[k - 1]);
 
             self.previous_char = @intCast(cps[printed + k / cells_per_cp - 1]);
             printed += k / cells_per_cp;
@@ -1589,10 +1604,12 @@ pub fn print(self: *Terminal, c: u21) !void {
     {
         // steg: the blanks are made for this character, so they are not
         // an edit of the row it has just wrapped onto. Its own write is
-        // what judges the continuation mark.
+        // what judges the continuation mark. At any other time the insert
+        // is an edit like any other.
+        const fresh = self.steg_fresh_wrap;
         const continued = self.screens.active.cursor.page_row.wrap_continuation;
         self.insertBlanks(width);
-        self.screens.active.cursor.page_row.wrap_continuation = continued;
+        if (fresh) self.screens.active.cursor.page_row.wrap_continuation = continued;
     }
 
     switch (width) {
@@ -1708,11 +1725,8 @@ fn writeCell(
         if (x == 0 or (x == 1 and cell.wide == .spacer_tail and wide != .spacer_tail)) {
             if (!self.steg_fresh_wrap) self.stegBreakAbove();
         }
-        if (x == self.cols - 1 or
-            (x + 2 == self.cols and cell.wide == .wide and wide != .wide))
-        {
-            self.stegBreakBelow();
-        }
+        const cells = @as([*]const Cell, @ptrCast(cell)) - x;
+        if (self.stegReachesEnd(cells, @as(usize, x) + 1)) self.stegBreakBelow();
         self.steg_fresh_wrap = false;
     }
 
@@ -1740,7 +1754,11 @@ fn writeCell(
                 // wrapped from the previous row, leaving a spacer_head
                 // at the end of that row. Clear it so the previous row
                 // doesn't keep a stale spacer_head.
-                if (self.screens.active.cursor.y > 0 and self.screens.active.cursor.x <= 1) {
+                // steg: a second half written here is of the wide character
+                // just written in the first column, whose gap this is.
+                if (self.screens.active.cursor.y > 0 and self.screens.active.cursor.x <= 1 and
+                    wide != .spacer_tail)
+                {
                     const head_cell = self.screens.active.cursorCellEndOfPrev();
                     if (head_cell.wide == .spacer_head) head_cell.wide = .narrow;
                 }
@@ -1800,6 +1818,10 @@ fn writeCell(
 
     // Keep track if we had a hyperlink so we can unset it.
     const had_hyperlink = cell.hyperlink;
+    // steg: see steg_edge. Read before the hyperlink, which can move the page.
+    defer if (self.screens.active.cursor.x == self.cols - 1) {
+        self.stegWroteEdge(self.screens.active.cursor.page_cell);
+    };
 
     // Write
     cell.* = .{
@@ -1876,10 +1898,54 @@ fn stegBreakBelow(self: *Terminal) void {
     }
 }
 
-/// steg: the cells [start, end) of the cursor's row were replaced or removed.
+/// steg: see steg_edge.
+const StegEdge = struct {
+    cell: *const Cell,
+    wide: Cell.Wide,
+    codepoint: u21,
+
+    /// The text of a wide character's second half is in its first.
+    fn of(cell: *const Cell) StegEdge {
+        const text: *const Cell = if (cell.wide == .spacer_tail)
+            &(@as([*]const Cell, @ptrCast(cell)) - 1)[0]
+        else
+            cell;
+        return .{ .cell = cell, .wide = cell.wide, .codepoint = text.codepoint() };
+    }
+};
+
+/// steg: `cell`, in a last column, has just been written.
+fn stegWroteEdge(self: *Terminal, cell: *const Cell) void {
+    self.steg_edge = .of(cell);
+}
+
+/// steg: whether the cursor's cell is as it was written in a last column.
+fn stegAtEdge(self: *const Terminal) bool {
+    const edge = self.steg_edge orelse return false;
+    return std.meta.eql(edge, StegEdge.of(self.screens.active.cursor.page_cell));
+}
+
+/// steg: the cells [start, end) of the cursor's row are about to be replaced
+/// or removed. Asked before the edit, which blanks the other half of a wide
+/// character it reaches: that half may be the cell at an edge.
 fn stegCellsChanged(self: *Terminal, start: usize, end: usize) void {
-    if (start == 0) self.stegBreakAbove();
-    if (end >= self.cols) self.stegBreakBelow();
+    const cursor = &self.screens.active.cursor;
+    const cells = @as([*]const Cell, @ptrCast(cursor.page_cell)) - cursor.x;
+    if (start == 0 or (start == 1 and cells[1].wide == .spacer_tail)) {
+        self.stegBreakAbove();
+    }
+    if (self.stegReachesEnd(cells, end)) self.stegBreakBelow();
+}
+
+/// steg: whether an edit of the cells of the cursor's row up to `end` reaches
+/// the last of its text. Half a wide character takes the other half with it.
+/// Where the last cell is the gap before a wide character that did not fit, the
+/// text ends a column short of the edge.
+fn stegReachesEnd(self: *const Terminal, cells: [*]const Cell, end: usize) bool {
+    if (end >= self.cols) return true;
+    const reach = end + @intFromBool(cells[end - 1].wide == .wide);
+    return reach >= self.cols or
+        (reach + 1 == self.cols and cells[reach].wide == .spacer_head);
 }
 
 fn printWrap(self: *Terminal) !void {
@@ -1888,13 +1954,20 @@ fn printWrap(self: *Terminal) !void {
     // middle due to a right margin.
     const cursor: *Screen.Cursor = &self.screens.active.cursor;
     const mark_wrap = cursor.x == self.cols - 1;
-    if (mark_wrap) cursor.page_row.wrap = true;
+    if (mark_wrap) {
+        cursor.page_row.wrap = true;
+        // steg: a row under this one may still be marked as continuing a row
+        // that was here before. The mark is made again below, where the text
+        // goes to that row.
+        self.stegBreakBelow();
+    }
 
     // steg: the wrapped text continues the row it left only if it goes to
     // another row, from that row's first column, after a last column. Below
     // a scroll region the screen's last row wraps onto itself, and at the
     // bottom of a region, outside its side margins, nothing moves either.
     const steg_joins = mark_wrap and
+        self.stegAtEdge() and
         self.scrolling_region.left == 0 and
         !(cursor.y == self.rows - 1 and cursor.y > self.scrolling_region.bottom) and
         !(cursor.y == self.scrolling_region.bottom and
@@ -2146,6 +2219,8 @@ pub fn cursorLeft(self: *Terminal, count_req: usize) void {
 /// is kept per screen (main / alternative). If for the current screen state
 /// was already saved it is overwritten.
 pub fn saveCursor(self: *Terminal) void {
+    // steg: see steg_edge.
+    self.steg_saved_edge = self.steg_edge;
     self.screens.active.saved_cursor = .{
         .x = self.screens.active.cursor.x,
         .y = self.screens.active.cursor.y,
@@ -2162,6 +2237,8 @@ pub fn saveCursor(self: *Terminal) void {
 /// The primary and alternate screen have distinct save state.
 /// If no save was done before values are reset to their initial values.
 pub fn restoreCursor(self: *Terminal) void {
+    // steg: see steg_edge.
+    self.steg_edge = self.steg_saved_edge;
     const saved: Screen.SavedCursor = self.screens.active.saved_cursor orelse .{
         .x = 0,
         .y = 0,
@@ -3290,12 +3367,19 @@ pub fn insertLines(self: *Terminal, count: usize) void {
         }
 
         // steg: with left or right margins only part of the row moved, so
-        // its marks were kept above. An edge inside the margins changed.
+        // its marks were kept above. An edge inside the margins changed, or
+        // one a column outside them: half of a wide character there is
+        // blanked with the half inside, and before the gap left by a wide
+        // character the text ends a column short again. A left margin in the first two
+        // columns takes the gap before a wide character from the row's end
+        // too (rowWillBeShifted).
         if (left_right) {
-            if (self.scrolling_region.left == 0) {
+            if (self.scrolling_region.left <= 1) {
                 cur_p.rowAndCell().row.wrap_continuation = false;
             }
-            if (self.scrolling_region.right == self.cols - 1) {
+            if (self.scrolling_region.right + 3 >= self.cols or
+                self.scrolling_region.left <= 1)
+            {
                 if (cur_p.down(1)) |next| next.rowAndCell().row.wrap_continuation = false;
             }
         }
@@ -3469,12 +3553,19 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
         }
 
         // steg: with left or right margins only part of the row moved, so
-        // its marks were kept above. An edge inside the margins changed.
+        // its marks were kept above. An edge inside the margins changed, or
+        // one a column outside them: half of a wide character there is
+        // blanked with the half inside, and before the gap left by a wide
+        // character the text ends a column short again. A left margin in the first two
+        // columns takes the gap before a wide character from the row's end
+        // too (rowWillBeShifted).
         if (left_right) {
-            if (self.scrolling_region.left == 0) {
+            if (self.scrolling_region.left <= 1) {
                 cur_p.rowAndCell().row.wrap_continuation = false;
             }
-            if (self.scrolling_region.right == self.cols - 1) {
+            if (self.scrolling_region.right + 3 >= self.cols or
+                self.scrolling_region.left <= 1)
+            {
                 if (cur_p.down(1)) |next| next.rowAndCell().row.wrap_continuation = false;
             }
         }
@@ -3679,14 +3770,14 @@ pub fn eraseChars(self: *Terminal, count_req: usize) void {
     // TODO(qwerasd): This isn't actually correct if you take in to account
     // protected modes. We need to figure out how to make `clearCells` or at
     // least `clearUnprotectedCells` handle boundary conditions...
-    self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
-    self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
-
     // steg: see stegCellsChanged.
     self.stegCellsChanged(
         self.screens.active.cursor.x,
         @as(usize, self.screens.active.cursor.x) + count,
     );
+
+    self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
+    self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
 
     // Reset our row's soft-wrap.
     self.screens.active.cursorResetWrap();

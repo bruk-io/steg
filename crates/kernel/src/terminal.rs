@@ -2357,6 +2357,9 @@ fn uri_from_bytes(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod wrap_property;
+
+#[cfg(test)]
 mod tests {
     use steg_sdk::{
         BlinkRequest, MouseFormat, MouseMode, MouseTracking, Rgb, RowId, ScreenUpdate, Underline,
@@ -7961,6 +7964,228 @@ mod tests {
         );
         assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nzz\n\n");
         assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\nzz\n\n");
+    }
+
+    #[test]
+    fn resizing_the_alternate_screen_narrower_then_wider_breaks_the_line() {
+        // The wider of the two is a width the screen has had, which the engine takes without
+        // making its rows again.
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+        terminal.write(b"\x1b[?1049h");
+        terminal.resize(10, 6).unwrap();
+        terminal.write(b"abcdefghijklmno\r\nzz");
+        terminal.resize(20, 6).unwrap();
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nklmno\nzz\n\n\n"
+        );
+    }
+
+    #[test]
+    fn resizing_without_wraparound_narrower_then_wider_breaks_the_line() {
+        let mut terminal = Terminal::new(20, 4, 100).unwrap();
+        terminal.write(b"\x1b[?7l");
+        terminal.resize(10, 4).unwrap();
+        terminal.write(b"\x1b[?7habcdefghijklmno\x1b[?7l");
+        terminal.resize(20, 4).unwrap();
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nklmno\n\n");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nklmno\n\n"
+        );
+    }
+
+    #[test]
+    fn blanking_the_half_of_a_wide_character_in_the_first_column_breaks_the_line() {
+        // The cursor is on the second half, so the edit also blanks the first column.
+        for (edit, second) in [
+            ("\x1b[X", "  klm"),
+            ("\x1b[P", " klm"),
+            ("\x1b[@", "   klm"),
+            ("\x1b[4hQ", " Q klm"),
+        ] {
+            let terminal = written(10, 4, &format!("abcdefghij\u{5b57}klm\x1b[2;2H{edit}"));
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                format!("abcdefghij\n{second}\n\n"),
+                "{edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blanking_the_half_of_a_wide_character_in_the_last_column_breaks_the_line() {
+        // A right margin a column short of the edge, through the wide character there.
+        for (edit, expected) in [
+            ("\x1b[@", "a bcdefgh\nklm\n\n"),
+            ("\x1b[P", "acdefgh\nklm\n\n"),
+            ("\x1b[M", "klm\n\n\n"),
+            ("\x1b[L", "\nabcdefgh\nklm\n"),
+        ] {
+            let terminal = written(
+                10,
+                4,
+                &format!("abcdefgh\u{5b57}klm\x1b[?69h\x1b[1;9s\x1b[1;2H{edit}"),
+            );
+            assert_eq!(terminal.joined_screen_text().unwrap(), expected, "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn moving_lines_inside_margins_through_a_wide_character_in_the_first_column_breaks_the_line() {
+        for edit in ["\x1b[M", "\x1b[L"] {
+            let terminal = written(
+                10,
+                4,
+                &format!(
+                    "abcdefghij\u{5b57}klmnopqrstu\x1b[?69h\x1b[2;5s\x1b[2;2H{edit}"
+                ),
+            );
+            let text = terminal.joined_screen_text().unwrap();
+            assert_eq!(text.lines().next(), Some("abcdefghij"), "{edit:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrap_that_stays_on_its_row_does_not_join_the_row_below() {
+        // A region scroll moves the first row of a wrapped line up from over its second.
+        // Then text wraps at the bottom of the region, right of its side margin, where a
+        // wrap stays on its row.
+        let terminal = written(
+            10,
+            4,
+            "\x1b[2;1Habcdefghijklmno\x1b[1;2r\x1b[S\x1b[?69h\x1b[1;5s\x1b[2;9Hxyz",
+        );
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nz       xy\nklmno\n"
+        );
+    }
+
+    #[test]
+    fn rewriting_the_last_text_before_a_wrapped_wide_character_breaks_the_line() {
+        // The wide character did not fit, so the first row's text ends a column short.
+        for (edit, first) in [
+            ("\x1b[1;9HZ", "abcdefghZ"),
+            ("\x1b[?69h\x1b[1;9s\x1b[1;2H\x1b[@", "a bcdefgh"),
+        ] {
+            let terminal = written(10, 4, &format!("abcdefghi\u{5b57}x{edit}"));
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                format!("{first}\n\u{5b57}x\n\n"),
+                "{edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrap_left_pending_over_a_scroll_or_a_restore_joins_only_the_text_it_followed() {
+        // The last column is written, so the next character wraps. Before it is printed,
+        // the last cell of the row under the cursor becomes another.
+        for (between, expected) in [
+            ("\x1b[S", "ABCDEFGHIJ\nxy\n\n"),
+            ("\x1b[T", "\nxycdefghij\nABCDEFGHIJ\n"),
+            ("\x1b7\x1b[1;10HZ\x1b8", "abcdefghiZ\nxyCDEFGHIJ\n\n"),
+        ] {
+            let terminal = written(
+                10,
+                4,
+                &format!("\x1b[2;1HABCDEFGHIJ\x1b[1;1Habcdefghij{between}xy"),
+            );
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                expected,
+                "{between:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrap_left_pending_over_a_change_of_colour_still_joins() {
+        let terminal = written(10, 4, "abcdefghij\x1b[31m\x1b[?25lk\u{301}");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijk\u{301}\n\n"
+        );
+    }
+
+    #[test]
+    fn a_wrap_after_a_combining_mark_on_the_last_character_still_joins() {
+        let terminal = written(10, 4, "abcdefghij\u{301}k");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\u{301}k\n\n"
+        );
+    }
+
+    #[test]
+    fn a_wide_character_that_wraps_over_another_adds_no_space_before_it() {
+        let terminal = written(
+            10,
+            4,
+            "\x1b[2;1Ha\u{4e16}cd\x1b[1;1Habcdefghi\u{5b57}",
+        );
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghi\u{5b57} cd\n\n"
+        );
+    }
+
+    #[test]
+    fn moving_lines_inside_margins_over_the_gap_before_a_wide_character_breaks_the_line() {
+        // The margins are far from the last column, but the gap there is taken all the same.
+        // The row under the region keeps the wide character.
+        let terminal = written(
+            10,
+            4,
+            "\x1b[2;1Habcdefghi\u{5b57}x\x1b[1;2r\x1b[?69h\x1b[1;3s\x1b[1;1H\x1b[L",
+        );
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "\n   defghi\n\u{5b57}x\n"
+        );
+    }
+
+    #[test]
+    fn moving_lines_inside_margins_through_the_last_wide_character_before_a_gap_breaks_the_line() {
+        // The right margin is two columns short of the edge, and the wide character across
+        // it is the last text of its row.
+        let terminal = written(
+            10,
+            4,
+            "abcdefg\u{4e16}\u{5b57}x\x1b[?69h\x1b[5;8s\x1b[S",
+        );
+        let text = terminal.joined_screen_text().unwrap();
+        assert!(!text.lines().next().unwrap().contains('x'), "{text:?}");
+    }
+
+    #[test]
+    fn what_a_scrolled_clear_keeps_above_the_alternate_screen_is_joined_to_nothing() {
+        // The clear keeps the screen's row above it, wrap mark and all. The screen then
+        // scrolls on, and a taller one takes that row back.
+        let mut terminal = written(10, 3, "\x1b[?1049habcdefghijk\x1b[2K\x1b[22J");
+        terminal.write(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        terminal.resize(10, 4).unwrap();
+        let text = terminal.joined_screen_text().unwrap();
+        assert_eq!(text.lines().next(), Some("abcdefghij"), "{text:?}");
+    }
+
+    #[test]
+    fn a_run_of_wide_characters_that_blanks_the_text_before_a_gap_breaks_the_line() {
+        // A right margin a column short of the edge. A wide character does not fit there, so
+        // the column, the last of the row's text, is blanked and the run wraps inside the
+        // margin.
+        let terminal = written(
+            10,
+            4,
+            "abcdefghi\u{5b57}x\x1b[?2027l\x1b[?69h\x1b[3;9s\x1b[1;3H\u{4e16}\u{4e16}\u{4e16}\u{4e16}",
+        );
+        let text = terminal.joined_screen_text().unwrap();
+        assert_eq!(
+            text.lines().next(),
+            Some("ab\u{4e16}\u{4e16}\u{4e16}"),
+            "{text:?}"
+        );
     }
 
     #[test]

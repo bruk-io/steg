@@ -47,23 +47,41 @@ download path.
 
 The engine marks a row that wrapped (`wrap`) and the row it wrapped onto (`wrap_continuation`),
 and keeps both when a program rewrites either by placing the cursor, erases or deletes on the
-second, inserts characters, narrows the alternate screen, scrolls a region up from under the row
-above it, or clears a prompt on resize. It also marks a row as continuing when a wrap goes to a
-side margin or stays on its row. steg joins two rows where both marks
-are set (`crates/kernel/src/wrap.rs`), so it joined text that was not one line on the screen
+second, inserts characters, narrows or widens without reflow, scrolls a region up from under the
+row above it, or clears a prompt on resize. It also marks a row as continuing when a wrap goes to
+a side margin or stays on its row, and wraps whatever row is under a cursor whose wrap was left
+pending over a scroll or a restore. steg joins two rows where both marks are set
+(`crates/kernel/src/wrap.rs`), so it joined text that was not one line on the screen
 (`copy-a-wrapped-line-as-one-line` C1; the owner chose the patch on 2026-12-29).
 
-The patch clears `wrap_continuation`, and only that, when the cell at either side of a join is
-replaced or removed, other than by the wrap itself, and when a scrolled region discards the row
-its new top row continued. It errs towards keeping a break: a program that redraws only the second
-row of a line that did wrap, as zsh and bash can while a command is typed across the edge, loses
-that join, and a wrap at a side margin is never joined.
+The patch:
 
-Reflow is affected in one case. It joins rows by `wrap`, which the patch never touches, but it
-also reads `wrap_continuation` (`PageList.zig`): a blank row that carries it gets no row of its
-own, and it is counted when the cursor is placed. So where a wrapped line's second row has been
-erased and there is text below, upstream pulls that text up onto the first row on a resize
-(`abcdefghij` + `zz` becomes `abcdefghijzz`); patched, it stays on its own line, with the cursor.
+- clears `wrap_continuation` when the cell at either side of a join is replaced or removed, other
+  than by the wrap itself. The cell before the join is the last of the row's text: a column short
+  of the edge where the last cell is the gap before a wide character, and half of a wide character
+  takes the other half with it;
+- clears it when a scrolled region discards the row its new top row continued, and when lines move
+  inside side margins that reach an edge;
+- has a wrap clear the mark under the row it leaves, and join only where the cell it leaves is
+  still the one written in the last column (a saved cursor keeps which that was);
+- clears `wrap` and `wrap_continuation` on every row when the width changes without reflow, and
+  `wrap` on the last row a scrolled clear keeps above a screen with no scrollback;
+- keeps the gap before a wide character as a gap when that character is written over another.
+
+It errs towards keeping a break: a program that redraws only the second row of a line that did
+wrap, as zsh and bash can while a command is typed across the edge, loses that join, and a wrap at
+a side margin is never joined.
+
+Reflow joins rows by `wrap`, which the patch leaves alone when it breaks a join by rewriting. So a
+resize that reflows puts such rows on one row of the screen, as upstream does, and they are then
+read as one line. Reflow also reads `wrap_continuation` (`PageList.zig`): a blank row that carries
+it gets no row of its own, and it is counted when the cursor is placed. So where a wrapped line's
+second row has been erased and there is text below, upstream pulls that text up onto the first row
+on a resize (`abcdefghij` + `zz` becomes `abcdefghijzz`); patched, it stays on its own line, with
+the cursor.
+
+`crates/kernel/src/terminal/wrap_property.rs` runs random operations and checks every join after
+each. Run it after any change here.
 
 It changes `src/terminal/Terminal.zig` and `src/terminal/Screen.zig`, and each change is marked
 `steg`. The API is unchanged, so the wrapper and its bindings are as they were.

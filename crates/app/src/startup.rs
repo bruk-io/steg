@@ -55,6 +55,7 @@ use steg_sdk::{
 };
 
 use crate::client::ClientEvent;
+use crate::option_key::{self, OptionKey};
 use crate::theme_setting::{self, ThemeSetting};
 use crate::window::{CURSOR_ANIMATION, resolved_cursor_animation_enabled};
 
@@ -157,6 +158,8 @@ pub struct Attached {
     pub theme_setting: ThemeSetting,
     /// The server's `cursor-animation` setting, read as `theme_setting` is.
     pub cursor_animation_enabled: bool,
+    /// The server's `option-key` setting, read as `theme_setting` is.
+    pub option_key: OptionKey,
     /// Every tree event this connection actually received while `attach_over`'s own
     /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
     /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
@@ -437,24 +440,25 @@ fn attach_over(
         .flat_map(|tab| tab.panes)
         .collect();
 
-    let theme_setting = setting_value(
-        &mut stream,
-        &mut connection,
-        &mut pending_tree_events,
-        theme_setting::NAME,
-    )?
-    .map(|value| ThemeSetting::from_wire(&value))
-    .unwrap_or_default();
-
+    // The only read of settings at start: each is taken from this one reply by name, and one
+    // that is not in it, or a refused call, counts as that setting's default.
+    let settings = setting_records(&mut stream, &mut connection, &mut pending_tree_events)?;
+    let value_of = |name: &str| {
+        settings
+            .iter()
+            .find(|record| record.name == name)
+            .map(|record| record.value.as_str())
+    };
+    let theme_setting = value_of(theme_setting::NAME)
+        .map(ThemeSetting::from_wire)
+        .unwrap_or_default();
     // A server that does not say is one that animates, as this app always has.
-    let cursor_animation_enabled = setting_value(
-        &mut stream,
-        &mut connection,
-        &mut pending_tree_events,
-        CURSOR_ANIMATION,
-    )?
-    .and_then(|value| resolved_cursor_animation_enabled(CURSOR_ANIMATION, &value))
-    .unwrap_or(true);
+    let cursor_animation_enabled = value_of(CURSOR_ANIMATION)
+        .and_then(|value| resolved_cursor_animation_enabled(CURSOR_ANIMATION, value))
+        .unwrap_or(true);
+    let option_key = value_of(option_key::NAME)
+        .map(OptionKey::from_wire)
+        .unwrap_or_default();
 
     let tabs = ok_value(call(
         &mut stream,
@@ -572,29 +576,27 @@ fn attach_over(
         pane_records,
         theme_setting,
         cursor_animation_enabled,
+        option_key,
         pending_tree_events,
     })
 }
 
-/// The server's value of the setting `name`, or `None` from a server that does not know it.
-fn setting_value(
+/// Every setting the server remembers, or none from a server that refuses or answers otherwise.
+fn setting_records(
     stream: &mut UnixStream,
     connection: &mut Connection,
     pending_tree_events: &mut Vec<ClientEvent>,
-    name: &str,
-) -> Result<Option<String>, StartupError> {
+) -> Result<Vec<SettingRecord>, StartupError> {
     let response = call(
         stream,
         connection,
         pending_tree_events,
-        "setting.show",
-        params(&[("target", json!(name))]),
+        "setting.list",
+        Map::new(),
     )?;
     Ok(match response {
-        Response::Ok(value) => serde_json::from_value::<SettingRecord>(value)
-            .ok()
-            .map(|record| record.value),
-        Response::Error(_) => None,
+        Response::Ok(value) => serde_json::from_value(value).unwrap_or_default(),
+        Response::Error(_) => Vec::new(),
     })
 }
 
@@ -945,16 +947,17 @@ mod tests {
         }
     }
 
-    /// The server's answers about the two settings, which follow every `event.watch`.
+    /// The server's answer about its settings, which follows every `event.watch`.
     fn answer_setting(server_side: &mut UnixStream, server_connection: &mut Connection) {
-        let record = json!({"name": "appearance", "value": "system", "default": "system"});
-        answer_one(server_side, server_connection, "setting.show", record);
-        answer_cursor_setting(server_side, server_connection);
+        let records = setting_list(&[("appearance", "system"), ("cursor-animation", "on")]);
+        answer_one(server_side, server_connection, "setting.list", records);
     }
 
-    fn answer_cursor_setting(server_side: &mut UnixStream, server_connection: &mut Connection) {
-        let record = json!({"name": "cursor-animation", "value": "on", "default": "on"});
-        answer_one(server_side, server_connection, "setting.show", record);
+    fn setting_list(values: &[(&str, &str)]) -> Value {
+        values
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value, "default": value}))
+            .collect()
     }
 
     /// The hello handshake's own server half - not a `Control` frame, so `answer_one`
@@ -1721,7 +1724,7 @@ mod tests {
         assert_attached_with_watching(result, true);
     }
 
-    /// Opens with a working subscription and this answer to `setting.show`.
+    /// Opens with a working subscription and this answer to `setting.list`.
     fn attach_with_setting(answer: Response) -> Attached {
         let attached = attach_fully(
             |server_side, _connection, id| {
@@ -1729,8 +1732,7 @@ mod tests {
                 server_side.write_all(&bytes).expect("write the reply");
             },
             |server_side, connection| {
-                let (id, params) = read_one_request(server_side, connection, "setting.show");
-                assert_eq!(params.get("target"), Some(&json!("appearance")));
+                let (id, _params) = read_one_request(server_side, connection, "setting.list");
                 // Somebody changes it before the answer is read.
                 let changed = TreeEvent::SettingChanged {
                     name: "appearance".to_owned(),
@@ -1743,7 +1745,6 @@ mod tests {
                 server_side
                     .write_all(&Connection::reply(id, answer))
                     .expect("write the reply");
-                answer_cursor_setting(server_side, connection);
             },
         );
         attached.expect("the window opens")
@@ -1751,9 +1752,7 @@ mod tests {
 
     #[test]
     fn the_theme_setting_is_read_and_a_server_that_refuses_it_counts_as_following_macos() {
-        let shown = |value: &str| {
-            Response::Ok(json!({"name": "appearance", "value": value, "default": "system"}))
-        };
+        let shown = |value: &str| Response::Ok(setting_list(&[("appearance", value)]));
         let refused = |code| Response::Error(steg_sdk::ApiError::new(code, "refused"));
         for (answer, expected) in [
             (shown("dark"), ThemeSetting::Dark),
@@ -1783,9 +1782,7 @@ mod tests {
 
     #[test]
     fn the_cursor_setting_is_read_and_a_server_that_does_not_say_counts_as_on() {
-        let shown = |value: &str| {
-            Response::Ok(json!({"name": "cursor-animation", "value": value, "default": "on"}))
-        };
+        let shown = |value: &str| Response::Ok(setting_list(&[("cursor-animation", value)]));
         let refused = Response::Error(steg_sdk::ApiError::new(
             steg_sdk::ErrorCode::NoSuchTarget,
             "no",
@@ -1796,24 +1793,35 @@ mod tests {
             (shown("sepia"), true),
             (refused, true),
         ] {
-            let attached = attach_fully(
-                |server_side, _connection, id| {
-                    let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
-                    server_side.write_all(&bytes).expect("write the reply");
-                },
-                |server_side, connection| {
-                    let record =
-                        json!({"name": "appearance", "value": "system", "default": "system"});
-                    answer_one(server_side, connection, "setting.show", record);
-                    let (id, params) = read_one_request(server_side, connection, "setting.show");
-                    assert_eq!(params.get("target"), Some(&json!("cursor-animation")));
-                    server_side
-                        .write_all(&Connection::reply(id, answer))
-                        .expect("write the reply");
-                },
-            )
-            .expect("the window opens");
-            assert_eq!(attached.cursor_animation_enabled, expected);
+            assert_eq!(
+                attach_with_setting(answer).cursor_animation_enabled,
+                expected
+            );
+        }
+    }
+
+    /// `type-as-in-any-mac-terminal` R6.
+    #[test]
+    fn one_setting_list_gives_every_setting_and_a_name_not_in_it_counts_as_its_default() {
+        let both = attach_with_setting(Response::Ok(setting_list(&[
+            ("appearance", "dark"),
+            ("option-key", "alt"),
+        ])));
+        assert_eq!(both.theme_setting, ThemeSetting::Dark);
+        assert_eq!(both.option_key, OptionKey::Alt);
+
+        for answer in [
+            Response::Ok(setting_list(&[("appearance", "dark")])),
+            Response::Ok(setting_list(&[("option-key", "meta")])),
+            Response::Error(steg_sdk::ApiError::new(
+                steg_sdk::ErrorCode::BadRequest,
+                "refused",
+            )),
+        ] {
+            assert_eq!(
+                attach_with_setting(answer).option_key,
+                OptionKey::Characters
+            );
         }
     }
 

@@ -22,13 +22,15 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     let records = value.as_array().unwrap();
     assert_eq!(
         records.len(),
-        2,
-        "the registered settings: appearance and cursor-animation"
+        3,
+        "the registered settings: appearance, cursor-animation and option-key"
     );
     assert_eq!(records[0]["name"], json!("appearance"));
     assert_eq!(records[0]["value"], json!("system"));
     assert_eq!(records[0]["default"], json!("system"));
     assert_eq!(records[1]["name"], json!("cursor-animation"));
+    assert_eq!(records[2]["name"], json!("option-key"));
+    assert_eq!(records[2]["value"], json!("characters"));
 }
 
 #[test]

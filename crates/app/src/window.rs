@@ -47,6 +47,7 @@ use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
 use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
+use crate::option_key::OptionKey;
 use crate::palette::{self, Palette, Question};
 use crate::pointer::{Pointer, PointerChange};
 use crate::scrollback::Scrollback;
@@ -240,6 +241,9 @@ struct Attachment {
     find_call: Option<CallTag>,
     /// The closes asked for and not settled, by the call each waits on.
     closes: HashMap<CallTag, PendingClose>,
+    /// The server's `option-key` setting. Here and not beside the window's theme, as every place
+    /// a key becomes bytes has the attachment.
+    option_key: OptionKey,
     /// The themes asked for and not answered yet. Not the palette's, which may close first.
     themes_sent: HashMap<CallTag, ThemeSetting>,
     /// The panes whose typed text no Return has ended yet.
@@ -409,13 +413,14 @@ impl Typed {
     }
 
     /// What this means to the program in the pane `model` is of.
-    fn into_bytes(self, model: &Model) -> Vec<u8> {
+    fn into_bytes(self, model: &Model, option_key: OptionKey) -> Vec<u8> {
         match self {
             Self::Key(keystroke) => key_bytes_for_model(
                 model,
                 &keystroke.key,
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
+                option_key,
             )
             .unwrap_or_default(),
             Self::Paste(text) => pasted_bytes(&text, model.bracketed_paste()),
@@ -1073,12 +1078,31 @@ impl Phase {
         }
     }
 
+    /// What Option with a printable key does: the server's, or the default with no server.
+    fn option_key(&self) -> OptionKey {
+        match self {
+            Self::Attached(attachment) => attachment.option_key,
+            Self::Connecting | Self::Disconnected(_) => OptionKey::default(),
+        }
+    }
+
+    /// Takes the `option-key` setting from `event`, if it is about that.
+    fn follow_option_key(&mut self, event: &ClientEvent) {
+        if let Self::Attached(attachment) = self
+            && let ClientEvent::Tree(event) = event
+            && let Some(option_key) = OptionKey::told_by(event)
+        {
+            attachment.option_key = option_key;
+        }
+    }
+
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
     /// with no pane to send them to, so the caller keeps it from the input method.
     fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
         if self.palette().is_some() || self.find().is_some() {
             return true;
         }
+        let option_key = self.option_key();
         if let Some(hold) = self.hold_mut() {
             // The modes change which bytes a key means, never whether it means any.
             let means_bytes = keys::key_to_bytes(
@@ -1086,6 +1110,7 @@ impl Phase {
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
                 false,
+                option_key,
             )
             .is_some();
             if means_bytes {
@@ -1099,6 +1124,7 @@ impl Phase {
                 &keystroke.key,
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
+                option_key,
             )
         } else {
             keys::key_to_bytes(
@@ -1106,6 +1132,7 @@ impl Phase {
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
                 false,
+                option_key,
             )
         };
         let Some(bytes) = bytes else {
@@ -3812,6 +3839,7 @@ impl AppWindow {
             find_call: None,
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
+            option_key: attached.option_key,
             lines: OpenLines::default(),
             starts: HashMap::new(),
             reran: HashMap::new(),
@@ -3891,6 +3919,7 @@ impl AppWindow {
     }
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
+        self.phase.follow_option_key(&event);
         if let Some(setting) = self.phase.theme_told_by(&event) {
             self.theme_setting = setting;
             cx.notify();
@@ -4454,6 +4483,7 @@ impl Phase {
         for typed in &hold.typed {
             self.note_typed(typed.on_line());
         }
+        let option_key = self.option_key();
         let Some(state) = self.current_pane() else {
             return;
         };
@@ -4461,7 +4491,7 @@ impl Phase {
             let model = state.model.borrow();
             hold.typed
                 .into_iter()
-                .flat_map(|typed| typed.into_bytes(&model))
+                .flat_map(|typed| typed.into_bytes(&model, option_key))
                 .collect()
         };
         if !bytes.is_empty() {
@@ -6001,7 +6031,14 @@ fn arrow_key_bytes_for_whole_rows(
         return None;
     }
     let key = if whole_rows > 0 { "up" } else { "down" };
-    let one_press = keys::key_to_bytes(key, None, Modifiers::none(), application_cursor_keys)?;
+    // An arrow with no modifier means the same under either value of `option-key`.
+    let one_press = keys::key_to_bytes(
+        key,
+        None,
+        Modifiers::none(),
+        application_cursor_keys,
+        OptionKey::default(),
+    )?;
     let mut bytes = Vec::new();
     for _ in 0..whole_rows.unsigned_abs() {
         bytes.extend_from_slice(&one_press);
@@ -6268,8 +6305,15 @@ fn key_bytes_for_model(
     key: &str,
     key_char: Option<&str>,
     modifiers: Modifiers,
+    option_key: OptionKey,
 ) -> Option<Vec<u8>> {
-    keys::key_to_bytes(key, key_char, modifiers, model.application_cursor_keys())
+    keys::key_to_bytes(
+        key,
+        key_char,
+        modifiers,
+        model.application_cursor_keys(),
+        option_key,
+    )
 }
 
 /// `on_key_down`'s paste gesture, joined with where [`send_pasted_text`]'s third argument
@@ -7337,7 +7381,7 @@ mod key_bytes_for_model_tests {
     use gpui::Modifiers;
     use steg_sdk::{BlinkRequest, Cursor, CursorShape, RowId, Screen, Size};
 
-    use super::{Model, key_bytes_for_model};
+    use super::{Model, OptionKey, key_bytes_for_model};
 
     /// A model built straight from a snapshot - the same `Model::from_snapshot` every real
     /// attachment goes through - with `application_cursor_keys` the one field this test
@@ -7384,12 +7428,26 @@ mod key_bytes_for_model_tests {
     #[test]
     fn key_bytes_for_model_reads_the_models_own_application_cursor_keys() {
         assert_eq!(
-            key_bytes_for_model(&model_with(true), "up", None, Modifiers::none()).as_deref(),
+            key_bytes_for_model(
+                &model_with(true),
+                "up",
+                None,
+                Modifiers::none(),
+                OptionKey::default()
+            )
+            .as_deref(),
             Some(b"\x1bOA".as_slice()),
             "application_cursor_keys on: the SS3 form"
         );
         assert_eq!(
-            key_bytes_for_model(&model_with(false), "up", None, Modifiers::none()).as_deref(),
+            key_bytes_for_model(
+                &model_with(false),
+                "up",
+                None,
+                Modifiers::none(),
+                OptionKey::default()
+            )
+            .as_deref(),
             Some(b"\x1b[A".as_slice()),
             "application_cursor_keys off: the CSI form"
         );
@@ -10560,6 +10618,7 @@ mod attachment_tests {
     use crate::clock::{Clock, SystemClock};
     use crate::ended::OpenLines;
     use crate::mouse;
+    use crate::option_key::OptionKey;
     use crate::size::{self, GridSize};
     use crate::tabs;
 
@@ -10660,6 +10719,7 @@ mod attachment_tests {
             find_call: None,
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
+            option_key: OptionKey::default(),
             lines: OpenLines::default(),
             starts: HashMap::new(),
             reran: HashMap::new(),
@@ -12221,6 +12281,26 @@ mod attachment_tests {
                 expected.map(|text| (9, text.to_owned()))
             );
         }
+    }
+
+    /// `type-as-in-any-mac-terminal` R6: a key held for a pane not yet ready follows the value.
+    #[test]
+    fn a_held_option_key_is_sent_as_the_setting_says() {
+        let (mut phase, mut server) = two_tabs();
+        let set_to = |phase: &mut Phase, value: &str| {
+            phase.follow_option_key(&ClientEvent::Tree(TreeEvent::SettingChanged {
+                name: "option-key".to_owned(),
+                value: value.to_owned(),
+            }));
+        };
+        phase.focus_tab(TabId::from_raw(1));
+        assert!(!phase.type_key(&key("alt-b")), "left to the input method");
+        set_to(&mut phase, "alt");
+        assert!(phase.type_key(&key("alt-b")));
+        phase.handle_tree_event(&tab_focused(1));
+        assert_eq!(reached(&mut phase, &mut server), [], "nothing yet");
+        server.show(&mut phase, side_by_side(), 1);
+        assert_eq!(reached(&mut phase, &mut server), [(7, "\x1bb".to_owned())]);
     }
 
     #[test]

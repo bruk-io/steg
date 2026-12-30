@@ -40,6 +40,8 @@ pub struct Setting {
 /// instance of R80's generic "a setting is changed from the palette" — no
 /// accepted document fixes this exact wire name, so it is this module's
 /// own choice, cheap to change in one place if it isn't the right one.
+/// `option-key` (`type-as-in-any-mac-terminal` R1) is whether Option with a printable key
+/// types the keyboard layout's character or acts as Alt.
 /// R23's font settings (size, line height, ligatures, fallback fonts) are
 /// the obvious next entries, added by whichever task first needs them.
 #[must_use]
@@ -58,6 +60,13 @@ pub fn settings() -> Vec<Setting> {
             default: "on",
             summary: "Whether a focused, visible block cursor dissolves when idle, unless the \
                       program has asked for a steady one (R1, R5)",
+        },
+        Setting {
+            name: "option-key",
+            value: ValueKind::Choice(vec!["characters".into(), "alt".into()]),
+            default: "characters",
+            summary: "Whether Option with a printable key types the keyboard layout's character \
+                      or acts as Alt (R1)",
         },
     ]
 }
@@ -95,6 +104,21 @@ mod tests {
         );
         assert_eq!(cursor_animation.default, "on");
         assert!(!cursor_animation.summary.is_empty());
+    }
+
+    #[test]
+    fn option_key_is_a_closed_choice_of_characters_and_alt_defaulting_to_characters() {
+        let option_key = settings()
+            .into_iter()
+            .find(|setting| setting.name == "option-key")
+            .expect("option-key is a registered setting");
+
+        assert_eq!(
+            option_key.value,
+            ValueKind::Choice(vec!["characters".into(), "alt".into()])
+        );
+        assert_eq!(option_key.default, "characters");
+        assert!(!option_key.summary.is_empty());
     }
 
     #[test]

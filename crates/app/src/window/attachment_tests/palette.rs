@@ -32,6 +32,7 @@ mod drag_select;
 mod ended;
 mod fills;
 mod find;
+mod option_key;
 mod smallest;
 mod strip;
 mod tabs_scroll;

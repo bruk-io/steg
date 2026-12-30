@@ -34,7 +34,7 @@ impl Random {
         usize::try_from((z ^ (z >> 31)) % high as u64).unwrap()
     }
 
-    fn from_one(&mut self, high: usize) -> usize {
+    fn up_to(&mut self, high: usize) -> usize {
         1 + self.below(high)
     }
 }
@@ -57,7 +57,7 @@ struct Letters {
 impl Letters {
     /// A run of characters not given out before, mostly one column wide.
     fn run(&mut self, random: &mut Random) -> String {
-        (0..random.from_one(25))
+        (0..random.up_to(25))
             .map(|_| {
                 let code = if random.below(5) == 0 {
                     self.wide += 1;
@@ -88,13 +88,13 @@ fn step(random: &mut Random, letters: &mut Letters, cols: &mut u16, rows: &mut u
     if choice < 14 {
         return Step::Print(letters.run(random));
     }
-    let count = random.from_one(4);
-    let row = random.from_one(rows);
+    let count = random.up_to(4);
+    let row = random.up_to(rows);
     // The edges are where the faults are.
     let column = match random.below(3) {
-        0 => random.from_one(2),
+        0 => random.up_to(2),
         1 => cols - random.below(3),
-        _ => random.from_one(cols),
+        _ => random.up_to(cols),
     };
     let edit = match choice {
         14..=16 => format!("\x1b[{row};{column}H"),
@@ -110,18 +110,18 @@ fn step(random: &mut Random, letters: &mut Letters, cols: &mut u16, rows: &mut u
         26 => format!("\x1b[{count}T"),
         // A region is two rows at least: the engine takes no notice of less.
         27 => {
-            let bottom = 1 + random.from_one(rows - 1);
-            format!("\x1b[{};{bottom}r", random.from_one(bottom - 1))
+            let bottom = 1 + random.up_to(rows - 1);
+            format!("\x1b[{};{bottom}r", random.up_to(bottom - 1))
         }
         // Margins are two columns apart at least, for the same reason as a region's rows.
         28 => {
             let right = match random.below(2) {
                 0 => cols - random.below(3),
-                _ => 1 + random.from_one(cols - 1),
+                _ => 1 + random.up_to(cols - 1),
             };
             let left = match random.below(2) {
-                0 => random.from_one(3.min(right - 1)),
-                _ => random.from_one(right - 1),
+                0 => random.up_to(3.min(right - 1)),
+                _ => random.up_to(right - 1),
             };
             format!("\x1b[?69h\x1b[{left};{right}s")
         }
@@ -174,7 +174,13 @@ fn false_join(
         // prints it is let off.
         let row = RowRef::new(engine, at(0, y)).unwrap();
         let cols = engine.cols().unwrap();
-        let gap = row.at_column(cols - 1).unwrap().cell().unwrap().wide().unwrap();
+        let gap = row
+            .at_column(cols - 1)
+            .unwrap()
+            .cell()
+            .unwrap()
+            .wide()
+            .unwrap();
         if gap == CellWide::SpacerHead {
             if number(after).is_some_and(|second| {
                 *second >= latest && number(before).is_none_or(|first| first < second)

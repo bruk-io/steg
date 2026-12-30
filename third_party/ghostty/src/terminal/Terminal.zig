@@ -1925,16 +1925,30 @@ fn stegAtEdge(self: *const Terminal) bool {
     return std.meta.eql(edge, StegEdge.of(self.screens.active.cursor.page_cell));
 }
 
-/// steg: the cells [start, end) of the cursor's row are about to be replaced
-/// or removed. Asked before the edit, which blanks the other half of a wide
+/// steg: the joins an edit of the cursor's row reaches.
+const StegReach = struct { above: bool, below: bool };
+
+/// steg: what replacing or removing the cells [start, end) of the cursor's row
+/// reaches. Asked before the edit, which blanks the other half of a wide
 /// character it reaches: that half may be the cell at an edge.
-fn stegCellsChanged(self: *Terminal, start: usize, end: usize) void {
+fn stegReach(self: *const Terminal, start: usize, end: usize) StegReach {
     const cursor = &self.screens.active.cursor;
     const cells = @as([*]const Cell, @ptrCast(cursor.page_cell)) - cursor.x;
-    if (start == 0 or (start == 1 and cells[1].wide == .spacer_tail)) {
-        self.stegBreakAbove();
-    }
-    if (self.stegReachesEnd(cells, end)) self.stegBreakBelow();
+    return .{
+        .above = start == 0 or (start == 1 and cells[1].wide == .spacer_tail),
+        .below = self.stegReachesEnd(cells, end),
+    };
+}
+
+fn stegBreak(self: *Terminal, reach: StegReach) void {
+    if (reach.above) self.stegBreakAbove();
+    if (reach.below) self.stegBreakBelow();
+}
+
+/// steg: the cells [start, end) of the cursor's row are about to be replaced
+/// or removed.
+fn stegCellsChanged(self: *Terminal, start: usize, end: usize) void {
+    self.stegBreak(self.stegReach(start, end));
 }
 
 /// steg: whether an edit of the cells of the cursor's row up to `end` reaches
@@ -3702,8 +3716,9 @@ pub fn deleteChars(self: *Terminal, count_req: usize) void {
     if (self.screens.active.cursor.x < self.scrolling_region.left or
         self.screens.active.cursor.x > self.scrolling_region.right) return;
 
-    // steg: the cells from the cursor to the right margin all move.
-    self.stegCellsChanged(
+    // steg: the cells from the cursor to the right margin all move. Broken
+    // after the split, as in eraseChars.
+    const steg_reach = self.stegReach(
         self.screens.active.cursor.x,
         @as(usize, self.scrolling_region.right) + 1,
     );
@@ -3721,6 +3736,7 @@ pub fn deleteChars(self: *Terminal, count_req: usize) void {
     self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
     self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
     self.screens.active.splitCellBoundary(self.scrolling_region.right + 1);
+    self.stegBreak(steg_reach);
 
     // This is the amount of space at the right of the scroll region
     // that will NOT be blank, so we need to shift the correct cols right.
@@ -3770,14 +3786,16 @@ pub fn eraseChars(self: *Terminal, count_req: usize) void {
     // TODO(qwerasd): This isn't actually correct if you take in to account
     // protected modes. We need to figure out how to make `clearCells` or at
     // least `clearUnprotectedCells` handle boundary conditions...
-    // steg: see stegCellsChanged.
-    self.stegCellsChanged(
+    // steg: see stegReach. Broken after the split, which reads the mark to
+    // clear the gap on the row above.
+    const steg_reach = self.stegReach(
         self.screens.active.cursor.x,
         @as(usize, self.screens.active.cursor.x) + count,
     );
 
     self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
     self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
+    self.stegBreak(steg_reach);
 
     // Reset our row's soft-wrap.
     self.screens.active.cursorResetWrap();
@@ -10640,7 +10658,9 @@ test "Terminal: eraseChars wide char wrap boundary conditions" {
 
         const unwrapped = try t.plainStringUnwrapped(alloc);
         defer testing.allocator.free(unwrapped);
-        try testing.expectEqualStrings(".......     cde\n😀......", unwrapped);
+        // steg: the first cell of the second row changed, so the
+        // steg: continuation mark is cleared and one blank is not carried over.
+        try testing.expectEqualStrings(".......    cde\n😀......", unwrapped);
     }
 }
 
@@ -12865,7 +12885,9 @@ test "Terminal: deleteLines wide character spacer head left (< 2) and right scro
         const unwrapped_str = try t.plainStringUnwrapped(testing.allocator);
         defer testing.allocator.free(unwrapped_str);
         try testing.expectEqualStrings("ABBBA\nB CC\n    C", str);
-        try testing.expectEqualStrings("ABBBAB CC     C", unwrapped_str);
+        // steg: lines moved inside margins that reach the edges, so the
+        // steg: continuation mark is cleared and one blank is not carried over.
+        try testing.expectEqualStrings("ABBBAB CC    C", unwrapped_str);
     }
 }
 
@@ -14217,7 +14239,9 @@ test "Terminal: deleteChars wide char wrap boundary conditions" {
 
         const unwrapped = try t.plainStringUnwrapped(alloc);
         defer testing.allocator.free(unwrapped);
-        try testing.expectEqualStrings(".......  cde\n😀......", unwrapped);
+        // steg: the first cell of the second row changed, so the
+        // steg: continuation mark is cleared and one blank is not carried over.
+        try testing.expectEqualStrings("....... cde\n😀......", unwrapped);
     }
 }
 

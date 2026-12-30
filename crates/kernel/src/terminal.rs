@@ -8037,9 +8037,7 @@ mod tests {
             let terminal = written(
                 10,
                 4,
-                &format!(
-                    "abcdefghij\u{5b57}klmnopqrstu\x1b[?69h\x1b[2;5s\x1b[2;2H{edit}"
-                ),
+                &format!("abcdefghij\u{5b57}klmnopqrstu\x1b[?69h\x1b[2;5s\x1b[2;2H{edit}"),
             );
             let text = terminal.joined_screen_text().unwrap();
             assert_eq!(text.lines().next(), Some("abcdefghij"), "{edit:?} {text:?}");
@@ -8120,11 +8118,7 @@ mod tests {
 
     #[test]
     fn a_wide_character_that_wraps_over_another_adds_no_space_before_it() {
-        let terminal = written(
-            10,
-            4,
-            "\x1b[2;1Ha\u{4e16}cd\x1b[1;1Habcdefghi\u{5b57}",
-        );
+        let terminal = written(10, 4, "\x1b[2;1Ha\u{4e16}cd\x1b[1;1Habcdefghi\u{5b57}");
         assert_eq!(
             terminal.joined_screen_text().unwrap(),
             "abcdefghi\u{5b57} cd\n\n"
@@ -8150,11 +8144,7 @@ mod tests {
     fn moving_lines_inside_margins_through_the_last_wide_character_before_a_gap_breaks_the_line() {
         // The right margin is two columns short of the edge, and the wide character across
         // it is the last text of its row.
-        let terminal = written(
-            10,
-            4,
-            "abcdefg\u{4e16}\u{5b57}x\x1b[?69h\x1b[5;8s\x1b[S",
-        );
+        let terminal = written(10, 4, "abcdefg\u{4e16}\u{5b57}x\x1b[?69h\x1b[5;8s\x1b[S");
         let text = terminal.joined_screen_text().unwrap();
         assert!(!text.lines().next().unwrap().contains('x'), "{text:?}");
     }

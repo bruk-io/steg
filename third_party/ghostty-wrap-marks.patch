@@ -1,8 +1,30 @@
 diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
-index 0fd01677..e83575a5 100644
+index 0fd01677..3f252e3e 100644
 --- a/src/terminal/Screen.zig
 +++ b/src/terminal/Screen.zig
-@@ -1839,6 +1839,8 @@ pub fn clearRows(
+@@ -1377,6 +1377,9 @@ pub fn cursorScrollRegionUp(self: *Screen, limit: usize) !void {
+     self.pages.invalidateNodeLayout(pin.node);
+     fastmem.rotateOnce(Row, rows);
+ 
++    // steg: the row the region's top row continued has gone.
++    rows[0].wrap_continuation = false;
++
+     // Mark the whole page as dirty.
+     //
+     // Technically we only need to mark the rotated rows but this is
+@@ -1448,6 +1451,11 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
+     // accounting needs to be updated.
+     self.cursor.page_pin.* = old_pin;
+ 
++    // steg: the row the region's top row continued has gone.
++    self.pages.pin(.{ .active = .{
++        .y = @intCast(self.cursor.y - limit),
++    } }).?.rowAndCell().row.wrap_continuation = false;
++
+     // We do, however, need to refresh the cached page row and cell,
+     // because the row contents at our pin position changed (it now
+     // contains the blank row).
+@@ -1839,6 +1847,8 @@ pub fn clearRows(
                  // We need to preserve other row attributes since we only
                  // cleared unprotected cells.
                  row.cells = cells_offset;
@@ -11,7 +33,7 @@ index 0fd01677..e83575a5 100644
              } else {
                  self.clearCells(page, row, cells);
                  row.* = .{ .cells = cells_offset };
-@@ -2224,6 +2226,9 @@ pub inline fn resize(
+@@ -2224,6 +2234,9 @@ pub inline fn resize(
          self.cursor.hyperlink = null;
      }
  
@@ -21,7 +43,7 @@ index 0fd01677..e83575a5 100644
      // Perform the resize operation.
      try tw.check(.pages);
      try self.pages.resize(.{
-@@ -2245,6 +2250,13 @@ pub inline fn resize(
+@@ -2245,6 +2258,13 @@ pub inline fn resize(
      // Resizing moves image placements, so mark their geometry as dirty.
      if (comptime build_options.kitty_graphics) self.kitty_images.markDirty();
  
@@ -35,8 +57,26 @@ index 0fd01677..e83575a5 100644
      // If we have no scrollback and we shrunk our rows, we must explicitly
      // erase our history. This is because PageList always keeps at least
      // a page size of history.
+@@ -2385,6 +2405,8 @@ fn clearPromptForRedraw(
+                 const row = self.cursor.page_row;
+                 const cells = page.getCells(row);
+                 self.clearCells(page, row, cells);
++                // steg: the cells at its edges have gone.
++                row.wrap_continuation = false;
+             },
+ 
+             .true => {
+@@ -2411,6 +2433,8 @@ fn clearPromptForRedraw(
+                     const row = pin.rowAndCell().row;
+                     const cells = page.getCells(row);
+                     self.clearCells(page, row, cells);
++                    // steg: the cells at its edges have gone.
++                    row.wrap_continuation = false;
+                 }
+             },
+         }
 diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
-index 8b2db565..2c0f6ee8 100644
+index 8b2db565..972b3983 100644
 --- a/src/terminal/Terminal.zig
 +++ b/src/terminal/Terminal.zig
 @@ -80,6 +80,11 @@ colors: Colors,
@@ -99,7 +139,7 @@ index 8b2db565..2c0f6ee8 100644
      // If the wide property of this cell is the same, then we don't
      // need to do the special handling here because the structure will
      // be the same. If it is NOT the same, then we may need to clear some
-@@ -1820,6 +1851,35 @@ fn writeCell(
+@@ -1820,6 +1851,37 @@ fn writeCell(
      }
  }
  
@@ -108,7 +148,9 @@ index 8b2db565..2c0f6ee8 100644
 +// keeps both marks when a program rewrites either row by placing the cursor,
 +// so text that is not one line on the screen would be joined. steg clears the
 +// continuation mark, and only that one, when the cell at either side of the
-+// join is replaced or removed. Reflow follows `wrap`, which is left alone.
++// join is replaced or removed. Reflow joins rows by `wrap`, which is left
++// alone, but it reads this mark too: PageList.zig gives a blank row that
++// carries it no row of its own, and counts it for the cursor's place.
 +
 +/// steg: the cursor's row no longer continues the row above it.
 +fn stegBreakAbove(self: *Terminal) void {
@@ -135,15 +177,37 @@ index 8b2db565..2c0f6ee8 100644
  fn printWrap(self: *Terminal) !void {
      // We only mark that we soft-wrapped if we're at the edge of our
      // full screen. We don't mark the row as wrapped if we're in the
-@@ -1854,6 +1914,7 @@ fn printWrap(self: *Terminal) !void {
-         // Always mark the row as a continuation
-         row.wrap_continuation = true;
+@@ -1828,6 +1890,16 @@ fn printWrap(self: *Terminal) !void {
+     const mark_wrap = cursor.x == self.cols - 1;
+     if (mark_wrap) cursor.page_row.wrap = true;
+ 
++    // steg: the wrapped text continues the row it left only if it goes to
++    // another row, from that row's first column, after a last column. Below
++    // a scroll region the screen's last row wraps onto itself, and at the
++    // bottom of a region, outside its side margins, nothing moves either.
++    const steg_joins = mark_wrap and
++        self.scrolling_region.left == 0 and
++        !(cursor.y == self.rows - 1 and cursor.y > self.scrolling_region.bottom) and
++        !(cursor.y == self.scrolling_region.bottom and
++            cursor.x > self.scrolling_region.right);
++
+     // Get the old semantic prompt so we can extend it to the next
+     // line. We need to do this before we index() because we may
+     // modify memory.
+@@ -1851,9 +1923,10 @@ fn printWrap(self: *Terminal) !void {
+ 
+     if (mark_wrap) {
+         const row = self.screens.active.cursor.page_row;
+-        // Always mark the row as a continuation
+-        row.wrap_continuation = true;
++        // steg: upstream marks it always.
++        row.wrap_continuation = steg_joins;
      }
-+    self.steg_fresh_wrap = true;
++    self.steg_fresh_wrap = steg_joins;
  
      // Assure that our screen is consistent
      self.screens.active.assertIntegrity();
-@@ -3216,6 +3277,17 @@ pub fn insertLines(self: *Terminal, count: usize) void {
+@@ -3216,6 +3289,17 @@ pub fn insertLines(self: *Terminal, count: usize) void {
              if (!left_right) cur_row.reset();
          }
  
@@ -161,7 +225,7 @@ index 8b2db565..2c0f6ee8 100644
          // Mark the row as dirty
          cur_p.markDirty();
  
-@@ -3384,6 +3456,17 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
+@@ -3384,6 +3468,17 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
              if (!left_right) cur_row.reset();
          }
  
@@ -179,7 +243,7 @@ index 8b2db565..2c0f6ee8 100644
          // Mark the row as dirty
          cur_p.markDirty();
  
-@@ -3427,6 +3510,12 @@ pub fn insertBlanks(self: *Terminal, count: usize) void {
+@@ -3427,6 +3522,12 @@ pub fn insertBlanks(self: *Terminal, count: usize) void {
      //     return;
      // }
  
@@ -192,7 +256,7 @@ index 8b2db565..2c0f6ee8 100644
      // left is just the cursor position but as a multi-pointer
      const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
      var page = self.screens.active.cursor.page_pin.node.page();
-@@ -3510,6 +3599,12 @@ pub fn deleteChars(self: *Terminal, count_req: usize) void {
+@@ -3510,6 +3611,12 @@ pub fn deleteChars(self: *Terminal, count_req: usize) void {
      if (self.screens.active.cursor.x < self.scrolling_region.left or
          self.screens.active.cursor.x > self.scrolling_region.right) return;
  
@@ -205,7 +269,7 @@ index 8b2db565..2c0f6ee8 100644
      // left is just the cursor position but as a multi-pointer
      const left: [*]Cell = @ptrCast(self.screens.active.cursor.page_cell);
      var page = self.screens.active.cursor.page_pin.node.page();
-@@ -3575,6 +3670,12 @@ pub fn eraseChars(self: *Terminal, count_req: usize) void {
+@@ -3575,6 +3682,12 @@ pub fn eraseChars(self: *Terminal, count_req: usize) void {
      self.screens.active.splitCellBoundary(self.screens.active.cursor.x);
      self.screens.active.splitCellBoundary(self.screens.active.cursor.x + count);
  
@@ -218,7 +282,7 @@ index 8b2db565..2c0f6ee8 100644
      // Reset our row's soft-wrap.
      self.screens.active.cursorResetWrap();
  
-@@ -3652,6 +3753,9 @@ pub fn eraseLine(
+@@ -3652,6 +3765,9 @@ pub fn eraseLine(
          },
      };
  
@@ -228,7 +292,7 @@ index 8b2db565..2c0f6ee8 100644
      // All modes will clear the pending wrap state and we know we have
      // a valid mode at this point.
      self.screens.active.cursor.pending_wrap = false;
-@@ -12526,7 +12630,9 @@ test "Terminal: deleteLines wide character spacer head left scroll margin" {
+@@ -12526,7 +12642,9 @@ test "Terminal: deleteLines wide character spacer head left scroll margin" {
          const unwrapped_str = try t.plainStringUnwrapped(testing.allocator);
          defer testing.allocator.free(unwrapped_str);
          try testing.expectEqualStrings("AABB\nBBCCC\n\u{1F600}", str);
@@ -239,7 +303,7 @@ index 8b2db565..2c0f6ee8 100644
      }
  }
  
-@@ -12568,7 +12674,9 @@ test "Terminal: deleteLines wide character spacer head right scroll margin" {
+@@ -12568,7 +12686,9 @@ test "Terminal: deleteLines wide character spacer head right scroll margin" {
          const unwrapped_str = try t.plainStringUnwrapped(testing.allocator);
          defer testing.allocator.free(unwrapped_str);
          try testing.expectEqualStrings("BBBBA\n\u{1F600}CC\n    C", str);

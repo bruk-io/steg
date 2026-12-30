@@ -1377,6 +1377,9 @@ pub fn cursorScrollRegionUp(self: *Screen, limit: usize) !void {
     self.pages.invalidateNodeLayout(pin.node);
     fastmem.rotateOnce(Row, rows);
 
+    // steg: the row the region's top row continued has gone.
+    rows[0].wrap_continuation = false;
+
     // Mark the whole page as dirty.
     //
     // Technically we only need to mark the rotated rows but this is
@@ -1447,6 +1450,11 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
     // never changes, the cursor's style ref stays valid and no style
     // accounting needs to be updated.
     self.cursor.page_pin.* = old_pin;
+
+    // steg: the row the region's top row continued has gone.
+    self.pages.pin(.{ .active = .{
+        .y = @intCast(self.cursor.y - limit),
+    } }).?.rowAndCell().row.wrap_continuation = false;
 
     // We do, however, need to refresh the cached page row and cell,
     // because the row contents at our pin position changed (it now
@@ -2397,6 +2405,8 @@ fn clearPromptForRedraw(
                 const row = self.cursor.page_row;
                 const cells = page.getCells(row);
                 self.clearCells(page, row, cells);
+                // steg: the cells at its edges have gone.
+                row.wrap_continuation = false;
             },
 
             .true => {
@@ -2423,6 +2433,8 @@ fn clearPromptForRedraw(
                     const row = pin.rowAndCell().row;
                     const cells = page.getCells(row);
                     self.clearCells(page, row, cells);
+                    // steg: the cells at its edges have gone.
+                    row.wrap_continuation = false;
                 }
             },
         }

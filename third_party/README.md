@@ -47,16 +47,26 @@ download path.
 
 The engine marks a row that wrapped (`wrap`) and the row it wrapped onto (`wrap_continuation`),
 and keeps both when a program rewrites either by placing the cursor, erases or deletes on the
-second, inserts characters, or narrows the alternate screen. steg joins two rows where both marks
+second, inserts characters, narrows the alternate screen, scrolls a region up from under the row
+above it, or clears a prompt on resize. It also marks a row as continuing when a wrap goes to a
+side margin or stays on its row. steg joins two rows where both marks
 are set (`crates/kernel/src/wrap.rs`), so it joined text that was not one line on the screen
 (`copy-a-wrapped-line-as-one-line` C1; the owner chose the patch on 2026-12-29).
 
 The patch clears `wrap_continuation`, and only that, when the cell at either side of a join is
-replaced or removed, other than by the wrap itself. It errs towards keeping a break: a program
-that redraws only the second row of a line that did wrap, as zsh and bash can while a command is
-typed across the edge, loses that join. The engine reflows from `wrap`, which the patch never
-touches. It changes `src/terminal/Terminal.zig` and `src/terminal/Screen.zig`, and each change is
-marked `steg`. The API is unchanged, so the wrapper and its bindings are as they were.
+replaced or removed, other than by the wrap itself, and when a scrolled region discards the row
+its new top row continued. It errs towards keeping a break: a program that redraws only the second
+row of a line that did wrap, as zsh and bash can while a command is typed across the edge, loses
+that join, and a wrap at a side margin is never joined.
+
+Reflow is affected in one case. It joins rows by `wrap`, which the patch never touches, but it
+also reads `wrap_continuation` (`PageList.zig`): a blank row that carries it gets no row of its
+own, and it is counted when the cursor is placed. So where a wrapped line's second row has been
+erased and there is text below, upstream pulls that text up onto the first row on a resize
+(`abcdefghij` + `zz` becomes `abcdefghijzz`); patched, it stays on its own line, with the cursor.
+
+It changes `src/terminal/Terminal.zig` and `src/terminal/Screen.zig`, and each change is marked
+`steg`. The API is unchanged, so the wrapper and its bindings are as they were.
 
 **The build does not watch the engine's source** (`ghostty-vt-sys`'s `build.rs`), so
 `.cargo/config.toml` names the patch by its hash in `GHOSTTY_SOURCE_URL`, which that build does

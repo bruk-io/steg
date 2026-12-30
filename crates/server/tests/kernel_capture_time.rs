@@ -32,9 +32,12 @@ fn ten_thousand_rows_with_and_without_joining() {
             let mut terminal = Terminal::new(cols, 24, 10_000).unwrap();
             let line = "x".repeat(length);
             for _ in 0..10_000 {
-                terminal.write(format!("{line}\\r\\n").as_bytes());
+                terminal.write(format!("{line}\r\n").as_bytes());
             }
             let kept = terminal.top_row().unwrap().offset - terminal.oldest_row().offset + 24;
+            // What is timed is only worth reading if the rows are of the shape named.
+            let first = terminal.joined_text().unwrap();
+            assert_eq!(first.lines().next(), Some(line.as_str()), "{kind}");
             let plain = time(|| terminal.text().unwrap());
             let joined = time(|| terminal.joined_text().unwrap());
             println!("{cols} columns, {kept} rows, {kind}: unjoined {plain:?}, joined {joined:?}");

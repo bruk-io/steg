@@ -7970,8 +7970,102 @@ mod tests {
         assert_eq!(terminal.joined_screen_text().unwrap(), "abcdefghij\nkl\n\n");
     }
 
-    /// Only the mark the join reads is cleared: the engine reflows from the other one, so
-    /// widening the pane lays the two rows out as it did before the patch.
+    #[test]
+    fn a_line_of_three_rows_scrolled_in_a_region_breaks_at_its_edge() {
+        let terminal = written(10, 4, "abcdefghijklmnopqrstuvw\x1b[2;4r\x1b[4;1H\nnext");
+        assert_eq!(terminal.joined_text().unwrap(), "abcdefghij\nuvw\n\nnext");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghij\nuvw\n\nnext"
+        );
+    }
+
+    /// The header was the first row of a wrapped line before it was rewritten, so the engine
+    /// still marks it as wrapping. A longer line then wraps and scrolls in the region under
+    /// it, until a row that continues that line is the region's first.
+    #[test]
+    fn a_wrapped_line_scrolling_under_a_rewritten_header_is_not_joined_to_it() {
+        for (screen, history) in [("", true), ("\x1b[?1049h", false)] {
+            let terminal = written(
+                10,
+                4,
+                &format!(
+                    "{screen}abcdefghijklmno\x1b[1;1HTITLE     \x1b[2;4r\x1b[4;1H\r\n\
+                     abcdefghijklmnopqrstuvw\r\n"
+                ),
+            );
+            let want = "TITLE\nklmnopqrstuvw\n";
+            assert_eq!(terminal.joined_screen_text().unwrap(), want);
+            if history {
+                assert_eq!(terminal.joined_text().unwrap(), want);
+            }
+        }
+    }
+
+    /// The engine scrolls a region that lies over two of its pages by another path. At 200
+    /// columns a page holds a few hundred rows, and every place one can end is met by adding
+    /// one row of history at a time.
+    #[test]
+    fn a_region_over_two_pages_of_the_engine_breaks_the_line_at_its_edge() {
+        let mut terminal = Terminal::new(200, 4, 5_000).unwrap();
+        let typed = format!("\x1b[H\x1b[2J{}uvw\x1b[2;4r\x1b[4;1H\n", "x".repeat(400));
+        let want = format!("{}\nuvw\n\n", "x".repeat(200));
+        for history in 0..1_000 {
+            terminal.write(typed.as_bytes());
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                want,
+                "after {history} rows"
+            );
+            terminal.write(b"\x1b[r\x1b[4;1H\n");
+        }
+    }
+
+    #[test]
+    fn a_wrap_at_the_right_margin_breaks_the_line() {
+        let terminal = written(10, 4, "abcdefghijklmno\x1b[?69h\x1b[1;5s\x1b[1;5HXY");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdXfghij\nYlmno\n\n"
+        );
+    }
+
+    #[test]
+    fn a_wrap_to_a_left_margin_breaks_the_line() {
+        let terminal = written(10, 4, "\x1b[?69h\x1b[3;10s\x1b[1;3Habcdefghijkl");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "  abcdefgh\n  ijkl\n\n"
+        );
+    }
+
+    /// Below a scroll region, the screen's last row wraps onto itself.
+    #[test]
+    fn a_wrap_that_stays_on_its_row_does_not_join_it_to_the_row_above() {
+        let terminal = written(
+            10,
+            4,
+            "\x1b[3;1Habcdefghijklmno\x1b[1;2r\x1b[4;1H0123456789XY",
+        );
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "\n\nabcdefghij\nXY23456789"
+        );
+    }
+
+    #[test]
+    fn a_prompt_cleared_by_a_resize_is_not_joined_to_what_is_written_over_it() {
+        let mut terminal = written(10, 4, "\x1b]133;A;redraw=1\x07abcdefghijklmno");
+        terminal.resize(12, 4).unwrap();
+        terminal.write(b"\x1b[2;4Hzz");
+        assert_eq!(
+            terminal.joined_screen_text().unwrap(),
+            "abcdefghijkl\n   zz\n\n"
+        );
+    }
+
+    /// The engine reflows rows by the other mark, which is left alone, so widening the pane
+    /// lays two rows that both hold text out as it did before the patch.
     #[test]
     fn widening_after_the_second_row_was_rewritten_reflows_as_one_line() {
         let mut terminal = written(10, 4, "abcdefghijklmno\x1b[2;1Hstatus");
@@ -7980,5 +8074,27 @@ mod tests {
             terminal.joined_screen_text().unwrap(),
             "abcdefghijstatus\n\n\n"
         );
+    }
+
+    /// Reflow does read the mark the patch clears: upstream gives a blank row that carries
+    /// it no row of its own, so what follows moves up onto the line above the blank one
+    /// (`abcdefghijzz` at 20 columns). Cleared, the row under the blank one stays a line of
+    /// its own, and the cursor stays on it.
+    #[test]
+    fn resizing_over_an_erased_second_row_does_not_pull_the_line_below_up() {
+        for (cols, want, cursor) in [
+            (8, "abcdefghij\nzz\n\n\n", (2, 2)),
+            (20, "abcdefghij\nzz\n\n\n\n", (2, 1)),
+        ] {
+            let mut terminal = written(10, 6, "abcdefghijklmno\r\nzz\x1b[2;1H\x1b[2K\x1b[3;3H");
+            terminal.resize(cols, 6).unwrap();
+            assert_eq!(
+                terminal.joined_screen_text().unwrap(),
+                want,
+                "{cols} columns"
+            );
+            let at = terminal.screen().unwrap().cursor;
+            assert_eq!((at.x, at.y), cursor, "{cols} columns");
+        }
     }
 }

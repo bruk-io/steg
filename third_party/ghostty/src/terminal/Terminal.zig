@@ -1856,7 +1856,9 @@ fn writeCell(
 // keeps both marks when a program rewrites either row by placing the cursor,
 // so text that is not one line on the screen would be joined. steg clears the
 // continuation mark, and only that one, when the cell at either side of the
-// join is replaced or removed. Reflow follows `wrap`, which is left alone.
+// join is replaced or removed. Reflow joins rows by `wrap`, which is left
+// alone, but it reads this mark too: PageList.zig gives a blank row that
+// carries it no row of its own, and counts it for the cursor's place.
 
 /// steg: the cursor's row no longer continues the row above it.
 fn stegBreakAbove(self: *Terminal) void {
@@ -1888,6 +1890,16 @@ fn printWrap(self: *Terminal) !void {
     const mark_wrap = cursor.x == self.cols - 1;
     if (mark_wrap) cursor.page_row.wrap = true;
 
+    // steg: the wrapped text continues the row it left only if it goes to
+    // another row, from that row's first column, after a last column. Below
+    // a scroll region the screen's last row wraps onto itself, and at the
+    // bottom of a region, outside its side margins, nothing moves either.
+    const steg_joins = mark_wrap and
+        self.scrolling_region.left == 0 and
+        !(cursor.y == self.rows - 1 and cursor.y > self.scrolling_region.bottom) and
+        !(cursor.y == self.scrolling_region.bottom and
+            cursor.x > self.scrolling_region.right);
+
     // Get the old semantic prompt so we can extend it to the next
     // line. We need to do this before we index() because we may
     // modify memory.
@@ -1911,10 +1923,10 @@ fn printWrap(self: *Terminal) !void {
 
     if (mark_wrap) {
         const row = self.screens.active.cursor.page_row;
-        // Always mark the row as a continuation
-        row.wrap_continuation = true;
+        // steg: upstream marks it always.
+        row.wrap_continuation = steg_joins;
     }
-    self.steg_fresh_wrap = true;
+    self.steg_fresh_wrap = steg_joins;
 
     // Assure that our screen is consistent
     self.screens.active.assertIntegrity();

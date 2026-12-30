@@ -326,7 +326,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `pane detach` | pane | Ends this connection's attachment to the pane. Needs an attached client (below the table) |
 | `server show` | none | Version, uptime, sessions, clients, and the build the server is: `build_commit`, `build_changed` (uncommitted changes) and `build_time` (milliseconds since 1970) |
 | `server start` | none | Stays up with no clients. With `--on-demand` it is the kind a client starts when it finds no server: it stops itself after 30 seconds with no sessions and no clients (doc-8 R99). `steg server start --on-demand` is what the sdk's local-socket provider runs |
-| `server stop` | none | `--force` if sessions exist. It never starts a server: with none running it says so on stderr and exits 0, or 4 with `--no-autostart` |
+| `server stop` | none | `--force` if sessions exist. It never starts a server: with none running (no socket, or one nothing listens on) it says so on stderr and exits 0, or 4 with `--no-autostart`. A socket it cannot connect to for any other reason is an error, status 4 |
 | `event watch` | session | `--for <event>` to filter on the server; all sessions with `--all`. The only stream in M1 |
 | `client list` | none | Every client connected to the server. Command line clients only with `--all` |
 | `client show` | client | What it is, and the sessions it views |

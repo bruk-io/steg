@@ -260,15 +260,22 @@ pub fn check_hello(payload: &[u8], server_protocol: u32) -> Handshake {
     }
 }
 
-/// What a client reads of the server's answer before the rest of it: enough
-/// to tell a refusal, or a server of another version, from a hello.
+/// What a client reads of the server's answer once it is not another
+/// version's hello: enough to tell a refusal from an acceptance. A refusal
+/// carries no `protocol`.
 #[derive(Deserialize)]
 struct Answer {
-    steg: String,
-    protocol: Option<u32>,
     api: Option<String>,
     error: Option<String>,
     message: Option<String>,
+}
+
+/// The frozen keys of a server's answer: a [`Preamble`], except that a
+/// refusal has no `protocol`.
+#[derive(Deserialize)]
+struct ServerPreamble {
+    steg: String,
+    protocol: Option<u32>,
 }
 
 /// Reads the server's answer to a hello: the accepted `ServerHello`, or a
@@ -283,18 +290,15 @@ struct Answer {
 /// of why the payload could not be read.
 pub fn parse_server_hello(payload: &[u8]) -> Result<ServerHello, String> {
     let unreadable = |reason: String| format!("the server's hello could not be read: {reason}");
-    let answer: Answer =
+    let preamble: ServerPreamble =
         serde_json::from_slice(payload).map_err(|err| unreadable(err.to_string()))?;
-    if answer.steg != STEG_MAGIC {
+    if preamble.steg != STEG_MAGIC {
         return Err(unreadable(format!(
             "the magic is {:?}, not {STEG_MAGIC:?}",
-            answer.steg
+            preamble.steg
         )));
     }
-    if let (Some(_), Some(message)) = (answer.error, answer.message) {
-        return Err(message);
-    }
-    if let Some(server) = answer.protocol
+    if let Some(server) = preamble.protocol
         && server != PROTOCOL_VERSION
     {
         return Err(Refusal::Mismatch {
@@ -302,6 +306,11 @@ pub fn parse_server_hello(payload: &[u8]) -> Result<ServerHello, String> {
             server,
         }
         .message());
+    }
+    let answer: Answer =
+        serde_json::from_slice(payload).map_err(|err| unreadable(err.to_string()))?;
+    if let (Some(_), Some(message)) = (answer.error, answer.message) {
+        return Err(message);
     }
     if let Some(api) = answer.api {
         check_api(description().api_version, &api)?;
@@ -447,6 +456,8 @@ mod tests {
         for hello in [
             json!({"steg": "steg", "protocol": 9}),
             json!({"steg": "steg", "protocol": 9, "api": "1.0", "client": "not an id"}),
+            json!({"steg": "steg", "protocol": 9, "api": {"major": 2, "minor": 0}}),
+            json!({"steg": "steg", "protocol": 9, "error": {"code": 1}, "message": {}}),
         ] {
             let payload = serde_json::to_vec(&hello).unwrap();
             let err = super::parse_server_hello(&payload).unwrap_err();

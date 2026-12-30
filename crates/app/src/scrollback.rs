@@ -421,14 +421,47 @@ impl Scrollback {
         if is_shown {
             return false;
         }
+        // The live screen shows a row of its own without one having to come from the server.
+        if row.offset >= top_row.offset {
+            self.follow_live();
+            return true;
+        }
         let first = row
             .offset
             .saturating_sub(visible / 2)
             .max(oldest_row.offset);
-        // The live screen shows a row of its own without one having to come from the server.
-        if row.offset.max(first) >= top_row.offset {
+        self.move_top(first, top_row, oldest_row, visible_rows);
+        true
+    }
+
+    /// Puts `row`, or the oldest row kept if that is newer, at the top of the view. A row of the
+    /// live screen returns the view to it. Returns whether the view is to move. As with
+    /// [`Scrollback::show`], rows that do not touch those held are asked for where they are.
+    pub(crate) fn put_at_top(
+        &mut self,
+        row: RowId,
+        top_row: RowId,
+        oldest_row: RowId,
+        visible_rows: u16,
+    ) -> bool {
+        let first = row.offset.max(oldest_row.offset);
+        let is_there = match self.anchor {
+            Anchor::Live => first >= top_row.offset,
+            Anchor::At(top) => top.offset == first,
+        };
+        if is_there {
+            return false;
+        }
+        self.move_top(first, top_row, oldest_row, visible_rows);
+        true
+    }
+
+    /// Moves the view to start at the row `first`, and sees to it that its rows are asked for.
+    fn move_top(&mut self, first: u64, top_row: RowId, oldest_row: RowId, visible_rows: u16) {
+        let visible = u64::from(visible_rows);
+        if first >= top_row.offset {
             self.follow_live();
-            return true;
+            return;
         }
         let before = self.leaving.unwrap_or(self.anchor);
         self.anchor = Anchor::At(RowId {
@@ -449,7 +482,7 @@ impl Scrollback {
             if self.is_jumping {
                 self.give_up_jump();
             }
-            return true;
+            return;
         }
         self.last_empty = None;
         if let Some(in_flight) = &mut self.in_flight {
@@ -467,7 +500,6 @@ impl Scrollback {
         self.continuation = Some((first, count));
         self.is_jumping = true;
         self.leaving = Some(before);
-        true
     }
 
     /// Moves the anchor by `delta_rows` (positive further back into history, negative

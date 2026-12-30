@@ -31,7 +31,7 @@ use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
 use crate::accessibility::{self, Accessibility};
-use crate::actions::{Action, PaneAction, SessionAction, TabAction, action_for};
+use crate::actions::{Action, PaneAction, ScrollAction, SessionAction, TabAction, action_for};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
@@ -1162,6 +1162,57 @@ impl Phase {
         let is_closed = attachment.find.take().is_some();
         let current = current_pane_for_display(attachment);
         self.act_on(current, action) || is_closed
+    }
+
+    /// Does what a key that moves the view asked of the current pane, which may have ended.
+    /// Nothing is typed and nothing reaches the program. `is_held` is a key repeating, which
+    /// waits for the rows asked for, so that none are passed over unseen. Returns whether to
+    /// repaint.
+    fn move_view(&mut self, action: ScrollAction, is_held: bool) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        if attachment.palette.is_some() || attachment.hold.is_some() {
+            return false;
+        }
+        let is_closed = attachment.find.take().is_some();
+        let pane = current_pane_for_display(attachment);
+        let Attachment { panes, writer, .. } = &mut **attachment;
+        let Some(state) = panes.get_mut(&pane) else {
+            return is_closed;
+        };
+        let (alternate_screen, top_row, oldest_row) = {
+            let model = state.model.borrow();
+            (
+                model.alternate_screen(),
+                model.top_row(),
+                model.oldest_row(),
+            )
+        };
+        let is_page = matches!(action, ScrollAction::PageUp | ScrollAction::PageDown);
+        let is_waiting = is_page && is_held && state.scrollback.borrow().is_request_in_flight();
+        if alternate_screen || is_waiting {
+            return is_closed;
+        }
+        let visible_rows = viewport_rows(state);
+        let page = i64::from(visible_rows);
+        let before = view_top(state);
+        let moved = {
+            let mut scrollback = state.scrollback.borrow_mut();
+            match action {
+                ScrollAction::PageUp => scrollback.scroll_by(page, top_row, oldest_row),
+                ScrollAction::PageDown => scrollback.scroll_by(-page, top_row, oldest_row),
+                ScrollAction::Top => {
+                    scrollback.put_at_top(oldest_row, top_row, oldest_row, visible_rows)
+                }
+                ScrollAction::Bottom => {
+                    scrollback.reset();
+                    true
+                }
+            }
+        };
+        drive_fetch(state, writer);
+        follow_view(state, before) || moved || is_closed
     }
 
     /// Does what a click on a button in a caption asked of that caption's pane, current or
@@ -5369,6 +5420,11 @@ impl AppWindow {
             Action::Find => {
                 if !is_held {
                     self.minding_composition(|this| this.phase.open_find());
+                    cx.notify();
+                }
+            }
+            Action::Scroll(action) => {
+                if self.minding_composition(|this| this.phase.move_view(action, is_held)) {
                     cx.notify();
                 }
             }

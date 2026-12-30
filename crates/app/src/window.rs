@@ -1244,6 +1244,7 @@ impl Phase {
                 close_pane(attachment, pane);
                 false
             }
+            PaneAction::MoveBorder(direction) => move_border(attachment, pane, direction),
             PaneAction::Focus(direction) => {
                 let layout = &attachment.layout;
                 let Some(next) = layout
@@ -2149,6 +2150,35 @@ fn take_hold(attachment: &mut Attachment, place: &divider::Place, event: &MouseD
     }
     attachment.drag = Some(drag);
     drive_drag(attachment);
+}
+
+/// Moves a border of `pane` one cell towards `direction`, as a drag of it would. Returns
+/// whether it moved: with no border that way, or at the smallest pane, nothing is asked.
+fn move_border(
+    attachment: &mut Attachment,
+    pane: steg_sdk::PaneId,
+    direction: steg_sdk::Direction,
+) -> bool {
+    let Some(divider) = divider::border_to_move(&attachment.layout, pane, direction) else {
+        return false;
+    };
+    let places = layout::dividers(&attachment.layout, attachment.content.get());
+    let Some(place) = places.iter().find(|place| place.divider == divider) else {
+        return false;
+    };
+    let mut drag = Drag::unheld(place, attachment.drag);
+    let moved = drag.nudge(
+        &attachment.layout,
+        &places,
+        attachment.declared_tab_size.get(),
+        smallest_pane(attachment),
+        direction,
+    );
+    if moved {
+        attachment.drag = Some(drag);
+        drive_drag(attachment);
+    }
+    moved
 }
 
 /// Does what a drag still owes: gives the panes the sizes they are drawn at, and asks the server

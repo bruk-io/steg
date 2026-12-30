@@ -1377,8 +1377,9 @@ pub fn cursorScrollRegionUp(self: *Screen, limit: usize) !void {
     self.pages.invalidateNodeLayout(pin.node);
     fastmem.rotateOnce(Row, rows);
 
-    // steg: the row the region's top row continued has gone.
-    rows[0].wrap_continuation = false;
+    // steg: the row the region's top row continued has gone. A region at
+    // the top of the screen has no row above it to be joined to.
+    if (self.cursor.y != limit) rows[0].wrap_continuation = false;
 
     // Mark the whole page as dirty.
     //
@@ -1451,8 +1452,8 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
     // accounting needs to be updated.
     self.cursor.page_pin.* = old_pin;
 
-    // steg: the row the region's top row continued has gone.
-    self.pages.pin(.{ .active = .{
+    // steg: as at the end of cursorScrollRegionUp.
+    if (self.cursor.y != limit) self.pages.pin(.{ .active = .{
         .y = @intCast(self.cursor.y - limit),
     } }).?.rowAndCell().row.wrap_continuation = false;
 

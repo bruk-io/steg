@@ -45,7 +45,7 @@ What a pane's terminal does: emulation, scrollback, speed, and the features full
 
 ## Open questions
 
-- [ ] The server's tick, which sets how soon a change reaches a client's grid. 8 ms leaves too little of R19's budget; 1 ms costs resynchronisations under a flood. It wants a real window in front of it (decision-2).
+- [x] The server's tick, which sets how soon a change reaches a client's grid. Settled by measurement (2026-12-29, decision-2's open point). A pane's output is sent once the program has written nothing for 1 ms, and at most 8 ms after it began; two updates that output causes are at least 8 ms apart, so a flood costs what it did. A resize or a new attachment still waits 8 ms. In a release build on an Apple silicon Mac at 120 Hz, a key's echo went from 10.1 ms to 1.3 ms at the median from the client's send to its receipt, and from about 18 ms to about 10 ms at the 95th percentile from the key to the end of the grid's paint. The cost: a redraw written in pieces more than 1 ms apart can be shown part done for up to 8 ms, since the server does not yet honour synchronised output (mode 2026).
 - [ ] The cell model a snapshot carries is being built by TASK-1.39: wide characters and their spacers, underline style and colour, and the cursor's shape. Link identity is settled by R116: the engine gives presence on the path used for drawing and the address only by asking about one cell (Bruk, 2026-11-15).
 
 ## Out of scope

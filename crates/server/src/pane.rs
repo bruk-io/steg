@@ -1290,6 +1290,11 @@ pub fn start(
     })
 }
 
+/// How long a program has to write nothing before what it wrote is sent. It has to outlast the
+/// gaps inside one redraw, which the pseudo-terminal hands over 1024 bytes at a time, and it is
+/// what a key's echo waits (doc-9 R19).
+const OUTPUT_PAUSE: Duration = Duration::from_millis(1);
+
 /// The pane's own thread: creates the `Terminal` once, then serves
 /// commands until [`PaneCommand::Shutdown`].
 ///
@@ -1306,10 +1311,10 @@ pub fn start(
 /// with no attachment at all - and the receive below blocks with no
 /// timeout in that state, exactly as it always did before this task. A
 /// command that could change the screen (`PtyBytes`, `Resize`) arms one
-/// deadline, `attach_tick` from now, *only* if an armed attachment exists
-/// and none is already pending (`maybe_arm_tick`) - one arm per dirty
-/// window, not one per byte, which is what keeps the tick's own
-/// coalescing real. A timeout clears `next_tick` and runs [`run_tick`];
+/// deadline, *only* if an armed attachment exists. A resize, like a newly
+/// armed attachment, waits `attach_tick` (`maybe_arm_tick`). Output waits
+/// only until the program pauses ([`output_deadline`]), and never longer
+/// than `attach_tick`. A timeout clears `next_tick` and runs [`run_tick`];
 /// nothing re-arms it until the next dirtying command does. This is the
 /// whole of "no periodic wake-up": an idle or unattached pane calls
 /// `recv()` and nothing else, for ever, until a real command arrives. A
@@ -1356,6 +1361,10 @@ fn worker_loop(
     // doc for why this, not an unconditional `recv_timeout`, is what
     // makes an idle or unattached pane cost nothing.
     let mut next_tick: Option<Instant> = None;
+    // When the output that armed `next_tick` began: `None` when nothing is armed, or a resize
+    // or an attachment armed it.
+    let mut unsent_since: Option<Instant> = None;
+    let mut last_tick: Option<Instant> = None;
     // `None` until this pane has ended for the first time (TASK-1.128) -
     // never reset back to `None` except by `PaneCommand::Resume` (a
     // restart), since a pane does not spontaneously un-end. Read by
@@ -1381,6 +1390,8 @@ fn worker_loop(
                     Err(RecvTimeoutError::Timeout) => {
                         if next_tick == Some(deadline) {
                             next_tick = None;
+                            unsent_since = None;
+                            last_tick = Some(Instant::now());
                             run_tick(&mut terminal, &mut tracked_seq, &mut attachments);
                         }
                         continue;
@@ -1466,7 +1477,15 @@ fn worker_loop(
                 send_replies(&mut terminal, current.as_ref());
                 drain_command_marks(&mut terminal, pane, &events, &mut front);
                 front.output(Instant::now(), &mut terminal, || gate.groups());
-                maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
+                if attachments.iter().any(|a| a.outbound.is_some()) {
+                    let now = Instant::now();
+                    if next_tick.is_none() {
+                        unsent_since = Some(now);
+                    }
+                    if let Some(since) = unsent_since {
+                        next_tick = Some(output_deadline(now, since, last_tick, attach_tick));
+                    }
+                }
             }
             PaneCommand::Exited(exit_code) => {
                 front.ended();
@@ -1497,6 +1516,7 @@ fn worker_loop(
                 let reason = ended.unwrap_or(EndReason::ProgramExited { exit_code });
                 ended = Some(reason);
                 next_tick = None;
+                unsent_since = None;
                 flush_ended(&mut terminal, &mut tracked_seq, &mut attachments, reason);
                 if let Some(reply) = awaiting_exit.take() {
                     let _ = reply.send(());
@@ -1670,6 +1690,20 @@ fn maybe_arm_tick(
     if attachments.iter().any(|a| a.outbound.is_some()) {
         *next_tick = Some(Instant::now() + attach_tick);
     }
+}
+
+/// When to send what a program has written: once it has paused for [`OUTPUT_PAUSE`], and no
+/// later than `tick` after `since`, its first output not yet sent. A redraw written in pieces
+/// so goes out whole, and the echo of one key does not wait out a tick. Never less than `tick`
+/// after `last_tick`, which bounds how often a program that keeps writing costs an update.
+fn output_deadline(
+    now: Instant,
+    since: Instant,
+    last_tick: Option<Instant>,
+    tick: Duration,
+) -> Instant {
+    let paused = (now + OUTPUT_PAUSE).min(since + tick);
+    last_tick.map_or(paused, |last| paused.max(last + tick))
 }
 
 /// Computes this pane's one screen update for this tick and fans it out
@@ -3211,6 +3245,7 @@ mod attach_tests {
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -3221,8 +3256,8 @@ mod attach_tests {
     use crate::test_support::run_bounded;
 
     use super::{
-        AttachState, Attachment, AttachmentId, PaneEvent, Terminal, flush_ended, maybe_arm_tick,
-        run_tick, start,
+        AttachState, Attachment, AttachmentId, OUTPUT_PAUSE, PaneEvent, Terminal, flush_ended,
+        maybe_arm_tick, output_deadline, run_tick, start,
     };
 
     const TEST_TICK: Duration = Duration::from_millis(1);
@@ -3388,6 +3423,134 @@ mod attach_tests {
             "maybe_arm_tick must not reset or extend a deadline that is \
              already armed - one arm per dirty window, not one per call"
         );
+    }
+
+    // --- `output_deadline`: when output is sent, pure ----------------------
+
+    const TICK: Duration = Duration::from_millis(8);
+
+    #[test]
+    fn output_after_a_quiet_spell_is_sent_once_the_program_pauses() {
+        let now = Instant::now();
+        assert_eq!(output_deadline(now, now, None, TICK), now + OUTPUT_PAUSE);
+        assert_eq!(
+            output_deadline(now, now, Some(now - TICK * 10), TICK),
+            now + OUTPUT_PAUSE
+        );
+    }
+
+    #[test]
+    fn output_that_never_pauses_is_sent_a_tick_after_it_began() {
+        let since = Instant::now();
+        let now = since + TICK - OUTPUT_PAUSE / 2;
+        assert_eq!(output_deadline(now, since, None, TICK), since + TICK);
+    }
+
+    #[test]
+    fn updates_from_output_are_at_least_a_tick_apart() {
+        let last = Instant::now();
+        let now = last + TICK / 4;
+        assert_eq!(output_deadline(now, now, Some(last), TICK), last + TICK);
+    }
+
+    // --- When the worker sends output, on a real pane ----------------------
+
+    /// A pane whose program writes nothing, so that its output is only what a test hands the
+    /// worker, with one attachment that has had its first update.
+    fn quiet_pane(tick: Duration) -> (super::PaneHandle, FramePair) {
+        let (events_tx, _) = mpsc::channel();
+        let handle = start(
+            real_spec(vec!["sh", "-c", "exec cat"]),
+            PaneId::from_raw(1),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            tick,
+        )
+        .unwrap();
+        let stream = 7;
+        let (attachment, _, _) = handle.attach_sender().attach(stream).unwrap();
+        let mut frames = FramePair::new();
+        frames.outbound.open_stream(stream);
+        handle
+            .arm(attachment, Arc::clone(&frames.outbound))
+            .unwrap();
+        frames.next_update(Duration::from_secs(10));
+        (handle, frames)
+    }
+
+    fn write_output(commands: &mpsc::Sender<super::PaneCommand>) {
+        commands
+            .send(super::PaneCommand::PtyBytes(b"x".to_vec()))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_program_that_never_pauses_is_still_sent_while_it_writes() {
+        let tick = Duration::from_millis(50);
+        let (handle, mut frames) = quiet_pane(tick);
+        let writing = Arc::new(AtomicBool::new(true));
+        // Two writers, so that one of them being preempted does not read as a pause.
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let (commands, writing) = (handle.commands.clone(), Arc::clone(&writing));
+                std::thread::spawn(move || {
+                    while writing.load(Ordering::Relaxed) {
+                        write_output(&commands);
+                        let written = Instant::now();
+                        while written.elapsed() < OUTPUT_PAUSE / 5 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        // Many, so that the odd stall of both writers, which does read as one, cannot make them up.
+        let updates = 30;
+        let started = Instant::now();
+        for _ in 0..updates {
+            frames.next_update(tick * 20);
+        }
+        let took = started.elapsed();
+
+        writing.store(false, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(took < tick * updates * 2, "{updates} updates took {took:?}");
+        frames.finish();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn output_sent_just_before_holds_the_next_update_back_a_tick() {
+        let tick = Duration::from_millis(500);
+        let (handle, mut frames) = quiet_pane(tick);
+
+        let started = Instant::now();
+        write_output(&handle.commands);
+        frames.next_update(Duration::from_secs(10));
+        write_output(&handle.commands);
+        frames.next_update(Duration::from_secs(10));
+
+        let took = started.elapsed();
+        assert!(took >= tick, "two updates only {took:?} apart");
+        frames.finish();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn output_after_a_quiet_spell_does_not_wait_out_a_tick() {
+        let tick = Duration::from_secs(2);
+        let (handle, mut frames) = quiet_pane(tick);
+        // The quiet spell itself, not a wait for anything.
+        std::thread::sleep(tick);
+
+        write_output(&handle.commands);
+
+        frames.next_update(tick / 2);
+        frames.finish();
+        handle.shutdown();
     }
 
     // --- `run_tick`: the fan-out and back-pressure algorithm ---------------

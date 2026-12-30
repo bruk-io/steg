@@ -56,6 +56,16 @@ pub enum TreeEvent {
         /// Its label, if it has one.
         label: Option<String>,
     },
+    /// `tab.changed`.
+    #[serde(rename = "tab.changed")]
+    TabChanged {
+        /// The tab's identifier.
+        id: TabId,
+        /// Its label now, if it has one.
+        label: Option<String>,
+        /// Its one-based position among its session's tabs now.
+        position: usize,
+    },
     /// `tab.closed`.
     #[serde(rename = "tab.closed")]
     TabClosed {
@@ -357,6 +367,14 @@ mod tests {
                 },
             ),
             (
+                "tab.changed",
+                TreeEvent::TabChanged {
+                    id: TabId::from_raw(1),
+                    label: None,
+                    position: 1,
+                },
+            ),
+            (
                 "tab.closed",
                 TreeEvent::TabClosed {
                     id: TabId::from_raw(1),
@@ -452,7 +470,7 @@ mod tests {
         ];
         assert_eq!(
             examples.len(),
-            17,
+            18,
             "every one of the description's own events"
         );
 

@@ -26,6 +26,7 @@ kind: plan
 - crates/app/src/window/attachment_tests/palette.rs
 - crates/app/src/window/attachment_tests/palette/fill_tab.rs (new)
 - crates/app/src/window/attachment_tests/palette/strip.rs
+- crates/app/src/window/attachment_tests/palette/theme.rs
 - crates/app/scenarios/fill-the-tab.toml (new)
 - crates/app/scenarios/caption-narrow.toml
 - crates/app/scenarios/palette-actions.toml

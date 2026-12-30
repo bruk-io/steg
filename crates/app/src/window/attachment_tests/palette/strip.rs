@@ -311,3 +311,24 @@ fn the_buttons_of_a_panes_caption_touch(cx: &mut TestAppContext) {
     // The left of two panes: half of their gap, and the caption's own padding.
     assert_eq!(close.right(), px(900.0 / 2.0 - 3.0 - 8.0));
 }
+
+/// Whoever renamed it: the window reads its tabs again and draws what they are.
+#[gpui::test]
+fn a_changed_tab_is_read_again(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    assert_eq!(shown.server.unanswered, []);
+    let mut now = [tab_record(1, side_by_side(), 1), other_tab()];
+    now[1].label = Some("renamed".to_owned());
+    shown.event(TreeEvent::TabChanged {
+        id: now[1].id,
+        label: now[1].label.clone(),
+        position: 2,
+    });
+    let sessions = serde_json::to_value(both_sessions()).expect("sessions serialise");
+    shown.answer("session.list", Response::Ok(sessions));
+    let tabs = serde_json::to_value(&now).expect("tabs serialise");
+    shown.answer("tab.list", Response::Ok(tabs));
+    shown.with(|window, _, _| {
+        assert_eq!(attachment_of(&mut window.phase).tabs, now);
+    });
+}

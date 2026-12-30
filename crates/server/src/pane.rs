@@ -3245,6 +3245,7 @@ mod attach_tests {
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -3450,6 +3451,106 @@ mod attach_tests {
         let last = Instant::now();
         let now = last + TICK / 4;
         assert_eq!(output_deadline(now, now, Some(last), TICK), last + TICK);
+    }
+
+    // --- When the worker sends output, on a real pane ----------------------
+
+    /// A pane whose program writes nothing, so that its output is only what a test hands the
+    /// worker, with one attachment that has had its first update.
+    fn quiet_pane(tick: Duration) -> (super::PaneHandle, FramePair) {
+        let (events_tx, _) = mpsc::channel();
+        let handle = start(
+            real_spec(vec!["sh", "-c", "exec cat"]),
+            PaneId::from_raw(1),
+            Arc::new(RealLauncher::default()),
+            events_tx,
+            tick,
+        )
+        .unwrap();
+        let stream = 7;
+        let (attachment, _, _) = handle.attach_sender().attach(stream).unwrap();
+        let mut frames = FramePair::new();
+        frames.outbound.open_stream(stream);
+        handle
+            .arm(attachment, Arc::clone(&frames.outbound))
+            .unwrap();
+        frames.next_update(Duration::from_secs(10));
+        (handle, frames)
+    }
+
+    fn write_output(commands: &mpsc::Sender<super::PaneCommand>) {
+        commands
+            .send(super::PaneCommand::PtyBytes(b"x".to_vec()))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_program_that_never_pauses_is_still_sent_while_it_writes() {
+        let tick = Duration::from_millis(50);
+        let (handle, mut frames) = quiet_pane(tick);
+        let writing = Arc::new(AtomicBool::new(true));
+        // Two writers, so that one of them being preempted does not read as a pause.
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let (commands, writing) = (handle.commands.clone(), Arc::clone(&writing));
+                std::thread::spawn(move || {
+                    while writing.load(Ordering::Relaxed) {
+                        write_output(&commands);
+                        let written = Instant::now();
+                        while written.elapsed() < OUTPUT_PAUSE / 5 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        // Many, so that the odd stall of both writers, which does read as one, cannot make them up.
+        let updates = 30;
+        let started = Instant::now();
+        for _ in 0..updates {
+            frames.next_update(tick * 20);
+        }
+        let took = started.elapsed();
+
+        writing.store(false, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(took < tick * updates * 2, "{updates} updates took {took:?}");
+        frames.finish();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn output_sent_just_before_holds_the_next_update_back_a_tick() {
+        let tick = Duration::from_millis(500);
+        let (handle, mut frames) = quiet_pane(tick);
+
+        let started = Instant::now();
+        write_output(&handle.commands);
+        frames.next_update(Duration::from_secs(10));
+        write_output(&handle.commands);
+        frames.next_update(Duration::from_secs(10));
+
+        let took = started.elapsed();
+        assert!(took >= tick, "two updates only {took:?} apart");
+        frames.finish();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn output_after_a_quiet_spell_does_not_wait_out_a_tick() {
+        let tick = Duration::from_secs(2);
+        let (handle, mut frames) = quiet_pane(tick);
+        // The quiet spell itself, not a wait for anything.
+        std::thread::sleep(tick);
+
+        write_output(&handle.commands);
+
+        frames.next_update(tick / 2);
+        frames.finish();
+        handle.shutdown();
     }
 
     // --- `run_tick`: the fan-out and back-pressure algorithm ---------------

@@ -57,6 +57,8 @@ Everything else is unchanged under both values. Its callers in `window.rs` pass 
 
 Rewrite the module doc and the step list on `key_to_bytes` that say Option always sends Escape, and the test rows that expect it, for R2 to R5.
 
+As built: `window.rs` keeps the value in `Attachment`, not beside `theme_setting` on `AppWindow`, because `type_key` and the replay of held keys are the attachment's own and would otherwise have the value threaded through the reconciliation path. The scroll-to-arrow translation passes the default: an arrow with no modifier means the same under both values. `cursor-animation`, added since, is read from the same `setting.list`. The window tests of typing are in `attachment_tests/palette/option_key.rs`, which step 2 adds to, and the one of held keys is in `window.rs`.
+
 To try it: restart the server, type `#` with Option-3 on a UK layout and `é` with Option-E E, then `steg setting set option-key --value alt` and press Option-B at a prompt with the window still open.
 
 ### Step 2: The palette shows and changes the setting

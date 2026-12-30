@@ -222,6 +222,7 @@ const fn value_name(kind: &ValueKind) -> &'static str {
         ValueKind::Target => "target",
         ValueKind::Path => "path",
         ValueKind::Argv => "program",
+        ValueKind::Structured => "json",
     }
 }
 

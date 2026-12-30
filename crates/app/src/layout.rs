@@ -179,6 +179,36 @@ pub(crate) fn pane_rectangles(
     layout.leaves().into_iter().zip(rects).collect()
 }
 
+/// What is drawn: every leaf of [`pane_rectangles`], or, when `filled` names one of them, that
+/// pane alone, where a tab with only that pane would have it (R4).
+pub(crate) fn drawn_rectangles(
+    layout: &Layout,
+    content: Bounds<Pixels>,
+    filled: Option<PaneId>,
+) -> Vec<(PaneId, Bounds<Pixels>)> {
+    match filled.filter(|pane| layout.leaves().contains(pane)) {
+        Some(pane) => pane_rectangles(&Layout::Pane(pane), content),
+        None => pane_rectangles(layout, content),
+    }
+}
+
+/// The rectangle each pane's terminal takes its size from: its share of the split, but the
+/// filled pane, which takes what it is drawn in (R8, R9).
+pub(crate) fn sized_rectangles(
+    layout: &Layout,
+    content: Bounds<Pixels>,
+    filled: Option<PaneId>,
+) -> Vec<(PaneId, Bounds<Pixels>)> {
+    let drawn = drawn_rectangles(layout, content, filled);
+    let mut sized = pane_rectangles(layout, content);
+    for (pane, rect) in &mut sized {
+        if let Some((_, filling)) = drawn.iter().find(|(drawn, _)| drawn == pane) {
+            *rect = *filling;
+        }
+    }
+    sized
+}
+
 /// Every split's divider and where it is, from the same walk as [`pane_rectangles`], the outer
 /// split before the ones inside it.
 pub(crate) fn dividers(layout: &Layout, content: Bounds<Pixels>) -> Vec<Place> {
@@ -598,5 +628,39 @@ mod tests {
                  sit exactly one gap apart, got {seam}"
             );
         }
+    }
+
+    #[test]
+    fn a_filled_pane_is_drawn_where_a_lone_pane_would_be() {
+        let layout = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(500).expect("a ratio"),
+            first: Box::new(Layout::Pane(PaneId::from_raw(1))),
+            second: Box::new(Layout::Pane(PaneId::from_raw(2))),
+        };
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let filled = PaneId::from_raw(2);
+        let lone = pane_rectangles(&Layout::Pane(filled), content);
+        assert_eq!(drawn_rectangles(&layout, content, Some(filled)), lone);
+        assert_eq!(
+            drawn_rectangles(&layout, content, None),
+            pane_rectangles(&layout, content)
+        );
+    }
+
+    #[test]
+    fn filling_changes_the_size_of_the_filled_pane_alone() {
+        let layout = Layout::Split {
+            orientation: Orientation::Vertical,
+            ratio: Ratio::new(300).expect("a ratio"),
+            first: Box::new(Layout::Pane(PaneId::from_raw(1))),
+            second: Box::new(Layout::Pane(PaneId::from_raw(2))),
+        };
+        let content = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let shares = pane_rectangles(&layout, content);
+        let sized = sized_rectangles(&layout, content, Some(PaneId::from_raw(1)));
+        let lone = pane_rectangles(&Layout::Pane(PaneId::from_raw(1)), content);
+        assert_eq!(sized, [lone[0], shares[1]]);
+        assert_eq!(sized_rectangles(&layout, content, None), shares);
     }
 }

@@ -2,17 +2,10 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, direction, field, flag, method, program, switch, target};
+use super::shared::{FIRST, direction, field, flag, method, program, switch, target};
 
-/// doc-14's pane row. `status` has a real Rust type, [`crate::Status`]
-/// (`Running`, `Finished` or `Failed{exit_code}`, doc-11) or none, backed
-/// by `crate::PaneRecord.status` (TASK-1.89) - but `ValueKind` (this
-/// module's own vocabulary for a field's kind) has no variant for a
-/// nested or structured value at all, the same reason `exit_code`'s
-/// sibling field `program` ([`crate::Program`]) is `ValueKind::Text` too,
-/// so `status`/`size` stay `ValueKind::Text` placeholders, named as a
-/// follow-up rather than fixed here (`tab_fields`'s own doc comment makes
-/// the same choice for `layout`/`shown_status`).
+/// doc-14's pane row. `status` is [`crate::Status`] (`Running`, `Finished`
+/// or `Failed{exit_code}`, doc-11) or none, and `size` is columns and rows.
 pub(super) fn pane_fields() -> Vec<Field> {
     vec![
         field("id", ValueKind::Text, "The pane's full identifier"),
@@ -33,17 +26,17 @@ pub(super) fn pane_fields() -> Vec<Field> {
         field(
             "program_status",
             ValueKind::Text,
-            "The one clock-free fact about its program right now: running, or ended with \
-             its exit code",
+            "The one clock-free fact about its program right now: running, or ended. \
+             `exit_code` has the code",
         ),
         field(
             "status",
-            ValueKind::Text,
+            ValueKind::Structured,
             "What steg knows about its program right now, if anything",
         ),
         field(
             "size",
-            ValueKind::Text,
+            ValueKind::Structured,
             "Its terminal's size in whole cells, if it has one: its own declared size \
              (`pane.declare-size`) if a client has declared one directly, else its share of \
              its tab's declared size (`tab.declare-size`) by ratio if the tab has one, else \
@@ -82,7 +75,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "show"),
@@ -98,7 +91,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "split"),
@@ -129,7 +122,10 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 .with_off_summary("Leave keyboard focus where it is"),
                 program(),
             ],
-            returns: Returns::Identifier { of: "pane".into() },
+            returns: Returns::Identifier {
+                of: "pane".into(),
+                field: "id".into(),
+            },
             errors: vec![
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,
@@ -138,7 +134,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::ProgramFailed,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "close"),
@@ -157,7 +153,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::ProgramRunning,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "start"),
@@ -187,7 +183,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::ProgramFailed,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "move"),
@@ -206,7 +202,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::SplitTooSmall,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "set"),
@@ -225,7 +221,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "unset"),
@@ -250,7 +246,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "focus"),
@@ -275,7 +271,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "resize"),
@@ -309,7 +305,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::TabHasNoSize,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "declare-size"),
@@ -347,7 +343,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::NotAttached,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "swap"),
@@ -370,7 +366,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::PanesNotInSameTab,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "send"),
@@ -398,7 +394,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::ProgramNotRunning,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "capture"),
@@ -423,7 +419,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "page"),
@@ -481,7 +477,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "find"),
@@ -541,7 +537,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "wait"),
@@ -581,7 +577,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::TimedOut,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "attach"),
@@ -620,7 +616,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
             ],
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("pane", "detach"),
@@ -640,7 +636,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
                 ErrorCode::NotAttached,
             ],
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

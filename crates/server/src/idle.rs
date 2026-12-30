@@ -143,7 +143,7 @@ fn run_checker_with_observer(
             Wait::Forever => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             Wait::Until(remaining) => rx.recv_timeout(remaining),
             Wait::Expired => {
-                stop.stop();
+                stop.stop_idle();
                 return;
             }
         };

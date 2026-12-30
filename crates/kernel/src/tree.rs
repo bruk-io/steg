@@ -268,7 +268,8 @@ impl Tree {
         let first_tab = self.ids.next_tab();
         let first_pane = self.ids.next_pane();
 
-        let mut session = Session::new(id, colour, first_tab, first_pane, PaneKind::Terminal);
+        let key = name::key(self.random.as_ref());
+        let mut session = Session::new(id, colour, first_tab, first_pane, PaneKind::Terminal, key);
         session.set_label(label).expect("already validated above");
         self.sessions.push(session);
         self.mint_and_assign_pane_name(first_pane);
@@ -777,6 +778,16 @@ impl Tree {
     /// gone anywhere in between, since nothing else runs while this method
     /// holds `&mut self`.
     pub fn close_pane(&mut self, id: PaneId) -> Result<ClosedPane, Error> {
+        // A close that was asked for ends the fill, whichever pane of the tab goes.
+        if let Some(tab) = self.tab_owning_pane_mut(id) {
+            tab.unfill();
+        }
+        self.remove_pane(id)
+    }
+
+    /// [`Tree::close_pane`], but leaving another pane's fill: a shell that exits by itself
+    /// was asked for nothing.
+    fn remove_pane(&mut self, id: PaneId) -> Result<ClosedPane, Error> {
         let tab_id = self
             .tab_owning_pane_mut(id)
             .ok_or(Error::PaneNotFound(id))?
@@ -878,7 +889,7 @@ impl Tree {
 
         if pane.closes_on_exit() {
             let closed = self
-                .close_pane(id)
+                .remove_pane(id)
                 .expect("the pane that just recorded its own exit is still in the tree");
             Ok(ExitOutcome::Closed(closed))
         } else {
@@ -2215,6 +2226,82 @@ mod tests {
         assert!(closed.tab.is_none());
         assert!(closed.session.is_none());
         assert!(tree.session(session_id).is_some());
+    }
+
+    /// A tab of two shell panes, the first filling it.
+    fn filled_tab(tree: &mut Tree) -> (steg_sdk::SessionId, steg_sdk::PaneId, steg_sdk::PaneId) {
+        let session = tree.new_session(None).unwrap();
+        let first = tree.session(session).unwrap().tabs()[0].panes()[0].id();
+        let second = tree
+            .split_pane(
+                first,
+                steg_sdk::Direction::Right,
+                steg_sdk::PaneKind::Terminal,
+            )
+            .unwrap();
+        tree.start_program(first, shell("/tmp")).unwrap();
+        tree.start_program(second, shell("/tmp")).unwrap();
+        tree.fill_pane(first).unwrap();
+        (session, first, second)
+    }
+
+    fn fill_of(tree: &Tree, session: steg_sdk::SessionId) -> Option<steg_sdk::PaneId> {
+        tree.session(session).unwrap().tabs()[0].fill()
+    }
+
+    #[test]
+    fn closing_the_filled_pane_or_another_ends_the_fill() {
+        for closes_the_filled in [true, false] {
+            let mut tree = Tree::new();
+            let (session, first, second) = filled_tab(&mut tree);
+
+            tree.close_pane(if closes_the_filled { first } else { second })
+                .unwrap();
+
+            assert_eq!(fill_of(&tree, session), None);
+        }
+    }
+
+    #[test]
+    fn a_hidden_shells_exit_keeps_the_fill_and_the_filled_shells_ends_it() {
+        let mut tree = Tree::new();
+        let (session, first, second) = filled_tab(&mut tree);
+        tree.record_exit(second, 0, moment(0)).unwrap();
+        assert_eq!(fill_of(&tree, session), Some(first));
+
+        let mut tree = Tree::new();
+        let (session, first, _) = filled_tab(&mut tree);
+        tree.record_exit(first, 0, moment(0)).unwrap();
+        assert_eq!(fill_of(&tree, session), None);
+    }
+
+    #[test]
+    fn moving_any_pane_out_of_a_tab_ends_its_fill() {
+        for moves_the_filled in [true, false] {
+            let mut tree = Tree::new();
+            let (session, first, second) = filled_tab(&mut tree);
+            let other = tree.new_tab(session, None).unwrap();
+
+            let moved = if moves_the_filled { first } else { second };
+            tree.move_pane_to_tab(moved, other, steg_sdk::Direction::Right)
+                .unwrap();
+
+            assert_eq!(fill_of(&tree, session), None);
+        }
+    }
+
+    #[test]
+    fn moving_a_pane_into_a_tab_ends_its_fill() {
+        let mut tree = Tree::new();
+        let (session, ..) = filled_tab(&mut tree);
+        let other = tree.new_tab(session, None).unwrap();
+        let newcomer = tree.session(session).unwrap().tab(other).unwrap().current();
+        let first_tab = tree.session(session).unwrap().tabs()[0].id();
+
+        tree.move_pane_to_tab(newcomer, first_tab, steg_sdk::Direction::Right)
+            .unwrap();
+
+        assert_eq!(fill_of(&tree, session), None);
     }
 
     #[test]

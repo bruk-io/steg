@@ -97,6 +97,8 @@ fn state_files(socket: &Path) -> Vec<String> {
                 .into_string()
                 .expect("a UTF-8 name")
         })
+        // The log is not what these tests are about (`server_log.rs` is).
+        .filter(|name| !name.starts_with("server"))
         .collect();
     names.sort();
     names
@@ -227,5 +229,206 @@ fn the_default_socket_has_one_fixed_file_name_also_when_named_outright() {
     stop(&|args| steg_in(args, false), &socket);
 
     mint(&|args| steg_in(args, true));
-    assert_eq!(state_files(&socket), ["ids"]);
+    assert_eq!(state_files(&socket), ["ids", "layout.json"]);
+}
+
+/// The layout file of the one server that has written one in the state folder
+/// of `socket`.
+fn layout_of(socket: &Path) -> serde_json::Value {
+    let names: Vec<String> = state_files(socket)
+        .into_iter()
+        .filter(|name| name.starts_with("layout"))
+        .collect();
+    let [name] = names.as_slice() else {
+        panic!("expected one layout file, got {names:?}");
+    };
+    let path = state_home(socket).join("steg").join(name);
+    assert_eq!(mode(&path), 0o600);
+    serde_json::from_slice(&std::fs::read(path).expect("the layout is readable"))
+        .expect("the layout is JSON")
+}
+
+/// Runs a command that must succeed, and gives what it printed, trimmed.
+fn ok(socket: &Path, args: &[&str]) -> String {
+    let output = steg(args, socket);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn a_stopped_server_leaves_the_arrangement_it_had() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+
+    let session = ok(&socket, &["session", "new", "--label", "work", "-q"]);
+    ok(&socket, &["session", "set", &session, "--colour", "green"]);
+    let first_tab = json(&steg(&["tab", "list", &session, "--json"], &socket))[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let tab = format!("{session}:{first_tab}");
+    let panes = |socket: &Path| json(&steg(&["pane", "list", &tab, "--json"], socket));
+    let top = panes(&socket)[0]["id"].as_str().expect("an id").to_owned();
+    let bottom = ok(
+        &socket,
+        &[
+            "pane",
+            "split",
+            &format!("@{top}"),
+            "--direction",
+            "down",
+            "--label",
+            "logs",
+            "-q",
+        ],
+    );
+    ok(&socket, &["pane", "set", &format!("@{bottom}"), "--zoomed"]);
+    let top_name = panes(&socket)[0]["name"].clone();
+    ok(
+        &socket,
+        &["tab", "new", &session, "--label", "second", "--no-focus"],
+    );
+    ok(&socket, &["session", "new", "--label", "other"]);
+
+    stop(&|args| steg(args, &socket), &socket);
+    let layout = layout_of(&socket);
+
+    assert_eq!(layout["format"], 1);
+    let sessions = layout["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 2, "{layout}");
+    let work = &sessions[0];
+    assert_eq!(work["label"], "work");
+    assert_eq!(work["colour"], "green");
+    assert_eq!(work["current_tab"], 0);
+    assert_eq!(work["tabs"][1]["label"], "second");
+    let first = &work["tabs"][0];
+    assert_eq!(first["current_pane"], 1);
+    assert_eq!(first["filled_pane"], 1);
+    assert_eq!(
+        first["layout"][0],
+        serde_json::json!({ "split": "vertical", "ratio": 500 })
+    );
+    assert_eq!(first["layout"][1]["name"], top_name);
+    assert_eq!(first["layout"][2]["label"], "logs");
+    assert_eq!(sessions[1]["label"], "other");
+    assert_ne!(sessions[1]["key"], work["key"]);
+}
+
+/// Every file under `folder` holding `marker`.
+fn files_holding(folder: &Path, marker: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).expect("a readable folder") {
+        let path = entry.expect("a readable entry").path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, marker));
+        } else {
+            let bytes = std::fs::read(&path).expect("a readable file");
+            if bytes
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// A marker put everywhere a layout must not keep it from.
+#[test]
+fn nothing_typed_printed_or_run_is_saved() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let marker = "zqmarkerzq";
+    // The first command starts the server, which takes this environment.
+    let started = Command::new(steg_binary())
+        .args(["session", "new", "--label", "kept", "-q"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("STEG_TEST_MARKER", marker)
+        .steg_server(&socket)
+        .output()
+        .expect("the real steg binary should run to completion");
+    assert_eq!(started.status.code(), Some(0));
+    let session = String::from_utf8_lossy(&started.stdout).trim().to_owned();
+    let tab = json(&steg(&["tab", "list", &session, "--json"], &socket))[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let first = json(&steg(
+        &["pane", "list", &format!("{session}:{tab}"), "--json"],
+        &socket,
+    ))[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+
+    // A pane whose command line holds it, and which sets its title to it,
+    // reports it as a status message and prints it.
+    let script = "printf '\\033]0;%s\\007\\033]9;%s\\007%s\\n' \"$1\" \"$1\" \"$1\"; sleep 600";
+    let pane = ok(
+        &socket,
+        &[
+            "pane",
+            "split",
+            &format!("@{first}"),
+            "-q",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "sh",
+            marker,
+        ],
+    );
+    let pane = format!("@{pane}");
+    ok(&socket, &["pane", "send", &pane, "--text", marker]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ok(&socket, &["pane", "capture", &pane]).contains(marker) {
+        assert!(Instant::now() < deadline, "the marker was never printed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    stop(&|args| steg(args, &socket), &socket);
+
+    assert_eq!(layout_of(&socket)["sessions"][0]["label"], "kept");
+    let found = files_holding(&state_home(&socket), marker);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn two_sockets_write_two_layout_files() {
+    let dir = ScopedTempDir::new();
+    let one = dir.path("one.sock");
+    let two = dir.path("two.sock");
+    let _one = ServerAtSocket(one.clone());
+    let _two = ServerAtSocket(two.clone());
+    ok(&one, &["session", "new", "--label", "one"]);
+    ok(&two, &["session", "new", "--label", "two"]);
+
+    stop(&|args| steg(args, &one), &one);
+    stop(&|args| steg(args, &two), &two);
+
+    let folder = state_home(&one).join("steg");
+    let mut labels: Vec<String> = state_files(&one)
+        .iter()
+        .filter(|name| name.starts_with("layout-"))
+        .map(|name| {
+            let bytes = std::fs::read(folder.join(name)).expect("the layout is readable");
+            let layout: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+            layout["sessions"][0]["label"]
+                .as_str()
+                .expect("a label")
+                .to_owned()
+        })
+        .collect();
+    labels.sort();
+    assert_eq!(labels, ["one", "two"]);
 }

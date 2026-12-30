@@ -7,6 +7,7 @@ use steg_ui::foundations::Appearance;
 
 use super::*;
 use crate::layout::pane_rectangles;
+use crate::option_key::OptionKey;
 use crate::startup::Attached;
 use crate::window::tab_target;
 
@@ -194,16 +195,19 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             tab_id: TabId::from_raw(1),
             current_pane: pane(1),
             layout: Layout::Pane(pane(1)),
+            zoomed: None,
             panes: Vec::new(),
             watching: true,
             pane_records: Vec::new(),
             theme_setting: ThemeSetting::Dark,
             cursor_animation_enabled: true,
+            option_key: OptionKey::Alt,
             pending_tree_events: events.chain([last]).collect(),
         };
         shown.with(|window, gpui_window, cx| {
             window.apply_startup_result(Ok(Ok(attached)), gpui_window, cx);
             assert_eq!(window.theme_setting, ThemeSetting::Dark);
+            assert_eq!(window.phase.option_key(), OptionKey::Alt);
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while shown.with(|window, _, _| {

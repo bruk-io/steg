@@ -4,8 +4,13 @@
 
 use crate::description::shapes::{Field, MethodName, Param, Role, ValueKind, Version};
 
-/// The API this build of steg speaks.
-pub(super) const VERSION: Version = Version { major: 1, minor: 0 };
+/// The API's first version: the `since` of everything that was in it.
+pub(super) const FIRST: Version = Version { major: 1, minor: 0 };
+
+/// The API this build of steg speaks. An addition raises `minor`, and is
+/// given that version as its `since`. 1.1 added the `structured` value kind
+/// and the identifier result's `field`; 1.2 the `tab.changed` event.
+pub(super) const VERSION: Version = Version { major: 1, minor: 2 };
 
 pub(super) fn method(noun: &str, verb: &str) -> MethodName {
     MethodName {

@@ -29,6 +29,7 @@ mod front;
 mod id_mark;
 mod idle;
 mod listen;
+mod log;
 mod login_env;
 mod mac_env;
 mod outbound;
@@ -40,6 +41,7 @@ mod program_param;
 mod pty;
 mod random;
 mod runtime;
+mod saved;
 mod signal;
 mod state_dir;
 #[cfg(test)]

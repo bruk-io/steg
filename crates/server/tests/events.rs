@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use steg_sdk::{
-    ClientKind, Colour, Connection, Incoming, Response, SessionTree, TreeEvent, TreeSnapshot,
-    WireRole as Role, description, parse_server_hello,
+    ClientKind, Colour, Connection, ErrorCode, Incoming, Response, SessionTree, TreeEvent,
+    TreeSnapshot, WireRole as Role, description, parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
@@ -1564,6 +1564,20 @@ impl Watched {
     /// arrives before a change of the session's label that is made straight after.
     fn after(&mut self, method: &str, params: &Value) -> (Value, Vec<String>) {
         let answer = self.ask(method, params);
+        (answer, self.heard())
+    }
+
+    /// Makes a change that is refused, and returns why and everything the watcher heard of it.
+    fn refused(&mut self, method: &str, params: &Value) -> (ErrorCode, Vec<String>) {
+        let params = params.as_object().expect("named parameters").clone();
+        let code = match call(&mut self.client.0, &mut self.client.1, method, params) {
+            Response::Ok(value) => panic!("{method} succeeded: {value}"),
+            Response::Error(error) => error.code,
+        };
+        (code, self.heard())
+    }
+
+    fn heard(&mut self) -> Vec<String> {
         let session = self.session.clone();
         self.ask("session.set", &json!({ "target": session, "label": "z" }));
         self.ask(
@@ -1580,7 +1594,7 @@ impl Watched {
                 heard.extend(in_short(&event));
             }
         }
-        (answer, heard)
+        heard
     }
 }
 
@@ -1608,6 +1622,14 @@ fn in_short(event: &TreeEvent) -> Option<String> {
         TreeEvent::TabFocused { tab, pane, .. } | TreeEvent::PaneFocused { tab, pane, .. } => {
             format!("{name} {tab} {pane}")
         }
+        TreeEvent::TabChanged {
+            id,
+            label,
+            position,
+        } => format!(
+            "{name} {id} {} {position}",
+            label.as_deref().unwrap_or("none")
+        ),
         TreeEvent::SessionCreated { .. }
         | TreeEvent::SessionClosed { .. }
         | TreeEvent::SessionChanged { .. }
@@ -1680,7 +1702,8 @@ fn a_zoomed_pane_can_be_read_and_is_told_of_once() {
     let zoom = json!({ "target": at(&first), "zoomed": true });
     let told =
         |zoomed: &str| format!("tab.layout_changed {tab} [{first} {second}] zoomed {zoomed}");
-    assert_eq!(on.after("pane.set", &zoom).1, [told(&first)]);
+    let focused = format!("pane.focused {tab} {first}");
+    assert_eq!(on.after("pane.set", &zoom).1, [told(&first), focused]);
     assert_eq!(on.tab("1")["zoomed"], json!(first));
     assert_eq!(on.after("pane.set", &zoom).1, [""; 0], "it already was");
 
@@ -1688,6 +1711,96 @@ fn a_zoomed_pane_can_be_read_and_is_told_of_once() {
     assert_eq!(on.after("pane.set", &unzoom).1, [told("none")]);
     assert_eq!(on.tab("1")["zoomed"], Value::Null);
 
+    stop_server(&stop, handle);
+}
+
+/// Focus moving off the filled pane ends the fill, and is told of as both.
+#[test]
+fn focusing_another_pane_tells_that_the_fill_ended_and_then_of_the_focus() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let tab = text(&on.tab("1")["id"]);
+    let (made, _) = on.after(
+        "pane.split",
+        &json!({ "target": at(&first), "direction": "right" }),
+    );
+    let second = text(&made["id"]);
+    let zoom = json!({ "target": at(&second), "zoomed": true });
+    let restored = format!("tab.layout_changed {tab} [{first} {second}] zoomed none");
+
+    // An edge with no wrap, and the filled pane itself, leave the fill.
+    on.after("pane.set", &zoom);
+    for stays in [
+        json!({ "target": at(&second), "direction": "right", "wrap": false }),
+        json!({ "target": at(&second) }),
+    ] {
+        let heard = on.after("pane.focus", &stays).1;
+        assert_eq!(heard, [format!("pane.focused {tab} {second}")], "{stays}");
+        assert_eq!(on.tab("1")["zoomed"], json!(second), "{stays}");
+    }
+
+    for moves in [
+        json!({ "target": at(&second), "direction": "left" }),
+        json!({ "target": at(&first) }),
+    ] {
+        on.after("pane.set", &zoom);
+        assert_eq!(
+            on.after("pane.focus", &moves).1,
+            [restored.clone(), format!("pane.focused {tab} {first}")],
+            "{moves}"
+        );
+    }
+
+    stop_server(&stop, handle);
+}
+
+#[test]
+fn a_split_whose_program_cannot_start_leaves_the_fill_and_the_current_pane() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let (made, _) = on.after(
+        "pane.split",
+        &json!({ "target": at(&first), "direction": "right" }),
+    );
+    let second = text(&made["id"]);
+    // The split's target is not the current pane, filled or not.
+    let split = json!({ "target": at(&first), "program": ["/no/such/program"] });
+
+    for zoomed in [false, true] {
+        if zoomed {
+            on.after(
+                "pane.set",
+                &json!({ "target": at(&second), "zoomed": true }),
+            );
+        }
+        let (code, heard) = on.refused("pane.split", &split);
+        assert_eq!(code, ErrorCode::ProgramFailed);
+        assert_eq!(heard, [""; 0]);
+        let tab = on.tab("1");
+        assert_eq!(tab["current_pane"], json!(second));
+        let filled = if zoomed { json!(second) } else { Value::Null };
+        assert_eq!(tab["zoomed"], filled);
+    }
+
+    stop_server(&stop, handle);
+}
+
+#[test]
+fn a_close_refused_for_a_running_program_keeps_the_fill() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, first) = Watched::start(&socket_path);
+    let (made, _) = on.after(
+        "pane.split",
+        &json!({ "target": at(&first), "program": ["sleep", "60"] }),
+    );
+    let second = text(&made["id"]);
+    on.after("pane.set", &json!({ "target": at(&first), "zoomed": true }));
+
+    let (code, heard) = on.refused("pane.close", &json!({ "target": at(&second) }));
+
+    assert_eq!(code, ErrorCode::ProgramRunning);
+    assert_eq!(heard, [""; 0]);
+    assert_eq!(on.tab("1")["zoomed"], json!(first));
     stop_server(&stop, handle);
 }
 
@@ -1776,4 +1889,64 @@ fn a_shell_that_exits_tells_the_layout_and_focus_it_leaves() {
     );
 
     stop_server(&stop, handle);
+}
+
+/// What the watcher heard of tabs having another label or place.
+fn tab_changes(heard: Vec<String>) -> Vec<String> {
+    heard
+        .into_iter()
+        .filter(|event| event.starts_with("tab.changed"))
+        .collect()
+}
+
+/// A label set or cleared is told of once, and each tab a move shifts once. A call that changes
+/// nothing tells of none, and neither does a tab made or closed.
+#[test]
+fn tab_changed_tells_the_label_and_place_only_when_one_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut on, _) = Watched::start(&socket_path);
+    let session = on.session.clone();
+    let first = text(&on.tab("1")["id"]);
+    let mut ids = vec![first.clone()];
+    for _ in 0..2 {
+        let (made, heard) = on.after("tab.new", &json!({ "target": session }));
+        assert_eq!(tab_changes(heard), [""; 0]);
+        ids.push(text(&made["id"]));
+    }
+    let (second, third) = (ids[1].clone(), ids[2].clone());
+    let told =
+        |tab: &str, label: &str, position: usize| format!("tab.changed {tab} {label} {position}");
+    let mut changes = |method: &str, params: Value| tab_changes(on.after(method, &params).1);
+
+    let set = json!({ "target": at_tab(&second), "label": "build" });
+    assert_eq!(changes("tab.set", set.clone()), [told(&second, "build", 2)]);
+    assert_eq!(changes("tab.set", set), [""; 0]);
+    let unset = json!({ "target": at_tab(&second), "label": true });
+    assert_eq!(
+        changes("tab.unset", unset.clone()),
+        [told(&second, "none", 2)]
+    );
+    assert_eq!(changes("tab.unset", unset), [""; 0]);
+
+    let to_front = json!({ "target": at_tab(&third), "position": 1 });
+    assert_eq!(
+        changes("tab.move", to_front.clone()),
+        [
+            told(&third, "none", 1),
+            told(&first, "none", 2),
+            told(&second, "none", 3),
+        ]
+    );
+    assert_eq!(changes("tab.move", to_front), [""; 0]);
+
+    let close = json!({ "target": at_tab(&first), "force": true });
+    assert_eq!(changes("tab.close", close), [""; 0]);
+    let set = json!({ "target": at_tab(&second), "label": "last" });
+    assert_eq!(changes("tab.set", set), [told(&second, "last", 2)]);
+    stop_server(&stop, handle);
+}
+
+/// A tab as a target that resolves from anywhere.
+fn at_tab(tab: &str) -> String {
+    format!("@{tab}")
 }

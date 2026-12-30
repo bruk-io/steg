@@ -552,6 +552,37 @@ mod tests {
         }
     }
 
+    /// A record's field that is an object or an array is declared
+    /// `structured`, never text.
+    #[test]
+    fn a_pane_and_a_tabs_structured_values_are_declared_as_such() {
+        let api = crate::description::description();
+        let mut pane = pane_example();
+        pane.status = Some(Status::Failed { exit_code: 3 });
+        let mut tab = tab_example();
+        tab.zoomed = None;
+        for (dotted, value) in [
+            ("pane.show", serde_json::to_value(pane).unwrap()),
+            ("tab.show", serde_json::to_value(tab).unwrap()),
+        ] {
+            let crate::description::Returns::Record { fields } =
+                &api.method(dotted).unwrap().returns
+            else {
+                panic!("{dotted} returns no record");
+            };
+            for field in fields {
+                if value[&field.name].is_object() || value[&field.name].is_array() {
+                    assert_eq!(
+                        field.value,
+                        crate::description::ValueKind::Structured,
+                        "{dotted}'s {}",
+                        field.name
+                    );
+                }
+            }
+        }
+    }
+
     use super::WaitResult;
 
     #[test]

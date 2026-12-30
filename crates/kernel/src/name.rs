@@ -79,6 +79,14 @@ pub trait RandomIndex: Send + Sync {
     fn below(&self, n: usize) -> usize;
 }
 
+/// A session's lasting key: 64 random bits, drawn 16 at a time.
+pub(crate) fn key(random: &dyn RandomIndex) -> u64 {
+    (0..4).fold(0, |key, _| {
+        let part = u64::try_from(random.below(1 << 16)).expect("below 1 << 16");
+        key << 16 | part
+    })
+}
+
 /// Picks one fresh adjective-noun pair, with no check against anything
 /// already in use - [`mint`] is the only caller, and it is the one that
 /// checks.

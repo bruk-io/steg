@@ -21,6 +21,8 @@ pub struct TabClosed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     id: steg_sdk::SessionId,
+    /// What finds this session again in a later server, where `id` will be another.
+    key: u64,
     label: Option<String>,
     colour: Colour,
     tabs: Vec<Tab>,
@@ -37,9 +39,11 @@ impl Session {
         first_tab: TabId,
         first_pane: PaneId,
         first_pane_kind: PaneKind,
+        key: u64,
     ) -> Self {
         Self {
             id,
+            key,
             label: None,
             colour,
             tabs: vec![Tab::new(first_tab, first_pane, first_pane_kind)],
@@ -51,6 +55,12 @@ impl Session {
     #[must_use]
     pub const fn id(&self) -> steg_sdk::SessionId {
         self.id
+    }
+
+    /// This session's lasting key: random, kept across a restart, and not a target.
+    #[must_use]
+    pub const fn key(&self) -> u64 {
+        self.key
     }
 
     /// This session's label, if it has one.
@@ -225,6 +235,7 @@ mod tests {
                 first_tab,
                 PaneId::from_raw(1),
                 PaneKind::Terminal,
+                1,
             ),
             first_tab,
         )

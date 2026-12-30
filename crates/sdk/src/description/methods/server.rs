@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, method, switch};
+use super::shared::{FIRST, field, method, switch};
 
 pub(super) fn server_fields() -> Vec<Field> {
     vec![
@@ -48,7 +48,7 @@ pub(super) fn server_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("server", "start"),
@@ -72,7 +72,7 @@ pub(super) fn server_methods() -> Vec<Method> {
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("server", "stop"),
@@ -85,7 +85,7 @@ pub(super) fn server_methods() -> Vec<Method> {
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest, ErrorCode::ProgramRunning],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

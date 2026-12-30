@@ -30,8 +30,8 @@ use steg_sdk::{Field, Returns, ValueKind};
 #[derive(Debug, PartialEq, Eq)]
 pub enum RenderError {
     /// `Returns::Identifier`'s own reply did not carry a string field
-    /// named `field` (always `"id"`, today).
-    MissingStringField { field: &'static str, value: Value },
+    /// named `field`.
+    MissingStringField { field: String, value: Value },
     /// `Returns::Record`'s own reply, or one element of
     /// `Returns::Records`'s own reply, was not a JSON object.
     NotAnObject { value: Value },
@@ -72,7 +72,7 @@ pub fn render(
 ) -> Result<Vec<u8>, RenderError> {
     match returns {
         Returns::Nothing => render_nothing(),
-        Returns::Identifier { .. } => render_identifier(value, json, quiet),
+        Returns::Identifier { field, .. } => render_identifier(field, value, json, quiet),
         Returns::Record { fields } => render_record(fields, value, json, quiet),
         Returns::Records { fields } => render_records(fields, value, json, quiet),
         Returns::Text => render_text(value, json, quiet),
@@ -87,16 +87,21 @@ fn render_nothing() -> Result<Vec<u8>, RenderError> {
     Ok(Vec::new())
 }
 
-/// `Returns::Identifier`: the reply is `{"id": "..."}` (confirmed against
-/// `cli_exit_statuses.rs`'s own existing JSON-round-trip test). `--json`
+/// `Returns::Identifier`: the reply is an object holding the identifier in
+/// the field the description names, `{"id": "..."}` today. `--json`
 /// prints that object unchanged, or with `-q` an array of the one id;
 /// otherwise (`-q` or not - doc-2 section 5: "where it prints one new
 /// identifier, that is unchanged") the bare id alone on a line.
-fn render_identifier(value: &Value, json: bool, quiet: bool) -> Result<Vec<u8>, RenderError> {
+fn render_identifier(
+    field: &str,
+    value: &Value,
+    json: bool,
+    quiet: bool,
+) -> Result<Vec<u8>, RenderError> {
     if json && !quiet {
         return Ok(json_line(value));
     }
-    let id = string_field(value, "id")?;
+    let id = string_field(value, field)?;
     if json {
         return Ok(json_line(&Value::Array(vec![Value::String(id)])));
     }
@@ -581,13 +586,13 @@ fn sanitize_for_plain_text(raw: &str) -> String {
 /// `value.get(name)`'s own string, or a shape error naming both why
 /// (`Returns::Identifier`'s own reply is declared as `{"id": "..."}"`,
 /// checked here rather than assumed).
-fn string_field(value: &Value, name: &'static str) -> Result<String, RenderError> {
+fn string_field(value: &Value, name: &str) -> Result<String, RenderError> {
     value
         .get(name)
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| RenderError::MissingStringField {
-            field: name,
+            field: name.to_owned(),
             value: value.clone(),
         })
 }
@@ -646,8 +651,21 @@ mod tests {
     // --- Identifier ----------------------------------------------------------
 
     #[test]
+    fn an_identifier_is_read_from_the_field_the_description_names() {
+        let returns = Returns::Identifier {
+            of: "pane".into(),
+            field: "pane".into(),
+        };
+        let bytes = render(&returns, &json!({"pane": "p1"}), false, false).unwrap();
+        assert_eq!(bytes, b"p1\n");
+    }
+
+    #[test]
     fn identifier_plain_prints_the_bare_id_alone() {
-        let returns = Returns::Identifier { of: "pane".into() };
+        let returns = Returns::Identifier {
+            of: "pane".into(),
+            field: "id".into(),
+        };
         let value = json!({"id": "abc123"});
         let bytes = render(&returns, &value, false, false).unwrap();
         assert_eq!(as_text(bytes), "abc123\n");
@@ -655,7 +673,10 @@ mod tests {
 
     #[test]
     fn identifier_json_prints_the_object_unchanged() {
-        let returns = Returns::Identifier { of: "pane".into() };
+        let returns = Returns::Identifier {
+            of: "pane".into(),
+            field: "id".into(),
+        };
         let value = json!({"id": "abc123"});
         let bytes = render(&returns, &value, true, false).unwrap();
         assert_eq!(as_text(bytes), "{\"id\":\"abc123\"}\n");
@@ -663,7 +684,10 @@ mod tests {
 
     #[test]
     fn identifier_quiet_is_unchanged_as_text_and_an_array_of_one_as_json() {
-        let returns = Returns::Identifier { of: "pane".into() };
+        let returns = Returns::Identifier {
+            of: "pane".into(),
+            field: "id".into(),
+        };
         let value = json!({"id": "abc123"});
         let text = render(&returns, &value, false, true).unwrap();
         assert_eq!(as_text(text), "abc123\n");
@@ -673,7 +697,10 @@ mod tests {
 
     #[test]
     fn identifier_with_no_id_field_is_a_shape_error_not_a_panic() {
-        let returns = Returns::Identifier { of: "pane".into() };
+        let returns = Returns::Identifier {
+            of: "pane".into(),
+            field: "id".into(),
+        };
         let value = json!({"not_id": "abc123"});
         assert!(render(&returns, &value, false, false).is_err());
     }

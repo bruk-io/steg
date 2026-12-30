@@ -2,16 +2,10 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, flag, method, program, switch, target};
+use super::shared::{FIRST, field, flag, method, program, switch, target};
 
-/// doc-14's tab row. `layout` and `shown_status` are already structured
-/// values with real Rust types ([`crate::Layout`]; `shown_status` is a
-/// pane id or none, computed by `steg_kernel::Tree::tab_shown_status`),
-/// backed by `crate::TabRecord` (TASK-1.89), but `ValueKind` (this
-/// module's own vocabulary for a field's kind) has no variant for a
-/// nested or structured value at all — so both stay `ValueKind::Text`
-/// placeholders, named as a follow-up (a new `ValueKind` variant) rather
-/// than fixed here; not shown in a flat text table either way.
+/// doc-14's tab row. `layout` is a [`crate::Layout`]; `shown_status` is a
+/// pane id or none, computed by `steg_kernel::Tree::tab_shown_status`.
 pub(super) fn tab_fields() -> Vec<Field> {
     vec![
         field("id", ValueKind::Text, "The tab's full identifier"),
@@ -33,7 +27,7 @@ pub(super) fn tab_fields() -> Vec<Field> {
         ),
         field(
             "layout",
-            ValueKind::Text,
+            ValueKind::Structured,
             "Its layout tree, as its own JSON shape",
         ),
         field(
@@ -67,7 +61,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "show"),
@@ -83,7 +77,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "new"),
@@ -113,7 +107,10 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 .with_off_summary("Leave keyboard focus where it is"),
                 program(),
             ],
-            returns: Returns::Identifier { of: "tab".into() },
+            returns: Returns::Identifier {
+                of: "tab".into(),
+                field: "id".into(),
+            },
             errors: vec![
                 ErrorCode::BadRequest,
                 ErrorCode::NoSuchTarget,
@@ -122,7 +119,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::PositionOutOfRange,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "close"),
@@ -141,7 +138,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::ProgramRunning,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "move"),
@@ -171,7 +168,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::NotImplementedYet,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "set"),
@@ -188,7 +185,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "unset"),
@@ -206,7 +203,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "focus"),
@@ -221,7 +218,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::AmbiguousTarget,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("tab", "declare-size"),
@@ -257,7 +254,7 @@ pub(super) fn tab_methods() -> Vec<Method> {
                 ErrorCode::NotAttached,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

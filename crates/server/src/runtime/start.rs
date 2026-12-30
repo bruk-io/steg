@@ -172,7 +172,7 @@ impl super::Runtime {
                 Response::Ok(value)
             }
             Err(error) => {
-                rollback_mint(&mut state.tree, request.method.as_str(), new_pane);
+                rollback_mint(&mut state.tree, request.method.as_str(), new_pane, &before);
                 Response::Error(ApiError::new(ErrorCode::ProgramFailed, error.to_string()))
             }
         }
@@ -520,11 +520,24 @@ fn emit_creation_events(state: &State, method: &str, new_pane: PaneId, request: 
 /// fails (§2's rollback) - the same kernel calls a rejected label's own
 /// rollback already uses, so no pane, tab or session is left behind for
 /// any of the three methods (AC #1).
-fn rollback_mint(tree: &mut Tree, method: &str, new_pane: PaneId) {
+fn rollback_mint(tree: &mut Tree, method: &str, new_pane: PaneId, before: &Arrangement) {
     match method {
         "pane.split" => {
+            let tab = tree
+                .tab_of_pane(new_pane)
+                .expect("the pane just minted is still in its tab");
+            let (current, fill) = before
+                .current_and_fill(tab)
+                .expect("the tab that was split was there before the split");
             tree.close_pane(new_pane)
                 .expect("the pane just minted is still in the tree");
+            // The close leaves the split's target current, and the split ended any fill.
+            tree.set_tab_current_pane(tab, current)
+                .expect("the tab still holds the pane that was current");
+            if let Some(filled) = fill {
+                tree.fill_pane(filled)
+                    .expect("the filled pane is still in the tree");
+            }
         }
         "tab.new" => {
             let tab = tree

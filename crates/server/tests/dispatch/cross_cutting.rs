@@ -59,6 +59,7 @@ fn minimal_value(kind: &steg_sdk::ValueKind) -> Value {
         steg_sdk::ValueKind::Boolean => json!(true),
         steg_sdk::ValueKind::Choice(words) => json!(words[0]),
         steg_sdk::ValueKind::Argv => json!(["x"]),
+        steg_sdk::ValueKind::Structured => json!({}),
     }
 }
 

@@ -53,6 +53,16 @@ impl From<io::Error> for Error {
     }
 }
 
+/// The steps of a write, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Create,
+    Write,
+    Flush,
+    Rename,
+    FlushFolder,
+}
+
 /// What a path is expected to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -142,27 +152,86 @@ impl StateDir {
         Ok(Some(bytes))
     }
 
+    /// The length of the file `name`, nothing when there is none.
+    pub(crate) fn size(&self, name: &str) -> Result<u64, Error> {
+        self.check_folder()?;
+        Ok(self.check_file(name)?.map_or(0, |metadata| metadata.len()))
+    }
+
+    /// The file `name` as it is, checked, or `None` when there is none.
+    fn check_file(&self, name: &str) -> Result<Option<fs::Metadata>, Error> {
+        match fs::symlink_metadata(self.path.join(name)) {
+            Ok(metadata) => {
+                trust(Kind::File, &metadata)?;
+                Ok(Some(metadata))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Adds `bytes` to the end of the file `name`, making it if need be.
+    pub(crate) fn append(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.check_folder()?;
+        let opened = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(FILE_MODE)
+            // `O_NONBLOCK`, so that a pipe left at this path fails instead
+            // of being waited on for a reader.
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(self.path.join(name));
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(Errno::ELOOP as i32) => {
+                return Err(Error::Refused(Refusal::Link));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        trust(Kind::File, &file.metadata()?)?;
+        // Ours, so safe to change: as `open` does for the folder.
+        file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+        Ok(file.write_all(bytes)?)
+    }
+
+    /// Moves the file `from` over `to`. Both are checked first.
+    pub(crate) fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
+        self.check_folder()?;
+        self.check_file(from)?;
+        self.check_file(to)?;
+        Ok(fs::rename(self.path.join(from), self.path.join(to))?)
+    }
+
     /// Replaces the file `name` with `bytes`, so that a reader, or the next
     /// server after a crash, finds the old file or the new one and never a
     /// part of either.
     pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.write_in_stages(name, bytes, |_| Ok(()))
+    }
+
+    /// [`StateDir::write`], with `before` run ahead of each stage, so that a
+    /// test can fail any one of them.
+    fn write_in_stages(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        before: impl Fn(Stage) -> io::Result<()>,
+    ) -> Result<(), Error> {
         static WRITES: AtomicU64 = AtomicU64::new(0);
 
         self.check_folder()?;
         let target = self.path.join(name);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) => trust(Kind::File, &metadata)?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        self.check_file(name)?;
 
         let temporary = self.path.join(format!(
             ".{name}.{}.{}.tmp",
             std::process::id(),
             WRITES.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = write_new(&temporary, bytes).and_then(|()| {
+        let written = write_new(&temporary, bytes, &before).and_then(|()| {
+            before(Stage::Rename)?;
             fs::rename(&temporary, &target)?;
+            before(Stage::FlushFolder)?;
             File::open(&self.path)?.sync_all()
         });
         if written.is_err() {
@@ -174,7 +243,12 @@ impl StateDir {
 }
 
 /// Makes `path`, which must not exist, with `bytes` in it and on the disk.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_new(
+    path: &Path,
+    bytes: &[u8],
+    before: impl Fn(Stage) -> io::Result<()>,
+) -> io::Result<()> {
+    before(Stage::Create)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -183,7 +257,9 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(path)?;
     // A umask can only have taken bits away; give the owner's back.
     file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+    before(Stage::Write)?;
     file.write_all(bytes)?;
+    before(Stage::Flush)?;
     file.sync_all()
 }
 
@@ -193,7 +269,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
-    use super::{Error, Kind, Refusal, StateDir, check};
+    use super::{Error, Kind, Refusal, Stage, StateDir, check};
     use crate::test_support::ScopedTempDir;
 
     fn mode(path: &Path) -> u32 {
@@ -240,6 +316,55 @@ mod tests {
         );
     }
 
+    /// Writes `new` over `old`, failing at `stage`, and gives what the file
+    /// then holds. No temporary file may be left.
+    fn after_a_failure_at(stage: Stage) -> Vec<u8> {
+        let temp = ScopedTempDir::new("state-failed-write");
+        let path = temp.path().join("steg");
+        let dir = StateDir::open(&path).unwrap();
+        dir.write("layout", b"old").unwrap();
+
+        let written = dir.write_in_stages("layout", b"new", |at| {
+            if at == stage {
+                Err(std::io::Error::other("injected"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(matches!(written, Err(Error::Io(_))), "{written:?}");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        dir.read("layout").unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_write_that_fails_before_the_rename_leaves_the_old_file() {
+        for stage in [Stage::Create, Stage::Write, Stage::Flush, Stage::Rename] {
+            assert_eq!(after_a_failure_at(stage), b"old", "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_flushing_the_folder_leaves_the_whole_new_file() {
+        // The rename is done by then: there is no old file left to keep.
+        assert_eq!(after_a_failure_at(Stage::FlushFolder), b"new");
+    }
+
+    #[test]
+    fn an_appended_file_is_made_0600_and_only_grows() {
+        let temp = ScopedTempDir::new("state-append");
+        let path = temp.path().join("steg");
+        let dir = StateDir::open(&path).unwrap();
+        assert_eq!(dir.size("log").unwrap(), 0);
+
+        dir.append("log", b"one").unwrap();
+        dir.append("log", b"two").unwrap();
+
+        assert_eq!(mode(&path.join("log")), 0o600);
+        assert_eq!(dir.size("log").unwrap(), 6);
+        assert_eq!(dir.read("log").unwrap().as_deref(), Some(&b"onetwo"[..]));
+    }
+
     #[test]
     fn a_missing_file_reads_as_none() {
         let temp = ScopedTempDir::new("state-missing");
@@ -270,6 +395,7 @@ mod tests {
 
         assert_eq!(refusal(dir.read("ids")), Refusal::Link);
         assert_eq!(refusal(dir.write("ids", b"ours")), Refusal::Link);
+        assert_eq!(refusal(dir.append("ids", b"ours")), Refusal::Link);
         assert_eq!(fs::read_to_string(&target).unwrap(), "theirs");
     }
 
@@ -312,6 +438,10 @@ mod tests {
 
         assert_eq!(refusal(dir.read("ids")), Refusal::WritableByOthers);
         assert_eq!(refusal(dir.write("ids", b"new")), Refusal::WritableByOthers);
+        assert_eq!(
+            refusal(dir.append("ids", b"new")),
+            Refusal::WritableByOthers
+        );
         assert_eq!(fs::read(path.join("ids")).unwrap(), b"kept");
     }
 
@@ -328,5 +458,7 @@ mod tests {
 
         assert_eq!(refusal(dir.read("ids")), Refusal::WrongKind);
         assert_eq!(refusal(dir.write("ids", b"new")), Refusal::WrongKind);
+        // With no reader the open itself fails, at once.
+        assert!(dir.append("ids", b"new").is_err());
     }
 }

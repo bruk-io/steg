@@ -51,8 +51,11 @@
 //!   them too, not only the four arrows R10's own text names - a disclosed departure from
 //!   R10's literal "arrows" wording, read against R12 (vim and less usable in a pane)
 //!   instead, and recorded as such on the pull request.
-//! - Alt-Left/Alt-Right/Alt-Backspace (the one exception to the xterm convention above) and
-//!   a plain Alt-letter's own `ESC`-prefixed byte are this intent's own spec, R9 - macOS
+//! - Option with a printable key follows the `option-key` setting
+//!   (`type-as-in-any-mac-terminal` R2 to R4): under `characters`, the default, nothing is sent
+//!   here and the key goes on to macOS's input method; under `alt` it is `ESC` and the key.
+//! - Alt-Left/Alt-Right/Alt-Backspace (the one exception to the xterm convention above) and,
+//!   under `alt`, a plain Alt-letter's own `ESC`-prefixed byte are this intent's own spec, R9 - macOS
 //!   Terminal.app's default ("word back"/"word forward"/"delete word back"), and the
 //!   emacs/zsh Meta convention, each confirmed there against this machine's own zsh
 //!   `bindkey` table. Not xterm's own convention, so not part of the modifier-number table.
@@ -60,7 +63,7 @@
 //!   itself already carries the shifted byte for every printable key except a single ASCII
 //!   letter, confirmed directly in the pinned source's `parse_keystroke` - a letter's own
 //!   `key` stays lowercase with `modifiers.shift` still `true` and otherwise unused, so the
-//!   Alt fallback (`key_to_bytes`, step 8 below) uppercases a single ASCII letter itself
+//!   Alt fallback (`key_to_bytes`, step 8 below, under `alt` only) uppercases a single ASCII letter itself
 //!   when Shift is also held, rather than trusting `key`'s own case.
 //!
 //! Out of scope, left dropping their modifier exactly as before this task (R9 names only the
@@ -71,8 +74,11 @@
 
 use gpui::Modifiers;
 
+use crate::option_key::OptionKey;
+
 /// Maps one keystroke to the bytes a terminal program expects on its stdin, or `None` if
-/// nothing is sent (a Cmd/fn combination, or a key this task doesn't map).
+/// nothing is sent (a Cmd/fn combination, a key left to the input method, or a key that isn't
+/// mapped).
 ///
 /// Priority, in order - each one is why a later one is never reached for that keystroke:
 ///
@@ -105,26 +111,32 @@ use gpui::Modifiers;
 /// 7. Otherwise, if `modifiers.control` is still held here -> `None`: a control combination
 ///    with no recognised control byte and no named key (for example `Ctrl-1`) has no
 ///    established convention to send, so none is guessed at.
-/// 8. Otherwise, if `modifiers.alt` is held -> `ESC` followed by `key`'s own bytes (R9) - not
-///    `key_char`'s, which macOS's Option layer composes into an entirely different character
-///    (confirmed directly in the pinned `gpui` source's `parse_keystroke`: alt-only sets
-///    `key_char` from the Option layer's own composed character while leaving `key` itself as
-///    the plain, unmodified one). When `modifiers.shift` is also held and `key` is a single
-///    ASCII lowercase letter, that letter is uppercased first (review finding: the same
-///    source leaves a letter's own `key` lowercase even with Shift held, so Alt-Shift-B
+/// 8. Otherwise, if `modifiers.alt` is held and `option_key` is `Characters`, a printable key
+///    (one character, or `space`) -> `None`: the key is left to macOS's input method, which gives
+///    back the layout's character, or composes a dead key, as committed text
+///    (`type-as-in-any-mac-terminal` R2, R3). `key_char` is not sent instead: a dead key's is
+///    already the accent on its own.
+/// 9. Otherwise, if `modifiers.alt` is held -> `ESC` followed by `key`'s own bytes (R4), and a
+///    space for `space` - not `key_char`'s, which macOS's Option layer composes into an entirely
+///    different character (confirmed directly in the pinned `gpui` source's `parse_keystroke`:
+///    alt-only sets `key_char` from the Option layer's own composed character while leaving
+///    `key` itself as the plain, unmodified one). When `modifiers.shift` is also held and `key`
+///    is a single ASCII lowercase letter, that letter is uppercased first (review finding: the
+///    same source leaves a letter's own `key` lowercase even with Shift held, so Alt-Shift-B
 ///    would otherwise send `ESC b`, not the `ESC B` xterm's and Terminal.app's own Meta
 ///    convention expects - see [`single_ascii_lowercase_letter`]). Every other printable key
 ///    needs no such correction: the same source resets `modifiers.shift` to `false` and sets
-///    `key` itself to the already-shifted character before this function ever runs, so
-///    `key`'s own bytes are already right.
-/// 9. Otherwise, if `key_char` is `Some(text)` (a plain printable key, or already composed by
-///    the input method before this function ever saw it) -> `text`'s own UTF-8 bytes.
-/// 10. Otherwise: `None`.
+///    `key` itself to the already-shifted character before this function ever runs, so `key`'s
+///    own bytes are already right.
+/// 10. Otherwise, if `key_char` is `Some(text)` (a plain printable key, or already composed by
+///     the input method before this function ever saw it) -> `text`'s own UTF-8 bytes.
+/// 11. Otherwise: `None`.
 pub(crate) fn key_to_bytes(
     key: &str,
     key_char: Option<&str>,
     modifiers: Modifiers,
     application_cursor_keys: bool,
+    option_key: OptionKey,
 ) -> Option<Vec<u8>> {
     if modifiers.platform || modifiers.function {
         return None;
@@ -161,6 +173,10 @@ pub(crate) fn key_to_bytes(
     }
 
     if modifiers.alt {
+        let is_space = key == "space";
+        if option_key == OptionKey::Characters && (is_space || key.chars().count() == 1) {
+            return None;
+        }
         let mut bytes = vec![0x1b];
         if modifiers.shift
             && let Some(letter) = single_ascii_lowercase_letter(key)
@@ -171,6 +187,8 @@ pub(crate) fn key_to_bytes(
             // Shift alone would have produced (xterm's and Terminal.app's own Meta
             // convention, the one R9 cites).
             bytes.push(letter.to_ascii_uppercase() as u8);
+        } else if is_space {
+            bytes.push(b' ');
         } else {
             // Every other printable key (including a non-letter held with Shift, such as
             // Shift-period giving `>`) already arrives with `key` itself holding the
@@ -187,7 +205,7 @@ pub(crate) fn key_to_bytes(
 
 /// `key` if it is exactly one ASCII lowercase letter, `None` otherwise - the one shape
 /// GPUI's own `key` field takes for a plain letter even when Shift is held (`key_to_bytes`'s
-/// own Alt fallback, step 8, is the only caller).
+/// own Alt fallback, step 9, is the only caller).
 fn single_ascii_lowercase_letter(key: &str) -> Option<char> {
     let mut chars = key.chars();
     let only = chars.next()?;
@@ -380,7 +398,7 @@ mod tests {
         key_char: Option<&str>,
         modifiers: Modifiers,
     ) -> Option<Vec<u8>> {
-        key_to_bytes(key, key_char, modifiers, false)
+        key_to_bytes(key, key_char, modifiers, false, OptionKey::Alt)
     }
 
     /// Every row named in the plan's own table (section 1), as one assertion each, plus a
@@ -1186,6 +1204,72 @@ mod tests {
         ]
     }
 
+    fn option(shift: bool) -> Modifiers {
+        modifiers(false, true, shift, false, false)
+    }
+
+    /// `type-as-in-any-mac-terminal` R2: nothing is sent, so the input method gets the key.
+    #[test]
+    fn under_characters_option_with_a_printable_key_sends_no_bytes() {
+        for (key, key_char) in [
+            ("3", Some("#")),
+            ("b", Some("\u{222b}")),
+            (".", Some("\u{2265}")),
+            ("e", None),
+            ("space", Some("\u{a0}")),
+        ] {
+            for shift in [false, true] {
+                assert_eq!(
+                    key_to_bytes(key, key_char, option(shift), false, OptionKey::Characters),
+                    None,
+                    "key {key:?}, shift {shift}"
+                );
+            }
+        }
+    }
+
+    /// `type-as-in-any-mac-terminal` R4.
+    #[test]
+    fn under_alt_option_with_a_printable_key_sends_escape_and_the_key() {
+        for (key, shift, expected) in [
+            ("b", false, b"\x1bb".as_slice()),
+            ("b", true, b"\x1bB"),
+            ("3", false, b"\x1b3"),
+            (".", false, b"\x1b."),
+            ("space", false, b"\x1b "),
+            ("e", false, b"\x1be"),
+        ] {
+            assert_eq!(
+                key_to_bytes(key, None, option(shift), false, OptionKey::Alt).as_deref(),
+                Some(expected),
+                "key {key:?}, shift {shift}"
+            );
+        }
+    }
+
+    /// `type-as-in-any-mac-terminal` R5: what Option does with a printable key is all the
+    /// setting changes, so every named key in the table maps the same under the other value.
+    #[test]
+    fn every_named_key_in_the_table_maps_the_same_under_characters() {
+        let named: Vec<Row> = table()
+            .into_iter()
+            .filter(|row| row.key != "space" && row.key.chars().count() > 1)
+            .collect();
+        for expected in [b"\x1bb".as_slice(), b"\x1bf", b"\x1b\x7f", b"\x1b[Z"] {
+            assert!(named.iter().any(|row| row.expected == Some(expected)));
+        }
+        for row in named {
+            let actual = key_to_bytes(
+                row.key,
+                row.key_char,
+                row.modifiers,
+                false,
+                OptionKey::Characters,
+            );
+            assert_eq!(actual.as_deref(), row.expected, "row {:?}", row.name);
+        }
+    }
+
     #[test]
     fn every_row_in_the_plans_own_table_maps_as_the_plan_says() {
         for row in table() {
@@ -1219,7 +1303,7 @@ mod tests {
             ("end", b"\x1bOF"),
         ];
         for (key, expected) in cases {
-            let actual = key_to_bytes(key, None, none(), true);
+            let actual = key_to_bytes(key, None, none(), true, OptionKey::Alt);
             assert_eq!(
                 actual.as_deref(),
                 Some(*expected),
@@ -1242,7 +1326,7 @@ mod tests {
             ("end", b"\x1b[F"),
         ];
         for (key, expected) in cases {
-            let actual = key_to_bytes(key, None, none(), false);
+            let actual = key_to_bytes(key, None, none(), false, OptionKey::Alt);
             assert_eq!(
                 actual.as_deref(),
                 Some(*expected),
@@ -1282,7 +1366,8 @@ mod tests {
         ];
         for (key, held, expected) in cases {
             for application_cursor_keys in [true, false] {
-                let actual = key_to_bytes(key, None, *held, application_cursor_keys);
+                let actual =
+                    key_to_bytes(key, None, *held, application_cursor_keys, OptionKey::Alt);
                 assert_eq!(
                     actual.as_deref(),
                     Some(*expected),

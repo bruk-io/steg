@@ -1,0 +1,206 @@
+//! What carries over from one server to the next
+//! (`restore-layout-after-restart`): the arrangement of sessions, tabs and
+//! panes, their names and each pane's folder. These types have no room for
+//! an identifier, a command, a title, a status or anything a program
+//! printed, so none of those can be saved.
+
+use steg_sdk::{Colour, Layout, Orientation, Ratio};
+
+use crate::session::Session;
+use crate::tab::Tab;
+use crate::tree::Tree;
+
+/// Every session, in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arrangement {
+    /// The sessions.
+    pub sessions: Vec<SavedSession>,
+}
+
+/// One session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSession {
+    /// Its lasting key ([`Session::key`]).
+    pub key: u64,
+    /// Its label, if it has one.
+    pub label: Option<String>,
+    /// Its colour.
+    pub colour: Colour,
+    /// The position of its current tab in `tabs`, from zero.
+    pub current_tab: usize,
+    /// Its tabs, in order.
+    pub tabs: Vec<SavedTab>,
+}
+
+/// One tab. A pane's position in it is its place among the leaves of
+/// `layout`, first child before second, from zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTab {
+    /// Its label, if it has one.
+    pub label: Option<String>,
+    /// Its splits, with its panes at the leaves.
+    pub layout: SavedLayout,
+    /// The position of its current pane.
+    pub current_pane: usize,
+    /// The position of the pane filling it, if one does.
+    pub filled_pane: Option<usize>,
+}
+
+/// A tree of splits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedLayout {
+    /// A pane.
+    Pane(SavedPane),
+    /// Two parts, side by side or one above the other.
+    Split {
+        /// The split's axis.
+        orientation: Orientation,
+        /// The split's ratio between the two parts.
+        ratio: Ratio,
+        /// The left or top part.
+        first: Box<SavedLayout>,
+        /// The right or bottom part.
+        second: Box<SavedLayout>,
+    },
+}
+
+/// One pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPane {
+    /// Its label, if it has one.
+    pub label: Option<String>,
+    /// Its generated name.
+    pub generated_name: String,
+    /// The folder its process is in. `None` until the server reads it.
+    pub folder: Option<String>,
+}
+
+impl Tree {
+    /// The arrangement as it is now.
+    #[must_use]
+    pub fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            sessions: self.sessions().iter().map(saved_session).collect(),
+        }
+    }
+}
+
+fn saved_session(session: &Session) -> SavedSession {
+    SavedSession {
+        key: session.key(),
+        label: session.label().map(str::to_owned),
+        colour: session.colour(),
+        current_tab: session
+            .tabs()
+            .iter()
+            .position(|tab| tab.id() == session.current_tab())
+            .expect("a session holds its current tab"),
+        tabs: session.tabs().iter().map(saved_tab).collect(),
+    }
+}
+
+fn saved_tab(tab: &Tab) -> SavedTab {
+    let position = |id| tab.panes().iter().position(|pane| pane.id() == id);
+    SavedTab {
+        label: tab.label().map(str::to_owned),
+        layout: saved_layout(tab, tab.layout()),
+        current_pane: position(tab.current()).expect("a tab holds its current pane"),
+        filled_pane: tab.fill().and_then(position),
+    }
+}
+
+fn saved_layout(tab: &Tab, layout: &Layout) -> SavedLayout {
+    match layout {
+        Layout::Pane(id) => {
+            let pane = tab.pane(*id).expect("a tab holds every pane it lays out");
+            SavedLayout::Pane(SavedPane {
+                label: pane.label().map(str::to_owned),
+                generated_name: pane.generated_name().to_owned(),
+                folder: None,
+            })
+        }
+        Layout::Split {
+            orientation,
+            ratio,
+            first,
+            second,
+        } => SavedLayout::Split {
+            orientation: *orientation,
+            ratio: *ratio,
+            first: Box::new(saved_layout(tab, first)),
+            second: Box::new(saved_layout(tab, second)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use steg_sdk::{Colour, Direction, Orientation, PaneKind, Ratio};
+
+    use super::{SavedLayout, SavedPane};
+    use crate::tree::Tree;
+
+    /// The panes of a layout, in position order.
+    fn panes(layout: &SavedLayout) -> Vec<&SavedPane> {
+        match layout {
+            SavedLayout::Pane(pane) => vec![pane],
+            SavedLayout::Split { first, second, .. } => [panes(first), panes(second)].concat(),
+        }
+    }
+
+    #[test]
+    fn an_empty_tree_has_no_sessions() {
+        assert!(Tree::new().arrangement().sessions.is_empty());
+    }
+
+    #[test]
+    fn it_holds_the_names_colour_splits_and_current_and_filled_panes() {
+        let mut tree = Tree::new();
+        let session = tree.new_session(Some("work".to_owned())).unwrap();
+        tree.session_mut(session).unwrap().set_colour(Colour::Green);
+        let tab = tree.session(session).unwrap().current_tab();
+        let left = tree.session(session).unwrap().tabs()[0].current();
+        let right = tree
+            .split_pane(left, Direction::Right, PaneKind::Terminal)
+            .unwrap();
+        tree.set_pane_label(right, Some("logs".to_owned())).unwrap();
+        let ratio = Ratio::new(700).unwrap();
+        tree.resize_pane(left, Direction::Right, ratio).unwrap();
+        tree.fill_pane(right).unwrap();
+        tree.new_tab(session, Some("second".to_owned())).unwrap();
+        tree.focus_tab(tab).unwrap();
+
+        let saved = tree.arrangement().sessions.remove(0);
+
+        assert_eq!(saved.label.as_deref(), Some("work"));
+        assert_eq!(saved.colour, Colour::Green);
+        assert_eq!(saved.current_tab, 0);
+        assert_eq!(saved.tabs[1].label.as_deref(), Some("second"));
+        let first = &saved.tabs[0];
+        assert_eq!((first.current_pane, first.filled_pane), (1, Some(1)));
+        assert!(matches!(
+            first.layout,
+            SavedLayout::Split { orientation: Orientation::Horizontal, ratio: held, .. }
+                if held == ratio
+        ));
+        let held = panes(&first.layout);
+        assert_eq!(held[0].label, None);
+        assert!(!held[0].generated_name.is_empty());
+        assert_eq!(held[1].label.as_deref(), Some("logs"));
+        assert!(!held[1].generated_name.is_empty(), "kept under the label");
+        assert_eq!(held[1].folder, None);
+    }
+
+    #[test]
+    fn each_session_has_its_own_key_and_keeps_it() {
+        let mut tree = Tree::new();
+        tree.new_session(None).unwrap();
+        let first = tree.arrangement().sessions[0].key;
+        tree.new_session(None).unwrap();
+
+        let saved = tree.arrangement();
+
+        assert_eq!(saved.sessions[0].key, first);
+        assert_ne!(saved.sessions[1].key, first);
+    }
+}

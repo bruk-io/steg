@@ -29,7 +29,10 @@ fn description_with_one_method_and_one_event() -> Description {
             summary: String::new(),
             details: String::new(),
             params: Vec::new(),
-            returns: Returns::Identifier { of: "pane".into() },
+            returns: Returns::Identifier {
+                of: "pane".into(),
+                field: "id".into(),
+            },
             follows: Follows::Nothing,
             errors: Vec::new(),
             since: Version { major: 1, minor: 0 },

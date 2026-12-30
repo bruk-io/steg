@@ -75,9 +75,9 @@ That is: show a session and a tab, make a session and a tab, rename them (R20), 
 
 Checked by: the window tests of the top bar's clicks and keys, repeated with the side bar.
 
-### R11: Each session row has an x, shown under the pointer or with keyboard focus, that asks before ending that session
+### R11: Each session row, open or closed, has an x, shown under the pointer or with keyboard focus, that asks before ending that session
 
-The question is the one "Session: End" asks (`a-window-to-work-in.R38`): it always asks, even when nothing runs, "Keep the session" is selected, and a key already held down does not answer it. It names the row's session, open or not, counts that session's tabs and programs, and "End it" ends that session and no other. Ending a session that is not open leaves the open one showing. If the session ends by itself while the question is up, the question goes and nothing else ends.
+The question is the one "Session: End" asks (`a-window-to-work-in.R38`): it always asks, even when nothing runs, "Keep the session" is selected, and a key already held down does not answer it. It names the row's session, open or not, counts that session's tabs and programs, and "End it" ends that session and no other. No setting turns the question off (C1). Ending a session that is not open leaves the open one showing. If the session ends by itself while the question is up, the question goes and nothing else ends.
 
 Checked by: window tests that press the x of the open session and of another, keep and then end each, and check which sessions and programs are left; one in which the session ends first.
 
@@ -159,7 +159,7 @@ Checked by: window tests of each of the four in the side bar, with Return and Es
 
 **What this changes in what is accepted.** It ends `a-window-to-work-in.R45` (one strip at the top) and `a-window-to-work-in.R48` (a smallest window of 350px). `rename-tabs-and-sessions-in-the-window.R2`, which replaces `a-window-to-work-in.R46`, and `a-window-to-work-in.R47`, `R55` and `R56` stay in force for the top bar, and R12, R15 and R16 give the side bar its own. No requirement in `docs/spec` is rewritten. doc-10 R79 makes the design the statement of the window, and R1's default departs from it until the design is changed (C2). doc-10 R80 and decision-9 are followed. No decision record needs to change: decision-10 still holds, and the difference is mended in the design.
 
-**When.** This spec being accepted does not start the work. No plan or tasks are cut until Bruk says so (C3).
+**When.** Decided by Bruk, 2026-12-29: go ahead, with the side bar in its place in the build order (C3).
 
 **Not in this.** Keeping the choice after the server stops (`keep-settings-in-a-python-config`), and folding away or resizing the side bar.
 
@@ -172,7 +172,7 @@ Checked by: window tests of each of the four in the side bar, with Return and Es
 | Moving the bar does not disturb the programs running in the panes, beyond the panes changing size. | R19, and R18 for how small a pane can become |
 | No visual value is invented: each comes from the Design artifact, and where it is silent the spec says so. | Design, "Values, all from the design"; R16, R18 and C5 say where it is silent. The sizes in R17 are sums of its values |
 | The spec documents and decision records already accepted stay as they are, with their requirement numbers. This intent's spec cites them and rewrites none. | Design, "What this changes in what is accepted" |
-| It is not built until Bruk says so. On 2026-12-24 he said: "Hold off on new features for now - i would like to make sure everything we have implemented follows the intended design, cli/sdk/ui and so on". | Design, "When"; C3 |
+| It is not built until Bruk says so. On 2026-12-24 he said: "Hold off on new features for now - i would like to make sure everything we have implemented follows the intended design, cli/sdk/ui and so on". | Design, "When"; C3. On 2026-12-29 he said to go ahead, in its place in the build order |
 
 ## Open questions from intent
 
@@ -184,7 +184,7 @@ The top, as the intent recommends. Not confirmed by Bruk. R1, C2.
 ### Q2: Is this built now, or later?
 - answer: answered
 
-Later, after the conformance fixes, as the intent recommends. Not confirmed by Bruk. C3.
+In its place in the build order. Decided by Bruk, 2026-12-29. C3.
 
 ### Q3: Is the choice one for every window, or each window's own?
 - answer: answered
@@ -201,17 +201,17 @@ Yes, as for the other settings (decision-9, clause 4), as the intent recommends.
 ### C1: The x on a session row can end programs
 - owner: Bruk Habtu
 
-Ending a session ends every program in it, and the x puts that one click and one answer away, beside the +, on rows for sessions that are not in view. The design draws it and says ending always asks. The safest behaviour is required meanwhile (R11): it always asks, names the session, has "Keep the session" selected, ignores a held key, and ends only that session. For the owner: whether that is enough, or the x should be left off closed sessions.
+Ending a session ends every program in it, and the x puts that one click and one answer away, beside the +, on rows for sessions that are not in view. The design draws it and says ending always asks. Decided by Bruk, 2026-12-29: every session row, open or closed, has the x, ending always asks, and there is no setting. R11 has the question name the session, have "Keep the session" selected, ignore a held key and end only that session.
 
 ### C2: The default is not the design's
 - owner: Bruk Habtu
 
 The design's window defaults to `side`. This spec requires `top`, so nothing moves for a person who did not ask. Until the design is changed to agree, it and R1 disagree, which doc-10 says to raise rather than settle. Proposed: change the design.
 
-### C3: Accepting this is not permission to build it
+### C3: When this is built
 - owner: Bruk Habtu
 
-doc-10 R79 and the design put the side bar in the first release, and Bruk has held new features. Proposed: cut no plan until the conformance fixes are done and he says so.
+doc-10 R79 and the design put the side bar in the first release, and Bruk had held new features. Decided by Bruk, 2026-12-29: go ahead with the side bar, in its place in the build order.
 
 ### C4: The top bar cannot both gain a button and stay exactly as it was
 - owner: Bruk Habtu

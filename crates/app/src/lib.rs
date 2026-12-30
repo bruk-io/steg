@@ -30,6 +30,7 @@ mod layout;
 mod metrics;
 mod model;
 mod mouse;
+mod option_key;
 mod palette;
 mod pointer;
 mod scrollback;

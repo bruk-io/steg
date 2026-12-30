@@ -196,7 +196,7 @@ check-packages packages="steg-sdk steg-kernel steg-server steg steg-ui steg-app"
             {{quiet}} "test (steg-server, accept-backoff-fixture)" -- cargo test -p steg-server --features accept-backoff-fixture --test accept_backoff
         fi
         if [ "$pkg" = steg ]; then
-            {{quiet}} "test (steg, fixtures)" -- cargo test -p steg --features fixtures --test server_start --test login_environment --test idle_stop
+            {{quiet}} "test (steg, fixtures)" -- cargo test -p steg --features fixtures --test server_start --test login_environment --test idle_stop --test server_log_process
         fi
     done
 

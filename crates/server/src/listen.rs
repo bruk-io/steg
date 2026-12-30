@@ -8,7 +8,7 @@
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,6 +22,7 @@ use crate::connection::{self, ConnectionEvent};
 use crate::error::Error;
 use crate::id_mark;
 use crate::idle;
+use crate::log::{Log, Record, StopReason};
 use crate::runtime::Runtime;
 use crate::saved::LayoutFile;
 
@@ -97,6 +98,12 @@ pub enum ServeOutcome {
     Refuse(arbiter::Reason),
 }
 
+/// [`Stopper`]'s flag before anything has told it to stop, and after each of
+/// the two that can.
+const RUNNING: u8 = 0;
+const ASKED: u8 = 1;
+const IDLE: u8 = 2;
+
 /// Tells [`run`]'s accept loop to stop. Cloning shares the same
 /// underlying flag (and, once `run` has bound it - see
 /// [`Stopper::bind_socket_path`] - the same socket path to wake) -
@@ -109,7 +116,7 @@ pub enum ServeOutcome {
 /// `stop()`'s own doc).
 #[derive(Clone)]
 pub struct Stopper {
-    stop: Arc<AtomicBool>,
+    stop: Arc<AtomicU8>,
     /// The socket `run` is accepting on, so `stop()` can wake it - set
     /// once, by `run` itself, before it ever blocks in `accept()`
     /// (`bind_socket_path`). `None` until then, which is fine: a
@@ -123,7 +130,7 @@ impl Stopper {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicU8::new(RUNNING)),
             socket_path: Arc::new(Mutex::new(None)),
         }
     }
@@ -152,7 +159,16 @@ impl Stopper {
     /// `bind_socket_path` does any work that can panic while holding
     /// the lock.
     pub fn stop(&self) {
-        self.set_stop_flag();
+        self.stop_because(ASKED);
+    }
+
+    /// [`Stopper::stop`], by the idle checker and not at anyone's asking.
+    pub(crate) fn stop_idle(&self) {
+        self.stop_because(IDLE);
+    }
+
+    fn stop_because(&self, why: u8) {
+        self.set_stop_flag(why);
         if let Some(path) = self
             .socket_path
             .lock()
@@ -168,12 +184,24 @@ impl Stopper {
     /// binding the socket path, to catch a `stop()` that raced in
     /// before there was a path to wake (see `run`'s own doc). Private:
     /// every external caller goes through `stop()`.
-    fn set_stop_flag(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+    fn set_stop_flag(&self, why: u8) {
+        // The first reason stands.
+        let _ = self
+            .stop
+            .compare_exchange(RUNNING, why, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     pub(crate) fn should_stop(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.stop.load(Ordering::SeqCst) != RUNNING
+    }
+
+    /// Why this was told to stop, `None` while it has not been.
+    fn reason(&self) -> Option<StopReason> {
+        match self.stop.load(Ordering::SeqCst) {
+            ASKED => Some(StopReason::Asked),
+            IDLE => Some(StopReason::Idle),
+            _ => None,
+        }
     }
 
     /// Records the socket `run` is accepting on, so a later `stop()`
@@ -358,6 +386,21 @@ pub fn run(
     events: Option<Sender<ConnectionEvent>>,
 ) -> Result<(), Error> {
     stop.bind_socket_path(socket_path);
+
+    // Only here, where `handle` shows that this process is the server, so that
+    // no other ever rotates the file.
+    let log = config
+        .state_dir
+        .as_ref()
+        .map(|folder| Log::new(folder, socket_path, &socket_path_given(None)));
+    if let Some(log) = &log {
+        log.record(Record::Start {
+            pid: std::process::id(),
+            build: &steg_sdk::BUILD,
+            // Only a server started on demand is given an idle period.
+            on_demand: config.idle_timeout.is_some(),
+        });
+    }
 
     // One `Runtime` per server process (TASK-1.45 §1), built from
     // `config`'s own launcher/login - never behind an `Arc`: every
@@ -609,6 +652,12 @@ pub fn run(
     // from a poll interval.
     if let Some(checker_handle) = checker_handle {
         let _ = checker_handle.join();
+    }
+
+    // Before the lock is released, so that it comes ahead of the next
+    // server's start.
+    if let (Some(log), Some(reason)) = (&log, stop.reason()) {
+        log.record(Record::Stop(reason));
     }
 
     let _ = std::fs::remove_file(socket_path);

@@ -97,6 +97,8 @@ fn state_files(socket: &Path) -> Vec<String> {
                 .into_string()
                 .expect("a UTF-8 name")
         })
+        // The log is not what these tests are about (`server_log.rs` is).
+        .filter(|name| !name.starts_with("server"))
         .collect();
     names.sort();
     names

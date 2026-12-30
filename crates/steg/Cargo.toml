@@ -136,3 +136,8 @@ required-features = ["fixtures"]
 name = "idle_stop"
 path = "tests/idle_stop.rs"
 required-features = ["fixtures"]
+
+[[test]]
+name = "server_log_process"
+path = "tests/server_log_process.rs"
+required-features = ["fixtures"]

@@ -519,9 +519,9 @@ impl Tab {
             .all(|(_, size)| size.columns() >= least.columns() && size.rows() >= least.rows())
     }
 
-    /// Removes `target`'s leaf from both `layout` and `panes`, returning
+    /// Removes `target`'s leaf from both `layout` and `panes`, ending any fill, and returns
     /// the removed `Pane` itself (not dropped — for `move_pane_to_tab`,
-    /// which relocates it into another tab), ending any fill, alongside the same
+    /// which relocates it into another tab) alongside the same
     /// [`PaneClosed`] cascade information [`Tab::close_pane`] reports,
     /// so `Tree::move_pane_to_tab` can run the identical
     /// `close_tab`/`close_session` cascade `Tree::close_pane` does.

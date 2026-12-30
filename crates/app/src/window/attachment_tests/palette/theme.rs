@@ -195,6 +195,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             tab_id: TabId::from_raw(1),
             current_pane: pane(1),
             layout: Layout::Pane(pane(1)),
+            zoomed: None,
             panes: Vec::new(),
             watching: true,
             pane_records: Vec::new(),

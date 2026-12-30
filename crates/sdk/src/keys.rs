@@ -64,6 +64,32 @@ pub fn named_key_bytes(name: &str, shift: bool) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
+/// The bytes of an unmodified arrow, Home or End while the program has asked
+/// for application cursor keys (DECCKM): the `SS3` form. `None` with the mode
+/// off and for every other key, where [`named_key_bytes`] answers. The window
+/// and `pane send --key` both ask this first (`a-terminal-to-use-every-day`
+/// R10).
+///
+/// Home and End are included, beyond R10's "arrows": `infocmp xterm-256color`
+/// gives `khome=\EOH` and `kend=\EOF` under the same `smkx` as the arrows, so
+/// `vim` and `less` do not know the `CSI` forms while the mode is on.
+#[must_use]
+pub fn bare_cursor_key_bytes(name: &str, application_cursor_keys: bool) -> Option<Vec<u8>> {
+    if !application_cursor_keys {
+        return None;
+    }
+    let bytes: &[u8] = match name {
+        "up" => b"\x1bOA",
+        "down" => b"\x1bOB",
+        "right" => b"\x1bOC",
+        "left" => b"\x1bOD",
+        "home" => b"\x1bOH",
+        "end" => b"\x1bOF",
+        _ => return None,
+    };
+    Some(bytes.to_vec())
+}
+
 /// Every name [`named_key_bytes`] maps (with `shift: false`, the only
 /// form `pane send --key` can ever ask for) - the closed set doc-2's
 /// `--key <name>` names, and the source `pane.send`'s own

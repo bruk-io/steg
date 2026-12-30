@@ -69,36 +69,23 @@ impl Runtime {
         // is input for the pane, so it ends a finished or failed status
         // (doc-14, Status) - before the bytes go, so a command they start
         // cannot have its own status ended.
-        if let Some(bytes) = send_bytes(request)
-            && state.panes.contains_key(&pane)
-        {
+        let text = dispatch::param_str(request, "text");
+        let key = dispatch::param_str(request, "key");
+        if (text.is_some() || key.is_some()) && state.panes.contains_key(&pane) {
             super::events::note_sent_locked(&mut state, pane);
             if let Some(handle) = state.panes.get(&pane) {
                 // A plain, non-blocking `mpsc::Sender::send` - never waits on
                 // the pane's own worker thread, whatever it is doing.
-                let _ = handle.send_input(bytes);
+                let _ = match (text, key) {
+                    (Some(text), _) => handle.send_input(text.as_bytes().to_vec()),
+                    (None, Some(key)) => handle.send_key(key.to_owned()),
+                    (None, None) => Ok(()),
+                };
             }
         }
 
         Response::Ok(serde_json::Value::Null)
     }
-}
-
-/// The bytes [`Runtime::send_and_dispatch`] delivers, from `text` or
-/// `key` - `dispatch::pane::send`'s own arm already refused both being
-/// given at once, and neither, so this never has to choose. `None` only
-/// when `key` somehow names nothing
-/// [`steg_sdk::named_key_bytes`] maps (never in practice once `key`'s own
-/// `ValueKind::Choice` has already refused an unlisted name during
-/// `validate`, inside `dispatch_raw`, above).
-fn send_bytes(request: &Request) -> Option<Vec<u8>> {
-    if let Some(text) = dispatch::param_str(request, "text") {
-        return Some(text.as_bytes().to_vec());
-    }
-    if let Some(key) = dispatch::param_str(request, "key") {
-        return steg_sdk::named_key_bytes(key, false);
-    }
-    None
 }
 
 impl Runtime {

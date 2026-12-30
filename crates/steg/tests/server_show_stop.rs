@@ -187,3 +187,35 @@ fn server_show_and_server_stop_work_through_the_real_binary() {
     let show_after = run_steg(&["server", "show", "--no-autostart"], &socket_path);
     assert_eq!(show_after.status.code(), Some(4), "{show_after:?}");
 }
+
+/// `steg server stop` with no server running starts none: there is nothing to
+/// stop. With `--no-autostart` it keeps status 4, as every command does.
+#[test]
+fn server_stop_with_no_server_starts_none() {
+    let (_socket_dir, socket_path) = scoped_socket_path("s.sock");
+    let _cleanup = ServerAtSocket(socket_path.clone());
+
+    for args in [
+        &["server", "stop"][..],
+        &["server", "stop", "--force"],
+        &["server", "stop", "--autostart"],
+    ] {
+        let stop = run_steg(args, &socket_path);
+        assert_eq!(stop.status.code(), Some(0), "{args:?}: {stop:?}");
+        assert!(stop.stdout.is_empty(), "{args:?}: {stop:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&stop.stderr),
+            "steg: no steg server is running\n",
+            "{args:?}"
+        );
+        // A server, had one been started, would have left its socket and its state.
+        assert!(!socket_path.exists(), "{args:?} left a socket");
+        assert!(
+            !support::state_home(&socket_path).exists(),
+            "{args:?} started a server"
+        );
+    }
+
+    let stop = run_steg(&["server", "stop", "--no-autostart"], &socket_path);
+    assert_eq!(stop.status.code(), Some(4), "{stop:?}");
+}

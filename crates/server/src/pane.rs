@@ -489,6 +489,9 @@ pub enum PaneEvent {
 enum PaneCommand {
     /// Bytes for the program's standard input.
     Input(Vec<u8>),
+    /// A key by name, for the program's standard input. The pane's thread
+    /// turns it into bytes, because they depend on what the program asked for.
+    Key(String),
     /// A new size for the terminal and, if a program is running, the
     /// pseudo-terminal underneath it.
     Resize(u16, u16),
@@ -704,6 +707,20 @@ impl PaneHandle {
     pub fn send_input(&self, bytes: Vec<u8>) -> Result<(), Error> {
         self.commands
             .send(PaneCommand::Input(bytes))
+            .map_err(|_| Error::PaneGone)
+    }
+
+    /// [`Self::send_input`] for a key by name (one of [`steg_sdk::key_names`]),
+    /// in the form the program's cursor-key mode asks for. A name it does not
+    /// know sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneGone`] if the pane's worker thread is no
+    /// longer there.
+    pub(crate) fn send_key(&self, name: String) -> Result<(), Error> {
+        self.commands
+            .send(PaneCommand::Key(name))
             .map_err(|_| Error::PaneGone)
     }
 
@@ -1397,6 +1414,15 @@ fn worker_loop(
         match command {
             PaneCommand::Input(bytes) => {
                 if let Some(running) = &current {
+                    running.input.write(bytes);
+                }
+            }
+            PaneCommand::Key(name) => {
+                let application = terminal.application_cursor_keys().unwrap_or(false);
+                if let Some(running) = &current
+                    && let Some(bytes) = steg_sdk::bare_cursor_key_bytes(&name, application)
+                        .or_else(|| steg_sdk::named_key_bytes(&name, false))
+                {
                     running.input.write(bytes);
                 }
             }

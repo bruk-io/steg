@@ -73,6 +73,7 @@
 //! `shift` parameter, unchanged), and every named function key (F1 through F35).
 
 use gpui::Modifiers;
+use steg_sdk::bare_cursor_key_bytes;
 
 use crate::option_key::OptionKey;
 
@@ -303,46 +304,6 @@ fn modified_named_key_bytes(key: &str, modifiers: Modifiers) -> Option<Vec<u8>> 
         _ => return None,
     };
     Some(format!("\x1b[{code};{n}~").into_bytes())
-}
-
-/// A bare, unmodified arrow, Home or End key, honouring whether the program has asked for
-/// application cursor keys (R10, DECCKM): the `SS3` form when `application_cursor_keys` is
-/// `true`, the `CSI` form (today's behaviour, unconditionally) when `false`. `None` for
-/// every other key.
-///
-/// R10's own design text scoped this to "the bare-arrow case of the named-key table" - the
-/// four arrows only. Review found that too narrow: this machine's own `infocmp
-/// xterm-256color` gives Home and End their own application-mode capabilities, `khome=\EOH`
-/// and `kend=\EOF`, under the exact same `smkx` (`\E[?1h\E=`) that switches the arrows into
-/// their own `SS3` forms - so a program that asks for application cursor keys (`vim`,
-/// `less`, R12's own two named examples) expects Home and End to switch too, and without
-/// this, a bare Home or End press would not be recognised as Home/End at all while that mode
-/// is on. This is a disclosed departure from R10's literal "arrows" wording, made because R12
-/// cannot pass without it, and is recorded as such on the pull request rather than resting
-/// only in this comment.
-///
-/// A *modified* arrow, Home or End never reaches this function at all:
-/// [`modified_named_key_bytes`] (R9) is checked first in [`key_to_bytes`] and always sends
-/// `CSI`, whichever this is (R9's own design text: "the `SS3` form has no parameter slot" for
-/// a modifier).
-///
-/// Source: this machine's own `infocmp xterm-256color` - `kcuu1=\EOA`, `kcud1=\EOB`,
-/// `kcuf1=\EOC`, `kcub1=\EOD` (the arrows), `khome=\EOH`, `kend=\EOF` (Home/End, this fix),
-/// the sequences this terminfo entry's own `smkx` (`\E[?1h\E=`) switches a program into
-/// expecting.
-fn bare_cursor_key_bytes(key: &str, application_cursor_keys: bool) -> Option<Vec<u8>> {
-    if !application_cursor_keys {
-        return None;
-    }
-    match key {
-        "up" => Some(b"\x1bOA".to_vec()),
-        "down" => Some(b"\x1bOB".to_vec()),
-        "right" => Some(b"\x1bOC".to_vec()),
-        "left" => Some(b"\x1bOD".to_vec()),
-        "home" => Some(b"\x1bOH".to_vec()),
-        "end" => Some(b"\x1bOF".to_vec()),
-        _ => None,
-    }
 }
 
 /// The fixed byte sequence for a named, non-printable key, or `None` if `key` isn't one of

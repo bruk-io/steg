@@ -75,7 +75,12 @@ pub fn run(api: &Description, method: &Method, matches: &ArgMatches) -> i32 {
     let quiet = quiet_flag(matches);
     let verbose = verbose_flag(matches);
 
-    let (mut stream, mut connection) = match connect_and_handshake(autostart, verbose) {
+    let connected = if dotted == "server.stop" {
+        connect_to_stop(autostart, verbose)
+    } else {
+        connect_and_handshake(autostart, verbose)
+    };
+    let (mut stream, mut connection) = match connected {
         Ok(pair) => pair,
         Err(status) => return status,
     };
@@ -185,6 +190,31 @@ pub(super) fn connect_and_handshake(
     autostart: bool,
     verbose: bool,
 ) -> Result<(UnixStream, Connection), i32> {
+    connect_or_report(autostart, verbose, |err| {
+        eprintln!("steg: {err}");
+        connect_error_status(err)
+    })
+}
+
+/// [`connect_and_handshake`] for `server stop`, which never starts a server:
+/// with none running there is nothing to stop, and that is success (doc-2
+/// section 8). `--no-autostart` keeps its status 4.
+fn connect_to_stop(autostart: bool, verbose: bool) -> Result<(UnixStream, Connection), i32> {
+    connect_or_report(false, verbose, |err| {
+        eprintln!("steg: {err}");
+        if autostart && matches!(err, ConnectError::NoServerRunning) {
+            0
+        } else {
+            connect_error_status(err)
+        }
+    })
+}
+
+fn connect_or_report(
+    autostart: bool,
+    verbose: bool,
+    failed: impl FnOnce(&ConnectError) -> i32,
+) -> Result<(UnixStream, Connection), i32> {
     let binary = match std::env::current_exe() {
         Ok(path) => path,
         Err(err) => {
@@ -213,10 +243,7 @@ pub(super) fn connect_and_handshake(
         pane.as_deref(),
     ) {
         Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("steg: {err}");
-            return Err(connect_error_status(&err));
-        }
+        Err(err) => return Err(failed(&err)),
     };
 
     match parse_server_hello(&hello_payload) {

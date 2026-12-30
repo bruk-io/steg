@@ -173,9 +173,14 @@ pub fn connect(options: &ConnectOptions) -> Result<UnixStream, ConnectError> {
         // Only a socket that is not there, or that nothing listens on, is no server. Any
         // other failure may be a running one that cannot be reached.
         Err(err) if !options.autostart => {
-            return Err(match err.kind() {
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused => ConnectError::NoServerRunning,
-                _ => ConnectError::Io(err),
+            let gone = matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            );
+            return Err(if gone {
+                ConnectError::NoServerRunning
+            } else {
+                ConnectError::Io(err)
             });
         }
         Err(_) => {}

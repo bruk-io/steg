@@ -2338,6 +2338,7 @@ fn note_rerun(attachment: &mut Attachment, event: &steg_sdk::TreeEvent) {
         | steg_sdk::TreeEvent::SessionClosed { .. }
         | steg_sdk::TreeEvent::SessionChanged { .. }
         | steg_sdk::TreeEvent::TabCreated { .. }
+        | steg_sdk::TreeEvent::TabChanged { .. }
         | steg_sdk::TreeEvent::TabClosed { .. }
         | steg_sdk::TreeEvent::TabFocused { .. }
         | steg_sdk::TreeEvent::TabLayoutChanged { .. }
@@ -2760,6 +2761,7 @@ fn qualifies_for_reconciliation(attachment: &Attachment, event: &steg_sdk::TreeE
                     .is_some_and(|cycle| cycle.session == *session)
         }
         steg_sdk::TreeEvent::PaneCreated { tab, .. }
+        | steg_sdk::TreeEvent::TabChanged { id: tab, .. }
         | steg_sdk::TreeEvent::TabClosed { id: tab } => may_follow_tab(attachment, *tab),
         steg_sdk::TreeEvent::PaneClosed { id } => may_follow_pane(attachment, *id),
         // A status changes no tab or pane, but it does change which of a tab's panes its

@@ -264,6 +264,7 @@ pub(crate) fn apply(
         | TreeEvent::SessionClosed { .. }
         | TreeEvent::SessionChanged { .. }
         | TreeEvent::TabCreated { .. }
+        | TreeEvent::TabChanged { .. }
         | TreeEvent::TabClosed { .. }
         | TreeEvent::TabFocused { .. }
         | TreeEvent::TabLayoutChanged { .. }

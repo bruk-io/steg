@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
-use steg_kernel::Settings;
-use steg_sdk::{ErrorCode, TabId};
-use steg_server::dispatch;
+use steg_kernel::{Settings, Tab, Tree};
+use steg_sdk::{Description, ErrorCode, PaneId, Response, TabId};
+use steg_server::{Context, dispatch};
 
 use crate::fixtures::{err, fresh, moment, ok, request, tree_with_no_context};
 
@@ -704,6 +704,155 @@ fn pane_set_label_differing_only_by_case_from_another_panes_label_is_bad_request
         .tab(context.default_tab.unwrap())
         .unwrap();
     assert_eq!(tab.pane(second).unwrap().label(), None);
+}
+
+/// Splits the fixture's tab and returns the new pane, which is then current.
+fn split_off(tree: &mut Tree, context: &Context) -> PaneId {
+    tree.split_pane(
+        context.default_pane.unwrap(),
+        steg_sdk::Direction::Right,
+        steg_sdk::PaneKind::Terminal,
+    )
+    .unwrap()
+}
+
+fn run(
+    tree: &mut Tree,
+    context: &Context,
+    api: &Description,
+    method: &str,
+    params: Vec<(&str, Value)>,
+) -> Response {
+    dispatch(
+        tree,
+        &mut Settings::new(),
+        api,
+        context,
+        &request(method, params),
+        moment(0),
+    )
+}
+
+fn default_tab<'a>(tree: &'a Tree, context: &Context) -> &'a Tab {
+    tree.session(context.default_session.unwrap())
+        .unwrap()
+        .tab(context.default_tab.unwrap())
+        .unwrap()
+}
+
+#[test]
+fn pane_set_zoomed_on_a_pane_that_is_not_current_makes_it_current_and_moves_no_tab() {
+    let (mut tree, context, api) = fresh();
+    let first = context.default_pane.unwrap();
+    split_off(&mut tree, &context);
+    let session = context.default_session.unwrap();
+    let other = tree.new_tab(session, None).unwrap();
+
+    // The same target, output and success for both flags, current or not.
+    for (method, params) in [
+        ("pane.set", vec![("zoomed", json!(true))]),
+        ("pane.set", vec![("zoomed", json!(false))]),
+        ("pane.set", vec![("zoomed", json!(true))]),
+        ("pane.unset", vec![("zoomed", json!(true))]),
+    ] {
+        let params = [vec![("target", json!(first.to_string()))], params].concat();
+        let value = ok(run(&mut tree, &context, &api, method, params));
+        assert_eq!(value, Value::Null);
+    }
+
+    assert_eq!(default_tab(&tree, &context).current(), first);
+    assert_eq!(tree.session(session).unwrap().current_tab(), other);
+}
+
+#[test]
+fn pane_split_of_a_filled_tab_ends_the_fill_with_or_without_focus() {
+    for focus in [true, false] {
+        let (mut tree, context, api) = fresh();
+        let first = context.default_pane.unwrap();
+        split_off(&mut tree, &context);
+        tree.fill_pane(first).unwrap();
+
+        ok(run(
+            &mut tree,
+            &context,
+            &api,
+            "pane.split",
+            vec![("focus", json!(focus))],
+        ));
+
+        let tab = default_tab(&tree, &context);
+        assert_eq!(tab.fill(), None);
+        assert_eq!(tab.current() == first, !focus);
+    }
+}
+
+#[test]
+fn pane_split_refused_for_a_label_leaves_the_fill_and_the_current_pane() {
+    let (mut tree, context, api) = fresh();
+    let second = split_off(&mut tree, &context);
+    tree.fill_pane(second).unwrap();
+    let before = default_tab(&tree, &context).clone();
+
+    // The split's target is the hidden pane.
+    let error = err(run(
+        &mut tree,
+        &context,
+        &api,
+        "pane.split",
+        vec![("label", json!("a/b"))],
+    ));
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(default_tab(&tree, &context), &before);
+}
+
+#[test]
+fn what_moves_no_focus_and_changes_no_panes_leaves_the_fill() {
+    let (mut tree, context, api) = fresh();
+    let first = context.default_pane.unwrap();
+    let second = split_off(&mut tree, &context);
+    tree.fill_pane(first).unwrap();
+    let at = |pane: PaneId| json!(pane.to_string());
+    let tab = json!(context.default_tab.unwrap().to_string());
+    // A resize by cells needs a size to count them in.
+    let client = tree.connect_client(steg_sdk::ClientKind::Cli, None);
+    tree.view_pane(client, first).unwrap();
+    tree.declare_size(
+        client,
+        context.default_tab.unwrap(),
+        steg_sdk::Size::new(100, 30),
+    )
+    .unwrap();
+
+    for (method, params) in [
+        ("tab.new", vec![]),
+        ("tab.focus", vec![("target", tab)]),
+        (
+            "pane.resize",
+            vec![
+                ("target", at(first)),
+                ("direction", json!("right")),
+                ("by", json!(1)),
+            ],
+        ),
+        (
+            "pane.swap",
+            vec![("target", at(first)), ("with", at(second))],
+        ),
+        (
+            "pane.send",
+            vec![("target", at(second)), ("text", json!("x"))],
+        ),
+        ("pane.capture", vec![("target", at(second))]),
+    ] {
+        // `pane.send` and `pane.capture` need a running program, which this has none of: what
+        // they answer is not what is tested.
+        let answer = run(&mut tree, &context, &api, method, params);
+        if !matches!(method, "pane.send" | "pane.capture") {
+            ok(answer);
+        }
+        assert_eq!(default_tab(&tree, &context).fill(), Some(first), "{method}");
+    }
 }
 
 #[test]

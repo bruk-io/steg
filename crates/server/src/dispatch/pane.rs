@@ -207,9 +207,8 @@ fn split(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
         .ok_or_else(|| map_kernel_error(Error::PaneNotFound(target)))?;
     // Captured before `split_pane` unconditionally makes the new pane
     // current in its tab (R115), so a `--no-focus` call can put it back.
-    let previous_current = find_tab(tree, tab_id)
-        .expect("tab_of_pane just found this tab")
-        .current();
+    let tab = find_tab(tree, tab_id).expect("tab_of_pane just found this tab");
+    let (previous_current, previous_fill) = (tab.current(), tab.fill());
 
     let new_pane = tree
         .split_pane(target, direction, PaneKind::Terminal)
@@ -231,6 +230,10 @@ fn split(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcom
                 .expect("the pane this call just split is still in the tree");
             tree.set_tab_current_pane(tab_id, previous_current)
                 .expect("the tab this call just split from still holds its previous pane");
+            if let Some(filled) = previous_fill {
+                tree.fill_pane(filled)
+                    .expect("the filled pane was in the tree before this split");
+            }
             return Err(error);
         }
     }

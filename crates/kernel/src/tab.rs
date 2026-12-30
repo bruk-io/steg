@@ -98,7 +98,7 @@ impl Tab {
     /// Makes `pane` this tab's current pane (R85). Used directly by
     /// `split_pane` (R115, unconditionally) and, through
     /// `Tree::focus_pane`/`Tree::focus_direction`, by the explicit focus
-    /// operations.
+    /// operations. Moving to a pane other than the filled one ends the fill.
     ///
     /// # Errors
     ///
@@ -108,6 +108,9 @@ impl Tab {
             return Err(Error::PaneNotFound(pane));
         }
         self.current = pane;
+        if self.fill != Some(pane) {
+            self.fill = None;
+        }
         Ok(())
     }
 
@@ -256,7 +259,7 @@ impl Tab {
 
     /// Splits `target`'s leaf, putting the already-minted `new_id` on
     /// `direction`'s side of it and making `new_id` this tab's current
-    /// pane (AC #1). Refused outright — no mutation — if `self.size` is
+    /// pane (AC #1), ending any fill. Refused outright — no mutation — if `self.size` is
     /// known and either resulting pane would be under R100's floor in
     /// either dimension; allowed unconditionally if `self.size` is
     /// `None`, since the floor can't be judged without it.
@@ -285,6 +288,7 @@ impl Tab {
         self.panes.push(Pane::new(new_id, kind));
         self.reorder_panes_to_match_layout();
         self.current = new_id;
+        self.fill = None;
         debug_assert!(self.panes_match_layout());
 
         Ok(())
@@ -459,7 +463,8 @@ impl Tab {
         Ok(())
     }
 
-    /// Sets which pane fills this tab (R96), replacing any previous fill.
+    /// Sets which pane fills this tab (R96), replacing any previous fill, and makes it the
+    /// current pane, so that what is typed goes to what is on screen.
     /// Never touches `layout` (AC #4: filling changes nothing in it).
     ///
     /// # Errors
@@ -470,6 +475,7 @@ impl Tab {
             return Err(Error::PaneNotFound(pane));
         }
         self.fill = Some(pane);
+        self.current = pane;
         Ok(())
     }
 
@@ -515,7 +521,7 @@ impl Tab {
 
     /// Removes `target`'s leaf from both `layout` and `panes`, returning
     /// the removed `Pane` itself (not dropped — for `move_pane_to_tab`,
-    /// which relocates it into another tab) alongside the same
+    /// which relocates it into another tab), ending any fill, alongside the same
     /// [`PaneClosed`] cascade information [`Tab::close_pane`] reports,
     /// so `Tree::move_pane_to_tab` can run the identical
     /// `close_tab`/`close_session` cascade `Tree::close_pane` does.
@@ -534,6 +540,7 @@ impl Tab {
             .position(|pane| pane.id() == target)
             .expect("callers confirm target is present before calling this");
         let removed = self.panes.remove(position);
+        self.fill = None;
 
         let Some(promoted_leaf) = promoted_leaf else {
             return (
@@ -549,9 +556,6 @@ impl Tab {
         if self.current == target {
             self.current = promoted_leaf;
         }
-        if self.fill == Some(target) {
-            self.fill = None;
-        }
         debug_assert!(self.panes_match_layout());
 
         (
@@ -566,7 +570,7 @@ impl Tab {
     /// The target tab's half of a move: inserts an already-existing
     /// `Pane` (relocated from another tab by `move_pane_to_tab`, not
     /// freshly minted) on `direction`'s side of this tab's current pane,
-    /// making it current. Infallible — the floor was already checked by
+    /// making it current and ending any fill. Infallible — the floor was already checked by
     /// `would_violate_floor_inserting` before `Tree::move_pane_to_tab`
     /// committed to removing anything from the source tab.
     pub(crate) fn insert_pane_for_move(&mut self, direction: Direction, moved: Pane) {
@@ -579,6 +583,7 @@ impl Tab {
         self.panes.push(moved);
         self.reorder_panes_to_match_layout();
         self.current = moved_id;
+        self.fill = None;
         debug_assert!(self.panes_match_layout());
     }
 
@@ -1487,6 +1492,100 @@ mod tests {
                 .map(super::Pane::id)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Two panes side by side, the second current.
+    fn tab_with_two_panes() -> (Tab, PaneId, PaneId) {
+        let (mut tab, first) = tab_with_one_pane();
+        let second = PaneId::from_raw(2);
+        tab.split_pane(first, Direction::Right, second, PaneKind::Terminal)
+            .unwrap();
+        (tab, first, second)
+    }
+
+    #[test]
+    fn filling_a_pane_that_is_not_current_makes_it_current() {
+        let (mut tab, first, _) = tab_with_two_panes();
+
+        tab.fill_pane(first).unwrap();
+
+        assert_eq!(tab.current(), first);
+    }
+
+    #[test]
+    fn filling_then_unfilling_leaves_every_split_and_ratio_as_it_was() {
+        let (mut tab, first, second) = tab_with_two_panes();
+        let third = PaneId::from_raw(3);
+        tab.split_pane(second, Direction::Down, third, PaneKind::Terminal)
+            .unwrap();
+        tab.resize_pane(first, Direction::Right, Ratio::new(300).unwrap())
+            .unwrap();
+        tab.resize_pane(third, Direction::Up, Ratio::new(700).unwrap())
+            .unwrap();
+        let before = tab.layout().clone();
+
+        tab.fill_pane(third).unwrap();
+        assert_eq!(tab.layout(), &before);
+        tab.unfill();
+
+        assert_eq!(tab.layout(), &before);
+    }
+
+    #[test]
+    fn focusing_another_pane_ends_the_fill_and_focusing_the_filled_one_does_not() {
+        let (mut tab, first, second) = tab_with_two_panes();
+        tab.fill_pane(first).unwrap();
+
+        tab.focus(first).unwrap();
+        assert_eq!(tab.fill(), Some(first));
+
+        tab.focus(second).unwrap();
+        assert_eq!(tab.fill(), None);
+    }
+
+    #[test]
+    fn splitting_any_pane_ends_the_fill() {
+        let (mut tab, first, second) = tab_with_two_panes();
+        tab.fill_pane(first).unwrap();
+
+        tab.split_pane(
+            second,
+            Direction::Down,
+            PaneId::from_raw(3),
+            PaneKind::Terminal,
+        )
+        .unwrap();
+
+        assert_eq!(tab.fill(), None);
+    }
+
+    #[test]
+    fn a_split_of_the_filled_pane_is_judged_on_its_share_and_refused_changes_nothing() {
+        let (mut tab, first, _) = tab_with_two_panes();
+        // The whole tab would halve to two panes wide enough; a half of it would not.
+        tab.set_size(Size::new(60, 24));
+        tab.fill_pane(first).unwrap();
+        let before = tab.clone();
+
+        let refused = tab.split_pane(
+            first,
+            Direction::Right,
+            PaneId::from_raw(3),
+            PaneKind::Terminal,
+        );
+
+        assert_eq!(refused, Err(Error::SplitTooSmall { pane: first }));
+        assert_eq!(tab, before);
+    }
+
+    #[test]
+    fn closing_another_pane_in_the_tab_alone_keeps_the_fill() {
+        let (mut tab, first, second) = tab_with_two_panes();
+        tab.fill_pane(first).unwrap();
+
+        tab.close_pane(second).unwrap();
+
+        assert_eq!(tab.fill(), Some(first));
     }
 
     #[test]

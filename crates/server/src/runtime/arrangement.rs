@@ -59,6 +59,15 @@ impl Arrangement {
         Self(tree.sessions().iter().map(session).collect())
     }
 
+    /// The current pane and the filled one of `tab`, if it was there.
+    pub(super) fn current_and_fill(&self, tab: TabId) -> Option<(PaneId, Option<PaneId>)> {
+        self.0
+            .iter()
+            .flat_map(|session| &session.tabs)
+            .find(|held| held.id == tab)
+            .map(|held| (held.current, held.zoomed))
+    }
+
     /// Whether both hold the same sessions, in whatever order.
     fn has_the_sessions_of(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
@@ -83,20 +92,7 @@ pub(super) fn emit_changes(state: &State, before: &Arrangement) {
             .flat_map(|session| &session.tabs)
             .find(|tab| tab.id == id)
     };
-    for session in &now.0 {
-        for tab in &session.tabs {
-            if tab_before(tab.id)
-                .is_some_and(|was| was.layout != tab.layout || was.zoomed != tab.zoomed)
-            {
-                let event = TreeEvent::TabLayoutChanged {
-                    tab: tab.id,
-                    layout: tab.layout.clone(),
-                    zoomed: tab.zoomed,
-                };
-                broadcast(state, &event, session.id);
-            }
-        }
-    }
+    emit_layout_changes(state, before, &now);
     for session in &now.0 {
         let was = before.0.iter().find(|was| was.id == session.id);
         let has_moved = was.is_none_or(|was| was.current != session.current);
@@ -117,6 +113,31 @@ pub(super) fn emit_changes(state: &State, before: &Arrangement) {
                 continue;
             };
             broadcast(state, &event, session.id);
+        }
+    }
+}
+
+/// Says which tabs that were there `before` are laid out or filled differently.
+pub(super) fn emit_layout_changes(state: &State, before: &Arrangement, now: &Arrangement) {
+    let tab_before = |id| {
+        before
+            .0
+            .iter()
+            .flat_map(|session| &session.tabs)
+            .find(|tab| tab.id == id)
+    };
+    for session in &now.0 {
+        for tab in &session.tabs {
+            if tab_before(tab.id)
+                .is_some_and(|was| was.layout != tab.layout || was.zoomed != tab.zoomed)
+            {
+                let event = TreeEvent::TabLayoutChanged {
+                    tab: tab.id,
+                    layout: tab.layout.clone(),
+                    zoomed: tab.zoomed,
+                };
+                broadcast(state, &event, session.id);
+            }
         }
     }
 }

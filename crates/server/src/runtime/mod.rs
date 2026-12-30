@@ -416,6 +416,9 @@ impl Runtime {
                 if matches!(response, Response::Ok(_)) {
                     reapply_every_sized_tab(state);
                     if matches!(resolved.method.as_str(), "tab.focus" | "pane.focus") {
+                        // A focus can end a fill, which the focus event does not tell of.
+                        let now = Arrangement::of(&state.tree);
+                        arrangement::emit_layout_changes(state, &before, &now);
                         emit_focus_event(state, context, resolved);
                     } else {
                         arrangement::emit_changes(state, &before);

@@ -89,6 +89,39 @@ fn scrolled(was: Pixels, caret_at: Pixels, line_width: Pixels, visible: Pixels) 
     was.max(least).min(caret_at)
 }
 
+/// The runs of a name `len` bytes long: `run` over all of it, with what is being composed
+/// underlined. An empty name keeps one run of no length, because GPUI takes a line's height
+/// from the fonts of its runs, and the caret is as high as the line.
+fn runs(len: usize, marked: Option<Range<usize>>, run: TextRun) -> Vec<TextRun> {
+    let run = TextRun { len, ..run };
+    let Some(marked) = marked.filter(|marked| !marked.is_empty()) else {
+        return vec![run];
+    };
+    let underlined = UnderlineStyle {
+        color: Some(run.color),
+        thickness: UNDERLINE,
+        wavy: false,
+    };
+    [
+        TextRun {
+            len: marked.start,
+            ..run.clone()
+        },
+        TextRun {
+            len: marked.len(),
+            underline: Some(underlined),
+            ..run.clone()
+        },
+        TextRun {
+            len: len - marked.end,
+            ..run
+        },
+    ]
+    .into_iter()
+    .filter(|run| run.len > 0)
+    .collect()
+}
+
 /// The field itself, which is shaped and painted by hand: GPUI has no element for edited text.
 struct Line {
     id: ElementId,
@@ -152,30 +185,7 @@ impl Element for Line {
             underline: None,
             strikethrough: None,
         };
-        let underlined = UnderlineStyle {
-            color: Some(style.color),
-            thickness: UNDERLINE,
-            wavy: false,
-        };
-        let runs = match self.marked.clone() {
-            Some(marked) => vec![
-                TextRun {
-                    len: marked.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked.len(),
-                    underline: Some(underlined),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: self.text.len() - marked.end,
-                    ..run
-                },
-            ],
-            None => vec![run],
-        };
-        let runs: Vec<TextRun> = runs.into_iter().filter(|run| run.len > 0).collect();
+        let runs = runs(self.text.len(), self.marked.clone(), run);
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window
             .text_system()
@@ -289,5 +299,32 @@ mod tests {
     #[test]
     fn a_name_that_got_shorter_leaves_no_room_unused_after_it() {
         assert_eq!(scrolled(px(150.0), px(50.0), px(50.0), VISIBLE), px(0.0));
+    }
+
+    fn lengths(len: usize, marked: Option<Range<usize>>) -> Vec<(usize, bool)> {
+        let run = TextRun {
+            len: 0,
+            font: gpui::font("Helvetica"),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        runs(len, marked, run)
+            .iter()
+            .map(|run| (run.len, run.underline.is_some()))
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_name_keeps_a_run_for_the_caret_to_take_its_height_from() {
+        assert_eq!(lengths(0, None), [(0, false)]);
+        assert_eq!(lengths(0, Some(0..0)), [(0, false)]);
+    }
+
+    #[test]
+    fn only_what_is_being_composed_is_underlined() {
+        assert_eq!(lengths(11, Some(6..11)), [(6, false), (5, true)]);
+        assert_eq!(lengths(5, Some(0..5)), [(5, true)]);
     }
 }

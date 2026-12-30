@@ -822,7 +822,7 @@ fn pane_caption_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> 
 
 /// `project/States.dc.html`, "Renaming a tab or a session": a tab's name and a session's, all
 /// selected, each in a box the size the card draws; then a caret within a name, a composition,
-/// and a name too long for its field.
+/// a name cleared, and a name too long for its field.
 fn name_field_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
     let long = "integration tests of the whole server";
     let end = long.len();
@@ -839,6 +839,7 @@ fn name_field_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
             Some(6..11),
             px(170.0),
         ),
+        ("empty", "", 0, 0..0, None, px(170.0)),
         ("long, at its end", long, end, end..end, None, px(170.0)),
         ("long, at its start", long, 0, 0..0, None, px(170.0)),
     ];
@@ -865,7 +866,7 @@ fn name_field_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
             .child(field);
         labeled(label, around, muted)
     });
-    div().flex().gap(px(12.0)).children(states)
+    div().flex().flex_wrap().gap(px(12.0)).children(states)
 }
 
 /// The bar organism: a track of tabs, `project/Molecules.dc.html`'s own "Tab" story's own

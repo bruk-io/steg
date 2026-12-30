@@ -25,6 +25,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -135,11 +136,21 @@ fn refuses_to_start_one_when_autostart_is_false() {
     ));
 }
 
+/// The listener is made and left by a process of its own. One made here and dropped can
+/// outlive the drop: the tests beside this one spawn processes, and a child holds a copy of
+/// every descriptor until its exec, so for that moment the socket still accepts.
 #[test]
 fn a_socket_its_server_left_behind_is_no_server() {
     let dir = SocketDir::new();
     let socket_path = dir.socket();
-    drop(UnixListener::bind(&socket_path).unwrap());
+    let left = Command::new(fixture_binary())
+        .env("STEG_SERVER", &socket_path)
+        .env("STEG_FAKE_SERVER_LEAVES", "1")
+        .status()
+        .unwrap();
+    assert!(left.success(), "{left}");
+    // A path with nothing at it is no server too, and is not what this is about.
+    assert!(socket_path.exists());
     let options = ConnectOptions {
         binary: binary_path_that_does_not_exist(),
         socket_path: Some(socket_path),

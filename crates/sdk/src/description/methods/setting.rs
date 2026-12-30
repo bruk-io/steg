@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, flag, method, target_of_kind};
+use super::shared::{FIRST, field, flag, method, target_of_kind};
 
 /// `setting.list`/`setting.show`'s own row: a name, its current value
 /// (the override if one is set, else the default) and its default. Every
@@ -32,7 +32,7 @@ pub(super) fn setting_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("setting", "show"),
@@ -48,7 +48,7 @@ pub(super) fn setting_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("setting", "set"),
@@ -65,7 +65,7 @@ pub(super) fn setting_methods() -> Vec<Method> {
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("setting", "unset"),
@@ -79,7 +79,7 @@ pub(super) fn setting_methods() -> Vec<Method> {
             returns: Returns::Nothing,
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

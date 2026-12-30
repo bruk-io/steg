@@ -967,7 +967,7 @@ mod tests {
                     let (_, bytes) = Connection::accept_or_refuse(
                         &payload,
                         "steg-test",
-                        "0.1.0",
+                        "1.0",
                         steg_sdk::ClientId::from_raw(1),
                         None,
                     );

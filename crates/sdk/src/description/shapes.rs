@@ -225,6 +225,10 @@ pub enum ValueKind {
     Path,
     /// A program and its arguments.
     Argv,
+    /// A value with a shape of its own, carried as JSON: usually an object or
+    /// an array, and for a status a bare word too. A field's summary says
+    /// what it holds; no parameter takes one.
+    Structured,
 }
 
 /// What a method prints on success. doc-2 section 6 fixes the form of each
@@ -238,6 +242,10 @@ pub enum Returns {
     Identifier {
         /// What the identifier is of: `"session"`, `"tab"`, `"pane"`.
         of: String,
+        /// The reply's field that holds it. A server from before this was
+        /// described always used `id`.
+        #[serde(default = "identifier_field")]
+        field: String,
     },
     /// One record.
     Record {
@@ -273,6 +281,11 @@ pub enum Returns {
         /// carry that job instead.
         summary: String,
     },
+}
+
+/// The field every identifier reply used before the description named it.
+fn identifier_field() -> String {
+    "id".into()
 }
 
 /// What, if anything, follows a method's own reply on the same connection,
@@ -440,7 +453,10 @@ mod tests {
                     off_summary: None,
                 },
             ],
-            returns: Returns::Identifier { of: "pane".into() },
+            returns: Returns::Identifier {
+                of: "pane".into(),
+                field: "id".into(),
+            },
             follows: Follows::Nothing,
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             since: Version { major: 1, minor: 0 },
@@ -452,6 +468,19 @@ mod tests {
         let method = example_method();
         let json = serde_json::to_string(&method).unwrap();
         assert_eq!(serde_json::from_str::<Method>(&json).unwrap(), method);
+    }
+
+    #[test]
+    fn an_identifier_with_no_named_field_is_in_id() {
+        let returns: Returns =
+            serde_json::from_str(r#"{"returns":"identifier","of":"pane"}"#).unwrap();
+        assert_eq!(
+            returns,
+            Returns::Identifier {
+                of: "pane".into(),
+                field: "id".into()
+            }
+        );
     }
 
     #[test]

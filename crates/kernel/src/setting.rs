@@ -92,7 +92,7 @@ fn find(name: &str) -> Result<Setting, Error> {
 
 /// Whether `value`'s wire text is one `kind` accepts.
 ///
-/// `Target`, `Path` and `Argv` are never a setting's own declared kind
+/// `Target`, `Path`, `Argv` and `Structured` are never a setting's own declared kind
 /// (`steg_sdk::setting`'s module doc, and `no_setting_declares_a_target_path_or_argv_value`
 /// in that crate) — reaching one of those arms means a registry entry
 /// itself is wrong, not that a client gave a bad value, so this panics
@@ -104,8 +104,8 @@ fn accepts(kind: &ValueKind, value: &str) -> bool {
         ValueKind::Choice(words) => words.iter().any(|word| word == value),
         ValueKind::Integer => value.parse::<i64>().is_ok(),
         ValueKind::Boolean => value == "true" || value == "false",
-        ValueKind::Target | ValueKind::Path | ValueKind::Argv => {
-            unreachable!("a setting's declared kind is never target, path or argv")
+        ValueKind::Target | ValueKind::Path | ValueKind::Argv | ValueKind::Structured => {
+            unreachable!("a setting's declared kind is never target, path, argv or structured")
         }
     }
 }

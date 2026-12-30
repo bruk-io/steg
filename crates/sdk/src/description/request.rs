@@ -75,6 +75,7 @@ fn matches_kind(value: &Value, kind: &ValueKind) -> bool {
         ValueKind::Argv => value
             .as_array()
             .is_some_and(|items| items.iter().all(Value::is_string)),
+        ValueKind::Structured => value.is_object() || value.is_array(),
     }
 }
 
@@ -88,6 +89,7 @@ fn kind_description(kind: &ValueKind) -> String {
         ValueKind::Target => "a target".into(),
         ValueKind::Path => "a path".into(),
         ValueKind::Argv => "a program and its arguments".into(),
+        ValueKind::Structured => "an object or an array".into(),
     }
 }
 
@@ -201,7 +203,10 @@ mod tests {
                     param("to", ValueKind::Target, false),
                     param("args", ValueKind::Argv, false),
                 ],
-                returns: Returns::Identifier { of: "pane".into() },
+                returns: Returns::Identifier {
+                    of: "pane".into(),
+                    field: "id".into(),
+                },
                 follows: Follows::Nothing,
                 errors: vec![ErrorCode::BadRequest],
                 since: Version { major: 1, minor: 0 },

@@ -647,3 +647,101 @@ fn a_sessions_colour_is_set_with_the_words_of_the_five() {
     assert_eq!(colour.value, ValueKind::Choice(words.to_vec()));
     assert!(!colour.required);
 }
+
+/// What version 1.0 of the API held. These lists are history: an addition to
+/// the API is never added to them, and no other test reads them.
+const FIRST_METHODS: &[&str] = &[
+    "session.list",
+    "session.show",
+    "session.new",
+    "session.close",
+    "session.move",
+    "session.set",
+    "session.unset",
+    "session.focus",
+    "tab.list",
+    "tab.show",
+    "tab.new",
+    "tab.close",
+    "tab.move",
+    "tab.set",
+    "tab.unset",
+    "tab.focus",
+    "tab.declare-size",
+    "pane.list",
+    "pane.show",
+    "pane.split",
+    "pane.close",
+    "pane.start",
+    "pane.move",
+    "pane.set",
+    "pane.unset",
+    "pane.focus",
+    "pane.resize",
+    "pane.declare-size",
+    "pane.swap",
+    "pane.send",
+    "pane.capture",
+    "pane.page",
+    "pane.find",
+    "pane.wait",
+    "pane.attach",
+    "pane.detach",
+    "server.show",
+    "server.start",
+    "server.stop",
+    "event.watch",
+    "client.list",
+    "client.show",
+    "api.list",
+    "api.show",
+    "api.call",
+    "setting.list",
+    "setting.show",
+    "setting.set",
+    "setting.unset",
+];
+
+const FIRST_EVENTS: &[&str] = &[
+    "session.created",
+    "session.closed",
+    "session.changed",
+    "tab.created",
+    "tab.closed",
+    "tab.focused",
+    "tab.layout_changed",
+    "pane.created",
+    "pane.closed",
+    "pane.changed",
+    "pane.focused",
+    "pane.cwd_changed",
+    "pane.title_changed",
+    "pane.bell",
+    "pane.exited",
+    "pane.status_changed",
+    "setting.changed",
+];
+
+/// `since` says when a thing was added, so one added after the first version
+/// cannot claim to have been in it, nor any a version not yet spoken.
+#[test]
+fn since_is_the_first_version_for_what_was_in_it_and_later_for_the_rest() {
+    let api = description();
+    let first = crate::description::Version { major: 1, minor: 0 };
+    let methods = api
+        .methods
+        .iter()
+        .map(|m| (m.name.dotted(), m.since, FIRST_METHODS));
+    let events = api
+        .events
+        .iter()
+        .map(|e| (e.name.clone(), e.since, FIRST_EVENTS));
+    for (name, since, firsts) in methods.chain(events) {
+        let was_first = firsts.contains(&name.as_str());
+        assert_eq!(since == first, was_first, "{name}");
+        assert!(
+            (since.major, since.minor) <= (api.api_version.major, api.api_version.minor),
+            "{name}"
+        );
+    }
+}

@@ -66,6 +66,7 @@ fn scalar_value(matches: &ArgMatches, name: &str, kind: &ValueKind) -> Option<Va
         | ValueKind::Target
         | ValueKind::Path
         | ValueKind::Argv
+        | ValueKind::Structured
         | ValueKind::Choice(_) => matches.get_one::<String>(name).cloned().map(Value::String),
     }
 }

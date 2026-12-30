@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, method, method_target, target_of_kind};
+use super::shared::{FIRST, field, method, method_target, target_of_kind};
 
 /// What `api.list` prints as text: a method's dotted name and its summary.
 /// `--json` carries the whole `Method` (params, errors, `since`...) with
@@ -22,7 +22,7 @@ fn api_method_in_full_fields() -> Vec<Field> {
     let mut fields = api_method_fields();
     fields.extend([
         field("details", ValueKind::Text, "The prose a person reads"),
-        field("params", ValueKind::Text, "Its parameters, in order"),
+        field("params", ValueKind::Structured, "Its parameters, in order"),
     ]);
     fields
 }
@@ -39,7 +39,7 @@ pub(super) fn api_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("api", "show"),
@@ -59,7 +59,7 @@ pub(super) fn api_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
         Method {
             name: method("api", "call"),
@@ -77,7 +77,7 @@ pub(super) fn api_methods() -> Vec<Method> {
             returns: Returns::Text,
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIRST,
         },
     ]
 }

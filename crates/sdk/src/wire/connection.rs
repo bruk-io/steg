@@ -542,6 +542,7 @@ impl Connection {
     #[must_use]
     pub fn refuse_malformed(reason: String) -> Vec<u8> {
         let refusal = Refusal::Malformed {
+            client: None,
             reason,
             server: PROTOCOL_VERSION,
         };

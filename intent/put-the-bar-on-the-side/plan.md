@@ -3,7 +3,7 @@ kind: plan
 ---
 # Plan: A person can have sessions and tabs down the side of the window
 
-Building waits for Bruk (C3). The spec also says no plan or tasks are cut until he says so: this plan was written in the pass that documents every accepted spec, and merging it is not permission to build. Close it if the plan itself is not wanted yet.
+Decided by Bruk, 2026-12-29: go ahead, with the side bar in its place in the build order (C3). Every session row, open or closed, has the x, ending always asks, and there is no setting (C1).
 
 No decision record changes. To land first:
 
@@ -95,7 +95,7 @@ Connecting or disconnected: with `side` remembered, the bar with the lights' str
 ### Step 5: Everything the top bar does, and ending a session from its row
 - delivers: R10, R11, R12, R15
 
-**The x.** A row's slot shows it under the pointer or with keyboard focus. `tabs::Click::EndSession(SessionId)` reaches `ask_to_end_session`, which takes the session as an argument; "Session: End" passes the open one. `closing.rs` and `send_close` already take any session id, and `Target::is_closed_by` already drops the question when the session ends by itself. The question keeps its rules: always asked, "Keep the session" selected, a held key ignored (C1).
+**The x.** A row's slot shows it under the pointer or with keyboard focus. `tabs::Click::EndSession(SessionId)` reaches `ask_to_end_session`, which takes the session as an argument; "Session: End" passes the open one. `closing.rs` and `send_close` already take any session id, and `Target::is_closed_by` already drops the question when the session ends by itself. The question keeps its rules: always asked, "Keep the session" selected, a held key ignored. Every row, open or closed, has the x, and no setting turns the question off (C1).
 
 **Scrolling.** `side_bar.rs` gets a vertical `Column` like `tabs::Row`, decided with no window: rows never shrink, the buttons and header stay, the current tab is brought whole into view by the shortest way, held back while the pointer is over the bar. A click made before the tabs of a newly opened session arrive must not land elsewhere.
 
@@ -132,7 +132,7 @@ Waits for the name field (see the top). Put it in the tab's side form and the op
 - R18 resizes the window from the app, which steg has not done. macOS may leave a grown window partly off screen; check by hand near the right edge. With several windows, `smallest_window::our_window` finds the first; `open-more-than-one-window` owns that.
 - **For Bruk:** on the first connect of a run the position is not yet known, so only the lights are drawn until the server answers, where R14 asks for the strip or the side bar with them. The lights are in the same place in both. If that is not acceptable, R14 is amended, or the app is given somewhere to keep the position, which the spec does not provide.
 - `window.rs` and `palette.rs` are also changed by the font, theme and rename plans; rebase, one kind of palette step for each setting.
-- C1: the x can end programs in a session out of view. Built to R11; whether closed rows keep it is Bruk's.
+- C1: the x can end programs in a session out of view. Decided: closed rows keep it, and it always asks (R11).
 - C2: the default is `top`, not the design's `side`.
 - C4: tabs lose 36px and the smallest window widens. C5: the card's 4px and 10px, no swatch or "local", and Return opens a step.
 

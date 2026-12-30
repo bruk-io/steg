@@ -36,7 +36,8 @@ use steg_ui::foundations::{
     TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL, WASH_LAYOUT_DESCRIPTION,
 };
 use steg_ui::molecules::{
-    empty_result, palette_input, palette_row, pane_caption, session_chip, split_handle, tab,
+    empty_result, name_field, palette_input, palette_row, pane_caption, session_chip, split_handle,
+    tab,
 };
 use steg_ui::organisms::{bar, palette};
 
@@ -819,6 +820,54 @@ fn pane_caption_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> 
         }))
 }
 
+/// `project/States.dc.html`, "Renaming a tab or a session": a tab's name and a session's, all
+/// selected, each in a box the size the card draws; then a caret within a name, a composition,
+/// and a name too long for its field.
+fn name_field_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<> {
+    let long = "integration tests of the whole server";
+    let end = long.len();
+    // What is drawn under each, then the text, caret, selection, marked range and width.
+    let states = [
+        ("a tab", "integration", 11, 0..11, None, px(170.0)),
+        ("a session", "steg", 4, 0..4, None, px(154.0)),
+        ("a caret", "integration", 5, 5..5, None, px(170.0)),
+        (
+            "composing",
+            "tests nihon",
+            11,
+            11..11,
+            Some(6..11),
+            px(170.0),
+        ),
+        ("long, at its end", long, end, end..end, None, px(170.0)),
+        ("long, at its start", long, 0, 0..0, None, px(170.0)),
+    ];
+    let states = states.map(|(label, text, caret, selection, marked, width)| {
+        let field = name_field::render(
+            format!("gallery-name-field-{label}"),
+            text,
+            caret,
+            selection,
+            marked,
+            width,
+            theme,
+            |_, _, _| {},
+        );
+        // The card's boxes: `height: 30px; width: 180px; border-radius: 8px`.
+        let around = div()
+            .w(px(180.0))
+            .h(NAV_TOP.tab_height)
+            .flex()
+            .items_center()
+            .rounded(RADIUS_INNER)
+            .bg(theme.surface_raised())
+            .pl(SPACE[5] - name_field::PADDING)
+            .child(field);
+        labeled(label, around, muted)
+    });
+    div().flex().gap(px(12.0)).children(states)
+}
+
 /// The bar organism: a track of tabs, `project/Molecules.dc.html`'s own "Tab" story's own
 /// "Try it" demo - the first real export `organisms/mod.rs` gains (this task's own plan
 /// step 10 text).
@@ -1307,6 +1356,12 @@ impl Render for Gallery {
                 } else {
                     "light"
                 },
+            ))
+            // First, as the window is too short for all there is and does not scroll.
+            .child(section(
+                "Name field",
+                muted,
+                name_field_gallery(theme, muted),
             ))
             .child(section("Colours", muted, colours))
             .child(section("Ramps", muted, ramps))

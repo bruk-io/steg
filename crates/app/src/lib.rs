@@ -33,6 +33,7 @@ mod mouse;
 mod option_key;
 mod palette;
 mod pointer;
+mod rename;
 mod scrollback;
 mod scrolls;
 mod selection;

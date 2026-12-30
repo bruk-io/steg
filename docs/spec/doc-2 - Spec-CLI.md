@@ -231,7 +231,10 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--status` | `pane unset` | Clears a finished or failed status: the person has dealt with the pane (doc-11 R83). A running status stays, and a pane with none is not an error |
 | `--cwd <path>` | `session new`, `tab new`, `pane split` | The new program's working directory |
 | `--text <text>` | `pane send` | Text to send, in place of standard input |
-| `--key <name>` | `pane send` | A key to send, by name. May be given more than once |
+| `--key <name>` | `pane send` | A key to send, by name (section 9 lists them, `ctrl+a` to `ctrl+z` and `shift+tab` among them). May be given more than once |
+| `--paste` | `pane send` | Send the text as a paste (section 9) |
+| `--submit` | `pane send` | Send the text as a paste, then Return (section 9) |
+| `--no-paste` | `pane send` | With `--submit`, send the text exactly as given, then Return (section 9) |
 | `--scrollback` | `pane capture` | Include scrollback, not just the screen |
 | `--for` | `wait`, `event watch` | For `event watch`, which events to keep: the names come from the API description's event records (R38). For `pane wait`, what to wait for: in M1 the only condition is `exit`, the pane's program ending; it is a condition of its own and not an event name. Either way the CLI checks the word before any request, and an unknown one is status 2 |
 | `--timeout <seconds>` | `wait`, `watch` | Give up after this long, with status 1. For `pane wait`, `0` and negative values are in section 6 |
@@ -314,7 +317,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `pane focus` | pane | Or `--direction` from the target, with `--wrap` |
 | `pane resize` | pane | `--direction`, `--by <cells>` |
 | `pane swap` | pane | `--with <target>` |
-| `pane send` | pane | stdin, or `--text`, `--key` |
+| `pane send` | pane | stdin or `--text`, with `--paste`, `--submit` and `--no-paste`; or `--key`, one or more. Section 9 |
 | `pane capture` | pane | `--scrollback` |
 | `pane page` | pane | `--epoch`, `--offset`, `--rows`, all required: the row to start from, by its own identity, and how many |
 | `pane find` | pane | `--text`, required. To go on from an earlier answer, `--epoch`, `--offset` and `--column` together. Case is ignored |
@@ -350,7 +353,16 @@ Decided by Bruk on 2026-11-13:
 - **A program to run is given after `--`.** `steg pane split -- htop -d 5`, and the same on `session new` and `tab new`. It is the one exception to a single positional, and follows `env`, `ssh` and `sudo`.
 - **`close` refuses while programs are still running, and `server stop` refuses while any session exists,** with status 1 and a message naming `--force`. With `--force` they go ahead. `server stop` asks about sessions, not programs, because a pane whose program has ended still holds output a person may want (section 6).
 - **Refined on 2026-12-20 by the orchestrator standing in for Bruk (`intent/closing-an-idle-pane`):** for a shell pane, "a program is still running" means a foreground job, not the shell itself - see doc-15's new requirement, R127.
-- **`pane send` refuses a pane with no running program,** with status 1: the API's `ProgramNotRunning`, the mirror of the refusal above. `--key` takes one of a fixed list of names (enter, tab, backspace, escape, the arrows, home, end, pageup, pagedown, insert, delete, f1 to f12) and an unknown name is bad usage, status 2; so is `--text` together with `--key`. In M1 a call sends one key: `--key` given more than once waits on list-valued flags in the API description.
+- **`pane send` refuses a pane with no running program,** with status 1: the API's `ProgramNotRunning`, the mirror of the refusal above. It sends either text or keys. The rest of this entry was rewritten by the intent `send-a-prompt-or-interrupt-to-a-pane`, whose spec says which of its choices Bruk has yet to confirm.
+  - **Keys.** One call sends one or more keys: `--key` may be given more than once, the keys arrive in the order given, and no other sender's input arrives between them. A name is one of a fixed list: enter, tab, backspace, escape, the arrows, home, end, pageup, pagedown, insert, delete, f1 to f12, `ctrl+a` to `ctrl+z`, and `shift+tab`. Names are lower case, joined by `+`. Each `ctrl+` name sends the one control byte a person's Ctrl and that letter sends (`ctrl+a` is 0x01, `ctrl+c` is 0x03, `ctrl+z` is 0x1a), so `ctrl+i`, `ctrl+j` and `ctrl+m` send what tab, line feed and Return send; `ctrl+c` interrupts a program waiting at a terminal in its ordinary mode, as Ctrl-C in the window does. `shift+tab` sends ESC `[` `Z`, as Shift-Tab does in the window. An unknown name, Alt and every other modified key among them, is bad usage, status 2: the message gives the accepted names, and nothing at all is sent, even when the call's other names are good.
+  - **Text** is `--text`, or standard input (section 6). With neither `--paste` nor `--submit` it is sent exactly as given.
+  - **`--paste`** sends the text between the paste markers, ESC `[200~` before and ESC `[201~` after, when the program has asked for bracketed paste, which the server reads at the moment the text is sent. Empty text sends no markers. Every ESC `[201~` in the text is removed first, repeating until none is left, so the text cannot end its own paste early. CR LF and LF each become one CR, and a line ending at the end is kept: all as the app's paste does. A program that has not asked for bracketed paste is sent no markers.
+  - **`--submit`** treats the text as `--paste` does, then sends one CR, after the end marker. With empty text, only the CR is sent. No other sender's input arrives between the text and the Return. `--submit --no-paste` sends the text exactly as given, then the CR.
+  - **Several lines are refused** when `--paste`, or `--submit` without `--no-paste`, is given text holding a CR or LF (a final one included) and the program has not asked for bracketed paste. Nothing is sent, neither the text nor the Return; the status is 1, and the message says that the program has not asked for bracketed paste and that each line could run by itself. `--text` and standard input without `--paste` or `--submit`, and `--submit --no-paste`, still send such text as given.
+  - **Bad usage.** `--key` together with `--text`, `--paste` or `--submit` is status 2.
+  - **Input not taken fails** instead of answering ok, with status 1 and a message that says which happened: too much input sent to the program is still unread (64 MiB), so the input is dropped whole; or the program ended before the input was written (`ProgramNotRunning`).
+  - **Not knowing is said.** If the server gives up waiting for a pane that does not answer, the command fails and the message says that the input may still arrive, so that a caller does not send it again blindly.
+  - **Ok means the input is queued, not read.** Input waits behind input the program has not yet read, Ctrl-C included. The help for `pane send` says so.
 - **A target's parts are separated by `/`,** as in `work/2/logs`. Superseded by decision-12: `work:2.logs` (section 4).
 
 Decided by Bruk on 2026-11-15. The rule: steg keeps its own grammar and words, and wherever this document had not decided, steg does what Rex does. decision-4 has each question in full.

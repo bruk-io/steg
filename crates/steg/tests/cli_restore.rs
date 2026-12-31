@@ -880,7 +880,15 @@ fn a_command_pane_comes_back_as_a_shell_and_is_not_run_again() {
 
     assert_eq!(pane["program"], "shell", "{pane}");
     assert_eq!(pane["restored"], true);
-    std::thread::sleep(Duration::from_millis(500));
+    // By the time the new shell has run a line, a command started with it would
+    // have run too.
+    let done = dir.path("done");
+    let line = format!(" echo done > {}\n", done.display());
+    ok(
+        &socket,
+        &["pane", "send", "one:1.1", "--text", &line, "--force"],
+    );
+    until("the shell never ran the line", || done.exists());
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "ran\n");
     assert!(files_holding(&state_home(&socket), "sleep 600").is_empty());
 }

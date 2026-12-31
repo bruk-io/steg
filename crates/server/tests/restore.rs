@@ -367,8 +367,9 @@ fn a_pane_whose_shell_cannot_be_started_stays_and_says_why() {
         let shown = server.call("pane.show", json!({ "target": other }));
         assert_eq!(shown["program_status"], "running", "{shown}");
     }
-    // Past the hold that a shell's ordinary exit gets.
-    std::thread::sleep(Duration::from_secs(6));
+    // A shell pane whose program ends is closed at once, so one still here after
+    // its end is one the layout keeps for good.
+    server.call("pane.show", pane.clone());
     server.end();
     let saved = fs::read_to_string(&layout).unwrap();
     assert!(saved.contains(folder.to_str().unwrap()), "{saved}");

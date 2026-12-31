@@ -562,6 +562,33 @@ fn documented_bytes(name: &str) -> &'static [u8] {
         "f10" => b"\x1b[21~",
         "f11" => b"\x1b[23~",
         "f12" => b"\x1b[24~",
+        "ctrl+a" => b"\x01",
+        "ctrl+b" => b"\x02",
+        "ctrl+c" => b"\x03",
+        "ctrl+d" => b"\x04",
+        "ctrl+e" => b"\x05",
+        "ctrl+f" => b"\x06",
+        "ctrl+g" => b"\x07",
+        "ctrl+h" => b"\x08",
+        "ctrl+i" => b"\x09",
+        "ctrl+j" => b"\x0a",
+        "ctrl+k" => b"\x0b",
+        "ctrl+l" => b"\x0c",
+        "ctrl+m" => b"\x0d",
+        "ctrl+n" => b"\x0e",
+        "ctrl+o" => b"\x0f",
+        "ctrl+p" => b"\x10",
+        "ctrl+q" => b"\x11",
+        "ctrl+r" => b"\x12",
+        "ctrl+s" => b"\x13",
+        "ctrl+t" => b"\x14",
+        "ctrl+u" => b"\x15",
+        "ctrl+v" => b"\x16",
+        "ctrl+w" => b"\x17",
+        "ctrl+x" => b"\x18",
+        "ctrl+y" => b"\x19",
+        "ctrl+z" => b"\x1a",
+        "shift+tab" => b"\x1b[Z",
         other => panic!(
             "{other} is in steg_sdk::key_names() but this test has no documented bytes for it \
              - add a case above"
@@ -659,7 +686,9 @@ fn pane_send_delivers_each_named_key_with_its_documented_bytes() {
     // text. `-icrnl` so a real carriage return (`enter`'s own `\r`) is
     // not translated to `\n` before this program ever sees it (also
     // found directly while building this test - without it, `enter`
-    // reads back as `0a`, not `0d`).
+    // reads back as `0a`, not `0d`). `-isig -ixon -iexten` so the control
+    // bytes reach the program: otherwise the terminal takes `ctrl+c`,
+    // `ctrl+z`, `ctrl+s`, `ctrl+v` and others for itself.
     //
     // One `dd`+`od` pair per byte, not one long-running `od`: `od`
     // itself turned out to buffer its *input* internally and never
@@ -677,7 +706,7 @@ fn pane_send_delivers_each_named_key_with_its_documented_bytes() {
         vec![
             "sh",
             "-c",
-            "stty -icanon -echo -icrnl min 1 time 0; printf 'READY\\n'; \
+            "stty -icanon -echo -icrnl -isig -ixon -iexten min 1 time 0; printf 'READY\\n'; \
              while :; do dd bs=1 count=1 2>/dev/null | od -An -tx1; done",
         ],
     );
@@ -686,8 +715,8 @@ fn pane_send_delivers_each_named_key_with_its_documented_bytes() {
     let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
     let mut held = attached.snapshot;
 
-    // A tall terminal, declared once: 26 named keys each print a
-    // hex-digit line plus a blank line, and the default 24-row screen
+    // A tall terminal, declared once: every byte of every named key prints
+    // a hex-digit line plus a blank line, and the default 24-row screen
     // (DEFAULT_PANE_SIZE) would start scrolling well before the last
     // one - found directly while building this test, where the keys
     // after the screen's own height stopped being found at all, since
@@ -995,6 +1024,90 @@ fn pane_send_with_an_unknown_key_name_is_bad_request() {
         panic!("expected pane.send to refuse an unknown key name, got {response:?}")
     };
     assert_eq!(error.code, ErrorCode::BadRequest);
+
+    stop_server(&stop, handle);
+}
+
+/// Alt and the `-` spelling are unknown names: the refusal lists the accepted
+/// ones and nothing reaches the program.
+#[test]
+fn pane_send_refuses_alt_and_hyphenated_key_names_and_sends_nothing() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let pane = new_pane_running(&mut stream, &mut connection, echo_lines_program());
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot;
+    let before = screen_text(&held);
+
+    for name in ["alt+x", "ctrl-c"] {
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(pane));
+        params.insert("key".to_string(), json!(name));
+        let response =
+            call_unvalidated_and_read_reply(&mut stream, &mut connection, "pane.send", params);
+        let Response::Error(error) = response else {
+            panic!("expected pane.send to refuse {name:?}, got {response:?}")
+        };
+        assert_eq!(error.code, ErrorCode::BadRequest, "{name:?}");
+        for accepted in ["enter", "ctrl+c", "shift+tab"] {
+            assert!(error.message.contains(accepted), "{}", error.message);
+        }
+    }
+    drain_updates_for(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        Duration::from_millis(500),
+    );
+    assert_eq!(screen_text(&held), before);
+
+    stop_server(&stop, handle);
+}
+
+/// `ctrl+c` interrupts a program waiting at a terminal in its ordinary mode.
+#[test]
+fn pane_send_ctrl_c_interrupts_the_program() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let pane = new_pane_running(
+        &mut stream,
+        &mut connection,
+        vec![
+            "sh",
+            "-c",
+            "trap 'printf \"CAUGHT\\n\"' INT; printf 'READY\\n'; while :; do sleep 100; done",
+        ],
+    );
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot;
+    wait_for_exact_line(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "READY",
+        Duration::from_secs(15),
+    );
+
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(pane));
+    params.insert("key".to_string(), json!("ctrl+c"));
+    let response = call_and_read_reply(&mut stream, &mut connection, "pane.send", params);
+    assert!(
+        matches!(response, Response::Ok(Value::Null)),
+        "pane.send --key ctrl+c: {response:?}"
+    );
+    wait_for_marker(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "CAUGHT",
+        Duration::from_secs(15),
+    );
 
     stop_server(&stop, handle);
 }

@@ -448,13 +448,13 @@ pub fn run(
     // Named by the socket, so that servers on different sockets never share a
     // file. Read before the accept loop, so before anything can be saved over
     // it.
-    if let Some(folder) = &config.state_dir {
+    let saved = config.state_dir.as_ref().and_then(|folder| {
         runtime.load_layout(LayoutFile::new(
             folder,
             socket_path,
             &socket_path_given(None),
-        ));
-    }
+        ))
+    });
 
     // Before the accept loop, so before any identifier is minted: they start
     // above everything an earlier server on this socket used, and the mark
@@ -468,6 +468,12 @@ pub fn run(
             .unwrap_or_default();
         let (first, mark) = id_mark::reserve(config.state_dir.as_deref(), &name, since_epoch);
         runtime.start_ids_at(first, mark);
+    }
+
+    // Before the idle checker counts sessions and before any client is
+    // accepted, so the first request is answered with the sessions there.
+    if let Some(saved) = &saved {
+        runtime.restore_layout(saved);
     }
 
     // Built before the loop, same reasoning as `runtime` above - only

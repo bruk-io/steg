@@ -49,6 +49,9 @@ fn show(tree: &Tree, now: Moment) -> Outcome {
         save_error: String::new(),
         not_restored: String::new(),
         not_restored_file: String::new(),
+        restores: false,
+        restored_sessions: 0,
+        restored_panes: 0,
     })
 }
 

@@ -507,6 +507,9 @@ impl Runtime {
                     if let Some(failure) = state.saver.as_ref().and_then(Saver::failure) {
                         record.save_error = failure;
                     }
+                    // A server that saves, and is not failing to, is one a restart brings the
+                    // layout back from.
+                    record.restores = state.saver.is_some() && record.save_error.is_empty();
                 }
                 Response::Ok(outcome.into_value())
             }

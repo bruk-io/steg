@@ -7,6 +7,7 @@ kind: plan
 
 - crates/sdk/src/paths.rs
 - crates/sdk/src/record.rs
+- crates/sdk/src/ending.rs
 - crates/sdk/src/description/shapes.rs
 - crates/sdk/src/description/methods/errors.rs
 - crates/sdk/src/description/methods/pane.rs
@@ -46,6 +47,7 @@ kind: plan
 - crates/server/tests/restore.rs (new)
 - crates/server/tests/pane_send.rs
 - crates/steg/src/main.rs
+- crates/steg/src/cli/connect.rs
 - crates/steg/tests/support/mod.rs
 - crates/steg/tests/cli_restore.rs (new)
 - crates/steg/tests/cli_output_formats.rs

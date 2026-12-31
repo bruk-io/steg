@@ -167,6 +167,9 @@ pub struct Pane {
     process_folder: Option<String>,
     /// Whether it was restored from a saved layout and nothing has been typed or sent into it since.
     restored: bool,
+    /// Whether it stays, ended, although it runs a shell: the one that was to be started for
+    /// it never was (`restore-layout-after-restart` R10). Over once it is run again.
+    held_open: bool,
 }
 
 impl Pane {
@@ -184,6 +187,7 @@ impl Pane {
             cwd: None,
             process_folder: None,
             restored: false,
+            held_open: false,
         }
     }
 
@@ -414,7 +418,12 @@ impl Pane {
     /// program yet, since there is nothing to close for.
     #[must_use]
     pub const fn closes_on_exit(&self) -> bool {
-        matches!(self.program, Some(Program::Shell { .. }))
+        !self.held_open && matches!(self.program, Some(Program::Shell { .. }))
+    }
+
+    /// Has this pane stay, ended, when its program ends.
+    pub(crate) fn hold_open(&mut self) {
+        self.held_open = true;
     }
 
     /// Records what this pane runs, for the first time (doc-9 R13). Sets
@@ -567,7 +576,9 @@ impl Pane {
             .program
             .as_ref()
             .map(|program| program.cwd().to_owned());
-        self.status = Some(StatusRecord {
+        // A shell that could not be started is a shell like any other from now on.
+        self.held_open = false;
+        self.status = (!self.closes_on_exit()).then_some(StatusRecord {
             kind: StatusKind::Running,
             tick,
         });

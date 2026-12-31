@@ -254,7 +254,13 @@ impl super::Runtime {
             .restart_program(id)
             .expect("checked above under this same lock: a command, and it has ended");
 
-        emit_pane_status_changed(state, id, Some(Status::Running));
+        let Some(pane) = pane_in(&state.tree, id) else {
+            return Ok(());
+        };
+        // A shell's pane shows no status of its own, also one run again because it could not be
+        // started before.
+        let status = (!pane.closes_on_exit()).then_some(Status::Running);
+        emit_pane_status_changed(state, id, status);
         let Some(pane) = pane_in(&state.tree, id) else {
             return Ok(());
         };
@@ -333,7 +339,7 @@ impl super::Runtime {
     /// that reads *this server process's own* `PATH`, itself inherited
     /// from whatever client happened to start it), always
     /// `self.login.base_env`'s own captured `PATH`.
-    fn launch_spec(
+    pub(super) fn launch_spec(
         &self,
         program: &Program,
         size: (u16, u16),

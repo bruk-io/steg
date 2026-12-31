@@ -51,6 +51,25 @@ impl Session {
         }
     }
 
+    /// A session as a saved layout had it. `current_tab` is one of `tabs`.
+    pub(crate) fn restored(
+        id: steg_sdk::SessionId,
+        key: u64,
+        label: Option<String>,
+        colour: Colour,
+        tabs: Vec<Tab>,
+        current_tab: TabId,
+    ) -> Self {
+        Self {
+            id,
+            key,
+            label,
+            colour,
+            tabs,
+            current_tab,
+        }
+    }
+
     /// This session's id.
     #[must_use]
     pub const fn id(&self) -> steg_sdk::SessionId {

@@ -171,10 +171,6 @@ impl Runtime {
     pub fn stop(&mut self) {
         let (panes, saver) = {
             let mut state = self.lock();
-            // Read before any program is ended, since a pane whose shell ends
-            // is closed. The saver is taken, so that nothing is written after
-            // this: not for those closes, and not by the second call, which
-            // would find the layout empty.
             // Each pane's folder is read once more, for one changed since the last look.
             let folders: Vec<_> = state
                 .panes
@@ -184,6 +180,10 @@ impl Runtime {
             for (pane, folder) in folders {
                 let _ = state.tree.note_process_folder(pane, folder);
             }
+            // Read before any program is ended, since a pane whose shell ends
+            // is closed. The saver is taken, so that nothing is written after
+            // this: not for those closes, and not by the second call, which
+            // would find the layout empty.
             let saver = state
                 .saver
                 .take()

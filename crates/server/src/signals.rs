@@ -29,17 +29,26 @@ impl StopSignals {
     /// Blocks the stop signals in this thread and in every one it starts from now on. Call
     /// it before any thread is started: a thread without the block would be ended by one.
     ///
+    /// With `keep_ignored`, one that was inherited as ignored stays ignored and stops
+    /// nothing: `nohup` and a shell's background job ask that of a server a person starts.
+    /// A server started on demand takes no such request from the client that happened to
+    /// start it, and stops on all three.
+    ///
     /// # Errors
     ///
     /// What the operating system says when it refuses.
-    pub fn block() -> io::Result<Self> {
+    pub fn block(keep_ignored: bool) -> io::Result<Self> {
         let set = stopping();
         set.thread_block()?;
         for stop in STOPPING {
-            // One that was inherited as ignored, as a shell does for a job in the
-            // background, would be thrown away instead of held.
+            // An ignored one is thrown away instead of held, so the default is set.
+            // Setting it is also the way to read what was inherited.
             // SAFETY: the default disposition runs no code of this process's.
-            unsafe { signal(stop, SigHandler::SigDfl) }?;
+            let inherited = unsafe { signal(stop, SigHandler::SigDfl) }?;
+            if keep_ignored && inherited == SigHandler::SigIgn {
+                // SAFETY: ignoring a signal runs no code of this process's.
+                unsafe { signal(stop, SigHandler::SigIgn) }?;
+            }
         }
         Ok(Self(set))
     }

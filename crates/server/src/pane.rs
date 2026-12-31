@@ -262,8 +262,6 @@ impl RunGate {
         foreground_pgid() != Some(pid as i32)
     }
 
-    /// The current run's own process group and the one in the foreground, if both can be read.
-    /// The pane's program leads its own group, so its pid names it.
     /// The folder the current run's own process is in. Read under the lock, so that the pid
     /// cannot have been reaped and reused.
     fn process_folder(&self) -> Option<String> {
@@ -271,6 +269,8 @@ impl RunGate {
         process::folder(i32::try_from(state.pid?).ok()?)
     }
 
+    /// The current run's own process group and the one in the foreground, if both can be read.
+    /// The pane's program leads its own group, so its pid names it.
     fn groups(&self) -> Option<Groups> {
         let state = self.lock();
         let own = i32::try_from(state.pid?).ok()?;

@@ -109,7 +109,7 @@ fn run_generated(argv: Vec<String>) -> i32 {
 /// section 6 gives for each outcome (the plan's own table).
 fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
     // First, while this is the only thread. Held until this is the server.
-    let signals = match steg_server::StopSignals::block() {
+    let signals = match steg_server::StopSignals::block(!on_demand) {
         Ok(signals) => signals,
         Err(err) => {
             eprintln!("steg: could not start a server: {err}");

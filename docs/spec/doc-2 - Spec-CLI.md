@@ -236,7 +236,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--submit` | `pane send` | Send the text as a paste, then Return (section 9) |
 | `--no-paste` | `pane send` | With `--submit`, send the text exactly as given, then Return (section 9) |
 | `--scrollback` | `pane capture` | Include scrollback, not just the screen |
-| `--unwrap` | `pane capture` | Print a line that wrapped as one line. A line break the program printed is kept |
+| `--unwrap` | `pane capture` | Print a line that wrapped as one line. A line break the program printed is kept, within the limits under this table |
 | `--for` | `wait`, `event watch` | For `event watch`, which events to keep: the names come from the API description's event records (R38). For `pane wait`, what to wait for: in M1 the only condition is `exit`, the pane's program ending; it is a condition of its own and not an event name. Either way the CLI checks the word before any request, and an unknown one is status 2 |
 | `--timeout <seconds>` | `wait`, `watch` | Give up after this long, with status 1. For `pane wait`, `0` and negative values are in section 6 |
 | `--by <cells>` | `pane resize` | How far to move the border, in character cells |
@@ -247,6 +247,13 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--focus`, `--no-focus` | `session new`, `tab new`, `pane split` | Whether the new thing takes focus. It does by default |
 | `--wrap` | `pane focus` | With `--direction`, continue from the other side at the edge |
 | `--client <target>` | `session focus` | The client that is asked to show the session |
+
+Known limits of `pane capture --unwrap`, accepted by the owner on 30 December 2026:
+
+- **Two unrelated lines can come out joined.** A program that redraws only the changed cells of a row that really wrapped can leave the join standing when the two rows no longer hold one line. Neovim with line numbers and a sign column does this on some screens.
+- **Some wrapped lines stay split.** A real wrapped line shown in vim, less or nano is not joined, and nor is a command typed at a shell prompt past the edge of the pane. A program's output is.
+
+Both are to be reconsidered before a drag copy, which would join by default, is built (`copy-a-wrapped-line-as-one-line` task 03).
 
 ## 6. Input, output and exit status
 

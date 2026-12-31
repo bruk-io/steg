@@ -72,6 +72,20 @@ It errs towards keeping a break: a program that redraws only the second row of a
 wrap, as zsh and bash can while a command is typed across the edge, loses that join, and a wrap at
 a side margin is never joined.
 
+**Known limits, accepted by the owner on 2026-12-30** (pull request 536):
+
+- A program that redraws only the changed cells of a row that really wrapped, leaving the cells at
+  both sides of the join, can leave a join between two unrelated lines. Neovim with line numbers and
+  a sign column does this on some screens. The patch keeps a join through a rewrite that leaves
+  those cells alone, as `rewriting_part_of_the_first_row_keeps_the_line_one_line` and
+  `rewriting_the_middle_of_both_rows_keeps_the_line_one_line` in `crates/kernel/src/terminal.rs`
+  assert, and both tests stand.
+- A real wrapped line in vim, less or nano is not joined, and nor is a command typed at a prompt
+  past the edge.
+
+Drag copy (`copy-a-wrapped-line-as-one-line` task 03) would join by default, so both limits are to
+be reconsidered before it is built.
+
 Reflow joins rows by `wrap`, which the patch leaves alone when it breaks a join by rewriting. So a
 resize that reflows puts such rows on one row of the screen, as upstream does, and they are then
 read as one line. Reflow also reads `wrap_continuation` (`PageList.zig`): a blank row that carries

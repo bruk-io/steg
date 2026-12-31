@@ -15,7 +15,7 @@ const MIN_ROWS: u16 = 4;
 
 /// The engineer confirmed on 2026-11-15 that a split divides the target
 /// pane in half. `move_pane_to_tab` (in `tree.rs`) uses the same default.
-const SPLIT_RATIO: Ratio = match Ratio::new(500) {
+pub(crate) const SPLIT_RATIO: Ratio = match Ratio::new(500) {
     Some(ratio) => ratio,
     None => unreachable!(),
 };

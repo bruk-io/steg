@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use steg_kernel::Moment;
 use steg_sdk::{ClientId, ClientKind};
 
 use super::close::force_end;
@@ -175,10 +176,11 @@ impl Runtime {
             // is closed. The saver is taken, so that nothing is written after
             // this: not for those closes, and not by the second call, which
             // would find the layout empty.
+            let now = Moment::new(Instant::now().duration_since(state.clock_origin));
             let saver = state
                 .saver
                 .take()
-                .map(|saver| (saver, state.tree.arrangement()));
+                .map(|saver| (saver, state.holds.merged(&state.tree, now)));
             // Drops this `Runtime`'s own clone of the idle checker's
             // notifier (TASK-1.86), if any - one of the senders
             // `listen::run`'s own join bound (section 6 of this task's

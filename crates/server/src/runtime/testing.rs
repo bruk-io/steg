@@ -105,6 +105,7 @@ pub(super) fn test_state(
         stopper: None,
         server_address: None,
         pending_waits: HashMap::new(),
+        saver: None,
         applied_marks: HashMap::new(),
     }
 }

@@ -33,6 +33,11 @@ pub(super) fn server_fields() -> Vec<Field> {
             ValueKind::Integer,
             "When it was built, in milliseconds since 1970",
         ),
+        field(
+            "save_error",
+            ValueKind::Text,
+            "Why saving the layout is failing, empty when it is saved",
+        ),
     ]
 }
 

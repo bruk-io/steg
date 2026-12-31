@@ -120,6 +120,9 @@ impl Runtime {
         // it into the reply's own value, below.
         emit_close_events(&state, request.method.as_str(), &pre, &scope, &outcome);
         arrangement::emit_changes(&state, &before);
+        // Now, not when `handle` does it: ending the programs can take longer
+        // than a change may wait to be saved.
+        super::save_if_changed(&mut state);
 
         let response = Response::Ok(outcome.into_value());
 

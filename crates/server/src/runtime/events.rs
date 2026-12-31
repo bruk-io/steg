@@ -191,9 +191,9 @@ fn note_mark_applied(_state: &mut State, _pane: PaneId) {}
 /// the drain thread calls it yet, so there is nothing for one to serve
 /// today; add one, the same shape as `apply_size_changed`'s, if a later
 /// task needs to call this from outside an already-locked context.
-pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
+pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) -> Moment {
     apply(state, event);
-    super::save_if_changed(state);
+    super::save_if_changed(state)
 }
 
 fn apply(state: &mut State, event: PaneEvent) {
@@ -216,7 +216,10 @@ fn apply(state: &mut State, event: PaneEvent) {
                 .tab_of_pane(pane)
                 .map(|tab| session_owning_tab(&state.tree, tab));
             let before = Arrangement::of(&state.tree);
-            match state.tree.record_exit(pane, exit_code, now) {
+            match state
+                .holds
+                .record_exit(&mut state.tree, pane, exit_code, now)
+            {
                 Ok(outcome) => {
                     // TASK-1.140: every `pane.wait` pending on `pane`
                     // resolves with this exact exit code, regardless of

@@ -137,6 +137,11 @@ pub struct PaneRecord {
     /// with. Left out of the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks_close: Option<bool>,
+    /// Whether it was restored from a saved layout and nothing has been typed or sent into it
+    /// since (`restore-layout-after-restart` R11). `None` is "not said": a server that predates
+    /// the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored: Option<bool>,
 }
 
 /// `pane.wait`'s own reply (TASK-1.140), with the same one field
@@ -442,6 +447,7 @@ mod tests {
             size: None,
             name: "logs".to_string(),
             blocks_close: Some(true),
+            restored: Some(true),
         }
     }
 

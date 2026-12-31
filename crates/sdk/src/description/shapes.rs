@@ -377,6 +377,9 @@ pub enum ErrorCode {
     /// [`ErrorCode::ProgramRunning`], TASK-1.90 - doc-2's own "`pane send`
     /// refuses a pane with no running program").
     ProgramNotRunning,
+    /// Text or keys were sent to a restored pane nothing has been typed or sent into yet, and
+    /// `--force` was not given.
+    PaneRestored,
     /// A move or reorder named a position beyond the end of its siblings.
     PositionOutOfRange,
     /// A split would leave a pane under doc-15 R100's floor.

@@ -53,7 +53,8 @@ pub(super) fn expire_statuses_locked(state: &mut State, now: Moment) -> Option<D
     Some(deadline.since_origin().saturating_sub(now.since_origin()))
 }
 
-/// Ends `pane`'s status because `client` typed in it (R83), and says so if there was one.
+/// Ends `pane`'s status because `client` typed in it (R83), and says so if there was one. Typing
+/// also ends its restored mark.
 pub(super) fn note_input_locked(
     state: &mut State,
     client: steg_sdk::ClientId,
@@ -62,17 +63,20 @@ pub(super) fn note_input_locked(
     let now = now(state);
     let before = status_of(state, pane, now);
     let change = state.tree.note_input(client, pane).ok().flatten();
+    // The one error is a pane that has gone, which has no mark to end.
+    let _ = state.tree.clear_pane_restored(pane);
     emit_status_unless(state, pane, before, now);
     change
 }
 
 /// Ends `pane`'s finished or failed status because `pane.send` typed in it (doc-14, Status), and
-/// says so if there was one.
+/// says so if there was one. Also ends its restored mark.
 pub(super) fn note_sent_locked(state: &mut State, pane: PaneId) {
     let now = now(state);
     let before = status_of(state, pane, now);
     // The one error is a pane that has gone, which has no status to end.
     let _ = state.tree.acknowledge_pane(pane);
+    let _ = state.tree.clear_pane_restored(pane);
     emit_status_unless(state, pane, before, now);
 }
 

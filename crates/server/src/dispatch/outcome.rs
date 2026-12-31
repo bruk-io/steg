@@ -246,6 +246,7 @@ mod tests {
             size: None,
             name: "quiet-otter".to_string(),
             blocks_close: None,
+            restored: None,
         }
     }
 

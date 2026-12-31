@@ -40,6 +40,13 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
             exit_status: 1,
         },
         ErrorRecord {
+            code: ErrorCode::PaneRestored,
+            summary: "The pane was restored and nothing has been typed or sent into it since, and \
+                      --force was not given"
+                .into(),
+            exit_status: 1,
+        },
+        ErrorRecord {
             code: ErrorCode::PositionOutOfRange,
             summary: "The position given is beyond the end of its siblings".into(),
             exit_status: 2,

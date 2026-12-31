@@ -19,6 +19,7 @@ fn shell(id: u64, title: Option<&str>) -> PaneRecord {
     PaneRecord {
         title: Some(title.unwrap_or("zsh").to_owned()),
         blocks_close: Some(title.is_some()),
+        restored: None,
         ..caption::tests::record(id, "shell")
     }
 }

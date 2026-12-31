@@ -124,7 +124,7 @@ Saved but not yet read. A person can try: change splits and names, run `steg ser
 - delivers: R4, R5
 
 - `crates/kernel/src/held.rs` (new), pure: a pane closed by its program ending is held for 5 seconds with the arrangement of its tab as it was. A merge puts held panes back into the live arrangement: beside the surviving sibling with the same side and ratio, else by splitting the tab's first pane; a tab or session that went with it is put back at its position. A tab or session closed by a request drops its holds.
-- `saver.rs` also wakes when a hold ends, and a stop writes the arrangement with its holds.
+- The runtime's drain thread (`runtime/mod.rs`), which already wakes when a status ends, also wakes when a hold ends and hands `saver.rs` the arrangement; `saver.rs` only writes what it is given. A stop writes the arrangement with its holds.
 
 A person can try: type `exit` in a pane and read the file before and after 5 seconds.
 

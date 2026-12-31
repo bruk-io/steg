@@ -165,6 +165,8 @@ pub struct Pane {
     /// it is seen elsewhere. Never one a program reported, unlike `cwd`, so this is the one
     /// that is saved.
     process_folder: Option<String>,
+    /// Whether it was restored from a saved layout and nothing has been typed or sent into it since.
+    restored: bool,
 }
 
 impl Pane {
@@ -181,6 +183,7 @@ impl Pane {
             title: None,
             cwd: None,
             process_folder: None,
+            restored: false,
         }
     }
 
@@ -223,6 +226,18 @@ impl Pane {
     #[must_use]
     pub(crate) fn generated_name(&self) -> &str {
         &self.generated_name
+    }
+
+    /// Whether this pane says it was restored (`restore-layout-after-restart` R11): its earlier
+    /// program ended, and nothing has been typed or sent into it since.
+    #[must_use]
+    pub const fn restored(&self) -> bool {
+        self.restored
+    }
+
+    /// Marks or unmarks this pane as restored.
+    pub(crate) fn set_restored(&mut self, restored: bool) {
+        self.restored = restored;
     }
 
     /// What this pane runs.

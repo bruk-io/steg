@@ -1093,6 +1093,33 @@ impl Tree {
         Ok(())
     }
 
+    /// Marks this pane as restored (`restore-layout-after-restart` R11), until
+    /// [`Tree::clear_pane_restored`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no pane has this id.
+    pub fn mark_pane_restored(&mut self, id: PaneId) -> Result<(), Error> {
+        self.tab_owning_pane_mut(id)
+            .and_then(|tab| tab.pane_mut(id))
+            .ok_or(Error::PaneNotFound(id))?
+            .set_restored(true);
+        Ok(())
+    }
+
+    /// Ends this pane's restored mark, because something was typed or sent into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no pane has this id.
+    pub fn clear_pane_restored(&mut self, id: PaneId) -> Result<(), Error> {
+        self.tab_owning_pane_mut(id)
+            .and_then(|tab| tab.pane_mut(id))
+            .ok_or(Error::PaneNotFound(id))?
+            .set_restored(false);
+        Ok(())
+    }
+
     /// Creates a new tab in the session with this id, with one pane
     /// already in it (R94).
     ///

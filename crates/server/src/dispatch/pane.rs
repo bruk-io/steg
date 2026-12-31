@@ -2,8 +2,8 @@
 
 use steg_kernel::{Error, Moment, Pane, Tree};
 use steg_sdk::{
-    ApiError, Direction, FindPosition, MAX_FIND_TEXT, PaneKind, PaneRecord, Program, ProgramStatus,
-    Request, RowId, Size,
+    ApiError, Direction, ErrorCode, FindPosition, MAX_FIND_TEXT, PaneKind, PaneRecord, Program,
+    ProgramStatus, Request, RowId, Size,
 };
 
 use super::outcome::Outcome;
@@ -103,6 +103,7 @@ pub(super) fn record_for(
         name: pane.name().to_string(),
         // Needs the live panes, which this is not given: `Runtime` fills it in.
         blocks_close: None,
+        restored: Some(pane.restored()),
     }
 }
 
@@ -388,6 +389,9 @@ fn swap(tree: &mut Tree, context: &Context, request: &Request) -> Result<Outcome
 /// (`crates/server/src/runtime/input.rs`): this function's own
 /// signature, like every other dispatch arm's, has no way to reach a
 /// `PaneHandle` at all (TASK-1.89's own finding, still true).
+///
+/// A restored pane is refused with `ErrorCode::PaneRestored` unless `force` is given
+/// (`restore-layout-after-restart` R13).
 fn send(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, ApiError> {
     let pane = target_pane(tree, context, request)?;
     match (param_str(request, "text"), param_str(request, "key")) {
@@ -397,6 +401,18 @@ fn send(tree: &Tree, context: &Context, request: &Request) -> Result<Outcome, Ap
     }
     if !super::any_pane_running(tree, &[pane]) {
         return Err(super::program_not_running());
+    }
+    let restored = tree
+        .tab_of_pane(pane)
+        .and_then(|tab| find_tab(tree, tab))
+        .and_then(|tab| tab.pane(pane))
+        .is_some_and(Pane::restored);
+    if restored && !param_bool(request, "force").unwrap_or(false) {
+        return Err(ApiError::new(
+            ErrorCode::PaneRestored,
+            "the pane was restored, and the program that was in it before has ended: \
+             nothing was sent; use --force to send anyway",
+        ));
     }
     Ok(Outcome::Nothing)
 }

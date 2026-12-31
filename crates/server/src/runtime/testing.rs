@@ -106,6 +106,8 @@ pub(super) fn test_state(
         server_address: None,
         pending_waits: HashMap::new(),
         saver: None,
+        found: super::restore::Found::default(),
+        holds: steg_kernel::Holds::default(),
         applied_marks: HashMap::new(),
     }
 }

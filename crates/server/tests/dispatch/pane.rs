@@ -1545,3 +1545,57 @@ fn pane_send_with_neither_text_nor_a_key_is_a_bad_request() {
 
     assert_eq!(error.code, ErrorCode::BadRequest);
 }
+
+/// `restore-layout-after-restart` R13: only a restored pane needs `--force`; an idle shell takes
+/// `pane.send` as before.
+#[test]
+fn pane_send_is_refused_by_a_restored_shell_and_taken_by_an_idle_one() {
+    let (mut tree, context, api) = fresh();
+    let pane = context.default_pane.unwrap();
+    tree.start_program(
+        pane,
+        steg_sdk::Program::Shell {
+            cwd: "/tmp".to_string(),
+        },
+    )
+    .unwrap();
+    let send = |tree: &mut Tree, method: &str, pairs| {
+        dispatch(
+            tree,
+            &mut Settings::new(),
+            &api,
+            &context,
+            &request(method, pairs),
+            moment(0),
+        )
+    };
+
+    ok(send(&mut tree, "pane.send", vec![("text", json!("ls"))]));
+    tree.mark_pane_restored(pane).unwrap();
+    assert_eq!(
+        ok(send(&mut tree, "pane.show", vec![]))["restored"],
+        json!(true)
+    );
+
+    let target = json!(pane.to_string());
+    for (method, pairs) in [
+        ("pane.send", vec![("text", json!("ls"))]),
+        (
+            "api.call",
+            vec![
+                ("method", json!("pane.send")),
+                ("target", target),
+                ("key", json!("enter")),
+            ],
+        ),
+    ] {
+        let error = err(send(&mut tree, method, pairs));
+        assert_eq!(error.code, ErrorCode::PaneRestored);
+        assert!(error.message.contains("--force"), "{}", error.message);
+    }
+    ok(send(
+        &mut tree,
+        "pane.send",
+        vec![("text", json!("ls")), ("force", json!(true))],
+    ));
+}

@@ -38,6 +38,16 @@ pub(super) fn server_fields() -> Vec<Field> {
             ValueKind::Text,
             "Why saving the layout is failing, empty when it is saved",
         ),
+        field(
+            "not_restored",
+            ValueKind::Text,
+            "Why the saved layout found at start could not be used, empty otherwise",
+        ),
+        field(
+            "not_restored_file",
+            ValueKind::Text,
+            "Where that unused layout file is, empty otherwise",
+        ),
     ]
 }
 

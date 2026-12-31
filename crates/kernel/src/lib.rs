@@ -22,6 +22,7 @@ mod colour;
 mod cursor_blink_request;
 mod error;
 mod find;
+mod held;
 mod ids;
 mod label;
 mod moment;
@@ -38,6 +39,7 @@ mod wrap;
 
 pub use client::Client;
 pub use error::Error;
+pub use held::{HOLD, Holds};
 pub use label::{looks_like_a_full_identifier, looks_like_a_position};
 pub use moment::Moment;
 pub use name::RandomIndex;

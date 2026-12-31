@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
@@ -30,6 +30,8 @@ pub(crate) struct ProgramInput {
     queue: Sender<Piece>,
     typed: Waiting,
     replies: Waiting,
+    /// Set by the writer thread when a write fails, as it ends.
+    gone: Arc<AtomicBool>,
 }
 
 struct Piece {
@@ -68,9 +70,12 @@ impl Waiting {
 impl ProgramInput {
     pub(crate) fn new(mut writer: Box<dyn Write + Send>) -> Self {
         let (queue, sent) = mpsc::channel::<Piece>();
+        let gone = Arc::new(AtomicBool::new(false));
+        let failed = Arc::clone(&gone);
         thread::spawn(move || {
             for piece in sent {
                 if writer.write_all(&piece.bytes).is_err() {
+                    failed.store(true, Ordering::Release);
                     return;
                 }
                 piece
@@ -82,6 +87,7 @@ impl ProgramInput {
             queue,
             typed: Waiting::up_to(TYPED_WAIT_LIMIT),
             replies: Waiting::up_to(REPLIES_WAIT_LIMIT),
+            gone,
         }
     }
 
@@ -101,6 +107,10 @@ impl ProgramInput {
     fn send(&self, bytes: Vec<u8>, waiting: &Waiting) -> Intake {
         if bytes.is_empty() {
             return Intake::Taken;
+        }
+        // Asked first: what a failed write leaves is never taken off what is waiting.
+        if self.gone.load(Ordering::Acquire) {
+            return Intake::Gone;
         }
         if waiting.bytes.load(Ordering::Relaxed) >= waiting.limit {
             return Intake::TooMuchUnread;
@@ -224,6 +234,16 @@ mod tests {
         let input = ProgramInput::new(Box::new(Ended { _told: ended }));
         input.write(b"finds out".to_vec());
         // Fails once the writer is dropped, which is after the thread has stopped receiving.
+        assert!(writer_dropped.recv().is_err());
+
+        assert_eq!(input.write(b"late".to_vec()), Intake::Gone);
+    }
+
+    #[test]
+    fn write_says_the_program_has_gone_rather_than_that_too_much_is_unread() {
+        let (ended, writer_dropped) = channel();
+        let input = ProgramInput::new(Box::new(Ended { _told: ended }));
+        input.write(vec![b't'; TYPED_WAIT_LIMIT]);
         assert!(writer_dropped.recv().is_err());
 
         assert_eq!(input.write(b"late".to_vec()), Intake::Gone);

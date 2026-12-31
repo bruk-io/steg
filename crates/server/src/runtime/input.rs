@@ -606,9 +606,11 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use steg_kernel::Moment;
     use steg_sdk::{CellStyle, ErrorCode, Page, Rgb, RowId, Run, Size, Underline, Wide};
 
-    use super::{PAGE_REPLY_BUDGET, Runtime, trim_page_to_budget};
+    use super::{PAGE_REPLY_BUDGET, Runtime, State, sent_response, trim_page_to_budget};
+    use crate::program_input::Intake;
     use crate::pty::RealLauncher;
     use crate::runtime::testing::{
         TEST_GRACE, TEST_TICK, fresh_state_with_one_pane, login, test_base_env, test_random,
@@ -1327,6 +1329,45 @@ mod tests {
 
     // --- `pane.send` ------------------------------------------------------
 
+    /// R17: the program can end between the check of the request and the write.
+    #[test]
+    fn a_send_whose_program_has_gone_by_the_write_says_nothing_is_running() {
+        let response = sent_response(Ok(Intake::Gone));
+
+        let steg_sdk::Response::Error(error) = response else {
+            panic!("expected a refusal, got {response:?}")
+        };
+        assert_eq!(error.code, ErrorCode::ProgramNotRunning);
+    }
+
+    /// R18: a pane's thread that goes without answering may have taken the input.
+    #[test]
+    fn a_send_that_is_never_answered_says_the_input_may_still_arrive() {
+        let response = sent_response(Err(crate::error::Error::PaneGone));
+
+        let steg_sdk::Response::Error(error) = response else {
+            panic!("expected a failure, got {response:?}")
+        };
+        assert_eq!(error.code, ErrorCode::EngineFailed);
+        assert!(
+            error.message.contains("may still arrive"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// The status `pane` has at `now`.
+    fn status(state: &State, pane: steg_sdk::PaneId, now: Moment) -> Option<steg_sdk::Status> {
+        state
+            .tree
+            .sessions()
+            .iter()
+            .flat_map(|session| session.tabs())
+            .flat_map(|tab| tab.panes())
+            .find(|found| found.id() == pane)
+            .and_then(|found| found.status(now))
+    }
+
     /// R18 and the lock: a send to a pane whose thread is held waits without the state lock, and
     /// gives up saying the input may still arrive.
     #[test]
@@ -1354,10 +1395,8 @@ mod tests {
                 },
             )
         };
-        let Response::Ok(session) = call(
-            "session.new",
-            serde_json::json!({"program": ["sh", "-c", "exec sleep 100"]}),
-        ) else {
+        // A shell pane, so that it can be given a status for a send to end.
+        let Response::Ok(session) = call("session.new", serde_json::json!({})) else {
             panic!("session.new failed")
         };
         let session: SessionId = session["id"].as_str().unwrap().parse().unwrap();
@@ -1410,12 +1449,22 @@ mod tests {
             error.message
         );
 
+        // A send ends a finished status in the same hold of the lock as it queues its input, so
+        // once the status is seen to have ended, under that lock, the second send has queued.
+        let now = Moment::new(Duration::ZERO);
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.tree.note_command_output_started(pane).unwrap();
+            state.tree.note_command_ended(pane, Some(0), now).unwrap();
+            assert!(status(&state, pane, now).is_some());
+        }
         let long = send(Duration::from_secs(60));
         let (listed_tx, listed) = mpsc::channel();
         let other = Arc::clone(&runtime);
         thread::spawn(move || {
-            // Long enough for the send to be inside its wait.
-            let waited = long.recv_timeout(Duration::from_millis(300)).is_err();
+            while status(&other.state.lock().unwrap(), pane, now).is_some() {
+                thread::yield_now();
+            }
             let response = other.handle(
                 &steg_sdk::description(),
                 &crate::dispatch::Context::none(),
@@ -1424,14 +1473,17 @@ mod tests {
                     params: serde_json::Map::new(),
                 },
             );
-            let _ = listed_tx.send((waited, response));
-            let _ = long.recv();
+            let _ = listed_tx.send(response);
         });
         let listed = listed.recv_timeout(Duration::from_secs(10));
+        let waiting = long.try_recv();
         launcher.let_go();
 
-        let (waited, response) = listed.expect("a waiting send holds the state lock");
-        assert!(waited, "the send did not wait for the held pane");
+        let response = listed.expect("a waiting send holds the state lock");
+        assert!(
+            matches!(waiting, Err(mpsc::TryRecvError::Empty)),
+            "the send did not wait for the held pane: {waiting:?}"
+        );
         assert!(matches!(response, Response::Ok(_)), "{response:?}");
     }
 }

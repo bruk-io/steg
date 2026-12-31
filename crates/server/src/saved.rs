@@ -18,6 +18,11 @@ use crate::state_dir::{self, StateDir};
 /// The format written. A later one adds a reader for this one (R21).
 const FORMAT: u64 = 1;
 
+/// The most splits one inside another that are read. A pane needs a
+/// pseudo-terminal and macOS gives at most 999, so a file past this is damage,
+/// and reading it would overflow the stack.
+const MAX_DEPTH: usize = 1024;
+
 /// The layout file of the server on one socket.
 #[derive(Debug, Clone)]
 pub(crate) struct LayoutFile {
@@ -205,7 +210,7 @@ fn decode_sessions(sessions: &Value) -> Option<Arrangement> {
 fn decode_tab(tab: &Value) -> Option<SavedTab> {
     let mut nodes = tab["layout"].as_array()?.iter();
     let mut panes = 0;
-    let layout = decode_layout(&mut nodes, &mut panes)?;
+    let layout = decode_layout(&mut nodes, &mut panes, 0)?;
     if nodes.next().is_some() {
         return None;
     }
@@ -227,6 +232,7 @@ fn decode_tab(tab: &Value) -> Option<SavedTab> {
 fn decode_layout<'a>(
     nodes: &mut impl Iterator<Item = &'a Value>,
     panes: &mut usize,
+    depth: usize,
 ) -> Option<SavedLayout> {
     let node = nodes.next()?;
     let Some(split) = node.get("split") else {
@@ -237,6 +243,9 @@ fn decode_layout<'a>(
             folder: optional_text(&node["folder"])?,
         }));
     };
+    if depth == MAX_DEPTH {
+        return None;
+    }
     let orientation = [Orientation::Horizontal, Orientation::Vertical]
         .into_iter()
         .find(|orientation| *split == orientation_word(*orientation))?;
@@ -244,8 +253,8 @@ fn decode_layout<'a>(
     Some(SavedLayout::Split {
         orientation,
         ratio,
-        first: Box::new(decode_layout(nodes, panes)?),
-        second: Box::new(decode_layout(nodes, panes)?),
+        first: Box::new(decode_layout(nodes, panes, depth + 1)?),
+        second: Box::new(decode_layout(nodes, panes, depth + 1)?),
     })
 }
 
@@ -365,6 +374,19 @@ mod tests {
             decode(out_of_range.as_bytes()),
             Err(LoadError::Damaged)
         ));
+    }
+
+    #[test]
+    fn splits_nested_past_the_limit_are_damage() {
+        let split = r#"{"split":"vertical","ratio":500},"#;
+        let pane = r#"{"label":null,"name":"a","folder":null}"#;
+        let file = format!(
+            r#"{{"format":1,"sessions":[{{"key":1,"label":null,"colour":"green","current_tab":0,"tabs":[{{"label":null,"current_pane":0,"filled_pane":null,"layout":[{}{}]}}]}}]}}"#,
+            split.repeat(100_000),
+            vec![pane; 100_001].join(","),
+        );
+
+        assert!(matches!(decode(file.as_bytes()), Err(LoadError::Damaged)));
     }
 
     #[test]

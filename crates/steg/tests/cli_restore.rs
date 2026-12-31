@@ -444,3 +444,30 @@ fn two_sockets_write_two_layout_files() {
     labels.sort();
     assert_eq!(labels, ["one", "two"]);
 }
+
+#[test]
+fn server_show_says_why_a_layout_was_not_restored_and_where_it_is() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    ok(&socket, &["session", "new"]);
+    stop(&|args| steg(args, &socket), &socket);
+    let folder = state_home(&socket).join("steg");
+    let name = state_files(&socket)
+        .into_iter()
+        .find(|name| name.starts_with("layout") && name.ends_with(".json"))
+        .expect("the stopped server saved a layout");
+    std::fs::write(folder.join(&name), "{").expect("the layout can be damaged");
+
+    // The first command starts the next server.
+    ok(&socket, &["session", "new"]);
+    let record = json(&steg(&["server", "show", "--json"], &socket));
+    let plain = ok(&socket, &["server", "show"]);
+
+    let copy = folder.join(format!("{name}.unreadable"));
+    let copy = copy.to_str().expect("a UTF-8 path");
+    assert_eq!(record["not_restored"], "it is damaged or cut short");
+    assert_eq!(record["not_restored_file"], copy);
+    assert!(plain.contains("it is damaged or cut short"), "{plain}");
+    assert!(plain.contains(copy), "{plain}");
+}

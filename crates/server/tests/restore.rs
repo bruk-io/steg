@@ -224,6 +224,31 @@ fn a_newer_unreadable_copy_replaces_the_older() {
 }
 
 #[test]
+fn one_copy_of_each_kind_is_kept_and_it_is_the_newer() {
+    let machine = Machine::new();
+    let layout = machine.layout_path();
+    let newer = String::from_utf8(HOLDS_SESSIONS.to_vec())
+        .unwrap()
+        .replace("work", "later");
+    assert_ne!(newer.as_bytes(), HOLDS_SESSIONS);
+    for bytes in [HOLDS_SESSIONS, b"first", newer.as_bytes(), b"second"] {
+        fs::write(&layout, bytes).unwrap();
+        machine.start().end();
+    }
+
+    let restored = machine.file(".restored").unwrap();
+    assert_eq!(fs::read(restored).unwrap(), newer.as_bytes());
+    let mut kept: Vec<String> = fs::read_dir(machine.state.path("steg"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("layout"))
+        .map(|name| name.split_once('.').unwrap().1.to_owned())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["json", "json.restored", "json.unreadable"]);
+}
+
+#[test]
 fn a_refused_file_is_never_written_over() {
     let machine = Machine::new();
     let layout = machine.layout_path();

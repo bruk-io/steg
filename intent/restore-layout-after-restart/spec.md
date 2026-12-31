@@ -143,7 +143,7 @@ is what `open-more-than-one-window` R12 says: the window that was in front.
 
 **API and CLI.** `PaneRecord` gains a `restored` field and `ServerRecord` what was restored, kept aside or failing. `pane send` gains `--force`. `server start` gains `--no-restore`, which `crates/steg` passes to the server. The app's keystrokes go on the attachment's own stream (`send_input`, `crates/app/src/client.rs`), not `pane.send`, so R13 does not touch them.
 
-**The design artifact.** At version 1798168242-fe7a, `project/States.dc.html` says "The steg server has stopped", "Every session, and every program running in one, ended with it." and offers "Start again". A search of the twelve `project/*.dc.html` pages for a restored, restarted or resumed session found none. It draws nothing for a restored pane. The new second sentence (R18) and the mark (R19) are drawn there before a window task is cut for them. The server, CLI and API work does not wait. A build that restores does not ship with the old sentence.
+**The design artifact.** At version 1798168242-fe7a, `project/States.dc.html` says "The steg server has stopped", "Every session, and every program running in one, ended with it." and offers "Start again". A search of the twelve `project/*.dc.html` pages for a restored, restarted or resumed session found none. It draws nothing for a restored pane. The new second sentence (R18) and the mark (R19) are drawn there before a window task is cut for them. The server, CLI and API work does not wait. A build that restores does not ship with the old sentence. Decided by Bruk, 2026-12-31: until plan step 10 is designed and built, the window's current words when the server stops, "the server closed the connection", are accepted as interim (C5).
 
 **Documents this changes.** For the layout only, this ends doc-1 section 10's "Sessions surviving a server restart, an upgrade, or a reboot", section 7's "not in v1" answer to intent question 6, and the first line of doc-8's "Out of scope". Programs and screen contents still do not survive. doc-2 gains `server start --no-restore` and `pane send --force`. Those are edited in a pull request of their own. No decision record needs changing: decision-9 still forgets settings at a stop, and decision-12's generated name stays with its pane, a restored pane being the same pane in a new server.
 
@@ -259,7 +259,7 @@ An identifier is refused (R12), but `@name`, a label or a position finds the sam
 ### C5: The design draws no restored pane and no new stopped message
 - owner: Bruk
 
-R18 and R19 cannot be built until the artifact draws them, and until then a build that restores would leave a window saying every session ended. No wording or look is invented here.
+R18 and R19 cannot be built until the artifact draws them, and until then a build that restores would leave a window saying every session ended. No wording or look is invented here. Decided by Bruk, 2026-12-31: until plan step 10 is designed and built, the window's current words when the server stops, "the server closed the connection", are accepted as interim.
 
 ### C6: 2 and 5 seconds are the drafter's numbers
 - owner: Bruk
@@ -269,7 +269,7 @@ R4 and R5 trade one loss for another: a person who types `exit` and stops the se
 ### C7: How macOS ends programs at a reboot is not verified
 - owner: Bruk
 
-It was not checked whether macOS signals the server before, after or with the panes' shells, or gives it time to write. If shells end more than 5 seconds before the server is told, R5 does not protect them, though R23 keeps the last file read. The plan proves R1 and R5 on a real reboot and a real logout before this is called done, which needs a person.
+It was not checked whether macOS signals the server before, after or with the panes' shells, or gives it time to write. If shells end more than 5 seconds before the server is told, R5 does not protect them, though R23 keeps the last file read. The plan proves R1 and R5 on a real reboot and a real logout before this is called done, which needs a person. Decided by Bruk, 2026-12-31: the real reboot and the real logout may be done after pull request #564 is merged, with the installed app.
 
 ### C8: A start that goes wrong can still cost the layout
 - owner: Bruk

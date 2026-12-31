@@ -223,6 +223,14 @@ pub struct ServerRecord {
     /// failing. Empty when it works, and from a server that predates it.
     #[serde(default)]
     pub save_error: String,
+    /// Why nothing was restored from the saved layout found at start. Empty
+    /// when it could be used or there was none, and from a server that
+    /// predates it.
+    #[serde(default)]
+    pub not_restored: String,
+    /// Where that file is now. Empty when `not_restored` is.
+    #[serde(default)]
+    pub not_restored_file: String,
 }
 
 /// One tab with its panes embedded (TASK-1.46, AC #1) — `TabRecord`'s own
@@ -797,6 +805,8 @@ mod tests {
             build_changed: Some(false),
             build_time: Some(1),
             save_error: "disk full".to_string(),
+            not_restored: "it is damaged".to_string(),
+            not_restored_file: "/state/layout.json.unreadable".to_string(),
         }
     }
 

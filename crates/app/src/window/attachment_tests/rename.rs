@@ -394,10 +394,26 @@ fn a_refused_name_stays_in_its_field_and_escape_leaves_it(cx: &mut TestAppContex
     // Return held since it was sent does not send again.
     shown.press("enter", true);
     shown.let_go("enter");
-    calls(&mut shown);
+    assert_eq!(calls(&mut shown), Vec::<String>::new());
     shown.press("escape", false);
     assert!(is_closed(&mut shown));
     assert_eq!(calls(&mut shown), Vec::<String>::new());
+    shown.assert_nothing_reached_a_pane();
+}
+
+#[gpui::test]
+fn a_composition_begun_while_waiting_is_dropped_by_a_refusal(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("main.rs");
+    shown.press("enter", false);
+    shown.let_go("enter");
+    assert_eq!(calls(&mut shown), ["tab.set"]);
+    shown.compose("ka");
+    answer(&mut shown, "tab.set", refused());
+    assert_eq!(name(&mut shown).as_deref(), Some("main.rs"));
+    // One press closes the field: there is no composition left for it to end.
+    shown.press("escape", false);
+    assert!(is_closed(&mut shown));
     shown.assert_nothing_reached_a_pane();
 }
 

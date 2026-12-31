@@ -36,6 +36,7 @@ mod input;
 mod lifecycle;
 mod login;
 mod moving;
+mod restore;
 mod start;
 #[cfg(test)]
 mod testing;
@@ -127,6 +128,8 @@ struct State {
     /// nothing on disk, and once the server is stopping, so that the programs
     /// it ends change nothing in the file.
     saver: Option<Saver>,
+    /// What became of the layout file found at start.
+    found: restore::Found,
     /// How many `PaneEvent::CommandOutputStarted`/`CommandEnded` events
     /// `apply_event_locked` has applied for each pane (TASK-1.84 review):
     /// test-only, since nothing outside a test needs it. A mark the
@@ -254,6 +257,7 @@ impl Runtime {
             server_address: None,
             pending_waits: HashMap::new(),
             saver: None,
+            found: restore::Found::default(),
             #[cfg(test)]
             applied_marks: HashMap::new(),
         }));
@@ -459,8 +463,9 @@ impl Runtime {
         }
     }
 
-    /// `server.show`: the tree's own answer, with whether saving the layout
-    /// is failing, which the tree does not know.
+    /// `server.show`: the tree's own answer, with what became of the layout
+    /// found at start and whether saving it is failing, which the tree does
+    /// not know.
     fn show_server(
         &self,
         description: &Description,
@@ -480,11 +485,10 @@ impl Runtime {
         ) {
             Ok(mut outcome) => {
                 if let Outcome::ServerRecord(record) = &mut outcome {
-                    record.save_error = state
-                        .saver
-                        .as_ref()
-                        .and_then(Saver::failure)
-                        .unwrap_or_default();
+                    state.found.report(record);
+                    if let Some(failure) = state.saver.as_ref().and_then(Saver::failure) {
+                        record.save_error = failure;
+                    }
                 }
                 Response::Ok(outcome.into_value())
             }

@@ -237,7 +237,11 @@ fn the_default_socket_has_one_fixed_file_name_also_when_named_outright() {
     stop(&|args| steg_in(args, false), &socket);
 
     mint(&|args| steg_in(args, true));
-    assert_eq!(state_files(&socket), ["ids", "layout.json"]);
+    // The second server found the first's file, so it kept a copy of it.
+    assert_eq!(
+        state_files(&socket),
+        ["ids", "layout.json", "layout.json.restored"]
+    );
 }
 
 /// The layout file of the one server that has written one in the state folder

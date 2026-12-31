@@ -446,9 +446,10 @@ pub fn run(
     runtime.bind_server_address(socket_path);
 
     // Named by the socket, so that servers on different sockets never share a
-    // file.
+    // file. Read before the accept loop, so before anything can be saved over
+    // it.
     if let Some(folder) = &config.state_dir {
-        runtime.save_layout_to(LayoutFile::new(
+        runtime.load_layout(LayoutFile::new(
             folder,
             socket_path,
             &socket_path_given(None),

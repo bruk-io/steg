@@ -381,6 +381,27 @@ fn a_pane_whose_shell_cannot_be_started_stays_and_says_why() {
     server.end();
 }
 
+/// The wait is past the 5 seconds a pane closed by its program ending stays
+/// in the saved layout, on the real clock the server holds it by.
+#[test]
+fn a_pane_whose_shell_cannot_be_started_is_still_saved_after_the_hold() {
+    let machine = Machine::new();
+    let layout = machine.layout_path();
+    let folder = ScopedTempDir::new();
+    let folder = folder.path("project");
+    fs::create_dir(&folder).unwrap();
+    let held =
+        String::from_utf8_lossy(HOLDS_SESSIONS).replace("/tmp/project", folder.to_str().unwrap());
+    fs::write(&layout, held).unwrap();
+    let server = machine.start_with(Arc::new(FailsIn(folder.clone())));
+
+    std::thread::sleep(Duration::from_secs(7));
+
+    let saved = fs::read_to_string(&layout).unwrap();
+    assert!(saved.contains(folder.to_str().unwrap()), "{saved}");
+    server.end();
+}
+
 #[test]
 fn a_pane_that_could_not_be_started_can_be_run_again() {
     let machine = Machine::new();

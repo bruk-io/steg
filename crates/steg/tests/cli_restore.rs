@@ -824,6 +824,37 @@ fn the_sessions_come_back_on_an_explicit_start() {
     two_sessions_after("TERM", true);
 }
 
+/// The pane had a title and a status, and so had its tab; the next server's
+/// has neither.
+#[test]
+fn a_restored_pane_has_neither_the_title_nor_the_status_it_had() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let marker = "zqtitlezq";
+    let script = format!("printf '\\033]0;{marker}\\007\\033]9;{marker}\\007'; exec sleep 600");
+    ok(
+        &socket,
+        &[
+            "session", "new", "--label", "one", "--", "sh", "-c", &script,
+        ],
+    );
+    let pane = || json(&steg(&["pane", "list", "one:1", "--json"], &socket))[0].clone();
+    let tab = || json(&steg(&["tab", "list", "one", "--json"], &socket))[0].clone();
+    until("the program never set its title and status", || {
+        pane()["title"] == marker && !pane()["status"].is_null()
+    });
+    assert_eq!(tab()["title"], marker);
+
+    stop(&|args| steg(args, &socket), &socket);
+
+    let restored = pane();
+    assert_eq!(restored["restored"], true, "{restored}");
+    assert_ne!(restored["title"], marker, "{restored}");
+    assert!(restored["status"].is_null(), "{restored}");
+    assert_ne!(tab()["title"], marker);
+}
+
 /// With no client there is still a shell in each pane, and `pane send` needs
 /// `--force` to reach it.
 #[test]

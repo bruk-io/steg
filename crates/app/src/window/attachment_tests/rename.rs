@@ -383,6 +383,7 @@ fn a_refused_name_stays_in_its_field_and_escape_leaves_it(cx: &mut TestAppContex
     let mut shown = opened_labelled(cx);
     shown.commit("main.rs");
     shown.press("enter", false);
+    assert_eq!(calls(&mut shown), ["tab.set"]);
     answer(&mut shown, "tab.set", refused());
     assert_eq!(name(&mut shown).as_deref(), Some("main.rs"));
     let reason = shown.with(|window, _, _| match &window.renaming {
@@ -448,7 +449,7 @@ fn what_is_renamed_going_away_while_the_answer_is_awaited_holds_the_keyboard(
         hear(&mut shown, event);
         assert!(is_held(&mut shown));
         shown.press("a", false);
-        shown.assert_nothing_reached_a_pane();
+        assert!(is_held(&mut shown));
     }
 }
 

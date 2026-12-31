@@ -8,7 +8,7 @@
 use super::*;
 use crate::client::CallTag;
 use crate::closing::Target;
-use crate::rename::{self, Field, Save, Thing};
+use crate::rename::{self, Field, Thing};
 
 /// What the bar is told to draw in place of a tab's name, if a tab is being renamed.
 pub(super) fn name_edit<'a>(
@@ -96,16 +96,12 @@ impl Phase {
             return None;
         };
         let record = attachment.tabs.iter().find(|record| record.id == tab)?;
-        let (method, label) = match field.save(record.label.as_deref()) {
-            Save::Nothing => return None,
-            Save::Unset => ("tab.unset", Value::Bool(true)),
-            Save::Set(name) => ("tab.set", Value::String(name)),
-        };
+        let (verb, label) = field.save(record.label.as_deref()).request()?;
         let params = Map::from_iter([
             ("target".to_owned(), Value::String(tab_target(session, tab))),
             ("label".to_owned(), label),
         ]);
-        Some(send_call(attachment, method, params))
+        Some(send_call(attachment, &format!("tab.{verb}"), params))
     }
 
     /// The key that is down, as far as is known.

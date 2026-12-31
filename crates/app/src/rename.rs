@@ -12,6 +12,7 @@
 use std::ops::Range;
 
 use gpui::{Keystroke, Modifiers};
+use serde_json::Value;
 use steg_sdk::{SessionId, TabId};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -341,6 +342,17 @@ pub(crate) enum Save {
     Unset,
     /// `set` with this label.
     Set(String),
+}
+
+impl Save {
+    /// The verb to call on the thing renamed and what to give it as `label`, if anything.
+    pub(crate) fn request(self) -> Option<(&'static str, Value)> {
+        match self {
+            Self::Nothing => None,
+            Self::Unset => Some(("unset", Value::Bool(true))),
+            Self::Set(name) => Some(("set", Value::String(name))),
+        }
+    }
 }
 
 /// What is being renamed.

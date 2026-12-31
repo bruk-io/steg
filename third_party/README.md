@@ -12,6 +12,8 @@ file and the task's own notes stated - that number double-counted a stray copy, 
 below): `ghostty/` is 23 MB, `ghostty-vt-zig-deps/` is 7.1 MB, `ghostty-vt-patched/` is 500 KB,
 about 30.5 MB added to the repository in total.
 
+`ghostty/` also carries one patch to the engine itself, `ghostty-wrap-marks.patch` (below).
+
 ## `ghostty/`
 
 Ghostty's own source, exactly as `ghostty-vt-sys` 0.8.0 downloads and verifies it, extracted
@@ -25,7 +27,8 @@ here instead so `cargo build` never has to fetch it:
 
 These are the same values in `ghostty-vt-sys`'s own `GHOSTTY.lock` (in the crate, under
 `~/.cargo/registry/src/*/ghostty-vt-sys-0.8.0+*/GHOSTTY.lock`, or the registry's own copy of the
-crate). Fetched, sha256-verified against that value, and extracted with nothing else changed - no
+crate). Fetched, sha256-verified against that value, and extracted with nothing else changed but
+steg's one patch (below) - no
 `zig-pkg/` to remove, because the published tarball doesn't carry one; that directory only
 appears as a build-time artifact once Zig's own package manager runs against this tree (see
 below), and `ghostty-vt-sys`'s `build.rs` never copies it out of a `GHOSTTY_SOURCE_DIR` anyway
@@ -39,6 +42,82 @@ the kind of surprise a vendored copy should not introduce.
 `.cargo/config.toml` points `GHOSTTY_SOURCE_DIR` here, so `ghostty-vt-sys`'s `build.rs` takes its
 first lookup branch (a directory with `build.zig` at `GHOSTTY_SOURCE_DIR`) and never reaches the
 download path.
+
+### `ghostty-wrap-marks.patch`: the one change to the engine
+
+The engine marks a row that wrapped (`wrap`) and the row it wrapped onto (`wrap_continuation`),
+and keeps both when a program rewrites either by placing the cursor, erases or deletes on the
+second, inserts characters, narrows or widens without reflow, scrolls a region up from under the
+row above it, or clears a prompt on resize. It also marks a row as continuing when a wrap goes to
+a side margin or stays on its row, and wraps whatever row is under a cursor whose wrap was left
+pending over a scroll or a restore. steg joins two rows where both marks are set
+(`crates/kernel/src/wrap.rs`), so it joined text that was not one line on the screen
+(`copy-a-wrapped-line-as-one-line` C1; the owner chose the patch on 2026-12-29).
+
+The patch:
+
+- clears `wrap_continuation` when the cell at either side of a join is replaced or removed, other
+  than by the wrap itself. The cell before the join is the last of the row's text: a column short
+  of the edge where the last cell is the gap before a wide character, and half of a wide character
+  takes the other half with it;
+- clears it when a scrolled region discards the row its new top row continued, and when lines move
+  inside side margins that reach an edge;
+- has a wrap clear the mark under the row it leaves, and join only where the cell it leaves is
+  still the one written in the last column (a saved cursor keeps which that was);
+- clears `wrap` and `wrap_continuation` on every row when the width changes without reflow, and
+  `wrap` on the last row a scrolled clear keeps above a screen with no scrollback;
+- keeps the gap before a wide character as a gap when that character is written over another.
+
+It errs towards keeping a break: a program that redraws only the second row of a line that did
+wrap, as zsh and bash can while a command is typed across the edge, loses that join, and a wrap at
+a side margin is never joined.
+
+**Known limits, accepted by the owner on 2026-12-30** (pull request 536):
+
+- A program that redraws only the changed cells of a row that really wrapped, leaving the cells at
+  both sides of the join, can leave a join between two unrelated lines. Neovim with line numbers and
+  a sign column does this on some screens. The patch keeps a join through a rewrite that leaves
+  those cells alone, as `rewriting_part_of_the_first_row_keeps_the_line_one_line` and
+  `rewriting_the_middle_of_both_rows_keeps_the_line_one_line` in `crates/kernel/src/terminal.rs`
+  assert, and both tests stand.
+- A real wrapped line in vim, less or nano is not joined, and nor is a command typed at a prompt
+  past the edge.
+
+Drag copy (`copy-a-wrapped-line-as-one-line` task 03) would join by default, so both limits are to
+be reconsidered before it is built.
+
+Reflow joins rows by `wrap`, which the patch leaves alone when it breaks a join by rewriting. So a
+resize that reflows puts such rows on one row of the screen, as upstream does, and they are then
+read as one line. Reflow also reads `wrap_continuation` (`PageList.zig`): a blank row that carries
+it gets no row of its own, and it is counted when the cursor is placed. So where a wrapped line's
+second row has been erased and there is text below, upstream pulls that text up onto the first row
+on a resize (`abcdefghij` + `zz` becomes `abcdefghijzz`); patched, it stays on its own line, with
+the cursor.
+
+`crates/kernel/src/terminal/wrap_property.rs` runs random operations and checks every join after
+each. Run it after any change here.
+
+It changes `src/terminal/Terminal.zig` and `src/terminal/Screen.zig`, and each change is marked
+`steg`. The API is unchanged, so the wrapper and its bindings are as they were.
+
+**The build does not watch the engine's source** (`ghostty-vt-sys`'s `build.rs`), so
+`.cargo/config.toml` names the patch by its hash in `GHOSTTY_SOURCE_URL`, which that build does
+watch and which it otherwise reads only to download the source. After editing the engine,
+from the repository's root:
+
+```sh
+git diff --relative=third_party/ghostty <commit before the patch> -- third_party/ghostty \
+    > third_party/ghostty-wrap-marks.patch
+shasum -a 256 third_party/ghostty-wrap-marks.patch   # put this in .cargo/config.toml
+```
+
+`just test-tools` fails while the stamp or the patch does not match the source.
+
+**Re-verifying it** is the fetch-and-verify above into a scratch directory, then
+`patch -p1 < third_party/ghostty-wrap-marks.patch` in that pristine tree, which must then equal
+`third_party/ghostty/` but for the removed git dotfiles. On a new engine version, apply it again,
+and check it against every place that version writes, removes or shifts cells: the kernel's tests
+of joined text (`crates/kernel/src/terminal.rs`) are the proof.
 
 **A `zig-pkg/` directory can still reappear here, and must never be committed if it does.** It
 is not written by `cargo build` (that copies this tree into `$OUT_DIR/src` first, skipping
@@ -270,7 +349,7 @@ open against `prabirshrestha/gpui-cn` - not opened by this task.
 
 A newer `ghostty-vt-sys` release pins a newer Ghostty commit in its own `GHOSTTY.lock`. To move
 to it: read the new commit/version/sha256/url from that lock file, repeat the fetch-and-verify
-above into `ghostty/`, and rebuild `-Demit-lib-vt` against it with an **empty**
+above into `ghostty/`, apply `ghostty-wrap-marks.patch` again (above), and rebuild `-Demit-lib-vt` against it with an **empty**
 `ZIG_GLOBAL_CACHE_DIR` and network allowed once - the error messages name exactly which packages
 are missing, the same way building against this pin did. Re-derive `ghostty-vt-zig-deps/` from
 whatever that run actually asks for across both Darwin targets; a newer Ghostty commit is not

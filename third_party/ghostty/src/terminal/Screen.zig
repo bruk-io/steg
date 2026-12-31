@@ -1377,6 +1377,10 @@ pub fn cursorScrollRegionUp(self: *Screen, limit: usize) !void {
     self.pages.invalidateNodeLayout(pin.node);
     fastmem.rotateOnce(Row, rows);
 
+    // steg: the row the region's top row continued has gone. A region at
+    // the top of the screen has no row above it to be joined to.
+    if (self.cursor.y != limit) rows[0].wrap_continuation = false;
+
     // Mark the whole page as dirty.
     //
     // Technically we only need to mark the rotated rows but this is
@@ -1447,6 +1451,11 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
     // never changes, the cursor's style ref stays valid and no style
     // accounting needs to be updated.
     self.cursor.page_pin.* = old_pin;
+
+    // steg: as at the end of cursorScrollRegionUp.
+    if (self.cursor.y != limit) self.pages.pin(.{ .active = .{
+        .y = @intCast(self.cursor.y - limit),
+    } }).?.rowAndCell().row.wrap_continuation = false;
 
     // We do, however, need to refresh the cached page row and cell,
     // because the row contents at our pin position changed (it now
@@ -1762,6 +1771,12 @@ pub inline fn scrollClear(self: *Screen) !void {
         self.cursorReload();
     }
 
+    // steg: a screen with no scrollback discards rows from its own top, so
+    // the last row kept above it would be joined to whatever comes there.
+    if (self.no_scrollback) {
+        if (self.pages.getTopLeft(.active).up(1)) |p| p.rowAndCell().row.wrap = false;
+    }
+
     if (comptime build_options.kitty_graphics) {
         // No matter what, scrolling marks our image state as dirty since
         // it could move placements. If there are no placements or no images
@@ -1839,6 +1854,8 @@ pub fn clearRows(
                 // We need to preserve other row attributes since we only
                 // cleared unprotected cells.
                 row.cells = cells_offset;
+                // steg: cells at its edges may have gone.
+                row.wrap_continuation = false;
             } else {
                 self.clearCells(page, row, cells);
                 row.* = .{ .cells = cells_offset };
@@ -2224,6 +2241,9 @@ pub inline fn resize(
         self.cursor.hyperlink = null;
     }
 
+    // steg: see the end of this function.
+    const steg_resized = !opts.reflow and opts.cols != self.pages.cols;
+
     // Perform the resize operation.
     try tw.check(.pages);
     try self.pages.resize(.{
@@ -2244,6 +2264,17 @@ pub inline fn resize(
 
     // Resizing moves image placements, so mark their geometry as dirty.
     if (comptime build_options.kitty_graphics) self.kitty_images.markDirty();
+
+    // steg: with a new width and no reflow, no row ends where it did, so none
+    // wraps onto the next any longer.
+    if (steg_resized) {
+        var it = self.pages.rowIterator(.right_down, .{ .screen = .{} }, null);
+        while (it.next()) |p| {
+            const row = p.rowAndCell().row;
+            row.wrap = false;
+            row.wrap_continuation = false;
+        }
+    }
 
     // If we have no scrollback and we shrunk our rows, we must explicitly
     // erase our history. This is because PageList always keeps at least
@@ -2385,6 +2416,8 @@ fn clearPromptForRedraw(
                 const row = self.cursor.page_row;
                 const cells = page.getCells(row);
                 self.clearCells(page, row, cells);
+                // steg: the cells at its edges have gone.
+                row.wrap_continuation = false;
             },
 
             .true => {
@@ -2411,6 +2444,8 @@ fn clearPromptForRedraw(
                     const row = pin.rowAndCell().row;
                     const cells = page.getCells(row);
                     self.clearCells(page, row, cells);
+                    // steg: the cells at its edges have gone.
+                    row.wrap_continuation = false;
                 }
             },
         }

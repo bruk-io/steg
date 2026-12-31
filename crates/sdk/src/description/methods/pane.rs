@@ -405,12 +405,19 @@ pub(super) fn pane_methods() -> Vec<Method> {
                       server keeps comes first, oldest to newest, ahead of the screen; \
                       `pane.page` fetches scrollback a part at a time. `scrollback` returns \
                       nothing while a full-screen program has the alternate screen up: ask again \
-                      once it has left. Works on a pane whose program has ended."
+                      once it has left. With `unwrap`, a line that wrapped is one line: nothing is put \
+                      between the rows it covers, and whitespace is trimmed from the end of the \
+                      line only, not of each row. A line break the program printed is kept, and \
+                      so is one where a row was rewritten after it wrapped. Without `scrollback`, \
+                      a line that began above the screen starts at the screen's first row. Works \
+                      on a pane whose program has ended."
                 .into(),
             params: vec![
                 target("The pane to capture. Defaults to the current pane"),
                 switch("scrollback", "Include scrollback, not just the screen")
                     .with_off_summary("Only the screen (the default)"),
+                switch("unwrap", "Print a line that wrapped as one line")
+                    .with_off_summary("One line for each row (the default)"),
             ],
             returns: Returns::Text,
             errors: vec![

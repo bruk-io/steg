@@ -236,6 +236,7 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--submit` | `pane send` | Send the text as a paste, then Return (section 9) |
 | `--no-paste` | `pane send` | With `--submit`, send the text exactly as given, then Return (section 9) |
 | `--scrollback` | `pane capture` | Include scrollback, not just the screen |
+| `--unwrap` | `pane capture` | Print a line that wrapped as one line. A line break the program printed is kept, within the limits under this table |
 | `--for` | `wait`, `event watch` | For `event watch`, which events to keep: the names come from the API description's event records (R38). For `pane wait`, what to wait for: in M1 the only condition is `exit`, the pane's program ending; it is a condition of its own and not an event name. Either way the CLI checks the word before any request, and an unknown one is status 2 |
 | `--timeout <seconds>` | `wait`, `watch` | Give up after this long, with status 1. For `pane wait`, `0` and negative values are in section 6 |
 | `--by <cells>` | `pane resize` | How far to move the border, in character cells |
@@ -246,6 +247,13 @@ Outside a steg terminal there is no context, but a command that needs a target a
 | `--focus`, `--no-focus` | `session new`, `tab new`, `pane split` | Whether the new thing takes focus. It does by default |
 | `--wrap` | `pane focus` | With `--direction`, continue from the other side at the edge |
 | `--client <target>` | `session focus` | The client that is asked to show the session |
+
+Known limits of `pane capture --unwrap`, accepted by the owner on 30 December 2026:
+
+- **Two unrelated lines can come out joined.** A program that redraws only the changed cells of a row that really wrapped can leave the join standing when the two rows no longer hold one line. Neovim with line numbers and a sign column does this on some screens.
+- **Some wrapped lines stay split.** A real wrapped line shown in vim, less or nano is not joined, and nor is a command typed at a shell prompt past the edge of the pane. A program's output is.
+
+Both are to be reconsidered before a drag copy, which would join by default, is built (`copy-a-wrapped-line-as-one-line` task 03).
 
 ## 6. Input, output and exit status
 
@@ -318,7 +326,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `pane resize` | pane | `--direction`, `--by <cells>` |
 | `pane swap` | pane | `--with <target>` |
 | `pane send` | pane | stdin or `--text`, with `--paste`, `--submit` and `--no-paste`; or `--key`, one or more. Section 9 |
-| `pane capture` | pane | `--scrollback` |
+| `pane capture` | pane | `--scrollback`, `--unwrap` |
 | `pane page` | pane | `--epoch`, `--offset`, `--rows`, all required: the row to start from, by its own identity, and how many |
 | `pane find` | pane | `--text`, required. To go on from an earlier answer, `--epoch`, `--offset` and `--column` together. Case is ignored |
 | `pane wait` | pane | `--for exit`, `--timeout` |
@@ -412,7 +420,7 @@ Checked on 2026-11-14 against Rex's own documentation (the pages are listed in d
 | Completion and version | `rex completion zsh`, `rex version` | The same | |
 | Starting the server | `--autostart`, on by default | The same | |
 | When a program ends | The pane closes unless `--keep-open` | A pane started with a program stays; a shell pane closes | The app's design, and `pane wait` |
-| Capture | Screen and scrollback together, `--format` of text, html or vt, `--trim`, `--unwrap` | The screen as text, scrollback with `--scrollback` (R35) | R35 asks for text; the rest is M2 at the earliest |
+| Capture | Screen and scrollback together, `--format` of text, html or vt, `--trim`, `--unwrap` | The screen as text, scrollback with `--scrollback` (R35), wrapped lines as one with `--unwrap` | R35 asks for text; `--unwrap` is in M1 (`copy-a-wrapped-line-as-one-line` R7); the rest is M2 at the earliest |
 | Events | `rex events` streams and the caller filters | `event watch --for <event>` filters on the server | Less traffic, and one fewer tool in an agent's loop |
 | Pane kinds | `rex block new FLAVOR`, `rex block types` | Every pane is a terminal; a viewer is a program in one (doc-1 section 5.14) | One rendering path, and R12 keeps the door open |
 | Port forwarding | `rex forward new, open, share, ls, close` | Out of scope (doc-1 section 10) | SSH is the only remote transport |

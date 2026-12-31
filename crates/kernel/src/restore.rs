@@ -4,8 +4,9 @@
 //! an identifier, a command, a title, a status or anything a program
 //! printed, so none of those can be saved.
 
-use steg_sdk::{Colour, Layout, Orientation, Ratio};
+use steg_sdk::{Colour, Layout, Orientation, PaneId, PaneKind, Program, Ratio};
 
+use crate::label;
 use crate::pane::Pane;
 use crate::session::Session;
 use crate::tab::Tab;
@@ -85,6 +86,105 @@ impl Tree {
             sessions: self.sessions().iter().map(saved_session).collect(),
         }
     }
+
+    /// Adds the sessions of `saved`, in order, and gives their panes. Each
+    /// session keeps its key. A label steg would now refuse is dropped.
+    ///
+    /// Every pane runs a shell, whatever ran in it before, in the folder
+    /// `folder_for` gives for its saved one, and is marked restored. The
+    /// caller starts the shells.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: each pane is new, so has no program yet.
+    pub fn restore(
+        &mut self,
+        saved: &Arrangement,
+        mut folder_for: impl FnMut(Option<&str>) -> String,
+    ) -> Vec<PaneId> {
+        let mut labels = Vec::new();
+        let mut names = Vec::new();
+        let mut restored = Vec::new();
+        for session in &saved.sessions {
+            let id = self.ids.next_session();
+            let mut tabs = Vec::new();
+            for tab in &session.tabs {
+                let tab_id = self.ids.next_tab();
+                let mut panes = Vec::new();
+                let layout = self.restore_layout(&tab.layout, &mut panes);
+                let ids: Vec<PaneId> = panes.iter().map(|(pane, _)| pane.id()).collect();
+                for (pane, saved) in &mut panes {
+                    let program = Program::Shell {
+                        cwd: folder_for(saved.folder.as_deref()),
+                    };
+                    let tick = self.tick();
+                    pane.start_program(program, tick)
+                        .expect("a pane just made has no program");
+                    pane.set_restored(true);
+                    names.push((pane.id(), saved.generated_name.clone()));
+                    if let Some(label) = &saved.label {
+                        labels.push((pane.id(), label.clone()));
+                    }
+                }
+                restored.extend(&ids);
+                let current = ids.get(tab.current_pane).unwrap_or(&ids[0]);
+                tabs.push(Tab::restored(
+                    tab_id,
+                    accepted(tab.label.as_deref()),
+                    panes.into_iter().map(|(pane, _)| pane).collect(),
+                    layout,
+                    *current,
+                    tab.filled_pane.and_then(|at| ids.get(at).copied()),
+                ));
+            }
+            let Some(current) = tabs.get(session.current_tab).or_else(|| tabs.first()) else {
+                continue;
+            };
+            let current = current.id();
+            self.sessions.push(Session::restored(
+                id,
+                session.key,
+                accepted(session.label.as_deref()),
+                session.colour,
+                tabs,
+                current,
+            ));
+        }
+        self.restore_names(names, labels);
+        restored
+    }
+
+    /// The splits of `saved` with new panes at the leaves, which are added to
+    /// `panes` in position order.
+    fn restore_layout<'a>(
+        &mut self,
+        saved: &'a SavedLayout,
+        panes: &mut Vec<(Pane, &'a SavedPane)>,
+    ) -> Layout {
+        match saved {
+            SavedLayout::Pane(pane) => {
+                let id = self.ids.next_pane();
+                panes.push((Pane::new(id, PaneKind::Terminal), pane));
+                Layout::Pane(id)
+            }
+            SavedLayout::Split {
+                orientation,
+                ratio,
+                first,
+                second,
+            } => Layout::Split {
+                orientation: *orientation,
+                ratio: *ratio,
+                first: Box::new(self.restore_layout(first, panes)),
+                second: Box::new(self.restore_layout(second, panes)),
+            },
+        }
+    }
+}
+
+/// The label, unless steg would now refuse it.
+fn accepted(label: Option<&str>) -> Option<String> {
+    label::validate(label.map(str::to_owned)).ok().flatten()
 }
 
 fn saved_session(session: &Session) -> SavedSession {
@@ -145,6 +245,7 @@ mod tests {
 
     use super::{SavedLayout, SavedPane};
     use crate::moment::Moment;
+    use crate::pane::Pane;
     use crate::tree::Tree;
 
     /// The panes of a layout, in position order.
@@ -246,5 +347,95 @@ mod tests {
 
         assert_eq!(saved.sessions[0].key, first);
         assert_ne!(saved.sessions[1].key, first);
+    }
+
+    /// Splits with unequal ratios, three tabs, labels, a colour, a current tab
+    /// and pane and a filled pane.
+    fn arranged() -> Tree {
+        let mut tree = Tree::new();
+        let session = tree.new_session(Some("work".to_owned())).unwrap();
+        tree.session_mut(session).unwrap().set_colour(Colour::Pink);
+        let left = tree.session(session).unwrap().tabs()[0].current();
+        let right = tree
+            .split_pane(left, Direction::Right, PaneKind::Terminal)
+            .unwrap();
+        let below = tree
+            .split_pane(right, Direction::Down, PaneKind::Terminal)
+            .unwrap();
+        tree.resize_pane(left, Direction::Right, Ratio::new(700).unwrap())
+            .unwrap();
+        tree.resize_pane(right, Direction::Down, Ratio::new(250).unwrap())
+            .unwrap();
+        tree.set_pane_label(below, Some("logs".to_owned())).unwrap();
+        tree.fill_pane(right).unwrap();
+        let second = tree.new_tab(session, Some("second".to_owned())).unwrap();
+        tree.new_tab(session, None).unwrap();
+        tree.focus_tab(second).unwrap();
+        tree.new_session(None).unwrap();
+        let panes: Vec<_> = tree.all_panes().map(Pane::id).collect();
+        for pane in panes {
+            let program = Program::Shell {
+                cwd: "/tmp".to_owned(),
+            };
+            tree.start_program(pane, program).unwrap();
+        }
+        tree
+    }
+
+    fn saved_folder(folder: Option<&str>) -> String {
+        folder.unwrap_or("/home").to_owned()
+    }
+
+    #[test]
+    fn a_restored_tree_has_the_same_arrangement_with_every_pane_marked() {
+        let saved = arranged().arrangement();
+        let mut tree = Tree::new();
+
+        let panes = tree.restore(&saved, saved_folder);
+
+        assert_eq!(tree.arrangement(), saved);
+        assert_eq!(panes.len(), 6);
+        for pane in tree.all_panes() {
+            assert!(pane.restored());
+            assert!(matches!(pane.program(), Some(Program::Shell { .. })));
+        }
+    }
+
+    #[test]
+    fn a_name_or_label_steg_would_refuse_is_dropped_and_the_rest_restored() {
+        let mut saved = arranged().arrangement();
+        saved.sessions[0].label = Some("a/b".to_owned());
+        saved.sessions[0].tabs[1].label = Some("123".to_owned());
+        let SavedLayout::Split { first, second, .. } = &mut saved.sessions[0].tabs[0].layout else {
+            panic!("a split");
+        };
+        let SavedLayout::Pane(left) = first.as_mut() else {
+            panic!("a pane");
+        };
+        left.label = Some("@left".to_owned());
+        let taken = left.generated_name.clone();
+        let SavedLayout::Split { first: right, .. } = second.as_mut() else {
+            panic!("a split");
+        };
+        let SavedLayout::Pane(right) = right.as_mut() else {
+            panic!("a pane");
+        };
+        right.label = Some(taken.to_uppercase());
+        right.generated_name = taken.clone();
+        let mut tree = Tree::new();
+
+        tree.restore(&saved, saved_folder);
+
+        let restored = tree.arrangement();
+        let session = &restored.sessions[0];
+        assert_eq!(session.label, None);
+        assert_eq!(session.tabs[1].label, None);
+        let held = panes(&session.tabs[0].layout);
+        assert_eq!(held[0].label, None);
+        assert_eq!(held[0].generated_name, taken);
+        assert_eq!(held[1].label, None);
+        assert_ne!(held[1].generated_name, taken);
+        assert!(!held[1].generated_name.is_empty());
+        assert_eq!(held[2].label.as_deref(), Some("logs"));
     }
 }

@@ -70,7 +70,7 @@ use crate::front::{Front, Groups};
 use crate::outbound::{EnqueueDataError, Outbound};
 use crate::process;
 use crate::program_input::{Intake, ProgramInput};
-use crate::pty::{LaunchSpec, ProgramLauncher};
+use crate::pty::{LaunchSpec, ProgramLauncher, SpawnedProgram};
 
 /// doc-9 R15's default scrollback, in lines. Not exposed as a parameter
 /// here: nothing in this task's acceptance criteria needs a different
@@ -1323,8 +1323,73 @@ pub fn start(
     events: Sender<PaneEvent>,
     attach_tick: Duration,
 ) -> Result<PaneHandle, Error> {
-    let (cols, rows) = spec.size;
     let spawned = launcher.spawn(&spec)?;
+    start_spawned(spec, spawned, pane, launcher, events, attach_tick)
+}
+
+/// [`start`] for a pane whose program could not be started: it prints `why` and
+/// ends with status 127, and `launcher` is what a later run of it uses.
+pub(crate) fn start_unstartable(
+    spec: LaunchSpec,
+    why: &str,
+    pane: PaneId,
+    launcher: Arc<dyn ProgramLauncher>,
+    events: Sender<PaneEvent>,
+    attach_tick: Duration,
+) -> Result<PaneHandle, Error> {
+    let why: String = why
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let said = format!("steg could not start a shell here: {why}\r\n");
+    let spawned = SpawnedProgram {
+        writer: Box::new(std::io::sink()),
+        reader: Box::new(std::io::Cursor::new(said.into_bytes())),
+        resize: Box::new(|_, _| Ok(())),
+        foreground_pgid: Box::new(|| None),
+        child: Box::new(NeverStarted),
+        open_attempts: 1,
+    };
+    start_spawned(spec, spawned, pane, launcher, events, attach_tick)
+}
+
+/// The child of a run with no process.
+#[derive(Debug)]
+struct NeverStarted;
+
+impl portable_pty::ChildKiller for NeverStarted {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(NeverStarted)
+    }
+}
+
+impl portable_pty::Child for NeverStarted {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        self.wait().map(Some)
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        Ok(portable_pty::ExitStatus::with_exit_code(127))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+}
+
+fn start_spawned(
+    spec: LaunchSpec,
+    spawned: SpawnedProgram,
+    pane: PaneId,
+    launcher: Arc<dyn ProgramLauncher>,
+    events: Sender<PaneEvent>,
+    attach_tick: Duration,
+) -> Result<PaneHandle, Error> {
+    let (cols, rows) = spec.size;
     // A retry is never silent (TASK-1.112): sent right away, before
     // anything else below - the first thing that could observe this
     // pane at all is this same caller, synchronously, so there is no

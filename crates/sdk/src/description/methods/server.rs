@@ -48,6 +48,21 @@ pub(super) fn server_fields() -> Vec<Field> {
             ValueKind::Text,
             "Where that unused layout file is, empty otherwise",
         ),
+        field(
+            "restores",
+            ValueKind::Boolean,
+            "Whether the next server brings the sessions, tabs and splits back",
+        ),
+        field(
+            "restored_sessions",
+            ValueKind::Integer,
+            "How many sessions it restored when it started",
+        ),
+        field(
+            "restored_panes",
+            ValueKind::Integer,
+            "How many panes it restored when it started",
+        ),
     ]
 }
 

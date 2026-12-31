@@ -128,8 +128,8 @@ pub struct SizeChanged {
 /// This is the whole structure doc-15 calls "a server's tree" (R85) and
 /// later tasks call simply "the tree" (TASK-1.46's title).
 pub struct Tree {
-    ids: Ids,
-    sessions: Vec<Session>,
+    pub(crate) ids: Ids,
+    pub(crate) sessions: Vec<Session>,
     clients: Vec<Client>,
     /// Advances every time a client sends input or declares a size
     /// (TASK-1.42, decision-6): not a clock, nothing reads real time here —
@@ -224,7 +224,7 @@ impl Tree {
 
     /// Advances the tree's own activity counter and returns the new tick -
     /// the kernel's own state, not a clock (`.claude/rules/kernel.md`).
-    fn tick(&mut self) -> u64 {
+    pub(crate) fn tick(&mut self) -> u64 {
         self.activity += 1;
         self.activity
     }
@@ -471,6 +471,36 @@ impl Tree {
             .and_then(|tab| tab.pane_mut(pane))
             .expect("just inserted this pane into the tree")
             .set_generated_name(name);
+    }
+
+    /// Gives restored panes their generated names and labels, as far as the
+    /// rules allow: a name or label another pane has, or that steg would not
+    /// take, is dropped, and a pane left with no name gets a new one.
+    pub(crate) fn restore_names(
+        &mut self,
+        names: Vec<(PaneId, String)>,
+        labels: Vec<(PaneId, String)>,
+    ) {
+        let mut unnamed = Vec::new();
+        for (pane, name) in names {
+            let taken = name.is_empty()
+                || label::validate(Some(name.clone())).is_err()
+                || self
+                    .reserved_names(pane)
+                    .any(|reserved| label::eq_ignoring_case(reserved, &name));
+            if taken {
+                unnamed.push(pane);
+            } else if let Ok(pane) = self.pane_anywhere_mut(pane) {
+                pane.set_generated_name(name);
+            }
+        }
+        for (pane, label) in labels {
+            // A refused label is dropped, and the rest is restored.
+            let _ = self.set_pane_label(pane, Some(label));
+        }
+        for pane in unnamed {
+            self.mint_and_assign_pane_name(pane);
+        }
     }
 
     /// Sets or clears `pane`'s own label (doc-2 section 4).
@@ -1090,6 +1120,17 @@ impl Tree {
             .and_then(|tab| tab.pane_mut(id))
             .ok_or(Error::PaneNotFound(id))?
             .clear_status();
+        Ok(())
+    }
+
+    /// Has this shell pane stay, ended, when what it runs ends, because its shell could not be
+    /// started (`restore-layout-after-restart` R10). Running it again ends that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no tab in the tree holds a pane with that id.
+    pub fn hold_pane_open(&mut self, id: PaneId) -> Result<(), Error> {
+        self.pane_anywhere_mut(id)?.hold_open();
         Ok(())
     }
 

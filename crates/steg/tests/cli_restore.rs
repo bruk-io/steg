@@ -613,3 +613,384 @@ fn server_show_says_why_a_layout_was_not_restored_and_where_it_is() {
     assert!(plain.contains("it is damaged or cut short"), "{plain}");
     assert!(plain.contains(copy), "{plain}");
 }
+
+/// Splits a session's first tab, names things, colours it and makes
+/// two more tabs, then fills a pane and leaves the second tab current.
+fn arrange(socket: &Path) -> String {
+    let session = ok(socket, &["session", "new", "--label", "work", "-q"]);
+    ok(socket, &["session", "set", &session, "--colour", "pink"]);
+    let first = json(&steg(&["pane", "list", "work:1", "--json"], socket))[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let split = |from: &str, direction: &str| {
+        let from = format!("@{from}");
+        ok(
+            socket,
+            &["pane", "split", &from, "--direction", direction, "-q"],
+        )
+    };
+    let right = split(&first, "right");
+    let below = split(&right, "down");
+    ok(
+        socket,
+        &["pane", "set", &format!("@{below}"), "--label", "logs"],
+    );
+    ok(socket, &["tab", "new", &session, "--label", "second"]);
+    ok(socket, &["tab", "new", &session]);
+    ok(socket, &["tab", "focus", "work:1"]);
+    ok(socket, &["pane", "set", &format!("@{right}"), "--zoomed"]);
+    ok(socket, &["tab", "focus", "work:second"]);
+    ok(socket, &["session", "new", "--label", "other"]);
+    session
+}
+
+/// `session list` and, for each session, its tabs and panes, with every
+/// identifier replaced by the order it is met in, and without what is not
+/// restored: titles, statuses, sizes and how the pane's program is doing.
+fn picture(socket: &Path) -> String {
+    let mut ids: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    let sessions = json(&steg(&["session", "list", "--json"], socket));
+    for session in sessions.as_array().expect("sessions") {
+        let session_id = session["id"].as_str().expect("an id").to_owned();
+        lines.push(format!(
+            "session {} {} current {}",
+            session["label"], session["colour"], session["current_tab"]
+        ));
+        ids.push(session_id.clone());
+        let tabs = json(&steg(&["tab", "list", &session_id, "--json"], socket));
+        for tab in tabs.as_array().expect("tabs") {
+            let tab_id = tab["id"].as_str().expect("an id").to_owned();
+            ids.push(tab_id.clone());
+            let target = format!("{session_id}:{tab_id}");
+            let panes = json(&steg(&["pane", "list", &target, "--json"], socket));
+            for pane in panes.as_array().expect("panes") {
+                ids.push(pane["id"].as_str().expect("an id").to_owned());
+                lines.push(format!(
+                    "pane {} {} {} {}",
+                    pane["id"], pane["name"], pane["label"], pane["cwd"]
+                ));
+            }
+            lines.push(format!(
+                "tab {} {} {} current {} zoomed {} {}",
+                tab["id"],
+                tab["label"],
+                tab["position"],
+                tab["current_pane"],
+                tab["zoomed"],
+                tab["layout"]
+            ));
+        }
+    }
+    let mut text = lines.join("\n");
+    for (at, id) in ids.iter().enumerate() {
+        text = text.replace(id, &format!("<{at}>"));
+    }
+    text
+}
+
+/// The labels of the sessions, in order.
+fn session_labels(socket: &Path) -> Vec<String> {
+    json(&steg(&["session", "list", "--json"], socket))
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|session| session["label"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Changes the layout file a stopped server left.
+fn edit_layout(socket: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut layout = layout_of(socket);
+    change(&mut layout);
+    let folder = state_home(socket).join("steg");
+    let name = state_files(socket)
+        .into_iter()
+        .find(|name| name.starts_with("layout") && name.ends_with(".json"))
+        .expect("a layout");
+    std::fs::write(folder.join(name), layout.to_string()).expect("the layout can be written");
+}
+
+#[test]
+fn a_saved_label_steg_now_refuses_is_dropped_and_the_rest_restored() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    ok(&socket, &["session", "new", "--label", "one"]);
+    ok(&socket, &["session", "new", "--label", "two"]);
+    stop(&|args| steg(args, &socket), &socket);
+
+    edit_layout(&socket, |layout| {
+        layout["sessions"][0]["label"] = "no/longer".into();
+    });
+
+    assert_eq!(session_labels(&socket), ["", "two"]);
+}
+
+#[test]
+fn a_new_server_has_the_arrangement_of_the_last() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    arrange(&socket);
+    // Unequal ratios, which only a client with a size can ask for, so they are
+    // put in the file and restored once before the picture is taken.
+    stop(&|args| steg(args, &socket), &socket);
+    edit_layout(&socket, |layout| {
+        let split = &mut layout["sessions"][0]["tabs"][0]["layout"];
+        split[0]["ratio"] = 700.into();
+        split[2]["ratio"] = 250.into();
+    });
+    let before = picture(&socket);
+    assert!(
+        before.contains("0.7") && before.contains("0.25"),
+        "{before}"
+    );
+    let held = json(&steg(&["session", "list", "--json"], &socket))[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+
+    stop(&|args| steg(args, &socket), &socket);
+
+    // The first command starts the next server, and is answered with them.
+    assert_eq!(picture(&socket), before);
+    let stale = steg(&["session", "show", &held], &socket);
+    assert_eq!(stale.status.code(), Some(3));
+    let record = json(&steg(&["server", "show", "--json"], &socket));
+    assert_eq!(record["restores"], true);
+    assert_eq!(record["restored_sessions"], 2);
+    assert_eq!(record["restored_panes"], 6);
+}
+
+/// Makes two sessions on an explicit server, ends it with `signal` once the
+/// layout is saved, and gives the socket the next server is started on.
+fn two_sessions_after(signal: &str, explicit_next: bool) {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let mut server = start_server(&socket, &[], &[]);
+    ok(&socket, &["session", "new", "--label", "one"]);
+    ok(&socket, &["session", "new", "--label", "two"]);
+    until("both sessions were never saved", || {
+        state_files(&socket)
+            .iter()
+            .any(|name| name == "layout.json" || name.ends_with(".json"))
+            && layout_of(&socket)["sessions"][1]["label"] == "two"
+    });
+
+    send(signal, &server);
+    let mut ended = false;
+    until("the server never ended", || {
+        ended = server.try_wait().expect("waiting").is_some();
+        ended
+    });
+
+    let mut next = explicit_next.then(|| {
+        // `SIGKILL` leaves the socket behind, which the next server clears.
+        let _ = std::fs::remove_file(&socket);
+        start_server(&socket, &[], &[])
+    });
+    assert_eq!(session_labels(&socket), ["one", "two"]);
+    if let Some(next) = &mut next {
+        send("TERM", next);
+        ends_cleanly(next, &socket);
+    }
+}
+
+#[test]
+fn the_sessions_come_back_after_sigterm() {
+    two_sessions_after("TERM", false);
+}
+
+#[test]
+fn the_sessions_come_back_after_sigint() {
+    two_sessions_after("INT", false);
+}
+
+#[test]
+fn the_sessions_come_back_after_sighup() {
+    two_sessions_after("HUP", false);
+}
+
+#[test]
+fn the_sessions_come_back_after_sigkill() {
+    two_sessions_after("KILL", false);
+}
+
+#[test]
+fn the_sessions_come_back_on_an_explicit_start() {
+    two_sessions_after("TERM", true);
+}
+
+/// The pane had a title and a status, and so had its tab; the next server's
+/// has neither.
+#[test]
+fn a_restored_pane_has_neither_the_title_nor_the_status_it_had() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let marker = "zqtitlezq";
+    let script = format!("printf '\\033]0;{marker}\\007\\033]9;{marker}\\007'; exec sleep 600");
+    ok(
+        &socket,
+        &[
+            "session", "new", "--label", "one", "--", "sh", "-c", &script,
+        ],
+    );
+    let pane = || json(&steg(&["pane", "list", "one:1", "--json"], &socket))[0].clone();
+    let tab = || json(&steg(&["tab", "list", "one", "--json"], &socket))[0].clone();
+    until("the program never set its title and status", || {
+        pane()["title"] == marker && !pane()["status"].is_null()
+    });
+    assert_eq!(tab()["title"], marker);
+
+    stop(&|args| steg(args, &socket), &socket);
+
+    let restored = pane();
+    assert_eq!(restored["restored"], true, "{restored}");
+    assert_ne!(restored["title"], marker, "{restored}");
+    assert!(restored["status"].is_null(), "{restored}");
+    assert_ne!(tab()["title"], marker);
+}
+
+/// With no client there is still a shell in each pane, and `pane send` needs
+/// `--force` to reach it.
+#[test]
+fn restored_shells_run_with_no_client_and_take_a_forced_send() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    ok(&socket, &["session", "new", "--label", "one"]);
+    ok(&socket, &["session", "new", "--label", "two"]);
+    stop(&|args| steg(args, &socket), &socket);
+
+    let mut server = start_server(&socket, &[], &[]);
+    until("the shells never started", || {
+        let children = Command::new("/usr/bin/pgrep")
+            .args(["-P", &server.id().to_string()])
+            .output()
+            .expect("pgrep runs");
+        String::from_utf8_lossy(&children.stdout).lines().count() == 2
+    });
+    let pane = "one:1.1";
+    let out = dir.path("ran");
+    let line = format!(" echo ran > {}\n", out.display());
+
+    let refused = steg(&["pane", "send", pane, "--text", &line], &socket);
+    assert_eq!(refused.status.code(), Some(1));
+    ok(&socket, &["pane", "send", pane, "--text", &line, "--force"]);
+
+    until("the shell never ran the line", || {
+        std::fs::read_to_string(&out).is_ok_and(|text| text == "ran\n")
+    });
+    send("TERM", &server);
+    ends_cleanly(&mut server, &socket);
+}
+
+#[test]
+fn a_command_pane_comes_back_as_a_shell_and_is_not_run_again() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let out = dir.path("runs");
+    let script = format!("echo ran >> {}; exec sleep 600", out.display());
+    ok(
+        &socket,
+        &[
+            "session", "new", "--label", "one", "--", "sh", "-c", &script,
+        ],
+    );
+    until("the command never ran", || {
+        std::fs::read_to_string(&out).is_ok_and(|text| text == "ran\n")
+    });
+
+    stop(&|args| steg(args, &socket), &socket);
+    let pane = json(&steg(&["pane", "list", "one:1", "--json"], &socket))[0].clone();
+
+    assert_eq!(pane["program"], "shell", "{pane}");
+    assert_eq!(pane["restored"], true);
+    // By the time the new shell has run a line, a command started with it would
+    // have run too.
+    let done = dir.path("done");
+    let line = format!(" echo done > {}\n", done.display());
+    ok(
+        &socket,
+        &["pane", "send", "one:1.1", "--text", &line, "--force"],
+    );
+    until("the shell never ran the line", || done.exists());
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "ran\n");
+    assert!(files_holding(&state_home(&socket), "sleep 600").is_empty());
+}
+
+/// Each restored shell starts where the last one was, or at home when that
+/// folder is gone or cannot be entered.
+#[test]
+fn a_restored_shell_starts_in_its_folder_or_at_home() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let base = dir.path("folders");
+    std::fs::create_dir(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let names = ["kept", "removed", "closed"];
+    let folders = names.map(|name| base.join(name));
+    for (name, folder) in names.iter().zip(&folders) {
+        std::fs::create_dir(folder).unwrap();
+        ok(&socket, &["session", "new", "--label", name]);
+        let line = format!(" cd {}\n", folder.display());
+        ok(
+            &socket,
+            &["pane", "send", &format!("{name}:1.1"), "--text", &line],
+        );
+    }
+    let cwd = |name: &str| {
+        json(&steg(
+            &["pane", "list", &format!("{name}:1"), "--json"],
+            &socket,
+        ))[0]["cwd"]
+            .as_str()
+            .expect("a folder")
+            .to_owned()
+    };
+    for (name, folder) in names.iter().zip(&folders) {
+        until("the shell never changed folder", || {
+            Path::new(&cwd(name)) == folder.as_path()
+        });
+    }
+
+    stop(&|args| steg(args, &socket), &socket);
+    std::fs::remove_dir(&folders[1]).unwrap();
+    let mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&folders[2], std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+
+    let kept = cwd("kept");
+    let removed = cwd("removed");
+    let closed = cwd("closed");
+    mode(0o700);
+
+    assert_eq!(Path::new(&kept), folders[0].as_path());
+    assert_ne!(Path::new(&removed), folders[1].as_path());
+    assert_eq!(removed, closed, "both are at home");
+    assert!(Path::new(&removed).is_dir());
+}
+
+#[test]
+fn two_sockets_restore_only_their_own() {
+    let dir = ScopedTempDir::new();
+    let one = dir.path("one.sock");
+    let two = dir.path("two.sock");
+    let _one = ServerAtSocket(one.clone());
+    let _two = ServerAtSocket(two.clone());
+    ok(&one, &["session", "new", "--label", "one"]);
+    ok(&two, &["session", "new", "--label", "two"]);
+    stop(&|args| steg(args, &one), &one);
+    stop(&|args| steg(args, &two), &two);
+
+    assert_eq!(session_labels(&one), ["one"]);
+    assert_eq!(session_labels(&two), ["two"]);
+}

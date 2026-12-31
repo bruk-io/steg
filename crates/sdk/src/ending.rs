@@ -6,6 +6,8 @@
 pub enum ComesBack {
     #[default]
     Nothing,
+    /// The sessions, tabs and splits, with a new shell in each pane.
+    Layout,
 }
 
 /// What a restart of the running server ends, as a clause to put in a sentence.
@@ -15,6 +17,7 @@ pub const fn what_a_restart_ends(comes_back: ComesBack) -> &'static str {
         ComesBack::Nothing => {
             "every session, tab, split and running program ends, and none of them comes back"
         }
+        ComesBack::Layout => "every running program ends, and the layout returns",
     }
 }
 
@@ -27,6 +30,14 @@ mod tests {
         assert_eq!(
             what_a_restart_ends(ComesBack::default()),
             "every session, tab, split and running program ends, and none of them comes back"
+        );
+    }
+
+    #[test]
+    fn a_server_that_restores_is_told_as_bringing_the_layout_back() {
+        assert_eq!(
+            what_a_restart_ends(ComesBack::Layout),
+            "every running program ends, and the layout returns"
         );
     }
 }

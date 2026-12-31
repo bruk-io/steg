@@ -231,6 +231,16 @@ pub struct ServerRecord {
     /// Where that file is now. Empty when `not_restored` is.
     #[serde(default)]
     pub not_restored_file: String,
+    /// Whether it saves the layout, so that the next server brings the sessions, tabs and
+    /// splits back. False while saving is failing, and from a server that predates it.
+    #[serde(default)]
+    pub restores: bool,
+    /// How many sessions it restored when it started.
+    #[serde(default)]
+    pub restored_sessions: usize,
+    /// How many panes it restored when it started.
+    #[serde(default)]
+    pub restored_panes: usize,
 }
 
 /// One tab with its panes embedded (TASK-1.46, AC #1) — `TabRecord`'s own
@@ -807,6 +817,9 @@ mod tests {
             save_error: "disk full".to_string(),
             not_restored: "it is damaged".to_string(),
             not_restored_file: "/state/layout.json.unreadable".to_string(),
+            restores: true,
+            restored_sessions: 1,
+            restored_panes: 3,
         }
     }
 

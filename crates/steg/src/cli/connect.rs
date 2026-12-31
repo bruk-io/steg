@@ -246,10 +246,12 @@ fn connect_or_report(
         Err(err) => return Err(failed(&err)),
     };
 
+    let mut stream = stream;
+    let mut connection = Connection::new(WireRole::Client, description());
     match parse_server_hello(&hello_payload) {
         Ok(hello) => {
             note(verbose, &format!("connected to {}", hello.server));
-            tell_server_age(&hello);
+            tell_server_age(&hello, &mut stream, &mut connection);
         }
         Err(message) => {
             eprintln!("steg: {message}");
@@ -257,27 +259,47 @@ fn connect_or_report(
         }
     }
 
-    Ok((stream, Connection::new(WireRole::Client, description())))
+    Ok((stream, connection))
 }
 
 /// Says on standard error, in one line, that the server and this `steg` are different builds,
 /// and which is older. One nobody can read is not worth failing over.
-fn tell_server_age(hello: &ServerHello) {
-    if let Some(notice) = age_notice(compare_builds(&BUILD, hello.build.as_ref())) {
+fn tell_server_age(hello: &ServerHello, stream: &mut UnixStream, connection: &mut Connection) {
+    let age = compare_builds(&BUILD, hello.build.as_ref());
+    // What a restart brings back is the running server's to say, so an older one is asked.
+    let comes_back = match age {
+        ServerAge::ServerOlder => ask_what_comes_back(stream, connection),
+        ServerAge::Same | ServerAge::ServerNewer => ComesBack::Nothing,
+    };
+    if let Some(notice) = age_notice(age, comes_back) {
         let _ = writeln!(std::io::stderr(), "steg: {notice}");
+    }
+}
+
+/// Asks the running server what a restart of it brings back. One that does not answer, or
+/// does not say, brings nothing back.
+fn ask_what_comes_back(stream: &mut UnixStream, connection: &mut Connection) -> ComesBack {
+    let Ok((id, bytes)) = connection.call("server.show", serde_json::Map::new()) else {
+        return ComesBack::Nothing;
+    };
+    if stream.write_all(&bytes).is_err() {
+        return ComesBack::Nothing;
+    }
+    match block_until_reply(stream, connection, id) {
+        Ok(Response::Ok(record)) if record["restores"] == true => ComesBack::Layout,
+        _ => ComesBack::Nothing,
     }
 }
 
 /// The notice for `age`, or none when the two are the same build. It never names `--force`,
 /// which would end sessions without asking.
-fn age_notice(age: ServerAge) -> Option<String> {
+fn age_notice(age: ServerAge, comes_back: ComesBack) -> Option<String> {
     match age {
         ServerAge::Same => None,
-        // No server says yet what it brings back.
         ServerAge::ServerOlder => Some(format!(
             "the running server is an older build than this steg; restart it with \
              `steg server stop`: {}",
-            what_a_restart_ends(ComesBack::default())
+            what_a_restart_ends(comes_back)
         )),
         ServerAge::ServerNewer => {
             Some("this steg is an older build than the running server".to_owned())
@@ -313,7 +335,7 @@ pub fn keep_server_up() -> Result<(), ConnectError> {
     stream.write_all(&bytes).map_err(ConnectError::Io)?;
     match block_until_reply(&mut stream, &mut connection, id)? {
         Response::Ok(_) => {
-            tell_server_age(&hello);
+            tell_server_age(&hello, &mut stream, &mut connection);
             Ok(())
         }
         Response::Error(err) => Err(other(err.message)),

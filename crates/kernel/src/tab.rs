@@ -83,6 +83,28 @@ impl Tab {
         }
     }
 
+    /// A tab as a saved layout had it: `panes` in `layout`'s order, which
+    /// holds each of them, and `current` and `fill` among them.
+    pub(crate) fn restored(
+        id: TabId,
+        label: Option<String>,
+        panes: Vec<Pane>,
+        layout: Layout,
+        current: PaneId,
+        fill: Option<PaneId>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            panes,
+            layout,
+            current,
+            fill,
+            size: None,
+            lost: Size::new(0, 0),
+        }
+    }
+
     /// This tab's id.
     #[must_use]
     pub const fn id(&self) -> TabId {

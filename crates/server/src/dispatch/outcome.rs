@@ -214,6 +214,9 @@ mod tests {
             save_error: "disk full".to_string(),
             not_restored: "it is damaged".to_string(),
             not_restored_file: "/state/layout.json.unreadable".to_string(),
+            restores: true,
+            restored_sessions: 1,
+            restored_panes: 3,
         };
 
         let value = Outcome::ServerRecord(record.clone()).into_value();

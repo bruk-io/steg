@@ -12,10 +12,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use steg_sdk::{
     ClientKind, Connection, Incoming, Response, WireRole as Role, description, parse_server_hello,
 };
-use steg_server::{LoginShell, ServerConfig, Stopper, serve};
+
+use steg_server::{
+    LaunchSpec, LoginShell, ProgramLauncher, RealLauncher, ServerConfig, SpawnedProgram, Stopper,
+    serve,
+};
 
 #[path = "support/mod.rs"]
 mod support;
@@ -73,7 +78,12 @@ impl Machine {
     }
 
     fn start(&self) -> Server {
+        self.start_with(Arc::new(RealLauncher::default()))
+    }
+
+    fn start_with(&self, launcher: Arc<dyn ProgramLauncher>) -> Server {
         let config = ServerConfig {
+            launcher,
             socket_path: Some(self.socket.clone()),
             state_dir: Some(self.state.path("steg")),
             login: LoginShell {
@@ -305,4 +315,128 @@ fn a_copy_that_cannot_be_written_keeps_the_layout_and_is_said() {
     server.session();
     server.end();
     assert_eq!(fs::read(layout).unwrap(), HOLDS_SESSIONS);
+}
+
+/// Refuses to start anything in one folder.
+struct FailsIn(PathBuf);
+
+impl ProgramLauncher for FailsIn {
+    fn spawn(&self, spec: &LaunchSpec) -> Result<SpawnedProgram, steg_server::Error> {
+        if std::path::Path::new(&spec.cwd) == self.0 {
+            return Err(steg_server::Error::Pty("not in this folder".into()));
+        }
+        RealLauncher::default().spawn(spec)
+    }
+}
+
+/// Waits until `ready` says so.
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + BOUND;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The committed format 1 layout, and a pane whose shell cannot be started.
+#[test]
+fn a_pane_whose_shell_cannot_be_started_stays_and_says_why() {
+    let machine = Machine::new();
+    let layout = machine.layout_path();
+    let folder = ScopedTempDir::new();
+    let folder = folder.path("project");
+    fs::create_dir(&folder).unwrap();
+    let held =
+        String::from_utf8_lossy(HOLDS_SESSIONS).replace("/tmp/project", folder.to_str().unwrap());
+    fs::write(&layout, held).unwrap();
+    let mut server = machine.start_with(Arc::new(FailsIn(folder.clone())));
+
+    let sessions = server.call("session.list", json!({}));
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["label"], "work");
+    assert_eq!(server.show()["restored_panes"], 4);
+    let pane = json!({ "target": "work:1.2" });
+    until("the pane never ended", || {
+        server.call("pane.show", pane.clone())["program_status"] == "ended"
+    });
+    // The line wraps at the pane's 80 columns, which a capture shows.
+    let captured = server.call("pane.capture", pane.clone()).to_string();
+    let text = captured.replace("\\n", "");
+    assert!(text.contains("not in this folder"), "{text}");
+    for other in ["work:1.1", "work:1.3", "work:2.1"] {
+        let shown = server.call("pane.show", json!({ "target": other }));
+        assert_eq!(shown["program_status"], "running", "{shown}");
+    }
+    // A shell pane whose program ends is closed at once, so one still here after
+    // its end is one the layout keeps for good.
+    server.call("pane.show", pane.clone());
+    server.end();
+    let saved = fs::read_to_string(&layout).unwrap();
+    assert!(saved.contains(folder.to_str().unwrap()), "{saved}");
+
+    // Run again where a shell can be started, it is a shell like any other.
+    let mut server = machine.start();
+    let shown = server.call("pane.show", pane.clone());
+    assert_eq!(shown["program_status"], "running");
+    server.end();
+}
+
+/// The wait is past the 5 seconds a pane closed by its program ending stays
+/// in the saved layout, on the real clock the server holds it by.
+#[test]
+fn a_pane_whose_shell_cannot_be_started_is_still_saved_after_the_hold() {
+    let machine = Machine::new();
+    let layout = machine.layout_path();
+    let folder = ScopedTempDir::new();
+    let folder = folder.path("project");
+    fs::create_dir(&folder).unwrap();
+    let held =
+        String::from_utf8_lossy(HOLDS_SESSIONS).replace("/tmp/project", folder.to_str().unwrap());
+    fs::write(&layout, held).unwrap();
+    let server = machine.start_with(Arc::new(FailsIn(folder.clone())));
+
+    std::thread::sleep(Duration::from_secs(7));
+
+    let saved = fs::read_to_string(&layout).unwrap();
+    assert!(saved.contains(folder.to_str().unwrap()), "{saved}");
+    server.end();
+}
+
+#[test]
+fn a_pane_that_could_not_be_started_can_be_run_again() {
+    let machine = Machine::new();
+    let layout = machine.layout_path();
+    fs::write(&layout, HOLDS_SESSIONS).unwrap();
+    let launcher = Arc::new(FailsOnce::default());
+    let mut server = machine.start_with(launcher);
+    let mut ended = "";
+    until("no pane ended", || {
+        ended = ["work:1.1", "work:1.2", "work:1.3", "work:2.1"]
+            .into_iter()
+            .find(|target| {
+                server.call("pane.show", json!({ "target": target }))["program_status"] == "ended"
+            })
+            .unwrap_or_default();
+        !ended.is_empty()
+    });
+
+    server.call("pane.start", json!({ "target": ended }));
+
+    let shown = server.call("pane.show", json!({ "target": ended }));
+    assert_eq!(shown["program_status"], "running");
+    assert_eq!(shown["status"], Value::Null);
+    server.end();
+}
+
+/// Fails the first program it is asked for.
+#[derive(Default)]
+struct FailsOnce(std::sync::atomic::AtomicBool);
+
+impl ProgramLauncher for FailsOnce {
+    fn spawn(&self, spec: &LaunchSpec) -> Result<SpawnedProgram, steg_server::Error> {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(steg_server::Error::Pty("not yet".into()));
+        }
+        RealLauncher::default().spawn(spec)
+    }
 }

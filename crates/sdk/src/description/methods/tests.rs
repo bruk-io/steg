@@ -241,11 +241,11 @@ fn events_has_eighteen_names_each_once() {
 }
 
 #[test]
-fn errors_has_seventeen_codes_with_their_exit_statuses() {
+fn errors_has_eighteen_codes_with_their_exit_statuses() {
     use crate::description::shapes::ErrorCode;
 
     let api = description();
-    assert_eq!(api.errors.len(), 17);
+    assert_eq!(api.errors.len(), 18);
 
     let status_of = |code: ErrorCode| {
         api.errors
@@ -264,6 +264,8 @@ fn errors_has_seventeen_codes_with_their_exit_statuses() {
     // also 1, not 2 - doc-2's own "pane send refuses a pane with no
     // running program, with status 1".
     assert_eq!(status_of(ErrorCode::ProgramNotRunning), 1);
+    // Dropped input fails a well-formed request, so 1.
+    assert_eq!(status_of(ErrorCode::InputNotTaken), 1);
     assert_eq!(status_of(ErrorCode::SplitTooSmall), 1);
     assert_eq!(status_of(ErrorCode::NoSplitInDirection), 1);
     // Well formed, and refused for what the tab or the connection lacks.

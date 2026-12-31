@@ -70,13 +70,13 @@ pub(super) fn note_input_locked(
 }
 
 /// Ends `pane`'s finished or failed status because `pane.send` typed in it (doc-14, Status), and
-/// says so if there was one. Also ends its restored mark.
+/// says so if there was one. Its restored mark is left alone: that ends only once the pane's
+/// thread says it took the input.
 pub(super) fn note_sent_locked(state: &mut State, pane: PaneId) {
     let now = now(state);
     let before = status_of(state, pane, now);
     // The one error is a pane that has gone, which has no status to end.
     let _ = state.tree.acknowledge_pane(pane);
-    let _ = state.tree.clear_pane_restored(pane);
     emit_status_unless(state, pane, before, now);
 }
 

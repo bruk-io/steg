@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
@@ -30,12 +30,25 @@ pub(crate) struct ProgramInput {
     queue: Sender<Piece>,
     typed: Waiting,
     replies: Waiting,
+    /// Set by the writer thread when a write fails, as it ends.
+    gone: Arc<AtomicBool>,
 }
 
 struct Piece {
     bytes: Vec<u8>,
     /// Where to take these bytes off again once they are written.
     waiting: Arc<AtomicUsize>,
+}
+
+/// What became of a piece handed to [`ProgramInput::write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Intake {
+    /// Queued for the program, which may not have read it yet. An empty piece is always this.
+    Taken,
+    /// Dropped whole: too much sent before is still unread.
+    TooMuchUnread,
+    /// Dropped whole: there is no program to take it.
+    Gone,
 }
 
 /// How many bytes of one kind have been sent and not yet written, and the most there may be
@@ -57,9 +70,12 @@ impl Waiting {
 impl ProgramInput {
     pub(crate) fn new(mut writer: Box<dyn Write + Send>) -> Self {
         let (queue, sent) = mpsc::channel::<Piece>();
+        let gone = Arc::new(AtomicBool::new(false));
+        let failed = Arc::clone(&gone);
         thread::spawn(move || {
             for piece in sent {
                 if writer.write_all(&piece.bytes).is_err() {
+                    failed.store(true, Ordering::Release);
                     return;
                 }
                 piece
@@ -71,31 +87,44 @@ impl ProgramInput {
             queue,
             typed: Waiting::up_to(TYPED_WAIT_LIMIT),
             replies: Waiting::up_to(REPLIES_WAIT_LIMIT),
+            gone,
         }
     }
 
     /// Sends what a person typed or a client sent, and does not wait. It is dropped, whole, if
-    /// [`TYPED_WAIT_LIMIT`] is reached.
-    pub(crate) fn write(&self, bytes: Vec<u8>) {
-        self.send(bytes, &self.typed);
+    /// [`TYPED_WAIT_LIMIT`] is reached or the writer thread has gone, and the answer says which.
+    pub(crate) fn write(&self, bytes: Vec<u8>) -> Intake {
+        self.send(bytes, &self.typed)
     }
 
     /// Sends the terminal's own replies and does not wait. They are dropped if
     /// [`REPLIES_WAIT_LIMIT`] is reached.
     pub(crate) fn reply(&self, bytes: Vec<u8>) {
+        // Nothing asks what became of a reply.
         self.send(bytes, &self.replies);
     }
 
-    fn send(&self, bytes: Vec<u8>, waiting: &Waiting) {
-        if bytes.is_empty() || waiting.bytes.load(Ordering::Relaxed) >= waiting.limit {
-            return;
+    fn send(&self, bytes: Vec<u8>, waiting: &Waiting) -> Intake {
+        if bytes.is_empty() {
+            return Intake::Taken;
+        }
+        // Asked first: what a failed write leaves is never taken off what is waiting.
+        if self.gone.load(Ordering::Acquire) {
+            return Intake::Gone;
+        }
+        if waiting.bytes.load(Ordering::Relaxed) >= waiting.limit {
+            return Intake::TooMuchUnread;
         }
         waiting.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
-        // An error means the program has gone, and its input with it.
-        let _ = self.queue.send(Piece {
+        let piece = Piece {
             bytes,
             waiting: Arc::clone(&waiting.bytes),
-        });
+        };
+        // An error means the program has gone, and its input with it.
+        match self.queue.send(piece) {
+            Ok(()) => Intake::Taken,
+            Err(_) => Intake::Gone,
+        }
     }
 }
 
@@ -104,7 +133,7 @@ mod tests {
     use std::io::Write;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
-    use super::{ProgramInput, REPLIES_WAIT_LIMIT, TYPED_WAIT_LIMIT};
+    use super::{Intake, ProgramInput, REPLIES_WAIT_LIMIT, TYPED_WAIT_LIMIT};
 
     /// A program that reads nothing until the other end of `held` has gone, then everything.
     struct Program {
@@ -165,5 +194,58 @@ mod tests {
         drop(input);
         let rest: Vec<Vec<u8>> = has_read.iter().collect();
         assert_eq!(rest, [b"typed again".to_vec()]);
+    }
+
+    #[test]
+    fn write_says_a_piece_was_taken_until_too_much_is_unread() {
+        let (input, _let_go, _has_read) = program();
+
+        assert_eq!(input.write(vec![b't'; TYPED_WAIT_LIMIT]), Intake::Taken);
+        assert_eq!(input.write(b"refused".to_vec()), Intake::TooMuchUnread);
+    }
+
+    #[test]
+    fn write_says_an_empty_piece_was_taken_even_when_nothing_more_would_be() {
+        let (input, _let_go, _has_read) = program();
+        input.write(vec![b't'; TYPED_WAIT_LIMIT]);
+
+        assert_eq!(input.write(Vec::new()), Intake::Taken);
+    }
+
+    /// A program whose end of the pseudo-terminal has gone. It says when the thread that wrote to
+    /// it has ended, by being dropped with it.
+    struct Ended {
+        _told: Sender<()>,
+    }
+
+    impl Write for Ended {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_says_the_program_has_gone_once_the_writer_thread_has() {
+        let (ended, writer_dropped) = channel();
+        let input = ProgramInput::new(Box::new(Ended { _told: ended }));
+        input.write(b"finds out".to_vec());
+        // Fails once the writer is dropped, which is after the thread has stopped receiving.
+        assert!(writer_dropped.recv().is_err());
+
+        assert_eq!(input.write(b"late".to_vec()), Intake::Gone);
+    }
+
+    #[test]
+    fn write_says_the_program_has_gone_rather_than_that_too_much_is_unread() {
+        let (ended, writer_dropped) = channel();
+        let input = ProgramInput::new(Box::new(Ended { _told: ended }));
+        input.write(vec![b't'; TYPED_WAIT_LIMIT]);
+        assert!(writer_dropped.recv().is_err());
+
+        assert_eq!(input.write(b"late".to_vec()), Intake::Gone);
     }
 }

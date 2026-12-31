@@ -1111,3 +1111,56 @@ fn pane_send_ctrl_c_interrupts_the_program() {
 
     stop_server(&stop, handle);
 }
+
+/// R17: input past what the server holds for a program that never reads is refused, not answered
+/// ok. Raw mode, because a terminal in its ordinary mode throws input away instead of holding it.
+#[test]
+fn pane_send_answers_input_not_taken_once_a_program_has_too_much_unread() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let pane = new_pane_running(
+        &mut stream,
+        &mut connection,
+        vec!["sh", "-c", "stty raw -echo; printf 'READY'; exec sleep 100"],
+    );
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot;
+    wait_for_marker(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        "READY",
+        Duration::from_secs(15),
+    );
+
+    // Under the largest frame, and ten of them pass the 64 MiB the server holds.
+    let piece = "x".repeat(7 * 1024 * 1024);
+    let mut send = || {
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(pane));
+        params.insert("text".to_string(), json!(piece));
+        call_and_read_reply(&mut stream, &mut connection, "pane.send", params)
+    };
+    for sent in 0..10 {
+        let response = send();
+        assert!(
+            matches!(response, Response::Ok(Value::Null)),
+            "send {sent} is within what is held: {response:?}"
+        );
+    }
+    let response = send();
+
+    let Response::Error(error) = response else {
+        panic!("expected the input to be refused, got {response:?}")
+    };
+    assert_eq!(error.code, ErrorCode::InputNotTaken);
+    assert!(
+        error.message.contains("the input was not taken"),
+        "{}",
+        error.message
+    );
+
+    stop_server(&stop, handle);
+}

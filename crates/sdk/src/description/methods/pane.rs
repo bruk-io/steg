@@ -378,7 +378,9 @@ pub(super) fn pane_methods() -> Vec<Method> {
             name: method("pane", "send"),
             summary: "Send text or keys to the program in a pane".into(),
             details: "With neither `text` nor `key`, the CLI reads standard input to its end \
-                      and sends that. Over the API one of them is needed."
+                      and sends that. Over the API one of them is needed. Success means the \
+                      input is queued for the program, not that the program has read it. Input \
+                      waits behind input the program has not yet read, Ctrl-C included."
                 .into(),
             params: vec![
                 target("The pane to send to. Defaults to the current pane"),
@@ -403,6 +405,8 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::NoSuchTarget,
                 ErrorCode::AmbiguousTarget,
                 ErrorCode::ProgramNotRunning,
+                ErrorCode::InputNotTaken,
+                ErrorCode::TimedOut,
                 ErrorCode::PaneRestored,
             ],
             follows: Follows::Nothing,

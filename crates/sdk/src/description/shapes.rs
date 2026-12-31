@@ -377,6 +377,8 @@ pub enum ErrorCode {
     /// [`ErrorCode::ProgramRunning`], TASK-1.90 - doc-2's own "`pane send`
     /// refuses a pane with no running program").
     ProgramNotRunning,
+    /// Input was dropped whole, because too much sent to the program before is still unread.
+    InputNotTaken,
     /// Text or keys were sent to a restored pane nothing has been typed or sent into yet, and
     /// `--force` was not given.
     PaneRestored,
@@ -403,7 +405,8 @@ pub enum ErrorCode {
     /// instance, the command does not exist), or its starting directory is gone.
     ProgramFailed,
     /// A wait reached its own timeout before the condition was met
-    /// (TASK-1.140 - `pane.wait`'s own `--timeout`).
+    /// (TASK-1.140 - `pane.wait`'s own `--timeout`), or a pane did not answer
+    /// `pane.send` in time, so its input may still arrive.
     TimedOut,
 }
 

@@ -1,6 +1,6 @@
 //! Input and declared size (TASK-1.131 seam: "input and declared size").
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use steg_kernel::{Moment, SizeChanged};
 use steg_sdk::{
@@ -11,7 +11,8 @@ use steg_sdk::{
 use super::attach::map_pane_error;
 use super::{Runtime, State};
 use crate::dispatch::{self, Context};
-use crate::pane::{CAPTURE_TIMEOUT, FIND_TIMEOUT, PAGE_TIMEOUT};
+use crate::pane::{CAPTURE_TIMEOUT, FIND_TIMEOUT, PAGE_TIMEOUT, SendInput};
+use crate::program_input::Intake;
 
 impl Runtime {
     /// `pane.send` (TASK-1.90, AC #1): validates and resolves the target
@@ -24,11 +25,25 @@ impl Runtime {
     /// own `&mut Tree` signature can never reach - `dispatch_raw`'s role
     /// here is purely the validation/refusal half (target resolution,
     /// `text`-and-`key`-together, `ProgramNotRunning`).
+    ///
+    /// The answer says whether the pane's thread took the input, which is waited for with the
+    /// lock released.
     pub(super) fn send_and_dispatch(
         &self,
         description: &Description,
         context: &Context,
         request: &Request,
+    ) -> Response {
+        self.send_within(description, context, request, CAPTURE_TIMEOUT)
+    }
+
+    /// [`Self::send_and_dispatch`], waiting `limit` for the pane's thread.
+    fn send_within(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+        limit: Duration,
     ) -> Response {
         let mut state = self.lock();
         let outcome = {
@@ -69,23 +84,61 @@ impl Runtime {
         // is input for the pane, so it ends a finished or failed status
         // (doc-14, Status) - before the bytes go, so a command they start
         // cannot have its own status ended.
-        let text = dispatch::param_str(request, "text");
-        let key = dispatch::param_str(request, "key");
-        if (text.is_some() || key.is_some()) && state.panes.contains_key(&pane) {
-            super::events::note_sent_locked(&mut state, pane);
-            if let Some(handle) = state.panes.get(&pane) {
-                // A plain, non-blocking `mpsc::Sender::send` - never waits on
-                // the pane's own worker thread, whatever it is doing.
-                let _ = match (text, key) {
-                    (Some(text), _) => handle.send_input(text.as_bytes().to_vec()),
-                    (None, Some(key)) => handle.send_key(key.to_owned()),
-                    (None, None) => Ok(()),
-                };
-            }
+        let input = match (
+            dispatch::param_str(request, "text"),
+            dispatch::param_str(request, "key"),
+        ) {
+            (Some(text), _) => SendInput::Text(text.to_owned()),
+            (None, Some(key)) => SendInput::Keys(vec![key.to_owned()]),
+            // `dispatch_raw` above refused this.
+            (None, None) => return Response::Ok(serde_json::Value::Null),
+        };
+        if !state.panes.contains_key(&pane) {
+            // Never in practice: see `capture_and_dispatch`'s own identical check.
+            return Response::Error(ApiError::new(
+                ErrorCode::NoSuchTarget,
+                "this pane has no running worker to send to",
+            ));
         }
+        super::events::note_sent_locked(&mut state, pane);
+        // Queued under the lock, so requests keep their order. It does not wait for the pane's
+        // own worker thread, whatever that is doing.
+        let queued = state
+            .panes
+            .get(&pane)
+            .map(|handle| handle.queue_send(input));
+        drop(state);
 
-        Response::Ok(serde_json::Value::Null)
+        match queued {
+            Some(Ok(pending)) => sent_response(pending.wait(limit)),
+            // Nothing was queued.
+            Some(Err(error)) => Response::Error(map_pane_error(error)),
+            // Looked for above, under the same lock.
+            None => Response::Ok(serde_json::Value::Null),
+        }
     }
+}
+
+/// What `pane.send` answers for what became of its input.
+fn sent_response(answer: Result<Intake, crate::error::Error>) -> Response {
+    let error = match answer {
+        Ok(Intake::Taken) => return Response::Ok(serde_json::Value::Null),
+        Ok(Intake::Gone) => dispatch::program_not_running(),
+        Ok(Intake::TooMuchUnread) => ApiError::new(
+            ErrorCode::InputNotTaken,
+            "the input was not taken: too much sent to this program before is still unread",
+        ),
+        Err(crate::error::Error::Timeout) => ApiError::new(
+            ErrorCode::TimedOut,
+            "this pane did not answer in time: the input may still arrive, so check before \
+             sending it again",
+        ),
+        Err(error) => ApiError::new(
+            ErrorCode::EngineFailed,
+            format!("{error}: the input may still arrive, so check before sending it again"),
+        ),
+    };
+    Response::Error(error)
 }
 
 impl Runtime {
@@ -1270,5 +1323,115 @@ mod tests {
             "{response:?}"
         );
         launcher.let_go();
+    }
+
+    // --- `pane.send` ------------------------------------------------------
+
+    /// R18 and the lock: a send to a pane whose thread is held waits without the state lock, and
+    /// gives up saying the input may still arrive.
+    #[test]
+    fn a_send_a_held_pane_does_not_answer_says_the_input_may_still_arrive_and_holds_no_lock() {
+        use std::sync::Arc;
+        use std::thread;
+
+        use steg_sdk::{Request, Response, SessionId};
+
+        let launcher = Arc::new(HoldingLauncher::default());
+        let runtime = Arc::new(Runtime::new(
+            Arc::clone(&launcher) as _,
+            login(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        ));
+        let call = |method: &str, params: serde_json::Value| {
+            runtime.handle(
+                &steg_sdk::description(),
+                &crate::dispatch::Context::none(),
+                &Request {
+                    method: method.to_string(),
+                    params: params.as_object().unwrap().clone(),
+                },
+            )
+        };
+        let Response::Ok(session) = call(
+            "session.new",
+            serde_json::json!({"program": ["sh", "-c", "exec sleep 100"]}),
+        ) else {
+            panic!("session.new failed")
+        };
+        let session: SessionId = session["id"].as_str().unwrap().parse().unwrap();
+        let (pane, target) = {
+            let state = runtime.state.lock().unwrap();
+            let tab = &state.tree.session(session).unwrap().tabs()[0];
+            let pane = tab.panes()[0].id();
+            (pane, format!("{session}:{}.{pane}", tab.id()))
+        };
+        let (cols, rows) = HOLDING_SIZE;
+        runtime.state.lock().unwrap().panes[&pane]
+            .resize(cols, rows)
+            .unwrap();
+        launcher.wait_until_held();
+
+        // The send, on a thread of its own, with a limit long enough for the lock to be asked for
+        // while it waits.
+        let send = |limit: Duration| {
+            let runtime = Arc::clone(&runtime);
+            let target = target.clone();
+            let (answer_tx, answer) = mpsc::channel();
+            thread::spawn(move || {
+                let response = runtime.send_within(
+                    &steg_sdk::description(),
+                    &crate::dispatch::Context::none(),
+                    &Request {
+                        method: "pane.send".to_string(),
+                        params: serde_json::json!({"target": target, "text": "x"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    },
+                    limit,
+                );
+                let _ = answer_tx.send(response);
+            });
+            answer
+        };
+
+        let short = send(Duration::from_millis(100))
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a send with a short limit ends");
+        let Response::Error(error) = short else {
+            panic!("expected the send to give up, got {short:?}")
+        };
+        assert_eq!(error.code, ErrorCode::TimedOut);
+        assert!(
+            error.message.contains("may still arrive"),
+            "{}",
+            error.message
+        );
+
+        let long = send(Duration::from_secs(60));
+        let (listed_tx, listed) = mpsc::channel();
+        let other = Arc::clone(&runtime);
+        thread::spawn(move || {
+            // Long enough for the send to be inside its wait.
+            let waited = long.recv_timeout(Duration::from_millis(300)).is_err();
+            let response = other.handle(
+                &steg_sdk::description(),
+                &crate::dispatch::Context::none(),
+                &Request {
+                    method: "session.list".to_string(),
+                    params: serde_json::Map::new(),
+                },
+            );
+            let _ = listed_tx.send((waited, response));
+            let _ = long.recv();
+        });
+        let listed = listed.recv_timeout(Duration::from_secs(10));
+        launcher.let_go();
+
+        let (waited, response) = listed.expect("a waiting send holds the state lock");
+        assert!(waited, "the send did not wait for the held pane");
+        assert!(matches!(response, Response::Ok(_)), "{response:?}");
     }
 }

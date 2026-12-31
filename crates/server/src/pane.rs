@@ -69,7 +69,7 @@ use crate::fit;
 use crate::front::{Front, Groups};
 use crate::outbound::{EnqueueDataError, Outbound};
 use crate::process;
-use crate::program_input::ProgramInput;
+use crate::program_input::{Intake, ProgramInput};
 use crate::pty::{LaunchSpec, ProgramLauncher};
 
 /// doc-9 R15's default scrollback, in lines. Not exposed as a parameter
@@ -484,14 +484,62 @@ pub enum PaneEvent {
     },
 }
 
+/// What `pane.send` sends. Never finished key bytes: the pane's thread turns names into bytes,
+/// because they depend on what the program asked for.
+pub(crate) enum SendInput {
+    /// Text, sent as given.
+    Text(String),
+    /// Keys by name (each one of [`steg_sdk::key_names`]), written as one piece.
+    Keys(Vec<String>),
+}
+
+/// The bytes of `input` for the program in `terminal`. A name no key has sends nothing at all.
+fn input_bytes(input: SendInput, terminal: &mut Terminal) -> Vec<u8> {
+    match input {
+        SendInput::Text(text) => text.into_bytes(),
+        SendInput::Keys(names) => {
+            let application = terminal.application_cursor_keys().unwrap_or(false);
+            names
+                .iter()
+                .map(|name| {
+                    steg_sdk::bare_cursor_key_bytes(name, application)
+                        .or_else(|| steg_sdk::named_key_bytes(name, false))
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default()
+                .concat()
+        }
+    }
+}
+
+/// The answer to a [`PaneCommand::Send`] that is already queued.
+pub(crate) struct PendingSend(mpsc::Receiver<Intake>);
+
+impl PendingSend {
+    /// # Errors
+    ///
+    /// Returns [`Error::Timeout`] if the pane's thread did not answer within `timeout`, or
+    /// [`Error::PaneGone`] if it went without answering. Either way the input may still arrive.
+    pub(crate) fn wait(self, timeout: Duration) -> Result<Intake, Error> {
+        self.0.recv_timeout(timeout).map_err(|error| match error {
+            RecvTimeoutError::Timeout => Error::Timeout,
+            RecvTimeoutError::Disconnected => Error::PaneGone,
+        })
+    }
+}
+
 /// A command sent to a pane's worker thread. Private: [`PaneHandle`] is
 /// the only public surface this module offers.
 enum PaneCommand {
     /// Bytes for the program's standard input.
     Input(Vec<u8>),
-    /// A key by name, for the program's standard input. The pane's thread
-    /// turns it into bytes, because they depend on what the program asked for.
-    Key(String),
+    /// Input from `pane.send`, which is answered with what became of it.
+    Send {
+        /// What to send.
+        input: SendInput,
+        /// Where the answer goes.
+        reply: Sender<Intake>,
+    },
     /// A new size for the terminal and, if a program is running, the
     /// pseudo-terminal underneath it.
     Resize(u16, u16),
@@ -712,18 +760,19 @@ impl PaneHandle {
             .map_err(|_| Error::PaneGone)
     }
 
-    /// [`Self::send_input`] for a key by name (one of [`steg_sdk::key_names`]),
-    /// in the form the program's cursor-key mode asks for. A name it does not
-    /// know sends nothing.
+    /// Queues `pane.send`'s input behind what was sent before and does not wait, so a caller
+    /// can queue under a lock and [`PendingSend::wait`] without it.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::PaneGone`] if the pane's worker thread is no
+    /// Returns [`Error::PaneGone`], with nothing queued, if the pane's worker thread is no
     /// longer there.
-    pub(crate) fn send_key(&self, name: String) -> Result<(), Error> {
+    pub(crate) fn queue_send(&self, input: SendInput) -> Result<PendingSend, Error> {
+        let (reply, answer) = mpsc::channel();
         self.commands
-            .send(PaneCommand::Key(name))
-            .map_err(|_| Error::PaneGone)
+            .send(PaneCommand::Send { input, reply })
+            .map_err(|_| Error::PaneGone)?;
+        Ok(PendingSend(answer))
     }
 
     /// Resizes the pane's terminal and, if a program is running, the
@@ -1442,14 +1491,12 @@ fn worker_loop(
                     running.input.write(bytes);
                 }
             }
-            PaneCommand::Key(name) => {
-                let application = terminal.application_cursor_keys().unwrap_or(false);
-                if let Some(running) = &current
-                    && let Some(bytes) = steg_sdk::bare_cursor_key_bytes(&name, application)
-                        .or_else(|| steg_sdk::named_key_bytes(&name, false))
-                {
-                    running.input.write(bytes);
-                }
+            PaneCommand::Send { input, reply } => {
+                let intake = current.as_ref().map_or(Intake::Gone, |running| {
+                    running.input.write(input_bytes(input, &mut terminal))
+                });
+                // Nobody is left to hear it if the caller has stopped waiting.
+                let _ = reply.send(intake);
             }
             PaneCommand::Resize(cols, rows) => {
                 let _ = terminal.resize(cols, rows);
@@ -3272,6 +3319,118 @@ mod capture_tests {
             "a dropped reply sender must answer promptly, not wait out the full timeout: took \
              {elapsed:?}"
         );
+    }
+}
+
+/// `pane.send`'s half on the pane's own thread: what it answers for input it is given.
+#[cfg(test)]
+mod send_tests {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use steg_sdk::PaneId;
+
+    use super::{Error, Intake, PaneEvent, PaneHandle, SendInput, start};
+    use crate::pty::{LaunchSpec, ProgramLauncher, RealLauncher, SpawnedProgram};
+
+    /// The bound `program_input` puts on unread input.
+    const LIMIT: usize = 64 * 1024 * 1024;
+
+    struct Stuck(mpsc::Receiver<()>);
+
+    impl Write for Stuck {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            // Ends only when the test drops the sender.
+            let _ = self.0.recv();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs one real program, whose input is not read until the sender of this is dropped.
+    struct NeverReads(Mutex<Option<mpsc::Receiver<()>>>);
+
+    impl ProgramLauncher for NeverReads {
+        fn spawn(&self, spec: &LaunchSpec) -> Result<SpawnedProgram, Error> {
+            let spawned = RealLauncher::default().spawn(spec)?;
+            let held = self.0.lock().unwrap().take().expect("one program");
+            Ok(SpawnedProgram {
+                writer: Box::new(Stuck(held)),
+                ..spawned
+            })
+        }
+    }
+
+    fn pane(script: &str) -> (PaneHandle, mpsc::Sender<()>, mpsc::Receiver<PaneEvent>) {
+        let (let_go, held) = mpsc::channel();
+        let (events, told) = mpsc::channel();
+        let spec = LaunchSpec {
+            argv: ["sh", "-c", script].map(str::to_string).to_vec(),
+            cwd: std::env::temp_dir().to_str().unwrap().to_string(),
+            env: vec![(
+                std::ffi::OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            )],
+            size: (80, 24),
+        };
+        let launcher = NeverReads(Mutex::new(Some(held)));
+        let handle = start(
+            spec,
+            PaneId::from_raw(1),
+            Arc::new(launcher),
+            events,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        (handle, let_go, told)
+    }
+
+    fn send(handle: &PaneHandle, input: SendInput) -> Intake {
+        handle
+            .queue_send(input)
+            .unwrap()
+            .wait(Duration::from_secs(30))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_send_to_a_program_with_too_much_unread_is_answered_not_taken() {
+        let (handle, _let_go, _told) = pane("exec sleep 100");
+
+        assert_eq!(
+            send(&handle, SendInput::Text("t".repeat(LIMIT))),
+            Intake::Taken
+        );
+        assert_eq!(
+            send(&handle, SendInput::Text("more".into())),
+            Intake::TooMuchUnread
+        );
+        assert_eq!(
+            send(&handle, SendInput::Keys(vec!["enter".into()])),
+            Intake::TooMuchUnread
+        );
+
+        handle.signal_kill();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_send_with_no_current_run_is_answered_gone() {
+        let (handle, _let_go, told) = pane("exit 0");
+        while !matches!(
+            told.recv_timeout(Duration::from_secs(30))
+                .expect("the program ends"),
+            PaneEvent::Exited { .. }
+        ) {}
+
+        assert_eq!(send(&handle, SendInput::Text("x".into())), Intake::Gone);
+
+        handle.shutdown();
     }
 }
 

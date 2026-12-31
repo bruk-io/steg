@@ -40,6 +40,12 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
             exit_status: 1,
         },
         ErrorRecord {
+            code: ErrorCode::InputNotTaken,
+            summary: "The input was not taken: too much sent to the program before is still unread"
+                .into(),
+            exit_status: 1,
+        },
+        ErrorRecord {
             code: ErrorCode::PositionOutOfRange,
             summary: "The position given is beyond the end of its siblings".into(),
             exit_status: 2,
@@ -97,7 +103,10 @@ pub(super) fn errors() -> Vec<ErrorRecord> {
         },
         ErrorRecord {
             code: ErrorCode::TimedOut,
-            summary: "A wait reached its own timeout before the condition was met".into(),
+            summary:
+                "A wait reached its own timeout before the condition was met, or a pane did not \
+                      answer a send in time"
+                    .into(),
             // doc-2 section 6's own exact wording for pane.wait: "a wait
             // that times out is status 1" - the same bucket as every
             // other state-based refusal in this table, never status 2

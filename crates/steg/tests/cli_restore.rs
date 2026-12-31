@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 #[path = "support/mod.rs"]
@@ -237,7 +237,11 @@ fn the_default_socket_has_one_fixed_file_name_also_when_named_outright() {
     stop(&|args| steg_in(args, false), &socket);
 
     mint(&|args| steg_in(args, true));
-    assert_eq!(state_files(&socket), ["ids", "layout.json"]);
+    // The second server found the first's file, so it kept a copy of it.
+    assert_eq!(
+        state_files(&socket),
+        ["ids", "layout.json", "layout.json.restored"]
+    );
 }
 
 /// The layout file of the one server that has written one in the state folder
@@ -439,4 +443,173 @@ fn two_sockets_write_two_layout_files() {
         .collect();
     labels.sort();
     assert_eq!(labels, ["one", "two"]);
+}
+
+/// Waits until `ready` says so.
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Starts `steg server start` as its own process, each stop signal ignored if
+/// `ignored` names it and at its default otherwise, whatever this test's own
+/// runner does with it. `perl` sets them: a shell cannot undo an ignore.
+fn start_server(socket: &Path, ignored: &[&str], flags: &[&str]) -> Child {
+    let set = format!(
+        "$SIG{{$_}} = 'DEFAULT' for qw(TERM INT HUP); $SIG{{$_}} = 'IGNORE' for qw({}); \
+         exec @ARGV",
+        ignored.join(" ")
+    );
+    let server = Command::new("/usr/bin/perl")
+        .args(["-e", &set, "--"])
+        .arg(steg_binary())
+        .args(["server", "start"])
+        .args(flags)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .steg_server(socket)
+        .spawn()
+        .expect("the real steg binary should start");
+    support::wait_for_socket(socket, Duration::from_secs(30));
+    server
+}
+
+fn send(signal: &str, server: &Child) {
+    let sent = Command::new("/bin/kill")
+        .args([format!("-{signal}"), server.id().to_string()])
+        .status()
+        .expect("kill should run");
+    assert!(sent.success());
+}
+
+/// Waits for the server to end as it does for `server stop`: status 0 and no
+/// socket.
+fn ends_cleanly(server: &mut Child, socket: &Path) {
+    let mut status = None;
+    until("the server never ended", || {
+        status = server.try_wait().expect("waiting for the server");
+        status.is_some()
+    });
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+    assert!(!socket.exists(), "the socket is left behind");
+}
+
+/// A change and then at once a signal: the change is in the file and the server
+/// ends as it does for `server stop`.
+fn a_signal_saves_and_stops(signal: &str, ignored: &[&str], flags: &[&str]) {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let mut server = start_server(&socket, ignored, flags);
+    let [session, ..] = mint(&|args| steg(args, &socket));
+
+    ok(&socket, &["session", "set", &session, "--label", "last"]);
+    send(signal, &server);
+
+    ends_cleanly(&mut server, &socket);
+    assert_eq!(layout_of(&socket)["sessions"][0]["label"], "last");
+}
+
+/// `nohup` and a shell's background job start a program with a signal ignored,
+/// and a server a person starts that way goes on running.
+#[test]
+fn an_explicit_start_leaves_an_ignored_signal_ignored() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let mut server = start_server(&socket, &["HUP", "INT"], &[]);
+    let [session, ..] = mint(&|args| steg(args, &socket));
+
+    send("HUP", &server);
+    send("INT", &server);
+    ok(&socket, &["session", "set", &session, "--label", "after"]);
+    // The save comes long after a signal that was waited for would have stopped
+    // the server.
+    until("the change was never saved", || {
+        state_files(&socket)
+            .iter()
+            .any(|name| name.starts_with("layout"))
+            && layout_of(&socket)["sessions"][0]["label"] == "after"
+    });
+
+    assert_eq!(server.try_wait().expect("waiting for the server"), None);
+    ok(&socket, &["session", "list"]);
+    send("TERM", &server);
+    ends_cleanly(&mut server, &socket);
+}
+
+/// The client that happens to start a server on demand may itself ignore a
+/// signal. The server does not take that over.
+#[test]
+fn a_server_started_on_demand_stops_on_a_signal_its_starter_ignored() {
+    a_signal_saves_and_stops("HUP", &["TERM", "INT", "HUP"], &["--on-demand"]);
+}
+
+#[test]
+fn sigterm_saves_the_layout_and_stops_the_server() {
+    a_signal_saves_and_stops("TERM", &[], &[]);
+}
+
+#[test]
+fn sigint_saves_the_layout_and_stops_the_server() {
+    a_signal_saves_and_stops("INT", &[], &[]);
+}
+
+#[test]
+fn sighup_saves_the_layout_and_stops_the_server() {
+    a_signal_saves_and_stops("HUP", &[], &[]);
+}
+
+/// The signals the server blocks are open in a pane: each ends the shell that
+/// sends it to itself.
+#[test]
+fn a_program_in_a_pane_is_still_ended_by_the_signals() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let out = dir.path("out");
+    let script = format!(
+        "for s in TERM INT HUP; do sh -c \"kill -$s \\$\\$; echo $s >> {out}\"; done; \
+         echo done >> {out}; exec sleep 1000",
+        out = out.display()
+    );
+
+    ok(&socket, &["session", "new", "--", "sh", "-c", &script]);
+
+    let mut printed = String::new();
+    until("the program never finished", || {
+        printed = std::fs::read_to_string(&out).unwrap_or_default();
+        printed.ends_with("done\n")
+    });
+    assert_eq!(printed, "done\n");
+}
+
+#[test]
+fn server_show_says_why_a_layout_was_not_restored_and_where_it_is() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    ok(&socket, &["session", "new"]);
+    stop(&|args| steg(args, &socket), &socket);
+    let folder = state_home(&socket).join("steg");
+    let name = state_files(&socket)
+        .into_iter()
+        .find(|name| name.starts_with("layout") && name.ends_with(".json"))
+        .expect("the stopped server saved a layout");
+    std::fs::write(folder.join(&name), "{").expect("the layout can be damaged");
+
+    // The first command starts the next server.
+    ok(&socket, &["session", "new"]);
+    let record = json(&steg(&["server", "show", "--json"], &socket));
+    let plain = ok(&socket, &["server", "show"]);
+
+    let copy = folder.join(format!("{name}.unreadable"));
+    let copy = copy.to_str().expect("a UTF-8 path");
+    assert_eq!(record["not_restored"], "it is damaged or cut short");
+    assert_eq!(record["not_restored_file"], copy);
+    assert!(plain.contains("it is damaged or cut short"), "{plain}");
+    assert!(plain.contains(copy), "{plain}");
 }

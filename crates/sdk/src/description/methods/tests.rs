@@ -241,11 +241,11 @@ fn events_has_eighteen_names_each_once() {
 }
 
 #[test]
-fn errors_has_seventeen_codes_with_their_exit_statuses() {
+fn errors_has_eighteen_codes_with_their_exit_statuses() {
     use crate::description::shapes::ErrorCode;
 
     let api = description();
-    assert_eq!(api.errors.len(), 17);
+    assert_eq!(api.errors.len(), 18);
 
     let status_of = |code: ErrorCode| {
         api.errors
@@ -289,6 +289,8 @@ fn errors_has_seventeen_codes_with_their_exit_statuses() {
     // `TimedOut` (TASK-1.140): doc-2 section 6's own exact wording for
     // pane.wait - "a wait that times out is status 1".
     assert_eq!(status_of(ErrorCode::TimedOut), 1);
+    // `restore-layout-after-restart` R13: refused for what the pane is, status 1.
+    assert_eq!(status_of(ErrorCode::PaneRestored), 1);
 }
 
 /// AC #6: `ProgramNotStarted` and `ShellCannotRestart` (the kernel's

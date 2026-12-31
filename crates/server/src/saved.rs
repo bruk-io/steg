@@ -8,11 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use steg_kernel::{Arrangement, SavedLayout};
-#[cfg(test)]
 use steg_kernel::{SavedPane, SavedSession, SavedTab};
-#[cfg(test)]
-use steg_sdk::Ratio;
-use steg_sdk::{Colour, Orientation};
+use steg_sdk::{Colour, Orientation, Ratio};
 
 use serde_json::{Value, json};
 
@@ -20,6 +17,11 @@ use crate::state_dir::{self, StateDir};
 
 /// The format written. A later one adds a reader for this one (R21).
 const FORMAT: u64 = 1;
+
+/// The most splits one inside another that are read. A pane needs a
+/// pseudo-terminal and macOS gives at most 999, so a file past this is damage,
+/// and reading it would overflow the stack.
+const MAX_DEPTH: usize = 1024;
 
 /// The layout file of the server on one socket.
 #[derive(Debug, Clone)]
@@ -44,24 +46,58 @@ impl LayoutFile {
         StateDir::open(&self.folder)?.write(&self.name, &encode(arrangement))
     }
 
-    /// The arrangement in the file, or `None` when there is no file. Only this
-    /// module's tests read it: no server restores yet.
-    #[cfg(test)]
-    fn load(&self) -> Result<Option<Arrangement>, LoadError> {
-        StateDir::open(&self.folder)
-            .and_then(|dir| dir.read(&self.name))
-            .map_err(|_| LoadError::Unreadable)?
-            .map(|bytes| decode(&bytes))
-            .transpose()
+    /// What is in the file, or `None` when there is no file.
+    pub(crate) fn load(&self) -> Result<Option<Loaded>, LoadError> {
+        let read = StateDir::open(&self.folder).and_then(|dir| dir.read(&self.name));
+        let Some(bytes) = read.map_err(LoadError::Unreadable)? else {
+            return Ok(None);
+        };
+        let arrangement = decode(&bytes)?;
+        Ok(Some(Loaded { bytes, arrangement }))
+    }
+
+    /// Where the file is.
+    pub(crate) fn path(&self) -> PathBuf {
+        self.folder.join(&self.name)
+    }
+
+    /// Writes `bytes`, as read from the file, to the restored copy, over an
+    /// earlier one.
+    pub(crate) fn keep_restored(&self, bytes: &[u8]) -> Result<(), state_dir::Error> {
+        StateDir::open(&self.folder)?.write(&self.copy_name("restored"), bytes)
+    }
+
+    /// Renames the file to the unreadable copy, over an earlier one, and says
+    /// where that is.
+    pub(crate) fn set_aside(&self) -> Result<PathBuf, state_dir::Error> {
+        let copy = self.copy_name("unreadable");
+        StateDir::open(&self.folder)?.rename(&self.name, &copy)?;
+        Ok(self.folder.join(copy))
+    }
+
+    /// The name of the one copy of a kind. The kind comes last, so that a copy
+    /// is never taken for a socket's layout file.
+    fn copy_name(&self, kind: &str) -> String {
+        format!("{}.{kind}", self.name)
     }
 }
 
-/// Why a saved layout was not read.
-#[cfg(test)]
+/// A layout file that was read.
 #[derive(Debug)]
-enum LoadError {
-    Unreadable,
+pub(crate) struct Loaded {
+    /// The file byte for byte.
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) arrangement: Arrangement,
+}
+
+/// Why a saved layout was not read.
+#[derive(Debug)]
+pub(crate) enum LoadError {
+    /// Refused, or the system would not read it. The file is not to be touched.
+    Unreadable(state_dir::Error),
+    /// Damaged or cut short.
     Damaged,
+    /// Of a format this build does not know.
     UnknownFormat,
 }
 
@@ -138,7 +174,6 @@ fn orientation_word(orientation: Orientation) -> &'static str {
     }
 }
 
-#[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Arrangement, LoadError> {
     let file: Value = serde_json::from_slice(bytes).map_err(|_| LoadError::Damaged)?;
     match file["format"].as_u64() {
@@ -148,7 +183,6 @@ fn decode(bytes: &[u8]) -> Result<Arrangement, LoadError> {
     }
 }
 
-#[cfg(test)]
 fn decode_sessions(sessions: &Value) -> Option<Arrangement> {
     let sessions = sessions
         .as_array()?
@@ -173,11 +207,10 @@ fn decode_sessions(sessions: &Value) -> Option<Arrangement> {
     Some(Arrangement { sessions })
 }
 
-#[cfg(test)]
 fn decode_tab(tab: &Value) -> Option<SavedTab> {
     let mut nodes = tab["layout"].as_array()?.iter();
     let mut panes = 0;
-    let layout = decode_layout(&mut nodes, &mut panes)?;
+    let layout = decode_layout(&mut nodes, &mut panes, 0)?;
     if nodes.next().is_some() {
         return None;
     }
@@ -196,10 +229,10 @@ fn decode_tab(tab: &Value) -> Option<SavedTab> {
 }
 
 /// Reads one layout off `nodes`, adding its panes to `panes`.
-#[cfg(test)]
 fn decode_layout<'a>(
     nodes: &mut impl Iterator<Item = &'a Value>,
     panes: &mut usize,
+    depth: usize,
 ) -> Option<SavedLayout> {
     let node = nodes.next()?;
     let Some(split) = node.get("split") else {
@@ -210,6 +243,9 @@ fn decode_layout<'a>(
             folder: optional_text(&node["folder"])?,
         }));
     };
+    if depth == MAX_DEPTH {
+        return None;
+    }
     let orientation = [Orientation::Horizontal, Orientation::Vertical]
         .into_iter()
         .find(|orientation| *split == orientation_word(*orientation))?;
@@ -217,13 +253,12 @@ fn decode_layout<'a>(
     Some(SavedLayout::Split {
         orientation,
         ratio,
-        first: Box::new(decode_layout(nodes, panes)?),
-        second: Box::new(decode_layout(nodes, panes)?),
+        first: Box::new(decode_layout(nodes, panes, depth + 1)?),
+        second: Box::new(decode_layout(nodes, panes, depth + 1)?),
     })
 }
 
 /// A string or a null; anything else is damage.
-#[cfg(test)]
 fn optional_text(value: &Value) -> Option<Option<String>> {
     if value.is_null() {
         return Some(None);
@@ -232,7 +267,6 @@ fn optional_text(value: &Value) -> Option<Option<String>> {
 }
 
 /// A position among `len` things.
-#[cfg(test)]
 fn position(value: &Value, len: usize) -> Option<usize> {
     usize::try_from(value.as_u64()?)
         .ok()
@@ -307,10 +341,11 @@ mod tests {
         let socket = Path::new("/tmp/steg.sock");
         let file = LayoutFile::new(&temp.path().join("steg"), socket, socket);
         assert!(file.load().unwrap().is_none());
+        let loaded = || file.load().unwrap().map(|loaded| loaded.arrangement);
 
         file.save(&format_1_arrangement()).unwrap();
 
-        assert_eq!(file.load().unwrap(), Some(format_1_arrangement()));
+        assert_eq!(loaded(), Some(format_1_arrangement()));
     }
 
     #[test]
@@ -339,6 +374,19 @@ mod tests {
             decode(out_of_range.as_bytes()),
             Err(LoadError::Damaged)
         ));
+    }
+
+    #[test]
+    fn splits_nested_past_the_limit_are_damage() {
+        let split = r#"{"split":"vertical","ratio":500},"#;
+        let pane = r#"{"label":null,"name":"a","folder":null}"#;
+        let file = format!(
+            r#"{{"format":1,"sessions":[{{"key":1,"label":null,"colour":"green","current_tab":0,"tabs":[{{"label":null,"current_pane":0,"filled_pane":null,"layout":[{}{}]}}]}}]}}"#,
+            split.repeat(100_000),
+            vec![pane; 100_001].join(","),
+        );
+
+        assert!(matches!(decode(file.as_bytes()), Err(LoadError::Damaged)));
     }
 
     #[test]

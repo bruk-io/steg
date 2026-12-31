@@ -53,7 +53,8 @@ pub(super) fn expire_statuses_locked(state: &mut State, now: Moment) -> Option<D
     Some(deadline.since_origin().saturating_sub(now.since_origin()))
 }
 
-/// Ends `pane`'s status because `client` typed in it (R83), and says so if there was one.
+/// Ends `pane`'s status because `client` typed in it (R83), and says so if there was one. Typing
+/// also ends its restored mark.
 pub(super) fn note_input_locked(
     state: &mut State,
     client: steg_sdk::ClientId,
@@ -62,12 +63,15 @@ pub(super) fn note_input_locked(
     let now = now(state);
     let before = status_of(state, pane, now);
     let change = state.tree.note_input(client, pane).ok().flatten();
+    // The one error is a pane that has gone, which has no mark to end.
+    let _ = state.tree.clear_pane_restored(pane);
     emit_status_unless(state, pane, before, now);
     change
 }
 
 /// Ends `pane`'s finished or failed status because `pane.send` typed in it (doc-14, Status), and
-/// says so if there was one.
+/// says so if there was one. Its restored mark is left alone: that ends only once the pane's
+/// thread says it took the input.
 pub(super) fn note_sent_locked(state: &mut State, pane: PaneId) {
     let now = now(state);
     let before = status_of(state, pane, now);
@@ -191,9 +195,9 @@ fn note_mark_applied(_state: &mut State, _pane: PaneId) {}
 /// the drain thread calls it yet, so there is nothing for one to serve
 /// today; add one, the same shape as `apply_size_changed`'s, if a later
 /// task needs to call this from outside an already-locked context.
-pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
+pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) -> Moment {
     apply(state, event);
-    super::save_if_changed(state);
+    super::save_if_changed(state)
 }
 
 fn apply(state: &mut State, event: PaneEvent) {
@@ -216,7 +220,10 @@ fn apply(state: &mut State, event: PaneEvent) {
                 .tab_of_pane(pane)
                 .map(|tab| session_owning_tab(&state.tree, tab));
             let before = Arrangement::of(&state.tree);
-            match state.tree.record_exit(pane, exit_code, now) {
+            match state
+                .holds
+                .record_exit(&mut state.tree, pane, exit_code, now)
+            {
                 Ok(outcome) => {
                     // TASK-1.140: every `pane.wait` pending on `pane`
                     // resolves with this exact exit code, regardless of
@@ -370,6 +377,10 @@ fn apply(state: &mut State, event: PaneEvent) {
                 let event = steg_sdk::TreeEvent::PaneCwdChanged { pane, cwd };
                 emit_pane_event(state, pane, &event);
             }
+        }
+        // Only the saved layout holds this, so no client is told.
+        PaneEvent::ProcessFolderChanged { pane, folder } => {
+            let _ = state.tree.note_process_folder(pane, folder);
         }
         PaneEvent::OpenRetried { .. } => {
             // Observability only (TASK-1.112): no kernel state changes -

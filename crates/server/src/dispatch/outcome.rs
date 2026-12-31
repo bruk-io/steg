@@ -212,6 +212,8 @@ mod tests {
             build_changed: Some(true),
             build_time: Some(1),
             save_error: "disk full".to_string(),
+            not_restored: "it is damaged".to_string(),
+            not_restored_file: "/state/layout.json.unreadable".to_string(),
         };
 
         let value = Outcome::ServerRecord(record.clone()).into_value();
@@ -246,6 +248,7 @@ mod tests {
             size: None,
             name: "quiet-otter".to_string(),
             blocks_close: None,
+            restored: None,
         }
     }
 

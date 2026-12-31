@@ -379,6 +379,9 @@ pub enum ErrorCode {
     ProgramNotRunning,
     /// Input was dropped whole, because too much sent to the program before is still unread.
     InputNotTaken,
+    /// Text or keys were sent to a restored pane nothing has been typed or sent into yet, and
+    /// `--force` was not given.
+    PaneRestored,
     /// A move or reorder named a position beyond the end of its siblings.
     PositionOutOfRange,
     /// A split would leave a pane under doc-15 R100's floor.

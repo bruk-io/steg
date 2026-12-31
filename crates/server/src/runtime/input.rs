@@ -27,7 +27,8 @@ impl Runtime {
     /// `text`-and-`key`-together, `ProgramNotRunning`).
     ///
     /// The answer says whether the pane's thread took the input, which is waited for with the
-    /// lock released.
+    /// lock released. A restored pane stays restored unless it was taken: one refused, dropped
+    /// or not known to have been taken still needs `--force`.
     pub(super) fn send_and_dispatch(
         &self,
         description: &Description,
@@ -110,7 +111,14 @@ impl Runtime {
         drop(state);
 
         match queued {
-            Some(Ok(pending)) => sent_response(pending.wait(limit)),
+            Some(Ok(pending)) => {
+                let answer = pending.wait(limit);
+                if matches!(answer, Ok(Intake::Taken)) {
+                    // The one error is a pane that has gone, which has no mark to end.
+                    let _ = self.lock().tree.clear_pane_restored(pane);
+                }
+                sent_response(answer)
+            }
             // Nothing was queued.
             Some(Err(error)) => Response::Error(map_pane_error(error)),
             // Looked for above, under the same lock.
@@ -610,6 +618,7 @@ mod tests {
     use steg_sdk::{CellStyle, ErrorCode, Page, Rgb, RowId, Run, Size, Underline, Wide};
 
     use super::{PAGE_REPLY_BUDGET, Runtime, State, sent_response, trim_page_to_budget};
+    use crate::pane::SendInput;
     use crate::program_input::Intake;
     use crate::pty::RealLauncher;
     use crate::runtime::testing::{
@@ -1485,5 +1494,246 @@ mod tests {
             "the send did not wait for the held pane: {waiting:?}"
         );
         assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    }
+
+    // --- restored panes (`restore-layout-after-restart` R11, R13) --------
+
+    fn request(method: &str, params: serde_json::Value) -> steg_sdk::Request {
+        steg_sdk::Request {
+            method: method.to_string(),
+            params: params.as_object().unwrap().clone(),
+        }
+    }
+
+    /// A runtime with one pane running `cat`, marked restored: the runtime, its pane and the
+    /// target naming it.
+    fn runtime_with_a_restored_pane() -> (Runtime, steg_sdk::PaneId, String) {
+        runtime_with_a_restored_pane_running(&["cat"])
+    }
+
+    /// [`runtime_with_a_restored_pane`], with `program` in the pane.
+    fn runtime_with_a_restored_pane_running(
+        program: &[&str],
+    ) -> (Runtime, steg_sdk::PaneId, String) {
+        let runtime = Runtime::new(
+            std::sync::Arc::new(RealLauncher::default()),
+            login(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        );
+        ok(
+            &runtime,
+            "session.new",
+            serde_json::json!({"program": program}),
+        );
+        let mut state = runtime.state.lock().unwrap();
+        let session = &state.tree.sessions()[0];
+        let tab = &session.tabs()[0];
+        let pane = tab.panes()[0].id();
+        let target = format!("{}:{}.{pane}", session.id(), tab.id());
+        state.tree.mark_pane_restored(pane).unwrap();
+        drop(state);
+        (runtime, pane, target)
+    }
+
+    fn call(runtime: &Runtime, method: &str, params: serde_json::Value) -> steg_sdk::Response {
+        runtime.handle(
+            &steg_sdk::description(),
+            &crate::dispatch::Context::none(),
+            &request(method, params),
+        )
+    }
+
+    fn ok(runtime: &Runtime, method: &str, params: serde_json::Value) -> serde_json::Value {
+        match call(runtime, method, params) {
+            steg_sdk::Response::Ok(value) => value,
+            steg_sdk::Response::Error(error) => panic!("{method} failed: {error:?}"),
+        }
+    }
+
+    /// The pane's screen, once it shows `wanted`.
+    fn screen_showing(runtime: &Runtime, target: &str, wanted: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let screen = ok(
+                runtime,
+                "pane.capture",
+                serde_json::json!({"target": target}),
+            );
+            let screen = screen.as_str().unwrap().to_string();
+            if screen.contains(wanted) {
+                return screen;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{wanted:?} never appeared: {screen:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn pane_send_and_api_call_to_a_restored_pane_are_refused_and_nothing_arrives() {
+        let (runtime, _, target) = runtime_with_a_restored_pane();
+
+        for (method, params) in [
+            (
+                "pane.send",
+                serde_json::json!({"target": target, "text": "refused-send\n"}),
+            ),
+            (
+                "api.call",
+                serde_json::json!(
+                    {"method": "pane.send", "target": target, "text": "refused-call\n"}
+                ),
+            ),
+        ] {
+            let steg_sdk::Response::Error(error) = call(&runtime, method, params) else {
+                panic!("{method} to a restored pane must be refused");
+            };
+            assert_eq!(error.code, ErrorCode::PaneRestored);
+            assert!(error.message.contains("restored"), "{}", error.message);
+            assert!(error.message.contains("--force"), "{}", error.message);
+            let status = steg_sdk::description()
+                .errors
+                .iter()
+                .find(|record| record.code == error.code)
+                .map(|record| record.exit_status);
+            assert_eq!(status, Some(1));
+        }
+
+        // What was refused would be on the screen ahead of this, which is sent after it.
+        ok(
+            &runtime,
+            "pane.send",
+            serde_json::json!({"target": target, "text": "forced\n", "force": true}),
+        );
+        let screen = screen_showing(&runtime, &target, "forced");
+        assert!(!screen.contains("refused"), "{screen:?}");
+    }
+
+    #[test]
+    fn a_forced_send_ends_the_restored_mark() {
+        let (runtime, _, target) = runtime_with_a_restored_pane();
+        let shown = || ok(&runtime, "pane.show", serde_json::json!({"target": target}));
+        assert_eq!(shown()["restored"], true);
+
+        ok(
+            &runtime,
+            "pane.send",
+            serde_json::json!({"target": target, "text": "a", "force": true}),
+        );
+
+        assert_eq!(shown()["restored"], false);
+        ok(
+            &runtime,
+            "pane.send",
+            serde_json::json!({"target": target, "text": "b"}),
+        );
+    }
+
+    #[test]
+    fn a_dropped_send_leaves_the_pane_restored() {
+        // Raw mode, because a terminal in its ordinary mode throws input away instead of
+        // holding it.
+        let (runtime, pane, target) = runtime_with_a_restored_pane_running(&[
+            "sh",
+            "-c",
+            "stty raw -echo; printf READY; exec sleep 100",
+        ]);
+        screen_showing(&runtime, &target, "READY");
+        // All the server holds, queued past `pane.send`, which would end the mark.
+        let filled = runtime.state.lock().unwrap().panes[&pane]
+            .queue_send(SendInput::Text("x".repeat(64 * 1024 * 1024)))
+            .unwrap();
+        assert_eq!(filled.wait(Duration::from_secs(30)).unwrap(), Intake::Taken);
+
+        let steg_sdk::Response::Error(error) = call(
+            &runtime,
+            "pane.send",
+            serde_json::json!({"target": target, "text": "more", "force": true}),
+        ) else {
+            panic!("expected the input to be refused");
+        };
+
+        assert_eq!(error.code, ErrorCode::InputNotTaken);
+        let shown = ok(&runtime, "pane.show", serde_json::json!({"target": target}));
+        assert_eq!(shown["restored"], true);
+        let steg_sdk::Response::Error(unforced) = call(
+            &runtime,
+            "pane.send",
+            serde_json::json!({"target": target, "text": "more"}),
+        ) else {
+            panic!("expected a restored pane to refuse an unforced send");
+        };
+        assert_eq!(unforced.code, ErrorCode::PaneRestored);
+    }
+
+    #[test]
+    fn a_send_that_gave_up_leaves_the_pane_restored() {
+        let launcher = std::sync::Arc::new(HoldingLauncher::default());
+        let runtime = Runtime::new(
+            std::sync::Arc::clone(&launcher) as _,
+            login(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        );
+        ok(&runtime, "session.new", serde_json::json!({}));
+        let (pane, target) = {
+            let mut state = runtime.state.lock().unwrap();
+            let session = &state.tree.sessions()[0];
+            let tab = &session.tabs()[0];
+            let pane = tab.panes()[0].id();
+            let target = format!("{}:{}.{pane}", session.id(), tab.id());
+            state.tree.mark_pane_restored(pane).unwrap();
+            (pane, target)
+        };
+        let (cols, rows) = HOLDING_SIZE;
+        runtime.state.lock().unwrap().panes[&pane]
+            .resize(cols, rows)
+            .unwrap();
+        launcher.wait_until_held();
+
+        let response = runtime.send_within(
+            &steg_sdk::description(),
+            &crate::dispatch::Context::none(),
+            &request(
+                "pane.send",
+                serde_json::json!({"target": target, "text": "x", "force": true}),
+            ),
+            Duration::from_millis(100),
+        );
+        launcher.let_go();
+
+        let steg_sdk::Response::Error(error) = response else {
+            panic!("expected the send to give up, got {response:?}");
+        };
+        assert_eq!(error.code, ErrorCode::TimedOut);
+        let shown = ok(&runtime, "pane.show", serde_json::json!({"target": target}));
+        assert_eq!(shown["restored"], true);
+    }
+
+    #[test]
+    fn typing_on_an_attachment_ends_the_restored_mark() {
+        let (runtime, pane, target) = runtime_with_a_restored_pane();
+        let client = {
+            let mut state = runtime.state.lock().unwrap();
+            let client = state.tree.connect_client(steg_sdk::ClientKind::App, None);
+            state.tree.view_pane(client, pane).unwrap();
+            client
+        };
+
+        runtime.send_input(client, pane, b"typed\n".to_vec());
+
+        let shown = ok(&runtime, "pane.show", serde_json::json!({"target": target}));
+        assert_eq!(shown["restored"], false);
+        screen_showing(&runtime, &target, "typed");
+        ok(
+            &runtime,
+            "pane.send",
+            serde_json::json!({"target": target, "text": "after"}),
+        );
     }
 }

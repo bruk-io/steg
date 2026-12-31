@@ -447,6 +447,7 @@ mod tests {
             title: Some(title.unwrap_or("zsh").to_owned()),
             program_status: Some(RUNNING.to_owned()),
             blocks_close,
+            restored: None,
             ..record(id, SHELL)
         }
     }
@@ -469,6 +470,7 @@ mod tests {
             program_status: Some(status.to_owned()),
             exit_code,
             blocks_close: blocks,
+            restored: None,
             ..record(id, program)
         }
     }

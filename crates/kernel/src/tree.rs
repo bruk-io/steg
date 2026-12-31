@@ -970,6 +970,16 @@ impl Tree {
         Ok(self.pane_anywhere_mut(id)?.note_cwd(cwd))
     }
 
+    /// Records the folder the operating system says a pane's own process is in, which is
+    /// the one [`Tree::arrangement`] holds, and says whether that is a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no tab in the tree holds a pane with that id.
+    pub fn note_process_folder(&mut self, id: PaneId, folder: String) -> Result<bool, Error> {
+        Ok(self.pane_anywhere_mut(id)?.note_process_folder(folder))
+    }
+
     fn pane_anywhere_mut(&mut self, id: PaneId) -> Result<&mut Pane, Error> {
         self.tab_owning_pane_mut(id)
             .and_then(|tab| tab.pane_mut(id))
@@ -1080,6 +1090,33 @@ impl Tree {
             .and_then(|tab| tab.pane_mut(id))
             .ok_or(Error::PaneNotFound(id))?
             .clear_status();
+        Ok(())
+    }
+
+    /// Marks this pane as restored (`restore-layout-after-restart` R11), until
+    /// [`Tree::clear_pane_restored`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no pane has this id.
+    pub fn mark_pane_restored(&mut self, id: PaneId) -> Result<(), Error> {
+        self.tab_owning_pane_mut(id)
+            .and_then(|tab| tab.pane_mut(id))
+            .ok_or(Error::PaneNotFound(id))?
+            .set_restored(true);
+        Ok(())
+    }
+
+    /// Ends this pane's restored mark, because something was typed or sent into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no pane has this id.
+    pub fn clear_pane_restored(&mut self, id: PaneId) -> Result<(), Error> {
+        self.tab_owning_pane_mut(id)
+            .and_then(|tab| tab.pane_mut(id))
+            .ok_or(Error::PaneNotFound(id))?
+            .set_restored(false);
         Ok(())
     }
 

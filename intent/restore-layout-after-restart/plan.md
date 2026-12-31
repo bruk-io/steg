@@ -29,6 +29,7 @@ kind: plan
 - crates/server/src/saved.rs (new)
 - crates/server/src/saver.rs (new)
 - crates/server/src/signals.rs (new)
+- crates/server/src/login_env.rs
 - crates/server/src/front.rs
 - crates/server/src/pane.rs
 - crates/server/src/runtime/mod.rs
@@ -123,7 +124,7 @@ Saved but not yet read. A person can try: change splits and names, run `steg ser
 - delivers: R4, R5
 
 - `crates/kernel/src/held.rs` (new), pure: a pane closed by its program ending is held for 5 seconds with the arrangement of its tab as it was. A merge puts held panes back into the live arrangement: beside the surviving sibling with the same side and ratio, else by splitting the tab's first pane; a tab or session that went with it is put back at its position. A tab or session closed by a request drops its holds.
-- `saver.rs` also wakes when a hold ends, and a stop writes the arrangement with its holds.
+- The runtime's drain thread (`runtime/mod.rs`), which already wakes when a status ends, also wakes when a hold ends and hands `saver.rs` the arrangement; `saver.rs` only writes what it is given. A stop writes the arrangement with its holds.
 
 A person can try: type `exit` in a pane and read the file before and after 5 seconds.
 
@@ -131,7 +132,7 @@ A person can try: type `exit` in a pane and read the file before and after 5 sec
 - delivers: R6
 
 - The pane's folder: `Front::look` (`front.rs`) also reads `process::folder` of the pane's own process at every look, whatever the program reported, and sends it as a new `PaneEvent`; `Pane` keeps it apart from `cwd`. `restore.rs` takes the saved folder from that alone, and `Runtime::stop` reads each live pane's once more before it writes.
-- `crates/server/src/signals.rs` (new): blocks `SIGTERM`, `SIGINT` and `SIGHUP` before any thread is started and waits for them with `sigwait` on a thread that calls `Stopper::stop()`. `run_server_start` calls it; `listen::run` does not, so tests keep their own signals. `portable-pty` 0.9 clears the signal mask in the child (`unix.rs`), so panes are not affected.
+- `crates/server/src/signals.rs` (new): blocks `SIGTERM`, `SIGINT` and `SIGHUP` before any thread is started and waits for them with `sigwait` on a thread that calls `Stopper::stop()`. `run_server_start` calls it; `listen::run` does not, so tests keep their own signals. `portable-pty` 0.9 clears the signal mask in the child (`unix.rs`), so panes are not affected. `std` does not, so the login shell that is asked for the environment (`login_env.rs`) is started with the three unblocked, or what a profile leaves running would inherit the block. An explicit `server start` leaves an inherited ignore of any of them alone, so `nohup` and a shell's background job keep their meaning; a server started on demand puts it back to the default.
 
 A person can try: `cd` in a pane, send the server `SIGTERM`, then read the file.
 

@@ -53,6 +53,12 @@ pub(super) fn pane_fields() -> Vec<Field> {
             "Whether closing it without `force` would be refused, because something is \
              running in it. Absent when the server does not say",
         ),
+        field(
+            "restored",
+            ValueKind::Boolean,
+            "Whether it was restored and nothing has been typed or sent into it since. Absent \
+             when the server does not say",
+        ),
     ]
 }
 
@@ -387,6 +393,11 @@ pub(super) fn pane_methods() -> Vec<Method> {
                     // list-valued flag kind.
                     "A key to send, by name. One key for each call",
                 ),
+                switch(
+                    "force",
+                    "Send to a restored pane that nothing has been typed or sent into yet",
+                )
+                .with_off_summary("Refuse to send to a restored pane (the default)"),
             ],
             returns: Returns::Nothing,
             errors: vec![
@@ -396,6 +407,7 @@ pub(super) fn pane_methods() -> Vec<Method> {
                 ErrorCode::ProgramNotRunning,
                 ErrorCode::InputNotTaken,
                 ErrorCode::TimedOut,
+                ErrorCode::PaneRestored,
             ],
             follows: Follows::Nothing,
             since: FIRST,

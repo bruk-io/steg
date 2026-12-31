@@ -225,7 +225,7 @@ pub fn capture_login_environment(identity: &LoginIdentity, timeout: Duration) ->
         command.env("USER", user).env("LOGNAME", user);
     }
 
-    let mut child = match command.spawn() {
+    let mut child = match crate::signals::unblocked(&mut command).spawn() {
         Ok(child) => child,
         Err(_) => return fallback(FallbackReason::SpawnFailed),
     };

@@ -306,6 +306,7 @@ pub(crate) mod tests {
             size: None,
             name: String::new(),
             blocks_close: None,
+            restored: None,
         }
     }
 

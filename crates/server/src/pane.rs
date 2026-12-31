@@ -262,6 +262,13 @@ impl RunGate {
         foreground_pgid() != Some(pid as i32)
     }
 
+    /// The folder the current run's own process is in. Read under the lock, so that the pid
+    /// cannot have been reaped and reused.
+    fn process_folder(&self) -> Option<String> {
+        let state = self.lock();
+        process::folder(i32::try_from(state.pid?).ok()?)
+    }
+
     /// The current run's own process group and the one in the foreground, if both can be read.
     /// The pane's program leads its own group, so its pid names it.
     fn groups(&self) -> Option<Groups> {
@@ -469,6 +476,14 @@ pub enum PaneEvent {
         pane: PaneId,
         /// The new folder.
         cwd: String,
+    },
+    /// The folder the operating system says `pane`'s own process is in changed, whatever any
+    /// program reported ([`crate::front`]).
+    ProcessFolderChanged {
+        /// The pane.
+        pane: PaneId,
+        /// The folder.
+        folder: String,
     },
     /// `pane`'s pseudo-terminal did not open on the first try, but did
     /// succeed after `attempts` attempts in total (TASK-1.112) - a retry
@@ -745,6 +760,11 @@ struct StartedRun {
 }
 
 impl PaneHandle {
+    /// The folder this pane's own process is in now, `None` when none is running.
+    pub(crate) fn process_folder(&self) -> Option<String> {
+        self.gate.process_folder()
+    }
+
     /// Sends bytes to the program's standard input, without waiting for
     /// it to read them. A no-op, not an error, if no program is currently
     /// running (between an exit and a restart), or if too much sent
@@ -2021,6 +2041,9 @@ fn look_in_front(front: &mut Front, gate: &RunGate, pane: PaneId, events: &Sende
     }
     if let Some(cwd) = changes.folder {
         let _ = events.send(PaneEvent::CwdChanged { pane, cwd });
+    }
+    if let Some(folder) = front.take_process_folder() {
+        let _ = events.send(PaneEvent::ProcessFolderChanged { pane, folder });
     }
 }
 

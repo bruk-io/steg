@@ -359,10 +359,23 @@ fn capture(
     pane: &str,
     scrollback: bool,
 ) -> Response {
+    capture_as(stream, connection, pane, scrollback, false)
+}
+
+fn capture_as(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    pane: &str,
+    scrollback: bool,
+    unwrap: bool,
+) -> Response {
     let mut params = Map::new();
     params.insert("target".to_string(), json!(pane));
     if scrollback {
         params.insert("scrollback".to_string(), json!(true));
+    }
+    if unwrap {
+        params.insert("unwrap".to_string(), json!(true));
     }
     call_and_read_reply(stream, connection, "pane.capture", params)
 }
@@ -674,5 +687,156 @@ fn pane_capture_of_a_closed_pane_is_no_such_target() {
     };
     assert_eq!(error.code, ErrorCode::NoSuchTarget, "{error:?}");
 
+    stop_server(&stop, handle);
+}
+
+/// A line of 200 characters: three rows of the pane's 80 columns, the last of them short.
+fn long_line() -> String {
+    ('a'..='z').cycle().take(200).collect()
+}
+
+/// The text of a capture that answered.
+fn captured(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    pane: &str,
+    scrollback: bool,
+    unwrap: bool,
+) -> String {
+    let response = capture_as(stream, connection, pane, scrollback, unwrap);
+    let Response::Ok(value) = response else {
+        panic!("pane.capture failed: {response:?}")
+    };
+    value
+        .as_str()
+        .expect("pane.capture returns a plain string")
+        .to_string()
+}
+
+/// Runs `script` with `sh` in a new pane, waits for `marker` on its screen, then hands the
+/// pane to `check` along with a connection to ask through.
+fn after_running(
+    script: &str,
+    marker: &str,
+    check: impl FnOnce(&mut UnixStream, &mut Connection, &str),
+) {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec!["sh", "-c", script],
+    );
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    let mut held = attached.snapshot.clone();
+    wait_for_marker(
+        &mut observer_stream,
+        &mut observer_connection,
+        &mut held,
+        attached.stream,
+        marker,
+        Duration::from_secs(15),
+    );
+    check(&mut sender_stream, &mut sender_connection, &pane);
+    close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
+    stop_server(&stop, handle);
+}
+
+/// `copy-a-wrapped-line-as-one-line` R2, R7 and R8.
+#[test]
+fn a_wrapped_line_is_one_line_only_when_unwrap_is_asked_for() {
+    let long = long_line();
+    let script = format!("printf '%s\\nEND' {long}; cat");
+    after_running(&script, "END", |stream, connection, pane| {
+        let rows = format!("{}\n{}\n{}\nEND", &long[..80], &long[80..160], &long[160..]);
+        for scrollback in [false, true] {
+            let plain = captured(stream, connection, pane, scrollback, false);
+            assert_eq!(plain.trim_end(), rows, "scrollback {scrollback}");
+            let joined = captured(stream, connection, pane, scrollback, true);
+            assert_eq!(
+                joined.trim_end(),
+                format!("{long}\nEND"),
+                "scrollback {scrollback}"
+            );
+        }
+    });
+}
+
+/// R7: a wrapped line that has left the screen.
+#[test]
+fn a_wrapped_line_in_scrollback_is_one_line() {
+    let long = long_line();
+    let script = format!(
+        "printf '%s\\n' {long}; i=0; while [ $i -lt 40 ]; do echo \"row $i\"; i=$((i+1)); \
+         done; printf END; cat"
+    );
+    after_running(&script, "END", |stream, connection, pane| {
+        let joined = captured(stream, connection, pane, true, true);
+        assert_eq!(joined.lines().next(), Some(long.as_str()), "{joined:?}");
+        let screen = captured(stream, connection, pane, false, true);
+        assert!(!screen.contains(&long[..80]), "{screen:?}");
+    });
+}
+
+/// R7: without `--scrollback`, a line that began above the screen starts at its first row.
+#[test]
+fn a_line_that_began_above_the_screen_starts_at_its_first_row() {
+    let long = long_line();
+    // Three rows of the line and 22 more, on a screen of 24.
+    let script = format!(
+        "printf '%s\\n' {long}; i=0; while [ $i -lt 21 ]; do echo \"row $i\"; i=$((i+1)); \
+         done; printf END; cat"
+    );
+    after_running(&script, "END", |stream, connection, pane| {
+        let screen = captured(stream, connection, pane, false, true);
+        assert_eq!(screen.lines().next(), Some(&long[80..]), "{screen:?}");
+        let kept = captured(stream, connection, pane, true, true);
+        assert_eq!(kept.lines().next(), Some(long.as_str()), "{kept:?}");
+    });
+}
+
+/// R7: the alternate screen has no scrollback, and its own screen is joined.
+#[test]
+fn a_wrapped_line_on_the_alternate_screen_is_one_line() {
+    let long = long_line();
+    let script = format!("printf '\\033[?1049h%s\\nEND' {long}; cat");
+    after_running(&script, "END", |stream, connection, pane| {
+        let screen = captured(stream, connection, pane, false, true);
+        assert_eq!(screen.trim_end(), format!("{long}\nEND"));
+        assert_eq!(captured(stream, connection, pane, true, true), "");
+    });
+}
+
+/// R7: a pane whose program has ended.
+#[test]
+fn an_ended_pane_captures_a_wrapped_line_as_one_line() {
+    let long = long_line();
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+    let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+    let script = format!("printf '%s' {long}");
+    let pane = new_pane_running(
+        &mut sender_stream,
+        &mut sender_connection,
+        vec!["sh", "-c", &script],
+    );
+    let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+    next_ended(
+        &mut observer_stream,
+        &mut observer_connection,
+        attached.stream,
+        Duration::from_secs(15),
+    );
+    for scrollback in [false, true] {
+        let joined = captured(
+            &mut sender_stream,
+            &mut sender_connection,
+            &pane,
+            scrollback,
+            true,
+        );
+        assert_eq!(joined.trim_end(), long, "scrollback {scrollback}");
+    }
     stop_server(&stop, handle);
 }

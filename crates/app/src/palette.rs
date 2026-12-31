@@ -18,6 +18,9 @@
 //! `Organisms.dc.html`, "follow-up step"), and the theme of every window
 //! ([`Palette::ask_theme`], `App.dc.html`, `app.pal.step === 'theme'`). Where the mock closes at
 //! once, this waits for the server, so that a refusal is seen.
+//!
+//! Every other setting with a fixed list of choices has one step shaped as the theme's
+//! ([`Palette::ask_setting`], [`Choices`]).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,8 +43,10 @@ use steg_ui::organisms;
 use crate::actions::{Action, TABLE};
 use crate::client::CallTag;
 use crate::closing::{Closing, Found, Reading, Target};
+use crate::option_key::{self, OptionKey};
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::theme_setting::ThemeSetting;
+use crate::window::CURSOR_ANIMATION;
 use crate::{caption, sessions, tabs};
 
 /// What the palette's input says while it is empty (`App.dc.html`, `pal.placeholder`).
@@ -248,6 +253,8 @@ pub(crate) enum Choice {
     Colour(Colour),
     /// Set it on the server.
     Theme(ThemeSetting),
+    /// Set the setting the step is of to this value.
+    Value(&'static str),
 }
 
 /// An answer to whether to close something.
@@ -287,6 +294,39 @@ const SET_COLOUR: &str = "Session: Set colour";
 /// The same of the step that chooses a theme (`App.dc.html`, `app.pal.step === 'theme'`).
 const SET_THEME: &str = "Settings: Theme";
 
+/// A setting with a fixed list of choices, as its step shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Choices {
+    /// What the server calls the setting.
+    pub(crate) name: &'static str,
+    /// What the step is called in the input.
+    pub(crate) title: &'static str,
+    /// Each row's title, and the value it sets.
+    pub(crate) rows: &'static [(&'static str, &'static str)],
+    /// What to try when nothing typed matches a row.
+    pub(crate) hint: &'static str,
+}
+
+/// What the server's settings with a step of their own are now.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InForce {
+    pub(crate) theme: ThemeSetting,
+    pub(crate) option_key: OptionKey,
+    pub(crate) cursor_animation_enabled: bool,
+}
+
+impl InForce {
+    /// The value of the setting `name`, as the server writes it, if it is one of [`Choices`].
+    fn value(self, name: &str) -> &'static str {
+        match name {
+            option_key::NAME => self.option_key.to_wire(),
+            CURSOR_ANIMATION if self.cursor_animation_enabled => "on",
+            CURSOR_ANIMATION => "off",
+            _ => "",
+        }
+    }
+}
+
 /// Choosing a colour for `session`, which is `current` now.
 struct Colouring {
     session: SessionId,
@@ -320,6 +360,8 @@ enum Step {
     Colour(Colouring),
     /// Choosing a theme. Which it is now is the window's to know.
     Theme(Sent),
+    /// Choosing a value of a setting. Which it is now is the window's to know, too.
+    Setting(&'static Choices, Sent),
 }
 
 impl Step {
@@ -327,7 +369,7 @@ impl Step {
     fn sent(&self) -> Option<Sent> {
         match self {
             Self::Colour(colouring) => Some(colouring.sent),
-            Self::Theme(sent) => Some(*sent),
+            Self::Theme(sent) | Self::Setting(_, sent) => Some(*sent),
             Self::Close(_) => None,
         }
     }
@@ -335,7 +377,7 @@ impl Step {
     fn sent_mut(&mut self) -> Option<&mut Sent> {
         match self {
             Self::Colour(colouring) => Some(&mut colouring.sent),
-            Self::Theme(sent) => Some(sent),
+            Self::Theme(sent) | Self::Setting(_, sent) => Some(sent),
             Self::Close(_) => None,
         }
     }
@@ -351,6 +393,8 @@ enum Listed {
     Answers([Answer; 2]),
     Colours(Vec<ColourRow>),
     Themes(Vec<ThemeSetting>),
+    /// The rows of a setting's step: each a title and a value.
+    Values(Vec<(&'static str, &'static str)>),
 }
 
 /// One action in the list.
@@ -377,6 +421,7 @@ impl Listed {
             Self::Answers(answers) => answers.map(Choice::Answer).to_vec(),
             Self::Colours(rows) => rows.iter().map(|row| Choice::Colour(row.colour)).collect(),
             Self::Themes(rows) => rows.iter().copied().map(Choice::Theme).collect(),
+            Self::Values(rows) => rows.iter().map(|(_, value)| Choice::Value(value)).collect(),
         }
     }
 
@@ -393,7 +438,8 @@ impl Listed {
             | Self::Modes
             | Self::Answers(_)
             | Self::Colours(_)
-            | Self::Themes(_) => place,
+            | Self::Themes(_)
+            | Self::Values(_) => place,
         }
     }
 }
@@ -479,31 +525,46 @@ impl Palette {
         self.retype(String::new());
     }
 
+    /// Asks what the setting `choices` is of is to be, until the palette lists something else
+    /// instead.
+    pub(crate) fn ask_setting(&mut self, choices: &'static Choices) {
+        self.step = Some(Step::Setting(choices, Sent::Not));
+        self.retype(String::new());
+    }
+
+    /// The setting a value is being chosen for, by its name.
+    pub(crate) fn setting_to_set(&self) -> Option<&'static str> {
+        match self.step {
+            Some(Step::Setting(choices, _)) => Some(choices.name),
+            Some(Step::Close(_) | Step::Colour(_) | Step::Theme(_)) | None => None,
+        }
+    }
+
     fn asking(&self) -> Option<&Asking> {
         match &self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_) | Step::Theme(_)) | None => None,
+            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
         }
     }
 
     fn asking_mut(&mut self) -> Option<&mut Asking> {
         match &mut self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_) | Step::Theme(_)) | None => None,
+            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
         }
     }
 
     fn colouring(&self) -> Option<&Colouring> {
         match &self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_) | Step::Theme(_)) | None => None,
+            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
         }
     }
 
     fn colouring_mut(&mut self) -> Option<&mut Colouring> {
         match &mut self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_) | Step::Theme(_)) | None => None,
+            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
         }
     }
 
@@ -564,7 +625,7 @@ impl Palette {
         match &self.step {
             Some(Step::Close(asking)) => asking.closing.target.is_closed_by(event),
             Some(Step::Colour(colouring)) => Target::Session(colouring.session).is_closed_by(event),
-            Some(Step::Theme(_)) | None => false,
+            Some(Step::Theme(_) | Step::Setting(..)) | None => false,
         }
     }
 
@@ -738,6 +799,7 @@ impl Palette {
         match self.step {
             Some(Step::Colour(_)) => Some(SET_COLOUR),
             Some(Step::Theme(_)) => Some(SET_THEME),
+            Some(Step::Setting(choices, _)) => Some(choices.title),
             Some(Step::Close(_)) | None => None,
         }
     }
@@ -790,6 +852,9 @@ impl Palette {
                     "There are three: follows macOS, dark and light.",
                 ));
             }
+            Some(Step::Setting(choices, _)) => {
+                return Some((format!("No choice matches \"{typed}\""), choices.hint));
+            }
             Some(Step::Close(_)) | None => {}
         }
         if let Some(typed) = self.typed_for_actions() {
@@ -832,7 +897,7 @@ impl Palette {
                     .flatten()
                     .collect()
             }
-            Listed::Colours(_) | Listed::Themes(_) => {
+            Listed::Colours(_) | Listed::Themes(_) | Listed::Values(_) => {
                 let refused = match self.sent() {
                     Some(Sent::Refused(words)) => Some(words),
                     Some(Sent::Not | Sent::Waiting(_)) | None => None,
@@ -878,6 +943,12 @@ impl Palette {
                 let matches = |row: &ThemeSetting| row.title().to_lowercase().contains(&wanted);
                 let rows = ThemeSetting::ALL.into_iter().filter(matches);
                 return Listed::Themes(rows.collect());
+            }
+            Some(Step::Setting(choices, _)) => {
+                let wanted = self.wanted();
+                let rows = choices.rows.iter().copied();
+                let matching = rows.filter(|(title, _)| title.to_lowercase().contains(&wanted));
+                return Listed::Values(matching.collect());
             }
             None => {}
         }
@@ -1065,11 +1136,24 @@ pub(crate) enum Click {
 }
 
 /// What the row of `action` says at the far end, in place of a shortcut: the value of a setting.
-fn value_of(action: Action, theme_setting: ThemeSetting) -> &'static str {
-    if action == Action::SetTheme {
-        theme_setting.words()
-    } else {
-        ""
+fn value_of(action: Action, in_force: InForce) -> &'static str {
+    match action {
+        Action::SetTheme => in_force.theme.words(),
+        Action::SetOptionKey => in_force.value(option_key::NAME),
+        Action::SetCursorAnimation => in_force.value(CURSOR_ANIMATION),
+        Action::Copy
+        | Action::Paste
+        | Action::Find
+        | Action::Scroll(_)
+        | Action::Pane(_)
+        | Action::Tab(_)
+        | Action::Session(_)
+        | Action::NewTab
+        | Action::CloseTab
+        | Action::RenameTab
+        | Action::NewSession
+        | Action::SetSessionColour
+        | Action::EndSession => "",
     }
 }
 
@@ -1082,8 +1166,8 @@ fn note(is_current: bool) -> &'static str {
 pub(crate) struct Behind<'a> {
     pub(crate) viewport: Size<Pixels>,
     pub(crate) theme: &'a Theme,
-    /// The setting `theme` follows.
-    pub(crate) theme_setting: ThemeSetting,
+    /// The settings as they are, `theme` being the one it follows.
+    pub(crate) in_force: InForce,
 }
 
 /// Draws the palette. `motion` is asked how each ring moves.
@@ -1102,7 +1186,7 @@ where
     let Behind {
         viewport,
         theme,
-        theme_setting,
+        in_force,
     } = behind;
     let listed = palette.listed();
     let selected = palette.chosen();
@@ -1123,6 +1207,7 @@ where
             Choice::Answer(_) => ("palette-answer", "palette-answer-pointer"),
             Choice::Colour(_) => ("palette-colour", "palette-colour-pointer"),
             Choice::Theme(_) => ("palette-theme", "palette-theme-pointer"),
+            Choice::Value(_) => ("palette-value", "palette-value-pointer"),
         };
         watched(
             (around, id),
@@ -1157,7 +1242,7 @@ where
         Listed::Actions(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
             let kind = palette_row::Kind::Action {
                 keys: row.keys.clone().map(Into::into),
-                hint: value_of(row.action, theme_setting).into(),
+                hint: value_of(row.action, in_force).into(),
             };
             let choice = Choice::Action(row.action);
             draw(place, row.title.to_owned(), choice, kind)
@@ -1180,10 +1265,20 @@ where
         Listed::Themes(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
             let kind = palette_row::Kind::Choice {
                 swatch: None,
-                note: note(*row == theme_setting).into(),
+                note: note(*row == in_force.theme).into(),
             };
             draw(place, row.title().to_owned(), Choice::Theme(*row), kind)
         })),
+        Listed::Values(rows) => {
+            let name = palette.setting_to_set().unwrap_or_default();
+            list.extend((0..).zip(rows).map(|(place, (title, value))| {
+                let kind = palette_row::Kind::Choice {
+                    swatch: None,
+                    note: note(*value == in_force.value(name)).into(),
+                };
+                draw(place, (*title).to_owned(), Choice::Value(value), kind)
+            }));
+        }
         Listed::Answers(answers) => list.extend((0..).zip(answers).map(|(place, answer)| {
             let said = palette.asking().map(|asking| match answer {
                 Answer::Keep => (asking.closing.keep(), String::new()),
@@ -1340,7 +1435,8 @@ pub(crate) mod tests {
             | Choice::Mode(_)
             | Choice::Answer(_)
             | Choice::Colour(_)
-            | Choice::Theme(_)) => {
+            | Choice::Theme(_)
+            | Choice::Value(_)) => {
                 panic!("{other:?} is not a pane")
             }
         }
@@ -1460,7 +1556,8 @@ pub(crate) mod tests {
             | Listed::Modes
             | Listed::Answers(_)
             | Listed::Colours(_)
-            | Listed::Themes(_) => {
+            | Listed::Themes(_)
+            | Listed::Values(_) => {
                 panic!("the actions are not listed")
             }
         }
@@ -1470,7 +1567,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 29, "with nothing read yet");
+        assert_eq!(palette.row_count(), 37, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1481,7 +1578,15 @@ pub(crate) mod tests {
         assert_eq!(hint, expected);
         assert_eq!(palette.chosen(), None);
         palette.backspace();
-        assert_eq!(titles(&palette), ["Pane: Split right", "Pane: Split down"]);
+        assert_eq!(
+            titles(&palette),
+            [
+                "Pane: Split right",
+                "Pane: Split down",
+                "Pane: Split left",
+                "Pane: Split up"
+            ]
+        );
         palette.list(Mode::GoTo);
         read(&mut palette);
         palette.list(Mode::Actions);
@@ -1500,7 +1605,7 @@ pub(crate) mod tests {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..29 {
+        for _ in 0..37 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1521,7 +1626,7 @@ pub(crate) mod tests {
         assert_eq!(footer(&palette), "\u{21b5} go to, > actions, ? help");
         palette.insert(">split");
         let back = "\u{232b} on > to go to";
-        assert_eq!(footer(&palette), format!("2 actions, \u{21b5} run, {back}"));
+        assert_eq!(footer(&palette), format!("4 actions, \u{21b5} run, {back}"));
         palette.insert(" r");
         assert_eq!(footer(&palette), format!("1 action, \u{21b5} run, {back}"));
         palette.insert("zz");
@@ -1541,7 +1646,8 @@ pub(crate) mod tests {
             | Listed::Actions(_)
             | Listed::Modes
             | Listed::Answers(_)
-            | Listed::Themes(_) => {
+            | Listed::Themes(_)
+            | Listed::Values(_) => {
                 panic!("the colours are not listed")
             }
         }
@@ -1610,7 +1716,7 @@ pub(crate) mod tests {
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 29);
+            assert_eq!(palette.row_count(), 37);
         }
     }
 
@@ -1663,17 +1769,29 @@ pub(crate) mod tests {
             palette.insert(before);
             palette.list_settings();
             assert_eq!(palette.typed(), ">settings");
-            assert_eq!(titles(&palette), ["Settings: Theme…"]);
+            let settings = [
+                "Settings: Theme…",
+                "Settings: Option key…",
+                "Settings: Cursor animation…",
+            ];
+            assert_eq!(titles(&palette), settings);
         }
-        let expected = "1 action, \u{21b5} run, \u{232b} on > to go to";
+        let expected = "3 actions, \u{21b5} run, \u{232b} on > to go to";
         assert_eq!(palette.footer(&palette.listed()).join(", "), expected);
         for (setting, words) in [
             (ThemeSetting::FollowsMacos, "follows macOS"),
             (ThemeSetting::Dark, "dark"),
             (ThemeSetting::Light, "light"),
         ] {
-            assert_eq!(value_of(Action::SetTheme, setting), words);
-            assert_eq!(value_of(Action::EndSession, setting), "");
+            let in_force = InForce {
+                theme: setting,
+                option_key: OptionKey::Alt,
+                cursor_animation_enabled: false,
+            };
+            assert_eq!(value_of(Action::SetTheme, in_force), words);
+            assert_eq!(value_of(Action::SetOptionKey, in_force), "alt");
+            assert_eq!(value_of(Action::SetCursorAnimation, in_force), "off");
+            assert_eq!(value_of(Action::EndSession, in_force), "");
         }
     }
 
@@ -1686,7 +1804,8 @@ pub(crate) mod tests {
             | Listed::Actions(_)
             | Listed::Modes
             | Listed::Answers(_)
-            | Listed::Colours(_) => Vec::new(),
+            | Listed::Colours(_)
+            | Listed::Values(_) => Vec::new(),
         };
         let footer = |palette: &Palette| palette.footer(&palette.listed()).join(", ");
         assert_eq!(names(&palette), ["Follows macOS", "Dark", "Light"]);
@@ -1710,7 +1829,7 @@ pub(crate) mod tests {
         }
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
-        assert_eq!((palette.typed(), palette.row_count()), (">", 29));
+        assert_eq!((palette.typed(), palette.row_count()), (">", 37));
     }
 
     /// Unlike a colour's, for which there may be no such session.

@@ -1064,8 +1064,9 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
     // "Session: End", "Session: Set colour…" and "Settings: Theme…" have neither, and ask before
     // they do anything: `closing.rs`, `colour.rs` and `theme.rs` here. "Pane: Find…" and the four
     // that move the view type nothing: `find.rs` and `scroll_keys.rs` here. The rows that move a
-    // border have neither key nor button: `move_border.rs` here. "Tab: Rename" has neither:
-    // `rename.rs` here.
+    // border have neither key nor button: `move_border.rs` here, with those that split left or up
+    // and those that swap. The other two settings ask too: `option_key.rs`. "Tab: Rename" has
+    // neither: `rename.rs` here.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
     let titles: Vec<_> = titles
         .filter(|title| {
@@ -1082,6 +1083,14 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Pane: Move border right",
                 "Pane: Move border up",
                 "Pane: Move border down",
+                "Pane: Split left",
+                "Pane: Split up",
+                "Pane: Swap left",
+                "Pane: Swap right",
+                "Pane: Swap up",
+                "Pane: Swap down",
+                "Settings: Option key\u{2026}",
+                "Settings: Cursor animation\u{2026}",
                 "Tab: Rename",
             ];
             !elsewhere.contains(title)
@@ -1127,12 +1136,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(29));
+    assert_eq!(count(&mut shown), Some(37));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(29));
+    assert_eq!(count(&mut shown), Some(37));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

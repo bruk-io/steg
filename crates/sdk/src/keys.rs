@@ -10,10 +10,13 @@
 //! same key names - a move, not a rewrite. `crates/app/src/keys.rs`'s
 //! own `key_to_bytes` (the `gpui::Modifiers`/`key_char` priority logic)
 //! and `control_byte` (the `Ctrl`+letter C0 derivation) stay in
-//! `crates/app`, out of this task's scope: doc-2's `--key <name>` grammar
-//! names no modifier syntax at all, so a shifted or control-held key
-//! reaches a program only through the app's own real keystroke, never
-//! through `pane send --key`.
+//! `crates/app`.
+//!
+//! `pane send --key` names two kinds of modified key, lower case and joined
+//! by `+`: `ctrl+a` to `ctrl+z` and `shift+tab`
+//! (`send-a-prompt-or-interrupt-to-a-pane` R1, R3). Alt and every other
+//! modified key are unknown names. The window never asks for them by name:
+//! GPUI gives a key and its modifiers apart.
 //!
 //! No I/O, no `gpui` type, in keeping with the sdk's own rules (doc-16
 //! R102, R106).
@@ -25,15 +28,18 @@
 /// `crates/app/src/keys.rs`'s own copy of this function already made and
 /// still documents for its own callers.
 ///
-/// `shift` is always `false` from `pane send --key` (doc-2's own
-/// grammar has no modifier syntax for it) - kept as a parameter, not
-/// dropped, so this one function still serves the app's own real
-/// Shift+Tab keystroke unchanged.
+/// `shift` is always `false` from `pane send --key`, which spells it in the
+/// name (`"shift+tab"`) - the parameter serves the app's own real Shift+Tab
+/// keystroke.
 #[must_use]
 pub fn named_key_bytes(name: &str, shift: bool) -> Option<Vec<u8>> {
+    if let Some(byte) = control_letter_byte(name) {
+        return Some(vec![byte]);
+    }
     let bytes: &[u8] = match name {
         "enter" => b"\r",
         "tab" if shift => b"\x1b[Z",
+        "shift+tab" => b"\x1b[Z",
         "tab" => b"\t",
         "backspace" => b"\x7f",
         "escape" => b"\x1b",
@@ -62,6 +68,14 @@ pub fn named_key_bytes(name: &str, shift: bool) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(bytes.to_vec())
+}
+
+/// The C0 control byte `ctrl+a` to `ctrl+z` names (0x01 to 0x1a), or `None`.
+fn control_letter_byte(name: &str) -> Option<u8> {
+    match name.strip_prefix("ctrl+")?.as_bytes() {
+        [letter @ b'a'..=b'z'] => Some(letter - b'a' + 1),
+        _ => None,
+    }
 }
 
 /// The bytes of an unmodified arrow, Home or End while the program has asked
@@ -128,6 +142,8 @@ pub fn key_names() -> Vec<String> {
     ]
     .into_iter()
     .map(str::to_string)
+    .chain(('a'..='z').map(|letter| format!("ctrl+{letter}")))
+    .chain(["shift+tab".to_string()])
     .collect()
 }
 
@@ -161,6 +177,30 @@ mod tests {
         assert_eq!(named_key_bytes("not-a-real-key", false), None);
         assert_eq!(named_key_bytes("f13", false), None);
         assert_eq!(named_key_bytes("ctrl-c", false), None);
+        for name in ["alt+x", "ctrl+", "ctrl+C", "ctrl+1", "ctrl+ab", "shift+a"] {
+            assert_eq!(named_key_bytes(name, false), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn each_ctrl_letter_maps_to_its_control_byte() {
+        let names = key_names();
+        for (byte, letter) in (0x01_u8..).zip('a'..='z') {
+            let name = format!("ctrl+{letter}");
+            assert_eq!(named_key_bytes(&name, false), Some(vec![byte]), "{name:?}");
+            assert!(names.contains(&name), "{name:?}");
+        }
+        assert_eq!(named_key_bytes("ctrl+c", false), Some(vec![0x03]));
+        assert_eq!(named_key_bytes("ctrl+z", false), Some(vec![0x1a]));
+    }
+
+    #[test]
+    fn shift_tab_by_name_maps_to_back_tab() {
+        assert_eq!(
+            named_key_bytes("shift+tab", false).as_deref(),
+            Some(&b"\x1b[Z"[..])
+        );
+        assert!(key_names().contains(&"shift+tab".to_string()));
     }
 
     /// Every byte sequence, checked literally - not only "is Some", since

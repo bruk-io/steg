@@ -4197,6 +4197,10 @@ impl AppWindow {
                 false
             }
             ClientEvent::CallReply { tag, result } => {
+                if self.rename_answered(tag, &result) {
+                    cx.notify();
+                    return false;
+                }
                 // A close refused while a name is edited asks nothing.
                 if !self.renaming.is_closed() && self.phase.forget_close(tag) {
                     return false;

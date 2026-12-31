@@ -9,14 +9,13 @@
 //! Every offset is in bytes of the text, but those an input method gives and is given, which are
 //! in UTF-16 code units.
 
-#![expect(dead_code, reason = "a save is sent from step 4 of the intent's plan")]
-
 use std::ops::Range;
 
 use gpui::{Keystroke, Modifiers};
 use steg_sdk::{SessionId, TabId};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::client::CallTag;
 use crate::palette;
 
 /// What a key means to the open field.
@@ -341,6 +340,7 @@ pub(crate) enum Save {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Thing {
     Tab { session: SessionId, tab: TabId },
+    #[expect(dead_code, reason = "a session is renamed from step 5 of the intent's plan")]
     Session(SessionId),
 }
 
@@ -352,11 +352,15 @@ pub(crate) enum Renaming {
     Editing {
         thing: Thing,
         field: Field,
+        /// Why the server last refused what was typed. Nothing draws it yet (R9).
+        refusal: Option<String>,
     },
     /// Sent after Return, and waiting for the answer.
     Sent {
         thing: Thing,
         field: Field,
+        /// What the answer is known by.
+        tag: CallTag,
     },
     /// What was being renamed went away, and nothing typed reaches a program (R10).
     KeyboardHeld {

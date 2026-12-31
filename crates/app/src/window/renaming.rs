@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::closing::Target;
-use crate::rename::{self, Field, Thing};
+use crate::client::CallTag;
+use crate::rename::{self, Field, Save, Thing};
 
 /// What the bar is told to draw in place of a tab's name, if a tab is being renamed.
 pub(super) fn name_edit<'a>(
@@ -15,10 +16,16 @@ pub(super) fn name_edit<'a>(
     drawn: &Rc<Cell<Option<Bounds<Pixels>>>>,
     cx: &Context<AppWindow>,
 ) -> Option<tabs::NameEdit<'a>> {
-    let Renaming::Editing {
+    let (Renaming::Editing {
         thing: Thing::Tab { tab, .. },
         field,
-    } = renaming
+        ..
+    }
+    | Renaming::Sent {
+        thing: Thing::Tab { tab, .. },
+        field,
+        ..
+    }) = renaming
     else {
         return None;
     };
@@ -78,6 +85,32 @@ impl Phase {
         }
     }
 
+    /// Asks the server to give `thing` what `field` holds, on the identifier the field opened on.
+    /// `None` when there is nothing to ask.
+    fn send_name(&mut self, thing: Thing, field: &Field) -> Option<CallTag> {
+        let Self::Attached(attachment) = self else {
+            return None;
+        };
+        // A session is renamed from step 5 of the intent's plan.
+        let Thing::Tab { session, tab } = thing else {
+            return None;
+        };
+        let record = attachment.tabs.iter().find(|record| record.id == tab)?;
+        let (method, label) = match field.save(record.label.as_deref()) {
+            Save::Nothing => return None,
+            Save::Unset => ("tab.unset", Value::Bool(true)),
+            Save::Set(name) => ("tab.set", Value::String(name)),
+        };
+        let params = Map::from_iter([
+            (
+                "target".to_owned(),
+                Value::String(tab_target(session, tab)),
+            ),
+            ("label".to_owned(), label),
+        ]);
+        Some(send_call(attachment, method, params))
+    }
+
     /// The key that is down, as far as is known.
     pub(super) fn key_down(&self) -> Option<String> {
         match self {
@@ -112,6 +145,7 @@ impl AppWindow {
         self.renaming = Renaming::Editing {
             thing,
             field: Field::new(&name),
+            refusal: None,
         };
         self.tab_row.bring_again();
     }
@@ -122,6 +156,49 @@ impl AppWindow {
         self.rename_drawn.set(None);
         self.drop_composition();
         self.phase.ignore_key();
+    }
+
+    /// Return: sends what the field holds and waits, or closes it when there is nothing to send.
+    fn save_rename(&mut self) {
+        let Renaming::Editing { thing, field, .. } = &self.renaming else {
+            return;
+        };
+        let (thing, field) = (*thing, field.clone());
+        match self.phase.send_name(thing, &field) {
+            Some(tag) => self.renaming = Renaming::Sent { thing, field, tag },
+            None => self.close_rename(),
+        }
+    }
+
+    /// The server's answer to the name sent, if `tag` is that: done closes the field, and a
+    /// refusal gives it back as it was sent. Returns whether it was.
+    pub(super) fn rename_answered(
+        &mut self,
+        tag: CallTag,
+        result: &Result<Value, steg_sdk::ApiError>,
+    ) -> bool {
+        let Renaming::Sent {
+            thing,
+            field,
+            tag: sent,
+        } = &self.renaming
+        else {
+            return false;
+        };
+        if *sent != tag {
+            return false;
+        }
+        match result {
+            Ok(_) => self.close_rename(),
+            Err(error) => {
+                self.renaming = Renaming::Editing {
+                    thing: *thing,
+                    field: field.clone(),
+                    refusal: Some(error.message.clone()),
+                };
+            }
+        }
+        true
     }
 
     /// A button going down at `position`, heard before anything else acts on it: outside an open
@@ -211,9 +288,18 @@ impl AppWindow {
                             field.paste(&text);
                         }
                     }
-                    // Nothing is saved yet: Return only closes the field.
-                    rename::Key::Save | rename::Key::Cancel => self.close_rename(),
+                    rename::Key::Save => self.save_rename(),
+                    rename::Key::Cancel => self.close_rename(),
                     rename::Key::Nothing => {}
+                }
+                // Select all, cut and paste end a composition in the field: the input method is
+                // told too.
+                let is_ended = self
+                    .renaming
+                    .field()
+                    .is_some_and(|field| field.marked().is_none());
+                if is_composing && is_ended {
+                    self.drop_composition();
                 }
             }
             Renaming::KeyboardHeld { spent } => {

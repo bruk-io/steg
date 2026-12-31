@@ -175,6 +175,15 @@ impl Runtime {
             // is closed. The saver is taken, so that nothing is written after
             // this: not for those closes, and not by the second call, which
             // would find the layout empty.
+            // Each pane's folder is read once more, for one changed since the last look.
+            let folders: Vec<_> = state
+                .panes
+                .iter()
+                .filter_map(|(id, pane)| Some((*id, pane.process_folder()?)))
+                .collect();
+            for (pane, folder) in folders {
+                let _ = state.tree.note_process_folder(pane, folder);
+            }
             let saver = state
                 .saver
                 .take()

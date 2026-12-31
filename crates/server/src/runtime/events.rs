@@ -371,6 +371,10 @@ fn apply(state: &mut State, event: PaneEvent) {
                 emit_pane_event(state, pane, &event);
             }
         }
+        // Only the saved layout holds this, so no client is told.
+        PaneEvent::ProcessFolderChanged { pane, folder } => {
+            let _ = state.tree.note_process_folder(pane, folder);
+        }
         PaneEvent::OpenRetried { .. } => {
             // Observability only (TASK-1.112): no kernel state changes -
             // a retried-but-eventually-successful open is not a program

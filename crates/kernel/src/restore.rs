@@ -71,7 +71,8 @@ pub struct SavedPane {
     pub label: Option<String>,
     /// Its generated name.
     pub generated_name: String,
-    /// The folder its process is in. `None` until the server reads it.
+    /// The folder its process is in, never one a program reported. `None` only for a pane
+    /// that has run nothing.
     pub folder: Option<String>,
 }
 
@@ -116,7 +117,7 @@ fn saved_layout(tab: &Tab, layout: &Layout) -> SavedLayout {
             SavedLayout::Pane(SavedPane {
                 label: pane.label().map(str::to_owned),
                 generated_name: pane.generated_name().to_owned(),
-                folder: None,
+                folder: pane.process_folder().map(str::to_owned),
             })
         }
         Layout::Split {
@@ -135,9 +136,10 @@ fn saved_layout(tab: &Tab, layout: &Layout) -> SavedLayout {
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::{Colour, Direction, Orientation, PaneKind, Ratio};
+    use steg_sdk::{Colour, Direction, Orientation, PaneKind, Program, Ratio};
 
     use super::{SavedLayout, SavedPane};
+    use crate::moment::Moment;
     use crate::tree::Tree;
 
     /// The panes of a layout, in position order.
@@ -189,6 +191,43 @@ mod tests {
         assert_eq!(held[1].label.as_deref(), Some("logs"));
         assert!(!held[1].generated_name.is_empty(), "kept under the label");
         assert_eq!(held[1].folder, None);
+    }
+
+    #[test]
+    fn a_panes_folder_is_its_processs_own_and_not_a_reported_one() {
+        let mut tree = Tree::new();
+        let session = tree.new_session(None).unwrap();
+        let pane = tree.session(session).unwrap().tabs()[0].current();
+        let folder = |tree: &Tree| {
+            panes(&tree.arrangement().sessions[0].tabs[0].layout)[0]
+                .folder
+                .clone()
+        };
+        let program = Program::Command {
+            argv: vec!["true".to_owned()],
+            cwd: "/started".to_owned(),
+        };
+        tree.start_program(pane, program).unwrap();
+        assert_eq!(folder(&tree).as_deref(), Some("/started"));
+
+        tree.note_cwd(pane, "/reported".to_owned()).unwrap();
+        assert_eq!(folder(&tree).as_deref(), Some("/started"));
+
+        assert_eq!(
+            tree.note_process_folder(pane, "/moved".to_owned()),
+            Ok(true)
+        );
+        assert_eq!(
+            tree.note_process_folder(pane, "/moved".to_owned()),
+            Ok(false)
+        );
+        assert_eq!(folder(&tree).as_deref(), Some("/moved"));
+
+        let now = Moment::new(std::time::Duration::ZERO);
+        tree.record_exit(pane, 0, now).unwrap();
+        assert_eq!(folder(&tree).as_deref(), Some("/moved"));
+        tree.restart_program(pane).unwrap();
+        assert_eq!(folder(&tree).as_deref(), Some("/started"));
     }
 
     #[test]

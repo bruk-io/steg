@@ -440,3 +440,86 @@ fn two_sockets_write_two_layout_files() {
     labels.sort();
     assert_eq!(labels, ["one", "two"]);
 }
+
+/// Waits until `ready` says so.
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A change and then at once a signal: the change is in the file and the server
+/// ends as it does for `server stop`. It is started with `SIGINT` ignored, as a
+/// shell starts a job in the background.
+fn a_signal_saves_and_stops(signal: &str) {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let mut server = Command::new("/bin/sh")
+        .args(["-c", "trap '' INT; exec \"$0\" server start"])
+        .arg(steg_binary())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .steg_server(&socket)
+        .spawn()
+        .expect("the real steg binary should start");
+    support::wait_for_socket(&socket, Duration::from_secs(30));
+    let [session, ..] = mint(&|args| steg(args, &socket));
+
+    ok(&socket, &["session", "set", &session, "--label", "last"]);
+    let sent = Command::new("/bin/kill")
+        .args([format!("-{signal}"), server.id().to_string()])
+        .status()
+        .expect("kill should run");
+    assert!(sent.success());
+
+    let mut status = None;
+    until("the server never ended", || {
+        status = server.try_wait().expect("waiting for the server");
+        status.is_some()
+    });
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+    assert!(!socket.exists(), "the socket is left behind");
+    assert_eq!(layout_of(&socket)["sessions"][0]["label"], "last");
+}
+
+#[test]
+fn sigterm_saves_the_layout_and_stops_the_server() {
+    a_signal_saves_and_stops("TERM");
+}
+
+#[test]
+fn sigint_saves_the_layout_and_stops_the_server() {
+    a_signal_saves_and_stops("INT");
+}
+
+#[test]
+fn sighup_saves_the_layout_and_stops_the_server() {
+    a_signal_saves_and_stops("HUP");
+}
+
+/// The signals the server blocks are open in a pane: each ends the shell that
+/// sends it to itself.
+#[test]
+fn a_program_in_a_pane_is_still_ended_by_the_signals() {
+    let dir = ScopedTempDir::new();
+    let socket = dir.path("s.sock");
+    let _server = ServerAtSocket(socket.clone());
+    let out = dir.path("out");
+    let script = format!(
+        "for s in TERM INT HUP; do sh -c \"kill -$s \\$\\$; echo $s >> {out}\"; done; \
+         echo done >> {out}; exec sleep 1000",
+        out = out.display()
+    );
+
+    ok(&socket, &["session", "new", "--", "sh", "-c", &script]);
+
+    let mut printed = String::new();
+    until("the program never finished", || {
+        printed = std::fs::read_to_string(&out).unwrap_or_default();
+        printed.ends_with("done\n")
+    });
+    assert_eq!(printed, "done\n");
+}

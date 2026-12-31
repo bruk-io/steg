@@ -73,6 +73,10 @@ pub(crate) struct Front {
     started_in: (String, Option<String>),
     reported_title: LastReport,
     reported_folder: LastReport,
+    /// Where the pane's own process was at the last look that could tell, with links
+    /// resolved, and whether that has been taken since it changed.
+    process_folder: Option<String>,
+    process_folder_is_new: bool,
     look_at: Option<Instant>,
     look_again: bool,
     /// The shell has said that a command started, and not yet that it ended.
@@ -89,6 +93,8 @@ impl Front {
         Self {
             title: None,
             folder: folder.clone(),
+            process_folder: resolved.clone(),
+            process_folder_is_new: false,
             started_in: (folder, resolved),
             reported_title: LastReport::default(),
             reported_folder: LastReport::default(),
@@ -140,6 +146,14 @@ impl Front {
         self.command_started = false;
     }
 
+    /// The folder the pane's own process is in, if a look has found it moved since this
+    /// was last asked. No report changes it.
+    pub(crate) fn take_process_folder(&mut self) -> Option<String> {
+        std::mem::take(&mut self.process_folder_is_new)
+            .then(|| self.process_folder.clone())
+            .flatten()
+    }
+
     pub(crate) fn look(
         &mut self,
         now: Instant,
@@ -166,9 +180,15 @@ impl Front {
             None if front == own => None,
             None => name(front),
         };
+        // Read whatever was reported: it alone is what is saved.
+        let process = folder(own);
+        if process.is_some() && process != self.process_folder {
+            self.process_folder.clone_from(&process);
+            self.process_folder_is_new = true;
+        }
         let folder = match self.reported_folder.by_one_of(&[own, front]) {
             Some(folder) => Some(folder.to_owned()),
-            None => folder(own).map(|folder| {
+            None => process.map(|folder| {
                 let (given, resolved) = &self.started_in;
                 if resolved.as_ref() == Some(&folder) {
                     given.clone()
@@ -267,6 +287,18 @@ mod tests {
             SHELL,
         );
         assert_eq!(look(&mut front, SHELL, "/target"), moved("/link"));
+    }
+
+    #[test]
+    fn the_processs_own_folder_is_told_apart_from_a_reported_one() {
+        let mut front = Front::new("/tmp".to_owned());
+        look(&mut front, SHELL, "/private/tmp");
+        assert_eq!(front.take_process_folder(), None);
+        print(&mut front, &mut terminal(), "\x1b]7;file:///far\x07", SHELL);
+        assert_eq!(look(&mut front, SHELL, "/usr"), moved("/far"));
+        assert_eq!(front.take_process_folder().as_deref(), Some("/usr"));
+        look(&mut front, SHELL, "/usr");
+        assert_eq!(front.take_process_folder(), None);
     }
 
     #[test]

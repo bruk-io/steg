@@ -44,6 +44,7 @@ mod runtime;
 mod saved;
 mod saver;
 mod signal;
+mod signals;
 mod state_dir;
 #[cfg(test)]
 mod test_support;
@@ -66,3 +67,4 @@ pub use paths::Reason as PathReason;
 pub use program_param::program_from_request;
 pub use pty::{LaunchSpec, ProgramLauncher, RealLauncher, SpawnedProgram};
 pub use runtime::{FORCE_GRACE_DEFAULT, LoginShell, Runtime, build_login_shell};
+pub use signals::StopSignals;

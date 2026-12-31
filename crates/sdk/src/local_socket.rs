@@ -556,6 +556,8 @@ impl HandshakeSocket for UnixStream {
 /// real server to: from its own inherited environment, via the same
 /// `paths::socket_path`, with no path ever passed on its argv (which this
 /// function, and a real `steg server start --on-demand`, both ignore).
+/// With `STEG_FAKE_SERVER_LEAVES` set it ends as soon as it has bound,
+/// leaving its socket behind.
 ///
 /// # Panics
 /// If the socket cannot be bound - there is nothing a test fixture can
@@ -573,6 +575,9 @@ pub fn run_fake_server_for_tests() {
         user.as_deref(),
     );
     let listener = UnixListener::bind(&path).expect("fake-server-for-tests: bind failed");
+    if env::var_os("STEG_FAKE_SERVER_LEAVES").is_some() {
+        return;
+    }
     thread::sleep(Duration::from_secs(30));
     drop(listener);
 }

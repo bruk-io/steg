@@ -50,6 +50,7 @@ use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
 use crate::option_key::OptionKey;
 use crate::palette::{self, Palette, Question};
 use crate::pointer::{Pointer, PointerChange};
+use crate::rename::Renaming;
 use crate::scrollback::Scrollback;
 use crate::scrolls::{Owner, Scrolls};
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
@@ -436,6 +437,8 @@ impl Typed {
 /// Where what is typed now will go.
 #[derive(Clone, Copy)]
 struct TypingTarget {
+    /// The name field, whatever is behind it. Only the window knows of it.
+    rename: bool,
     tab: Option<steg_sdk::TabId>,
     session: Option<steg_sdk::SessionId>,
     hold: Option<CallTag>,
@@ -450,6 +453,9 @@ impl TypingTarget {
     /// no id at first, and is then known by its request. Of a session asked for, the tab is not
     /// known until it is shown.
     fn is_still(self, later: Self) -> bool {
+        if self.rename || later.rename {
+            return self.rename == later.rename;
+        }
         if self.palette || later.palette {
             return self.palette == later.palette;
         }
@@ -1476,6 +1482,7 @@ impl Phase {
     fn typing_target(&self) -> TypingTarget {
         let Self::Attached(attachment) = self else {
             return TypingTarget {
+                rename: false,
                 tab: None,
                 session: None,
                 hold: None,
@@ -1491,6 +1498,7 @@ impl Phase {
             Some(Wanted::Session(session)) => (None, Some(session)),
         };
         TypingTarget {
+            rename: false,
             tab,
             session,
             hold: attachment.hold.as_ref().map(|hold| hold.tag),
@@ -3252,6 +3260,11 @@ pub struct AppWindow {
     /// The IME's own composition state (TASK-1.121 plan §2) - meaningless before
     /// `Phase::Attached`, harmless either way (nothing reads it until then).
     ime: ImeState,
+    /// Renaming a tab where its name is. Here and not on [`Phase`], as the keyboard stays held
+    /// once the connection is lost.
+    renaming: Renaming,
+    /// What can be seen of the name field, as it was last drawn.
+    rename_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// What the pointer is doing to the bar's tabs.
     tab_pointer: Pointer<tabs::Spot>,
     /// The width of the bar's tabs, while the pointer is over the bar.
@@ -3380,6 +3393,8 @@ impl AppWindow {
             _startup_task: startup_task,
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
+            renaming: Renaming::default(),
+            rename_drawn: Rc::default(),
             tab_pointer: Pointer::default(),
             held_tabs: tabs::HeldWidth::default(),
             tab_row: tabs::Row::default(),
@@ -3617,6 +3632,9 @@ impl AppWindow {
                     if phase == DispatchPhase::Capture {
                         pressed.update(cx, |this, cx| {
                             this.strip.press();
+                            if this.press_while_renaming(event.position) {
+                                cx.notify();
+                            }
                             this.tell_tooltips(window, cx, |tooltips, places, _| {
                                 tooltips.set_held(true);
                                 tooltips.pressed(event.position, places);
@@ -4016,7 +4034,10 @@ impl AppWindow {
     /// to another pane, never ending the connection for every other pane too).
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         self.minding_composition(|this| {
+            let key_down = this.phase.key_down();
+            let is_closed = this.is_closing_what_is_renamed(&event);
             let stop = this.apply_client_event(event, cx);
+            this.hold_the_keyboard_if_gone(is_closed, key_down, cx);
             this.phase.follow_find();
             this.time_find_rest(cx);
             stop
@@ -4040,9 +4061,9 @@ impl AppWindow {
 
     /// Does `act`, and drops text being composed if what is typed now goes somewhere else.
     fn minding_composition<T>(&mut self, act: impl FnOnce(&mut Self) -> T) -> T {
-        let before = self.phase.typing_target();
+        let before = self.typing_target();
         let done = act(self);
-        if !before.is_still(self.phase.typing_target()) {
+        if !before.is_still(self.typing_target()) {
             self.drop_composition();
         }
         done
@@ -4119,6 +4140,10 @@ impl AppWindow {
                 false
             }
             ClientEvent::CallReply { tag, result } => {
+                // A close refused while a name is edited asks nothing.
+                if !self.renaming.is_closed() && self.phase.forget_close(tag) {
+                    return false;
+                }
                 if self.phase.handle_call_reply(tag, result) {
                     cx.notify();
                 }
@@ -5448,6 +5473,11 @@ impl AppWindow {
             cx.stop_propagation();
             return;
         }
+        // Ahead of everything else: while a name is edited no key reaches a program.
+        if !self.renaming.is_closed() {
+            self.on_rename_key(event, cx);
+            return;
+        }
         if self.phase.palette().is_some() {
             self.on_palette_key(event, cx);
             return;
@@ -5543,6 +5573,7 @@ impl AppWindow {
             }
             Action::NewTab
             | Action::CloseTab
+            | Action::RenameTab
             | Action::NewSession
             | Action::SetSessionColour
             | Action::EndSession
@@ -5550,6 +5581,10 @@ impl AppWindow {
                 if is_held => {}
             Action::NewTab => {
                 self.minding_composition(|this| this.phase.new_tab());
+                cx.notify();
+            }
+            Action::RenameTab => {
+                self.minding_composition(Self::open_rename);
                 cx.notify();
             }
             Action::CloseTab => {
@@ -5646,6 +5681,9 @@ impl AppWindow {
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.phase.key_let_go(&event.keystroke.key);
+        if let Renaming::KeyboardHeld { spent } = &mut self.renaming {
+            spent.take_if(|down| *down == event.keystroke.key);
+        }
     }
 
     /// The wheel or a trackpad: what it does, and to which pane, is [`Phase::scroll`]'s.
@@ -6590,16 +6628,18 @@ fn pasted_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
 }
 
 impl EntityInputHandler for AppWindow {
-    /// No editable text buffer exists here (`ime.rs`'s own module doc) - an honest "nothing
-    /// selectable" the IME already tolerates.
+    /// No editable text buffer exists for a pane (`ime.rs`'s own module doc) - an honest "nothing
+    /// selectable" the IME already tolerates. The name field has one.
     fn text_for_range(
         &mut self,
-        _range: Range<usize>,
-        _adjusted_range: &mut Option<Range<usize>>,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        let (text, within) = self.renaming.field()?.text_in(&range);
+        *adjusted_range = Some(within);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -6608,7 +6648,11 @@ impl EntityInputHandler for AppWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        None
+        let range = self.renaming.field()?.selection_utf16();
+        Some(UTF16Selection {
+            range,
+            reversed: false,
+        })
     }
 
     /// Real, not hard-coded `None` - this is what lets GPUI's own macOS backend ever learn
@@ -6621,25 +6665,40 @@ impl EntityInputHandler for AppWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.ime.marked_range_utf16()
+        match self.renaming.field() {
+            Some(field) => field.marked_utf16(),
+            None => self.ime.marked_range_utf16(),
+        }
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.see_offers_afresh(cx);
         self.ime.unmark();
+        if let Some(field) = self.renaming.field_mut() {
+            field.unmark();
+            cx.notify();
+        }
     }
 
     /// Committed text - the one path a resolved composition or a plain, non-composing
     /// insert ever takes (`ime.rs`'s own doc on `ImeState::commit`).
     fn replace_text_in_range(
         &mut self,
-        _range: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         text: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.see_offers_afresh(cx);
         let bytes = self.ime.commit(text);
+        // The field's, or nobody's: not the pane's.
+        if !self.renaming.is_closed() {
+            if let Some(field) = self.renaming.field_mut() {
+                field.replace(range, text);
+            }
+            cx.notify();
+            return;
+        }
         if self.phase.type_text_in_overlay(text) {
             cx.notify();
             return;
@@ -6659,14 +6718,17 @@ impl EntityInputHandler for AppWindow {
     /// own stated gap - no preview is drawn for it yet either).
     fn replace_and_mark_text_in_range(
         &mut self,
-        _range: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.see_offers_afresh(cx);
         self.ime.mark(new_text);
+        if let Some(field) = self.renaming.field_mut() {
+            field.mark(range, new_text, new_selected_range);
+        }
         cx.notify();
     }
 
@@ -6681,6 +6743,9 @@ impl EntityInputHandler for AppWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if !self.renaming.is_closed() {
+            return self.rename_drawn.get();
+        }
         if self.phase.palette().is_some() {
             return Some(palette::input_bounds(window.viewport_size()));
         }
@@ -6779,9 +6844,15 @@ impl Render for AppWindow {
                 .child(strip)
                 .child(tooltips),
             Phase::Disconnected(message) => {
-                placeholder(&theme, &format!("disconnected: {message}"), hearing)
-                    .child(strip)
-                    .child(tooltips)
+                let mut lost = placeholder(&theme, &format!("disconnected: {message}"), hearing);
+                // A keyboard held by the name field is let go by a key from here too.
+                if !self.renaming.is_closed() {
+                    lost = lost
+                        .track_focus(&self.focus_handle)
+                        .on_key_down(cx.listener(Self::on_key_down))
+                        .on_key_up(cx.listener(Self::on_key_up));
+                }
+                lost.child(strip).child(tooltips)
             }
             // R2/R3/R4 (this intent's own spec): one terminal element per attached pane,
             // at the rectangle `layout::pane_rectangles` computes for it, in `Layout::
@@ -6836,7 +6907,8 @@ impl Render for AppWindow {
                     .status_motion
                     .frame(&attachment.records, cx.reduce_motion());
                 let layout = drawn_layout(attachment);
-                let takes_keys = attachment.palette.is_none()
+                let takes_keys = self.renaming.is_closed()
+                    && attachment.palette.is_none()
                     && attachment.find.is_none()
                     && attachment.hold.is_none();
                 for (pane_id, rect, state) in panes_in_layout_order(
@@ -7094,6 +7166,7 @@ impl Render for AppWindow {
                     &sessions::Measured::of(&attachment.sessions, attachment.session_id, window),
                     &mut self.held_tabs,
                     &mut self.tab_row,
+                    name_edit(&self.renaming, &self.rename_drawn, cx),
                     &attachment.records,
                     &mut self.tab_pointer,
                     is_over_tabs.then(|| window.mouse_position()),
@@ -7289,6 +7362,9 @@ pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
     cx.activate(true);
     Ok(())
 }
+
+mod renaming;
+use renaming::name_edit;
 
 #[cfg(test)]
 mod cursor_animation_tests {
@@ -10786,6 +10862,7 @@ mod attachment_tests {
     use crate::tabs;
 
     mod palette;
+    mod rename;
 
     fn pane(raw: u64) -> PaneId {
         PaneId::from_raw(raw)

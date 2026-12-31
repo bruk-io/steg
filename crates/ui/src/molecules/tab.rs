@@ -32,6 +32,7 @@ use gpui::{
 use crate::atoms::fill;
 use crate::atoms::status::{self, Motion, Status};
 use crate::foundations::{self, Theme};
+use crate::molecules::name_field;
 
 /// The right-end slot's own fixed width (`project/Molecules.dc.html`'s own "Tab" story,
 /// Rules: "The right end of every tab is one slot, 22px wide, so nothing ever moves
@@ -49,8 +50,17 @@ pub fn around_title() -> Pixels {
     PADDING_START + foundations::ROW_GAP.tab + SLOT + PADDING_END
 }
 
+/// How wide the field is that takes the title's place in a tab `width` wide: the rest of the tab,
+/// with no slot (`project/States.dc.html`, card "Renaming a tab or a session", "a tab, in the top
+/// bar"). It starts the field's own padding before the title, so the text stays where it was.
+#[must_use]
+pub fn field_width(width: Pixels) -> Pixels {
+    width - (PADDING_START - name_field::PADDING) - PADDING_END
+}
+
 /// Draws the tab. `over_slot` is laid over the slot at its right end, where the close button is
-/// drawn, for a caller that needs to know where that is.
+/// drawn, for a caller that needs to know where that is. A `field`, [`field_width`] wide, takes
+/// the place of the title and the slot while the tab is renamed.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is this molecule's own distinct prop, named in the artifact's \
@@ -72,6 +82,7 @@ pub fn render(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     over_slot: Option<AnyElement>,
+    field: Option<AnyElement>,
 ) -> impl IntoElement {
     let title = title.into();
     let (background, text_colour, weight) = if selected {
@@ -141,7 +152,11 @@ pub fn render(
         .flex()
         .items_center()
         .gap(foundations::ROW_GAP.tab)
-        .pl(PADDING_START)
+        .pl(if field.is_some() {
+            PADDING_START - name_field::PADDING
+        } else {
+            PADDING_START
+        })
         .pr(PADDING_END)
         .rounded(foundations::RADIUS_INNER)
         .text_color(text_colour)
@@ -155,17 +170,21 @@ pub fn render(
             style
                 .border(foundations::FOCUS_RING.width)
                 .border_color(theme.focus_ring_colour())
-        })
-        .child(
-            div()
-                .flex_grow(1.0)
-                .min_w(px(0.0))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(title),
-        )
-        .child(slot);
+        });
+    let tab = match field {
+        Some(field) => tab.child(field),
+        None => tab
+            .child(
+                div()
+                    .flex_grow(1.0)
+                    .min_w(px(0.0))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(slot),
+    };
     let tab = fill::fading(id, tab, background);
     // The still picture's own keyboard-focus ring (`foundations::FOCUS_RING`): a padded,
     // bordered wrapper outside the tab's own box, matching the artifact's own "keyboard

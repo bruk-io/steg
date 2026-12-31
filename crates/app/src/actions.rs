@@ -22,6 +22,8 @@ pub(crate) enum Action {
     NewTab,
     /// Close the shown tab, as its own close button does.
     CloseTab,
+    /// Open the field that renames the shown tab.
+    RenameTab,
     /// Make a session and show it. Also once for a press.
     NewSession,
     /// Ask which colour the open session is to have.
@@ -145,7 +147,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 37] = [
+pub(crate) static TABLE: [Entry; 38] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
@@ -166,6 +168,7 @@ pub(crate) static TABLE: [Entry; 37] = [
     listed(COMMAND, "end", Action::Scroll(ScrollAction::Bottom), "Pane: Scroll to bottom"),
     listed(COMMAND, "t", Action::NewTab, "Tab: New"),
     Entry { key: None, action: Action::CloseTab, title: Some("Tab: Close") },
+    Entry { key: None, action: Action::RenameTab, title: Some("Tab: Rename") },
     // Cmd-Shift-[ and Cmd-Shift-]: macOS gives the shifted character, with shift already
     // taken up in it.
     listed(COMMAND, "{", Action::Tab(TabAction::Previous), "Tab: Previous"),
@@ -351,6 +354,7 @@ mod tests {
             ("Pane: Scroll to bottom", "⌘↘"),
             ("Tab: New", "⌘T"),
             ("Tab: Close", ""),
+            ("Tab: Rename", ""),
             ("Tab: Previous", "⇧⌘["),
             ("Tab: Next", "⇧⌘]"),
             ("Session: New", "⌘N"),

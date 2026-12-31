@@ -265,6 +265,9 @@ fn a_refused_file_is_never_written_over() {
     );
     assert_eq!(record["not_restored_file"], layout.to_str().unwrap());
     assert_ne!(record["save_error"], "");
+    // Put right while the server runs, when a write would no longer be
+    // refused: the file is still left alone for this server's life.
+    fs::set_permissions(&layout, fs::Permissions::from_mode(0o600)).unwrap();
     server.session();
     server.end();
     assert_eq!(fs::read(&layout).unwrap(), HOLDS_SESSIONS);

@@ -388,7 +388,7 @@ fn a_refused_name_stays_in_its_field_and_escape_leaves_it(cx: &mut TestAppContex
     assert_eq!(name(&mut shown).as_deref(), Some("main.rs"));
     let reason = shown.with(|window, _, _| match &window.renaming {
         Renaming::Editing { refusal, .. } => refusal.clone(),
-        _ => None,
+        Renaming::Closed | Renaming::Sent { .. } | Renaming::KeyboardHeld { .. } => None,
     });
     assert_eq!(reason.as_deref(), Some("a label may not hold '.'"));
     // Return held since it was sent does not send again.

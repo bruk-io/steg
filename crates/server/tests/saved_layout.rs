@@ -524,3 +524,56 @@ fn saving_into_a_read_only_folder_fails_and_is_said() {
 fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// The saved folder of the first tab's pane at `node` of its layout.
+fn folder_of(sessions: &Value, node: usize) -> &str {
+    sessions[0]["tabs"][0]["layout"][node]["folder"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+/// `/usr` and `/usr/bin` have no links in them, so they are saved as written.
+#[test]
+fn a_shells_folder_is_saved_after_a_cd_and_at_a_stop_and_a_reported_one_is_not() {
+    let mut server = Server::start();
+    let (_, _, pane) = session(&mut server);
+    let made = server.call("pane.split", json!({"target": pane}));
+    let shell = format!("@{}", text(&made["id"]));
+    server.saves("a shell pane", |s| panes(&s[0]["tabs"][0]) == 2);
+
+    server.call("pane.send", json!({"target": shell, "text": "cd /usr\n"}));
+    server.saves("the new folder", |s| folder_of(s, 2) == "/usr");
+
+    let report = "cd /usr/bin; printf '\\033]7;file:///usr/share\\007'\n";
+    server.call("pane.send", json!({"target": shell, "text": report}));
+    server.saves("the next folder", |s| folder_of(s, 2) == "/usr/bin");
+    let deadline = Instant::now() + BOUND;
+    while server.call("pane.show", json!({"target": shell}))["cwd"] != "/usr/share" {
+        assert!(Instant::now() < deadline, "the report never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    server.end();
+
+    let saved = server.saved().unwrap();
+    assert_eq!(folder_of(&saved["sessions"], 2), "/usr/bin");
+    assert!(!saved.to_string().contains("/usr/share"), "{saved}");
+}
+
+/// Nothing is printed after the move, so only the stop's own read sees it.
+#[test]
+fn a_folder_changed_with_no_output_is_saved_by_a_stop() {
+    let mut server = Server::start();
+    let moved = server.state.path("moved");
+    let program = format!("sleep 1; cd /usr; : > {}; exec sleep 1000", moved.display());
+    server.call("session.new", json!({"program": ["sh", "-c", program]}));
+    let deadline = Instant::now() + BOUND;
+    while !moved.exists() {
+        assert!(Instant::now() < deadline, "the program never moved");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    server.end();
+
+    assert_eq!(folder_of(&server.saved().unwrap()["sessions"], 0), "/usr");
+}

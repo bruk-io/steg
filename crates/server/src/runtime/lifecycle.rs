@@ -172,6 +172,15 @@ impl Runtime {
     pub fn stop(&mut self) {
         let (panes, saver) = {
             let mut state = self.lock();
+            // Each pane's folder is read once more, for one changed since the last look.
+            let folders: Vec<_> = state
+                .panes
+                .iter()
+                .filter_map(|(id, pane)| Some((*id, pane.process_folder()?)))
+                .collect();
+            for (pane, folder) in folders {
+                let _ = state.tree.note_process_folder(pane, folder);
+            }
             // Read before any program is ended, since a pane whose shell ends
             // is closed. The saver is taken, so that nothing is written after
             // this: not for those closes, and not by the second call, which

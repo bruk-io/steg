@@ -970,6 +970,16 @@ impl Tree {
         Ok(self.pane_anywhere_mut(id)?.note_cwd(cwd))
     }
 
+    /// Records the folder the operating system says a pane's own process is in, which is
+    /// the one [`Tree::arrangement`] holds, and says whether that is a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PaneNotFound`] if no tab in the tree holds a pane with that id.
+    pub fn note_process_folder(&mut self, id: PaneId, folder: String) -> Result<bool, Error> {
+        Ok(self.pane_anywhere_mut(id)?.note_process_folder(folder))
+    }
+
     fn pane_anywhere_mut(&mut self, id: PaneId) -> Result<&mut Pane, Error> {
         self.tab_owning_pane_mut(id)
             .and_then(|tab| tab.pane_mut(id))

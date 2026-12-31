@@ -108,6 +108,14 @@ fn run_generated(argv: Vec<String>) -> i32 {
 /// on success (doc-2 section 3), says what happened when `verbose`, and returns the exit status doc-2
 /// section 6 gives for each outcome (the plan's own table).
 fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
+    // First, while this is the only thread. Held until this is the server.
+    let signals = match steg_server::StopSignals::block(!on_demand) {
+        Ok(signals) => signals,
+        Err(err) => {
+            eprintln!("steg: could not start a server: {err}");
+            return 4;
+        }
+    };
     let mut config = steg_server::ServerConfig::default();
     // The login identity (doc-8 R99, TASK-1.87) - cheap (a local
     // passwd lookup, no child process), so resolved here, before the
@@ -155,6 +163,12 @@ fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
             4
         }
         Ok(Arbitration::Became(handle)) => {
+            let stopper = steg_server::Stopper::new();
+            if let Err(err) = signals.stop(stopper.clone()) {
+                eprintln!("steg: could not start a server: {err}");
+                return 4;
+            }
+
             // Said strictly after `attempt` has already bound the listener
             // (`Arbitration::Became` is only ever returned once `bind_with_mode`
             // has already succeeded) - a client connecting the instant this
@@ -205,10 +219,6 @@ fn run_server_start(on_demand: bool, verbose: bool) -> i32 {
                 );
             }
 
-            // `listen::run` requires a `&Stopper`; one must exist regardless of
-            // whether anything outside this call can reach it yet (nothing can,
-            // today - no dispatch exists that reaches `Stopper::stop`, TASK-1.45's).
-            let stopper = steg_server::Stopper::new();
             match steg_server::run(handle, &socket_path, &config, &stopper, None) {
                 Ok(()) => 0,
                 Err(_) => 1,

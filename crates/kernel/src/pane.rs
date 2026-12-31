@@ -161,6 +161,10 @@ pub struct Pane {
     title: Option<String>,
     /// The folder it is in now, once that has been seen to differ from where it started.
     cwd: Option<String>,
+    /// The folder the operating system says its own process is in: where it was started, until
+    /// it is seen elsewhere. Never one a program reported, unlike `cwd`, so this is the one
+    /// that is saved.
+    process_folder: Option<String>,
     /// Whether it was restored from a saved layout and nothing has been typed or sent into it since.
     restored: bool,
 }
@@ -178,6 +182,7 @@ impl Pane {
             status: None,
             title: None,
             cwd: None,
+            process_folder: None,
             restored: false,
         }
     }
@@ -267,6 +272,19 @@ impl Pane {
         self.cwd
             .as_deref()
             .or_else(|| self.program.as_ref().map(Program::cwd))
+    }
+
+    /// The folder this pane's own process is in, or was last in. `None` only while
+    /// [`Pane::program`] is.
+    pub(crate) fn process_folder(&self) -> Option<&str> {
+        self.process_folder.as_deref()
+    }
+
+    /// True if that is a change.
+    pub(crate) fn note_process_folder(&mut self, folder: String) -> bool {
+        let changed = self.process_folder() != Some(folder.as_str());
+        self.process_folder = Some(folder);
+        changed
     }
 
     /// True if that is a change.
@@ -418,6 +436,7 @@ impl Pane {
         if self.program.is_some() {
             return Err(Error::ProgramAlreadyStarted(self.id));
         }
+        self.process_folder = Some(program.cwd().to_owned());
         self.program = Some(program);
         self.program_status = Some(ProgramStatus::Running);
         self.run = 1;
@@ -544,6 +563,10 @@ impl Pane {
         self.run += 1;
         self.title = None;
         self.cwd = None;
+        self.process_folder = self
+            .program
+            .as_ref()
+            .map(|program| program.cwd().to_owned());
         self.status = Some(StatusRecord {
             kind: StatusKind::Running,
             tick,

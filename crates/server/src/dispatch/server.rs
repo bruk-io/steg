@@ -45,6 +45,8 @@ fn show(tree: &Tree, now: Moment) -> Outcome {
         build_commit: Some(BUILD.commit.into_owned()),
         build_changed: Some(BUILD.changed),
         build_time: Some(BUILD.built),
+        // The runtime's to say: the tree does not know it.
+        save_error: String::new(),
     })
 }
 

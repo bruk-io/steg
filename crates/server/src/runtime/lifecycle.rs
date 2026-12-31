@@ -4,12 +4,17 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use steg_sdk::{ClientId, ClientKind};
 
 use super::close::force_end;
 use super::{FORCE_JOIN_TIMEOUT, Runtime, apply_size_changed_locked};
 use crate::connection::ConnectionEvent;
+
+/// How long a stop waits for the layout to be written: long for a disk that is
+/// only slow, and an end to one that never returns.
+const SAVE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Runtime {
     /// Mints a real, tree-tracked client (TASK-1.45 §1): `connection::
@@ -164,14 +169,16 @@ impl Runtime {
     /// `Runtime` can no longer track - stopping is meant to be the last
     /// thing done with one.
     pub fn stop(&mut self) {
-        // Taken, so that nothing is written after this once: by the second
-        // call every program has ended, and the layout would be empty.
-        let layout_file = self.layout_file.take();
-        let (panes, layout) = {
+        let (panes, saver) = {
             let mut state = self.lock();
             // Read before any program is ended, since a pane whose shell ends
-            // is closed.
-            let layout = layout_file.map(|file| (file, state.tree.arrangement()));
+            // is closed. The saver is taken, so that nothing is written after
+            // this: not for those closes, and not by the second call, which
+            // would find the layout empty.
+            let saver = state
+                .saver
+                .take()
+                .map(|saver| (saver, state.tree.arrangement()));
             // Drops this `Runtime`'s own clone of the idle checker's
             // notifier (TASK-1.86), if any - one of the senders
             // `listen::run`'s own join bound (section 6 of this task's
@@ -181,12 +188,12 @@ impl Runtime {
             // its channel disconnecting, which needs every sender into
             // it gone, this one included.
             state.notify_session_count_changed = None;
-            (std::mem::take(&mut state.panes), layout)
+            (std::mem::take(&mut state.panes), saver)
         };
         // Outside the lock. A write that fails leaves the old file, and the
         // stop goes on.
-        if let Some((file, arrangement)) = layout {
-            let _ = file.save(&arrangement);
+        if let Some((saver, last)) = saver {
+            saver.finish(last, SAVE_JOIN_TIMEOUT);
         }
         force_end(panes.into_iter().collect(), self.force_grace);
 

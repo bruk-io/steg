@@ -192,6 +192,11 @@ fn note_mark_applied(_state: &mut State, _pane: PaneId) {}
 /// today; add one, the same shape as `apply_size_changed`'s, if a later
 /// task needs to call this from outside an already-locked context.
 pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) {
+    apply(state, event);
+    super::save_if_changed(state);
+}
+
+fn apply(state: &mut State, event: PaneEvent) {
     match event {
         PaneEvent::Exited { pane, exit_code } => {
             // TASK-1.41: the one place the server's real clock becomes a

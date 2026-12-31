@@ -108,19 +108,25 @@ impl StateDir {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        match DirBuilder::new().mode(FOLDER_MODE).create(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        let made = match DirBuilder::new().mode(FOLDER_MODE).create(path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
             Err(err) => return Err(err.into()),
-        }
+        };
         let dir = Self {
             path: path.to_path_buf(),
         };
         dir.check_folder()?;
-        // Ours and not a link, so safe to change: a umask may have taken an
-        // owner's bit at creation, and a folder made by hand may be open to
-        // others' reading.
-        fs::set_permissions(path, Permissions::from_mode(FOLDER_MODE))?;
+        // Ours and not a link, so safe to change. A umask may have taken an
+        // owner's bit at creation. A folder already there may be open to
+        // others' reading, which is closed, but an owner who has made it
+        // read-only is not undone: what is written there then fails.
+        let mode = fs::symlink_metadata(path)?.mode() & 0o7777;
+        if made {
+            fs::set_permissions(path, Permissions::from_mode(FOLDER_MODE))?;
+        } else if mode & 0o077 != 0 {
+            fs::set_permissions(path, Permissions::from_mode(mode & FOLDER_MODE))?;
+        }
         Ok(dir)
     }
 
@@ -382,6 +388,24 @@ mod tests {
         StateDir::open(&path).unwrap();
 
         assert_eq!(mode(&path), 0o700);
+    }
+
+    #[test]
+    fn a_folder_its_owner_made_read_only_stays_so() {
+        let temp = ScopedTempDir::new("state-read-only");
+        let path = temp.path().join("steg");
+        StateDir::open(&path)
+            .unwrap()
+            .write("ids", b"kept")
+            .unwrap();
+        set_mode(&path, 0o500);
+
+        let written = StateDir::open(&path).unwrap().write("ids", b"new");
+
+        assert!(matches!(written, Err(Error::Io(_))), "{written:?}");
+        assert_eq!(mode(&path), 0o500);
+        assert_eq!(fs::read(path.join("ids")).unwrap(), b"kept");
+        set_mode(&path, 0o700);
     }
 
     #[test]

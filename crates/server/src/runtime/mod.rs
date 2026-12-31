@@ -20,12 +20,13 @@ use steg_kernel::{Moment, RandomIndex, Settings, Tree};
 use steg_sdk::{ClientId, Description, PaneId, Request, Response};
 
 use crate::connection::ConnectionEvent;
-use crate::dispatch::{self, Context, Filter};
+use crate::dispatch::{self, Context, Filter, Outcome};
 use crate::id_mark::IdMark;
 use crate::outbound::Outbound;
 use crate::pane::{PaneEvent, PaneHandle};
 use crate::pty::ProgramLauncher;
 use crate::saved::LayoutFile;
+use crate::saver::Saver;
 
 mod arrangement;
 mod attach;
@@ -122,6 +123,10 @@ struct State {
     /// exit, a close, a client disconnecting) - see `wait.rs`'s own module
     /// doc.
     pending_waits: wait::PendingWaits,
+    /// Sent the layout after each change. `None` for a server that keeps
+    /// nothing on disk, and once the server is stopping, so that the programs
+    /// it ends change nothing in the file.
+    saver: Option<Saver>,
     /// How many `PaneEvent::CommandOutputStarted`/`CommandEnded` events
     /// `apply_event_locked` has applied for each pane (TASK-1.84 review):
     /// test-only, since nothing outside a test needs it. A mark the
@@ -150,6 +155,15 @@ struct Subscriber {
     shutdown: std::os::unix::net::UnixStream,
 }
 
+/// Sends the saver the layout, which it writes if it has changed. Under the
+/// lock, so that the arrangements arrive in the order they were true; the
+/// write itself is the saver's own thread's.
+fn save_if_changed(state: &mut State) {
+    if let Some(saver) = &mut state.saver {
+        saver.send(state.tree.arrangement());
+    }
+}
+
 /// Owns the kernel's tree and every pane's real runtime, and is the one
 /// place a connection's request reaches both. Construct one per server
 /// process (TASK-1.44/1.45 will do this once a socket exists; today only
@@ -176,9 +190,6 @@ pub struct Runtime {
     // `None` for a server that keeps nothing on disk. Its own lock, so that
     // nothing about the mark is done under the state lock.
     id_mark: Option<Mutex<IdMark>>,
-    // Where the layout is written at a stop. `None` for a server that keeps
-    // nothing on disk, and once it has been written.
-    layout_file: Option<LayoutFile>,
 }
 
 /// The production default for [`Runtime::new`]'s own `force_grace`
@@ -242,6 +253,7 @@ impl Runtime {
             stopper: None,
             server_address: None,
             pending_waits: HashMap::new(),
+            saver: None,
             #[cfg(test)]
             applied_marks: HashMap::new(),
         }));
@@ -297,7 +309,6 @@ impl Runtime {
             force_grace,
             attach_tick,
             id_mark: None,
-            layout_file: None,
         }
     }
 
@@ -314,9 +325,20 @@ impl Runtime {
         self.id_mark = None;
     }
 
-    /// Has the layout written to `file` when this `Runtime` stops.
+    /// Has the layout written to `file` after each change to it, and when
+    /// this `Runtime` stops.
     pub(crate) fn save_layout_to(&mut self, file: LayoutFile) {
-        self.layout_file = Some(file);
+        self.save_layout_with(move |arrangement| {
+            file.save(arrangement).map_err(|error| error.to_string())
+        });
+    }
+
+    /// [`Runtime::save_layout_to`], with the write itself given.
+    pub(crate) fn save_layout_with<W>(&mut self, write: W)
+    where
+        W: Fn(&steg_kernel::Arrangement) -> Result<(), String> + Send + 'static,
+    {
+        self.lock().saver = Some(Saver::start(write));
     }
 
     /// Run after everything that can mint an identifier: a request and a
@@ -363,6 +385,9 @@ impl Runtime {
         };
 
         let response = self.answer(description, context, &resolved);
+        // Here for every method, so that none that changes the layout can be
+        // missed.
+        save_if_changed(&mut self.lock());
         self.keep_id_mark_ahead();
         // decision-1: a method's `errors` are the codes it can answer with.
         if let Response::Error(error) = &response {
@@ -387,6 +412,7 @@ impl Runtime {
             }
             "pane.start" => self.run_again(description, context, resolved),
             "pane.list" | "pane.show" => self.read_panes(description, context, resolved),
+            "server.show" => self.show_server(description, context, resolved),
             "pane.move" => self.move_and_dispatch(description, context, resolved),
             "pane.send" => self.send_and_dispatch(description, context, resolved),
             "pane.capture" => self.capture_and_dispatch(description, context, resolved),
@@ -430,6 +456,39 @@ impl Runtime {
                 }
                 response
             }
+        }
+    }
+
+    /// `server.show`: the tree's own answer, with whether saving the layout
+    /// is failing, which the tree does not know.
+    fn show_server(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+    ) -> Response {
+        let mut guard = self.lock();
+        let state: &mut State = &mut guard;
+        let now = Moment::new(Instant::now().duration_since(state.clock_origin));
+        match dispatch::dispatch_raw(
+            &mut state.tree,
+            &mut state.settings,
+            description,
+            context,
+            request,
+            now,
+        ) {
+            Ok(mut outcome) => {
+                if let Outcome::ServerRecord(record) = &mut outcome {
+                    record.save_error = state
+                        .saver
+                        .as_ref()
+                        .and_then(Saver::failure)
+                        .unwrap_or_default();
+                }
+                Response::Ok(outcome.into_value())
+            }
+            Err(error) => Response::Error(error),
         }
     }
 

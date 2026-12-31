@@ -211,6 +211,7 @@ mod tests {
             build_commit: Some("abc".to_string()),
             build_changed: Some(true),
             build_time: Some(1),
+            save_error: "disk full".to_string(),
         };
 
         let value = Outcome::ServerRecord(record.clone()).into_value();

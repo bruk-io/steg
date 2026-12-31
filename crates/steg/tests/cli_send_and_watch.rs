@@ -243,6 +243,20 @@ fn send_refuses_a_terminal_instead_of_waiting_for_it() {
 }
 
 #[test]
+fn send_refuses_an_unknown_key_name_with_the_accepted_ones() {
+    let (_dir, socket) = scoped_socket_path("key.sock");
+    for name in ["alt+x", "ctrl-c"] {
+        let sent = run(&["pane", "send", "work:1.1", "--key", name], &socket);
+        let shown = text(&sent.stderr);
+        assert_eq!(sent.status.code(), Some(2), "{name}: {shown}");
+        for accepted in ["enter", "ctrl+c", "shift+tab"] {
+            assert!(shown.contains(accepted), "{name}: {shown}");
+        }
+    }
+    assert!(!socket.exists(), "bad usage contacts no server");
+}
+
+#[test]
 fn send_refuses_input_it_cannot_carry() {
     let (_dir, socket) = scoped_socket_path("bad.sock");
     let nine_mib = 9 * 1024 * 1024;

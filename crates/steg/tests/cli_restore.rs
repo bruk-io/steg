@@ -98,9 +98,17 @@ fn state_files(socket: &Path) -> Vec<String> {
                 .expect("a UTF-8 name")
         })
         // The log is not what these tests are about (`server_log.rs` is).
-        .filter(|name| !name.starts_with("server"))
+        // Nor is a file being written, which is gone a moment later.
+        .filter(|name| !name.starts_with("server") && !name.starts_with('.'))
         .collect();
     names.sort();
+    names
+}
+
+/// The mark files alone: the layout is written beside them as it changes.
+fn mark_files(socket: &Path) -> Vec<String> {
+    let mut names = state_files(socket);
+    names.retain(|name| name.starts_with("ids"));
     names
 }
 
@@ -190,7 +198,7 @@ fn two_sockets_have_two_mark_files_that_only_their_owner_can_read() {
     mint(&|args| steg(args, &one));
     mint(&|args| steg(args, &two));
 
-    let names = state_files(&one);
+    let names = mark_files(&one);
     assert_eq!(names.len(), 2, "{names:?}");
     let folder = state_home(&one).join("steg");
     assert_eq!(mode(&folder), 0o700);
@@ -225,7 +233,7 @@ fn the_default_socket_has_one_fixed_file_name_also_when_named_outright() {
     };
 
     mint(&|args| steg_in(args, false));
-    assert_eq!(state_files(&socket), ["ids"]);
+    assert_eq!(mark_files(&socket), ["ids"]);
     stop(&|args| steg_in(args, false), &socket);
 
     mint(&|args| steg_in(args, true));

@@ -214,6 +214,10 @@ pub struct ServerRecord {
     /// When it was built, in milliseconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_time: Option<u64>,
+    /// Why the layout could not be written at the last try, while saving it is
+    /// failing. Empty when it works, and from a server that predates it.
+    #[serde(default)]
+    pub save_error: String,
 }
 
 /// One tab with its panes embedded (TASK-1.46, AC #1) — `TabRecord`'s own
@@ -786,6 +790,7 @@ mod tests {
             build_commit: Some("abc".to_string()),
             build_changed: Some(false),
             build_time: Some(1),
+            save_error: "disk full".to_string(),
         }
     }
 

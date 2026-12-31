@@ -874,10 +874,12 @@ fn block_until<T>(
 mod tests {
     use std::os::unix::fs::DirBuilderExt;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Instant;
 
     use super::*;
+    use crate::rename::Field;
 
     /// Short enough that every test using it stays fast, and long enough to leave a clear
     /// margin between "ended quickly, via the accelerator" and "waited the bound out".
@@ -2399,8 +2401,11 @@ mod tests {
 
     impl RealServer {
         fn start() -> Self {
+            static STARTED: AtomicUsize = AtomicUsize::new(0);
             let binary = built_steg();
-            let dir = env::temp_dir().join(format!("steg-app-{}", std::process::id()));
+            let number = STARTED.fetch_add(1, Ordering::Relaxed);
+            let name = format!("steg-app-{}-{number}", std::process::id());
+            let dir = env::temp_dir().join(name);
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&dir)
@@ -2468,5 +2473,41 @@ mod tests {
         let reopened = server.open_the_app();
         assert_eq!(shown(&reopened), first);
         assert_eq!(reopened.sessions.len(), 1, "a second session was made");
+    }
+
+    /// `rename-tabs-and-sessions-in-the-window` R11.
+    #[test]
+    fn a_tab_renamed_as_the_window_does_it_reads_back_from_the_server() {
+        let server = RealServer::start();
+        let mut attached = server.open_the_app();
+        let target = json!(attached.tab_target);
+        let mut send = |method: &str, entries: &[(&str, Value)]| {
+            let reply = call(
+                &mut attached.stream,
+                &mut attached.connection,
+                &mut Vec::new(),
+                method,
+                params(entries),
+            )
+            .expect("a reply");
+            ok_value(reply).expect("the server takes it")
+        };
+        let session = json!(attached.session_id.to_string());
+        let shown = attached.tab_id.to_string();
+        // Typed over what the field opened with, and then emptied, on a labelled tab.
+        let cases = [(None, "  logs ", Some("logs")), (Some("logs"), "", None)];
+        for (label, typed, kept) in cases {
+            let mut field = Field::new(label.unwrap_or("cat"));
+            field.replace(None, typed);
+            let (verb, value) = field.save(label).request().expect("something to send");
+            send(
+                &format!("tab.{verb}"),
+                &[("target", target.clone()), ("label", value)],
+            );
+            let tabs = send("tab.list", &[("target", session.clone())]);
+            let tabs: Vec<steg_sdk::TabRecord> = serde_json::from_value(tabs).expect("tabs");
+            let tab = tabs.iter().find(|tab| tab.id.to_string() == shown);
+            assert_eq!(tab.expect("the tab").label.as_deref(), kept);
+        }
     }
 }

@@ -180,11 +180,13 @@ fn nothing_typed_into_the_open_field_reaches_a_pane(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn return_and_escape_close_it_send_nothing_and_are_spent(cx: &mut TestAppContext) {
+fn an_unchanged_return_and_escape_close_it_send_nothing_and_are_spent(cx: &mut TestAppContext) {
     for key in ["enter", "escape"] {
         let mut shown = opened(cx);
         calls(&mut shown);
-        shown.press("a", false);
+        if key == "escape" {
+            shown.press("a", false);
+        }
         shown.press(key, false);
         assert!(is_closed(&mut shown), "{key}");
         for _ in 0..3 {
@@ -309,4 +311,204 @@ fn a_close_refused_while_the_field_is_open_asks_nothing(cx: &mut TestAppContext)
     hear(&mut shown, event);
     assert!(name(&mut shown).is_some());
     assert!(shown.with(|window, _, _| window.phase.palette().is_none()));
+}
+
+/// The calls sent since they were last read, with their parameters.
+fn sent(shown: &mut Shown) -> Vec<(String, Value)> {
+    let server = &mut shown.server;
+    shown.window.update(shown.cx, |window, _| {
+        mark(&mut window.phase);
+        let mut calls = Vec::new();
+        while let Sent::Call(method, params) = server.next() {
+            calls.push((method, Value::Object(params)));
+        }
+        calls
+    })
+}
+
+fn answer(shown: &mut Shown, method: &str, response: Response) {
+    let event = shown.server.answered(method, response);
+    hear(shown, event);
+}
+
+fn refused() -> Response {
+    Response::Error(steg_sdk::ApiError::new(
+        steg_sdk::ErrorCode::BadRequest,
+        "a label may not hold '.'",
+    ))
+}
+
+fn label_tab(shown: &mut Shown, label: &str) {
+    shown.with(|window, _, _| {
+        attachment_of(&mut window.phase).tabs[0].label = Some(label.to_owned());
+    });
+}
+
+/// Opens the field on tab 1 labelled "build".
+fn opened_labelled(cx: &mut TestAppContext) -> Shown<'_> {
+    let mut shown = Shown::of(window(), cx);
+    label_tab(&mut shown, "build");
+    shown.with(|window, _, cx| window.run(Action::RenameTab, false, cx));
+    calls(&mut shown);
+    shown
+}
+
+#[gpui::test]
+fn return_sends_the_name_for_the_tab_the_field_opened_on(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("  logs ");
+    shown.with(|window, _, _| attachment_of(&mut window.phase).tab_id = TabId::from_raw(5));
+    shown.press("enter", false);
+    let target = format!("{}:{}", session(1), TabId::from_raw(1));
+    let params = serde_json::json!({ "target": target, "label": "logs" });
+    assert_eq!(sent(&mut shown), [("tab.set".to_owned(), params)]);
+    assert!(!is_closed(&mut shown), "it waits for the answer");
+    assert!(shown.cx.debug_bounds("name-field").is_some());
+    answer(&mut shown, "tab.set", Response::Ok(Value::Null));
+    assert!(is_closed(&mut shown));
+}
+
+#[gpui::test]
+fn an_emptied_name_unsets_the_label(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.press("backspace", false);
+    shown.press("enter", false);
+    let target = format!("{}:{}", session(1), TabId::from_raw(1));
+    let params = serde_json::json!({ "target": target, "label": true });
+    assert_eq!(sent(&mut shown), [("tab.unset".to_owned(), params)]);
+}
+
+#[gpui::test]
+fn a_refused_name_stays_in_its_field_and_escape_leaves_it(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("main.rs");
+    shown.press("enter", false);
+    assert_eq!(calls(&mut shown), ["tab.set"]);
+    answer(&mut shown, "tab.set", refused());
+    assert_eq!(name(&mut shown).as_deref(), Some("main.rs"));
+    let reason = shown.with(|window, _, _| match &window.renaming {
+        Renaming::Editing { refusal, .. } => refusal.clone(),
+        Renaming::Closed | Renaming::Sent { .. } | Renaming::KeyboardHeld { .. } => None,
+    });
+    assert_eq!(reason.as_deref(), Some("a label may not hold '.'"));
+    // Return held since it was sent does not send again.
+    shown.press("enter", true);
+    shown.let_go("enter");
+    assert_eq!(calls(&mut shown), Vec::<String>::new());
+    shown.press("escape", false);
+    assert!(is_closed(&mut shown));
+    assert_eq!(calls(&mut shown), Vec::<String>::new());
+    shown.assert_nothing_reached_a_pane();
+}
+
+#[gpui::test]
+fn a_composition_begun_while_waiting_is_dropped_by_a_refusal(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("main.rs");
+    shown.press("enter", false);
+    shown.let_go("enter");
+    assert_eq!(calls(&mut shown), ["tab.set"]);
+    shown.compose("ka");
+    answer(&mut shown, "tab.set", refused());
+    assert_eq!(name(&mut shown).as_deref(), Some("main.rs"));
+    // One press closes the field: there is no composition left for it to end.
+    shown.press("escape", false);
+    assert!(is_closed(&mut shown));
+    shown.assert_nothing_reached_a_pane();
+}
+
+#[gpui::test]
+fn after_return_nothing_typed_reaches_a_pane_until_the_answer(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("logs");
+    shown.press("enter", false);
+    assert_eq!(calls(&mut shown), ["tab.set"]);
+    for _ in 0..3 {
+        shown.press("enter", true);
+    }
+    shown.press("a", false);
+    shown.commit("b");
+    shown.compose("c");
+    paste(&mut shown, "d");
+    for key in ["escape", "cmd-w", "cmd-d"] {
+        shown.press(key, false);
+        assert!(!shown.is_passed_on(key, false), "{key}");
+    }
+    assert!(!is_closed(&mut shown));
+    assert_eq!(calls(&mut shown), Vec::<String>::new());
+    shown.assert_nothing_reached_a_pane();
+    shown.press("enter", false);
+    answer(&mut shown, "tab.set", Response::Ok(Value::Null));
+    assert!(is_closed(&mut shown));
+    // Held on past the answer, it is still spent.
+    shown.press("enter", true);
+    shown.assert_nothing_reached_a_pane();
+    shown.let_go("enter");
+    shown.assert_the_next_key_reaches_the_pane();
+}
+
+#[gpui::test]
+fn what_is_renamed_going_away_while_the_answer_is_awaited_holds_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let gone = [
+        ClientEvent::Tree(TreeEvent::TabClosed {
+            id: TabId::from_raw(1),
+        }),
+        ClientEvent::Disconnected,
+    ];
+    for event in gone {
+        let mut shown = opened_labelled(cx);
+        shown.commit("logs");
+        shown.press("enter", false);
+        shown.let_go("enter");
+        hear(&mut shown, event);
+        assert!(is_held(&mut shown));
+        shown.press("a", false);
+        assert!(is_held(&mut shown));
+    }
+}
+
+#[gpui::test]
+fn a_change_of_the_tab_leaves_an_open_fields_text_alone(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("half ty");
+    hear(
+        &mut shown,
+        ClientEvent::Tree(TreeEvent::TabChanged {
+            id: TabId::from_raw(1),
+            label: Some("elsewhere".to_owned()),
+            position: 0,
+        }),
+    );
+    label_tab(&mut shown, "elsewhere");
+    assert_eq!(name(&mut shown).as_deref(), Some("half ty"));
+}
+
+#[gpui::test]
+fn select_all_cut_and_paste_end_a_composition(cx: &mut TestAppContext) {
+    for key in ["cmd-a", "cmd-x", "cmd-v"] {
+        let mut shown = opened(cx);
+        shown
+            .cx
+            .write_to_clipboard(ClipboardItem::new_string("clip".to_owned()));
+        shown.compose("ni");
+        if key == "cmd-x" {
+            // With nothing selected there is nothing to cut, and the composition goes on.
+            shown.press(key, false);
+            assert!(shown.with(|window, _, _| window.ime.marked_range_utf16().is_some()));
+            shown.press("cmd-a", false);
+            shown.compose("ni");
+            shown.with(|window, _, _| {
+                if let Some(field) = window.renaming.field_mut() {
+                    field.mark(None, "ni", Some(0..2));
+                }
+            });
+        }
+        shown.press(key, false);
+        assert!(
+            shown.with(|window, _, _| window.ime.marked_range_utf16().is_none()),
+            "{key}"
+        );
+    }
 }

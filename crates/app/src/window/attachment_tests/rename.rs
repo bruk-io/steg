@@ -318,11 +318,11 @@ fn sent(shown: &mut Shown) -> Vec<(String, Value)> {
     let server = &mut shown.server;
     shown.window.update(shown.cx, |window, _| {
         mark(&mut window.phase);
-        let (calls, _) = server.calls_until_typed();
+        let mut calls = Vec::new();
+        while let Sent::Call(method, params) = server.next() {
+            calls.push((method, Value::Object(params)));
+        }
         calls
-            .into_iter()
-            .map(|(method, params)| (method, Value::Object(params)))
-            .collect()
     })
 }
 
@@ -333,7 +333,7 @@ fn answer(shown: &mut Shown, method: &str, response: Response) {
 
 fn refused() -> Response {
     Response::Error(steg_sdk::ApiError::new(
-        steg_sdk::ErrorCode::InvalidArgument,
+        steg_sdk::ErrorCode::BadRequest,
         "a label may not hold '.'",
     ))
 }

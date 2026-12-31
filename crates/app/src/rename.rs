@@ -266,6 +266,13 @@ impl Field {
     }
 
     /// A press at `offset`: the caret goes there, or to the start of the character it is in.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a press places it from step 4 of the intent's plan"
+        )
+    )]
     pub(crate) fn place_caret(&mut self, offset: usize) {
         let to = self
             .text
@@ -339,8 +346,14 @@ pub(crate) enum Save {
 /// What is being renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Thing {
-    Tab { session: SessionId, tab: TabId },
-    #[expect(dead_code, reason = "a session is renamed from step 5 of the intent's plan")]
+    Tab {
+        session: SessionId,
+        tab: TabId,
+    },
+    #[expect(
+        dead_code,
+        reason = "a session is renamed from step 5 of the intent's plan"
+    )]
     Session(SessionId),
 }
 

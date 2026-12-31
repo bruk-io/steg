@@ -6,8 +6,8 @@
 //! in `window.rs` ask it before anything else.
 
 use super::*;
-use crate::closing::Target;
 use crate::client::CallTag;
+use crate::closing::Target;
 use crate::rename::{self, Field, Save, Thing};
 
 /// What the bar is told to draw in place of a tab's name, if a tab is being renamed.
@@ -102,10 +102,7 @@ impl Phase {
             Save::Set(name) => ("tab.set", Value::String(name)),
         };
         let params = Map::from_iter([
-            (
-                "target".to_owned(),
-                Value::String(tab_target(session, tab)),
-            ),
+            ("target".to_owned(), Value::String(tab_target(session, tab))),
             ("label".to_owned(), label),
         ]);
         Some(send_call(attachment, method, params))

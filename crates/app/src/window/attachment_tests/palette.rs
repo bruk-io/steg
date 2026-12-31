@@ -571,21 +571,21 @@ impl Clock for TestClock {
 }
 
 /// An `AppWindow` attached to the fake server, in a window that draws and dispatches for real.
-struct Shown<'a> {
-    window: Entity<AppWindow>,
-    server: FakeServer,
+pub(super) struct Shown<'a> {
+    pub(super) window: Entity<AppWindow>,
+    pub(super) server: FakeServer,
     clock: Rc<TestClock>,
     /// What macOS was asked to do with the window.
-    asked: Rc<RefCell<Vec<TitleBarAction>>>,
-    cx: &'a mut VisualTestContext,
+    pub(super) asked: Rc<RefCell<Vec<TitleBarAction>>>,
+    pub(super) cx: &'a mut VisualTestContext,
 }
 
 impl<'a> Shown<'a> {
-    fn new(cx: &'a mut TestAppContext) -> Self {
+    pub(super) fn new(cx: &'a mut TestAppContext) -> Self {
         Self::of(window(), cx)
     }
 
-    fn of((phase, server): (Phase, FakeServer), cx: &'a mut TestAppContext) -> Self {
+    pub(super) fn of((phase, server): (Phase, FakeServer), cx: &'a mut TestAppContext) -> Self {
         let test_clock = Rc::new(TestClock(Cell::new(Instant::now())));
         let clock = Rc::clone(&test_clock);
         let asked = Rc::new(RefCell::new(Vec::new()));
@@ -606,6 +606,8 @@ impl<'a> Shown<'a> {
                 _startup_task: Task::ready(()),
                 _appearance_subscription: Subscription::new(|| {}),
                 ime: ImeState::default(),
+                renaming: crate::rename::Renaming::default(),
+                rename_drawn: Rc::default(),
                 tab_pointer: Pointer::default(),
                 held_tabs: tabs::HeldWidth::default(),
                 tab_row: tabs::Row::default(),
@@ -653,11 +655,11 @@ impl<'a> Shown<'a> {
 
     /// A key as macOS gives it: to the window's key handler, and then, unless that stops it, as
     /// text to the input handler. A held one goes the same way.
-    fn press(&mut self, source: &'static str, is_held: bool) {
+    pub(super) fn press(&mut self, source: &'static str, is_held: bool) {
         self.press_key(key(source), is_held);
     }
 
-    fn press_key(&mut self, keystroke: Keystroke, is_held: bool) {
+    pub(super) fn press_key(&mut self, keystroke: Keystroke, is_held: bool) {
         let window = self.window.clone();
         self.cx.update(|gpui_window, cx| {
             if !is_held {
@@ -682,7 +684,7 @@ impl<'a> Shown<'a> {
     }
 
     /// Whether the window lets a key go on to the input method.
-    fn is_passed_on(&mut self, source: &'static str, is_held: bool) -> bool {
+    pub(super) fn is_passed_on(&mut self, source: &'static str, is_held: bool) -> bool {
         let event = KeyDownEvent {
             keystroke: key(source),
             is_held,
@@ -702,21 +704,21 @@ impl<'a> Shown<'a> {
         self.dispatch(PlatformInput::Scroll(wheel(20.0, 3.0, touch_phase)));
     }
 
-    fn let_go(&mut self, source: &'static str) {
+    pub(super) fn let_go(&mut self, source: &'static str) {
         let event = KeyUpEvent {
             keystroke: key(source),
         };
         self.dispatch(PlatformInput::KeyUp(event));
     }
 
-    fn dispatch(&mut self, event: PlatformInput) {
+    pub(super) fn dispatch(&mut self, event: PlatformInput) {
         self.cx.update(|window, cx| {
             window.dispatch_event(event, cx);
         });
         self.cx.run_until_parked();
     }
 
-    fn click(&mut self, x: f32, y: f32, click_count: usize) {
+    pub(super) fn click(&mut self, x: f32, y: f32, click_count: usize) {
         let position = point(px(x), px(y));
         self.dispatch(PlatformInput::MouseDown(MouseDownEvent {
             button: MouseButton::Left,
@@ -733,19 +735,19 @@ impl<'a> Shown<'a> {
     }
 
     /// Composes `text` in an input method, without committing it.
-    fn compose(&mut self, text: &str) {
+    pub(super) fn compose(&mut self, text: &str) {
         self.with(|window, gpui_window, cx| {
             window.replace_and_mark_text_in_range(None, text, None, gpui_window, cx);
         });
     }
 
-    fn commit(&mut self, text: &str) {
+    pub(super) fn commit(&mut self, text: &str) {
         self.with(|window, gpui_window, cx| {
             window.replace_text_in_range(None, text, gpui_window, cx);
         });
     }
 
-    fn with<R>(
+    pub(super) fn with<R>(
         &mut self,
         act: impl FnOnce(&mut AppWindow, &mut gpui::Window, &mut gpui::Context<AppWindow>) -> R,
     ) -> R {
@@ -759,17 +761,17 @@ impl<'a> Shown<'a> {
         self.with(|window, _, _| Some(window.phase.palette()?.typed().to_owned()))
     }
 
-    fn reached(&mut self) -> Vec<(u32, String)> {
+    pub(super) fn reached(&mut self) -> Vec<(u32, String)> {
         let server = &mut self.server;
         self.window
             .update(self.cx, |window, _| reached(&mut window.phase, server))
     }
 
-    fn assert_nothing_reached_a_pane(&mut self) {
+    pub(super) fn assert_nothing_reached_a_pane(&mut self) {
         assert_eq!(self.reached(), []);
     }
 
-    fn assert_the_next_key_reaches_the_pane(&mut self) {
+    pub(super) fn assert_the_next_key_reaches_the_pane(&mut self) {
         self.press("x", false);
         assert_eq!(self.reached(), [(7, "x".to_owned())]);
     }
@@ -1063,7 +1065,8 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
     // they do anything: `closing.rs`, `colour.rs` and `theme.rs` here. "Pane: Find…" and the four
     // that move the view type nothing: `find.rs` and `scroll_keys.rs` here. The rows that move a
     // border have neither key nor button: `move_border.rs` here, with those that split left or up
-    // and those that swap. The other two settings ask too: `option_key.rs`.
+    // and those that swap. The other two settings ask too: `option_key.rs`. "Tab: Rename" has
+    // neither: `rename.rs` here.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
     let titles: Vec<_> = titles
         .filter(|title| {
@@ -1088,6 +1091,7 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Pane: Swap down",
                 "Settings: Option key\u{2026}",
                 "Settings: Cursor animation\u{2026}",
+                "Tab: Rename",
             ];
             !elsewhere.contains(title)
         })
@@ -1132,12 +1136,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(36));
+    assert_eq!(count(&mut shown), Some(37));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(36));
+    assert_eq!(count(&mut shown), Some(37));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

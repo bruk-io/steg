@@ -20,15 +20,15 @@ expect_shown_session = { sessions = 2, shown = 1 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 36 }
+expect_palette = { typed = ">", rows = 37 }
 
 [[step]]
 key = "e"
-expect_palette = { typed = ">e", rows = 36 }
+expect_palette = { typed = ">e", rows = 37 }
 
 [[step]]
 key = "n"
-expect_palette = { typed = ">en", rows = 1 }
+expect_palette = { typed = ">en", rows = 2 }
 
 [[step]]
 key = "d"
@@ -51,15 +51,15 @@ expect_shown_session = { sessions = 2, shown = 1 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 36 }
+expect_palette = { typed = ">", rows = 37 }
 
 [[step]]
 key = "e"
-expect_palette = { typed = ">e", rows = 36 }
+expect_palette = { typed = ">e", rows = 37 }
 
 [[step]]
 key = "n"
-expect_palette = { typed = ">en", rows = 1 }
+expect_palette = { typed = ">en", rows = 2 }
 
 [[step]]
 key = "d"

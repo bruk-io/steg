@@ -518,6 +518,7 @@ fn tab_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl In
                     |_, _, _| {},
                     |_, _, _| {},
                     None,
+                    None,
                 ),
                 muted,
             )
@@ -896,6 +897,7 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
                 theme,
                 |_, _, _| {},
                 |_, _, _| {},
+                None,
                 None,
             )
             .into_any_element()

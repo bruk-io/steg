@@ -28,23 +28,26 @@
 //! stay where they are. The design is silent on when it moves by itself, which is R56 of
 //! `a-window-to-work-in`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Point, ScrollEvent,
-    Size, Window, div, point, prelude::*, px, size,
+    Size, Window, canvas, div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::status::Motion;
 use steg_ui::atoms::{icon_button, status};
 use steg_ui::foundations::{self, Theme};
-use steg_ui::molecules::{session_chip, tab};
+use steg_ui::molecules::{name_field, session_chip, tab};
 use steg_ui::organisms::bar;
 
 use crate::actions::TabAction;
 use crate::caption;
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::rename::Field;
 use crate::sessions::{Arrangement, Measured};
 use crate::tooltip::{self, Places};
 
@@ -308,6 +311,11 @@ impl Row {
         self.move_to(to);
     }
 
+    /// Has the shown tab brought into view when the row is next drawn, wherever the pointer is.
+    pub(crate) fn bring_again(&mut self) {
+        self.brought = None;
+    }
+
     /// The tab it was last brought to, which changes when the shown one does.
     pub(crate) fn brought(&self) -> Option<Shown> {
         self.brought
@@ -386,6 +394,63 @@ pub(crate) fn strip(
     strip
 }
 
+/// What a press on the name field is told to.
+type OnPress = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// The tab whose name is being edited.
+pub(crate) struct NameEdit<'a> {
+    pub(crate) tab: TabId,
+    pub(crate) field: &'a Field,
+    /// Told what can be seen of the field, each time it is drawn.
+    pub(crate) drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Told of a press on the field.
+    pub(crate) on_press: OnPress,
+}
+
+impl NameEdit<'_> {
+    /// The field, in a tab `width` wide. A press on it goes no further: the tab is not clicked
+    /// and the window does not move.
+    fn draw(self, width: Pixels, theme: &Theme) -> gpui::AnyElement {
+        let Self {
+            tab: id,
+            field,
+            drawn,
+            on_press,
+        } = self;
+        let text = name_field::render(
+            ("name-field", id.into_raw()),
+            field.text().to_owned(),
+            field.caret(),
+            field.selection(),
+            field.marked(),
+            tab::field_width(width),
+            theme,
+            |_, _, _| {},
+        );
+        let seen = canvas(
+            move |bounds, window, _| {
+                drawn.set(Some(bounds.intersect(&window.content_mask().bounds)));
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .relative()
+            .flex_none()
+            .debug_selector(|| "name-field".into())
+            .on_any_mouse_down(move |_, window, cx| {
+                on_press(window, cx);
+                cx.stop_propagation();
+            })
+            .child(text)
+            .child(seen)
+            .into_any_element()
+    }
+}
+
 /// Draws the bar in `strip`, in a window `viewport` wide, from `left`, with the tab `shown` selected. With
 /// none shown no session is open, and there is no track, only the chips and the buttons after
 /// them. `pointer_at` is where the pointer is, if it is over the bar and nothing covers that: once
@@ -402,6 +467,7 @@ pub(crate) fn render<C, P>(
     sessions: &Measured,
     held: &mut HeldWidth,
     row: &mut Row,
+    mut renaming: Option<NameEdit<'_>>,
     records: &HashMap<PaneId, PaneRecord>,
     pointer: &mut Pointer<Spot>,
     pointer_at: Option<Point<Pixels>>,
@@ -469,6 +535,12 @@ where
                 let status = records.get(&pane)?.status?;
                 Some((ring(status), motion(pane, status)))
             });
+            let field = renaming
+                .take_if(|edit| edit.tab == id)
+                .map(|edit| edit.draw(width, theme));
+            let close = field
+                .is_none()
+                .then(|| places.mark(tooltip::Button::CloseTab(id)));
             let tab = watched(
                 ("tab-pointer", id.into_raw()),
                 on_pointer(spot),
@@ -485,7 +557,8 @@ where
                     theme,
                     on_click(Click::Show(id)),
                     on_click(Click::Close(id)),
-                    Some(places.mark(tooltip::Button::CloseTab(id))),
+                    close,
+                    field,
                 ),
             );
             let name = move || format!("tab-{}", id.into_raw());

@@ -9,10 +9,7 @@
 //! Every offset is in bytes of the text, but those an input method gives and is given, which are
 //! in UTF-16 code units.
 
-#![expect(
-    dead_code,
-    reason = "the window uses this from step 3 of the intent's plan"
-)]
+#![expect(dead_code, reason = "a save is sent from step 4 of the intent's plan")]
 
 use std::ops::Range;
 
@@ -163,6 +160,13 @@ impl Field {
         self.marked
             .as_ref()
             .map(|marked| utf16_range(&self.text, marked))
+    }
+
+    /// The text an input method asks for, and the range in its units that it is of.
+    pub(crate) fn text_in(&self, units: &Range<usize>) -> (String, Range<usize>) {
+        let range = byte_range(&self.text, units);
+        let within = utf16_range(&self.text, &range);
+        (self.text[range].to_owned(), within)
     }
 
     /// The caret goes to the start of a selection, or one character back.
@@ -359,6 +363,35 @@ pub(crate) enum Renaming {
         /// The key that was down as the keyboard was taken, whose repeats are spent.
         spent: Option<String>,
     },
+}
+
+impl Renaming {
+    pub(crate) fn is_closed(&self) -> bool {
+        *self == Self::Closed
+    }
+
+    /// The field that takes typing.
+    pub(crate) fn field(&self) -> Option<&Field> {
+        match self {
+            Self::Editing { field, .. } => Some(field),
+            Self::Closed | Self::Sent { .. } | Self::KeyboardHeld { .. } => None,
+        }
+    }
+
+    pub(crate) fn field_mut(&mut self) -> Option<&mut Field> {
+        match self {
+            Self::Editing { field, .. } => Some(field),
+            Self::Closed | Self::Sent { .. } | Self::KeyboardHeld { .. } => None,
+        }
+    }
+
+    /// What a field that is open is renaming.
+    pub(crate) fn thing(&self) -> Option<Thing> {
+        match self {
+            Self::Editing { thing, .. } | Self::Sent { thing, .. } => Some(*thing),
+            Self::Closed | Self::KeyboardHeld { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]

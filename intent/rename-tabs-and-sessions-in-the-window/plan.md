@@ -11,12 +11,12 @@ kind: plan
 - crates/server/src/runtime/arrangement.rs
 - crates/server/tests/events.rs
 - crates/app/src/window.rs
+- crates/app/src/window/renaming.rs (new)
 - crates/app/src/caption.rs
 - crates/app/src/lib.rs
 - crates/app/src/rename.rs (new)
 - crates/app/src/actions.rs
 - crates/app/src/palette.rs
-- crates/app/src/ime.rs
 - crates/app/src/tabs.rs
 - crates/app/src/sessions.rs
 - crates/app/src/strip.rs
@@ -79,6 +79,8 @@ With Step 4 this is the whole of renaming a tab. It also delivers the palette ha
 **Opening.** `actions.rs` gains `Action::RenameTab`, "Tab: Rename", listed after "Tab: Close" with no key; `TABLE` and its test grow by one. It does nothing with no session open; else it closes the find field, opens on the current tab and brings it into view (a method on `tabs::Row`, since a scroll may have taken it away while the pointer is over the bar). `molecules/tab.rs` takes the field in the title's place at the same tab width.
 
 **Keys and text.** While the state is not closed, `on_key_down` asks it first, ahead of the palette, the find field, `action_for`, `press_return` and `type_key`, and consumes every key. Cmd-Q stays GPUI's and sends no name. `replace_text_in_range`, `replace_and_mark_text_in_range`, `bounds_for_range`, `Phase::paste` and `type_text_in_overlay` go to the field or nowhere. `ime.rs` gives out the marked text so the field can draw it. `typing_target` includes the field, so a tab arriving after the first click does not drop a composition. While composing, the first Return or Escape ends the composition only. The key that opens or closes the field is spent, as `SpentKey` does for the palette. A close refused by the server asks nothing while the field is open (`handle_close_reply`, as with the palette). Switching app changes nothing.
+
+**As built in the first part.** The window's side of the field is in `window/renaming.rs`, so as not to grow `window.rs`. `ime.rs` is unchanged: `rename.rs`'s field already holds the marked text. `Phase::paste` and `type_text_in_overlay` are unchanged too: the state is on `AppWindow`, which asks it before calling either. The action also does nothing while another tab or session is on its way, as the tab shown is then not the one meant.
 
 **Saving and leaving.** Return sends `tab.set` or `tab.unset` with `tab_target(session, tab)` of the tab the field opened on, and waits: success closes the field; a refusal puts it back to editing with what was typed. Escape closes and sends nothing. Until Step 4, the listener in `hear_first` that hears every press closes the field and sends nothing when a press is outside it, and lets the press go on, so no press leaves a field open behind what was pressed. A press inside the field does nothing yet: it does not close the field, and it counts as a control (`Strip::press_on_control`), so it never moves or zooms the window. Each refusal's reason is kept in the state for Step 6.
 

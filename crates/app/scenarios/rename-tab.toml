@@ -1,0 +1,55 @@
+# "Tab: Rename" in the palette opens the current tab's name as a field, the old name selected, and
+# typing replaces it (`intent/rename-tabs-and-sessions-in-the-window/spec.md` R1, R3). The card is
+# "Renaming a tab or a session".
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "integration"
+program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 37 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 14 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = ">re", rows = 3 }
+
+[[step]]
+key = "n"
+expect_palette = { typed = ">ren", rows = 1 }
+
+[[step]]
+key = "a"
+expect_palette = { typed = ">rena", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "a"
+expect_palette = false
+
+[[step]]
+key = "p"
+expect_palette = false
+
+[[step]]
+key = "i"
+expect_palette = false
+
+[[step]]
+wait_ms = 300

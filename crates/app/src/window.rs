@@ -47,7 +47,7 @@ use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
 use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
-use crate::option_key::OptionKey;
+use crate::option_key::{self, OptionKey};
 use crate::palette::{self, Palette, Question};
 use crate::pointer::{Pointer, PointerChange};
 use crate::scrollback::Scrollback;
@@ -1297,6 +1297,12 @@ impl Phase {
                 false
             }
             PaneAction::MoveBorder(direction) => move_border(attachment, pane, direction),
+            PaneAction::Swap(direction) => {
+                if let Some(other) = attachment.layout.neighbour(pane, direction) {
+                    swap_panes(attachment, pane, other);
+                }
+                false
+            }
             PaneAction::Focus(direction) => {
                 let layout = &attachment.layout;
                 let Some(next) = layout
@@ -1727,6 +1733,11 @@ impl Phase {
         self.open_palette_at(Palette::ask_theme);
     }
 
+    /// Opens the palette at the step for a setting's value.
+    fn ask_setting(&mut self, choices: &'static palette::Choices) {
+        self.open_palette_at(|palette| palette.ask_setting(choices));
+    }
+
     /// Opens the palette once `ask` has made it ask something, if it does.
     fn open_palette_at(&mut self, ask: impl FnOnce(&mut Palette)) {
         let Self::Attached(attachment) = self else {
@@ -1837,6 +1848,10 @@ impl Phase {
                 self.send_theme(setting);
                 None
             }
+            palette::Choice::Value(value) => {
+                self.send_setting(value);
+                None
+            }
         }
     }
 
@@ -1870,6 +1885,26 @@ impl Phase {
         ]);
         let tag = send_call(attachment, "setting.set", params);
         attachment.themes_sent.insert(tag, setting);
+        if let Some(palette) = &mut attachment.palette {
+            palette.choice_sent(tag);
+        }
+    }
+
+    /// Asks the server to give the setting the palette asks about `value`. The palette closes
+    /// when that is done, and the server's event says what it is now.
+    fn send_setting(&mut self, value: &str) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let asked_about = attachment.palette.as_ref();
+        let Some(name) = asked_about.and_then(Palette::setting_to_set) else {
+            return;
+        };
+        let params = Map::from_iter([
+            ("target".to_owned(), serde_json::json!(name)),
+            ("value".to_owned(), serde_json::json!(value)),
+        ]);
+        let tag = send_call(attachment, "setting.set", params);
         if let Some(palette) = &mut attachment.palette {
             palette.choice_sent(tag);
         }
@@ -2455,6 +2490,20 @@ fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: st
     let tag = send_call(attachment, "pane.split", params);
     if attachment.watching {
         attachment.undrawn_pane = Some(tag);
+    }
+}
+
+/// Asks for `pane` and `other` to exchange places. The server's event moves them.
+fn swap_panes(attachment: &mut Attachment, pane: steg_sdk::PaneId, other: steg_sdk::PaneId) {
+    let Some(mut params) = params_for_pane(attachment, pane) else {
+        return;
+    };
+    let Some(mut with) = params_for_pane(attachment, other) else {
+        return;
+    };
+    if let Some(other) = with.remove("target") {
+        params.insert("with".to_owned(), other);
+        send_call(attachment, "pane.swap", params);
     }
 }
 
@@ -3215,6 +3264,14 @@ pub(crate) fn pane_is_current(pane_id: steg_sdk::PaneId, current_pane: steg_sdk:
 
 /// The server's setting for the cursor's dissolve.
 pub(crate) const CURSOR_ANIMATION: &str = "cursor-animation";
+
+/// Its step in the palette.
+pub(crate) const CURSOR_ANIMATION_CHOICES: palette::Choices = palette::Choices {
+    name: CURSOR_ANIMATION,
+    title: "Settings: Cursor animation",
+    rows: &[("On", "on"), ("Off", "off")],
+    hint: "There are two: on and off.",
+};
 
 /// What the setting `name` at `value` says about the cursor's dissolve, if it says anything.
 /// Another setting, or a value this app does not know, leaves things as they are.
@@ -5547,6 +5604,8 @@ impl AppWindow {
             | Action::SetSessionColour
             | Action::EndSession
             | Action::SetTheme
+            | Action::SetOptionKey
+            | Action::SetCursorAnimation
                 if is_held => {}
             Action::NewTab => {
                 self.minding_composition(|this| this.phase.new_tab());
@@ -5566,6 +5625,14 @@ impl AppWindow {
             }
             Action::SetTheme => {
                 self.minding_composition(|this| this.phase.ask_theme());
+                cx.notify();
+            }
+            Action::SetOptionKey => {
+                self.minding_composition(|this| this.phase.ask_setting(&option_key::CHOICES));
+                cx.notify();
+            }
+            Action::SetCursorAnimation => {
+                self.minding_composition(|this| this.phase.ask_setting(&CURSOR_ANIMATION_CHOICES));
                 cx.notify();
             }
             Action::NewSession => {
@@ -7149,7 +7216,11 @@ impl Render for AppWindow {
                         palette::Behind {
                             viewport: window.viewport_size(),
                             theme: &theme,
-                            theme_setting: self.theme_setting,
+                            in_force: palette::InForce {
+                                theme: self.theme_setting,
+                                option_key: self.phase.option_key(),
+                                cursor_animation_enabled: self.cursor_animation_enabled,
+                            },
                         },
                         |pane, status| motion.ring(pane, status),
                         |click| {

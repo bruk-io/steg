@@ -4,8 +4,18 @@
 
 use steg_sdk::TreeEvent;
 
+use crate::palette::Choices;
+
 /// What the server calls it.
 pub(crate) const NAME: &str = "option-key";
+
+/// Its step in the palette.
+pub(crate) const CHOICES: Choices = Choices {
+    name: NAME,
+    title: "Settings: Option key",
+    rows: &[("Characters", "characters"), ("Alt", "alt")],
+    hint: "There are two: characters and alt.",
+};
 
 /// A value of the setting. What this app does not know counts as the first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +62,13 @@ mod tests {
             assert_eq!(OptionKey::from_wire(value.to_wire()), value);
         }
         assert_eq!(OptionKey::from_wire("meta"), OptionKey::Characters);
+    }
+
+    #[test]
+    fn the_palette_offers_every_value_in_order() {
+        let offered: Vec<_> = CHOICES.rows.iter().map(|(_, value)| *value).collect();
+        let values = [OptionKey::Characters, OptionKey::Alt].map(OptionKey::to_wire);
+        assert_eq!(offered, values);
     }
 
     #[test]

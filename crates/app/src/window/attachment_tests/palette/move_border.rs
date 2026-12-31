@@ -1,4 +1,5 @@
-//! The palette's four rows that move a border of the current pane, in a window that draws.
+//! The palette's rows that move a border of the current pane, split it to the left or above, and
+//! swap it with its neighbour, in a window that draws.
 
 use steg_sdk::{Orientation, Ratio};
 
@@ -182,4 +183,74 @@ fn at_the_smallest_pane_nothing_is_sent(cx: &mut TestAppContext) {
             "{permille} {taken}"
         );
     }
+}
+
+impl Shown<'_> {
+    /// Chooses the row titled `title`.
+    fn run_row(&mut self, title: &str) {
+        self.press("cmd-shift-p", false);
+        self.commit(title);
+        self.press("enter", false);
+    }
+
+    /// Every call of `method` sent since the last time anything was read.
+    fn sent_of(&mut self, method: &str) -> Vec<Map<String, Value>> {
+        self.with(|window, _, _| window.phase.send_typed(b"mark".to_vec()));
+        let mut sent = Vec::new();
+        loop {
+            match self.server.next() {
+                Sent::Call(called, params) if called == method => sent.push(params),
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => return sent,
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn split_left_and_up_ask_for_a_pane_on_that_side(cx: &mut TestAppContext) {
+    for side in ["left", "up"] {
+        let mut shown = Shown::new(cx);
+        shown.split_as(Orientation::Horizontal, half());
+        shown.sent_of("pane.split");
+        shown.run_row(&format!("Pane: Split {side}"));
+        let sent = shown.sent_of("pane.split");
+        assert_eq!(sent.len(), 1, "{side}");
+        assert_eq!(sent[0]["target"], json!(pane_target(1, 1)), "{side}");
+        assert_eq!(sent[0]["direction"], json!(side));
+    }
+}
+
+#[gpui::test]
+fn each_swap_row_exchanges_the_current_pane_with_the_one_on_that_side(cx: &mut TestAppContext) {
+    for (side, orientation, current, other) in [
+        ("left", Orientation::Horizontal, 2, 1),
+        ("right", Orientation::Horizontal, 1, 2),
+        ("up", Orientation::Vertical, 2, 1),
+        ("down", Orientation::Vertical, 1, 2),
+    ] {
+        let mut shown = Shown::new(cx);
+        shown.split_as(orientation, half());
+        shown.current(current);
+        shown.sent_of("pane.swap");
+        shown.run_row(&format!("Pane: Swap {side}"));
+        let expected = Map::from_iter([
+            ("target".to_owned(), json!(pane_target(1, current))),
+            ("with".to_owned(), json!(pane_target(1, other))),
+        ]);
+        assert_eq!(shown.sent_of("pane.swap"), [expected], "{side}");
+    }
+}
+
+/// It does not go round to the far edge, as going to a pane does.
+#[gpui::test]
+fn with_no_pane_that_way_nothing_is_swapped(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.split_as(Orientation::Horizontal, half());
+    shown.current(1);
+    shown.sent_of("pane.swap");
+    for side in ["left", "up", "down"] {
+        shown.run_row(&format!("Pane: Swap {side}"));
+    }
+    assert!(shown.sent_of("pane.swap").is_empty());
 }

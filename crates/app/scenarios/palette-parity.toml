@@ -1,0 +1,101 @@
+# The palette's rows for splitting left and up, swapping panes, and the Option key and cursor
+# animation settings. The swap and the split are read back with `tab.show`.
+program = ["sh", "-c", "printf LEFT; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+program = ["sh", "-c", "printf RIGHT; exec sleep 1000"]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 36 }
+
+[[step]]
+key = "s"
+expect_palette = { typed = ">s", rows = 22 }
+
+[[step]]
+key = "w"
+expect_palette = { typed = ">sw", rows = 4 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">sw", rows = 4 }
+
+# "Pane: Swap right": the current pane, on the left, goes to the right.
+[[step]]
+key = "enter"
+expect_palette = false
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+call = "tab.show"
+[step.params]
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 3 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 3 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Option key", rows = 2 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "down"
+expect_palette = { typed = "Settings: Option key", rows = 2 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+[[step]]
+call = "setting.show"
+[step.params]
+target = "option-key"
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 3 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 3 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 3 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Cursor animation", rows = 2 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "escape"
+expect_palette = false
+
+[[step]]
+wait_ms = 300

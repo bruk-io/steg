@@ -174,7 +174,8 @@ where
         PaneAction::Split(_)
         | PaneAction::Close
         | PaneAction::Focus(_)
-        | PaneAction::MoveBorder(_) => pointer.state(button),
+        | PaneAction::MoveBorder(_)
+        | PaneAction::Swap(_) => pointer.state(button),
     };
     Some(control(
         id,

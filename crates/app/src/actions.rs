@@ -30,6 +30,10 @@ pub(crate) enum Action {
     EndSession,
     /// Ask whether the window is to be dark, light or the same as macOS.
     SetTheme,
+    /// Ask whether Option types characters or acts as Alt.
+    SetOptionKey,
+    /// Ask whether an idle cursor dissolves.
+    SetCursorAnimation,
 }
 
 /// Which of the session's tabs a key asks for. None repeats while its key is held.
@@ -74,6 +78,8 @@ pub(crate) enum PaneAction {
     Focus(Direction),
     /// Move a border of it one cell this way.
     MoveBorder(Direction),
+    /// Exchange places with the pane on this side of it. With none there, nothing.
+    Swap(Direction),
 }
 
 impl PaneAction {
@@ -83,7 +89,7 @@ impl PaneAction {
     pub(crate) fn repeats(self) -> bool {
         match self {
             Self::Focus(_) | Self::MoveBorder(_) => true,
-            Self::Split(_) | Self::Close => false,
+            Self::Split(_) | Self::Close | Self::Swap(_) => false,
         }
     }
 }
@@ -145,9 +151,11 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 37] = [
+pub(crate) static TABLE: [Entry; 45] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
+    Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
+    Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Up)), title: Some("Pane: Split up") },
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
     listed(COMMAND_OPTION, "left", Action::Pane(PaneAction::Focus(Direction::Left)), "Pane: Go left"),
     listed(COMMAND_OPTION, "right", Action::Pane(PaneAction::Focus(Direction::Right)), "Pane: Go right"),
@@ -157,6 +165,10 @@ pub(crate) static TABLE: [Entry; 37] = [
     Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Right)), title: Some("Pane: Move border right") },
     Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Up)), title: Some("Pane: Move border up") },
     Entry { key: None, action: Action::Pane(PaneAction::MoveBorder(Direction::Down)), title: Some("Pane: Move border down") },
+    Entry { key: None, action: Action::Pane(PaneAction::Swap(Direction::Left)), title: Some("Pane: Swap left") },
+    Entry { key: None, action: Action::Pane(PaneAction::Swap(Direction::Right)), title: Some("Pane: Swap right") },
+    Entry { key: None, action: Action::Pane(PaneAction::Swap(Direction::Up)), title: Some("Pane: Swap up") },
+    Entry { key: None, action: Action::Pane(PaneAction::Swap(Direction::Down)), title: Some("Pane: Swap down") },
     listed(COMMAND, "c", Action::Copy, "Pane: Copy"),
     listed(COMMAND, "v", Action::Paste, "Pane: Paste"),
     listed(COMMAND, "f", Action::Find, "Pane: Find\u{2026}"),
@@ -176,6 +188,8 @@ pub(crate) static TABLE: [Entry; 37] = [
     Entry { key: None, action: Action::SetSessionColour, title: Some("Session: Set colour\u{2026}") },
     Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
+    Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
+    Entry { key: None, action: Action::SetCursorAnimation, title: Some("Settings: Cursor animation\u{2026}") },
     digit("1", 0),
     digit("2", 1),
     digit("3", 2),
@@ -333,6 +347,8 @@ mod tests {
         let expected = [
             ("Pane: Split right", "⌘D"),
             ("Pane: Split down", "⇧⌘D"),
+            ("Pane: Split left", ""),
+            ("Pane: Split up", ""),
             ("Pane: Close", "⌘W"),
             ("Pane: Go left", "⌥⌘←"),
             ("Pane: Go right", "⌥⌘→"),
@@ -342,6 +358,10 @@ mod tests {
             ("Pane: Move border right", ""),
             ("Pane: Move border up", ""),
             ("Pane: Move border down", ""),
+            ("Pane: Swap left", ""),
+            ("Pane: Swap right", ""),
+            ("Pane: Swap up", ""),
+            ("Pane: Swap down", ""),
             ("Pane: Copy", "⌘C"),
             ("Pane: Paste", "⌘V"),
             ("Pane: Find…", "⌘F"),
@@ -359,6 +379,8 @@ mod tests {
             ("Session: Set colour…", ""),
             ("Session: End", ""),
             ("Settings: Theme…", ""),
+            ("Settings: Option key…", ""),
+            ("Settings: Cursor animation…", ""),
         ];
         let expected = expected.map(|(title, keys)| {
             let keys = (!keys.is_empty()).then(|| keys.to_owned());

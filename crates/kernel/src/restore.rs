@@ -6,6 +6,7 @@
 
 use steg_sdk::{Colour, Layout, Orientation, Ratio};
 
+use crate::pane::Pane;
 use crate::session::Session;
 use crate::tab::Tab;
 use crate::tree::Tree;
@@ -113,11 +114,7 @@ fn saved_layout(tab: &Tab, layout: &Layout) -> SavedLayout {
     match layout {
         Layout::Pane(id) => {
             let pane = tab.pane(*id).expect("a tab holds every pane it lays out");
-            SavedLayout::Pane(SavedPane {
-                label: pane.label().map(str::to_owned),
-                generated_name: pane.generated_name().to_owned(),
-                folder: None,
-            })
+            SavedLayout::Pane(saved_pane(pane))
         }
         Layout::Split {
             orientation,
@@ -130,6 +127,14 @@ fn saved_layout(tab: &Tab, layout: &Layout) -> SavedLayout {
             first: Box::new(saved_layout(tab, first)),
             second: Box::new(saved_layout(tab, second)),
         },
+    }
+}
+
+pub(crate) fn saved_pane(pane: &Pane) -> SavedPane {
+    SavedPane {
+        label: pane.label().map(str::to_owned),
+        generated_name: pane.generated_name().to_owned(),
+        folder: None,
     }
 }
 

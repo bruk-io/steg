@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use steg_kernel::{Moment, Tree};
+use steg_kernel::{Holds, Moment, Tree};
 use steg_sdk::{ApiError, Description, PaneId, Request, Response, SessionId};
 
 use super::arrangement::{self, Arrangement};
@@ -120,6 +120,7 @@ impl Runtime {
         // it into the reply's own value, below.
         emit_close_events(&state, request.method.as_str(), &pre, &scope, &outcome);
         arrangement::emit_changes(&state, &before);
+        forget_holds(&mut state.holds, &pre, &outcome);
         // Now, not when `handle` does it: ending the programs can take longer
         // than a change may wait to be saved.
         super::save_if_changed(&mut state);
@@ -324,6 +325,29 @@ fn capture_close_pre(
                 "capture_close_pre is only ever called for the three close methods, not {other}"
             )
         }
+    }
+}
+
+/// Drops the panes held for what a request has just closed, so that the saved
+/// layout does not bring them back.
+fn forget_holds(holds: &mut Holds, pre: &ClosePre, outcome: &Outcome) {
+    match (pre, outcome) {
+        (ClosePre::Pane { .. }, Outcome::PaneClosed(closed)) => {
+            if let Some(tab) = closed.tab {
+                holds.forget_tab(tab);
+            }
+            if let Some(session) = closed.session {
+                holds.forget_session(session);
+            }
+        }
+        (ClosePre::Tab { session }, Outcome::TabClosed(closed)) => {
+            holds.forget_tab(closed.tab);
+            if closed.session_now_empty {
+                holds.forget_session(*session);
+            }
+        }
+        (ClosePre::Session { id, .. }, _) => holds.forget_session(*id),
+        _ => unreachable!("each close method has its own ClosePre and Outcome"),
     }
 }
 

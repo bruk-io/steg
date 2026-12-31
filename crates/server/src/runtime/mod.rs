@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use steg_kernel::{Moment, RandomIndex, Settings, Tree};
+use steg_kernel::{Holds, Moment, RandomIndex, Settings, Tree};
 use steg_sdk::{ClientId, Description, PaneId, Request, Response};
 
 use crate::connection::ConnectionEvent;
@@ -130,6 +130,9 @@ struct State {
     saver: Option<Saver>,
     /// What became of the layout file found at start.
     found: restore::Found,
+    /// The panes their programs closed a moment ago, which the saved layout
+    /// still has.
+    holds: Holds,
     /// How many `PaneEvent::CommandOutputStarted`/`CommandEnded` events
     /// `apply_event_locked` has applied for each pane (TASK-1.84 review):
     /// test-only, since nothing outside a test needs it. A mark the
@@ -158,13 +161,17 @@ struct Subscriber {
     shutdown: std::os::unix::net::UnixStream,
 }
 
-/// Sends the saver the layout, which it writes if it has changed. Under the
+/// Sends the saver the layout, held panes included, which it writes if it has
+/// changed. Under the
 /// lock, so that the arrangements arrive in the order they were true; the
-/// write itself is the saver's own thread's.
-fn save_if_changed(state: &mut State) {
+/// write itself is the saver's own thread's. Returns the time whose holds it
+/// sent.
+fn save_if_changed(state: &mut State) -> Moment {
+    let now = Moment::new(Instant::now().duration_since(state.clock_origin));
     if let Some(saver) = &mut state.saver {
-        saver.send(state.tree.arrangement());
+        saver.send(state.holds.merged(&state.tree, now));
     }
+    now
 }
 
 /// Owns the kernel's tree and every pane's real runtime, and is the one
@@ -258,6 +265,7 @@ impl Runtime {
             pending_waits: HashMap::new(),
             saver: None,
             found: restore::Found::default(),
+            holds: Holds::default(),
             #[cfg(test)]
             applied_marks: HashMap::new(),
         }));
@@ -266,6 +274,8 @@ impl Runtime {
         let drain = thread::Builder::new()
             .name("steg-runtime-drain".to_string())
             .spawn(move || {
+                // How long until time alone changes something: a status that
+                // ends, or a held pane that leaves the saved layout.
                 let mut next_expiry = None;
                 loop {
                     let event = match next_expiry {
@@ -291,11 +301,19 @@ impl Runtime {
                         // should take.
                         poisoned.into_inner()
                     });
-                    if let Some(event) = event {
-                        apply_event_locked(&mut state, event);
-                    }
+                    let saved_at = match event {
+                        Some(event) => apply_event_locked(&mut state, event),
+                        None => save_if_changed(&mut state),
+                    };
                     let now = Moment::new(Instant::now().duration_since(state.clock_origin));
-                    next_expiry = events::expire_statuses_locked(&mut state, now);
+                    let status = events::expire_statuses_locked(&mut state, now);
+                    let hold = state
+                        .holds
+                        // From the save, not from `now`: a hold that ends
+                        // between the two has not been saved as ended.
+                        .next_end(saved_at)
+                        .map(|end| end.since_origin().saturating_sub(now.since_origin()));
+                    next_expiry = status.into_iter().chain(hold).min();
                 }
             })
             .expect("spawning the one drain thread at construction");

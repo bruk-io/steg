@@ -13,11 +13,11 @@ wait_ms = 500
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 39 }
+expect_palette = { typed = ">", rows = 42 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 15 }
+expect_palette = { typed = ">r", rows = 17 }
 
 [[step]]
 key = "e"

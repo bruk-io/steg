@@ -18,6 +18,8 @@ pub(crate) enum Action {
     Pane(PaneAction),
     Tab(TabAction),
     Session(SessionAction),
+    /// Change the size of the terminal's text, which is the server's `font-size`.
+    TextSize(SizeAction),
     /// Open a tab. Like a split, once for a press however long it is held.
     NewTab,
     /// Close the shown tab, as its own close button does.
@@ -49,6 +51,17 @@ pub(crate) enum TabAction {
     Previous,
     /// The tab after the shown one, or the first from the last.
     Next,
+}
+
+/// What a key asks of the text size. Each repeats while its key is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SizeAction {
+    /// One pixel larger.
+    Larger,
+    /// One pixel smaller.
+    Smaller,
+    /// The config file's size, or steg's own.
+    Default,
 }
 
 /// Which of the server's sessions a key asks for, in the server's order and round at the ends.
@@ -146,6 +159,15 @@ const fn listed(
     }
 }
 
+/// Cmd-+, a second key of "Text: Larger" and not an action of its own.
+const fn plus(modifiers: Modifiers, key: &'static str) -> Entry {
+    Entry {
+        key: Some((modifiers, key)),
+        action: Action::TextSize(SizeAction::Larger),
+        title: None,
+    }
+}
+
 /// Cmd and a digit, for the tab at `place`. The palette lists panes for that (R36).
 const fn digit(key: &'static str, place: usize) -> Entry {
     Entry {
@@ -157,7 +179,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 48] = [
+pub(crate) static TABLE: [Entry; 53] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
@@ -196,6 +218,12 @@ pub(crate) static TABLE: [Entry; 48] = [
     Entry { key: None, action: Action::SetSessionColour, title: Some("Session: Set colour\u{2026}") },
     Entry { key: None, action: Action::RenameSession, title: Some("Session: Rename") },
     Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
+    listed(COMMAND, "=", Action::TextSize(SizeAction::Larger), "Text: Larger"),
+    // macOS gives the shifted character, as for the braces, or the key with shift held.
+    plus(COMMAND, "+"),
+    plus(COMMAND_SHIFT, "="),
+    listed(COMMAND, "-", Action::TextSize(SizeAction::Smaller), "Text: Smaller"),
+    listed(COMMAND, "0", Action::TextSize(SizeAction::Default), "Text: Default size"),
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
     Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
     Entry { key: None, action: Action::SetCursorAnimation, title: Some("Settings: Cursor animation\u{2026}") },
@@ -270,10 +298,13 @@ mod tests {
 
     use super::{
         Action, COMMAND, COMMAND_CONTROL, COMMAND_OPTION, COMMAND_SHIFT, PaneAction, ScrollAction,
-        SessionAction, TABLE, TabAction, action_for,
+        SessionAction, SizeAction, TABLE, TabAction, action_for,
     };
 
-    const BINDINGS: [(&str, Modifiers, Action); 22] = [
+    const BINDINGS: [(&str, Modifiers, Action); 25] = [
+        ("=", COMMAND, Action::TextSize(SizeAction::Larger)),
+        ("-", COMMAND, Action::TextSize(SizeAction::Smaller)),
+        ("0", COMMAND, Action::TextSize(SizeAction::Default)),
         (
             "up",
             COMMAND_CONTROL,
@@ -354,12 +385,24 @@ mod tests {
         }
     }
 
+    /// As the shifted character, or as `=` with shift held.
+    #[test]
+    fn cmd_plus_makes_the_text_larger_too() {
+        let larger = Some(Action::TextSize(SizeAction::Larger));
+        assert_eq!(pressed("+", COMMAND), larger);
+        assert_eq!(pressed("=", COMMAND_SHIFT), larger);
+        assert_eq!(pressed("+", Modifiers::default()), None);
+        assert_eq!(pressed("=", Modifiers::shift()), None);
+    }
+
     /// Every entry of the table is here with its key or is a digit, so a new one is not forgotten.
     #[test]
     fn every_action_but_the_digits_is_listed_with_its_key() {
         let listed: Vec<_> = TABLE
             .iter()
             .filter(|entry| !matches!(entry.action, Action::Tab(TabAction::At(_))))
+            // Nor Cmd-+, which is "Text: Larger" again.
+            .filter(|entry| !matches!(entry.key, Some((_, "+") | (COMMAND_SHIFT, "="))))
             .map(|entry| (entry.title.expect("a title"), entry.shortcut()))
             .collect();
         let expected = [
@@ -399,6 +442,9 @@ mod tests {
             ("Session: Set colour…", ""),
             ("Session: Rename", ""),
             ("Session: End", ""),
+            ("Text: Larger", "⌘="),
+            ("Text: Smaller", "⌘-"),
+            ("Text: Default size", "⌘0"),
             ("Settings: Theme…", ""),
             ("Settings: Option key…", ""),
             ("Settings: Cursor animation…", ""),
@@ -409,7 +455,7 @@ mod tests {
         });
         assert_eq!(listed, expected);
         let digits = TABLE.iter().filter(|entry| entry.title.is_none());
-        assert_eq!(digits.count(), 9);
+        assert_eq!(digits.count(), 9 + 2);
     }
 
     /// Ctrl-C without Cmd is among these: that is the program's interrupt.
@@ -427,7 +473,7 @@ mod tests {
         }
     }
 
-    /// The one exception is Cmd-Shift-D, a binding of its own.
+    /// The exceptions are Cmd-Shift-D, a binding of its own, and Cmd-Shift-=, which is Cmd-+.
     #[test]
     fn a_binding_with_one_more_modifier_held_is_another_key() {
         let split_down = Action::Pane(PaneAction::Split(Direction::Down));
@@ -457,7 +503,11 @@ mod tests {
                     shift: true,
                     ..modifiers
                 };
-                let expected = (key == "d").then_some(split_down);
+                let expected = match key {
+                    "d" => Some(split_down),
+                    "=" => Some(Action::TextSize(SizeAction::Larger)),
+                    _ => None,
+                };
                 assert_eq!(held(with_shift), expected, "{key} {with_shift:?}");
             }
         }

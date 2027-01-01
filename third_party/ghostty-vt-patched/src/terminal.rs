@@ -7,7 +7,7 @@
 //! to carry prominent notices stating that You changed the files" - this
 //! is that notice). The change wires `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT`
 //! as a new `Event::SemanticPrompt` variant (TASK-1.79, steg).
-//! `screen.rs` is the only other changed file in this crate. See
+//! `render.rs` and `screen.rs` are the other changed files. See
 //! `../../README.md` (this directory's own, not the crate's) for the
 //! exact diffs, how to re-verify them against a pristine copy, and the
 //! procedure for dropping this patch once upstream carries the same

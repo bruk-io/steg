@@ -1,6 +1,16 @@
 //! Managing [render states](RenderState) of the terminal.
 //!
 //! Adapted from libghostty-vt 0.2.2 (MIT OR Apache-2.0).
+//!
+//! **This file was changed from the upstream `ghostty-vt` 0.8.0 release**
+//! (Apache License 2.0, Section 4(b): "You must cause any modified files
+//! to carry prominent notices stating that You changed the files" - this
+//! is that notice). The change adds [`RenderState::held`], which reads a
+//! render state again without updating it (steg,
+//! `trust-full-screen-programs` R7). `screen.rs` and `terminal.rs` are the
+//! other changed files in this crate. See `third_party/README.md` for the
+//! exact diffs, how to re-verify them against a pristine copy, and what
+//! dropping them takes.
 
 use std::{convert::Into, marker::PhantomData, mem::MaybeUninit};
 
@@ -191,6 +201,13 @@ impl RenderState {
             unsafe { ffi::ghostty_render_state_update(self.0.as_raw(), terminal.as_raw()) };
         from_result(result)?;
         Ok(Snapshot(self))
+    }
+
+    /// The [snapshot](Snapshot) of the last update, read again without
+    /// updating the state: what a frame held back for synchronized output
+    /// is drawn from.
+    pub fn held(&mut self) -> Snapshot<'_> {
+        Snapshot(self)
     }
 
     /// Begin an update of a render state instance from a terminal.

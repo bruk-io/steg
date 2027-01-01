@@ -4,6 +4,7 @@
 use gpui::{Bounds, Pixels};
 use steg_sdk::{ApiError, ErrorCode};
 
+use super::tabs_scroll::{FRAME, JUST_GOING_ON, PAUSE, target};
 use super::*;
 use crate::bar_setting::{self, BarPosition};
 use crate::side_bar::{self, Row};
@@ -699,36 +700,193 @@ fn a_scroll_moves_the_rows_and_leaves_the_buttons(cx: &mut TestAppContext) {
     shown.assert_row_is_whole("side-tab-1");
 }
 
+/// A point over the fifth row seen, and over the pane at the same height.
+const OVER_ROW: (f32, f32) = (100.0, 245.0);
+const BESIDE_ROW: (f32, f32) = (500.0, 245.0);
+
+fn at((x, y): (f32, f32)) -> gpui::Point<Pixels> {
+    gpui::point(px(x), px(y))
+}
+
+impl Shown<'_> {
+    fn side_tab(&mut self, tab: u64) -> Bounds<Pixels> {
+        let name: &'static str = format!("side-tab-{tab}").leak();
+        self.drawn_at(name).expect(name)
+    }
+
+    fn assert_tab_is_whole(&mut self, tab: u64) {
+        let name: &'static str = format!("side-tab-{tab}").leak();
+        self.assert_row_is_whole(name);
+    }
+
+    fn tab_is_out_of_view(&mut self, tab: u64) -> bool {
+        let seen = self.drawn_at("side-rows").expect("the rows");
+        let row = self.side_tab(tab);
+        row.bottom() <= seen.top() || row.top() >= seen.bottom()
+    }
+
+    fn wheel_rows(&mut self, x: f32, by: f32, phase: TouchPhase, after: Duration) {
+        let clock = &self.clock.0;
+        clock.set(clock.get() + after);
+        self.dispatch(PlatformInput::Scroll(ScrollEvent {
+            position: at((x, OVER_ROW.1)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(by))),
+            touch_phase: phase,
+            ..ScrollEvent::default()
+        }));
+    }
+
+    /// The server says that `tab` is current, of `count` there are in the long list.
+    fn long_list_becomes_current(&mut self, tab: u64, count: u64) {
+        let server = &mut self.server;
+        self.window.update(self.cx, |window, cx| {
+            window.phase.handle_tree_event(&TreeEvent::TabFocused {
+                session: session(1),
+                tab: TabId::from_raw(tab),
+                pane: pane(1),
+            });
+            while server.next() != list_sessions() {}
+            let sessions: Vec<_> = (1..=12).map(|id| session_record(id, id)).collect();
+            let mut sessions = serde_json::to_value(sessions).expect("sessions");
+            sessions[0]["current_tab"] = json!(TabId::from_raw(tab));
+            server.answer(&mut window.phase, "session.list", Response::Ok(sessions));
+            assert_eq!(server.next(), list_tabs());
+            let tabs: Vec<_> = (1..=count)
+                .map(|tab| tab_record(tab, Layout::Pane(pane(1)), 1))
+                .collect();
+            server.list(&mut window.phase, &tabs);
+            assert_eq!(
+                attachment_of(&mut window.phase).tab_id,
+                TabId::from_raw(tab)
+            );
+            cx.notify();
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// The tabs drawn as under the pointer, of the long list's twenty.
+    fn highlighted_rows(&mut self) -> Vec<u64> {
+        self.with(|window, _, _| {
+            let is_over = |tab: &u64| {
+                let spot = crate::tabs::Spot::Tab(TabId::from_raw(*tab));
+                window.tab_pointer.is_over(spot)
+            };
+            (1..=20).filter(is_over).collect()
+        })
+    }
+}
+
+/// R12: the pointer is still over the bar, which holds back only the tab already brought in.
 #[gpui::test]
 fn a_tab_chosen_by_key_while_out_of_view_is_brought_into_it(cx: &mut TestAppContext) {
     let mut shown = a_long_list(cx);
-    shown.point_to(gpui::point(px(100.0), px(200.0)));
+    shown.point_to(at(OVER_ROW));
     shown.scroll_rows(-9000.0);
-    // The pointer is still over the bar.
-    let server = &mut shown.server;
-    shown.window.update(shown.cx, |window, cx| {
-        window.phase.handle_tree_event(&TreeEvent::TabFocused {
-            session: session(1),
-            tab: TabId::from_raw(15),
-            pane: pane(1),
-        });
-        while server.next() != list_sessions() {}
-        let sessions = (1..=12)
-            .map(|id| session_record(id, id))
-            .collect::<Vec<_>>();
-        let mut sessions = serde_json::to_value(sessions).expect("sessions");
-        sessions[0]["current_tab"] = json!(TabId::from_raw(15));
-        server.answer(&mut window.phase, "session.list", Response::Ok(sessions));
-        assert_eq!(server.next(), list_tabs());
-        let tabs: Vec<_> = (1..=20)
-            .map(|tab| tab_record(tab, Layout::Pane(pane(1)), 1))
-            .collect();
-        server.list(&mut window.phase, &tabs);
-        assert_eq!(attachment_of(&mut window.phase).tab_id, TabId::from_raw(15));
-        cx.notify();
-    });
-    shown.cx.run_until_parked();
-    shown.assert_row_is_whole("side-tab-15");
+    assert!(shown.tab_is_out_of_view(5));
+    shown.press("cmd-5", false);
+    assert_eq!(shown.asked_for(), target(5));
+    shown.long_list_becomes_current(5, 20);
+    shown.assert_tab_is_whole(5);
+}
+
+/// R10: by a key and by the server alone, with the pointer on a pane and on the bar.
+#[gpui::test]
+fn whatever_makes_a_tab_current_shows_its_row_whole(cx: &mut TestAppContext) {
+    let mut shown = a_long_list(cx);
+    for pointer in [BESIDE_ROW, OVER_ROW] {
+        shown.point_to(at(pointer));
+        shown.press("cmd-{", false);
+        assert_eq!(shown.asked_for(), target(20));
+        shown.long_list_becomes_current(20, 20);
+        shown.assert_tab_is_whole(20);
+        shown.long_list_becomes_current(3, 20);
+        shown.assert_tab_is_whole(3);
+        // A new one, at the end.
+        shown.long_list_becomes_current(21, 21);
+        shown.assert_tab_is_whole(21);
+        shown.long_list_becomes_current(1, 20);
+        shown.assert_tab_is_whole(1);
+    }
+}
+
+/// R10: a key moves the rows under the pointer, which then leaves the one it never seemed to
+/// enter.
+#[gpui::test]
+fn a_row_a_key_brought_under_the_pointer_is_left_like_any_other(cx: &mut TestAppContext) {
+    let mut shown = a_long_list(cx);
+    let (x, y) = OVER_ROW;
+    shown.point_to(at(OVER_ROW));
+    shown.press("cmd-{", false);
+    shown.long_list_becomes_current(20, 20);
+    let under = shown.highlighted_rows();
+    assert_eq!(under.len(), 1);
+    assert!(shown.side_tab(under[0]).contains(&at(OVER_ROW)));
+    shown.point_to(at((x + 1.0, y)));
+    assert_eq!(shown.highlighted_rows(), under);
+    shown.point_to(at((x, y + 32.0)));
+    assert_eq!(shown.highlighted_rows(), [under[0] + 1]);
+
+    shown.press("cmd-}", false);
+    shown.long_list_becomes_current(1, 20);
+    let under = shown.highlighted_rows();
+    assert_eq!(under.len(), 1);
+    assert!(shown.side_tab(under[0]).contains(&at((x, y + 32.0))));
+    shown.point_to(at(BESIDE_ROW));
+    assert!(shown.highlighted_rows().is_empty());
+}
+
+/// R10: once with the pointer used last, and once with the keyboard, after which GPUI itself
+/// says nothing of what the pointer is on.
+#[gpui::test]
+fn the_row_that_comes_under_a_resting_pointer_is_highlighted_and_closes(cx: &mut TestAppContext) {
+    for key in [None, Some("x")] {
+        let mut shown = a_long_list(cx);
+        let slot = shown.drawn_at("side-slot-4").expect("the slot").center();
+        shown.point_to(slot);
+        assert_eq!(shown.highlighted_rows(), [4]);
+        if let Some(key) = key {
+            shown.press(key, false);
+        }
+        shown.wheel_rows(slot.x.as_f32(), -64.0, TouchPhase::Started, FRAME);
+        assert_eq!(shown.highlighted_rows(), [6], "{key:?}");
+        // The gap between two rows comes under it, and then the row again.
+        shown.wheel_rows(slot.x.as_f32(), -15.0, TouchPhase::Started, FRAME);
+        assert!(shown.highlighted_rows().is_empty(), "{key:?}");
+        shown.wheel_rows(slot.x.as_f32(), 15.0, TouchPhase::Started, FRAME);
+        assert_eq!(shown.highlighted_rows(), [6], "{key:?}");
+        shown.click(slot.x.as_f32(), slot.y.as_f32(), 1);
+        let closed = loop {
+            if let Sent::Call(method, params) = shown.server.next()
+                && method == "tab.close"
+            {
+                break params["target"].clone();
+            }
+        };
+        assert_eq!(closed, json!(target_of(6)), "{key:?}");
+        shown.point_to(at((500.0, slot.y.as_f32())));
+        assert!(shown.highlighted_rows().is_empty(), "{key:?}");
+    }
+}
+
+/// R10.
+#[gpui::test]
+fn the_rest_of_a_scroll_does_not_hide_a_row_that_has_just_become_current(cx: &mut TestAppContext) {
+    let mut shown = a_long_list(cx);
+    let x = OVER_ROW.0;
+    shown.point_to(at(OVER_ROW));
+    shown.wheel_rows(x, -300.0, TouchPhase::Started, FRAME);
+    shown.long_list_becomes_current(2, 20);
+    shown.assert_tab_is_whole(2);
+    let row = shown.side_tab(2);
+    for _ in 0..5 {
+        shown.wheel_rows(x, -30.0, TouchPhase::Moved, JUST_GOING_ON);
+        assert_eq!(shown.side_tab(2), row);
+    }
+    shown.wheel_rows(x, -300.0, TouchPhase::Moved, PAUSE);
+    assert!(
+        shown.tab_is_out_of_view(2),
+        "a scroll of its own moves them"
+    );
 }
 
 /// R15: where there is no row or button, a drag moves the window and a double click is a title

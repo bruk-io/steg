@@ -96,6 +96,8 @@ type Shown = (SessionId, TabId);
 pub(crate) struct Column {
     /// How far it is moved up from where its first row is whole.
     scrolled: Pixels,
+    /// What that was when the rows were last drawn.
+    drawn: Pixels,
     /// The furthest it can be, which is nothing when the rows all fit.
     most: Pixels,
     /// The tab it was last brought to.
@@ -148,7 +150,6 @@ impl Column {
         pointer: &mut Pointer<tabs::Spot>,
         pointer_at: Option<Point<Pixels>>,
     ) {
-        let before = self.scrolled;
         self.seen = rows_place(viewport);
         self.laid = rows
             .iter()
@@ -165,8 +166,8 @@ impl Column {
         });
         self.settle(rows.len(), self.seen.size.height, shown, is_over);
         // GPUI finds this out by itself only while the pointer was used last, and not the
-        // keyboard.
-        if before != self.scrolled {
+        // keyboard. A scroll has moved the rows before they are laid here.
+        if std::mem::replace(&mut self.drawn, self.scrolled) != self.scrolled {
             let under = pointer_at.and_then(|at| self.spot_at(at));
             leave_other_rows(pointer, under);
             if let Some(under) = under {

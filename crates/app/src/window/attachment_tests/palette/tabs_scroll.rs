@@ -9,10 +9,10 @@ use crate::window::tab_target;
 
 const BAR: f32 = 20.0;
 const OVER_PANE: f32 = 300.0;
-const FRAME: Duration = Duration::from_millis(16);
+pub(super) const FRAME: Duration = Duration::from_millis(16);
 /// The longest a scroll can go without a word and still be the same one.
-const JUST_GOING_ON: Duration = Duration::from_millis(149);
-const PAUSE: Duration = Duration::from_millis(150);
+pub(super) const JUST_GOING_ON: Duration = Duration::from_millis(149);
+pub(super) const PAUSE: Duration = Duration::from_millis(150);
 
 /// Tabs 1 to `count`. Every one has the pane the window holds, so that no switch waits for another.
 fn tabs(count: u64) -> Vec<TabRecord> {
@@ -107,7 +107,7 @@ impl Shown<'_> {
     }
 
     /// The tab the window last asked the server for.
-    fn asked_for(&mut self) -> Value {
+    pub(super) fn asked_for(&mut self) -> Value {
         loop {
             if let Sent::Call(method, params) = self.server.next()
                 && method == "tab.focus"
@@ -154,7 +154,7 @@ impl Shown<'_> {
     }
 }
 
-fn target(tab: u64) -> Value {
+pub(super) fn target(tab: u64) -> Value {
     json!(tab_target(session(1), id(tab)))
 }
 

@@ -42,8 +42,10 @@ pub struct Setting {
 /// own choice, cheap to change in one place if it isn't the right one.
 /// `option-key` (`type-as-in-any-mac-terminal` R1) is whether Option with a printable key
 /// types the keyboard layout's character or acts as Alt.
-/// R23's font settings (size, line height, ligatures, fallback fonts) are
-/// the obvious next entries, added by whichever task first needs them.
+/// `font`, `font-size`, `line-height`, `ligatures` and `font-fallbacks` are R23's font
+/// settings (`choose-the-terminal-font-and-text-size` R1). `line-height` takes `auto` or a
+/// number and `font-fallbacks` a list, so both are `Text`; the limits on a value beyond its
+/// kind are the kernel's.
 #[must_use]
 pub fn settings() -> Vec<Setting> {
     vec![
@@ -67,6 +69,38 @@ pub fn settings() -> Vec<Setting> {
             default: "characters",
             summary: "Whether Option with a printable key types the keyboard layout's character \
                       or acts as Alt (R1)",
+        },
+        Setting {
+            name: "font",
+            value: ValueKind::Text,
+            default: "auto",
+            summary: "The terminal's font family, or auto for steg's own list (R23)",
+        },
+        Setting {
+            name: "font-size",
+            value: ValueKind::Integer,
+            default: "13",
+            summary: "The terminal's text size in pixels, 6 to 72 (R23)",
+        },
+        Setting {
+            name: "line-height",
+            value: ValueKind::Text,
+            default: "auto",
+            summary: "The terminal's line height in pixels, 6 to 144, or auto to follow the \
+                      text size (R23)",
+        },
+        Setting {
+            name: "ligatures",
+            value: ValueKind::Choice(vec!["on".into(), "off".into()]),
+            default: "off",
+            summary: "Whether the font's ligatures are drawn (R23)",
+        },
+        Setting {
+            name: "font-fallbacks",
+            value: ValueKind::Text,
+            default: "",
+            summary: "Families, separated by commas and in order, for characters the \
+                      terminal's font lacks (R23)",
         },
     ]
 }
@@ -119,6 +153,32 @@ mod tests {
         );
         assert_eq!(option_key.default, "characters");
         assert!(!option_key.summary.is_empty());
+    }
+
+    #[test]
+    fn the_five_font_settings_have_their_kinds_and_defaults() {
+        let expected = [
+            ("font", ValueKind::Text, "auto"),
+            ("font-size", ValueKind::Integer, "13"),
+            ("line-height", ValueKind::Text, "auto"),
+            (
+                "ligatures",
+                ValueKind::Choice(vec!["on".into(), "off".into()]),
+                "off",
+            ),
+            ("font-fallbacks", ValueKind::Text, ""),
+        ];
+        let registry = settings();
+
+        for (name, value, default) in expected {
+            let setting = registry
+                .iter()
+                .find(|setting| setting.name == name)
+                .unwrap_or_else(|| panic!("{name} is a registered setting"));
+            assert_eq!(setting.value, value, "{name}");
+            assert_eq!(setting.default, default, "{name}");
+            assert!(!setting.summary.is_empty(), "{name}");
+        }
     }
 
     #[test]

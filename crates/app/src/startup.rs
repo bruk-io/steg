@@ -1541,6 +1541,7 @@ mod tests {
                 mouse: None,
                 bracketed_paste: false,
                 application_cursor_keys: false,
+                disambiguate_keys: false,
                 alternate_screen: false,
                 // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
                 // this module's own attach/interrupt-race tests, same reason `size` above

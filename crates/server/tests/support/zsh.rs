@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use steg_sdk::{
-    ClientKind, Connection, Incoming, PaneId, Response, Status, TreeEvent, parse_server_hello,
+    ClientKind, Connection, Incoming, PaneAttached, PaneId, Response, Screen, ScreenUpdate, Status,
+    TreeEvent, parse_server_hello,
 };
 use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 
@@ -31,6 +32,8 @@ pub struct Client {
     connection: Connection,
     /// Events that came before the answer to a call, not looked at yet.
     passed: VecDeque<(String, Value)>,
+    /// The screen of the pane this has attached to, as the updates so far leave it.
+    screen: Option<Screen>,
 }
 
 impl Client {
@@ -50,6 +53,7 @@ impl Client {
             stream,
             connection: Connection::new(steg_sdk::WireRole::Client, steg_sdk::description()),
             passed: VecDeque::new(),
+            screen: None,
         };
         let reply = loop {
             if let Some(Incoming::Hello(line)) = client.connection.poll() {
@@ -93,6 +97,7 @@ impl Client {
                     Response::Error(error) => panic!("refused: {error:?}"),
                 },
                 Some(Incoming::Event { name, body }) => self.passed.push_back((name, body)),
+                Some(Incoming::StreamControl { payload, .. }) => self.update(&payload),
                 Some(_) => {}
                 None => self.receive(),
             }
@@ -119,6 +124,10 @@ impl Client {
                 Some(event) => event,
                 None => match self.connection.poll() {
                     Some(Incoming::Event { name, body }) => (name, body),
+                    Some(Incoming::StreamControl { payload, .. }) => {
+                        self.update(&payload);
+                        continue;
+                    }
                     Some(_) => continue,
                     None => {
                         self.receive();
@@ -130,6 +139,48 @@ impl Client {
                 return TreeEvent::parse(&name, body).expect("a described event");
             }
         }
+    }
+
+    /// Attaches to `pane`, and follows its screen from here. One pane to a connection.
+    pub fn attach(&mut self, pane: &str) {
+        let reply = self.call("pane.attach", json!({ "target": pane }));
+        let attached: PaneAttached = serde_json::from_value(reply).expect("an attachment");
+        self.connection.open_stream(attached.stream);
+        self.screen = Some(attached.snapshot);
+    }
+
+    fn update(&mut self, payload: &[u8]) {
+        let update = serde_json::from_slice(payload).expect("a screen update");
+        let screen = self.screen.as_mut().expect("an attachment");
+        match update {
+            ScreenUpdate::Unchanged | ScreenUpdate::Ended { .. } => {}
+            ScreenUpdate::Full { screen: full, .. } => *screen = full,
+            ScreenUpdate::Delta {
+                rows,
+                disambiguate_keys,
+                ..
+            } => {
+                for (at, row) in rows {
+                    screen.rows[usize::from(at)] = row;
+                }
+                screen.disambiguate_keys = disambiguate_keys;
+            }
+        }
+    }
+
+    /// Waits until the attached screen is one `wanted` says yes to, and returns it. Of the
+    /// screen's fields, only its rows and `disambiguate_keys` follow the updates.
+    #[track_caller]
+    pub fn wait_for_screen(&mut self, wanted: impl Fn(&Screen) -> bool) -> &Screen {
+        while !wanted(self.screen.as_ref().expect("an attachment")) {
+            match self.connection.poll() {
+                Some(Incoming::StreamControl { payload, .. }) => self.update(&payload),
+                Some(Incoming::Event { name, body }) => self.passed.push_back((name, body)),
+                Some(_) => {}
+                None => self.receive(),
+            }
+        }
+        self.screen.as_ref().expect("an attachment")
     }
 
     /// Types `text` in `pane`, exactly as given.

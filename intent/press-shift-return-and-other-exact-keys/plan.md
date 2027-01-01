@@ -28,6 +28,7 @@ kind: plan
 - crates/server/tests/pane_send.rs
 - crates/server/tests/dispatch/cross_cutting.rs
 - crates/server/tests/exact_keys.rs (new)
+- crates/server/tests/support/zsh.rs
 - crates/app/src/keys.rs
 - crates/app/src/window.rs
 - crates/app/src/model.rs

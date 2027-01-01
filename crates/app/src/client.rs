@@ -2871,6 +2871,7 @@ mod tests {
                 mouse: None,
                 bracketed_paste: false,
                 application_cursor_keys: false,
+                disambiguate_keys: false,
                 alternate_screen: false,
                 top_row: steg_sdk::RowId {
                     epoch: 0,

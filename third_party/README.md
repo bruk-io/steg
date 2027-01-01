@@ -12,7 +12,8 @@ file and the task's own notes stated - that number double-counted a stray copy, 
 below): `ghostty/` is 23 MB, `ghostty-vt-zig-deps/` is 7.1 MB, `ghostty-vt-patched/` is 500 KB,
 about 30.5 MB added to the repository in total.
 
-`ghostty/` also carries one patch to the engine itself, `ghostty-wrap-marks.patch` (below).
+`ghostty/` also carries two patches to the engine itself, `ghostty-wrap-marks.patch` and
+`ghostty-prompt-marks.patch` (below).
 
 ## `ghostty/`
 
@@ -28,7 +29,7 @@ here instead so `cargo build` never has to fetch it:
 These are the same values in `ghostty-vt-sys`'s own `GHOSTTY.lock` (in the crate, under
 `~/.cargo/registry/src/*/ghostty-vt-sys-0.8.0+*/GHOSTTY.lock`, or the registry's own copy of the
 crate). Fetched, sha256-verified against that value, and extracted with nothing else changed but
-steg's one patch (below) - no
+steg's two patches (below) - no
 `zig-pkg/` to remove, because the published tarball doesn't carry one; that directory only
 appears as a build-time artifact once Zig's own package manager runs against this tree (see
 below), and `ghostty-vt-sys`'s `build.rs` never copies it out of a `GHOSTTY_SOURCE_DIR` anyway
@@ -43,7 +44,7 @@ the kind of surprise a vendored copy should not introduce.
 first lookup branch (a directory with `build.zig` at `GHOSTTY_SOURCE_DIR`) and never reaches the
 download path.
 
-### `ghostty-wrap-marks.patch`: the one change to the engine
+### `ghostty-wrap-marks.patch`: joins only rows that are one line
 
 The engine marks a row that wrapped (`wrap`) and the row it wrapped onto (`wrap_continuation`),
 and keeps both when a program rewrites either by placing the cursor, erases or deletes on the
@@ -100,24 +101,53 @@ each. Run it after any change here.
 It changes `src/terminal/Terminal.zig` and `src/terminal/Screen.zig`, and each change is marked
 `steg`. The API is unchanged, so the wrapper and its bindings are as they were.
 
+It is applied first. Its proof is the kernel's tests of joined text
+(`crates/kernel/src/terminal.rs`): on a new engine version, check it against every place that
+version writes, removes or shifts cells.
+
+### `ghostty-prompt-marks.patch`: a prompt mark erases and keeps nothing
+
+A prompt mark (OSC 133) makes upstream's engine do two things beside marking the row. A resize
+empties the prompt and input rows at the cursor, for a shell that draws them again
+(`shell_redraws_prompt`, which `OSC 133;A;redraw=1` and a full reset turn on). Erasing the screen
+while the last row with text is a prompt first scrolls it into history. steg's zsh marks every
+prompt, and whatever sends a mark need not draw anything again, so neither may happen
+(`move-through-scrollback-from-the-keyboard` R7, R17).
+
+The patch passes `.prompt_redraw = .false` to the primary screen in `resize`, and removes the
+heuristic from `eraseDisplay`'s `.complete` arm. `ED 22` (`.scroll_complete`), which a program asks
+for by name, is as upstream has it. It changes only `src/terminal/Terminal.zig`, each change marked
+`steg`, and not the API. Upstream's own Zig tests of the two behaviours, which steg does not run,
+would fail against it.
+
+To carry it over to a new engine version, apply it after the wrap patch, and check that `resize`
+still has one place that decides the prompt redraw and that nothing else scrolls or empties rows
+because of a mark. The kernel's tests of marked prompts (`crates/kernel/src/terminal.rs`) are the
+proof.
+
+### Editing the engine, and checking it
+
 **The build does not watch the engine's source** (`ghostty-vt-sys`'s `build.rs`), so
-`.cargo/config.toml` names the patch by its hash in `GHOSTTY_SOURCE_URL`, which that build does
+`.cargo/config.toml` names each patch by its hash in `GHOSTTY_SOURCE_URL`, which that build does
 watch and which it otherwise reads only to download the source. After editing the engine,
-from the repository's root:
+rewrite the patch the edit belongs to, from the repository's root. For an edit that belongs to
+the last patch:
 
 ```sh
 git diff --relative=third_party/ghostty <commit before the patch> -- third_party/ghostty \
-    > third_party/ghostty-wrap-marks.patch
-shasum -a 256 third_party/ghostty-wrap-marks.patch   # put this in .cargo/config.toml
+    > third_party/ghostty-prompt-marks.patch
+shasum -a 256 third_party/ghostty-prompt-marks.patch   # put this in .cargo/config.toml
 ```
 
-`just test-tools` fails while the stamp or the patch does not match the source.
+For the wrap patch, take that diff in a tree without the prompt patch (`git apply --reverse
+--directory=third_party/ghostty third_party/ghostty-prompt-marks.patch`), then apply it again.
 
-**Re-verifying it** is the fetch-and-verify above into a scratch directory, then
-`patch -p1 < third_party/ghostty-wrap-marks.patch` in that pristine tree, which must then equal
-`third_party/ghostty/` but for the removed git dotfiles. On a new engine version, apply it again,
-and check it against every place that version writes, removes or shifts cells: the kernel's tests
-of joined text (`crates/kernel/src/terminal.rs`) are the proof.
+`just test-tools` fails while the stamp or a patch does not match the source.
+
+**Re-verifying the patches** is the fetch-and-verify above into a scratch directory, then, in that
+pristine tree, `patch -p1 < third_party/ghostty-wrap-marks.patch` and
+`patch -p1 < third_party/ghostty-prompt-marks.patch`. The tree must then equal
+`third_party/ghostty/` but for the removed git dotfiles.
 
 **A `zig-pkg/` directory can still reappear here, and must never be committed if it does.** It
 is not written by `cargo build` (that copies this tree into `$OUT_DIR/src` first, skipping
@@ -349,7 +379,7 @@ open against `prabirshrestha/gpui-cn` - not opened by this task.
 
 A newer `ghostty-vt-sys` release pins a newer Ghostty commit in its own `GHOSTTY.lock`. To move
 to it: read the new commit/version/sha256/url from that lock file, repeat the fetch-and-verify
-above into `ghostty/`, apply `ghostty-wrap-marks.patch` again (above), and rebuild `-Demit-lib-vt` against it with an **empty**
+above into `ghostty/`, apply both patches again (above), and rebuild `-Demit-lib-vt` against it with an **empty**
 `ZIG_GLOBAL_CACHE_DIR` and network allowed once - the error messages name exactly which packages
 are missing, the same way building against this pin did. Re-derive `ghostty-vt-zig-deps/` from
 whatever that run actually asks for across both Darwin targets; a newer Ghostty commit is not

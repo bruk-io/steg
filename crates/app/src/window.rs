@@ -3811,6 +3811,20 @@ impl AppWindow {
         })
     }
 
+    /// What the pointer does to a spot of either bar.
+    fn bar_pointer(
+        spot: tabs::Spot,
+        cx: &Context<Self>,
+    ) -> impl Fn(&PointerChange, &mut Window, &mut App) + 'static {
+        cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
+            if *change == PointerChange::Held(true) {
+                this.strip.press_on_control();
+            }
+            this.tab_pointer.apply(spot, *change);
+            cx.notify();
+        })
+    }
+
     fn press_on_strip(&mut self, event: &MouseDownEvent, window: &mut Window) {
         if event.button == MouseButton::Left
             && let Some(action) = self.strip.press_on_bar(event.click_count)
@@ -3824,8 +3838,13 @@ impl AppWindow {
     /// keyboard was in use is one GPUI never says it left.
     fn pointer_moved(&mut self, position: Point<Pixels>, is_over_bar: bool) -> bool {
         let before = self.tab_pointer;
-        let under = self.tab_row.tab_at(position).filter(|_| is_over_bar);
-        tabs::leave_other_tabs(&mut self.tab_pointer, under);
+        // The side bar's rows are told by GPUI alone, but for a pointer that has left the bar.
+        if self.bar() == BarPosition::Top {
+            let under = self.tab_row.tab_at(position).filter(|_| is_over_bar);
+            tabs::leave_other_tabs(&mut self.tab_pointer, under);
+        } else if !is_over_bar {
+            self.tab_pointer.leave(|_| true);
+        }
         self.held_tabs.set_over(is_over_bar) || self.tab_pointer != before
     }
 
@@ -7152,13 +7171,14 @@ impl Render for AppWindow {
         self.phase.declare_keyboard(window.is_window_active());
         // Read at every frame. `redraw_at` draws one when it is switched.
         cx.set_reduce_motion((self.accessibility.reduce_motion)());
+        self.follow_font(window);
+        self.follow_bar(window, cx);
+        // After `follow_bar`, which may drop one: no frame need follow this one.
         if std::mem::take(&mut self.composition_dropped) {
             // Not here: the input method may call back into this window as it is told.
             cx.spawn(async |_, _| input_method::discard_composition())
                 .detach();
         }
-        self.follow_font(window);
-        self.follow_bar(window, cx);
         self.keep_room_for_the_panes(cx);
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
@@ -7183,9 +7203,16 @@ impl Render for AppWindow {
         let empty_side_bar = (bar_position == BarPosition::Side
             && !matches!(self.phase, Phase::Attached(_)))
         .then(|| {
-            side_bar::render(Vec::new(), &self.tab_focus, &theme, |click| {
-                Self::bar_click(click, cx)
-            })
+            side_bar::render(
+                Vec::new(),
+                false,
+                &Pointer::default(),
+                &self.tab_focus,
+                &theme,
+                |_, _| steg_ui::atoms::status::Motion::STILL,
+                |click| Self::bar_click(click, cx),
+                |spot| Self::bar_pointer(spot, cx),
+            )
         });
         let hearing = Self::hear_first(cx);
         self.tooltip_places.clear();
@@ -7499,10 +7526,11 @@ impl Render for AppWindow {
                         }),
                     ));
                 }
-                // A chip clicked becomes the track, under a pointer that never left it.
+                // A chip clicked becomes the track, under a pointer that never left it. The
+                // side bar's open row stays a row.
                 self.tab_pointer.retain(|spot| match spot {
                     tabs::Spot::Session(id) => {
-                        id != attachment.session_id
+                        (bar_position == BarPosition::Side || id != attachment.session_id)
                             && attachment.sessions.iter().any(|session| session.id == id)
                     }
                     tabs::Spot::Tab(_)
@@ -7522,9 +7550,16 @@ impl Render for AppWindow {
                         is_open.then_some(attachment.tab_id),
                         &attachment.records,
                     );
-                    let side = side_bar::render(rows, &self.tab_focus, &theme, |click| {
-                        Self::bar_click(click, cx)
-                    });
+                    let side = side_bar::render(
+                        rows,
+                        true,
+                        &self.tab_pointer,
+                        &self.tab_focus,
+                        &theme,
+                        |pane, status| motion.ring(pane, status),
+                        |click| Self::bar_click(click, cx),
+                        |spot| Self::bar_pointer(spot, cx),
+                    );
                     // The lights' strip moves the window as the top bar does.
                     container
                         .child(side)
@@ -7561,15 +7596,7 @@ impl Render for AppWindow {
                         cx.listener(|this: &mut Self, event: &MouseDownEvent, _, cx| {
                             this.press_on_session_name(event.click_count, cx);
                         }),
-                        |spot| {
-                            cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
-                                if *change == PointerChange::Held(true) {
-                                    this.strip.press_on_control();
-                                }
-                                this.tab_pointer.apply(spot, *change);
-                                cx.notify();
-                            })
-                        },
+                        |spot| Self::bar_pointer(spot, cx),
                         cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
                             let by = event.delta.pixel_delta(window.line_height());
                             if this.tab_row.scroll(by) {

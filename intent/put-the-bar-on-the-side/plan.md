@@ -92,7 +92,7 @@ After this, `steg setting set bar-position --value side` moves every open window
 
 Both + buttons, the palette button and a tab's close are wired in `side_bar.rs`. A tab and a session row draw their ring, hover, focus and selected states (R8).
 
-Connecting or disconnected: with `side` remembered, the bar with the lights' strip and no rows. On the first connect of a run the position is not yet known, so the window draws the lights and no bar in either position until `setting.show` answers. See Risks.
+Connecting or disconnected: with `side` remembered, the side bar with the lights' strip, no rows and nothing to press. On the first connect of a run the position is not yet known, so until `setting.show` answers the window keeps the top strip it has (the lights, no tabs, and it moves the window), as R14 has it for the default. See Risks.
 
 ### Step 5: Everything the top bar does, and ending a session from its row
 - delivers: R10, R11, R12, R15
@@ -132,7 +132,7 @@ Waits for the name field (see the top). Put it in the tab's side form and the op
 
 - Step 3 is the riskiest: the pane area is assumed to start below a top bar in layout, pointer hit tests, scroll routing and size declaration. A missed caller gives clicks that land a row or a column off.
 - R18 resizes the window from the app, which steg has not done. macOS may leave a grown window partly off screen; check by hand near the right edge. With several windows, `smallest_window::our_window` finds the first; `open-more-than-one-window` owns that.
-- **For Bruk:** on the first connect of a run the position is not yet known, so only the lights are drawn until the server answers, where R14 asks for the strip or the side bar with them. The lights are in the same place in both. If that is not acceptable, R14 is amended, or the app is given somewhere to keep the position, which the spec does not provide.
+- **For Bruk:** on the first connect of a run the position is not yet known, so the top strip is drawn until the server answers, even for a person who chose `side`. The lights are in the same place in both. If that is not acceptable, the app is given somewhere to keep the position, which the spec does not provide.
 - `window.rs` and `palette.rs` are also changed by the font, theme and rename plans; rebase, one kind of palette step for each setting.
 - C1: the x can end programs in a session out of view. Decided: closed rows keep it, and it always asks (R11).
 - C2: the default is `top`, not the design's `side`.

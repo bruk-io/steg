@@ -3516,11 +3516,7 @@ impl AppWindow {
             }
         });
 
-        // A window another app covers draws no frame, so `render` alone would say nothing.
-        let activation_subscription =
-            cx.observe_window_activation(window, |this: &mut Self, window, _| {
-                this.phase.declare_keyboard(window.is_window_active());
-            });
+        let activation_subscription = Self::watch_activation(window, cx);
 
         let (startup_thread, startup_receiver, startup_shutdown) =
             startup::spawn(program, last_session.clone());
@@ -5156,6 +5152,23 @@ impl Phase {
         true
     }
 
+    /// Tells the server whether this window has the keyboard, for the session it shows, when
+    /// that differs from what it was last told. The palette and the find field are the
+    /// window's own, so they change nothing here.
+    fn declare_keyboard(&mut self, has: bool) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let now = (attachment.session_id, has);
+        if attachment.ended_name.is_some() || attachment.declared_keyboard == Some(now) {
+            return;
+        }
+        attachment.declared_keyboard = Some(now);
+        attachment
+            .writer
+            .declare_keyboard(attachment.session_id.to_string(), has);
+    }
+
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
     /// outright if `tag` is not one `handle_tabs_reply` is actually waiting on (not this
     /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
@@ -5180,23 +5193,6 @@ impl Phase {
     /// `commit_reconciliation` is about to install - that is where its real size is first
     /// declared, the same single call site every other pane's own resize already goes
     /// through, never a second, separately-worded copy of that computation here too.
-    /// Tells the server whether this window has the keyboard, for the session it shows, when
-    /// that differs from what it was last told. The palette and the find field are the
-    /// window's own, so they change nothing here.
-    fn declare_keyboard(&mut self, has: bool) {
-        let Self::Attached(attachment) = self else {
-            return;
-        };
-        let now = (attachment.session_id, has);
-        if attachment.ended_name.is_some() || attachment.declared_keyboard == Some(now) {
-            return;
-        }
-        attachment.declared_keyboard = Some(now);
-        attachment
-            .writer
-            .declare_keyboard(attachment.session_id.to_string(), has);
-    }
-
     fn handle_pane_attach_reply(
         &mut self,
         tag: CallTag,
@@ -7014,6 +7010,16 @@ impl EntityInputHandler for AppWindow {
     }
 }
 
+impl AppWindow {
+    /// Declares the keyboard as the window's activation changes. A window another app covers
+    /// draws no frame, so `render` alone would say nothing.
+    fn watch_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.observe_window_activation(window, |this: &mut Self, window, _| {
+            this.phase.declare_keyboard(window.is_window_active());
+        })
+    }
+}
+
 impl Focusable for AppWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -7024,14 +7030,9 @@ impl Render for AppWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Task 10's own fix (the first Important finding): the window losing active
         // status while a *reported* button is still held must not leave the program
-        // believing it is still down. Checked here, not through a dedicated observer,
-        // because none exists at the pinned gpui commit (confirmed directly against the
-        // source, re-confirmed again in review round 3: `Window::
-        // activation_observers` is `pub(crate)`, with no public registration method at
-        // all) - `render` is instead guaranteed to run again after any activation change
-        // (the platform's own `on_active_status_change` callback always calls `Window::
-        // refresh`, which marks the window dirty), so this is the one place that change
-        // is ever actually observable. Sent at most once per pane: `force_release` clears
+        // believing it is still down. Checked here because `render` runs again after any
+        // activation change (the platform's own `on_active_status_change` callback always calls
+        // `Window::refresh`, which marks the window dirty). Sent at most once per pane: `force_release` clears
         // the held state the moment it answers `Some` (`mouse::tests::force_release_sends_
         // the_release_at_most_once` proves the pure half of this directly), so a second
         // render while the window stays inactive finds nothing held and this is a no-op -

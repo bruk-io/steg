@@ -315,14 +315,15 @@ enum WriterCommand {
     /// (a-window-to-work-in/26) - `Writer::new` no longer carries one fixed stream for the
     /// life of the struct, since several panes now share the one writer thread.
     Input { stream: u32, bytes: Vec<u8> },
-    /// `stream` is carried even though `DeclareSize`'s own wire target is the *tab*'s, not
-    /// the pane's - needed only as the key `write_loop`'s own per-stream `disarm` check
-    /// reads (`Writer::disarm`'s own doc), not for the RPC call itself. `tab_target` is this
-    /// command's own target, no longer one fixed value `Writer::new` was given.
+    /// `session.declare-keyboard`: whether the window has the keyboard, for the session shown.
     DeclareKeyboard {
         session_target: String,
         keyboard: bool,
     },
+    /// `stream` is carried even though `DeclareSize`'s own wire target is the *tab*'s, not
+    /// the pane's - needed only as the key `write_loop`'s own per-stream `disarm` check
+    /// reads (`Writer::disarm`'s own doc), not for the RPC call itself. `tab_target` is this
+    /// command's own target, no longer one fixed value `Writer::new` was given.
     DeclareSize {
         stream: u32,
         tab_target: String,

@@ -8791,10 +8791,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mode_for_marked_frames_is_answered_about() {
+    fn only_the_modes_for_marked_frames_and_focus_are_answered_about() {
         let mut term = Terminal::new(20, 4, 100).unwrap();
         term.write(b"\x1b[?2026$p\x1b[?2004$p\x1b[?1004$p\x1b[4$p");
-        assert_eq!(term.take_replies(), b"\x1b[?2026;2$y");
+        assert_eq!(term.take_replies(), b"\x1b[?2026;2$y\x1b[?1004;2$y");
         term.write(b"\x1b[?2026h\x1b[?2026$p");
         assert_eq!(term.take_replies(), b"\x1b[?2026;1$y");
     }

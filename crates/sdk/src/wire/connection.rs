@@ -615,14 +615,23 @@ impl Connection {
     /// to avoid - the same cap `send_data` enforces explicitly, below.
     #[must_use]
     pub fn emit_event(name: &str, body: Value) -> Vec<u8> {
+        Self::try_emit_event(name, body).expect("an event fits under the frame cap")
+    }
+
+    /// [`Connection::emit_event`], giving nothing for an event that does not fit in one frame.
+    /// The size is judged as encoded, because JSON writes a control character as six bytes.
+    ///
+    /// # Panics
+    /// Never in practice: serialising a name and a JSON value does not fail.
+    #[must_use]
+    pub fn try_emit_event(name: &str, body: Value) -> Option<Vec<u8>> {
         let payload = Control::Event {
             name: name.to_owned(),
             body,
         }
         .to_payload()
         .expect("Control always serializes to JSON");
-        encode_frame(&Frame::control(CONTROL_STREAM, payload))
-            .expect("an event fits under the frame cap")
+        encode_frame(&Frame::control(CONTROL_STREAM, payload)).ok()
     }
 
     // --- both ends --------------------------------------------------------
@@ -652,7 +661,7 @@ mod tests {
         Description, Event, Follows, Method, MethodName, Param, Response, Returns,
         Role as ParamRole, ValueKind, Version,
     };
-    use crate::wire::parse_server_hello;
+    use crate::wire::{MAX_PAYLOAD, parse_server_hello};
 
     /// This crate's `tests/connection.rs` integration test covers the
     /// full client/server handshake-and-call round trip (AC #2, #4, #5)
@@ -863,5 +872,28 @@ mod tests {
             Connection::new(Role::Client, description_with_one_method_and_one_event());
         connection.receive(&[0, 0, 0]); // less than a 4-byte length prefix
         assert!(connection.poll().is_none());
+    }
+
+    #[test]
+    fn try_emit_event_gives_the_same_frame_as_emit_event_for_one_that_fits() {
+        let body = json!({"pane": "00000001", "text": "hello"});
+        assert_eq!(
+            Connection::try_emit_event("pane.copied", body.clone()),
+            Some(Connection::emit_event("pane.copied", body))
+        );
+    }
+
+    #[test]
+    fn try_emit_event_gives_nothing_for_an_event_too_large_for_a_frame() {
+        let body = json!({"pane": "00000001", "text": "a".repeat(MAX_PAYLOAD)});
+        assert_eq!(Connection::try_emit_event("pane.copied", body), None);
+    }
+
+    #[test]
+    fn try_emit_event_frames_a_mebibyte_of_control_characters() {
+        let text = "\u{1}".repeat(1024 * 1024);
+        let body = json!({"pane": "00000001", "text": text});
+        let frame = Connection::try_emit_event("pane.copied", body).expect("it fits");
+        assert!(frame.len() > 6 * 1024 * 1024);
     }
 }

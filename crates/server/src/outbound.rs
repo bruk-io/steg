@@ -88,6 +88,12 @@ struct ControlItem {
 /// and whether this connection is closing.
 struct Queues {
     control: VecDeque<ControlItem>,
+    /// The one copy waiting to be written, already encoded ([`Outbound::set_copy`]). Apart
+    /// from `control`, so it never counts towards [`CONTROL_CAP`].
+    copy: Option<Vec<u8>>,
+    /// A copy was given and no data frame since: waiting data goes before the next copy, or a
+    /// program that keeps copying would starve screen updates.
+    copy_went_last: bool,
     data: HashMap<u32, VecDeque<Vec<u8>>>,
     /// Open stream ids, in the order [`Outbound::open_stream`] was called -
     /// decision-2 §3's own "takes one frame from each attachment in turn".
@@ -113,6 +119,8 @@ impl Queues {
     fn new() -> Self {
         Self {
             control: VecDeque::new(),
+            copy: None,
+            copy_went_last: false,
             data: HashMap::new(),
             order: Vec::new(),
             cursor: 0,
@@ -121,11 +129,10 @@ impl Queues {
         }
     }
 
-    /// One queued item, control first (fully drained before any data is
-    /// even considered - decision-2 §3), then one frame from the next data
-    /// stream in round-robin order that actually has one queued (a stream
-    /// with nothing queued is skipped, not given a turn that wastes it).
-    /// `None` means nothing is queued right now, for any stream - the
+    /// One queued item, control first (fully drained before anything else is
+    /// even considered - decision-2 §3), then the waiting copy, then one
+    /// frame from the next data stream ([`Queues::pop_data`]). After a copy,
+    /// one waiting data frame goes before the next copy. `None` means nothing is queued right now, for any stream - the
     /// caller decides what that means (wait, or stop, if also `closed`).
     ///
     /// A stream marked `closing` (TASK-1.128) is torn down right here,
@@ -144,6 +151,24 @@ impl Queues {
         if let Some(item) = self.control.pop_front() {
             return Some((item.bytes, item.sent));
         }
+        if !self.copy_went_last
+            && let Some(bytes) = self.copy.take()
+        {
+            self.copy_went_last = true;
+            return Some((bytes, None));
+        }
+        if let Some(bytes) = self.pop_data() {
+            self.copy_went_last = false;
+            return Some((bytes, None));
+        }
+        // No data is waiting, so a copy that stood aside goes at once.
+        self.copy.take().map(|bytes| (bytes, None))
+    }
+
+    /// One frame from the next data stream in round-robin order that actually
+    /// has one queued (a stream with nothing queued is skipped, not given a
+    /// turn that wastes it).
+    fn pop_data(&mut self) -> Option<Vec<u8>> {
         let streams = self.order.len();
         for _ in 0..streams {
             let stream = self.order[self.cursor];
@@ -154,7 +179,7 @@ impl Queues {
                 if queue.is_empty() && self.closing.contains(&stream) {
                     self.remove_stream(stream);
                 }
-                return Some((bytes, None));
+                return Some(bytes);
             }
         }
         None
@@ -274,6 +299,25 @@ impl Outbound {
         }
         let _ = sent_rx.recv_timeout(bound);
         Ok(())
+    }
+
+    /// Leaves an encoded copy for the writer, replacing any still waiting. It is written after
+    /// control frames and before data ([`Queues::pop_next`]), and never refused for being too
+    /// many or shuts a client down. Dropped once [`Outbound::close`] has been called.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "task 03 of a-program-copies-to-clipboard calls it"
+        )
+    )]
+    pub(crate) fn set_copy(&self, bytes: Vec<u8>) {
+        let mut queues = self.lock();
+        if queues.closed {
+            return;
+        }
+        queues.copy = Some(bytes);
+        self.ready.notify_one();
     }
 
     /// Registers a stream so [`Outbound::enqueue_data`] accepts frames for
@@ -397,8 +441,8 @@ impl Outbound {
 }
 
 /// The writer thread body: drains `outbound`'s queues onto `sink` in
-/// priority order (control first, then one data frame per open stream in
-/// turn), blocking on nothing but the condvar between items, until
+/// priority order (control first, then the waiting copy, then one data frame
+/// per open stream in turn; [`Queues::pop_next`]), blocking on nothing but the condvar between items, until
 /// [`Outbound::close`] has been called *and* nothing is left queued, or a
 /// write to `sink` fails (the connection's socket is gone - nothing further
 /// to do). Never holds `outbound`'s lock while writing (`Queues::pop_next`
@@ -462,7 +506,9 @@ pub(crate) fn spawn_writer<W: Write + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{DATA_CAP, EnqueueControlError, EnqueueDataError, Outbound, run_writer};
+    use super::{
+        CONTROL_CAP, DATA_CAP, EnqueueControlError, EnqueueDataError, Outbound, run_writer,
+    };
     use crate::test_support::{ClosingWriterGuard, run_bounded};
     use std::io::{self, Read, Write};
     use std::os::unix::net::UnixStream;
@@ -1112,5 +1158,93 @@ mod tests {
             Duration::from_secs(5),
             move || drain.join().unwrap(),
         );
+    }
+
+    /// The next frame the writer would write, without a writer.
+    fn pop(outbound: &Outbound) -> Option<Vec<u8>> {
+        outbound.lock().pop_next().map(|(bytes, _)| bytes)
+    }
+
+    #[test]
+    fn a_waiting_copy_is_given_after_control_and_before_data() {
+        let outbound = Outbound::new();
+        outbound.open_stream(1);
+        outbound.enqueue_data(1, b"data".to_vec()).unwrap();
+        outbound.set_copy(b"copy".to_vec());
+        outbound.enqueue_control(b"control".to_vec()).unwrap();
+
+        assert_eq!(pop(&outbound), Some(b"control".to_vec()));
+        assert_eq!(pop(&outbound), Some(b"copy".to_vec()));
+        assert_eq!(pop(&outbound), Some(b"data".to_vec()));
+        assert_eq!(pop(&outbound), None);
+    }
+
+    #[test]
+    fn a_newer_copy_replaces_the_one_waiting() {
+        let outbound = Outbound::new();
+        outbound.set_copy(b"first".to_vec());
+        outbound.set_copy(b"second".to_vec());
+
+        assert_eq!(pop(&outbound), Some(b"second".to_vec()));
+        assert_eq!(pop(&outbound), None);
+    }
+
+    #[test]
+    fn with_no_data_waiting_the_next_copy_goes_at_once() {
+        let outbound = Outbound::new();
+        outbound.open_stream(1);
+        outbound.set_copy(b"first".to_vec());
+        assert_eq!(pop(&outbound), Some(b"first".to_vec()));
+        outbound.set_copy(b"second".to_vec());
+        assert_eq!(pop(&outbound), Some(b"second".to_vec()));
+    }
+
+    #[test]
+    fn data_all_drains_while_the_copy_is_refilled_after_every_pop() {
+        let outbound = Outbound::new();
+        outbound.open_stream(1);
+        outbound.open_stream(2);
+        for stream in [1, 2] {
+            for _ in 0..3 {
+                outbound.enqueue_data(stream, b"data".to_vec()).unwrap();
+            }
+        }
+
+        outbound.set_copy(b"copy".to_vec());
+        let given: Vec<_> = std::iter::from_fn(|| {
+            let bytes = pop(&outbound);
+            outbound.set_copy(b"copy".to_vec());
+            bytes
+        })
+        .take(12)
+        .collect();
+
+        let expected: Vec<_> = [b"copy".to_vec(), b"data".to_vec()]
+            .into_iter()
+            .cycle()
+            .take(12)
+            .collect();
+        assert_eq!(given, expected);
+    }
+
+    #[test]
+    fn many_copies_over_a_full_control_queue_leave_the_last_and_keep_the_client() {
+        let outbound = Outbound::new();
+        for _ in 0..CONTROL_CAP {
+            outbound.enqueue_control(b"control".to_vec()).unwrap();
+        }
+        for count in 0..CONTROL_CAP * 2 {
+            outbound.set_copy(count.to_string().into_bytes());
+        }
+
+        assert!(!outbound.lock().closed);
+        for _ in 0..CONTROL_CAP {
+            assert_eq!(pop(&outbound), Some(b"control".to_vec()));
+        }
+        assert_eq!(
+            pop(&outbound),
+            Some((CONTROL_CAP * 2 - 1).to_string().into_bytes())
+        );
+        assert_eq!(pop(&outbound), None);
     }
 }

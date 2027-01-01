@@ -102,6 +102,33 @@ impl Divider {
     }
 }
 
+/// The size a tab of `layout` has when its panes have the sizes `size_of` gives: side by side
+/// their columns add up, one above the other their rows.
+pub(crate) fn cells_of_panes(layout: &Layout, size_of: &impl Fn(PaneId) -> GridSize) -> GridSize {
+    match layout {
+        Layout::Pane(pane) => size_of(*pane),
+        Layout::Split {
+            orientation,
+            first,
+            second,
+            ..
+        } => {
+            let first = cells_of_panes(first, size_of);
+            let second = cells_of_panes(second, size_of);
+            match orientation {
+                Orientation::Horizontal => GridSize {
+                    columns: first.columns.saturating_add(second.columns),
+                    rows: first.rows.max(second.rows),
+                },
+                Orientation::Vertical => GridSize {
+                    columns: first.columns.max(second.columns),
+                    rows: first.rows.saturating_add(second.rows),
+                },
+            }
+        }
+    }
+}
+
 /// The border of `pane` that a move towards `direction` moves: for left and right the one on its
 /// right, or on its left where it has none there, and for up and down the one below it, or above.
 /// `None` where `pane` has no border that way.
@@ -571,6 +598,41 @@ mod tests {
             assert_eq!(border(&layout, 1, direction), None);
         }
         assert_eq!(border(&pane(1), 1, Direction::Right), None);
+    }
+
+    #[test]
+    fn a_tabs_cells_add_up_along_each_split_from_its_panes() {
+        use super::cells_of_panes;
+        let pane = |id| Layout::Pane(PaneId::from_raw(id));
+        let split = |orientation, first, second| Layout::Split {
+            orientation,
+            ratio: Ratio::at_cell(1, 2),
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let right = split(Orientation::Vertical, pane(2), pane(3));
+        let layout = split(Orientation::Horizontal, pane(1), right);
+        let size_of = |id: PaneId| match id.into_raw() {
+            1 => GridSize {
+                columns: 55,
+                rows: 27,
+            },
+            2 => GridSize {
+                columns: 56,
+                rows: 13,
+            },
+            _ => GridSize {
+                columns: 56,
+                rows: 14,
+            },
+        };
+        assert_eq!(
+            cells_of_panes(&layout, &size_of),
+            GridSize {
+                columns: 111,
+                rows: 27,
+            }
+        );
     }
 
     /// The ratios a nudge of pane 1's right border goes through, in cells, until it stops.

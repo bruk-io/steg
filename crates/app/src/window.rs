@@ -12055,7 +12055,10 @@ mod attachment_tests {
             }
         }
         let last = declared.pop().expect("sizes declared");
-        assert_eq!((last.0, last.1), ("tab.declare-size".to_owned(), target_of(2)));
+        assert_eq!(
+            (last.0, last.1),
+            ("tab.declare-size".to_owned(), target_of(2))
+        );
         declared.sort_by(|a, b| a.1.cmp(&b.1));
         let kept = sample_attached(9).snapshot.size;
         let kept = (json!(kept.columns()), json!(kept.rows()));

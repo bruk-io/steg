@@ -1094,7 +1094,8 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
     // that move the view type nothing: `find.rs` and `scroll_keys.rs` here. The rows that move a
     // border have neither key nor button: `move_border.rs` here, with those that split left or up
     // and those that swap. The other two settings ask too: `option_key.rs`. "Tab: Rename" and
-    // "Session: Rename" have neither: `rename.rs` here.
+    // "Session: Rename" have neither: `rename.rs` here. The bar's rows, which are listed only
+    // with the server's setting: `side_bar.rs`.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
     let titles: Vec<_> = titles
         .filter(|title| {
@@ -1122,6 +1123,9 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Settings: Cursor animation\u{2026}",
                 "Tab: Rename",
                 "Session: Rename",
+                "Bar: Move to the side",
+                "Bar: Move to the top",
+                "Settings: Bar position\u{2026}",
             ];
             !elsewhere.contains(title)
         })

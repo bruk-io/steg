@@ -6,8 +6,18 @@
 use gpui::{App, Global};
 use steg_sdk::TreeEvent;
 
+use crate::palette;
+
 /// What the server calls it.
 pub(crate) const NAME: &str = "bar-position";
+
+/// Its step in the palette (`put-the-bar-on-the-side` R5).
+pub(crate) const CHOICES: palette::Choices = palette::Choices {
+    name: NAME,
+    title: "Settings: Bar position",
+    rows: &[("Top", "top"), ("Side", "side")],
+    hint: "There are two: top and side.",
+};
 
 /// A value of the setting. What this app does not know counts as the first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

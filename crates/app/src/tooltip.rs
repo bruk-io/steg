@@ -15,10 +15,11 @@ use std::time::Instant;
 use gpui::{
     AnyElement, Bounds, IntoElement, Pixels, Point, Size, canvas, div, point, prelude::*, px,
 };
-use steg_sdk::{Direction, PaneId, TabId};
+use steg_sdk::{Direction, PaneId, SessionId, TabId};
 use steg_ui::atoms::tooltip::{FADE, GAP, faded};
 
 use crate::actions::{self, Action, PaneAction};
+use crate::bar_setting::BarPosition;
 use crate::palette;
 
 /// A button that is only an icon.
@@ -27,6 +28,10 @@ pub(crate) enum Button {
     NewTab,
     CloseTab(TabId),
     NewSession,
+    /// The x on a session's row in the side bar.
+    EndSession(SessionId),
+    /// The button that moves the bar to this position.
+    MoveBar(BarPosition),
     Palette,
     SplitRight(PaneId),
     SplitDown(PaneId),
@@ -46,6 +51,9 @@ impl Button {
             Self::NewTab => ("New tab", bound(Action::NewTab)),
             Self::CloseTab(_) => ("Close tab", bound(Action::CloseTab)),
             Self::NewSession => ("New session", bound(Action::NewSession)),
+            Self::EndSession(_) => ("End session", None),
+            Self::MoveBar(BarPosition::Side) => ("Move the bar to the side", None),
+            Self::MoveBar(BarPosition::Top) => ("Move the bar to the top", None),
             Self::Palette => ("Command palette", Some(palette::KEYS.to_owned())),
             Self::SplitRight(_) => ("Split right", split(Direction::Right)),
             Self::SplitDown(_) => ("Split down", split(Direction::Down)),
@@ -351,6 +359,12 @@ mod tests {
             (Button::CloseTab(TAB), "Close tab"),
             (Button::NewSession, "New session  ⌘N"),
             (Button::Palette, "Command palette  ⌘P"),
+            (Button::EndSession(SessionId::from_raw(1)), "End session"),
+            (
+                Button::MoveBar(BarPosition::Side),
+                "Move the bar to the side",
+            ),
+            (Button::MoveBar(BarPosition::Top), "Move the bar to the top"),
             (Button::SplitRight(PANE), "Split right  ⌘D"),
             (Button::SplitDown(PANE), "Split down  ⇧⌘D"),
             (Button::Fill(PANE), "Fill the tab"),

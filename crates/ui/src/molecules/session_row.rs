@@ -27,6 +27,7 @@ const CLOSED_WEIGHT: f32 = 500.0;
 /// Draws the row of the session `name`. The open session's row has the tint of the session's
 /// colour, which is `theme`'s. `focus_ring` draws the ring outside the row and shows the x, as
 /// keyboard focus does. With no `on_end` there is no x, and its place stays empty.
+/// `over_slots` is laid over the two places, the new tab button's and the x's, whatever is in them.
 #[expect(
     clippy::too_many_arguments,
     reason = "the row's own props, and what each of its three places to press does"
@@ -43,6 +44,7 @@ pub fn render(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_new_tab: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_end: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    over_slots: [Option<AnyElement>; 2],
 ) -> impl IntoElement {
     // The open row keeps its tint under the pointer and while pressed: the card's `.lv-srow.on`
     // comes after `:hover` and `:active`.
@@ -84,6 +86,7 @@ pub fn render(
             on_end,
         )
     });
+    let [over_new_tab, over_end] = over_slots;
     let id = id.into();
     let row = div()
         .id(id.clone())
@@ -121,8 +124,8 @@ pub fn render(
                 .text_ellipsis()
                 .child(name.into()),
         )
-        .child(slot(new_tab))
-        .child(slot(end));
+        .child(slot(new_tab, over_new_tab))
+        .child(slot(end, over_end));
     let row = fill::fading(id, row, background);
     if focus_ring {
         div()
@@ -139,8 +142,13 @@ pub fn render(
 }
 
 /// One of the two places at the right end, which keeps its room with nothing in it.
-fn slot(control: Option<AnyElement>) -> gpui::Div {
-    div().flex_none().size(SLOT).children(control)
+fn slot(control: Option<AnyElement>, over: Option<AnyElement>) -> gpui::Div {
+    div()
+        .flex_none()
+        .relative()
+        .size(SLOT)
+        .children(control)
+        .children(over)
 }
 
 /// A button inside the row: a press on it neither presses nor chooses the row.

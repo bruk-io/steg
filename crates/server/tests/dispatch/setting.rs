@@ -22,9 +22,9 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     let records = value.as_array().unwrap();
     assert_eq!(
         records.len(),
-        8,
-        "the registered settings: appearance, cursor-animation, option-key and the five of the \
-         terminal's font"
+        9,
+        "the registered settings: appearance, cursor-animation, option-key, the five of the \
+         terminal's font and bar-position"
     );
     assert_eq!(records[0]["name"], json!("appearance"));
     assert_eq!(records[0]["value"], json!("system"));
@@ -32,7 +32,7 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     assert_eq!(records[1]["name"], json!("cursor-animation"));
     assert_eq!(records[2]["name"], json!("option-key"));
     assert_eq!(records[2]["value"], json!("characters"));
-    let font: Vec<_> = records[3..]
+    let font: Vec<_> = records[3..8]
         .iter()
         .map(|record| (&record["name"], &record["value"]))
         .collect();
@@ -46,6 +46,46 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
             ["font-fallbacks", ""],
         ])
     );
+    assert_eq!(
+        records[8],
+        json!({"name": "bar-position", "value": "top", "default": "top"})
+    );
+}
+
+/// `put-the-bar-on-the-side` R1, through each of the four methods (`list` is above).
+#[test]
+fn bar_position_is_shown_set_and_unset_and_an_unknown_value_changes_nothing() {
+    let (mut tree, context, api) = fresh();
+    let mut settings = Settings::new();
+    let mut call = |method: &str, value: Option<&str>| {
+        let mut params = vec![("target", json!("bar-position"))];
+        if let Some(value) = value {
+            params.push(("value", json!(value)));
+        }
+        dispatch(
+            &mut tree,
+            &mut settings,
+            &api,
+            &context,
+            &request(method, params),
+            moment(0),
+        )
+    };
+    let record = |value: &str| json!({"name": "bar-position", "value": value, "default": "top"});
+
+    assert_eq!(ok(call("setting.show", None)), record("top"));
+    ok(call("setting.set", Some("side")));
+    assert_eq!(ok(call("setting.show", None)), record("side"));
+
+    let error = err(call("setting.set", Some("bottom")));
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(ok(call("setting.show", None)), record("side"));
+
+    ok(call("setting.set", Some("top")));
+    assert_eq!(ok(call("setting.show", None)), record("top"));
+    ok(call("setting.set", Some("side")));
+    ok(call("setting.unset", None));
+    assert_eq!(ok(call("setting.show", None)), record("top"));
 }
 
 #[test]

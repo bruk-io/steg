@@ -46,6 +46,8 @@ pub struct Setting {
 /// settings (`choose-the-terminal-font-and-text-size` R1). `line-height` takes `auto` or a
 /// number and `font-fallbacks` a list, so both are `Text`; the limits on a value beyond its
 /// kind are the kernel's.
+/// `bar-position` (`put-the-bar-on-the-side` R1) is whether the window's bar is along the top or
+/// down the side. It is `top` by default, not the design's `side` (that spec's C2).
 #[must_use]
 pub fn settings() -> Vec<Setting> {
     vec![
@@ -101,6 +103,13 @@ pub fn settings() -> Vec<Setting> {
             default: "",
             summary: "Families, separated by commas and in order, for characters the \
                       terminal's font lacks (R23)",
+        },
+        Setting {
+            name: "bar-position",
+            value: ValueKind::Choice(vec!["top".into(), "side".into()]),
+            default: "top",
+            summary: "Whether the window's bar of sessions and tabs is along the top or down the \
+                      side (R1)",
         },
     ]
 }
@@ -179,6 +188,21 @@ mod tests {
             assert_eq!(setting.default, default, "{name}");
             assert!(!setting.summary.is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn bar_position_is_a_closed_choice_of_top_and_side_defaulting_to_top() {
+        let bar_position = settings()
+            .into_iter()
+            .find(|setting| setting.name == "bar-position")
+            .expect("bar-position is a registered setting");
+
+        assert_eq!(
+            bar_position.value,
+            ValueKind::Choice(vec!["top".into(), "side".into()])
+        );
+        assert_eq!(bar_position.default, "top");
+        assert!(!bar_position.summary.is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `steg setting list`, `show`, `set` and `unset` for `option-key`
-//! (`type-as-in-any-mac-terminal` R1) and the five font settings
-//! (`choose-the-terminal-font-and-text-size` R1, R2), through the real `steg` binary
-//! against a real server.
+//! (`type-as-in-any-mac-terminal` R1), the five font settings
+//! (`choose-the-terminal-font-and-text-size` R1, R2) and `bar-position`
+//! (`put-the-bar-on-the-side` R1), through the real `steg` binary against a real server.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -130,4 +130,49 @@ fn the_five_font_settings_are_listed_shown_set_and_unset() {
     );
     assert_eq!(emptied.status.code(), Some(0), "{emptied:?}");
     assert_eq!(value("font-fallbacks"), "");
+}
+
+#[test]
+fn bar_position_is_listed_shown_set_and_unset_and_an_unknown_value_changes_nothing() {
+    let (_dir, socket) = scoped_socket_path("s.sock");
+    let _server = Server(socket.clone());
+    json(&steg(&["session", "new", "--json"], &socket));
+    let value = || {
+        json(&steg(
+            &["setting", "show", "bar-position", "--json"],
+            &socket,
+        ))["value"]
+            .clone()
+    };
+
+    let listed = json(&steg(&["setting", "list", "--json"], &socket));
+    let record = listed
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|record| record["name"] == "bar-position")
+        .expect("bar-position is listed");
+    assert_eq!(record["value"], "top");
+    assert_eq!(record["default"], "top");
+    assert_eq!(value(), "top");
+
+    let set = |chosen: &str| {
+        steg(
+            &["setting", "set", "bar-position", "--value", chosen],
+            &socket,
+        )
+    };
+    for chosen in ["side", "top", "side"] {
+        let output = set(chosen);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(value(), chosen);
+    }
+
+    let refused = set("bottom");
+    assert_ne!(refused.status.code(), Some(0), "{refused:?}");
+    assert_eq!(value(), "side");
+
+    let unset = steg(&["setting", "unset", "bar-position"], &socket);
+    assert_eq!(unset.status.code(), Some(0), "{unset:?}");
+    assert_eq!(value(), "top");
 }

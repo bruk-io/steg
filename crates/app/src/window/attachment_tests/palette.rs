@@ -1142,12 +1142,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(38));
+    assert_eq!(count(&mut shown), Some(39));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(38));
+    assert_eq!(count(&mut shown), Some(39));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

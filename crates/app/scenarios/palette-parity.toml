@@ -15,7 +15,7 @@ wait_ms = 500
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 38 }
+expect_palette = { typed = ">", rows = 39 }
 
 [[step]]
 key = "s"

@@ -128,6 +128,11 @@ path = "tests/server_start.rs"
 required-features = ["fixtures"]
 
 [[test]]
+name = "cli_themes"
+path = "tests/cli_themes.rs"
+required-features = ["fixtures"]
+
+[[test]]
 name = "login_environment"
 path = "tests/login_environment.rs"
 required-features = ["fixtures"]

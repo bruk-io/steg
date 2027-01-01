@@ -4,8 +4,8 @@
 //! inside every pane, one that was never split included, over the pane's own fill, and starts
 //! the terminal's padding below it. `Molecules.dc.html` ("Pane caption") says what it shows:
 //! the running program, a path, and the status its tab's ring would show. The current pane's
-//! also has buttons. Of the four drawn, the one that fills the tab with the pane is left out:
-//! there is no such action yet.
+//! also has buttons. While a pane fills the tab, the one that fills it restores the split, with
+//! the glyph `IconSet.dc.html` draws for that.
 
 use std::collections::HashMap;
 
@@ -118,7 +118,7 @@ pub(crate) struct Button {
 }
 
 /// What the button drawn as `kind` in `pane`'s caption does, its element's name, and which one its
-/// tooltip names. `None` where nothing does it.
+/// tooltip names, while no pane fills the tab. `None` where nothing does it.
 fn action_of(kind: IconKind, pane: PaneId) -> Option<(&'static str, PaneAction, tooltip::Button)> {
     match kind {
         IconKind::SplitVertical => Some((
@@ -131,12 +131,13 @@ fn action_of(kind: IconKind, pane: PaneId) -> Option<(&'static str, PaneAction, 
             PaneAction::Split(Direction::Down),
             tooltip::Button::SplitDown(pane),
         )),
+        IconKind::Expand => Some(("fill-pane", PaneAction::Fill, tooltip::Button::Fill(pane))),
         IconKind::Close => Some((
             "close-pane",
             PaneAction::Close,
             tooltip::Button::ClosePane(pane),
         )),
-        IconKind::Expand
+        IconKind::Restore
         | IconKind::Plus
         | IconKind::Command
         | IconKind::Search
@@ -158,6 +159,7 @@ pub(crate) fn button<C, P>(
     pointer: Pointer<Button>,
     places: &Places,
     split_fits: impl Fn(Direction) -> bool,
+    is_filled: bool,
     theme: &Theme,
     on_click: impl Fn(Button) -> C,
     on_pointer: impl Fn(Button) -> P,
@@ -166,13 +168,19 @@ where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
-    let (name, action, named) = action_of(kind, pane)?;
+    let (name, action, mut named) = action_of(kind, pane)?;
+    let mut kind = kind;
+    if action == PaneAction::Fill && is_filled {
+        kind = IconKind::Restore;
+        named = tooltip::Button::Restore(pane);
+    }
     let button = Button { pane, action };
     let id = (name, pane.into_raw());
     let state = match action {
         PaneAction::Split(direction) if !split_fits(direction) => icon_button::State::CannotBeUsed,
         PaneAction::Split(_)
         | PaneAction::Close
+        | PaneAction::Fill
         | PaneAction::Focus(_)
         | PaneAction::MoveBorder(_)
         | PaneAction::Swap(_) => pointer.state(button),

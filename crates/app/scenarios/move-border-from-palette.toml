@@ -24,11 +24,11 @@ expect_tab = { panes = 2, current = 1, share = 500 }
 # The four rows, after "Pane: Go down" in the table and with no key.
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "b"
-expect_palette = { typed = ">b", rows = 10 }
+expect_palette = { typed = ">b", rows = 11 }
 
 [[step]]
 key = "o"
@@ -44,7 +44,7 @@ expect_palette = false
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -64,7 +64,7 @@ expect_tab = { panes = 2, current = 1, share = 505 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -84,7 +84,7 @@ expect_tab = { panes = 2, current = 1, share = 514 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -104,7 +104,7 @@ expect_tab = { panes = 2, current = 1, share = 523 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -124,7 +124,7 @@ expect_tab = { panes = 2, current = 1, share = 532 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -144,7 +144,7 @@ expect_tab = { panes = 2, current = 1, share = 541 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -164,7 +164,7 @@ expect_tab = { panes = 2, current = 1, share = 550 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -184,7 +184,7 @@ expect_tab = { panes = 2, current = 1, share = 559 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -204,7 +204,7 @@ expect_tab = { panes = 2, current = 1, share = 568 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -224,7 +224,7 @@ expect_tab = { panes = 2, current = 1, share = 577 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -244,7 +244,7 @@ expect_tab = { panes = 2, current = 1, share = 586 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
@@ -265,7 +265,7 @@ expect_tab = { panes = 2, current = 1, share = 577 }
 # "down": no border below either pane.
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"

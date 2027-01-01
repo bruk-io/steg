@@ -463,6 +463,8 @@ pub(crate) struct Palette {
     current: Option<PaneId>,
     /// The home folder, written as `~`.
     home: Option<String>,
+    /// Whether a pane fills the window's tab, as drawn.
+    is_filled: bool,
     read: Vec<Tabs>,
     /// What is still to be asked, and what has been and is not answered.
     questions: VecDeque<Question>,
@@ -490,11 +492,18 @@ impl Palette {
             recent,
             current,
             home,
+            is_filled: false,
             read: Vec::new(),
             asked: HashMap::new(),
             step: None,
             scroll: ScrollHandle::new(),
         }
+    }
+
+    /// A pane fills the window's tab, or none does: what [`Action`] to fill or restore is
+    /// called by.
+    pub(crate) fn set_filled(&mut self, is_filled: bool) {
+        self.is_filled = is_filled;
     }
 
     /// Asks whether to close what `closing` names, of which `found` is known. It is asked until
@@ -959,7 +968,7 @@ impl Palette {
         }
         let wanted = self.wanted();
         let rows = TABLE.iter().filter_map(|entry| {
-            let title = entry.title?;
+            let title = entry.title_while(self.is_filled)?;
             title.to_lowercase().contains(&wanted).then(|| ActionRow {
                 title,
                 keys: entry.shortcut(),
@@ -1340,6 +1349,7 @@ pub(crate) fn input_bounds(viewport: Size<Pixels>) -> Bounds<Pixels> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::actions::PaneAction;
     use serde_json::{Value, to_value};
     use steg_sdk::{Colour, Layout};
 
@@ -1573,7 +1583,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 37, "with nothing read yet");
+        assert_eq!(palette.row_count(), 38, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1606,12 +1616,42 @@ pub(crate) mod tests {
         assert!(palette.typed_for_actions().is_none());
     }
 
+    /// R3: after the splits and before the close, with no key, named by what it would do now.
+    #[test]
+    fn filling_is_listed_between_split_down_and_close_and_renamed_while_filled() {
+        let mut palette = opened(&[], 1);
+        palette.list(Mode::Actions);
+        let row = |palette: &Palette| match palette.listed() {
+            Listed::Actions(rows) => {
+                let fill = Action::Pane(PaneAction::Fill);
+                let at = rows.iter().position(|row| row.action == fill);
+                let at = at.expect("the action is listed");
+                let around = [&rows[at - 3], &rows[at + 1]].map(|row| row.title);
+                (rows[at].title, rows[at].keys.clone(), around)
+            }
+            Listed::Panes(_)
+            | Listed::Modes
+            | Listed::Answers(_)
+            | Listed::Colours(_)
+            | Listed::Themes(_)
+            | Listed::Values(_) => panic!("the actions are not listed"),
+        };
+        let around = ["Pane: Split down", "Pane: Close"];
+        assert_eq!(row(&palette), ("Pane: Fill the tab", None, around));
+        palette.set_filled(true);
+        assert_eq!(row(&palette), ("Pane: Restore the split", None, around));
+        palette.insert("restore");
+        assert_eq!(titles(&palette), ["Pane: Restore the split"]);
+        palette.set_filled(false);
+        assert_eq!(palette.row_count(), 0);
+    }
+
     #[test]
     fn the_arrows_go_through_the_actions_and_typing_selects_the_first_again() {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..37 {
+        for _ in 0..38 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1621,7 +1661,7 @@ pub(crate) mod tests {
             .map(|entry| Some(Choice::Action(entry.action)))
             .collect();
         assert_eq!(seen, all);
-        palette.insert("tab");
+        palette.insert("tab:");
         assert_eq!(palette.chosen(), Some(Choice::Action(Action::NewTab)));
     }
 
@@ -1722,7 +1762,7 @@ pub(crate) mod tests {
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 37);
+            assert_eq!(palette.row_count(), 38);
         }
     }
 
@@ -1835,7 +1875,7 @@ pub(crate) mod tests {
         }
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
-        assert_eq!((palette.typed(), palette.row_count()), (">", 37));
+        assert_eq!((palette.typed(), palette.row_count()), (">", 38));
     }
 
     #[test]

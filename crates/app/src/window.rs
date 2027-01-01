@@ -1306,6 +1306,13 @@ impl Phase {
                 close_pane(attachment, pane);
                 false
             }
+            PaneAction::Fill => {
+                // With no events there would be no telling that the server did it.
+                if attachment.watching {
+                    fill_pane(attachment, pane);
+                }
+                false
+            }
             PaneAction::MoveBorder(direction) => move_border(attachment, pane, direction),
             PaneAction::Swap(direction) => {
                 if let Some(other) = attachment.layout.neighbour(pane, direction) {
@@ -1770,6 +1777,7 @@ impl Phase {
             current,
             attachment.home.clone(),
         );
+        palette.set_filled(drawn_fill(attachment).is_some());
         ask(&mut palette);
         attachment.palette = Some(palette);
         spend_key(attachment);
@@ -2238,6 +2246,9 @@ fn follow_fill(attachment: &mut Attachment) {
         return;
     }
     attachment.followed_fill = fill;
+    if let Some(palette) = &mut attachment.palette {
+        palette.set_filled(fill.is_some());
+    }
     if let Some(filled) = fill {
         let leaves = attachment.layout.leaves();
         let is_hidden = |pane: steg_sdk::PaneId| pane != filled && leaves.contains(&pane);
@@ -2537,6 +2548,17 @@ fn split_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId, direction: st
     if attachment.watching {
         attachment.undrawn_pane = Some(tag);
     }
+}
+
+/// Asks for `pane` to fill the tab, or, while a fill is drawn, for the split back. The server's
+/// event does the drawing.
+fn fill_pane(attachment: &mut Attachment, pane: steg_sdk::PaneId) {
+    let Some(mut params) = params_for_pane(attachment, pane) else {
+        return;
+    };
+    let is_filled = drawn_fill(attachment).is_some();
+    params.insert("zoomed".to_owned(), Value::Bool(!is_filled));
+    send_call(attachment, "pane.set", params);
 }
 
 /// Asks for `pane` and `other` to exchange places. The server's event moves them.
@@ -7083,6 +7105,7 @@ impl Render for AppWindow {
                     .status_motion
                     .frame(&attachment.records, cx.reduce_motion());
                 let layout = drawn_layout(attachment);
+                let is_filled = drawn_fill(attachment).is_some();
                 let takes_keys = self.renaming.is_closed()
                     && attachment.palette.is_none()
                     && attachment.find.is_none()
@@ -7195,6 +7218,7 @@ impl Render for AppWindow {
                                         self.caption_pointer,
                                         &self.tooltip_places,
                                         |direction| split_fits(attachment, pane_id, direction),
+                                        is_filled,
                                         &theme,
                                         |button| {
                                             cx.listener(

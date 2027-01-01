@@ -76,6 +76,8 @@ pub(crate) enum PaneAction {
     /// Open a pane on this side of it.
     Split(Direction),
     Close,
+    /// Fill the tab with it, or, while a pane fills the tab, restore the split.
+    Fill,
     /// Move to the pane on this side of it, or round to the far edge when there is none.
     Focus(Direction),
     /// Move a border of it one cell this way.
@@ -91,7 +93,7 @@ impl PaneAction {
     pub(crate) fn repeats(self) -> bool {
         match self {
             Self::Focus(_) | Self::MoveBorder(_) => true,
-            Self::Split(_) | Self::Close | Self::Swap(_) => false,
+            Self::Split(_) | Self::Close | Self::Fill | Self::Swap(_) => false,
         }
     }
 }
@@ -153,11 +155,12 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 46] = [
+pub(crate) static TABLE: [Entry; 47] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Up)), title: Some("Pane: Split up") },
+    Entry { key: None, action: Action::Pane(PaneAction::Fill), title: Some("Pane: Fill the tab") },
     listed(COMMAND, "w", Action::Pane(PaneAction::Close), "Pane: Close"),
     listed(COMMAND_OPTION, "left", Action::Pane(PaneAction::Focus(Direction::Left)), "Pane: Go left"),
     listed(COMMAND_OPTION, "right", Action::Pane(PaneAction::Focus(Direction::Right)), "Pane: Go right"),
@@ -205,6 +208,15 @@ pub(crate) static TABLE: [Entry; 46] = [
 ];
 
 impl Entry {
+    /// Its title in the palette, which for [`PaneAction::Fill`] says what it would do now
+    /// (`App.dc.html`, `zoomLabel`).
+    pub(crate) fn title_while(&self, is_filled: bool) -> Option<&'static str> {
+        match self.action {
+            Action::Pane(PaneAction::Fill) if is_filled => Some("Pane: Restore the split"),
+            _ => self.title,
+        }
+    }
+
     /// Its key as the palette shows it: "the macOS symbols in the macOS order: control, option,
     /// shift, command" (`Atoms.dc.html`, card 04).
     pub(crate) fn shortcut(&self) -> Option<String> {
@@ -352,6 +364,7 @@ mod tests {
             ("Pane: Split down", "⇧⌘D"),
             ("Pane: Split left", ""),
             ("Pane: Split up", ""),
+            ("Pane: Fill the tab", ""),
             ("Pane: Close", "⌘W"),
             ("Pane: Go left", "⌥⌘←"),
             ("Pane: Go right", "⌥⌘→"),

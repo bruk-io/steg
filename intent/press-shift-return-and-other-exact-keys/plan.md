@@ -143,6 +143,11 @@ are sent that way.
   `is_reply_to_pass_on`'s comment and the two rows of
   `a_question_about_what_steg_does_not_do_is_not_answered` that expect silence to rows that
   expect these answers.
+- `cursor_blink_request.rs` and `keyboard.rs`: a piece also ends at `CSI ? u`, so that the
+  answer is of the screen that is up where it was asked, not where the piece ends.
+- `crates/server/src/pane.rs` also refreshes the groups before a `Send`, and
+  `crates/sdk/src/keys.rs` gives no bytes for Alt with a named key that has none, where it
+  sent `ESC` and the key's name as text.
 - `crates/server/src/runtime/input.rs` and `pane.rs`: a `key` is handed to the pane's thread
   as a name, not as finished bytes; the thread refreshes the groups, then encodes it with the
   step 3 encoder. Of today's names only `escape` differs, which is why this can ship before

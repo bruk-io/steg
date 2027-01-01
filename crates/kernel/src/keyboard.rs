@@ -24,7 +24,7 @@ pub struct Groups {
     pub front: i32,
 }
 
-/// A request that changes what is kept, as the engine's grammar reads it.
+/// A request of the protocol, or RIS, as the engine's grammar reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Request {
     /// `CSI > flags u`.
@@ -33,6 +33,8 @@ pub(crate) enum Request {
     Pop(u16),
     /// `CSI = flags ; mode u`.
     Set { flags: u8, mode: SetMode },
+    /// `CSI ? u`, which asks what is on and changes nothing.
+    Query,
     /// RIS, which empties the stacks of both screens.
     Reset,
 }
@@ -132,6 +134,7 @@ impl Keyboard {
             Request::Push(flags) => stack.push(flags, group),
             Request::Pop(count) => stack.pop(count),
             Request::Set { flags, mode } => stack.set(flags, mode, group),
+            Request::Query => {}
             Request::Reset => *self = Self::default(),
         }
     }

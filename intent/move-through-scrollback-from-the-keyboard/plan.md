@@ -9,6 +9,7 @@ kind: plan
 - third_party/ghostty-prompt-marks.patch (new)
 - third_party/README.md
 - .cargo/config.toml
+- tools/tests/functional/test_engine_patch.py
 - crates/kernel/src/terminal.rs
 - crates/kernel/src/prompts.rs (new)
 - crates/kernel/src/lib.rs
@@ -68,11 +69,12 @@ A change in the kernel alone cannot do this. The C API already starts `shell_red
 the Zig default, `.true`. Nothing in the API turns the clear heuristic off.
 
 Record the change as `third_party/ghostty-prompt-marks.patch` with its own part of
-`third_party/README.md`, and correct that file's "nothing else changed" and its refreshing steps.
+`third_party/README.md`, and correct that file's "one patch" and its refreshing steps.
 `ghostty-vt-sys`'s build script does not watch the engine's sources, so an existing `target/`, and
-CI's cache, would go on linking the old engine. Respell `GHOSTTY_SOURCE_DIR` in
-`.cargo/config.toml` (`third_party/./ghostty`), with a comment saying why: the script reruns when
-the value changes, and the CI cache key includes that file.
+CI's cache, would go on linking the old engine. `.cargo/config.toml` already names the wrap-mark
+patch by its hash in `GHOSTTY_SOURCE_URL`, which the script watches (added after this plan was
+accepted), so that stamp names this patch too and `GHOSTTY_SOURCE_DIR` stays as it is.
+`tools/tests/functional/test_engine_patch.py` checks the stamp and each patch.
 
 Tests in `crates/kernel/src/terminal.rs`: after `133;P`, and after `133;A` with no `C` or `D`, a
 resize in columns and in rows keeps every row's text; the same with `133;A;redraw=1`, with

@@ -354,6 +354,7 @@ impl CsiState {
             (Some(marker @ (b'>' | b'<' | b'=')), 0, b'u') => self
                 .keyboard_request(marker, total_params)
                 .map_or(CsiOutcome::Unrecognised, CsiOutcome::Keyboard),
+            (Some(b'?'), 0, b'u') => CsiOutcome::Keyboard(Request::Query),
             (None, 1, b'q') if self.first_intermediate == b' ' => {
                 decscusr_outcome(total_params, single_param_value)
             }
@@ -597,7 +598,7 @@ impl CursorBlinkRequest {
     /// is excluded by construction, not by a separate check.
     ///
     /// The scan stops after the first byte that completes a keyboard
-    /// request or RIS. It returns how many bytes it took, up to and
+    /// request or question, or RIS. It returns how many bytes it took, up to and
     /// including that one, with the request, or all of `bytes` and
     /// `None`.
     pub(crate) fn observe_until_request(&mut self, bytes: &[u8]) -> (usize, Option<Request>) {

@@ -318,9 +318,10 @@ impl HeldFrame {
 /// whether it has synchronised output (mode 2026) and focus reporting (mode 1004).
 ///
 /// The engine also answers for what steg does not do or has not decided, and those stay unsaid:
-/// the kitty keyboard protocol, whose keys the app does not send; pictures and the clipboard;
-/// and sizes in pixels, which the kernel does not know (doc-16 R102). Colours are the window's,
-/// and are answered by [`push_colour_replies`] instead.
+/// pictures and the clipboard, and sizes in pixels, which the kernel does not know (doc-16
+/// R102). Colours are the window's, and are answered by [`push_colour_replies`] instead. Its
+/// answer about the kitty keyboard protocol is never passed on either: it is of the engine's
+/// own flags, and [`Terminal::drain_events`] gives the kernel's answer in its place.
 fn is_reply_to_pass_on(reply: &[u8]) -> bool {
     if reply.starts_with(b"\x1bP!|") {
         return true;
@@ -599,8 +600,9 @@ impl Terminal {
         for mut chunk in bytes.chunks(piece_len) {
             while !chunk.is_empty() {
                 self.hold.borrow_mut().blink = self.blink_request.current();
-                // A piece ends where a keyboard request does, so that the request is applied
-                // to the screen that is up at that byte, after what the marks before it say.
+                // A piece ends where a keyboard request or question does, so that it is
+                // applied or answered on the screen that is up at that byte, after what the
+                // marks before it say.
                 let (length, request) = self.blink_request.observe_until_request(chunk);
                 let (piece, rest) = chunk.split_at(length);
                 self.write_piece(piece);
@@ -623,7 +625,7 @@ impl Terminal {
                 self.groups = groups();
                 self.groups.map(|groups| groups.front)
             }),
-            Request::Pop(_) | Request::Reset => None,
+            Request::Pop(_) | Request::Query | Request::Reset => None,
         };
         self.keyboard.apply(request, alternate, front);
     }
@@ -1138,6 +1140,15 @@ impl Terminal {
                         if let Some(colours) = self.theme_colours {
                             push_colour_replies(&mut self.replies, &reply, colours);
                         }
+                    } else if reply.starts_with(b"\x1b[?") && reply.ends_with(b"u") {
+                        // Level 1 is all steg has, whatever was asked for, and only while
+                        // the program that asked is in front.
+                        let answer: &[u8] = if self.disambiguates_keys() {
+                            b"\x1b[?1u"
+                        } else {
+                            b"\x1b[?0u"
+                        };
+                        self.replies.extend_from_slice(answer);
                     } else if is_reply_to_pass_on(&reply) {
                         self.replies.extend_from_slice(&reply);
                     }
@@ -2840,6 +2851,74 @@ mod tests {
         format!("line{i:010}")
     }
 
+    // --- Prompt marks erase and keep nothing ---------------------------------
+    // (`move-through-scrollback-from-the-keyboard` R7, R17)
+
+    /// Each way of marking a prompt that the engine obeys. The last three are the ones that
+    /// ask it to clear the prompt on a resize: two by name, one by a full reset, which puts
+    /// the engine's own default back.
+    const PROMPT_MARKS: [(&str, &str); 5] = [
+        ("P", "\x1b]133;P\x07"),
+        ("A", "\x1b]133;A\x07"),
+        ("A redraw=1", "\x1b]133;A;redraw=1\x07"),
+        ("A redraw=last", "\x1b]133;A;redraw=last\x07"),
+        ("A after RIS", "\x1bc\x1b]133;A\x07"),
+    ];
+
+    /// A 20 by 6 pane showing a line of output, then a prompt that starts with `mark` and
+    /// runs onto a second row, where the cursor is left.
+    fn at_a_prompt(mark: &str) -> Terminal {
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+        // The mark's own sequence goes where the prompt starts, after the output, but a
+        // reset in it has to come before the output it would otherwise clear.
+        let (reset, mark) = match mark.strip_prefix("\x1bc") {
+            Some(mark) => ("\x1bc", mark),
+            None => ("", mark),
+        };
+        terminal.write(format!("{reset}output\r\n{mark}$ first\r\nsecond").as_bytes());
+        terminal
+    }
+
+    #[test]
+    fn a_resize_keeps_every_row_of_a_marked_prompt() {
+        for (name, mark) in PROMPT_MARKS {
+            for (cols, rows) in [(15, 6), (30, 6), (20, 2), (20, 10)] {
+                let mut terminal = at_a_prompt(mark);
+                terminal.resize(cols, rows).unwrap();
+                assert_eq!(
+                    lines(&terminal),
+                    ["output", "$ first", "second"],
+                    "133;{name}, resized to {cols} by {rows}"
+                );
+            }
+        }
+    }
+
+    /// Ctrl-L at a prompt and `clear` send these bytes.
+    #[test]
+    fn clearing_the_screen_at_a_marked_prompt_keeps_no_more_than_without_the_mark() {
+        const CLEAR: &[u8] = b"\x1b[H\x1b[2J";
+        let mut unmarked = at_a_prompt("");
+        unmarked.write(CLEAR);
+        for (name, mark) in PROMPT_MARKS {
+            let mut terminal = at_a_prompt(mark);
+            terminal.write(CLEAR);
+            assert_eq!(
+                terminal.text().unwrap(),
+                unmarked.text().unwrap(),
+                "133;{name}"
+            );
+        }
+    }
+
+    /// ED 22 is a program asking by name for the screen to be kept, mark or no mark.
+    #[test]
+    fn clearing_the_screen_into_the_history_still_keeps_it() {
+        let mut terminal = at_a_prompt("\x1b]133;P\x07");
+        terminal.write(b"\x1b[H\x1b[22J");
+        assert_eq!(lines(&terminal), ["output", "$ first", "second"]);
+    }
+
     // --- OSC 133 command marks (doc-9 R14; TASK-1.79) -----------------------
 
     /// The text of every row kept, without the blanks that end it.
@@ -4280,11 +4359,6 @@ mod tests {
     #[test]
     fn a_question_about_what_steg_does_not_do_is_not_answered() {
         for (question, about) in [
-            ("\x1b[?u", "the kitty keyboard protocol"),
-            (
-                "\x1b[>1u\x1b[?u",
-                "the kitty keyboard protocol, once asked for",
-            ),
             (
                 "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07",
                 "the main colours",
@@ -4304,6 +4378,30 @@ mod tests {
             term.write(question.as_bytes());
             let replies = String::from_utf8(term.take_replies()).unwrap();
             assert_eq!(replies, "", "{about}");
+        }
+    }
+
+    /// The answer to `CSI ? u` to each write in turn (R1).
+    fn protocol_answers(terminal: &mut Terminal, output: &str) -> String {
+        terminal.write(output.as_bytes());
+        String::from_utf8(terminal.take_replies()).unwrap()
+    }
+
+    #[test]
+    fn a_program_that_asks_about_the_keyboard_protocol_is_told_level_1_or_none() {
+        for (output, reply) in [
+            ("\x1b[?u", "\x1b[?0u"),
+            ("\x1b[>1u\x1b[?u", "\x1b[?1u"),
+            ("\x1b[>31u\x1b[?u", "\x1b[?1u"),
+            ("\x1b[>2u\x1b[?u", "\x1b[?0u"),
+            ("\x1b[>1u\x1b[<u\x1b[?u", "\x1b[?0u"),
+            ("\x1b[?u\x1b[>1u", "\x1b[?0u"),
+            // The screen that is up where the question is asked, not where the output ends.
+            ("\x1b[>1u\x1b[?u\x1b[?1049h", "\x1b[?1u"),
+            ("\x1b[?1049h\x1b[>1u\x1b[?u\x1b[?1049l", "\x1b[?1u"),
+        ] {
+            let mut terminal = Terminal::new(10, 3, 100).unwrap();
+            assert_eq!(protocol_answers(&mut terminal, output), reply, "{output:?}");
         }
     }
 
@@ -8845,14 +8943,14 @@ mod tests {
         );
     }
 
+    /// A resize clears no prompt, so one that wrapped is reflowed as any wrapped line is.
     #[test]
-    fn a_prompt_cleared_by_a_resize_is_not_joined_to_what_is_written_over_it() {
+    fn a_wrapped_prompt_is_kept_and_reflowed_by_a_resize() {
         let mut terminal = written(10, 4, "\x1b]133;A;redraw=1\x07abcdefghijklmno");
         terminal.resize(12, 4).unwrap();
-        terminal.write(b"\x1b[2;4Hzz");
         assert_eq!(
             terminal.joined_screen_text().unwrap(),
-            "abcdefghijkl\n   zz\n\n"
+            "abcdefghijklmno\n\n"
         );
     }
 
@@ -9253,6 +9351,20 @@ mod keyboard_group_tests {
         terminal.drop_groups(&[2]);
         assert!(terminal.noted_groups().is_empty());
         assert!(!terminal.disambiguates_keys());
+    }
+
+    #[test]
+    fn a_program_is_told_none_when_the_group_that_asked_is_not_in_front() {
+        let mut terminal = terminal();
+        terminal.write_from(PUSH, || Some(JOB));
+
+        terminal.set_groups(Some(SHELL));
+        terminal.write(b"\x1b[?u");
+        assert_eq!(terminal.take_replies(), b"\x1b[?0u");
+
+        terminal.set_groups(Some(JOB));
+        terminal.write(b"\x1b[?u");
+        assert_eq!(terminal.take_replies(), b"\x1b[?1u");
     }
 
     #[test]

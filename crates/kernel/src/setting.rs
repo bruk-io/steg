@@ -55,15 +55,10 @@ impl Settings {
     ///
     /// [`Error::UnknownSetting`] if `name` is not in `steg_sdk::settings()`;
     /// [`Error::InvalidSettingValue`] if `value` does not match `name`'s
-    /// own declared kind.
+    /// own declared kind, or is outside the limits on that one setting.
+    /// Nothing changes then.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), Error> {
-        let schema = find(name)?;
-        if !accepts(&schema.value, value) {
-            return Err(Error::InvalidSettingValue {
-                name: name.to_string(),
-                value: value.to_string(),
-            });
-        }
+        check(name, value)?;
         self.overrides.insert(name.to_string(), value.to_string());
         Ok(())
     }
@@ -88,6 +83,48 @@ fn find(name: &str) -> Result<Setting, Error> {
         .into_iter()
         .find(|setting| setting.name == name)
         .ok_or_else(|| Error::UnknownSetting(name.to_string()))
+}
+
+/// The most bytes a `font` or `font-fallbacks` value may hold.
+const MOST_FONT_BYTES: usize = 256;
+
+/// Whether `value` may be `name`'s, wherever it came from: its kind ([`accepts`]), then the
+/// limits on that one setting (`choose-the-terminal-font-and-text-size` R2). Whether a family
+/// is installed is not checked: the server draws nothing.
+///
+/// # Errors
+///
+/// [`Error::UnknownSetting`] if `name` is not in `steg_sdk::settings()`;
+/// [`Error::InvalidSettingValue`] if `value` is refused.
+fn check(name: &str, value: &str) -> Result<(), Error> {
+    let schema = find(name)?;
+    let within = match name {
+        "font-size" => is_whole_within(value, 6, 72),
+        "line-height" => value == "auto" || is_whole_within(value, 6, 144),
+        "font" => !value.is_empty() && is_font_text(value),
+        "font-fallbacks" => is_font_text(value),
+        _ => true,
+    };
+    if accepts(&schema.value, value) && within {
+        Ok(())
+    } else {
+        Err(Error::InvalidSettingValue {
+            name: name.to_string(),
+            value: value.to_string(),
+        })
+    }
+}
+
+/// Whether `value` is a whole number from `least` to `most`.
+fn is_whole_within(value: &str, least: i64, most: i64) -> bool {
+    value
+        .parse::<i64>()
+        .is_ok_and(|number| (least..=most).contains(&number))
+}
+
+/// Whether `value` is short enough to name fonts, with no control character.
+fn is_font_text(value: &str) -> bool {
+    value.len() <= MOST_FONT_BYTES && !value.chars().any(char::is_control)
 }
 
 /// Whether `value`'s wire text is one `kind` accepts.
@@ -178,6 +215,86 @@ mod tests {
             settings.unset("nonsense"),
             Err(Error::UnknownSetting("nonsense".to_string()))
         );
+    }
+
+    /// Sets `name` to `value`, expecting it to be taken.
+    fn takes(name: &str, value: &str) {
+        let mut settings = Settings::new();
+        assert_eq!(settings.set(name, value), Ok(()), "{name} {value:?}");
+        assert_eq!(settings.value_of(name).unwrap(), value);
+    }
+
+    /// Sets `name` to `value` over an earlier `before`, expecting a refusal that leaves
+    /// `before` in force.
+    fn refuses(name: &str, before: &str, value: &str) {
+        let mut settings = Settings::new();
+        settings.set(name, before).unwrap();
+        assert_eq!(
+            settings.set(name, value),
+            Err(Error::InvalidSettingValue {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+        );
+        assert_eq!(settings.value_of(name).unwrap(), before, "{name} {value:?}");
+    }
+
+    #[test]
+    fn font_size_is_a_whole_number_from_6_to_72() {
+        takes("font-size", "6");
+        takes("font-size", "72");
+        for value in ["5", "73", "-13", "13.5", "auto", ""] {
+            refuses("font-size", "18", value);
+        }
+    }
+
+    #[test]
+    fn line_height_is_auto_or_a_whole_number_from_6_to_144() {
+        takes("line-height", "auto");
+        takes("line-height", "6");
+        takes("line-height", "144");
+        for value in ["5", "145", "-20", "20.5", "Auto", ""] {
+            refuses("line-height", "30", value);
+        }
+    }
+
+    #[test]
+    fn ligatures_is_on_or_off() {
+        takes("ligatures", "on");
+        takes("ligatures", "off");
+        refuses("ligatures", "on", "yes");
+    }
+
+    #[test]
+    fn font_is_not_empty_while_font_fallbacks_may_be() {
+        refuses("font", "Menlo", "");
+        takes("font-fallbacks", "");
+    }
+
+    #[test]
+    fn a_font_value_is_at_most_256_bytes() {
+        for name in ["font", "font-fallbacks"] {
+            takes(name, &"a".repeat(256));
+            refuses(name, "Menlo", &"a".repeat(257));
+            // Bytes, not characters: 129 of two bytes each is 258.
+            takes(name, &"é".repeat(128));
+            refuses(name, "Menlo", &"é".repeat(129));
+        }
+    }
+
+    #[test]
+    fn a_font_value_holds_no_control_character() {
+        for name in ["font", "font-fallbacks"] {
+            for value in ["a\0b", "a\nb", "a\tb", "a\u{7f}", "a\u{85}b"] {
+                refuses(name, "Menlo", value);
+            }
+        }
+    }
+
+    #[test]
+    fn a_family_is_not_checked_against_what_is_installed() {
+        takes("font", "No Such Family");
+        takes("font-fallbacks", "None Such, Nor This");
     }
 
     #[test]

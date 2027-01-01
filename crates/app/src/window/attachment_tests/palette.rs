@@ -635,6 +635,7 @@ impl<'a> Shown<'a> {
                 },
                 strip: Strip::default(),
                 act_as_title_bar: Rc::new(move |action, _| record.borrow_mut().push(action)),
+                last_shown: crate::last_session::LastShown::default(),
                 drawn_full_screen: false,
                 smallest: smallest_window::Limit::new(|| None),
                 full_screen_watch: None,
@@ -1194,4 +1195,43 @@ fn an_action_clicked_is_done_once(cx: &mut TestAppContext) {
     }
     let (sent, ..) = done_in(&mut shown);
     assert_eq!(sent, [call_on("pane.focus", 3)]);
+}
+
+/// `restore-layout-after-restart` R17: what the window records is the session it shows, not one
+/// asked for and not yet drawn.
+#[gpui::test]
+fn the_session_shown_is_recorded_when_first_shown_and_each_time_another_is(
+    cx: &mut TestAppContext,
+) {
+    let folder = std::env::temp_dir().join(format!("steg-app-shown-{}", std::process::id()));
+    let record = folder.join("last-session.json");
+    let mut sessions = both_sessions();
+    (sessions[0].key, sessions[1].key) = (Some(11), Some(22));
+    let mut shown = Shown::new(cx);
+    shown.with(|window, _, _| {
+        window.last_shown = crate::last_session::LastShown::new(Some(record.clone()));
+        attachment_of(&mut window.phase).sessions = sessions.to_vec();
+    });
+    // Anything the server says: the window records what it shows as it hears it.
+    let heard = |shown: &mut Shown| {
+        shown.event(TreeEvent::PaneBell { pane: pane(1) });
+        crate::last_session::read(&record)
+    };
+    assert_eq!(heard(&mut shown), Some(11));
+
+    shown.with(|window, _, _| window.phase.show_session(session(2)));
+    assert_eq!(heard(&mut shown), Some(11), "not drawn yet");
+
+    let server = &mut shown.server;
+    shown.window.update(shown.cx, |window, _| {
+        let phase = &mut window.phase;
+        read_to_a_re_read(server);
+        server.list_all(phase, &sessions);
+        assert!(matches!(server.next(), Sent::Call(method, _) if method == "tab.list"));
+        server.list(phase, &[second_tab()]);
+        server.attach_next(phase, 3);
+        server.attach_next(phase, 4);
+    });
+    assert_eq!(heard(&mut shown), Some(22));
+    std::fs::remove_dir_all(folder).expect("the record's folder");
 }

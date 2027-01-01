@@ -27,6 +27,7 @@ mod font_setting;
 mod ime;
 mod input_method;
 mod keys;
+mod last_session;
 mod layout;
 mod metrics;
 mod model;
@@ -53,5 +54,6 @@ mod window;
 
 pub use accessibility::Accessibility;
 pub use application::run;
+pub use startup::Opening;
 pub use strip::TitleBarAction;
 pub use window::AppWindow;

@@ -56,6 +56,7 @@ pub(super) fn record_at(sessions: &[steg_kernel::Session], index: usize) -> Sess
         position: index + 1,
         colour: session.colour(),
         current_tab: session.current_tab(),
+        key: Some(session.key()),
     }
 }
 

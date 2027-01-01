@@ -38,7 +38,7 @@ fn twenty_tabs(cx: &mut TestAppContext) -> Shown<'_> {
     shown
 }
 
-fn report_the_wheel(phase: &mut Phase, id: u64) {
+pub(super) fn report_the_wheel(phase: &mut Phase, id: u64) {
     let mut reporting_screen = screen(0, vec![line(0)], None);
     reporting_screen.mouse = Some(reporting(MouseTracking::Normal));
     let update = ScreenUpdate::Full {

@@ -4,7 +4,7 @@
 use gpui::{Bounds, Pixels};
 use steg_sdk::{ApiError, ErrorCode};
 
-use super::tabs_scroll::{FRAME, JUST_GOING_ON, PAUSE, target};
+use super::tabs_scroll::{FRAME, JUST_GOING_ON, PAUSE, report_the_wheel, target};
 use super::*;
 use crate::bar_setting::{self, BarPosition};
 use crate::side_bar::{self, Row};
@@ -976,5 +976,127 @@ fn no_row_or_button_of_the_side_bar_moves_the_window(cx: &mut TestAppContext) {
         shown.click(at.x.as_f32(), at.y.as_f32(), 1);
         shown.click(at.x.as_f32(), at.y.as_f32(), 2);
         assert_eq!(shown.asked.take(), [], "{name}");
+    }
+}
+
+/// Empty side bar below the rows, outside the palette's box.
+const EMPTY: (f32, f32) = (100.0, 600.0);
+
+/// R15: a press on the scrim over empty side bar closes the palette, and neither moves the window
+/// nor is the first half of a double click.
+#[gpui::test]
+fn a_press_that_closes_the_palette_is_not_one_on_empty_side_bar(cx: &mut TestAppContext) {
+    let mut shown = with_side_bar(cx);
+    let (x, y) = EMPTY;
+    shown.press("cmd-p", false);
+    shown.drag(x, y);
+    assert_eq!(shown.typed(), None);
+    shown.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+        click_count: 2,
+        ..left_press(x, y)
+    }));
+    assert_eq!(shown.asked.take(), []);
+}
+
+/// R10 and R15: the tab goes as it does when a key closes it, and nothing says the button came up.
+#[gpui::test]
+fn a_tab_closed_while_its_row_is_pressed_does_not_stop_the_next_drag(cx: &mut TestAppContext) {
+    let mut shown = with_side_bar(cx);
+    let row = shown.drawn_at("side-tab-1").expect("the tab").center();
+    shown.point_to(row);
+    shown.dispatch(PlatformInput::MouseDown(left_press(
+        row.x.as_f32(),
+        row.y.as_f32(),
+    )));
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).tabs.remove(0);
+        cx.notify();
+    });
+    assert_eq!(shown.drawn_at("side-tab-1"), None);
+    let spot = crate::tabs::Spot::Tab(TabId::from_raw(1));
+    assert!(shown.with(|window, _, _| window.tab_pointer.is_held(spot)));
+    shown.drag(EMPTY.0, EMPTY.1);
+    assert_eq!(shown.asked.take(), [TitleBarAction::Move]);
+}
+
+/// R10: the first click brings a cut row into view, with its close button or its name under the
+/// pointer. The side bar has no name field until task 08, so the second click opens nothing.
+#[gpui::test]
+fn a_double_click_on_a_cut_row_closes_nothing(cx: &mut TestAppContext) {
+    for on_close in [true, false] {
+        let mut shown = a_long_list(cx);
+        let seen = shown.drawn_at("side-rows").expect("the rows");
+        // Of tab 12 only its first 15 pixels are seen, and then all 30.
+        let by = shown.side_tab(12).top() + px(15.0) - seen.bottom();
+        shown.point_to(at(OVER_ROW));
+        shown.scroll_rows(-by.as_f32());
+        let x = if on_close {
+            shown.drawn_at("side-slot-12").expect("the slot").center().x
+        } else {
+            px(OVER_ROW.0)
+        };
+        let point = gpui::point(x, seen.bottom() - px(13.0));
+        shown.point_and_click(point);
+        assert_eq!(shown.asked_for(), target(12));
+        shown.long_list_becomes_current(12, 20);
+        shown.assert_tab_is_whole(12);
+        assert!(shown.side_tab(12).contains(&point), "{on_close}");
+        if on_close {
+            let slot = shown.drawn_at("side-slot-12").expect("the slot");
+            assert!(slot.contains(&point), "the button is under the pointer");
+        }
+        shown.click(point.x.as_f32(), point.y.as_f32(), 2);
+        let sent = shown.methods();
+        assert!(
+            !sent.contains(&"tab.close".to_owned()),
+            "{on_close}: {sent:?}"
+        );
+        assert!(shown.with(|window, _, _| window.renaming.is_closed()));
+    }
+}
+
+/// The long list, with the program in its pane told of the wheel.
+fn a_long_list_with_the_wheel_reported(cx: &mut TestAppContext) -> Shown<'_> {
+    let mut shown = a_long_list(cx);
+    shown.with(|window, _, _| report_the_wheel(&mut window.phase, 1));
+    shown
+}
+
+/// R10: over the rows, and over the empty side bar around them, where nothing moves.
+#[gpui::test]
+fn a_scroll_that_began_over_the_side_bar_does_not_go_on_in_a_pane(cx: &mut TestAppContext) {
+    for y in [OVER_ROW.1, 20.0, 90.0, 395.0] {
+        for (next, after) in [(TouchPhase::Started, FRAME), (TouchPhase::Moved, PAUSE)] {
+            let mut shown = a_long_list_with_the_wheel_reported(cx);
+            shown.dispatch(PlatformInput::Scroll(ScrollEvent {
+                position: at((OVER_ROW.0, y)),
+                delta: gpui::ScrollDelta::Pixels(at((0.0, -30.0))),
+                touch_phase: TouchPhase::Started,
+                ..ScrollEvent::default()
+            }));
+            for _ in 0..5 {
+                shown.wheel_rows(BESIDE_ROW.0, -30.0, TouchPhase::Moved, JUST_GOING_ON);
+                shown.assert_nothing_reached_a_pane();
+            }
+            shown.wheel_rows(BESIDE_ROW.0, -30.0, next, after);
+            assert_ne!(shown.reached(), [], "{y} {next:?}");
+        }
+    }
+}
+
+/// R10.
+#[gpui::test]
+fn a_scroll_that_began_over_a_pane_does_not_go_on_in_the_side_bar(cx: &mut TestAppContext) {
+    for (next, after) in [(TouchPhase::Started, FRAME), (TouchPhase::Moved, PAUSE)] {
+        let mut shown = a_long_list_with_the_wheel_reported(cx);
+        let first = shown.side_tab(1);
+        shown.wheel_rows(BESIDE_ROW.0, -30.0, TouchPhase::Started, FRAME);
+        assert_ne!(shown.reached(), []);
+        for _ in 0..5 {
+            shown.wheel_rows(OVER_ROW.0, -30.0, TouchPhase::Moved, JUST_GOING_ON);
+            assert_eq!(shown.side_tab(1), first);
+        }
+        shown.wheel_rows(OVER_ROW.0, -30.0, next, after);
+        assert_eq!(shown.side_tab(1).top(), first.top() - px(30.0), "{next:?}");
     }
 }

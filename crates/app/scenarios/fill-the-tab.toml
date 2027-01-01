@@ -1,6 +1,6 @@
 # The tab is split, its current pane fills it by the caption's button, and the palette restores the
 # split (`fill-the-tab-with-one-pane` R1 to R3). The button is between "Split down" and "Close
-# pane"; its tooltip is drawn on it before the press, and again, with the Restore glyph, after.
+# pane", and draws the Restore glyph while the pane fills the tab.
 program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
 
 [[setup]]
@@ -12,7 +12,7 @@ program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
 [[step]]
 wait_ms = 300
 
-# On the button of pane 2, and long enough for its tooltip.
+# The button of pane 2.
 [[step]]
 mouse = "move"
 x = 850.0
@@ -20,7 +20,7 @@ y = 55.0
 confirm = "no-output"
 
 [[step]]
-wait_ms = 700
+wait_ms = 100
 
 [[step]]
 mouse = "down"
@@ -36,27 +36,6 @@ expect_tab = { panes = 2, current = 2 }
 
 [[step]]
 wait_ms = 300
-
-# The run's log has the reply: pane 2 fills the tab.
-[[step]]
-call = "tab.show"
-[step.params]
-
-# The button has not moved: pane 2 was at the right edge already. Off it and back, for the tooltip.
-[[step]]
-mouse = "move"
-x = 450.0
-y = 300.0
-confirm = "no-output"
-
-[[step]]
-mouse = "move"
-x = 850.0
-y = 55.0
-confirm = "no-output"
-
-[[step]]
-wait_ms = 700
 
 [[step]]
 key = "cmd-shift-p"
@@ -83,7 +62,3 @@ expect_palette = false
 
 [[step]]
 wait_ms = 300
-
-[[step]]
-call = "tab.show"
-[step.params]

@@ -1,13 +1,17 @@
 //! Renaming a tab where its name is: what opens the field, that nothing typed reaches a program
 //! while it is open or the keyboard is held, and what closes it.
 
-use gpui::{Modifiers, MouseMoveEvent, PlatformInput, TestAppContext, point, px};
+use gpui::{
+    Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, TestAppContext, point,
+    px,
+};
 
 use super::palette::Shown;
 use super::*;
 use crate::actions::Action;
 use crate::client::ClientEvent;
-use crate::rename::Renaming;
+use crate::rename::{Renaming, Thing};
+use crate::strip::TitleBarAction;
 use crate::window::ClipboardItem;
 
 /// Session 1 with its two panes side by side in tab 1, shown, and tab 5.
@@ -510,5 +514,264 @@ fn select_all_cut_and_paste_end_a_composition(cx: &mut TestAppContext) {
             shown.with(|window, _, _| window.ime.marked_range_utf16().is_none()),
             "{key}"
         );
+    }
+}
+
+/// A point on the name of the tab drawn as `tab`: just inside where its title starts.
+fn name_of(shown: &mut Shown, tab: &'static str) -> (f32, f32) {
+    let bounds = shown.cx.debug_bounds(tab).expect("the tab is drawn");
+    (
+        f32::from(bounds.left()) + 16.0,
+        f32::from(bounds.center().y),
+    )
+}
+
+fn move_to(shown: &mut Shown, (x, y): (f32, f32)) {
+    shown.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+        position: point(px(x), px(y)),
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    }));
+}
+
+fn double_click(shown: &mut Shown, (x, y): (f32, f32)) {
+    shown.click(x, y, 1);
+    shown.click(x, y, 2);
+}
+
+/// The tab the open field is on.
+fn renamed(shown: &mut Shown) -> Option<TabId> {
+    shown.with(|window, _, _| match window.renaming.thing() {
+        Some(Thing::Tab { tab, .. }) => Some(tab),
+        Some(Thing::Session(_)) | None => None,
+    })
+}
+
+#[gpui::test]
+fn a_double_click_on_the_shown_tabs_name_opens_the_field_as_the_button_goes_down(
+    cx: &mut TestAppContext,
+) {
+    let mut shown = Shown::of(window(), cx);
+    let (x, y) = name_of(&mut shown, "tab-1");
+    shown.click(x, y, 1);
+    assert!(is_closed(&mut shown));
+    shown.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+        click_count: 2,
+        ..left_press(x, y)
+    }));
+    assert_eq!(renamed(&mut shown), Some(TabId::from_raw(1)));
+    shown.press("a", false);
+    assert_eq!(name(&mut shown).as_deref(), Some("a"));
+    shown.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(px(x), px(y)),
+        click_count: 2,
+        ..MouseUpEvent::default()
+    }));
+    assert_eq!(name(&mut shown).as_deref(), Some("a"));
+    shown.assert_nothing_reached_a_pane();
+}
+
+/// The first click asks for the tab, which is not shown yet when the second press arrives.
+#[gpui::test]
+fn a_double_click_on_the_name_of_a_tab_not_shown_opens_the_field_on_it(cx: &mut TestAppContext) {
+    let mut shown = Shown::of(window(), cx);
+    label_tab(&mut shown, "build");
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).tabs[1].label = Some("logs".to_owned());
+        cx.notify();
+    });
+    let at = name_of(&mut shown, "tab-5");
+    double_click(&mut shown, at);
+    assert_eq!(renamed(&mut shown), Some(TabId::from_raw(5)));
+    assert_eq!(name(&mut shown).as_deref(), Some("logs"));
+    shown.press("a", false);
+    shown.assert_nothing_reached_a_pane();
+}
+
+#[gpui::test]
+fn two_presses_that_are_not_both_on_one_tabs_name_open_nothing(cx: &mut TestAppContext) {
+    let mut shown = Shown::of(window(), cx);
+    let first = name_of(&mut shown, "tab-1");
+    let second = name_of(&mut shown, "tab-5");
+    for (one, two) in [(first, second), (second, first)] {
+        shown.click(one.0, one.1, 1);
+        shown.click(two.0, two.1, 2);
+        assert!(is_closed(&mut shown));
+    }
+    // From a pane to the name.
+    shown.click(1400.0, 200.0, 1);
+    shown.click(first.0, first.1, 2);
+    assert!(is_closed(&mut shown));
+}
+
+#[gpui::test]
+fn a_double_click_on_a_close_button_opens_nothing(cx: &mut TestAppContext) {
+    for tab in ["tab-1", "tab-5"] {
+        let mut shown = Shown::of(window(), cx);
+        let bounds = shown.cx.debug_bounds(tab).expect("the tab is drawn");
+        let close = (
+            f32::from(bounds.right()) - 15.0,
+            f32::from(bounds.center().y),
+        );
+        move_to(&mut shown, close);
+        calls(&mut shown);
+        double_click(&mut shown, close);
+        assert!(is_closed(&mut shown), "{tab}");
+        assert_eq!(calls(&mut shown), ["tab.close"], "{tab}");
+        // Nor does a press on the name that follows one on the button.
+        let on_name = name_of(&mut shown, tab);
+        shown.click(close.0, close.1, 1);
+        shown.click(on_name.0, on_name.1, 2);
+        assert!(is_closed(&mut shown), "{tab}");
+    }
+}
+
+/// A row with one of its tabs cut off by `over` pixels at its right edge, the pointer over the
+/// bar, and the point on that tab's name.
+fn cut_off(cx: &mut TestAppContext, over: f32) -> (Shown<'_>, (f32, f32), TabId) {
+    let (mut phase, server) = two_sessions();
+    let tabs = &mut attachment_of(&mut phase).tabs;
+    tabs.extend((2..30).map(|id| tab_record(id, Layout::Pane(pane(id)), id)));
+    let mut shown = Shown::of((phase, server), cx);
+    move_to(&mut shown, (300.0, 20.0));
+    let row = shown.cx.debug_bounds("tabs").expect("the row");
+    let tab = shown
+        .cx
+        .debug_bounds("tab-28")
+        .expect("the tab is laid out");
+    let by = f32::from(tab.right() - row.right()) - over;
+    assert!(by > 0.0, "the tab starts out past the row");
+    shown.with(|window, _, cx| {
+        window.tab_row.scroll(point(px(-by), px(0.0)));
+        cx.notify();
+    });
+    let at = name_of(&mut shown, "tab-28");
+    (shown, at, TabId::from_raw(28))
+}
+
+/// What the first click asks for arrives, and the row moves the tab into view.
+fn show(shown: &mut Shown, tab: TabId) {
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).tab_id = tab;
+        cx.notify();
+    });
+}
+
+#[gpui::test]
+fn a_cut_off_tab_moves_into_view_and_the_second_press_on_its_name_opens_the_field(
+    cx: &mut TestAppContext,
+) {
+    let (mut shown, at, tab) = cut_off(cx, 10.0);
+    let before = shown.cx.debug_bounds("tab-28");
+    shown.click(at.0, at.1, 1);
+    show(&mut shown, tab);
+    assert_ne!(shown.cx.debug_bounds("tab-28"), before, "the row moved");
+    shown.click(at.0, at.1, 2);
+    assert_eq!(renamed(&mut shown), Some(tab));
+}
+
+#[gpui::test]
+fn a_cut_off_tab_moved_from_under_the_pointer_opens_nothing(cx: &mut TestAppContext) {
+    let (mut shown, at, tab) = cut_off(cx, 50.0);
+    shown.click(at.0, at.1, 1);
+    show(&mut shown, tab);
+    shown.click(at.0, at.1, 2);
+    assert!(is_closed(&mut shown));
+}
+
+#[gpui::test]
+fn a_press_inside_the_field_places_the_caret(cx: &mut TestAppContext) {
+    let mut shown = opened(cx);
+    calls(&mut shown);
+    let field = shown.cx.debug_bounds("name-field").expect("the field");
+    let y = f32::from(field.center().y);
+    let selection = |shown: &mut Shown| {
+        shown.with(|window, _, _| window.renaming.field().map(|field| field.selection()))
+    };
+    // Before the first character, and past the last.
+    shown.click(f32::from(field.left()) + 7.0, y, 1);
+    assert_eq!(selection(&mut shown), Some(0..0));
+    shown.click(f32::from(field.right()) - 7.0, y, 1);
+    assert_eq!(selection(&mut shown), Some(5..5));
+    shown.compose("ni");
+    shown.click(f32::from(field.left()) + 7.0, y, 1);
+    assert!(shown.with(|window, _, _| window.ime.marked_range_utf16().is_none()));
+    shown.press("a", false);
+    assert_eq!(name(&mut shown).as_deref(), Some("atab 1ni"));
+    assert_eq!(calls(&mut shown), Vec::<String>::new());
+}
+
+/// The parameters of the `tab.set` that names tab 1.
+fn set_tab_1(label: &str) -> (String, Value) {
+    let target = format!("{}:{}", session(1), TabId::from_raw(1));
+    let params = serde_json::json!({ "target": target, "label": label });
+    ("tab.set".to_owned(), params)
+}
+
+#[gpui::test]
+fn a_press_on_a_pane_or_another_tab_sends_the_name_and_still_acts(cx: &mut TestAppContext) {
+    for (elsewhere, then) in [("pane", "pane.focus"), ("tab", "tab.focus")] {
+        let mut shown = opened_labelled(cx);
+        shown.commit("logs");
+        let (x, y) = if elsewhere == "tab" {
+            name_of(&mut shown, "tab-5")
+        } else {
+            (1400.0, 200.0)
+        };
+        shown.click(x, y, 1);
+        assert!(is_closed(&mut shown), "{elsewhere}");
+        let calls = sent(&mut shown);
+        assert_eq!(calls[0], set_tab_1("logs"), "{elsewhere}");
+        assert_eq!(calls[1].0, then, "{elsewhere}");
+        assert_eq!(calls.len(), 2, "{elsewhere}");
+    }
+}
+
+#[gpui::test]
+fn a_press_on_empty_bar_sends_the_name_and_still_moves_the_window(cx: &mut TestAppContext) {
+    let mut shown = opened_labelled(cx);
+    shown.commit("logs");
+    let button = shown.cx.debug_bounds("palette-button").expect("the button");
+    let at = point(button.left() - px(40.0), button.center().y);
+    shown.dispatch(PlatformInput::MouseDown(left_press(
+        f32::from(at.x),
+        f32::from(at.y),
+    )));
+    assert!(is_closed(&mut shown));
+    shown.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+        position: at,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    }));
+    assert_eq!(sent(&mut shown), [set_tab_1("logs")]);
+    assert_eq!(*shown.asked.borrow(), [TitleBarAction::Move]);
+}
+
+#[gpui::test]
+fn a_name_refused_after_a_press_elsewhere_goes_back_to_the_old_one(cx: &mut TestAppContext) {
+    for is_returned_first in [false, true] {
+        let mut shown = opened_labelled(cx);
+        shown.commit("main.rs");
+        if is_returned_first {
+            shown.press("enter", false);
+            shown.let_go("enter");
+        }
+        shown.click(1400.0, 200.0, 1);
+        assert!(is_closed(&mut shown));
+        assert_eq!(calls(&mut shown), ["tab.set", "pane.focus"]);
+        answer(&mut shown, "tab.set", refused());
+        assert!(is_closed(&mut shown));
+        assert!(shown.cx.debug_bounds("name-field").is_none());
+        let (label, reason) = shown.with(|window, _, _| {
+            let label = attachment_of(&mut window.phase).tabs[0].label.clone();
+            (label, window.left_rename.refusal.clone())
+        });
+        assert_eq!(label.as_deref(), Some("build"));
+        assert_eq!(reason.as_deref(), Some("a label may not hold '.'"));
+        assert_eq!(calls(&mut shown), Vec::<String>::new());
+        // The press made the second pane current.
+        shown.press("x", false);
+        assert_eq!(shown.reached(), [(8, "x".to_owned())]);
     }
 }

@@ -30,6 +30,7 @@ pub(super) fn name_edit<'a>(
         return None;
     };
     let entity = cx.entity();
+    let placed = entity.clone();
     Some(tabs::NameEdit {
         tab: *tab,
         field,
@@ -38,25 +39,29 @@ pub(super) fn name_edit<'a>(
         on_press: Box::new(move |_, cx| {
             entity.update(cx, |this, _| this.strip.press_on_control());
         }),
+        on_place: Box::new(move |offset, _, cx| {
+            placed.update(cx, |this, cx| this.place_in_name(offset, cx));
+        }),
     })
 }
 
 impl Phase {
-    /// The tab to rename and the name it has now, once everything else that took the keyboard or a
-    /// button has given it up. `None` with no tab to rename: no session open, or another tab or
-    /// session on its way, which the one still shown is not.
-    fn start_rename(&mut self) -> Option<(Thing, String)> {
+    /// The tab to rename, the one `pressed` or else the one shown, and the name it has now, once
+    /// everything else that took the keyboard or a button has given it up. `None` with no tab to
+    /// rename: no session open, another session on its way, or, with none pressed, another tab on
+    /// its way, which the one still shown is not.
+    fn start_rename(&mut self, pressed: Option<steg_sdk::TabId>) -> Option<(Thing, String)> {
         let Self::Attached(attachment) = self else {
             return None;
         };
         if attachment.palette.is_some()
             || attachment.session_ended
-            || attachment.hold.is_some()
+            || pressed.is_none() && attachment.hold.is_some()
             || !may_act_on_tabs(attachment)
         {
             return None;
         }
-        let tab = attachment.tab_id;
+        let tab = pressed.unwrap_or(attachment.tab_id);
         let record = attachment.tabs.iter().find(|record| record.id == tab)?;
         let name = tabs::title(record, attachment.records.get(&record.current_pane));
         close_find(attachment);
@@ -132,15 +137,46 @@ impl AppWindow {
 
     /// Opens the field on the current tab, and brings that into view.
     pub(super) fn open_rename(&mut self) {
-        let Some((thing, name)) = self.phase.start_rename() else {
-            return;
+        if self.open_field(None) {
+            self.tab_row.bring_again();
+        }
+    }
+
+    /// A press on the name of `tab`: the second of a double click opens the field on it. The tab
+    /// may not be shown yet, and the row is not moved: it follows the tab once that is shown.
+    pub(super) fn press_on_tab_name(
+        &mut self,
+        tab: steg_sdk::TabId,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.strip.press_on_tab_name(tab, click_count) {
+            self.minding_composition(|this| this.open_field(Some(tab)));
+            cx.notify();
+        }
+    }
+
+    /// Opens the field on the tab `pressed`, or else the current one. Returns whether it did.
+    fn open_field(&mut self, pressed: Option<steg_sdk::TabId>) -> bool {
+        let Some((thing, name)) = self.phase.start_rename(pressed) else {
+            return false;
         };
         self.renaming = Renaming::Editing {
             thing,
             field: Field::new(&name),
             refusal: None,
         };
-        self.tab_row.bring_again();
+        self.left_rename.refusal = None;
+        true
+    }
+
+    /// A press in the field's text, at the byte `offset`: the caret goes there.
+    fn place_in_name(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if let Some(field) = self.renaming.field_mut() {
+            field.place_caret(offset);
+            self.drop_composition();
+            cx.notify();
+        }
     }
 
     /// Ends renaming, sending nothing. A key held down now is not typed into a pane.
@@ -163,13 +199,22 @@ impl AppWindow {
         }
     }
 
-    /// The server's answer to the name sent, if `tag` is that: done closes the field, and a
-    /// refusal gives it back as it was sent. Returns whether it was.
+    /// The server's answer to a name sent, if `tag` is one. After Return, done closes the field and
+    /// a refusal gives it back as it was sent. After a press elsewhere there is no field, and only
+    /// the reason for a refusal is kept. Returns whether it was one.
     pub(super) fn rename_answered(
         &mut self,
         tag: CallTag,
         result: &Result<Value, steg_sdk::ApiError>,
     ) -> bool {
+        let awaited = &mut self.left_rename.awaited;
+        if let Some(at) = awaited.iter().position(|left| *left == tag) {
+            awaited.swap_remove(at);
+            if let Err(error) = result {
+                self.left_rename.refusal = Some(error.message.clone());
+            }
+            return true;
+        }
         let Renaming::Sent {
             thing,
             field,
@@ -195,8 +240,8 @@ impl AppWindow {
     }
 
     /// A button going down at `position`, heard before anything else acts on it: outside an open
-    /// field it closes it, and lets a held keyboard go. The press goes on. Returns whether
-    /// anything changed.
+    /// field it saves the name, as Return does, and closes the field without waiting, and it lets
+    /// a held keyboard go. The press goes on. Returns whether anything changed.
     pub(super) fn press_while_renaming(&mut self, position: Point<Pixels>) -> bool {
         let is_left = match &self.renaming {
             Renaming::Closed => false,
@@ -207,6 +252,12 @@ impl AppWindow {
             Renaming::KeyboardHeld { .. } => true,
         };
         if is_left {
+            let sent = match &self.renaming {
+                Renaming::Editing { thing, field, .. } => self.phase.send_name(*thing, field),
+                Renaming::Sent { tag, .. } => Some(*tag),
+                Renaming::Closed | Renaming::KeyboardHeld { .. } => None,
+            };
+            self.left_rename.awaited.extend(sent);
             self.close_rename();
         }
         is_left

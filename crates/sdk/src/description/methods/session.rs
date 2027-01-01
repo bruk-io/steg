@@ -2,7 +2,9 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{FIRST, THIRD_ADDITION, VERSION, field, flag, method, program, switch, target};
+use super::shared::{
+    FIRST, FOURTH_ADDITION, THIRD_ADDITION, field, flag, method, program, switch, target,
+};
 
 /// The five words of [`crate::Colour`], which `methods::tests` holds them to.
 pub(super) fn colour() -> ValueKind {
@@ -270,7 +272,7 @@ pub(super) fn session_methods() -> Vec<Method> {
                 ErrorCode::NotAttached,
             ],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FOURTH_ADDITION,
         },
     ]
 }

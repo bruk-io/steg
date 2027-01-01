@@ -17,7 +17,7 @@ Usage: steg-check-affected [--base <ref>]
 
 import sys
 
-from steg_tools import design_pages, workspace
+from steg_tools import design_pages, foundations_generate, workspace
 from steg_tools.affected import (
     BaseUnresolved,
     Crate,
@@ -36,7 +36,11 @@ ARCHITECTURE_PREFIXES = frozenset({"architecture/"})
 # crates/ui/design/, crates/ui/src/ and crates/ui/gallery/, which is false for this one
 # step). Imported from design_pages.py itself, not copied, so a rename there is a failing
 # test here (tools/tests/unit/test_check_affected.py), not a silent drift.
-UI_FAMILY_EXTRA_PATHS = frozenset({design_pages.TOKENS_PAGE, design_pages.DETAILS_PAGE})
+# check-foundations' second generated file is outside crates/ui/ too, so a hand edit of it
+# alone has to turn the family on.
+UI_FAMILY_EXTRA_PATHS = frozenset(
+    {design_pages.TOKENS_PAGE, design_pages.DETAILS_PAGE, foundations_generate.REPO_ROOT_RELATIVE_THEME_FILE}
+)
 
 
 def crates_line(crates: str) -> str:
@@ -58,10 +62,12 @@ def ui_runs(changed: tuple[str, ...], crates: tuple[Crate, ...]) -> bool:
     deliberately `touched_crates`'s own direct set, not `selection()`'s dependents-expanded
     one: a change confined to crates/app/ (which depends on steg-ui) must not turn this on,
     since nothing under crates/app/ is steg-ui's own content - or the change touches either
-    of check-design's own two saved pages (`UI_FAMILY_EXTRA_PATHS`), which live outside
-    crates/ui/ entirely. The other four steps don't read those two pages, but running them
-    too for a diff confined to one is the safe direction (over-selecting, never missing the
-    one step - check-design - that does), not a new, narrower condition of their own.
+    of check-design's own two saved pages or the generated theme file
+    (`UI_FAMILY_EXTRA_PATHS`), which live outside crates/ui/ entirely. Not every step in
+    the family reads every one of those files, but running the whole family for a diff
+    confined to one is the safe direction (over-selecting, never missing the step that
+    does read it - check-design the pages, check-foundations the theme file), not a new,
+    narrower condition of their own.
     """
     return (
         any(is_global(path) for path in changed)

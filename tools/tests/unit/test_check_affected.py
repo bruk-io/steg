@@ -37,6 +37,8 @@ def test_runs_for_prefixes(changed: tuple[str, ...], expected: bool) -> None:
         # steg-app depends on steg-ui, but nothing under crates/app/ is steg-ui's own
         # content, so a change confined to it must not turn the UI family on.
         (("crates/app/src/main.rs",), False),
+        # check-foundations' generated file outside crates/ui/: a hand edit of it alone.
+        (("crates/sdk/src/theme_builtin.rs",), True),
     ],
 )
 def test_ui_runs(changed: tuple[str, ...], expected: bool) -> None:

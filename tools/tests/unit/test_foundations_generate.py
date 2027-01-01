@@ -20,6 +20,7 @@ from steg_tools.foundations_generate import (
     is_stale,
     pascal_case,
     render,
+    render_builtin_themes,
     render_colours,
     render_focus_ring,
     render_plain_group,
@@ -409,3 +410,35 @@ def test_differing_text_is_stale() -> None:
 
 def test_the_staleness_message_names_the_fix() -> None:
     assert "just generate-foundations" in staleness_message()
+
+
+def _theme(name: str) -> dict[str, object]:
+    from steg_tools.foundations_generate import _ANSI_NAMES
+
+    return {
+        "name": name,
+        "bg": "#1c1b21",
+        "bg_inactive": {"ref": "surface.pane"},
+        "fg": {"ref": "text"},
+        "cursor": "session",
+        "selection": "#38354d",
+        "ansi": {ansi: f"#0000{index:02x}" for index, ansi in enumerate(_ANSI_NAMES)},
+    }
+
+
+def test_each_builtin_theme_is_a_const_of_its_nineteen_colours_with_no_gpui_type() -> None:
+    rendered = render_builtin_themes(
+        {
+            "artifact_version": "v",
+            "colours": [{"name": "text", "dark": "#eeeeee", "light": "#111111"}],
+            "themes": [_theme("steg dark"), _theme("steg light")],
+        }
+    )
+
+    dark, light = rendered.split("pub const STEG_LIGHT")
+    assert "pub const STEG_DARK: BuiltinTheme" in dark
+    assert 'name: "steg dark"' in dark
+    assert 'foreground: "#eeeeee"' in dark
+    assert 'foreground: "#111111"' in light
+    assert dark.count('"#0000') == 16
+    assert "gpui" not in rendered and "Hsla" not in rendered

@@ -33,6 +33,7 @@ mod session;
 mod setting;
 mod shared;
 mod tab;
+mod theme;
 
 use api::api_methods;
 use client::client_methods;
@@ -44,6 +45,7 @@ use session::session_methods;
 use setting::setting_methods;
 use shared::VERSION;
 use tab::tab_methods;
+use theme::theme_methods;
 
 pub use nouns::noun_summary;
 
@@ -61,6 +63,7 @@ pub fn description() -> Description {
     methods.extend(event_methods(&event_names));
     methods.extend(client_methods());
     methods.extend(setting_methods());
+    methods.extend(theme_methods());
     methods.extend(api_methods());
 
     Description {

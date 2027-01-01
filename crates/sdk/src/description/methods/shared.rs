@@ -8,10 +8,18 @@ use crate::description::shapes::{Field, MethodName, Param, Role, ValueKind, Vers
 pub(super) const FIRST: Version = Version { major: 1, minor: 0 };
 
 /// The API this build of steg speaks. An addition raises `minor`, and is
-/// given that version as its `since`. 1.1 added the `structured` value kind
-/// and the identifier result's `field`; 1.2 the `tab.changed` event; 1.3 `session.declare-keyboard`; 1.4
-/// `session.declare-theme-colours`.
-pub(super) const VERSION: Version = Version { major: 1, minor: 4 };
+/// given that version as its `since`, by a constant of its own: never by
+/// this one, which moves. 1.1 added the `structured` value kind and the
+/// identifier result's `field`; 1.2 the `tab.changed` event; 1.3
+/// `session.declare-keyboard`; 1.4 `session.declare-theme-colours`; 1.5 the
+/// `theme` noun.
+pub(super) const VERSION: Version = FIFTH_ADDITION;
+
+/// What was added in 1.5.
+pub(super) const FIFTH_ADDITION: Version = Version { major: 1, minor: 5 };
+
+/// What was added in 1.4.
+pub(super) const FOURTH_ADDITION: Version = Version { major: 1, minor: 4 };
 
 /// What was added in 1.3.
 pub(super) const THIRD_ADDITION: Version = Version { major: 1, minor: 3 };

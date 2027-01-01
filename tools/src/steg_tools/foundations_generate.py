@@ -1,5 +1,6 @@
 """Write `crates/ui/src/foundations/generated.rs` from `crates/ui/design/foundations.json`
-(TASK-1.93's plan; doc-17 R121).
+(TASK-1.93's plan; doc-17 R121), and `crates/sdk/src/theme_builtin.rs`, the terminal
+themes' colours for the server, which may not depend on `steg-ui`.
 
 A separate module from `steg_tools.foundations` (TASK-1.94's shared reader, merged to
 `main` while this task's own review was still open) on purpose, confirmed rather than
@@ -13,8 +14,8 @@ stated here so a reviewer doesn't wonder why the merged shared reader goes unuse
 
 The pure core (everything down to `main`) takes plain data and returns plain data - no
 file I/O, no subprocess. `main` is the one thin shell: it reads the data file, renders,
-and either writes `generated.rs` (plain) or (``--check``) rustfmts a fresh render into a
-temp file and compares it, byte for byte, against what's committed.
+and either writes both generated files (plain) or (``--check``) rustfmts a fresh render of
+each into a temp file and compares it, byte for byte, against what's committed.
 
 Usage: steg-generate-foundations [--check]
 """
@@ -32,6 +33,7 @@ from steg_tools import workspace
 
 REPO_ROOT_RELATIVE_DATA_FILE = "crates/ui/design/foundations.json"
 REPO_ROOT_RELATIVE_GENERATED_FILE = "crates/ui/src/foundations/generated.rs"
+REPO_ROOT_RELATIVE_THEME_FILE = "crates/sdk/src/theme_builtin.rs"
 
 # Metadata keys that never become a named entry (design/README.md: "where this was
 # exported from", not a value).
@@ -612,6 +614,43 @@ def render_motion(data: dict[str, object]) -> str:
     return "\n\n".join(render_plain_group(entry["name"], entry, {}) for entry in data.get("motion", []))
 
 
+def _theme_appearance(name: str) -> Appearance:
+    """Say which appearance a theme's refs resolve against: "steg dark"'s against the
+    dark forms and "steg light"'s against the light ones, never the other one."""
+    return Appearance.DARK if "dark" in name else Appearance.LIGHT
+
+
+def render_builtin_themes(data: dict[str, object]) -> str:
+    """Render `theme_builtin.rs`: one `pub const` for each terminal theme, holding its
+    name and its nineteen colours as `#rrggbb` text, with no `gpui` type.
+
+    Raises:
+        ValueError: a colour of a theme doesn't resolve to a literal.
+    """
+    colours_index = {colour["name"]: colour for colour in data["colours"]}
+    constants = []
+    for theme in data.get("themes", []):
+        name = theme["name"]
+        appearance = _theme_appearance(name)
+
+        def colour(value: object) -> str:
+            return f'"#{_hex_to_int(bake_colour_for_appearance(value, appearance, colours_index)):06x}"'
+
+        palette = "\n".join(f"        {colour(theme['ansi'][ansi])}," for ansi in _ANSI_NAMES)
+        constants.append(
+            f"{_marker(name, None)}\n"
+            f"pub const {identifier(name).upper()}: BuiltinTheme = BuiltinTheme {{\n"
+            f'    name: "{name}",\n'
+            f"    background: {colour(theme['bg'])},\n"
+            f"    foreground: {colour(theme['fg'])},\n"
+            f"    selection_background: {colour(theme['selection'])},\n"
+            f"    palette: [\n{palette}\n    ],\n"
+            f"}};"
+        )
+    sections = [_HEADER.format(artifact_version=data["artifact_version"]), "use crate::theme::BuiltinTheme;", *constants]
+    return "\n\n".join(sections) + "\n"
+
+
 def render_themes(data: dict[str, object], colours_index: dict[str, dict]) -> str:
     """Render the two terminal themes as free functions taking the session colour -
     free functions, not `Theme` methods, because each is a fixed, flat colour set (not
@@ -640,9 +679,7 @@ def render_themes(data: dict[str, object], colours_index: dict[str, dict]) -> st
         ident = identifier(name)
         if classify(theme["cursor"]) != Session():
             raise ValueError(f'{name!r}\'s cursor is expected to be "session"')
-        # "steg dark"/"steg light" - every ref in a theme (bg_inactive) resolves
-        # against *that* theme's own appearance, never the other one.
-        appearance = Appearance.DARK if "dark" in name else Appearance.LIGHT
+        appearance = _theme_appearance(name)
         bg = bake_colour_for_appearance(theme["bg"], appearance, colours_index)
         bg_inactive = bake_colour_for_appearance(theme["bg_inactive"], appearance, colours_index)
         fg = bake_colour_for_appearance(theme["fg"], appearance, colours_index)
@@ -729,10 +766,10 @@ def is_stale(rendered: str, existing: str) -> bool:
     return rendered != existing
 
 
-def staleness_message() -> str:
+def staleness_message(generated_file: str = REPO_ROOT_RELATIVE_GENERATED_FILE) -> str:
     """The message `check-foundations` reports on a mismatch, naming the fix."""
     return (
-        f"{REPO_ROOT_RELATIVE_GENERATED_FILE} does not match {REPO_ROOT_RELATIVE_DATA_FILE} - "
+        f"{generated_file} does not match {REPO_ROOT_RELATIVE_DATA_FILE} - "
         "run `just generate-foundations` and commit the result."
     )
 
@@ -753,9 +790,25 @@ def _rustfmt(path: Path) -> None:
         raise RuntimeError(f"rustfmt failed on {path}:\n{done.stderr}")
 
 
+def _formatted(rendered: str) -> str:
+    """Return `rendered` as `rustfmt` would leave it, by way of a temp file.
+
+    Raises:
+        RuntimeError: `rustfmt` isn't on `PATH`, or fails.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".rs", mode="w", delete=False) as handle:
+        handle.write(rendered)
+        temp_path = Path(handle.name)
+    try:
+        _rustfmt(temp_path)
+        return temp_path.read_text()
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Generate `generated.rs` from the data file, or (``--check``) rustfmt a fresh
-    render into a temp file and compare it against what's committed.
+    """Generate both Rust files from the data file, or (``--check``) rustfmt a fresh
+    render of each and compare it against what's committed.
 
     `argv` defaults to the real command line (`sys.argv[1:]`); a test passes its own
     list instead.
@@ -766,28 +819,25 @@ def main(argv: list[str] | None = None) -> int:
     if root is None:
         print("steg-generate-foundations: not in a git repository", file=sys.stderr)
         return 2
-    data_path = root / REPO_ROOT_RELATIVE_DATA_FILE
-    generated_path = root / REPO_ROOT_RELATIVE_GENERATED_FILE
-    data = json.loads(data_path.read_text())
-    rendered = render(data)
+    data = json.loads((root / REPO_ROOT_RELATIVE_DATA_FILE).read_text())
+    outputs = (
+        (REPO_ROOT_RELATIVE_GENERATED_FILE, render(data)),
+        (REPO_ROOT_RELATIVE_THEME_FILE, render_builtin_themes(data)),
+    )
 
     if not check_only:
-        generated_path.write_text(rendered)
-        print(f"ok      wrote {REPO_ROOT_RELATIVE_GENERATED_FILE} - run rustfmt before committing")
+        for relative, rendered in outputs:
+            (root / relative).write_text(rendered)
+            print(f"ok      wrote {relative} - run rustfmt before committing")
         return 0
 
-    with tempfile.NamedTemporaryFile(suffix=".rs", mode="w", delete=False) as handle:
-        handle.write(rendered)
-        temp_path = Path(handle.name)
-    try:
-        _rustfmt(temp_path)
-        freshly_formatted = temp_path.read_text()
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-    existing = generated_path.read_text() if generated_path.exists() else ""
-    if is_stale(freshly_formatted, existing):
-        print(staleness_message(), file=sys.stderr)
-        return 1
-    print(f"ok      {REPO_ROOT_RELATIVE_GENERATED_FILE} matches {REPO_ROOT_RELATIVE_DATA_FILE}")
-    return 0
+    status = 0
+    for relative, rendered in outputs:
+        path = root / relative
+        existing = path.read_text() if path.exists() else ""
+        if is_stale(_formatted(rendered), existing):
+            print(staleness_message(relative), file=sys.stderr)
+            status = 1
+        else:
+            print(f"ok      {relative} matches {REPO_ROOT_RELATIVE_DATA_FILE}")
+    return status

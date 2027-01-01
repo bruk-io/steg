@@ -3924,6 +3924,39 @@ mod tests {
         );
     }
 
+    /// What a full history loses to larger text, which gives a pane fewer columns
+    /// (`choose-the-terminal-font-and-text-size` C3). This records what the engine does today:
+    /// it drops rows on the narrowing resize itself, and widening does not bring them back.
+    #[test]
+    fn narrowing_a_full_history_drops_the_oldest_wrapped_lines_but_no_short_ones() {
+        // Each line starts with its number, from 0, and 12,000 of them are written, so the
+        // number of lines held is 12,000 less the oldest one's.
+        for (length, oldest_written, oldest_at_40, oldest_back_at_80) in
+            [(79, 2364, 7036, 7036), (6, 2364, 2364, 2364)]
+        {
+            let line = |number: u32| format!("{number:06}{}", "x".repeat(length - 6));
+            let mut term = Terminal::new(80, 24, 10_000).unwrap();
+            for number in 0..12_000 {
+                term.write(format!("{}\r\n", line(number)).as_bytes());
+            }
+            let oldest = |term: &Terminal| {
+                let text = term.joined_text().unwrap();
+                text.lines().next().unwrap().to_owned()
+            };
+            assert_eq!(oldest(&term), line(oldest_written), "{length}: as written");
+
+            term.resize(40, 24).unwrap();
+            assert_eq!(oldest(&term), line(oldest_at_40), "{length}: at 40");
+
+            term.resize(80, 24).unwrap();
+            assert_eq!(
+                oldest(&term),
+                line(oldest_back_at_80),
+                "{length}: back at 80"
+            );
+        }
+    }
+
     // --- AC #2: every row has an absolute identity that only grows and is never reused ---
 
     #[test]

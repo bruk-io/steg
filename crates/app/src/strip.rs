@@ -1,6 +1,7 @@
 //! The strip at the top of the window stands in for macOS's title bar: what a press on it has
 //! begun, decided without a window. It also knows
-//! a double click on a tab's name, which takes both presses to be on that name.
+//! a double click on a tab's name or the open session's, which takes both presses to be on that
+//! name. The session's name is still empty bar for a drag.
 //!
 //! Every press is judged afresh. The window records it first, before anything can stop it, and
 //! only the bar's own listener, last in the same press, can make it one on empty bar.
@@ -25,6 +26,8 @@ enum Place {
     Control,
     /// A tab's name, which is part of that control.
     TabName(TabId),
+    /// The open session's name, which is part of the empty bar for a drag only.
+    SessionName,
     EmptyBar,
 }
 
@@ -59,10 +62,24 @@ impl Strip {
         click_count == 2 && self.before == self.latest
     }
 
+    /// The left button went down on the open session's name. Returns whether this is the second
+    /// press of a double click whose first was on the name too.
+    pub(crate) fn press_on_session_name(&mut self, click_count: usize) -> bool {
+        self.latest = Place::SessionName;
+        click_count == 2 && self.before == self.latest
+    }
+
     /// The left button went down on the bar, on a control or not.
     pub(crate) fn press_on_bar(&mut self, click_count: usize) -> Option<TitleBarAction> {
-        if matches!(self.latest, Place::Control | Place::TabName(_)) {
-            return None;
+        match self.latest {
+            Place::Control | Place::TabName(_) => return None,
+            // The second press of a double click there renames, and the field is under the
+            // pointer from then on.
+            Place::SessionName => {
+                self.may_move = !(click_count == 2 && self.before == Place::SessionName);
+                return None;
+            }
+            Place::Elsewhere | Place::EmptyBar => {}
         }
         self.latest = Place::EmptyBar;
         if click_count == 2 && self.before == Place::EmptyBar {
@@ -152,6 +169,43 @@ mod tests {
         press_control(&mut strip, 1);
         assert!(!press_name(&mut strip, 1, 2));
         press_empty(&mut strip, 1);
+        assert!(!press_name(&mut strip, 1, 2));
+    }
+
+    fn press_session_name(strip: &mut Strip, click_count: usize) -> bool {
+        strip.press();
+        let is_double = strip.press_on_session_name(click_count);
+        assert_eq!(strip.press_on_bar(click_count), None);
+        is_double
+    }
+
+    #[test]
+    fn a_drag_from_the_sessions_name_moves_the_window_and_a_double_click_renames() {
+        let mut strip = Strip::default();
+        assert!(!press_session_name(&mut strip, 1));
+        assert_eq!(strip.movement(true), Some(TitleBarAction::Move));
+        assert!(press_session_name(&mut strip, 2));
+        assert_eq!(strip.movement(true), None);
+        assert!(!press_session_name(&mut strip, 3));
+    }
+
+    #[test]
+    fn a_press_on_the_sessions_name_and_one_elsewhere_ask_for_nothing() {
+        // Empty bar, then the name.
+        let mut strip = Strip::default();
+        press_empty(&mut strip, 1);
+        assert!(!press_session_name(&mut strip, 2));
+        // The name, then empty bar.
+        let mut strip = Strip::default();
+        press_session_name(&mut strip, 1);
+        assert_eq!(press_empty(&mut strip, 2), None);
+        // A control or a tab's name, then the session's.
+        press_control(&mut strip, 1);
+        assert!(!press_session_name(&mut strip, 2));
+        press_name(&mut strip, 1, 1);
+        assert!(!press_session_name(&mut strip, 2));
+        // The session's name, then a tab's.
+        press_session_name(&mut strip, 1);
         assert!(!press_name(&mut strip, 1, 2));
     }
 

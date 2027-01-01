@@ -351,14 +351,7 @@ impl Save {
 /// What is being renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Thing {
-    Tab {
-        session: SessionId,
-        tab: TabId,
-    },
-    #[expect(
-        dead_code,
-        reason = "a session is renamed from step 5 of the intent's plan"
-    )]
+    Tab { session: SessionId, tab: TabId },
     Session(SessionId),
 }
 

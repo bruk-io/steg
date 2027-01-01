@@ -5660,6 +5660,7 @@ impl AppWindow {
             | Action::RenameTab
             | Action::NewSession
             | Action::SetSessionColour
+            | Action::RenameSession
             | Action::EndSession
             | Action::SetTheme
             | Action::SetOptionKey
@@ -5671,6 +5672,10 @@ impl AppWindow {
             }
             Action::RenameTab => {
                 self.minding_composition(Self::open_rename);
+                cx.notify();
+            }
+            Action::RenameSession => {
+                self.minding_composition(Self::open_session_rename);
                 cx.notify();
             }
             Action::CloseTab => {
@@ -7284,6 +7289,9 @@ impl Render for AppWindow {
                             this.press_on_tab_name(tab, event.click_count, cx);
                         })
                     },
+                    cx.listener(|this: &mut Self, event: &MouseDownEvent, _, cx| {
+                        this.press_on_session_name(event.click_count, cx);
+                    }),
                     |spot| {
                         cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
                             if *change == PointerChange::Held(true) {

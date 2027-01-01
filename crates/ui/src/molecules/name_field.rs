@@ -122,6 +122,12 @@ fn runs(len: usize, marked: Option<Range<usize>>, run: TextRun) -> Vec<TextRun> 
     .collect()
 }
 
+/// The room for the text and the caret in a field `width` wide. The caret after the last
+/// character is in the padding, so a name as wide as what is between the paddings is not moved.
+fn room(width: Pixels) -> Pixels {
+    width - PADDING * 2.0 + CARET_WIDTH
+}
+
 /// The field itself, which is shaped and painted by hand: GPUI has no element for edited text.
 struct Line {
     id: ElementId,
@@ -192,7 +198,7 @@ impl Element for Line {
             .shape_line(self.text.clone(), font_size, &runs, None);
 
         let caret_at = line.x_for_index(self.caret);
-        let visible = bounds.size.width - PADDING * 2.0;
+        let visible = room(bounds.size.width);
         let scroll = match id {
             Some(id) => window.with_element_state(id, |was: Option<Pixels>, _| {
                 let was = was.unwrap_or_default();
@@ -228,7 +234,7 @@ impl Element for Line {
         );
         let inside = Bounds::new(
             point(bounds.left() + PADDING, bounds.top()),
-            size(bounds.size.width - PADDING * 2.0, bounds.size.height),
+            size(room(bounds.size.width), bounds.size.height),
         );
         let x = |index| start.x + line.x_for_index(index);
         window.with_content_mask(Some(ContentMask { bounds: inside }), |window| {
@@ -271,6 +277,14 @@ mod tests {
     use super::*;
 
     const VISIBLE: Pixels = px(100.0);
+
+    /// A session's field is as wide as its name and the paddings, with the text where it was.
+    #[test]
+    fn a_name_as_wide_as_the_field_has_between_its_paddings_is_not_moved() {
+        let line = px(60.0);
+        let visible = room(line + PADDING * 2.0);
+        assert_eq!(scrolled(px(0.0), line, line, visible), px(0.0));
+    }
 
     #[test]
     fn a_name_that_fits_is_not_moved() {

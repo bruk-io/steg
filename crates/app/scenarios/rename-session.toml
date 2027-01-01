@@ -1,0 +1,62 @@
+# "Session: Rename" in the palette opens the open session's name as a field, the old name selected,
+# and typing replaces it (`intent/rename-tabs-and-sessions-in-the-window/spec.md` R2, R3). The card
+# is "Renaming a tab or a session".
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "session.new"
+label = "homelab"
+program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 38 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 15 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = ">re", rows = 4 }
+
+[[step]]
+key = "n"
+expect_palette = { typed = ">ren", rows = 2 }
+
+[[step]]
+key = "a"
+expect_palette = { typed = ">rena", rows = 2 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">rena", rows = 2 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "w"
+expect_palette = false
+
+[[step]]
+key = "o"
+expect_palette = false
+
+[[step]]
+key = "r"
+expect_palette = false
+
+[[step]]
+key = "k"
+expect_palette = false
+
+[[step]]
+wait_ms = 300

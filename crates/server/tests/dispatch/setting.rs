@@ -22,8 +22,9 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     let records = value.as_array().unwrap();
     assert_eq!(
         records.len(),
-        3,
-        "the registered settings: appearance, cursor-animation and option-key"
+        8,
+        "the registered settings: appearance, cursor-animation, option-key and the five of the \
+         terminal's font"
     );
     assert_eq!(records[0]["name"], json!("appearance"));
     assert_eq!(records[0]["value"], json!("system"));
@@ -31,6 +32,20 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     assert_eq!(records[1]["name"], json!("cursor-animation"));
     assert_eq!(records[2]["name"], json!("option-key"));
     assert_eq!(records[2]["value"], json!("characters"));
+    let font: Vec<_> = records[3..]
+        .iter()
+        .map(|record| (&record["name"], &record["value"]))
+        .collect();
+    assert_eq!(
+        json!(font),
+        json!([
+            ["font", "auto"],
+            ["font-size", "13"],
+            ["line-height", "auto"],
+            ["ligatures", "off"],
+            ["font-fallbacks", ""],
+        ])
+    );
 }
 
 #[test]

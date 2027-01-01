@@ -1,6 +1,7 @@
 //! `steg setting list`, `show`, `set` and `unset` for `option-key`
-//! (`type-as-in-any-mac-terminal` R1), through the real `steg` binary against a
-//! real server.
+//! (`type-as-in-any-mac-terminal` R1) and the five font settings
+//! (`choose-the-terminal-font-and-text-size` R1, R2), through the real `steg` binary
+//! against a real server.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,6 +18,10 @@ fn steg(args: &[&str], socket: &Path) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env(
+            "HOME",
+            socket.parent().expect("a socket path has a directory"),
+        )
         .steg_server(socket);
     run_bounded("steg", Duration::from_secs(30), move || {
         command
@@ -77,4 +82,52 @@ fn option_key_is_listed_shown_set_and_unset_and_an_unknown_value_changes_nothing
     let unset = steg(&["setting", "unset", "option-key"], &socket);
     assert_eq!(unset.status.code(), Some(0), "{unset:?}");
     assert_eq!(value()["value"], "characters");
+}
+
+#[test]
+fn the_five_font_settings_are_listed_shown_set_and_unset() {
+    let (_dir, socket) = scoped_socket_path("s.sock");
+    let _server = Server(socket.clone());
+    json(&steg(&["session", "new", "--json"], &socket));
+    let value =
+        |name: &str| json(&steg(&["setting", "show", name, "--json"], &socket))["value"].clone();
+
+    for (name, default, chosen) in [
+        ("font", "auto", "SF Mono"),
+        ("font-size", "13", "18"),
+        ("line-height", "auto", "24"),
+        ("ligatures", "off", "on"),
+        ("font-fallbacks", "", "Menlo, Apple Symbols"),
+    ] {
+        let listed = json(&steg(&["setting", "list", "--json"], &socket));
+        let record = listed
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|record| record["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        assert_eq!(record["value"], default, "{name}");
+        assert_eq!(record["default"], default, "{name}");
+        assert_eq!(value(name), default, "{name}");
+
+        let set = steg(&["setting", "set", name, "--value", chosen], &socket);
+        assert_eq!(set.status.code(), Some(0), "{set:?}");
+        assert_eq!(value(name), chosen, "{name}");
+
+        let unset = steg(&["setting", "unset", name], &socket);
+        assert_eq!(unset.status.code(), Some(0), "{unset:?}");
+        assert_eq!(value(name), default, "{name}");
+    }
+
+    let refused = steg(&["setting", "set", "font-size", "--value", "200"], &socket);
+    assert_ne!(refused.status.code(), Some(0), "{refused:?}");
+    assert_eq!(value("font-size"), "13");
+
+    // The empty list of fallbacks is a value that can be given, not only the default.
+    let emptied = steg(
+        &["setting", "set", "font-fallbacks", "--value", ""],
+        &socket,
+    );
+    assert_eq!(emptied.status.code(), Some(0), "{emptied:?}");
+    assert_eq!(value("font-fallbacks"), "");
 }

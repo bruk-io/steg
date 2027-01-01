@@ -1254,14 +1254,23 @@ impl Terminal {
     }
 
     /// [`Terminal::changes_since`] while a frame is held: the whole of it for a caller who
-    /// does not have it, and nothing for one who does.
+    /// does not have it, or was told otherwise whether the keyboard protocol is in force, and
+    /// nothing for one who does.
     fn held_changes(
         &mut self,
         frame: &HeldFrame,
         began: u64,
         is_current: bool,
     ) -> Result<ScreenUpdate, Error> {
-        if is_current && self.reported_hold == began {
+        // The keyboard protocol is not held with the frame: a key typed now goes to whoever
+        // is in front now, so a change in it is sent during the hold.
+        let disambiguate_keys = self.disambiguates_keys();
+        if is_current
+            && self.reported_hold == began
+            && self
+                .last_reported
+                .is_some_and(|told| told.disambiguate_keys == disambiguate_keys)
+        {
             return Ok(ScreenUpdate::Unchanged);
         }
         let screen = self.held_screen(frame)?;
@@ -1331,7 +1340,8 @@ impl Terminal {
     ///
     /// While the program holds synchronised output on, this and [`Terminal::screen`] give
     /// the screen as it was when the hold began: a [`ScreenUpdate::Full`] of it for each new
-    /// hold, and for a caller who is not current, and [`ScreenUpdate::Unchanged`] otherwise.
+    /// hold, for a caller who is not current, and when whether the keyboard protocol is in
+    /// force has changed, and [`ScreenUpdate::Unchanged`] otherwise.
     /// What was dirty stays dirty, so the first report after the hold covers all of it.
     ///
     /// # Errors
@@ -9337,6 +9347,30 @@ mod keyboard_group_tests {
         assert!(terminal.screen().unwrap().disambiguate_keys);
         terminal.set_groups(Some(SHELL));
         assert!(!terminal.screen().unwrap().disambiguate_keys);
+    }
+
+    #[test]
+    fn a_change_in_who_is_in_front_is_sent_while_a_frame_is_held() {
+        let mut terminal = terminal();
+        terminal.write_from(b"\x1b[>1u\x1b[?2026h", || Some(JOB));
+        let ScreenUpdate::Full { screen, mut seq } = terminal.changes_since(None).unwrap() else {
+            panic!("the first update is the whole screen");
+        };
+        assert!(screen.disambiguate_keys);
+
+        for (front, in_force) in [(SHELL, false), (JOB, true)] {
+            terminal.set_groups(Some(front));
+            let update = terminal.changes_since(Some(seq)).unwrap();
+            let ScreenUpdate::Full { screen, seq: next } = update else {
+                panic!("the held frame again, got {update:?}");
+            };
+            assert_eq!(screen.disambiguate_keys, in_force);
+            seq = next;
+            assert_eq!(
+                terminal.changes_since(Some(seq)).unwrap(),
+                ScreenUpdate::Unchanged
+            );
+        }
     }
 
     #[test]

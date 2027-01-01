@@ -88,8 +88,11 @@ use crate::option_key::OptionKey;
 /// Maps one keystroke to the bytes a terminal program expects on its stdin, or `None` if
 /// nothing is sent (an fn combination, a Cmd combination other than Cmd-Left and Cmd-Right, a
 /// key left to the input method, or a key that isn't mapped). `alternate_screen` is whether the
-/// pane shows the alternate screen, which only Cmd-Left and Cmd-Right depend on. The bytes of a key and its Ctrl, Alt and Shift are the sdk's
-/// [`steg_sdk::encode_key`]; what is here is what only the app knows.
+/// pane shows the alternate screen, which only Cmd-Left and Cmd-Right depend on.
+/// `disambiguate_keys` is whether the keyboard protocol is in force there. The bytes of a key
+/// and its Ctrl, Alt and Shift are the sdk's [`steg_sdk::encode_key`], with the protocol's
+/// forms where it is in force; what is here is what only the app knows. The protocol changes
+/// neither what is text nor what a Cmd key sends.
 ///
 /// Priority, in order:
 ///
@@ -108,9 +111,9 @@ use crate::option_key::OptionKey;
 ///    entirely different character (confirmed directly in the pinned `gpui` source's
 ///    `parse_keystroke`: alt-only sets `key_char` from the Option layer's own composed
 ///    character while leaving `key` itself as the plain, unmodified one).
-/// 4. Otherwise, with Control held -> `None`: a control combination with no recognised
-///    control byte and no named key (for example `Ctrl-1`) has no established convention to
-///    send, so none is guessed at.
+/// 4. Otherwise, with Control held -> `None`: with the protocol off, a control combination with
+///    no recognised control byte and no named key (for example `Ctrl-1`) has no established
+///    convention to send, so none is guessed at.
 /// 5. Otherwise, if `key_char` is `Some(text)` (a plain printable key, or already composed by
 ///    the input method before this function ever saw it) -> `text`'s own UTF-8 bytes.
 /// 6. Otherwise: `None`.
@@ -119,6 +122,7 @@ pub(crate) fn key_to_bytes(
     key_char: Option<&str>,
     modifiers: Modifiers,
     application_cursor_keys: bool,
+    disambiguate_keys: bool,
     alternate_screen: bool,
     option_key: OptionKey,
 ) -> Option<Vec<u8>> {
@@ -145,9 +149,7 @@ pub(crate) fn key_to_bytes(
         alt: modifiers.alt,
         shift: modifiers.shift,
     };
-    // The keyboard protocol is not in force: the app is not told yet what the
-    // program in the pane has asked for.
-    if let Some(bytes) = encode_key(key, held, application_cursor_keys, false) {
+    if let Some(bytes) = encode_key(key, held, application_cursor_keys, disambiguate_keys) {
         return Some(bytes);
     }
 
@@ -229,7 +231,15 @@ mod tests {
         key_char: Option<&str>,
         modifiers: Modifiers,
     ) -> Option<Vec<u8>> {
-        key_to_bytes(key, key_char, modifiers, false, false, OptionKey::Alt)
+        key_to_bytes(
+            key,
+            key_char,
+            modifiers,
+            false,
+            false,
+            false,
+            OptionKey::Alt,
+        )
     }
 
     /// Every row named in the plan's own table (section 1), as one assertion each, plus a
@@ -1057,6 +1067,7 @@ mod tests {
                         option(shift),
                         false,
                         false,
+                        false,
                         OptionKey::Characters
                     ),
                     None,
@@ -1078,7 +1089,16 @@ mod tests {
             ("e", false, b"\x1be"),
         ] {
             assert_eq!(
-                key_to_bytes(key, None, option(shift), false, false, OptionKey::Alt).as_deref(),
+                key_to_bytes(
+                    key,
+                    None,
+                    option(shift),
+                    false,
+                    false,
+                    false,
+                    OptionKey::Alt
+                )
+                .as_deref(),
                 Some(expected),
                 "key {key:?}, shift {shift}"
             );
@@ -1101,6 +1121,7 @@ mod tests {
                 row.key,
                 row.key_char,
                 row.modifiers,
+                false,
                 false,
                 false,
                 OptionKey::Characters,
@@ -1142,7 +1163,7 @@ mod tests {
             ("end", b"\x1bOF"),
         ];
         for (key, expected) in cases {
-            let actual = key_to_bytes(key, None, none(), true, false, OptionKey::Alt);
+            let actual = key_to_bytes(key, None, none(), true, false, false, OptionKey::Alt);
             assert_eq!(
                 actual.as_deref(),
                 Some(*expected),
@@ -1165,7 +1186,7 @@ mod tests {
             ("end", b"\x1b[F"),
         ];
         for (key, expected) in cases {
-            let actual = key_to_bytes(key, None, none(), false, false, OptionKey::Alt);
+            let actual = key_to_bytes(key, None, none(), false, false, false, OptionKey::Alt);
             assert_eq!(
                 actual.as_deref(),
                 Some(*expected),
@@ -1210,6 +1231,7 @@ mod tests {
                     None,
                     *held,
                     application_cursor_keys,
+                    false,
                     false,
                     OptionKey::Alt,
                 );
@@ -1306,7 +1328,8 @@ mod tests {
             for (key, expected) in [("left", left), ("right", right)] {
                 for option_key in [OptionKey::Characters, OptionKey::Alt] {
                     let held = command(false, false, false);
-                    let actual = key_to_bytes(key, None, held, application, alternate, option_key);
+                    let actual =
+                        key_to_bytes(key, None, held, application, false, alternate, option_key);
                     assert_eq!(
                         actual.as_deref(),
                         Some(expected),
@@ -1329,11 +1352,87 @@ mod tests {
         for key in ["left", "right"] {
             for modifiers in held {
                 for alternate in [false, true] {
-                    let actual =
-                        key_to_bytes(key, None, modifiers, false, alternate, OptionKey::Alt);
+                    let actual = key_to_bytes(
+                        key,
+                        None,
+                        modifiers,
+                        false,
+                        false,
+                        alternate,
+                        OptionKey::Alt,
+                    );
                     assert_eq!(actual, None, "{key} with {modifiers:?}");
                 }
             }
+        }
+    }
+
+    /// `press-shift-return-and-other-exact-keys` R7: typing text sends the same bytes with the
+    /// keyboard protocol in force as without it.
+    #[test]
+    fn text_sends_the_same_bytes_with_the_protocol_in_force() {
+        let shift = modifiers(false, false, true, false, false);
+        let option = modifiers(false, true, false, false, false);
+        let option_shift = modifiers(false, true, true, false, false);
+        let characters = OptionKey::Characters;
+        // (key, key_char, modifiers, option-key, bytes); no bytes is a key left to the
+        // input method, which gives back what Option types as committed text.
+        let cases = [
+            ("a", Some("a"), none(), characters, Some("a")),
+            ("1", Some("1"), none(), characters, Some("1")),
+            ("space", Some(" "), none(), characters, Some(" ")),
+            ("a", Some("A"), shift, characters, Some("A")),
+            ("!", Some("!"), shift, characters, Some("!")),
+            ("space", Some(" "), shift, characters, Some(" ")),
+            ("e", Some("\u{e9}"), none(), characters, Some("\u{e9}")),
+            ("a", Some("\u{e5}"), option, characters, None),
+            ("a", Some("\u{c5}"), option_shift, characters, None),
+            ("e", None, option, characters, None),
+            ("space", Some("\u{a0}"), option, characters, None),
+        ];
+        for (key, key_char, held, option_key, expected) in cases {
+            for disambiguate_keys in [false, true] {
+                let actual = key_to_bytes(
+                    key,
+                    key_char,
+                    held,
+                    false,
+                    disambiguate_keys,
+                    false,
+                    option_key,
+                );
+                assert_eq!(
+                    actual.as_deref(),
+                    expected.map(str::as_bytes),
+                    "{key} with {held:?}, protocol {disambiguate_keys}"
+                );
+            }
+        }
+    }
+
+    /// R3 to R6 as the app asks for them: what Option counts as, and what Cmd keeps.
+    #[test]
+    fn with_the_protocol_in_force_a_keystroke_is_reported_exactly() {
+        let shift = modifiers(false, false, true, false, false);
+        let control = modifiers(true, false, false, false, false);
+        let option = modifiers(false, true, false, false, false);
+        let control_option = modifiers(true, true, false, false, false);
+        let command = modifiers(false, false, false, true, false);
+        let characters = OptionKey::Characters;
+        let cases: [(&str, Modifiers, OptionKey, Option<&[u8]>); 9] = [
+            ("enter", shift, characters, Some(b"\x1b[13;2u")),
+            ("enter", option, characters, Some(b"\x1b[13;3u")),
+            ("i", control, characters, Some(b"\x1b[105;5u")),
+            ("1", control, characters, Some(b"\x1b[49;5u")),
+            ("a", option, OptionKey::Alt, Some(b"\x1b[97;3u")),
+            ("a", control_option, characters, Some(b"\x1b[97;7u")),
+            ("escape", none(), characters, Some(b"\x1b[27u")),
+            ("left", command, characters, Some(b"\x01")),
+            ("v", command, characters, None),
+        ];
+        for (key, held, option_key, expected) in cases {
+            let actual = key_to_bytes(key, None, held, false, true, false, option_key);
+            assert_eq!(actual.as_deref(), expected, "{key} with {held:?}");
         }
     }
 }

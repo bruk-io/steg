@@ -139,12 +139,8 @@ impl Model {
     }
 
     /// Whether the keyboard protocol is in force in this pane
-    /// (`press-shift-return-and-other-exact-keys` R3 to R7). Nothing reads it for a key yet.
+    /// (`press-shift-return-and-other-exact-keys` R3 to R7).
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the keys are encoded by it in task 06")
-    )]
     pub fn disambiguate_keys(&self) -> bool {
         self.disambiguate_keys
     }

@@ -3616,7 +3616,8 @@ impl AppWindow {
             return;
         }
         attachment.measured_with.clone_from(&self.terminal_font);
-        let metrics = CellMetrics::measure(window, &self.terminal_font);
+        let before = Some(&attachment.metrics);
+        let metrics = CellMetrics::measure(window, &self.terminal_font, before);
         take_metrics(attachment, metrics);
     }
 
@@ -3868,7 +3869,7 @@ impl AppWindow {
         // The font's own shaped metrics are one value for the whole window (there are no
         // per-pane font settings) - measured here and cloned into every pane's own
         // `AttachedState` below. `follow_font` measures again.
-        let metrics = CellMetrics::measure(window, &self.terminal_font);
+        let metrics = CellMetrics::measure(window, &self.terminal_font, None);
 
         // One shared event channel for both threads (review finding 1): the reader's own
         // `Disconnected` and the writer thread's own now travel the exact same path to the
@@ -8487,6 +8488,8 @@ mod force_release_every_pane_tests {
                 line_height: px(16.0),
                 family: "test".into(),
                 font_size: px(13.0),
+                ligatures: false,
+                fallbacks: [].into(),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -9646,6 +9649,8 @@ mod declare_sizes_for_layout_tests {
                 line_height: px(16.0),
                 family: "test".into(),
                 font_size: px(13.0),
+                ligatures: false,
+                fallbacks: [].into(),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -9935,6 +9940,8 @@ mod reconciliation_cycle_tests {
                 line_height: px(16.0),
                 family: "test".into(),
                 font_size: px(13.0),
+                ligatures: false,
+                fallbacks: [].into(),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),

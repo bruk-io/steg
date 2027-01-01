@@ -25,34 +25,60 @@ use steg_ui::foundations;
 
 use crate::font_setting::TerminalFont;
 
-/// A terminal font's own metrics, measured again when the text size or line height changes,
-/// and the family and size they were measured from - carried alongside them so
-/// `terminal_element.rs` paints with the exact family and size `cell_width` was measured from,
-/// never a second, independently resolved one (module doc).
+/// A terminal font's own metrics, measured again when a font setting changes, and what they
+/// were measured from - carried alongside them so `terminal_element.rs` paints with the exact
+/// family, size, features and fallbacks `cell_width` was measured from, never a second,
+/// independently resolved one (module doc).
 #[derive(Debug, Clone)]
 pub struct CellMetrics {
     pub cell_width: Pixels,
     pub line_height: Pixels,
     pub family: SharedString,
     pub font_size: Pixels,
+    pub ligatures: bool,
+    /// The families tried, in order, for a character `family` has no glyph for.
+    pub fallbacks: Arc<[String]>,
 }
 
 impl CellMetrics {
-    /// Shapes ten `'M'`s at `chosen`'s size and divides by ten -
+    /// Shapes ten `'M'`s in the chosen font and divides by ten -
     /// `spikes/task-1.1-terminal-library/probe-core/src/element.rs`'s own
     /// `Metrics::cell_width` technique (steg's own prior MIT code, written fresh here for
     /// this crate, not copied), with `line_height` taken from `chosen`, which with nothing
-    /// chosen is the design's own value.
+    /// chosen is the design's own value. A family that cannot be used leaves the one of
+    /// `before`, or steg's own where there are no metrics yet.
     #[must_use]
-    pub fn measure(window: &mut Window, chosen: &TerminalFont) -> Self {
-        let installed = window.text_system().all_font_names();
-        let family = resolve_family(foundations::FONT_TERMINAL, &installed).to_owned();
-        let font = terminal_font(&family);
+    pub fn measure(window: &mut Window, chosen: &TerminalFont, before: Option<&Self>) -> Self {
+        let text_system = window.text_system();
+        let installed = text_system.all_font_names();
         let font_size = px(f32::from(chosen.size()));
+        // A family that does not load is answered with another of gpui's own, without a word.
+        let font_id = |name: &str| text_system.resolve_font(&gpui::font(name.to_owned()));
+        let family = choose_family(
+            chosen.family(),
+            before.map(|metrics| metrics.family.as_ref()),
+            &installed,
+            |name| {
+                let font = text_system.get_font_for_id(font_id(name))?;
+                Some(font.family.to_string())
+            },
+            |name, character| {
+                let advance = text_system.advance(font_id(name), font_size, character);
+                advance.ok().map(|advance| advance.width)
+            },
+        );
+        let mut metrics = Self {
+            cell_width: px(0.0),
+            line_height: px(f32::from(chosen.line_height())),
+            fallbacks: fallback_order(chosen.fallbacks(), &family, &installed).into(),
+            family: family.into(),
+            font_size,
+            ligatures: chosen.ligatures(),
+        };
         let probe: gpui::SharedString = "MMMMMMMMMM".into();
         let run = gpui::TextRun {
             len: probe.len(),
-            font,
+            font: terminal_font(&metrics),
             color: gpui::black(),
             background_color: None,
             underline: None,
@@ -61,12 +87,8 @@ impl CellMetrics {
         let line = window
             .text_system()
             .shape_line(probe, font_size, &[run], None);
-        Self {
-            cell_width: line.width / 10.0,
-            line_height: px(f32::from(chosen.line_height())),
-            family: family.into(),
-            font_size,
-        }
+        metrics.cell_width = line.width / 10.0;
+        metrics
     }
 
     /// How many whole rows of the grid fit inside `bounds` (the crop rule, when the
@@ -101,34 +123,77 @@ pub fn resolve_family<'a>(candidates: &[&'a str], installed: &[String]) -> &'a s
         .expect("foundations::FONT_TERMINAL always names at least one family")
 }
 
-/// Every name `resolve_family` did not choose stays a fallback, for a glyph the chosen
-/// family itself lacks (module doc: orthogonal to which family is requested at all, and
-/// still wanted - a glyph-level concern, not this function's).
-pub(crate) fn terminal_font(family: &str) -> gpui::Font {
-    let fallbacks = foundations::FONT_TERMINAL
-        .iter()
-        .filter(|candidate| **candidate != family)
-        .map(|candidate| (*candidate).to_owned())
-        .collect();
+/// The family to draw: steg's own with none chosen, the chosen one if it can be used, and
+/// otherwise the one drawn before, or steg's own where nothing was.
+fn choose_family(
+    chosen: Option<&str>,
+    before: Option<&str>,
+    installed: &[String],
+    resolved: impl Fn(&str) -> Option<String>,
+    advance: impl Fn(&str, char) -> Option<Pixels>,
+) -> String {
+    let own = || resolve_family(foundations::FONT_TERMINAL, installed).to_owned();
+    match chosen {
+        None => own(),
+        Some(name) if is_usable(name, installed, resolved, advance) => name.to_owned(),
+        Some(_) => before.map_or_else(own, str::to_owned),
+    }
+}
+
+/// Whether `name` is an installed family that loads as itself and is monospaced, judged by
+/// measuring it. Nothing is asked of a name that is not installed, so a path is never read.
+fn is_usable(
+    name: &str,
+    installed: &[String],
+    resolved: impl Fn(&str) -> Option<String>,
+    advance: impl Fn(&str, char) -> Option<Pixels>,
+) -> bool {
+    if !installed.iter().any(|family| family == name) || resolved(name).as_deref() != Some(name) {
+        return false;
+    }
+    let widths = ['i', 'M', 'W', '.', ' '].map(|character| advance(name, character));
+    widths[0].is_some() && widths.iter().all(|width| *width == widths[0])
+}
+
+/// The chosen fallbacks that are installed, in order, then steg's own list, each once and
+/// none of them `family`.
+fn fallback_order(chosen: &[String], family: &str, installed: &[String]) -> Vec<String> {
+    let chosen = chosen.iter().filter(|name| installed.contains(name));
+    let mut order: Vec<String> = Vec::new();
+    for name in chosen
+        .map(String::as_str)
+        .chain(foundations::FONT_TERMINAL.iter().copied())
+    {
+        if name != family && !order.iter().any(|listed| listed == name) {
+            order.push(name.to_owned());
+        }
+    }
+    order
+}
+
+/// The regular font of `metrics`. The one description of the font that is measured and that
+/// every run is painted with, so that the two cannot differ.
+pub(crate) fn terminal_font(metrics: &CellMetrics) -> gpui::Font {
+    let features = if metrics.ligatures {
+        gpui::FontFeatures::default()
+    } else {
+        terminal_font_features()
+    };
     gpui::Font {
-        family: family.to_owned().into(),
-        features: terminal_font_features(),
-        fallbacks: Some(gpui::FontFallbacks::from_fonts(fallbacks)),
+        family: metrics.family.clone(),
+        features,
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(metrics.fallbacks.to_vec())),
         weight: gpui::FontWeight::NORMAL,
         style: gpui::FontStyle::Normal,
     }
 }
 
-/// `=>`-style operator ligatures off by default (R4): an empty feature list leaves
-/// whichever the resolved font's own default substitution is, which is what draws `=>` as
-/// one joined arrow glyph. This capture cannot say from here whether the terminal font
-/// keys that substitution on `calt` (contextual alternates) or `liga` (standard
-/// ligatures), so both are disabled - `gpui::FontFeatures::disable_ligatures()` sets only
-/// `calt`, which is not enough on its own. The one function both of this crate's
-/// `terminal_font`s call, so the font `CellMetrics::measure` measures with and the font
-/// every run paints with can never disagree on features (this module's own doc, applied to
-/// features the same way it already applies to the resolved family).
-pub(crate) fn terminal_font_features() -> gpui::FontFeatures {
+/// What turns `=>`-style operator ligatures off (R4), which they are unless turned on: an empty
+/// feature list leaves the font's own default substitution, which is what draws `=>` as one
+/// joined arrow glyph. A terminal font may key that substitution on `calt` (contextual
+/// alternates) or `liga` (standard ligatures), so both are disabled -
+/// `gpui::FontFeatures::disable_ligatures()` sets only `calt`, which is not enough on its own.
+fn terminal_font_features() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![
         ("calt".to_owned(), 0),
         ("liga".to_owned(), 0),
@@ -500,6 +565,8 @@ mod tests {
             line_height: px(10.0),
             family: "test".into(),
             font_size: px(13.0),
+            ligatures: false,
+            fallbacks: [].into(),
         };
         // `grid()` is 60px tall at a 10px line height - 6 rows actually fit on screen,
         // whatever the model itself claims to hold.
@@ -545,6 +612,8 @@ mod tests {
             line_height: px(10.0),
             family: "test".into(),
             font_size: px(13.0),
+            ligatures: false,
+            fallbacks: [].into(),
         };
         let model_row_count = 4; // the held-at-the-floor model: MIN_ROWS rows exactly.
         let model_column_count = 20; // MIN_COLUMNS, the other half of the same floor.
@@ -594,5 +663,97 @@ mod tests {
         let tags = features.tag_value_list();
         assert!(tags.contains(&("calt".to_string(), 0)));
         assert!(tags.contains(&("liga".to_string(), 0)));
+    }
+
+    // --- the chosen family and fallbacks (`choose-the-terminal-font-and-text-size` R5, R8),
+    // --- over fake installed, resolved and advance answers ------------------------------
+
+    fn installed() -> Vec<String> {
+        ["Menlo", "Monaco", "Helvetica", "Symbols", "Broken"]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    /// "Broken" loads as another family, and "Helvetica" is proportional.
+    fn chosen_over(name: Option<&str>, before: Option<&str>) -> String {
+        choose_family(
+            name,
+            before,
+            &installed(),
+            |name| Some(if name == "Broken" { "Helvetica" } else { name }.to_owned()),
+            |name, character| {
+                let is_narrow = name == "Helvetica" && character == 'i';
+                Some(px(if is_narrow { 3.0 } else { 8.0 }))
+            },
+        )
+    }
+
+    #[test]
+    fn an_installed_monospaced_family_is_chosen() {
+        assert_eq!(chosen_over(Some("Monaco"), Some("Menlo")), "Monaco");
+    }
+
+    #[test]
+    fn with_none_chosen_the_family_is_stegs_own() {
+        assert_eq!(chosen_over(None, Some("Monaco")), "Menlo");
+    }
+
+    #[test]
+    fn a_family_not_installed_keeps_the_one_before() {
+        assert_eq!(chosen_over(Some("Nowhere"), Some("Monaco")), "Monaco");
+    }
+
+    #[test]
+    fn a_family_that_cannot_be_used_on_opening_gives_stegs_own() {
+        assert_eq!(chosen_over(Some("Nowhere"), None), "Menlo");
+    }
+
+    #[test]
+    fn a_proportional_family_is_refused() {
+        assert_eq!(chosen_over(Some("Helvetica"), Some("Monaco")), "Monaco");
+    }
+
+    #[test]
+    fn a_family_that_loads_as_another_is_refused() {
+        assert_eq!(chosen_over(Some("Broken"), Some("Monaco")), "Monaco");
+    }
+
+    #[test]
+    fn a_path_given_as_a_name_is_refused_and_never_asked_for() {
+        let usable = is_usable(
+            "/System/Library/Fonts/Monaco.ttf",
+            &installed(),
+            |name| panic!("{name} was loaded"),
+            |name, _| panic!("{name} was measured"),
+        );
+        assert!(!usable);
+    }
+
+    #[test]
+    fn a_family_with_no_advance_for_a_character_is_refused() {
+        let usable = is_usable(
+            "Monaco",
+            &installed(),
+            |name| Some(name.to_owned()),
+            |_, character| (character != 'W').then(|| px(8.0)),
+        );
+        assert!(!usable);
+    }
+
+    #[test]
+    fn fallbacks_are_the_installed_chosen_ones_in_order_and_then_stegs_own() {
+        let chosen = ["Symbols", "Nowhere", "Helvetica", "Menlo", "Symbols"].map(str::to_owned);
+        assert_eq!(
+            fallback_order(&chosen, "Monaco", &installed()),
+            ["Symbols", "Helvetica", "Menlo", "JetBrains Mono", "SF Mono"]
+        );
+    }
+
+    #[test]
+    fn the_family_drawn_is_not_its_own_fallback() {
+        assert_eq!(
+            fallback_order(&["Monaco".to_owned()], "Monaco", &installed()),
+            ["JetBrains Mono", "SF Mono", "Menlo"]
+        );
     }
 }

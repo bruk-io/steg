@@ -52,6 +52,7 @@
 //! this, and each method's own doc says so precisely.
 
 use std::cell::RefCell;
+use std::fmt;
 use std::rc::Rc;
 
 use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
@@ -64,6 +65,7 @@ use ghostty_vt::screen::{
 use ghostty_vt::style::{
     RgbColor as EngineRgb, Style as EngineStyle, StyleColor, Underline as EngineUnderline,
 };
+use ghostty_vt::terminal::ClipboardWrite;
 use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, PointSpace};
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
@@ -248,6 +250,8 @@ pub struct Terminal {
     command_marks: Vec<CommandMark>,
     /// What the program is owed for its questions since [`Terminal::take_replies`].
     replies: Vec<u8>,
+    /// What a program last asked to have copied, until [`Terminal::take_copy`].
+    copy: Option<CopiedText>,
     /// Whether the pane has the keyboard, if anyone has said ([`Terminal::set_keyboard`]).
     has_keyboard: Option<bool>,
     /// Whether focus reporting (mode 1004) was on when last looked at.
@@ -255,6 +259,28 @@ pub struct Terminal {
     /// What a colour question is answered with, if any window has said
     /// ([`Terminal::set_theme_colours`]).
     theme_colours: Option<ThemeColours>,
+}
+
+/// Text a program asked to have copied. It may be a secret, so `Debug` gives only its length.
+struct CopiedText(String);
+
+impl fmt::Debug for CopiedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CopiedText({} bytes)", self.0.len())
+    }
+}
+
+impl CopiedText {
+    /// The plain text of a clipboard write, whatever destination it names. Nothing if it
+    /// has none, or it is empty or not UTF-8: none of those clears a clipboard here.
+    fn of(write: ClipboardWrite) -> Option<Self> {
+        let plain = write
+            .contents
+            .into_iter()
+            .find(|c| c.mime == "text/plain")?;
+        let text = String::from_utf8(plain.data).ok()?;
+        (!text.is_empty()).then_some(Self(text))
+    }
 }
 
 /// The frames a program holds back with synchronised output (mode 2026), as the engine's
@@ -519,6 +545,7 @@ impl Terminal {
             last_reported: None,
             command_marks: Vec::new(),
             replies: Vec::new(),
+            copy: None,
             has_keyboard: None,
             focus_reporting: false,
             theme_colours: None,
@@ -1153,8 +1180,12 @@ impl Terminal {
                         self.replies.extend_from_slice(&reply);
                     }
                 }
+                Event::ClipboardWrite(write) => {
+                    if let Some(text) = CopiedText::of(write) {
+                        self.copy = Some(text);
+                    }
+                }
                 Event::Bell
-                | Event::ClipboardWrite(_)
                 | Event::DesktopNotification { .. }
                 | Event::ProgressReport { .. }
                 | Event::RenderHold(_) => {}
@@ -2023,6 +2054,7 @@ impl Terminal {
         self.reported = Reported::default();
         self.command_marks.clear();
         self.replies.clear();
+        self.copy = None;
         self.blink_request = CursorBlinkRequest::new();
         // The sequences above leave an entry of no flags; a new terminal has none.
         self.keyboard = Keyboard::default();
@@ -2214,6 +2246,12 @@ impl Terminal {
     /// [`Terminal::resize`] can add to it.
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.replies)
+    }
+
+    /// The text a program last asked to have copied (OSC 52, doc-9 R14), once. Only the
+    /// latest is kept, as on a clipboard.
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.copy.take().map(|CopiedText(text)| text)
     }
 
     /// A test-only accessor
@@ -4371,6 +4409,10 @@ mod tests {
             ("\x1b]21;foreground=?\x07", "a colour, asked kitty's way"),
             ("\x1b[?996n", "a light or a dark window"),
             ("\x1b]52;c;?\x07", "the clipboard"),
+            (
+                "\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\",
+                "the clipboard, asked kitty's way",
+            ),
             ("\x1b_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", "pictures"),
             ("\x1b[14t\x1b[16t", "pixels"),
         ] {
@@ -4378,7 +4420,92 @@ mod tests {
             term.write(question.as_bytes());
             let replies = String::from_utf8(term.take_replies()).unwrap();
             assert_eq!(replies, "", "{about}");
+            assert_eq!(term.take_copy(), None, "{about}");
         }
+    }
+
+    /// An OSC 52 request naming `destination` and carrying `payload` as it stands.
+    fn osc_52(destination: &str, payload: &str) -> Vec<u8> {
+        format!("\x1b]52;{destination};{payload}\x07").into_bytes()
+    }
+
+    #[test]
+    fn an_osc_52_copy_is_taken_once_whatever_destination_it_names() {
+        for destination in ["c", "s", "p", ""] {
+            let mut term = Terminal::new(20, 3, 100).unwrap();
+            term.write(&osc_52(destination, "aGVsbG8="));
+
+            assert_eq!(
+                term.take_copy().as_deref(),
+                Some("hello"),
+                "{destination:?}"
+            );
+            assert_eq!(term.take_copy(), None, "{destination:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_keeps_its_text_exactly() {
+        let mut term = Terminal::new(20, 3, 100).unwrap();
+        // "  one\n\ttwo é ✓ 🦀\r\n  "
+        term.write(&osc_52("c", "ICBvbmUKCXR3byDDqSDinJMg8J+mgA0KICA="));
+
+        assert_eq!(
+            term.take_copy().as_deref(),
+            Some("  one\n\ttwo é ✓ 🦀\r\n  ")
+        );
+    }
+
+    #[test]
+    fn a_request_with_no_text_leaves_the_waiting_copy_alone() {
+        for (payload, about) in [
+            ("", "an empty request"),
+            ("not base64!", "bad base64"),
+            ("//4=", "bad UTF-8"),
+        ] {
+            let mut term = Terminal::new(20, 3, 100).unwrap();
+            term.write(&osc_52("c", payload));
+            assert_eq!(term.take_copy(), None, "{about}");
+
+            term.write(&osc_52("c", "aGVsbG8="));
+            term.write(&osc_52("c", payload));
+            assert_eq!(term.take_copy().as_deref(), Some("hello"), "{about}");
+        }
+    }
+
+    #[test]
+    fn the_later_of_two_copies_is_the_one_taken() {
+        let mut term = Terminal::new(20, 3, 100).unwrap();
+        term.write(&osc_52("c", "Zmlyc3Q="));
+        term.write(&osc_52("p", "c2Vjb25k"));
+
+        assert_eq!(term.take_copy().as_deref(), Some("second"));
+        assert_eq!(term.take_copy(), None);
+    }
+
+    #[test]
+    fn a_terminal_started_again_has_no_copy_to_take() {
+        let mut term = Terminal::new(20, 3, 100).unwrap();
+        term.write(&osc_52("c", "aGVsbG8="));
+        term.start_again(20, 3);
+        assert_eq!(term.take_copy(), None);
+
+        // A request the ended program never finished.
+        term.write(b"\x1b]52;c;aGVsbG8=");
+        term.start_again(20, 3);
+        assert_eq!(term.take_copy(), None);
+    }
+
+    #[test]
+    fn the_debug_of_a_waiting_copy_holds_none_of_its_text() {
+        let mut term = Terminal::new(20, 3, 100).unwrap();
+        term.write(&osc_52("c", "aHVudGVyMg=="));
+
+        let shown = format!("{:?}", term.copy);
+
+        assert_eq!(shown, "Some(CopiedText(7 bytes))");
+        assert!(!format!("{term:?}").contains("hunter2"));
+        assert_eq!(term.take_copy().as_deref(), Some("hunter2"));
     }
 
     /// The answer to `CSI ? u` to each write in turn (R1).

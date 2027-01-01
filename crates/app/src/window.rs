@@ -3932,18 +3932,21 @@ impl AppWindow {
             // (`a-window-to-work-in` task 04/28), sent before the tab-wide call below -
             // never this pane's own source of truth once this call lands, regardless of
             // whatever the tab-wide call, sent after, later gives any undeclared sibling.
-            // Never checked against the floor here, unlike `on_resize`'s own
-            // `declare_pane_size_if_due`: this is the first size this window has ever
-            // declared for this pane, so there is no prior, floor-or-above size to hold
-            // instead - a deliberate choice, not a gap (`size.rs`'s own `MIN_COLUMNS`/
-            // `MIN_ROWS` doc).
+            // Under the floor (large text, say) the pane is declared at the size the server
+            // has it at, so that it keeps it (`choose-the-terminal-font-and-text-size` R9).
             let padded = caption::grid_bounds(rect);
-            let declared_size = size::grid_size(
+            let computed = size::grid_size(
                 f32::from(padded.size.width),
                 f32::from(padded.size.height),
                 f32::from(metrics.cell_width),
                 f32::from(metrics.line_height),
             );
+            let kept = GridSize {
+                columns: pane_attachment.snapshot.size.columns(),
+                rows: pane_attachment.snapshot.size.rows(),
+            };
+            let declared_size =
+                size::declare_pane_size_if_due(false, kept, computed).unwrap_or(kept);
             writer.declare_pane_size(
                 pane_attachment.stream_id,
                 pane_attachment.pane_target.clone(),

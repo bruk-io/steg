@@ -471,7 +471,9 @@ fn extra_params_for(
 
     match dotted {
         "session.list" | "session.new" | "server.show" | "server.start" | "server.stop"
-        | "client.list" | "setting.list" | "api.list" => vec![],
+        | "client.list" | "setting.list" | "theme.list" | "api.list" => vec![],
+
+        "theme.show" => vec![("target", json!("steg dark"))],
 
         "session.show" | "session.close" | "session.focus" => {
             let other = tree.new_session(None).unwrap();

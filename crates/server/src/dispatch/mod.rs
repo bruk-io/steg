@@ -20,6 +20,7 @@ mod server;
 mod session;
 mod setting;
 mod tab;
+mod theme;
 
 pub(crate) use api::resolve as resolve_api_call;
 pub(crate) use event::{Filter, resolve_filter, tree_snapshot};
@@ -122,6 +123,7 @@ fn handled() -> Vec<(&'static str, &'static str)> {
     all.extend(pane::HANDLED.iter().copied());
     all.extend(api::HANDLED.iter().copied());
     all.extend(setting::HANDLED.iter().copied());
+    all.extend(theme::HANDLED.iter().copied());
     all.extend(server::HANDLED.iter().copied());
     all.extend(client::HANDLED.iter().copied());
     all.extend(NOT_YET_NOUNS.iter().copied());
@@ -306,6 +308,7 @@ pub(crate) fn dispatch_raw(
         (noun, verb) if setting::HANDLED.contains(&(noun, verb)) => {
             setting::dispatch(settings, request, verb)
         }
+        (noun, verb) if theme::HANDLED.contains(&(noun, verb)) => theme::dispatch(request, verb),
         (noun, verb) if server::HANDLED.contains(&(noun, verb)) => {
             server::dispatch(tree, now, verb)
         }

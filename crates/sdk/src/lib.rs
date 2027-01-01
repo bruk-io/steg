@@ -33,6 +33,8 @@ mod record;
 mod screen;
 mod setting;
 mod status;
+mod theme;
+mod theme_builtin;
 mod tree_event;
 mod wire;
 
@@ -62,6 +64,8 @@ pub use screen::{
 };
 pub use setting::{Setting, settings};
 pub use status::Status;
+pub use theme::{BuiltinTheme, PaletteColours, ThemeRecord, ThemeSource};
+pub use theme_builtin::{STEG_DARK, STEG_LIGHT};
 pub use tree_event::TreeEvent;
 pub use wire::{
     CONTROL_STREAM, ClientHello, Connection, Control, Decoder, Frame, FrameError, Handshake,

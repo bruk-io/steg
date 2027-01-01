@@ -64,6 +64,8 @@ fn doc_2_section_8_plus_pane_page_and_pane_find() -> Vec<(&'static str, &'static
         ("setting", "show"),
         ("setting", "set"),
         ("setting", "unset"),
+        ("theme", "list"),
+        ("theme", "show"),
     ]
 }
 
@@ -79,8 +81,9 @@ fn the_method_set_is_exactly_doc_2_section_8s_47_pairs_plus_pane_page_and_pane_f
     let api = description();
     assert_eq!(
         api.methods.len(),
-        51,
-        "session.declare-theme-colours (trust-full-screen-programs) is a 51st and \
+        53,
+        "theme.list and theme.show (choose-terminal-colour-themes) are a 52nd and 53rd; \
+         session.declare-theme-colours (trust-full-screen-programs) is a 51st and \
          session.declare-keyboard a 50th; before them, \
          doc-2 section 8 lists 47 methods (45 plus a-window-to-work-in task 28's own \
          pane.declare-size and task 57's pane.start); TASK-1.115 adds pane.page as a 48th \

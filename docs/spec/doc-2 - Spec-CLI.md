@@ -80,6 +80,7 @@ The description describes itself: `api.list` and `api.show` are methods like any
 | `api` | The API's own description, and a way to call any method | M1 |
 | `client` | One connection to the server: a window of the app, a CLI call, a plugin | M1 |
 | `setting` | A value the server remembers, overriding its default until changed again or until the server stops (decision-9). Not the configuration file | M1 |
+| `theme` | A set of colours the terminal can be drawn with | M2 |
 | `config` | The user's configuration | M2 |
 | `plugin` | A Python plugin the config lists | M2 |
 | `action` | A named operation, built in or from a plugin | M2 |
@@ -160,7 +161,7 @@ Not yet built: no task yet (the old board's `TASK-1.109`). `session focus` is di
 
 One exception: with `--direction`, the target of `pane focus` is the pane the move starts from, and the pane that gains focus is its neighbour. At the edge of the layout focus does not move and the command exits 0; `--wrap` continues from the other side.
 
-Every parameter whose value is a target - the main positional on `session`/`tab`/`pane`/`event watch`, and a target-shaped flag such as `pane swap --with`, `pane move --to`, `tab move --to`, `session focus --client` - names these forms in its own generated `--help` text, in one added sentence (a full identifier, a sigil-marked id, a name, a position, and `steg://`). `setting show`/`setting set --value`/`api show`/`api call`'s own target-shaped parameter is read as text, not this grammar, and gets no such sentence.
+Every parameter whose value is a target - the main positional on `session`/`tab`/`pane`/`event watch`, and a target-shaped flag such as `pane swap --with`, `pane move --to`, `tab move --to`, `session focus --client` - names these forms in its own generated `--help` text, in one added sentence (a full identifier, a sigil-marked id, a name, a position, and `steg://`). `setting show`/`setting set --value`/`theme show`/`api show`/`api call`'s own target-shaped parameter is read as text, not this grammar, and gets no such sentence.
 
 ### The partial-target table
 
@@ -346,6 +347,8 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `setting show` | setting | One setting: its name, current value and default |
 | `setting set` | setting | `--value <text>`. The setting is named by the positional and its new value is the flag, since here the property is the thing addressed |
 | `setting unset` | setting | Clears the override, so the setting returns to its default |
+| `theme list` | none | Every terminal theme: its name, whether it is built in or from a file, whether it can be used and, if not, why |
+| `theme show` | theme | One theme in full, by its name: those, and its background, foreground, selection background and sixteen colours, each `#rrggbb` |
 | `api list` | none | Every method, one per line: its dotted name, such as `pane.split`, and its summary. With `-q`, the dotted names |
 | `api show` | method, or none | One method in full: its dotted name, summary, details and parameters. With no target, the whole description. The reply carries the dotted name as `method` |
 | `api call` | method | Parameters as JSON on standard input |

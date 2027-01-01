@@ -256,12 +256,13 @@ check-boundaries:
 check-shipped-features:
     @if [ "{{rust}}" = no ]; then echo "skip    shipped features: no Rust workspace yet"; else {{quiet}} "shipped features" -- uv run --quiet --project tools steg-shipped-features; fi
 
-# write crates/ui/src/foundations/generated.rs from crates/ui/design/foundations.json (doc-17 R121), then format it - run this, then commit, whenever the data file changes
+# write crates/ui/src/foundations/generated.rs and crates/sdk/src/theme_builtin.rs from crates/ui/design/foundations.json (doc-17 R121), then format them - run this, then commit, whenever the data file changes
 generate-foundations:
     @uv run --quiet --project tools steg-generate-foundations
     @cargo fmt -p steg-ui -- crates/ui/src/foundations/generated.rs
+    @cargo fmt -p steg-sdk -- crates/sdk/src/theme_builtin.rs
 
-# fail if generated.rs doesn't match foundations.json (doc-17 R121) - naming `just generate-foundations` as the fix
+# fail if generated.rs or theme_builtin.rs doesn't match foundations.json (doc-17 R121) - naming `just generate-foundations` as the fix
 check-foundations:
     @if [ "{{rust}}" = no ]; then echo "skip    foundations: no Rust workspace yet"; else {{quiet}} "foundations" -- uv run --quiet --project tools steg-generate-foundations --check; fi
 

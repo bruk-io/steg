@@ -10,7 +10,7 @@
 use serde_json::Value;
 use steg_sdk::{
     ClientRecord, Description, Method, PaneId, PaneRecord, ServerRecord, SessionId, SessionRecord,
-    SettingRecord, TabId, TabRecord,
+    SettingRecord, TabId, TabRecord, ThemeRecord,
 };
 
 /// A served method's typed result, before it becomes the `Value` a
@@ -39,6 +39,10 @@ pub enum Outcome {
     SettingRecord(SettingRecord),
     /// Every setting (`setting.list`).
     SettingRecords(Vec<SettingRecord>),
+    /// One theme, in full (`theme.show`).
+    ThemeRecord(Box<ThemeRecord>),
+    /// Every theme (`theme.list`).
+    ThemeRecords(Vec<ThemeRecord>),
     /// One pane, in full (`pane.show`; TASK-1.76 AC #2).
     PaneRecord(PaneRecord),
     /// Every pane of a tab (`pane.list`; TASK-1.89).
@@ -113,6 +117,12 @@ impl Outcome {
             }
             Self::SettingRecords(records) => {
                 serde_json::to_value(records).expect("a Vec<SettingRecord> always serialises")
+            }
+            Self::ThemeRecord(record) => {
+                serde_json::to_value(record).expect("a ThemeRecord always serialises")
+            }
+            Self::ThemeRecords(records) => {
+                serde_json::to_value(records).expect("a Vec<ThemeRecord> always serialises")
             }
             Self::PaneRecord(record) => {
                 serde_json::to_value(record).expect("a PaneRecord always serialises")

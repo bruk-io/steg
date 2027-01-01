@@ -12216,17 +12216,6 @@ mod attachment_tests {
         );
     }
 
-    fn declared_keyboard(keyboard: bool) -> Sent {
-        let target = json!(SessionId::from_raw(1).to_string());
-        Sent::Call(
-            "session.declare-keyboard".to_owned(),
-            Map::from_iter([
-                ("target".to_owned(), target),
-                ("keyboard".to_owned(), json!(keyboard)),
-            ]),
-        )
-    }
-
     /// The server drops what a window said once it views no pane of the session, as when the
     /// one pane of its tab closes, so it is said again after each attach.
     #[test]

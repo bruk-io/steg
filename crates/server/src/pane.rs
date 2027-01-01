@@ -61,7 +61,7 @@ use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
 use steg_sdk::{
     Connection, EndReason, FindPosition, Found, MAX_PAYLOAD, Page, PaneId, RowId, Screen,
-    ScreenUpdate, Size,
+    ScreenUpdate, Size, ThemeColours,
 };
 
 use crate::error::Error;
@@ -549,6 +549,8 @@ impl PendingSend {
 enum PaneCommand {
     /// Whether the pane has the keyboard, for `Terminal::set_keyboard`.
     SetKeyboard(bool),
+    /// What a colour question is answered with, for `Terminal::set_theme_colours`.
+    SetThemeColours(ThemeColours),
     /// Bytes for the program's standard input.
     Input(Vec<u8>),
     /// Input from `pane.send`, which is answered with what became of it.
@@ -801,6 +803,11 @@ impl PaneHandle {
     /// Says whether the pane has the keyboard. A pane whose worker has gone is nobody to tell.
     pub(crate) fn set_keyboard(&self, has: bool) {
         let _ = self.commands.send(PaneCommand::SetKeyboard(has));
+    }
+
+    /// Says what colours a program that asks is told.
+    pub(crate) fn set_theme_colours(&self, colours: ThemeColours) {
+        let _ = self.commands.send(PaneCommand::SetThemeColours(colours));
     }
 
     /// Resizes the pane's terminal and, if a program is running, the
@@ -1618,6 +1625,7 @@ fn worker_loop(
                 terminal.set_keyboard(has);
                 send_replies(&mut terminal, current.as_ref());
             }
+            PaneCommand::SetThemeColours(colours) => terminal.set_theme_colours(colours),
             PaneCommand::Resize(cols, rows) => {
                 let _ = terminal.resize(cols, rows);
                 if let Some(running) = &current {

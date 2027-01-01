@@ -453,3 +453,124 @@ fn a_report_changes_no_panes_size_and_clears_no_status() {
     let columns = fixture.cli.attach(&pane).snapshot.size.columns();
     assert_eq!(columns, 90);
 }
+
+/// Asks for the text and ground colour each time it is typed a `g`, and shows between angle
+/// brackets what it is sent, up to the reply to where the cursor is, which it asks last.
+const ASKING: &str = "stty raw -echo; printf ready; \
+    while [ \"$(dd bs=1 count=1 2>/dev/null)\" = g ]; do \
+    printf '\\033]10;?\\007\\033]11;?\\007\\033[6n'; r=; c=; \
+    while [ \"$c\" != R ]; do c=$(dd bs=1 count=1 2>/dev/null | od -An -c | tr -d ' \\n'); r=$r$c; done; \
+    printf '<%s>' \"$r\"; done";
+
+impl Client {
+    fn declare_colours(&mut self, session: &str, text: &str, background: &str) -> Response {
+        let params = json!({"target": session, "text": text, "background": background});
+        self.answer("session.declare-theme-colours", params)
+    }
+
+    /// What `pane`'s program is told when it asks now, the cursor's place left off.
+    fn told(&mut self, pane: &Pane) -> String {
+        let answers = self.shown(pane).matches('>').count();
+        self.call("pane.send", json!({"target": pane.path, "text": "g"}));
+        let deadline = Instant::now() + DEFAULT_READ_TIMEOUT;
+        loop {
+            let shown = self.shown(pane);
+            if shown.matches('>').count() > answers {
+                let reply = &shown[shown.rfind('<').unwrap() + 1..shown.rfind('>').unwrap()];
+                return reply[..reply.rfind("033[").unwrap()].to_string();
+            }
+            assert!(Instant::now() < deadline, "{shown:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The two answers, as `od -c` shows them.
+fn colours(text: &str, ground: &str) -> String {
+    format!("033]10;rgb:{text}\\a033]11;rgb:{ground}\\a")
+}
+
+#[test]
+fn colours_are_the_latest_windows_and_are_kept_after_it_has_gone() {
+    let mut fixture = Fixture::start();
+    let pane = fixture.cli.new_session(ASKING);
+    fixture.cli.wait_for(&pane, &[]);
+    assert_eq!(fixture.cli.told(&pane), "", "no window has said");
+
+    fixture.window.attach(&pane);
+    fixture
+        .window
+        .declare_colours(&pane.session, "#ECEBEE", "#1c1b21");
+    let dark = colours("ecec/ebeb/eeee", "1c1c/1b1b/2121");
+    assert_eq!(fixture.cli.told(&pane), dark);
+
+    let mut other = connect(&fixture.socket, ClientKind::App);
+    other.attach(&pane);
+    other.declare_colours(&pane.session, "#000000", "#ffffff");
+    let light = colours("0000/0000/0000", "ffff/ffff/ffff");
+    assert_eq!(fixture.cli.told(&pane), light);
+
+    // The first window becomes the latest.
+    let size = json!({"target": pane.tab, "columns": 100, "rows": 20});
+    fixture.window.call("tab.declare-size", size);
+    assert_eq!(fixture.cli.told(&pane), dark);
+
+    drop(other);
+    drop(std::mem::replace(
+        &mut fixture.window,
+        connect(&fixture.socket, ClientKind::App),
+    ));
+    let deadline = Instant::now() + DEFAULT_READ_TIMEOUT;
+    while fixture
+        .cli
+        .call("client.list", json!({}))
+        .as_array()
+        .unwrap()
+        .len()
+        > 2
+    {
+        assert!(Instant::now() < deadline, "the windows never left");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fixture.cli.told(&pane), dark);
+
+    // A pane made after they left is told them too.
+    let second = fixture.cli.split(&pane, ASKING);
+    fixture.cli.wait_for(&second, &[]);
+    assert_eq!(fixture.cli.told(&second), dark);
+}
+
+#[test]
+fn a_colour_not_written_as_six_hex_digits_is_refused_and_so_is_a_stranger() {
+    let mut fixture = Fixture::start();
+    let pane = fixture.cli.new_session(ASKING);
+    fixture.cli.wait_for(&pane, &[]);
+
+    let response = fixture
+        .cli
+        .declare_colours(&pane.session, "#000000", "#ffffff");
+    let Response::Error(error) = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!(error.code, ErrorCode::NotAttached);
+
+    fixture.window.attach(&pane);
+    for wrong in [
+        "fff",
+        "#fff",
+        "#12345g",
+        "#1234567",
+        "#+12345",
+        "red",
+        "#000000\n",
+    ] {
+        for (text, ground) in [(wrong, "#000000"), ("#000000", wrong)] {
+            let response = fixture.window.declare_colours(&pane.session, text, ground);
+            let Response::Error(error) = response else {
+                panic!("{wrong:?} was taken")
+            };
+            assert_eq!(error.code, ErrorCode::BadRequest, "{wrong:?}");
+        }
+    }
+    assert_eq!(fixture.cli.told(&pane), "");
+}

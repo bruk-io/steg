@@ -17,8 +17,8 @@ use futures::channel::mpsc::UnboundedSender;
 use rustix::event::{PollFd, PollFlags, poll};
 use serde_json::{Map, Value};
 use steg_sdk::{
-    ApiError, Connection, EndReason, Incoming, Page, PaneAttached, Response, RowId, ScreenUpdate,
-    TreeEvent,
+    ApiError, Connection, EndReason, Incoming, Page, PaneAttached, Response, Rgb, RowId,
+    ScreenUpdate, ThemeColours, TreeEvent,
 };
 
 /// What the reader thread, and now the writer thread too, hand the foreground task - one
@@ -320,6 +320,12 @@ enum WriterCommand {
         session_target: String,
         keyboard: bool,
     },
+    /// `session.declare-theme-colours`: what the window draws a terminal with, for the session
+    /// shown.
+    DeclareThemeColours {
+        session_target: String,
+        colours: ThemeColours,
+    },
     /// `stream` is carried even though `DeclareSize`'s own wire target is the *tab*'s, not
     /// the pane's - needed only as the key `write_loop`'s own per-stream `disarm` check
     /// reads (`Writer::disarm`'s own doc), not for the RPC call itself. `tab_target` is this
@@ -534,6 +540,15 @@ impl Writer {
         self.try_send(WriterCommand::DeclareKeyboard {
             session_target,
             keyboard,
+        });
+    }
+
+    /// Says for `session_target` what this window draws a terminal with
+    /// (`session.declare-theme-colours`). An older server's refusal is left unread.
+    pub(crate) fn declare_theme_colours(&mut self, session_target: String, colours: ThemeColours) {
+        self.try_send(WriterCommand::DeclareThemeColours {
+            session_target,
+            colours,
         });
     }
 
@@ -808,6 +823,7 @@ fn write_loop(
             // A pane whose program has ended can still be scrolled back through its history.
             WriterCommand::Page { .. }
             | WriterCommand::DeclareKeyboard { .. }
+            | WriterCommand::DeclareThemeColours { .. }
             | WriterCommand::Call { .. }
             | WriterCommand::Attach { .. }
             | WriterCommand::Detach { .. }
@@ -837,6 +853,20 @@ fn write_loop(
                 params.insert("keyboard".to_owned(), Value::Bool(keyboard));
                 connection
                     .call("session.declare-keyboard", params)
+                    .ok()
+                    .map(|(_id, frame)| frame)
+            }
+            WriterCommand::DeclareThemeColours {
+                session_target,
+                colours,
+            } => {
+                let written = |Rgb { r, g, b }| Value::String(format!("#{r:02x}{g:02x}{b:02x}"));
+                let mut params = Map::new();
+                params.insert("target".to_owned(), Value::String(session_target));
+                params.insert("text".to_owned(), written(colours.text));
+                params.insert("background".to_owned(), written(colours.background));
+                connection
+                    .call("session.declare-theme-colours", params)
                     .ok()
                     .map(|(_id, frame)| frame)
             }

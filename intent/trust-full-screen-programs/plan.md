@@ -18,6 +18,7 @@ kind: plan
 - crates/sdk/src/screen.rs
 - crates/sdk/src/lib.rs
 - crates/sdk/src/description/methods/session.rs
+- crates/sdk/src/description/methods/shared.rs
 - crates/sdk/src/description/methods/tests.rs
 - crates/server/src/pane.rs
 - crates/server/src/connection.rs
@@ -86,7 +87,7 @@ A person can try: `printf '\e[?1004h'; cat -v`, then switch panes and apps and s
 
 Add `ThemeColours { text: Rgb, background: Rgb }` to `crates/sdk/src/screen.rs` and export it. Add `session.declare-theme-colours` with `--text` and `--background`, each exactly `#rrggbb` and refused otherwise, parsed at the boundary into `Rgb`; add it to the same lists and documents as Step 2's method, and intercept and classify it the same way.
 
-`Client` keeps the colours it declared for a session and the order of declaring; declaring is not activity. `Tree::session_theme_colours` answers with those of the declaring viewer that is latest by `latest_client`'s order (activity tick, then most recent declaration). The session remembers the last answer, updated before a declaring viewer leaves, so it outlives the window. `window_facts.rs` sends it to every pane of the session, new ones included.
+`Client` keeps the colours it declared for a session and the order of declaring; declaring is not activity. `Tree::session_theme_colours` answers with those of the declaring viewer that is latest by `latest_client`'s order (activity tick, then most recent declaration). The session remembers the last answer, noted after each declaration, each activity and each departure that leaves a declaring viewer, so that it is already there when the last one leaves and outlives the window. `window_facts.rs` sends it to every pane of the session, new ones included.
 
 In `crates/kernel/src/terminal.rs`, `Terminal::set_theme_colours` sets `set_default_fg_color` and `set_default_bg_color`, so that the engine answers, and keeps the two values. `drain_events` never passes on the engine's OSC bytes. The engine joins the answers to one sequence into a single write (`colorOperation`, `third_party/ghostty/src/terminal/stream_terminal.zig`), so `OSC 10;?;?` gives one reply holding both: split a colour reply at each terminator, and for each part beginning `OSC 10 ;` or `OSC 11 ;` write one answer from the kept numbers, in the engine's `rgb:` form, ending in ST or BEL as the engine's did. Drop every other part. So a colour the program set itself changes nothing. With nothing declared it writes nothing. OSC 4, OSC 12 and `CSI ? 996 n` stay unanswered. Check by test that setting the defaults changes no row sent to a client.
 

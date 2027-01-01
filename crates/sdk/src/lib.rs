@@ -57,7 +57,8 @@ pub use record::{
 };
 pub use screen::{
     BlinkRequest, CellStyle, Cursor, CursorShape, EndReason, MAX_PAGE_ROWS, MouseFormat, MouseMode,
-    MouseTracking, Page, PaneAttached, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Underline, Wide,
+    MouseTracking, Page, PaneAttached, Rgb, Row, RowId, Run, Screen, ScreenUpdate, ThemeColours,
+    Underline, Wide,
 };
 pub use setting::{Setting, settings};
 pub use status::Status;

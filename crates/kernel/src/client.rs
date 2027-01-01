@@ -13,7 +13,7 @@
 //! every other small collection in this crate already uses (`Tab::panes`,
 //! `Session::tabs`), and these lists are at most a handful of entries.
 
-use steg_sdk::{ClientId, ClientKind, PaneId, SessionId, Size, TabId};
+use steg_sdk::{ClientId, ClientKind, PaneId, SessionId, Size, TabId, ThemeColours};
 
 /// A client: one connection to a server, and what it is attached to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct Client {
     activity: Vec<(SessionId, u64)>,
     /// Whether this client's window has the keyboard, as it last declared for each session.
     keyboard: Vec<(SessionId, bool)>,
+    /// The colours this client last declared for each session, and when it did.
+    theme_colours: Vec<(SessionId, ThemeColours, u64)>,
 }
 
 impl Client {
@@ -48,6 +50,7 @@ impl Client {
             declared_panes: Vec::new(),
             activity: Vec::new(),
             keyboard: Vec::new(),
+            theme_colours: Vec::new(),
         }
     }
 
@@ -221,6 +224,33 @@ impl Client {
     pub(crate) fn keep_keyboard_for(&mut self, viewed: &[SessionId]) {
         self.keyboard
             .retain(|(session, _)| viewed.contains(session));
+    }
+
+    /// The colours this client declares it draws `session` with, and when it last said so.
+    #[must_use]
+    pub(crate) fn theme_colours_in(&self, session: SessionId) -> Option<(ThemeColours, u64)> {
+        self.theme_colours
+            .iter()
+            .find(|(declared, ..)| *declared == session)
+            .map(|&(_, colours, order)| (colours, order))
+    }
+
+    /// Records the colours this client declares for `session`. `order` only ever grows.
+    pub(crate) fn declare_theme_colours(
+        &mut self,
+        session: SessionId,
+        colours: ThemeColours,
+        order: u64,
+    ) {
+        self.theme_colours
+            .retain(|(declared, ..)| *declared != session);
+        self.theme_colours.push((session, colours, order));
+    }
+
+    /// Drops the colours declared for every session but those in `viewed`.
+    pub(crate) fn keep_theme_colours_for(&mut self, viewed: &[SessionId]) {
+        self.theme_colours
+            .retain(|(session, ..)| viewed.contains(session));
     }
 
     /// Drops this client's activity record for `session`, if it has one

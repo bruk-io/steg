@@ -1,6 +1,6 @@
 //! A session: a named, long-lived workspace.
 
-use steg_sdk::{Colour, PaneId, PaneKind, TabId};
+use steg_sdk::{Colour, PaneId, PaneKind, TabId, ThemeColours};
 
 use crate::error::Error;
 use crate::label;
@@ -29,6 +29,8 @@ pub struct Session {
     current_tab: TabId,
     /// Whether any window has ever said whether it holds the keyboard here.
     keyboard_declared: bool,
+    /// The colours of the latest window to have declared any here, kept after it has gone.
+    theme_colours: Option<ThemeColours>,
 }
 
 impl Session {
@@ -51,6 +53,7 @@ impl Session {
             tabs: vec![Tab::new(first_tab, first_pane, first_pane_kind)],
             current_tab: first_tab,
             keyboard_declared: false,
+            theme_colours: None,
         }
     }
 
@@ -71,6 +74,7 @@ impl Session {
             tabs,
             current_tab,
             keyboard_declared: false,
+            theme_colours: None,
         }
     }
 
@@ -123,6 +127,17 @@ impl Session {
     /// Notes that a window has.
     pub(crate) fn note_keyboard_declared(&mut self) {
         self.keyboard_declared = true;
+    }
+
+    /// The colours last noted for this session.
+    #[must_use]
+    pub(crate) const fn theme_colours(&self) -> Option<ThemeColours> {
+        self.theme_colours
+    }
+
+    /// Notes the colours of the latest window viewing this session.
+    pub(crate) fn note_theme_colours(&mut self, colours: ThemeColours) {
+        self.theme_colours = Some(colours);
     }
 
     /// This session's tabs, in order.

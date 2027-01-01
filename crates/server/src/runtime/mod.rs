@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use steg_kernel::{Holds, Moment, RandomIndex, Settings, Tree};
-use steg_sdk::{ClientId, Description, PaneId, Request, Response};
+use steg_sdk::{ClientId, Description, PaneId, Request, Response, ThemeColours};
 
 use crate::connection::ConnectionEvent;
 use crate::dispatch::{self, Context, Filter, Outcome};
@@ -65,6 +65,8 @@ struct State {
     panes: HashMap<PaneId, PaneHandle>,
     /// What each pane's worker was last told of the keyboard ([`window_facts`]).
     told_keyboard: HashMap<PaneId, bool>,
+    /// The same, for the colours each answers with.
+    told_theme_colours: HashMap<PaneId, ThemeColours>,
     // TASK-1.48 merged into `origin/main` while this task was being
     // built (named in the plan's own Risks as something to adapt to,
     // not guessed at): `dispatch` and `api::call` both now take a
@@ -260,6 +262,7 @@ impl Runtime {
             tree,
             panes: HashMap::new(),
             told_keyboard: HashMap::new(),
+            told_theme_colours: HashMap::new(),
             settings: Settings::new(),
             clock_origin: Instant::now(),
             subscribers: HashMap::new(),

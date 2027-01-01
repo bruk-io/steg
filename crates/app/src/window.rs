@@ -204,6 +204,9 @@ struct Attachment {
     /// ([`Phase::declare_keyboard`]). Forgotten at each pane attached: the server drops what a
     /// window said once it is attached to no pane of the session.
     declared_keyboard: Option<(steg_sdk::SessionId, bool)>,
+    /// What the server was last told the window draws a terminal with, and for which session
+    /// ([`Phase::declare_theme_colours`]). Forgotten as `declared_keyboard` is.
+    declared_theme_colours: Option<(steg_sdk::SessionId, steg_sdk::ThemeColours)>,
     /// The tab's own typed identifier (`a-window-to-work-in` task 11, `startup::Attached`'s
     /// own new field) - what `qualifies_for_reconciliation` compares a `pane.focused`/
     /// `tab.focused` event's own `tab` field against, never `tab_target` (a formatted
@@ -4147,6 +4150,7 @@ impl AppWindow {
             measured_with: self.terminal_font.clone(),
             watching: attached.watching,
             declared_keyboard: None,
+            declared_theme_colours: None,
             declared_tab_size: Cell::new(declared_tab_size),
             tab_id: attached.tab_id,
             session_id: attached.session_id,
@@ -5169,6 +5173,22 @@ impl Phase {
             .declare_keyboard(attachment.session_id.to_string(), has);
     }
 
+    /// Tells the server what this window draws a terminal with in `appearance`, for the session
+    /// it shows, when that differs from what it was last told (`trust-full-screen-programs` R14).
+    fn declare_theme_colours(&mut self, appearance: Appearance) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let now = (attachment.session_id, theme_colours_of(appearance));
+        if attachment.ended_name.is_some() || attachment.declared_theme_colours == Some(now) {
+            return;
+        }
+        attachment.declared_theme_colours = Some(now);
+        attachment
+            .writer
+            .declare_theme_colours(attachment.session_id.to_string(), now.1);
+    }
+
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
     /// outright if `tag` is not one `handle_tabs_reply` is actually waiting on (not this
     /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
@@ -5235,6 +5255,7 @@ impl Phase {
             waiting.clear();
         } else {
             attachment.declared_keyboard = None;
+            attachment.declared_theme_colours = None;
             of_this_cycle.push(pane_id);
         }
         if let Ok(attached) = result {
@@ -7074,6 +7095,7 @@ impl Render for AppWindow {
             open.map(|session| session.colour),
         );
         let theme = Rc::new(theme.with_outlines((self.accessibility.increase_contrast)()));
+        self.phase.declare_theme_colours(theme.appearance());
         self.drawn_full_screen = window.is_fullscreen();
         let left = tabs::left_edge(self.drawn_full_screen);
         let strip = tabs::strip(cx.listener(|this: &mut Self, event, window, _| {
@@ -7556,6 +7578,31 @@ fn placeholder(theme: &Theme, message: &str, hearing: impl IntoElement) -> gpui:
         .bg(theme.surface_ground())
         .text_color(theme.text())
         .child(message.to_owned())
+}
+
+/// The terminal theme's text and ground colours in `appearance`, as the server is told them:
+/// the theme's named ones, not the pixels a pane's see-through fill comes to (spec C1).
+fn theme_colours_of(appearance: Appearance) -> steg_sdk::ThemeColours {
+    // Neither colour depends on the session's.
+    let session = gpui::Hsla::default();
+    let theme = match appearance {
+        Appearance::Dark => foundations::steg_dark(session),
+        Appearance::Light => foundations::steg_light(session),
+    };
+    let rgb = |colour: gpui::Hsla| {
+        let colour = gpui::Rgba::from(colour);
+        // A channel of a colour is from 0 to 1, so the byte holds it.
+        let byte = |channel: f32| (channel * 255.0).round() as u8;
+        steg_sdk::Rgb {
+            r: byte(colour.r),
+            g: byte(colour.g),
+            b: byte(colour.b),
+        }
+    };
+    steg_sdk::ThemeColours {
+        text: rgb(theme.fg),
+        background: rgb(theme.bg),
+    }
 }
 
 fn appearance_from(appearance: WindowAppearance) -> Appearance {
@@ -11218,6 +11265,7 @@ mod attachment_tests {
             measured_with: TerminalFont::default(),
             watching: true,
             declared_keyboard: None,
+            declared_theme_colours: None,
             declared_tab_size: Cell::new(GridSize {
                 columns: size::MIN_COLUMNS,
                 rows: size::MIN_ROWS,

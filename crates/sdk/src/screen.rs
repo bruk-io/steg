@@ -32,6 +32,16 @@ pub struct Rgb {
     pub b: u8,
 }
 
+/// The text and ground colours of the terminal theme a window draws with, as it declares them
+/// (`session.declare-theme-colours`) and as a program that asks is told them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeColours {
+    /// The text colour.
+    pub text: Rgb,
+    /// The background colour.
+    pub background: Rgb,
+}
+
 /// The underline styles a cell can carry (decision-2 section 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Underline {

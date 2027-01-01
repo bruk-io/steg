@@ -70,6 +70,8 @@ In `crates/app/src/actions.rs`, add `Action::SetOptionKey`, listed after the oth
 
 The design's Settings card (`States.dc.html`, "07 Settings", as the spec quotes it from `design/canvas/gen_system.py`) gives the row, the value on the right, and Return opening a step. It draws no Option key row.
 
+**Built by earlier work (2027-01-01).** Pull request 557 built this step together with the cursor animation setting. `crates/app/scenarios/palette-parity.toml` takes the stills of `>settings` and of the step, so there is no `option-key.toml`. Task 02 adds only the test of the "current" note.
+
 ### Step 3: Cmd-Left and Cmd-Right move to the ends of the line
 - delivers: R8, R9
 

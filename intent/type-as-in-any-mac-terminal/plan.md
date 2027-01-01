@@ -81,6 +81,8 @@ New `crates/server/tests/line_keys.rs`, using `support/zsh.rs`: in a real server
 
 To try it: at a prompt, type a line and press Cmd-Left and Cmd-Right.
 
+As built: the wheel's arrow keys, which are sent only on the alternate screen, pass `true` for it. A bare arrow means the same on both screens. The window tests are in `attachment_tests/palette/scroll_keys.rs`, which has the harness for a pane on the alternate screen.
+
 ### Step 4: Cmd-Backspace deletes to the start of the line
 - delivers: R10, R11, R12, R13
 

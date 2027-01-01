@@ -66,6 +66,10 @@
 //!   Alt fallback (`key_to_bytes`, step 8 below, under `alt` only) uppercases a single ASCII letter itself
 //!   when Shift is also held, rather than trusting `key`'s own case.
 //!
+//! Cmd is sent to the program in one case only (`type-as-in-any-mac-terminal` R8, R13): Cmd
+//! alone with Left or Right, as the start-of-line or end-of-line key. Every other Cmd
+//! combination sends nothing.
+//!
 //! Out of scope, left dropping their modifier exactly as before this task (R9 names only the
 //! arrow keys, Home, End, Page Up, Page Down and Delete - no table is built for anything
 //! else): Insert (this machine's own `infocmp` has a `kIC` just like the keys above, R9 does
@@ -78,15 +82,17 @@ use steg_sdk::bare_cursor_key_bytes;
 use crate::option_key::OptionKey;
 
 /// Maps one keystroke to the bytes a terminal program expects on its stdin, or `None` if
-/// nothing is sent (a Cmd/fn combination, a key left to the input method, or a key that isn't
-/// mapped).
+/// nothing is sent (an fn combination, a Cmd combination other than Cmd-Left and Cmd-Right, a
+/// key left to the input method, or a key that isn't mapped). `alternate_screen` is whether the
+/// pane shows the alternate screen, which only Cmd-Left and Cmd-Right depend on.
 ///
 /// Priority, in order - each one is why a later one is never reached for that keystroke:
 ///
-/// 1. `modifiers.platform` (Cmd) or `modifiers.function` -> `None`, always: "Cmd combinations
-///    never sent to the program" (TASK-1.121 plan). Cmd-V's own paste handling is a separate
-///    case, handled one level out before this function is ever called, so this function
-///    never special-cases `V`.
+/// 1. Cmd alone (no Shift, Control, Alt or fn) with `"left"`/`"right"` -> on the main screen
+///    Ctrl-A/Ctrl-E, and on the alternate screen what bare Home/End send, because Ctrl-A
+///    changes the file in some editors (R8). Any other `modifiers.platform` (Cmd) or
+///    `modifiers.function` -> `None`. A Cmd key the app binds, Cmd-V among them, is handled one
+///    level out and never reaches this function.
 /// 2. `modifiers.control` with `key` a single ASCII letter or one of `[`/`\`/`]`/`^`/`_`/`?`/
 ///    `space` -> the C0 control-code byte. A control combination that doesn't match this
 ///    shape falls through to the next steps rather than being swallowed here.
@@ -137,8 +143,15 @@ pub(crate) fn key_to_bytes(
     key_char: Option<&str>,
     modifiers: Modifiers,
     application_cursor_keys: bool,
+    alternate_screen: bool,
     option_key: OptionKey,
 ) -> Option<Vec<u8>> {
+    if let Some(bytes) =
+        command_arrow_bytes(key, modifiers, application_cursor_keys, alternate_screen)
+    {
+        return Some(bytes);
+    }
+
     if modifiers.platform || modifiers.function {
         return None;
     }
@@ -202,6 +215,38 @@ pub(crate) fn key_to_bytes(
     }
 
     key_char.map(|text| text.as_bytes().to_vec())
+}
+
+/// Cmd alone with Left or Right: the start-of-line or end-of-line key (R8). The main screen gets
+/// the control characters a shell's emacs bindings read, and the alternate screen gets what bare
+/// Home and End send. `None` for any other key, and with any further modifier (R13).
+fn command_arrow_bytes(
+    key: &str,
+    modifiers: Modifiers,
+    application_cursor_keys: bool,
+    alternate_screen: bool,
+) -> Option<Vec<u8>> {
+    let Modifiers {
+        platform,
+        control,
+        alt,
+        shift,
+        function,
+    } = modifiers;
+    if !platform || control || alt || shift || function {
+        return None;
+    }
+    let (control_byte, named) = match key {
+        "left" => (0x01, "home"),
+        "right" => (0x05, "end"),
+        _ => return None,
+    };
+    if alternate_screen {
+        bare_cursor_key_bytes(named, application_cursor_keys)
+            .or_else(|| named_key_bytes(named, false))
+    } else {
+        Some(vec![control_byte])
+    }
 }
 
 /// `key` if it is exactly one ASCII lowercase letter, `None` otherwise - the one shape
@@ -359,7 +404,7 @@ mod tests {
         key_char: Option<&str>,
         modifiers: Modifiers,
     ) -> Option<Vec<u8>> {
-        key_to_bytes(key, key_char, modifiers, false, OptionKey::Alt)
+        key_to_bytes(key, key_char, modifiers, false, false, OptionKey::Alt)
     }
 
     /// Every row named in the plan's own table (section 1), as one assertion each, plus a
@@ -1149,11 +1194,11 @@ mod tests {
                 expected: None,
             },
             Row {
-                name: "cmd-left (never sent, not even the arrow)",
+                name: "cmd-left (ctrl-a on the main screen, R8)",
                 key: "left",
                 key_char: None,
                 modifiers: modifiers(false, false, false, true, false),
-                expected: None,
+                expected: Some(b"\x01"),
             },
             Row {
                 name: "fn-anything (dropped)",
@@ -1181,7 +1226,14 @@ mod tests {
         ] {
             for shift in [false, true] {
                 assert_eq!(
-                    key_to_bytes(key, key_char, option(shift), false, OptionKey::Characters),
+                    key_to_bytes(
+                        key,
+                        key_char,
+                        option(shift),
+                        false,
+                        false,
+                        OptionKey::Characters
+                    ),
                     None,
                     "key {key:?}, shift {shift}"
                 );
@@ -1201,7 +1253,7 @@ mod tests {
             ("e", false, b"\x1be"),
         ] {
             assert_eq!(
-                key_to_bytes(key, None, option(shift), false, OptionKey::Alt).as_deref(),
+                key_to_bytes(key, None, option(shift), false, false, OptionKey::Alt).as_deref(),
                 Some(expected),
                 "key {key:?}, shift {shift}"
             );
@@ -1224,6 +1276,7 @@ mod tests {
                 row.key,
                 row.key_char,
                 row.modifiers,
+                false,
                 false,
                 OptionKey::Characters,
             );
@@ -1264,7 +1317,7 @@ mod tests {
             ("end", b"\x1bOF"),
         ];
         for (key, expected) in cases {
-            let actual = key_to_bytes(key, None, none(), true, OptionKey::Alt);
+            let actual = key_to_bytes(key, None, none(), true, false, OptionKey::Alt);
             assert_eq!(
                 actual.as_deref(),
                 Some(*expected),
@@ -1287,7 +1340,7 @@ mod tests {
             ("end", b"\x1b[F"),
         ];
         for (key, expected) in cases {
-            let actual = key_to_bytes(key, None, none(), false, OptionKey::Alt);
+            let actual = key_to_bytes(key, None, none(), false, false, OptionKey::Alt);
             assert_eq!(
                 actual.as_deref(),
                 Some(*expected),
@@ -1327,8 +1380,14 @@ mod tests {
         ];
         for (key, held, expected) in cases {
             for application_cursor_keys in [true, false] {
-                let actual =
-                    key_to_bytes(key, None, *held, application_cursor_keys, OptionKey::Alt);
+                let actual = key_to_bytes(
+                    key,
+                    None,
+                    *held,
+                    application_cursor_keys,
+                    false,
+                    OptionKey::Alt,
+                );
                 assert_eq!(
                     actual.as_deref(),
                     Some(*expected),
@@ -1402,6 +1461,54 @@ mod tests {
                  own claim that it is mapped (bare, unmodified) = {table_claims_it_is_mapped} - \
                  these must agree",
             );
+        }
+    }
+
+    fn command(control: bool, alt: bool, shift: bool) -> Modifiers {
+        modifiers(control, alt, shift, true, false)
+    }
+
+    #[test]
+    fn cmd_left_and_right_send_the_line_ends_on_the_main_screen_and_home_and_end_on_the_other() {
+        // (alternate screen, application cursor keys, Cmd-Left, Cmd-Right)
+        let rows: [(bool, bool, &[u8], &[u8]); 4] = [
+            (false, false, b"\x01", b"\x05"),
+            (false, true, b"\x01", b"\x05"),
+            (true, false, b"\x1b[H", b"\x1b[F"),
+            (true, true, b"\x1bOH", b"\x1bOF"),
+        ];
+        for (alternate, application, left, right) in rows {
+            for (key, expected) in [("left", left), ("right", right)] {
+                for option_key in [OptionKey::Characters, OptionKey::Alt] {
+                    let held = command(false, false, false);
+                    let actual = key_to_bytes(key, None, held, application, alternate, option_key);
+                    assert_eq!(
+                        actual.as_deref(),
+                        Some(expected),
+                        "cmd-{key}, alternate {alternate}, application {application}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_left_and_right_with_a_further_modifier_send_nothing() {
+        let held = [
+            command(false, false, true),
+            command(true, false, false),
+            command(false, true, false),
+            command(true, true, true),
+            modifiers(false, false, false, true, true),
+        ];
+        for key in ["left", "right"] {
+            for modifiers in held {
+                for alternate in [false, true] {
+                    let actual =
+                        key_to_bytes(key, None, modifiers, false, alternate, OptionKey::Alt);
+                    assert_eq!(actual, None, "{key} with {modifiers:?}");
+                }
+            }
         }
     }
 }

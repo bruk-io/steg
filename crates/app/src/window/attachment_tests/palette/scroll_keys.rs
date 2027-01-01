@@ -329,3 +329,32 @@ fn return_on_each_palette_row_does_what_its_key_does(cx: &mut TestAppContext) {
         assert_eq!(keys.top(1), top, "{title}");
     }
 }
+
+#[gpui::test]
+fn cmd_left_and_right_are_typed_for_the_screen_the_pane_shows(cx: &mut TestAppContext) {
+    let mut keys = Keys::new(cx);
+    let typed = |keys: &mut Keys<'_>| {
+        keys.press("cmd-left");
+        keys.press("cmd-right");
+        keys.hear(true).typed
+    };
+    let sent = |start: &str, end: &str| [(7, start.to_owned()), (7, end.to_owned())];
+    assert_eq!(typed(&mut keys), sent("\x01", "\x05"));
+    keys.alternate_screen();
+    assert_eq!(typed(&mut keys), sent("\x1b[H", "\x1b[F"));
+}
+
+#[gpui::test]
+fn cmd_left_and_right_reach_no_pane_with_the_palette_or_the_find_field_open(
+    cx: &mut TestAppContext,
+) {
+    let mut keys = Keys::new(cx);
+    for open in [Phase::open_find, Phase::open_palette] {
+        keys.phase(|phase, _| open(phase));
+        for source in ["cmd-left", "cmd-right"] {
+            keys.press(source);
+            assert_eq!(keys.hear(false).typed, [], "{source}");
+        }
+    }
+    assert!(keys.phase(|phase, _| phase.palette().is_some()));
+}

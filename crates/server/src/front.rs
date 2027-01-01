@@ -17,6 +17,7 @@
 
 use std::time::{Duration, Instant};
 
+pub(crate) use steg_kernel::Groups;
 use steg_kernel::Terminal;
 
 /// How long after output to look, which is long enough for a shell to have started what was
@@ -25,15 +26,6 @@ const SETTLE: Duration = Duration::from_millis(100);
 
 /// How long after a look to look again if there has been output since the look was asked for.
 const SETTLE_AGAIN: Duration = Duration::from_millis(250);
-
-/// The process groups that matter in a pane's terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Groups {
-    /// The pane's own program's.
-    pub(crate) own: i32,
-    /// The one in the foreground: the same, unless a shell is running something.
-    pub(crate) front: i32,
-}
 
 /// What an escape sequence last said, and the group that was in front when it did.
 #[derive(Debug, Default)]

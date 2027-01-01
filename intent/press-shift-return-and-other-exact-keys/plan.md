@@ -87,7 +87,9 @@ in the one parser that already follows the engine's grammar:
   group in front and the pane's own, and asks it at the moment it applies a push or a set, so
   the first request is already noted against a known group (as `Front::output` takes a
   closure for what it may not need). Only in a terminal built with no group source do groups
-  never given compare as equal, so a terminal in a test needs none.
+  never given compare as equal, so a terminal in a test needs none. The source is taken by a
+  second method, `write_from`, and `write` is `write_from` with none, so that no existing
+  caller or test of `write` changes.
 - `crates/server/src/signal.rs`: whether a group still has a process (`killpg` with no
   signal; only "no such process" means gone, a stopped group counts as there).
 - `crates/server/src/pane.rs`: in the `PtyBytes` arm, pass `terminal.write` that source over

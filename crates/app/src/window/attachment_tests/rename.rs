@@ -775,3 +775,197 @@ fn a_name_refused_after_a_press_elsewhere_goes_back_to_the_old_one(cx: &mut Test
         assert_eq!(shown.reached(), [(8, "x".to_owned())]);
     }
 }
+
+// --- the open session ----------------------------------------------------------------
+
+/// The field open on session 1, labelled `label`, by "Session: Rename".
+fn opened_session<'a>(label: Option<&str>, cx: &'a mut TestAppContext) -> Shown<'a> {
+    let mut shown = Shown::of(window(), cx);
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).sessions[0].label = label.map(str::to_owned);
+        window.run(Action::RenameSession, false, cx);
+    });
+    calls(&mut shown);
+    shown
+}
+
+/// The call that gives or removes session 1's label.
+fn session_call(verb: &str, label: impl Into<Value>) -> (String, Value) {
+    let params = serde_json::json!({ "target": session(1).to_string(), "label": label.into() });
+    (format!("session.{verb}"), params)
+}
+
+#[gpui::test]
+fn the_palette_and_a_double_click_open_the_field_on_the_sessions_name(cx: &mut TestAppContext) {
+    let mut shown = Shown::of(window(), cx);
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).sessions[0].label = None;
+        cx.notify();
+    });
+    let place = shown.cx.debug_bounds("open-name").expect("the name");
+    shown.press("cmd-shift-p", false);
+    for letter in "session: rename".chars() {
+        shown.commit(&letter.to_string());
+    }
+    shown.press("enter", false);
+    shown.let_go("enter");
+    // A session with no label is called by its position.
+    assert_eq!(name(&mut shown).as_deref(), Some("1"));
+    let field = shown.cx.debug_bounds("name-field").expect("the field");
+    assert!(place.contains(&field.center()), "{field:?} in {place:?}");
+    assert_eq!(shown.cx.debug_bounds("open-name"), Some(place));
+    // The text stays where it was: 12px in, less the field's own 6px.
+    assert_eq!(field.left(), place.left() + px(6.0));
+    assert_eq!(field.right(), place.right() - px(6.0));
+    shown.press("escape", false);
+    assert!(is_closed(&mut shown));
+
+    double_click(&mut shown, (95.0, 20.0));
+    assert_eq!(name(&mut shown).as_deref(), Some("1"));
+    assert_eq!(*shown.asked.borrow(), []);
+}
+
+#[gpui::test]
+fn with_no_session_open_neither_way_opens_a_sessions_field(cx: &mut TestAppContext) {
+    let mut shown = Shown::of(window(), cx);
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).ended_name = Some("session 1".to_owned());
+        window.run(Action::RenameSession, false, cx);
+    });
+    assert!(is_closed(&mut shown));
+    assert!(shown.cx.debug_bounds("name-field").is_none());
+    double_click(&mut shown, (95.0, 20.0));
+    assert!(is_closed(&mut shown));
+}
+
+#[gpui::test]
+fn nothing_typed_into_a_sessions_field_reaches_a_pane(cx: &mut TestAppContext) {
+    let mut shown = opened_session(None, cx);
+    shown.press("a", false);
+    shown.commit("b");
+    paste(&mut shown, "c\nrm -rf /\n");
+    shown.compose("ni");
+    shown.press("enter", false);
+    shown.let_go("enter");
+    for key in ["cmd-w", "cmd-d", "cmd-t", "ctrl-c", "tab", "up"] {
+        shown.press(key, false);
+        assert!(!shown.is_passed_on(key, false), "{key}");
+    }
+    assert_eq!(name(&mut shown).as_deref(), Some("abcni"));
+    assert_eq!(calls(&mut shown), Vec::<String>::new());
+    shown.assert_nothing_reached_a_pane();
+}
+
+#[gpui::test]
+fn return_and_a_press_elsewhere_send_the_name_for_the_session(cx: &mut TestAppContext) {
+    for is_pressed in [false, true] {
+        let mut shown = opened_session(None, cx);
+        shown.commit("  work ");
+        if is_pressed {
+            shown.click(1400.0, 200.0, 1);
+            assert!(is_closed(&mut shown));
+        } else {
+            shown.press("enter", false);
+            assert!(!is_closed(&mut shown), "it waits for the answer");
+        }
+        assert_eq!(sent(&mut shown)[0], session_call("set", "work"));
+        answer(&mut shown, "session.set", Response::Ok(Value::Null));
+        assert!(is_closed(&mut shown));
+    }
+}
+
+#[gpui::test]
+fn an_emptied_session_name_unsets_the_label_and_an_unchanged_one_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    let mut shown = opened_session(Some("work"), cx);
+    shown.press("backspace", false);
+    shown.press("enter", false);
+    assert_eq!(sent(&mut shown), [session_call("unset", true)]);
+
+    for label in [None, Some("work")] {
+        let mut shown = opened_session(label, cx);
+        shown.press("enter", false);
+        assert!(is_closed(&mut shown), "{label:?}");
+        assert_eq!(calls(&mut shown), Vec::<String>::new(), "{label:?}");
+    }
+}
+
+#[gpui::test]
+fn a_refused_session_name_is_not_kept(cx: &mut TestAppContext) {
+    for is_pressed in [false, true] {
+        let mut shown = opened_session(Some("work"), cx);
+        shown.commit("a.b");
+        if is_pressed {
+            shown.click(1400.0, 200.0, 1);
+        } else {
+            shown.press("enter", false);
+            shown.let_go("enter");
+        }
+        assert_eq!(calls(&mut shown)[0], "session.set");
+        answer(&mut shown, "session.set", refused());
+        if is_pressed {
+            assert!(is_closed(&mut shown));
+            assert!(shown.cx.debug_bounds("name-field").is_none());
+        } else {
+            assert_eq!(name(&mut shown).as_deref(), Some("a.b"));
+            shown.press("escape", false);
+            assert!(is_closed(&mut shown));
+        }
+        let label =
+            shown.with(|window, _, _| attachment_of(&mut window.phase).sessions[0].label.clone());
+        assert_eq!(label.as_deref(), Some("work"));
+    }
+}
+
+#[gpui::test]
+fn a_session_going_away_holds_the_keyboard(cx: &mut TestAppContext) {
+    let mut shown = opened_session(None, cx);
+    shown.press("a", false);
+    hear(
+        &mut shown,
+        ClientEvent::Tree(TreeEvent::SessionClosed { id: session(1) }),
+    );
+    assert!(is_held(&mut shown));
+    shown.press("b", false);
+    paste(&mut shown, "c");
+    shown.assert_nothing_reached_a_pane();
+    shown.press("enter", false);
+    assert!(is_closed(&mut shown));
+    let calls = calls(&mut shown);
+    assert!(
+        !calls.iter().any(|call| call.starts_with("session.s")),
+        "{calls:?}"
+    );
+    shown.assert_nothing_reached_a_pane();
+
+    // A lost connection too. Nothing is left to send on, or to read a pane from.
+    let mut shown = opened_session(None, cx);
+    shown.press("a", false);
+    hear(&mut shown, ClientEvent::Disconnected);
+    assert!(is_held(&mut shown));
+    shown.press("b", false);
+    assert!(is_held(&mut shown));
+    shown.press("enter", false);
+    assert!(is_closed(&mut shown));
+}
+
+#[gpui::test]
+fn a_change_of_the_session_leaves_an_open_fields_text_alone(cx: &mut TestAppContext) {
+    let mut shown = opened_session(Some("work"), cx);
+    shown.commit("half ty");
+    hear(
+        &mut shown,
+        ClientEvent::Tree(TreeEvent::SessionChanged {
+            id: session(1),
+            label: Some("elsewhere".to_owned()),
+            colour: steg_sdk::Colour::Violet,
+            position: Some(1),
+        }),
+    );
+    shown.with(|window, _, cx| {
+        attachment_of(&mut window.phase).sessions[0].label = Some("elsewhere".to_owned());
+        cx.notify();
+    });
+    assert_eq!(name(&mut shown).as_deref(), Some("half ty"));
+}

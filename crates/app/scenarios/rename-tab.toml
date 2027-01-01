@@ -14,23 +14,23 @@ wait_ms = 500
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 37 }
+expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "e"
-expect_palette = { typed = ">re", rows = 3 }
+expect_palette = { typed = ">re", rows = 4 }
 
 [[step]]
 key = "n"
-expect_palette = { typed = ">ren", rows = 1 }
+expect_palette = { typed = ">ren", rows = 2 }
 
 [[step]]
 key = "a"
-expect_palette = { typed = ">rena", rows = 1 }
+expect_palette = { typed = ">rena", rows = 2 }
 
 [[step]]
 key = "enter"

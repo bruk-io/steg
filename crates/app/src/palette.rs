@@ -1158,6 +1158,7 @@ fn value_of(action: Action, in_force: InForce) -> &'static str {
         | Action::RenameTab
         | Action::NewSession
         | Action::SetSessionColour
+        | Action::RenameSession
         | Action::EndSession => "",
     }
 }
@@ -1573,7 +1574,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 37, "with nothing read yet");
+        assert_eq!(palette.row_count(), 38, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1611,7 +1612,7 @@ pub(crate) mod tests {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..37 {
+        for _ in 0..38 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1722,7 +1723,7 @@ pub(crate) mod tests {
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 37);
+            assert_eq!(palette.row_count(), 38);
         }
     }
 
@@ -1835,7 +1836,7 @@ pub(crate) mod tests {
         }
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
-        assert_eq!((palette.typed(), palette.row_count()), (">", 37));
+        assert_eq!((palette.typed(), palette.row_count()), (">", 38));
     }
 
     #[test]

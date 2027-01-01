@@ -2602,6 +2602,56 @@ mod tests {
         }
     }
 
+    /// `rename-tabs-and-sessions-in-the-window` R11 and R14.
+    #[test]
+    fn a_renamed_session_reads_back_and_is_the_one_reopened_also_after_a_restart() {
+        let mut server = RealServer::start();
+        let mut first = server.open_the_app();
+        let sessions = ask(&mut first, "session.list", &[]);
+        let sessions: Vec<SessionRecord> = serde_json::from_value(sessions).expect("sessions");
+        assert_eq!(sessions[0].label.as_deref(), Some(SESSION_LABEL));
+        let key = sessions[0].key;
+        assert!(key.is_some(), "the server sends no key");
+        let target = json!(first.session_id.to_string());
+        // Given a name, emptied, and given the one it keeps.
+        let cases = [
+            (SESSION_LABEL, "  work ", Some("work")),
+            ("work", "", None),
+            ("1", "logs", Some("logs")),
+        ];
+        let mut label = Some(SESSION_LABEL.to_owned());
+        for (shown, typed, kept) in cases {
+            let mut field = Field::new(shown);
+            field.replace(None, typed);
+            let (verb, value) = field
+                .save(label.as_deref())
+                .request()
+                .expect("something to send");
+            ask(
+                &mut first,
+                &format!("session.{verb}"),
+                &[("target", target.clone()), ("label", value)],
+            );
+            let sessions = ask(&mut first, "session.list", &[]);
+            let sessions: Vec<SessionRecord> = serde_json::from_value(sessions).expect("sessions");
+            label = sessions[0].label.clone();
+            assert_eq!(label.as_deref(), kept);
+        }
+        drop(first);
+
+        for restarts in 0..2 {
+            if restarts > 0 {
+                server.restart();
+            }
+            let reopened = server.open_the_app_remembering(key);
+            let sessions = &reopened.sessions;
+            assert_eq!(sessions.len(), 1, "a session was made");
+            assert_eq!(sessions[0].id, reopened.session_id);
+            assert_eq!(sessions[0].label.as_deref(), Some("logs"));
+            assert_eq!(sessions[0].key, key);
+        }
+    }
+
     /// One call on what a window attached, as a script would make it.
     fn ask(attached: &mut Attached, method: &str, entries: &[(&str, Value)]) -> Value {
         let reply = call(

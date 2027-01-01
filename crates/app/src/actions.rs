@@ -28,6 +28,8 @@ pub(crate) enum Action {
     NewSession,
     /// Ask which colour the open session is to have.
     SetSessionColour,
+    /// Open the field that renames the open session.
+    RenameSession,
     /// Ask whether to end the open session.
     EndSession,
     /// Ask whether the window is to be dark, light or the same as macOS.
@@ -153,7 +155,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 46] = [
+pub(crate) static TABLE: [Entry; 47] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
@@ -189,6 +191,7 @@ pub(crate) static TABLE: [Entry; 46] = [
     listed(COMMAND_CONTROL, "up", Action::Session(SessionAction::Previous), "Session: Previous"),
     listed(COMMAND_CONTROL, "down", Action::Session(SessionAction::Next), "Session: Next"),
     Entry { key: None, action: Action::SetSessionColour, title: Some("Session: Set colour\u{2026}") },
+    Entry { key: None, action: Action::RenameSession, title: Some("Session: Rename") },
     Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
     Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
@@ -381,6 +384,7 @@ mod tests {
             ("Session: Previous", "⌃⌘↑"),
             ("Session: Next", "⌃⌘↓"),
             ("Session: Set colour…", ""),
+            ("Session: Rename", ""),
             ("Session: End", ""),
             ("Settings: Theme…", ""),
             ("Settings: Option key…", ""),

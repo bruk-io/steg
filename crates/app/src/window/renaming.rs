@@ -10,29 +10,31 @@ use crate::client::CallTag;
 use crate::closing::Target;
 use crate::rename::{self, Field, Thing};
 
-/// What the bar is told to draw in place of a tab's name, if a tab is being renamed.
+/// Which name a field is asked for.
+#[derive(Clone, Copy)]
+enum Asked {
+    /// The tab shown.
+    CurrentTab,
+    /// The tab whose name was pressed, which may not be shown yet.
+    Tab(steg_sdk::TabId),
+    /// The open session.
+    Session,
+}
+
+/// What the bar is told to draw in place of a name, if a tab or a session is being renamed.
 pub(super) fn name_edit<'a>(
     renaming: &'a Renaming,
     drawn: &Rc<Cell<Option<Bounds<Pixels>>>>,
     cx: &Context<AppWindow>,
 ) -> Option<tabs::NameEdit<'a>> {
-    let (Renaming::Editing {
-        thing: Thing::Tab { tab, .. },
-        field,
-        ..
-    }
-    | Renaming::Sent {
-        thing: Thing::Tab { tab, .. },
-        field,
-        ..
-    }) = renaming
+    let (Renaming::Editing { thing, field, .. } | Renaming::Sent { thing, field, .. }) = renaming
     else {
         return None;
     };
     let entity = cx.entity();
     let placed = entity.clone();
     Some(tabs::NameEdit {
-        tab: *tab,
+        thing: *thing,
         field,
         drawn: Rc::clone(drawn),
         // A control, so a press on it never moves or zooms the window.
@@ -46,29 +48,37 @@ pub(super) fn name_edit<'a>(
 }
 
 impl Phase {
-    /// The tab to rename, the one `pressed` or else the one shown, and the name it has now, once
-    /// everything else that took the keyboard or a button has given it up. `None` with no tab to
-    /// rename: no session open, another session on its way, or, with none pressed, another tab on
-    /// its way, which the one still shown is not.
-    fn start_rename(&mut self, pressed: Option<steg_sdk::TabId>) -> Option<(Thing, String)> {
+    /// What `asked` is to rename, and the name it has now, once everything else that took the
+    /// keyboard or a button has given it up. `None` with nothing to rename: no session open,
+    /// another session on its way, or, for the current tab, another tab on its way, which the one
+    /// still shown is not.
+    fn start_rename(&mut self, asked: Asked) -> Option<(Thing, String)> {
         let Self::Attached(attachment) = self else {
             return None;
         };
-        if attachment.palette.is_some()
-            || attachment.session_ended
-            || pressed.is_none() && attachment.hold.is_some()
-            || !may_act_on_tabs(attachment)
+        if attachment.palette.is_some() || attachment.session_ended || !may_act_on_tabs(attachment)
         {
             return None;
         }
-        let tab = pressed.unwrap_or(attachment.tab_id);
-        let record = attachment.tabs.iter().find(|record| record.id == tab)?;
-        let name = tabs::title(record, attachment.records.get(&record.current_pane));
+        let session = attachment.session_id;
+        let tab_named = |tab| {
+            let record = attachment.tabs.iter().find(|record| record.id == tab)?;
+            let name = tabs::title(record, attachment.records.get(&record.current_pane));
+            Some((Thing::Tab { session, tab }, name))
+        };
+        let (thing, name) = match asked {
+            Asked::CurrentTab if attachment.hold.is_some() => return None,
+            Asked::CurrentTab => tab_named(attachment.tab_id)?,
+            Asked::Tab(tab) => tab_named(tab)?,
+            Asked::Session => {
+                let record = attachment.sessions.iter().find(|one| one.id == session)?;
+                (Thing::Session(session), sessions::name(record))
+            }
+        };
         close_find(attachment);
         let_go(attachment);
         spend_key(attachment);
-        let session = attachment.session_id;
-        Some((Thing::Tab { session, tab }, name))
+        Some((thing, name))
     }
 
     /// Whether `thing` can still be renamed: the connection is up, and its session is the open one
@@ -96,17 +106,21 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return None;
         };
-        // A session is renamed from step 5 of the intent's plan.
-        let Thing::Tab { session, tab } = thing else {
-            return None;
+        let (noun, mut params, label) = match thing {
+            Thing::Tab { session, tab } => {
+                let record = attachment.tabs.iter().find(|record| record.id == tab)?;
+                let target = Value::String(tab_target(session, tab));
+                let params = Map::from_iter([("target".to_owned(), target)]);
+                ("tab", params, record.label.as_deref())
+            }
+            Thing::Session(session) => {
+                let record = attachment.sessions.iter().find(|one| one.id == session)?;
+                ("session", session_params(session), record.label.as_deref())
+            }
         };
-        let record = attachment.tabs.iter().find(|record| record.id == tab)?;
-        let (verb, label) = field.save(record.label.as_deref()).request()?;
-        let params = Map::from_iter([
-            ("target".to_owned(), Value::String(tab_target(session, tab))),
-            ("label".to_owned(), label),
-        ]);
-        Some(send_call(attachment, &format!("tab.{verb}"), params))
+        let (verb, label) = field.save(label).request()?;
+        params.insert("label".to_owned(), label);
+        Some(send_call(attachment, &format!("{noun}.{verb}"), params))
     }
 
     /// The key that is down, as far as is known.
@@ -137,8 +151,21 @@ impl AppWindow {
 
     /// Opens the field on the current tab, and brings that into view.
     pub(super) fn open_rename(&mut self) {
-        if self.open_field(None) {
+        if self.open_field(Asked::CurrentTab) {
             self.tab_row.bring_again();
+        }
+    }
+
+    /// Opens the field on the open session's name.
+    pub(super) fn open_session_rename(&mut self) {
+        self.open_field(Asked::Session);
+    }
+
+    /// A press on the open session's name: the second of a double click opens the field on it.
+    pub(super) fn press_on_session_name(&mut self, click_count: usize, cx: &mut Context<Self>) {
+        if self.strip.press_on_session_name(click_count) {
+            self.minding_composition(|this| this.open_field(Asked::Session));
+            cx.notify();
         }
     }
 
@@ -151,14 +178,14 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) {
         if self.strip.press_on_tab_name(tab, click_count) {
-            self.minding_composition(|this| this.open_field(Some(tab)));
+            self.minding_composition(|this| this.open_field(Asked::Tab(tab)));
             cx.notify();
         }
     }
 
-    /// Opens the field on the tab `pressed`, or else the current one. Returns whether it did.
-    fn open_field(&mut self, pressed: Option<steg_sdk::TabId>) -> bool {
-        let Some((thing, name)) = self.phase.start_rename(pressed) else {
+    /// Opens the field on what is `asked`. Returns whether it did.
+    fn open_field(&mut self, asked: Asked) -> bool {
+        let Some((thing, name)) = self.phase.start_rename(asked) else {
             return false;
         };
         self.renaming = Renaming::Editing {

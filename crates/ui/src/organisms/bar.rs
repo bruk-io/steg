@@ -33,6 +33,7 @@ use gpui::{AnyElement, IntoElement, Pixels, SharedString, div, prelude::*, px};
 
 use crate::atoms::outline::{self, Around};
 use crate::foundations::{self, Theme};
+use crate::molecules::name_field;
 
 /// The space between the track and each session chip after it (`project/Organisms.dc.html`,
 /// "Bar, on top").
@@ -45,16 +46,37 @@ pub const END_PADDING: Pixels = foundations::SPACE[4];
 /// The space either side of the open session's name (the same card).
 pub const NAME_PADDING: Pixels = px(12.0);
 
+/// How far the name's field is in from each end of the name's place, which leaves the text where
+/// it was (`project/States.dc.html`, card "Renaming a tab or a session": `margin-left: -6px`).
+fn field_inset() -> Pixels {
+    NAME_PADDING - name_field::PADDING
+}
+
+/// The width of the field that takes the place of a name `width` wide in [`open_name`].
+pub fn name_field_width(width: Pixels) -> Pixels {
+    width - field_inset() * 2.0
+}
+
 /// The open session's name, the first item of its track (the same card), `width` wide with
-/// [`NAME_PADDING`] in it.
-pub fn open_name(name: impl Into<SharedString>, width: Pixels, theme: &Theme) -> gpui::Div {
-    let name: SharedString = name.into();
-    div()
+/// [`NAME_PADDING`] in it. A `field`, [`name_field_width`] wide, takes the place of the name while
+/// the session is renamed.
+pub fn open_name(
+    name: impl Into<SharedString>,
+    width: Pixels,
+    theme: &Theme,
+    field: Option<AnyElement>,
+) -> gpui::Div {
+    let place = div()
         .flex_none()
         .h(foundations::NAV_TOP.tab_height)
         .w(width)
         .flex()
-        .items_center()
+        .items_center();
+    if let Some(field) = field {
+        return place.px(field_inset()).child(field);
+    }
+    let name: SharedString = name.into();
+    place
         .px(NAME_PADDING)
         .text_color(theme.text())
         .font_weight(gpui::FontWeight(foundations::UI_BODY.weight_selected))

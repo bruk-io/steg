@@ -280,3 +280,125 @@ fn the_themes_folder_may_itself_be_a_link() {
     let runtime = runtime(&home.path(""), &[]);
     assert_eq!(names(&runtime), ["steg light", "steg dark", "dotfile"]);
 }
+
+const LIGHT: &str = "terminal-theme-light";
+const DARK: &str = "terminal-theme-dark";
+
+fn choose(runtime: &Arc<Runtime>, setting: &str, theme: &str) -> Response {
+    call(
+        runtime,
+        "setting.set",
+        json!({"target": setting, "value": theme}),
+    )
+}
+
+fn chosen(runtime: &Arc<Runtime>, setting: &str) -> Value {
+    ok(call(runtime, "setting.show", json!({"target": setting})))["value"].clone()
+}
+
+fn background(runtime: &Arc<Runtime>, name: &str) -> Value {
+    show(runtime, name)["background"].clone()
+}
+
+#[test]
+fn a_missing_or_unusable_theme_is_refused_with_the_reason_and_changes_nothing() {
+    let home = ScopedTempDir::new();
+    let folder = folder(&home.path(".config"));
+    fs::write(folder.join("Dusk"), theme("#101010")).unwrap();
+    fs::write(folder.join("broken"), "background = SECRETTEXT\n").unwrap();
+    let runtime = runtime(&home.path(""), &[]);
+    ok(choose(&runtime, DARK, "Dusk"));
+    let before = contents(&folder);
+
+    for (name, reason) in [
+        ("no such theme", "no theme has that name"),
+        ("../themes/Dusk", "no theme has that name"),
+        ("", "no theme has that name"),
+        (
+            "broken",
+            "line 1: background is not a colour written #RRGGBB",
+        ),
+    ] {
+        for setting in [LIGHT, DARK] {
+            let response = choose(&runtime, setting, name);
+            let Response::Error(error) = response else {
+                panic!("{name:?}: {response:?}")
+            };
+            assert_eq!(error.code, steg_sdk::ErrorCode::BadRequest);
+            assert_eq!(
+                error.message,
+                format!("{name:?} is not a valid value for {setting:?}: {reason}")
+            );
+        }
+    }
+    assert_eq!(chosen(&runtime, LIGHT), "steg light");
+    assert_eq!(chosen(&runtime, DARK), "Dusk");
+    assert_eq!(background(&runtime, "Dusk"), "#101010");
+    assert_eq!(contents(&folder), before, "the folder was changed");
+}
+
+#[test]
+fn a_chosen_themes_colours_are_kept_until_it_is_chosen_again() {
+    let home = ScopedTempDir::new();
+    let file = folder(&home.path(".config")).join("Dusk");
+    fs::write(&file, theme("#101010")).unwrap();
+    let runtime = runtime(&home.path(""), &[]);
+    ok(choose(&runtime, DARK, "Dusk"));
+
+    fs::write(&file, theme("#202020")).unwrap();
+    assert_eq!(background(&runtime, "Dusk"), "#101010");
+    ok(choose(&runtime, DARK, "Dusk"));
+    assert_eq!(background(&runtime, "Dusk"), "#202020");
+
+    let refused = |runtime: &Arc<Runtime>| {
+        let response = choose(runtime, DARK, "Dusk");
+        assert!(matches!(response, Response::Error(_)), "{response:?}");
+        assert_eq!(chosen(runtime, DARK), "Dusk");
+        let shown = show(runtime, "Dusk");
+        assert_eq!(shown["background"], "#202020");
+        assert_eq!(shown["source"], "file");
+        assert_eq!(shown["usable"], true);
+    };
+    fs::write(&file, "background = teal\n").unwrap();
+    refused(&runtime);
+    fs::remove_file(&file).unwrap();
+    refused(&runtime);
+}
+
+#[test]
+fn a_name_has_one_copy_for_both_settings_and_none_once_neither_holds_it() {
+    let home = ScopedTempDir::new();
+    let file = folder(&home.path(".config")).join("Dusk");
+    fs::write(&file, theme("#101010")).unwrap();
+    let runtime = runtime(&home.path(""), &[]);
+    ok(choose(&runtime, LIGHT, "Dusk"));
+    fs::write(&file, theme("#202020")).unwrap();
+    // Through `api.call`, which reads the file as the method itself does.
+    ok(call(
+        &runtime,
+        "api.call",
+        json!({"method": "setting.set", "target": DARK, "value": "Dusk"}),
+    ));
+    assert_eq!(background(&runtime, "Dusk"), "#202020");
+
+    // Still held by the light one.
+    fs::write(&file, theme("#303030")).unwrap();
+    ok(choose(&runtime, DARK, "steg light"));
+    assert_eq!(background(&runtime, "Dusk"), "#202020");
+
+    // Held by neither, so the file is read again.
+    ok(call(&runtime, "setting.unset", json!({"target": LIGHT})));
+    assert_eq!(chosen(&runtime, LIGHT), "steg light");
+    assert_eq!(background(&runtime, "Dusk"), "#303030");
+}
+
+#[test]
+fn stegs_own_themes_are_chosen_for_either_setting_with_no_folder() {
+    let home = ScopedTempDir::new();
+    let runtime = runtime(&home.path(""), &[]);
+    ok(choose(&runtime, LIGHT, "steg dark"));
+    ok(choose(&runtime, DARK, "steg light"));
+    assert_eq!(chosen(&runtime, LIGHT), "steg dark");
+    assert_eq!(background(&runtime, "steg dark"), "#1c1b21");
+    assert!(!home.path(".config").exists(), "nothing is created");
+}

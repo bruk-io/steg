@@ -101,6 +101,7 @@ pub(super) fn test_state(
         told_keyboard: HashMap::new(),
         told_theme_colours: HashMap::new(),
         settings: steg_kernel::Settings::new(),
+        themes: crate::themes::KeptThemes::default(),
         clock_origin: Instant::now(),
         subscribers: HashMap::new(),
         notify_session_count_changed: None,

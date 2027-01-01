@@ -33,7 +33,7 @@ pub(crate) use lookup::{
 pub use outcome::Outcome;
 pub(crate) use pane::{find_request, start_request, title_of};
 pub(crate) use server::SERVER_VERSION;
-pub(crate) use theme::answer as answer_theme;
+pub(crate) use theme::{answer as answer_theme, chosen as chosen_theme};
 
 use steg_kernel::{Settings, Tree};
 use steg_sdk::{

@@ -16,6 +16,7 @@
 //! entry as a bug in the registry, not a client's mistake.
 
 use crate::description::ValueKind;
+use crate::theme_builtin::{STEG_DARK, STEG_LIGHT};
 
 /// One entry in the registry: a name, the kind of value it takes, its
 /// default, and one line describing it.
@@ -48,6 +49,9 @@ pub struct Setting {
 /// kind are the kernel's.
 /// `bar-position` (`put-the-bar-on-the-side` R1) is whether the window's bar is along the top or
 /// down the side. It is `top` by default, not the design's `side` (that spec's C2).
+/// `terminal-theme-light` and `terminal-theme-dark` (`choose-terminal-colour-themes` R1) name the
+/// theme the terminal is drawn with in a light and in a dark window. They are `Text`: which names
+/// are themes is the server's to say, since most are files on its machine.
 #[must_use]
 pub fn settings() -> Vec<Setting> {
     vec![
@@ -110,6 +114,18 @@ pub fn settings() -> Vec<Setting> {
             default: "top",
             summary: "Whether the window's bar of sessions and tabs is along the top or down the \
                       side (R1)",
+        },
+        Setting {
+            name: "terminal-theme-light",
+            value: ValueKind::Text,
+            default: STEG_LIGHT.name,
+            summary: "The terminal's colour theme in a light window, by name (R1)",
+        },
+        Setting {
+            name: "terminal-theme-dark",
+            value: ValueKind::Text,
+            default: STEG_DARK.name,
+            summary: "The terminal's colour theme in a dark window, by name (R1)",
         },
     ]
 }
@@ -203,6 +219,24 @@ mod tests {
         );
         assert_eq!(bar_position.default, "top");
         assert!(!bar_position.summary.is_empty());
+    }
+
+    #[test]
+    fn the_terminal_theme_settings_are_text_defaulting_to_stegs_own() {
+        let registry = settings();
+
+        for (name, default) in [
+            ("terminal-theme-light", "steg light"),
+            ("terminal-theme-dark", "steg dark"),
+        ] {
+            let setting = registry
+                .iter()
+                .find(|setting| setting.name == name)
+                .unwrap_or_else(|| panic!("{name} is a registered setting"));
+            assert_eq!(setting.value, ValueKind::Text, "{name}");
+            assert_eq!(setting.default, default, "{name}");
+            assert!(!setting.summary.is_empty(), "{name}");
+        }
     }
 
     #[test]

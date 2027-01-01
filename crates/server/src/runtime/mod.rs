@@ -11,6 +11,7 @@
 //! needs the launcher and the pane handles `dispatch` never sees.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,6 +28,7 @@ use crate::pane::{PaneEvent, PaneHandle};
 use crate::pty::ProgramLauncher;
 use crate::saved::LayoutFile;
 use crate::saver::Saver;
+use crate::themes::KeptThemes;
 
 mod arrangement;
 mod attach;
@@ -73,6 +75,8 @@ struct State {
     // `&mut Settings`. This task reads no setting, so an empty store,
     // threaded through unchanged, is all `Runtime` needs for now.
     settings: Settings,
+    /// The colours of the file themes `settings` names, as read when chosen.
+    themes: KeptThemes,
     // TASK-1.41 merged into `origin/main` while this task was being
     // fixed up (same Risks entry): `Tree::record_exit` now takes a
     // `steg_kernel::Moment`, the clock-free point in time doc-11's own
@@ -264,6 +268,7 @@ impl Runtime {
             told_keyboard: HashMap::new(),
             told_theme_colours: HashMap::new(),
             settings: Settings::new(),
+            themes: KeptThemes::default(),
             clock_origin: Instant::now(),
             subscribers: HashMap::new(),
             notify_session_count_changed: None,
@@ -453,6 +458,13 @@ impl Runtime {
             "pane.find" => self.find_and_dispatch(description, context, resolved),
             "theme.list" | "theme.show" => self.read_themes(description, resolved),
             _ => {
+                // A theme being chosen is read first, with the lock not held.
+                let folder = self.themes_folder();
+                let chosen = match dispatch::chosen_theme(description, resolved, folder.as_deref())
+                {
+                    Ok(chosen) => chosen,
+                    Err(error) => return Response::Error(error),
+                };
                 let mut guard = self.lock();
                 // One explicit deref first: `&mut guard.tree`/`&mut
                 // guard.settings` in the same call would each need their
@@ -483,6 +495,11 @@ impl Runtime {
                     } else {
                         arrangement::emit_changes(state, &before);
                     }
+                    // Before the event, so that who hears it reads the new colours.
+                    if let Some(chosen) = chosen {
+                        state.themes.keep(chosen.name, chosen.colours);
+                    }
+                    state.themes.drop_unnamed(&state.settings);
                     emit_setting_changed_event(state, resolved);
                     if let Some((pane, before)) = status {
                         events::emit_status_unless(state, pane, before, now);
@@ -493,12 +510,20 @@ impl Runtime {
         }
     }
 
-    /// `theme.list` and `theme.show`: read with the state lock not held, so that
-    /// a slow themes folder stalls nobody else's typing.
+    /// `theme.list` and `theme.show`: the folder is read with the state lock not
+    /// held, so that a slow one stalls nobody else's typing. `theme.show` takes
+    /// the lock first, and briefly, for the colours kept of a chosen theme.
     fn read_themes(&self, description: &Description, request: &Request) -> Response {
-        let folder = crate::paths::config_dir(&self.login.base_env, &self.login.home)
-            .map(|config| config.join("themes"));
-        dispatch::answer_theme(description, request, folder.as_deref())
+        let kept = (request.method == "theme.show")
+            .then(|| request.params.get("target")?.as_str())
+            .flatten()
+            .and_then(|name| self.lock().themes.record(name));
+        dispatch::answer_theme(description, request, self.themes_folder().as_deref(), kept)
+    }
+
+    fn themes_folder(&self) -> Option<PathBuf> {
+        crate::paths::config_dir(&self.login.base_env, &self.login.home)
+            .map(|config| config.join("themes"))
     }
 
     /// `server.show`: the tree's own answer, with what became of the layout

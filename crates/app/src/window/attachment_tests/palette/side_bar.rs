@@ -821,6 +821,17 @@ fn a_row_a_key_brought_under_the_pointer_is_left_like_any_other(cx: &mut TestApp
     let under = shown.highlighted_rows();
     assert_eq!(under.len(), 1);
     assert!(shown.side_tab(under[0]).contains(&at(OVER_ROW)));
+    // Straight to the header, which is on no row.
+    shown.point_to(at((x, 90.0)));
+    assert!(shown.highlighted_rows().is_empty());
+
+    shown.point_to(at(OVER_ROW));
+    shown.press("cmd-}", false);
+    shown.long_list_becomes_current(1, 20);
+    shown.press("cmd-{", false);
+    shown.long_list_becomes_current(20, 20);
+    let under = shown.highlighted_rows();
+    assert_eq!(under.len(), 1);
     shown.point_to(at((x + 1.0, y)));
     assert_eq!(shown.highlighted_rows(), under);
     shown.point_to(at((x, y + 32.0)));

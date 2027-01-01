@@ -1,5 +1,6 @@
 # The palette's rows for splitting left and up, swapping panes, and the Option key and cursor
 # animation settings. The swap and the split are read back with `tab.show`.
+# Its stills of `>settings` and of the Option key step are those of `type-as-in-any-mac-terminal` R7.
 program = ["sh", "-c", "printf LEFT; exec sleep 1000"]
 
 [[setup]]

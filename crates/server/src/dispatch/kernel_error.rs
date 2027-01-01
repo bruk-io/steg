@@ -62,9 +62,9 @@ pub fn map_kernel_error(error: Error) -> ApiError {
         }
         // The request is well formed; what refuses it is that nothing is
         // attached on this connection (doc-2 section 8).
-        Error::ClientNotViewingPane { .. } | Error::ClientNotViewingTab { .. } => {
-            not_attached(&error.to_string())
-        }
+        Error::ClientNotViewingPane { .. }
+        | Error::ClientNotViewingTab { .. }
+        | Error::ClientNotViewingSession { .. } => not_attached(&error.to_string()),
         Error::SplitTooSmall { .. } => ApiError::new(ErrorCode::SplitTooSmall, error.to_string()),
         Error::NoSplitInDirection { .. } => {
             ApiError::new(ErrorCode::NoSplitInDirection, error.to_string())

@@ -506,6 +506,7 @@ impl Runtime {
         if let Some(change) = super::events::note_input_locked(&mut state, client, pane) {
             apply_size_changed_locked(&mut state, &change);
         }
+        super::window_facts::tell_panes(&mut state);
         if let Some(handle) = state.panes.get(&pane) {
             let _ = handle.send_input(bytes);
         }
@@ -543,6 +544,33 @@ impl Runtime {
             .declare_size(client, tab, Size::new(columns, rows))
             .map_err(dispatch::map_kernel_error)?;
         apply_size_changed_locked(&mut state, &change);
+        super::window_facts::tell_panes(&mut state);
+        Ok(())
+    }
+
+    /// `session.declare-keyboard`: `client` says whether its window, showing the target
+    /// session, has the keyboard.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `validate`/`dispatch::target_session`/`Tree::declare_keyboard` refuse with
+    /// (`BadRequest`, `NoSuchTarget`, `AmbiguousTarget` or `NotAttached`).
+    pub(crate) fn declare_keyboard(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+        client: ClientId,
+    ) -> Result<(), ApiError> {
+        validate(description, request)?;
+        let has = dispatch::param_bool(request, "keyboard").unwrap_or(false);
+        let mut state = self.lock();
+        let session = dispatch::target_session(&state.tree, context, request)?;
+        state
+            .tree
+            .declare_keyboard(client, session, has)
+            .map_err(dispatch::map_kernel_error)?;
+        super::window_facts::tell_panes(&mut state);
         Ok(())
     }
 
@@ -579,6 +607,7 @@ impl Runtime {
             .declare_pane_size(client, pane, Size::new(columns, rows))
             .map_err(dispatch::map_kernel_error)?;
         apply_size_changed_locked(&mut state, &change);
+        super::window_facts::tell_panes(&mut state);
         Ok(())
     }
 }

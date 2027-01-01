@@ -93,6 +93,10 @@ decides it.
   own, and again whenever they change: `tab.declare-size` for a whole tab, which its panes divide
   by their ratios, or `pane.declare-size` for one pane, which then counts instead of the tab's
   share. That is the size the terminal would have in that client.
+- A client that shows a session also says whether its window has the keyboard, with
+  `session.declare-keyboard`, and again whenever that changes. It is not input and changes nobody's
+  latest. It holds until the client disconnects or is attached to no pane of the session, and a
+  client declares it again after attaching.
 - The server remembers, per session, the **latest client**: the last one to send input on an
   attachment in that session, or to declare a new size in it.
 - A terminal takes the size the latest client has declared for it. If the latest client has no

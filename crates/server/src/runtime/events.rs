@@ -197,6 +197,7 @@ fn note_mark_applied(_state: &mut State, _pane: PaneId) {}
 /// task needs to call this from outside an already-locked context.
 pub(super) fn apply_event_locked(state: &mut State, event: PaneEvent) -> Moment {
     apply(state, event);
+    super::window_facts::tell_panes(state);
     super::save_if_changed(state)
 }
 

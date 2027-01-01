@@ -151,6 +151,14 @@ pub enum Error {
         /// The tab it has no attachment in.
         tab: TabId,
     },
+    /// A client said whether its window has the keyboard in a session it is attached to no pane
+    /// of.
+    ClientNotViewingSession {
+        /// The client that was asked.
+        client: ClientId,
+        /// The session it has no attachment in.
+        session: SessionId,
+    },
     /// No setting in `steg_sdk::settings()` has this name (R80; TASK-1.48).
     UnknownSetting(String),
     /// A setting's value did not match its own declared kind
@@ -321,6 +329,12 @@ impl fmt::Display for Error {
                     "client {client} is not attached to any pane in tab {tab}"
                 )
             }
+            Error::ClientNotViewingSession { client, session } => {
+                write!(
+                    f,
+                    "client {client} is not attached to any pane in session {session}"
+                )
+            }
             Error::UnknownSetting(name) => write!(f, "no setting named {name:?}"),
             Error::InvalidSettingValue { name, value } => {
                 write!(f, "{value:?} is not a valid value for {name:?}")
@@ -355,6 +369,7 @@ impl std::error::Error for Error {
             | Error::ClientNotFound(_)
             | Error::ClientNotViewingPane { .. }
             | Error::ClientNotViewingTab { .. }
+            | Error::ClientNotViewingSession { .. }
             | Error::UnknownSetting(_)
             | Error::InvalidSettingValue { .. } => None,
         }

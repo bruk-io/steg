@@ -325,6 +325,7 @@ pub(crate) const DEFAULTABLE_METHODS: &[(&str, bool)] = &[
     ("session.set", false),
     ("session.unset", false),
     ("session.focus", false),
+    ("session.declare-keyboard", false),
     ("tab.list", true),
     ("tab.show", true),
     ("tab.new", false),

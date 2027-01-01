@@ -537,6 +537,7 @@ fn doc_2_section_8_targets() -> Vec<(
         ("session.set", Some((false, ValueKind::Target))),
         ("session.unset", Some((false, ValueKind::Target))),
         ("session.focus", Some((false, ValueKind::Target))),
+        ("session.declare-keyboard", Some((false, ValueKind::Target))),
         ("tab.list", Some((false, ValueKind::Target))),
         ("tab.show", Some((false, ValueKind::Target))),
         ("tab.new", Some((false, ValueKind::Target))),

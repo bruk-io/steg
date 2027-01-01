@@ -161,6 +161,8 @@ const INTERCEPTED_BEFORE_DISPATCH: &[(&str, &str)] = &[
     // needed a connection's own `Arc<Outbound>`; this needs neither, only
     // the `ClientId` itself).
     ("tab", "declare-size"),
+    // The same reason: `Tree::declare_keyboard` needs a `ClientId`.
+    ("session", "declare-keyboard"),
     // `a-window-to-work-in` task 28: the exact same reason, one pane at a
     // time, via `Tree::declare_pane_size` instead.
     ("pane", "declare-size"),
@@ -334,6 +336,11 @@ pub(crate) fn dispatch_raw(
              but never reached through dispatch in the real system: answering it needs a \
              connection's own Arc<Outbound> and attachment bookkeeping, which only exist in \
              connection.rs, created after the handshake",
+        )),
+        ("session", "declare-keyboard") => Err(not_implemented_yet(
+            "connection.rs's own interception - a described method, fully built, but never \
+             reached through dispatch in the real system: answering it needs a ClientId, which \
+             this function's own signature has no way to carry at all",
         )),
         ("tab", "declare-size") => Err(not_implemented_yet(
             "connection.rs's own interception (TASK-1.114) - a described method, fully built, \

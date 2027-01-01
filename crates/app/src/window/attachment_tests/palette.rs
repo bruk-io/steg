@@ -34,6 +34,7 @@ mod fill_tab;
 mod fills;
 mod find;
 mod font;
+mod keyboard;
 mod move_border;
 mod option_key;
 mod scroll_keys;
@@ -607,6 +608,7 @@ impl<'a> Shown<'a> {
                 startup_shutdown: Arc::new(Mutex::new(Slot::Pending)),
                 _startup_task: Task::ready(()),
                 _appearance_subscription: Subscription::new(|| {}),
+                _activation_subscription: Subscription::new(|| {}),
                 ime: ImeState::default(),
                 renaming: crate::rename::Renaming::default(),
                 left_rename: crate::rename::Left::default(),

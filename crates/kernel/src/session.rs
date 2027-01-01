@@ -27,6 +27,8 @@ pub struct Session {
     colour: Colour,
     tabs: Vec<Tab>,
     current_tab: TabId,
+    /// Whether any window has ever said whether it holds the keyboard here.
+    keyboard_declared: bool,
 }
 
 impl Session {
@@ -48,6 +50,7 @@ impl Session {
             colour,
             tabs: vec![Tab::new(first_tab, first_pane, first_pane_kind)],
             current_tab: first_tab,
+            keyboard_declared: false,
         }
     }
 
@@ -67,6 +70,7 @@ impl Session {
             colour,
             tabs,
             current_tab,
+            keyboard_declared: false,
         }
     }
 
@@ -108,6 +112,17 @@ impl Session {
     /// Changes this session's colour (AC #3: "its colour can be changed").
     pub fn set_colour(&mut self, colour: Colour) {
         self.colour = colour;
+    }
+
+    /// Whether any window has said whether it holds the keyboard here.
+    #[must_use]
+    pub(crate) const fn keyboard_declared(&self) -> bool {
+        self.keyboard_declared
+    }
+
+    /// Notes that a window has.
+    pub(crate) fn note_keyboard_declared(&mut self) {
+        self.keyboard_declared = true;
     }
 
     /// This session's tabs, in order.

@@ -319,6 +319,10 @@ enum WriterCommand {
     /// the pane's - needed only as the key `write_loop`'s own per-stream `disarm` check
     /// reads (`Writer::disarm`'s own doc), not for the RPC call itself. `tab_target` is this
     /// command's own target, no longer one fixed value `Writer::new` was given.
+    DeclareKeyboard {
+        session_target: String,
+        keyboard: bool,
+    },
     DeclareSize {
         stream: u32,
         tab_target: String,
@@ -519,6 +523,16 @@ impl Writer {
             tab_target,
             columns,
             rows,
+        });
+    }
+
+    /// Says for `session_target` whether this window has the keyboard
+    /// (`session.declare-keyboard`), in order with everything else the UI sends. A server that
+    /// does not know the method refuses it, which is left unread as a size's reply is.
+    pub(crate) fn declare_keyboard(&mut self, session_target: String, keyboard: bool) {
+        self.try_send(WriterCommand::DeclareKeyboard {
+            session_target,
+            keyboard,
         });
     }
 
@@ -792,6 +806,7 @@ fn write_loop(
             | WriterCommand::DeclarePaneSize { stream, .. } => Some(*stream),
             // A pane whose program has ended can still be scrolled back through its history.
             WriterCommand::Page { .. }
+            | WriterCommand::DeclareKeyboard { .. }
             | WriterCommand::Call { .. }
             | WriterCommand::Attach { .. }
             | WriterCommand::Detach { .. }
@@ -812,6 +827,18 @@ fn write_loop(
         }
         let frame = match command {
             WriterCommand::Input { stream, bytes } => connection.send_data(stream, &bytes).ok(),
+            WriterCommand::DeclareKeyboard {
+                session_target,
+                keyboard,
+            } => {
+                let mut params = Map::new();
+                params.insert("target".to_owned(), Value::String(session_target));
+                params.insert("keyboard".to_owned(), Value::Bool(keyboard));
+                connection
+                    .call("session.declare-keyboard", params)
+                    .ok()
+                    .map(|(_id, frame)| frame)
+            }
             WriterCommand::DeclareSize {
                 tab_target,
                 columns,

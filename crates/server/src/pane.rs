@@ -1460,6 +1460,10 @@ fn start_spawned(
 /// what a key's echo waits (doc-9 R19).
 const OUTPUT_PAUSE: Duration = Duration::from_millis(1);
 
+/// The longest a program's synchronised output holds its pane's screen back before what it has
+/// written is shown anyway; what Ghostty uses.
+const HOLD_LIMIT: Duration = Duration::from_secs(1);
+
 /// The pane's own thread: creates the `Terminal` once, then serves
 /// commands until [`PaneCommand::Shutdown`].
 ///
@@ -1540,13 +1544,27 @@ fn worker_loop(
     // if nothing already set it).
     let mut ended: Option<EndReason> = None;
 
+    // The frame a program is holding back, and when it has held it long enough.
+    let mut hold: Option<Hold> = None;
+
     loop {
         // Checked before every command, not only on a timeout: a program that never stops
         // printing leaves no gap for one.
         if front.look_at().is_some_and(|at| at <= Instant::now()) {
             look_in_front(&mut front, gate, pane, &events);
         }
-        let deadline = [next_tick, front.look_at()].into_iter().flatten().min();
+        let now = Instant::now();
+        hold = time_hold(hold, terminal.held_frame(), now);
+        if hold.is_some_and(|held| held.until <= now) {
+            terminal.end_hold();
+            hold = None;
+            maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
+        }
+        let hold_ends = hold.map(|held| held.until);
+        let deadline = [next_tick, front.look_at(), hold_ends]
+            .into_iter()
+            .flatten()
+            .min();
         let command = match deadline {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1693,6 +1711,8 @@ fn worker_loop(
                 ended = Some(reason);
                 next_tick = None;
                 unsent_since = None;
+                // A program that ended mid-frame will never finish it.
+                terminal.end_hold();
                 flush_ended(&mut terminal, &mut tracked_seq, &mut attachments, reason);
                 if let Some(reply) = awaiting_exit.take() {
                     let _ = reply.send(());
@@ -1846,6 +1866,26 @@ fn worker_loop(
             }
         }
     }
+}
+
+/// A frame a program is holding back (`trust-full-screen-programs` R9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    /// [`Terminal::held_frame`]'s number for it.
+    frame: u64,
+    /// When it has been held long enough.
+    until: Instant,
+}
+
+/// What to time now that `held` is the frame held back: a new one is given [`HOLD_LIMIT`]
+/// from `now`, and one already being timed keeps its time.
+fn time_hold(timed: Option<Hold>, held: Option<u64>, now: Instant) -> Option<Hold> {
+    held.map(|frame| {
+        timed.filter(|timed| timed.frame == frame).unwrap_or(Hold {
+            frame,
+            until: now + HOLD_LIMIT,
+        })
+    })
 }
 
 /// Arms `next_tick`, `attach_tick` from now, if it is not already armed

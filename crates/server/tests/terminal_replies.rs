@@ -124,3 +124,9 @@ fn a_program_that_asks_without_end_and_never_reads_does_not_stop_its_pane() {
         .recv_timeout(BOUND)
         .expect("the pane stopped at its program's unread replies");
 }
+
+#[test]
+fn a_program_that_asks_about_marked_frames_is_told_and_about_other_modes_is_not() {
+    assert_eq!(reply_to("\\033[?2026$p"), "033[?2026;2$y");
+    assert_eq!(reply_to("\\033[?2004$p"), "");
+}

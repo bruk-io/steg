@@ -51,6 +51,9 @@
 //! would at any other time - the epoch rule, not the excursion, decides
 //! this, and each method's own doc says so precisely.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use ghostty_vt::render::{
     CellIterator, CursorVisualStyle, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
@@ -108,7 +111,14 @@ pub struct Terminal {
     /// [`Terminal::changes_since`] are the only two callers that may read
     /// it, and must not be mixed by two different external callers acting
     /// as if each had its own independent view).
-    render: RenderState,
+    ///
+    /// Shared with the engine's render hold callback, which updates it as a hold begins.
+    /// While a hold lasts nothing else does, so it holds the frame the program left up.
+    render: Rc<RefCell<RenderState>>,
+    /// What the callback keeps beside `render` (`trust-full-screen-programs` R7).
+    hold: Rc<RefCell<Hold>>,
+    /// The number of the hold [`Terminal::changes_since`] last reported the frame of.
+    reported_hold: u64,
     cwd: Option<String>,
     title: String,
     /// Which of `title` and `cwd` have been reported since [`Terminal::take_reported`].
@@ -232,9 +242,65 @@ pub struct Terminal {
     replies: Vec<u8>,
 }
 
+/// The frames a program holds back with synchronised output (mode 2026), as the engine's
+/// render hold callback leaves them.
+#[derive(Debug)]
+struct Hold {
+    /// How many holds have begun. The number of the one that is on, if one is.
+    began: u64,
+    /// The cursor's blink fact as read before the piece being written.
+    blink: BlinkRequest,
+    /// What was up when the last hold began, kept until it ends. `None` if it could not
+    /// be read, which leaves the terminal shown as it stands.
+    frame: Option<HeldFrame>,
+}
+
+/// What a [`Screen`] needs besides the render state's own rows, as it was when a hold began.
+#[derive(Debug)]
+struct HeldFrame {
+    palettes: Palettes,
+    blink: BlinkRequest,
+    mouse: Option<MouseMode>,
+    bracketed_paste: bool,
+    application_cursor_keys: bool,
+    alternate_screen: bool,
+    /// The viewport's top row, followed as rows are pruned above it. `None` on the
+    /// alternate screen, whose rows have no identity.
+    top: Option<TrackedGridRef>,
+}
+
+impl HeldFrame {
+    /// Captures what is up now: `render` is updated from the engine and left uncleaned, so
+    /// that the rows already dirty are still dirty after the hold.
+    fn capture(
+        engine: &Engine,
+        render: &mut RenderState,
+        blink: BlinkRequest,
+    ) -> Result<Self, Error> {
+        render.update(engine).map_err(Error::Engine)?;
+        let alternate_screen = alternate_screen_of(engine)?;
+        let top = if alternate_screen {
+            None
+        } else {
+            let first = Point::Viewport(PointCoordinate { x: 0, y: 0 });
+            Some(engine.track_grid_ref(first).map_err(Error::Engine)?)
+        };
+        Ok(Self {
+            palettes: Palettes::of(engine)?,
+            blink,
+            mouse: mouse_mode_of(engine)?,
+            bracketed_paste: bracketed_paste_of(engine)?,
+            application_cursor_keys: application_cursor_keys_of(engine)?,
+            alternate_screen,
+            top,
+        })
+    }
+}
+
 /// Whether a reply the engine made is one to pass on to the program. A reply is a promise, so
 /// this lists the ones steg keeps: whether the terminal is well and where its cursor is (DSR),
-/// what it is (DA1, DA2 and DA3), and its size in cells, asked for or in reports (mode 2048).
+/// what it is (DA1, DA2 and DA3), its size in cells, asked for or in reports (mode 2048), and
+/// whether it has synchronised output (mode 2026).
 ///
 /// The engine also answers for what steg does not do or has not decided, and those stay unsaid:
 /// the kitty keyboard protocol, whose keys the app does not send; colours, which are the
@@ -253,6 +319,7 @@ fn is_reply_to_pass_on(reply: &[u8]) -> bool {
         Some(b't') => [&b"8;"[..], b"9;", b"48;"]
             .iter()
             .any(|kind| sequence.starts_with(kind)),
+        Some(b'y') => sequence.starts_with(b"?2026;") && sequence.ends_with(b"$y"),
         _ => false,
     }
 }
@@ -363,11 +430,31 @@ impl Terminal {
             .map_err(Error::Engine)?;
         // The engine answers no question about its size until it has been given one this way.
         engine.resize(cols, rows, 0, 0).map_err(Error::Engine)?;
-        let render = RenderState::new().map_err(Error::Engine)?;
+        let render = Rc::new(RefCell::new(RenderState::new().map_err(Error::Engine)?));
+        let blink_request = CursorBlinkRequest::new();
+        let hold = Rc::new(RefCell::new(Hold {
+            began: 0,
+            blink: blink_request.current(),
+            frame: None,
+        }));
+        let (held_render, held) = (Rc::clone(&render), Rc::clone(&hold));
+        // Runs inside `vt_write`: it reads the engine and tracks a row, and neither writes
+        // to it nor drains it.
+        engine.set_render_hold(Some(Box::new(move |engine, begins| {
+            let mut hold = held.borrow_mut();
+            hold.frame = None;
+            if begins {
+                hold.began += 1;
+                let blink = hold.blink;
+                hold.frame = HeldFrame::capture(engine, &mut held_render.borrow_mut(), blink).ok();
+            }
+        })));
         Ok(Self {
             engine,
-            blink_request: CursorBlinkRequest::new(),
+            blink_request,
             render,
+            hold,
+            reported_hold: 0,
             cwd: None,
             title: String::new(),
             reported: Reported::default(),
@@ -574,6 +661,7 @@ impl Terminal {
     /// owed_anchor_if_the_alternate_screen_is_left`], whose own calls
     /// cover it instead.
     fn write_piece(&mut self, bytes: &[u8]) {
+        self.hold.borrow_mut().blink = self.blink_request.current();
         if !self.alternate_screen().unwrap_or(false) {
             self.reanchor();
             self.engine.vt_write(bytes);
@@ -913,16 +1001,20 @@ impl Terminal {
     ///
     /// Returns [`Error::Engine`] if the engine could not report its state.
     pub fn screen(&mut self) -> Result<Screen, Error> {
-        let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
+        if self.holding() {
+            let hold = Rc::clone(&self.hold);
+            let hold = hold.borrow();
+            if let Some(frame) = &hold.frame {
+                return self.held_screen(frame);
+            }
+        }
+        let mut render = self.render.borrow_mut();
+        let snapshot = render.update(&self.engine).map_err(Error::Engine)?;
         let palettes = Palettes::of(&self.engine)?;
         let rows = all_rows(&snapshot, &palettes)?;
         let cursor = read_cursor(&snapshot, self.blink_request.current())?;
         let size = self.current_size()?;
-        // `snapshot`'s own last use was `read_cursor` above, so its borrow
-        // of `self.render` has already ended here (NLL) - these four
-        // reads only ever touch `self.engine`, but are written as the
-        // ordinary `&self` accessors since nothing below still needs
-        // `self.render` borrowed.
+        drop(render);
         let mouse = self.mouse_mode()?;
         let bracketed_paste = self.bracketed_paste()?;
         let application_cursor_keys = self.application_cursor_keys()?;
@@ -939,6 +1031,91 @@ impl Terminal {
             alternate_screen,
             top_row,
             oldest_row,
+        })
+    }
+
+    /// Whether the program holds synchronised output on.
+    fn holding(&self) -> bool {
+        self.engine.mode(EngineMode::SYNC_OUTPUT).unwrap_or(false)
+    }
+
+    /// The number of the frame being held back, while the program holds synchronised output
+    /// (mode 2026) on: one higher for each hold, so that a caller timing one out can tell it
+    /// from the next.
+    #[must_use]
+    pub fn held_frame(&self) -> Option<u64> {
+        self.holding().then(|| self.hold.borrow().began)
+    }
+
+    /// Ends the hold, if one is on, by turning synchronised output off: what the program has
+    /// written is shown from now on. The kernel has no clock (R110), so the caller decides
+    /// when a program has held a frame too long.
+    pub fn end_hold(&mut self) {
+        // The engine refuses only a mode it does not have.
+        let _ = self.engine.set_mode(EngineMode::SYNC_OUTPUT, false);
+        self.hold.borrow_mut().frame = None;
+    }
+
+    /// The screen as it was when the hold began.
+    fn held_screen(&self, frame: &HeldFrame) -> Result<Screen, Error> {
+        let mut render = self.render.borrow_mut();
+        let snapshot = render.held();
+        Ok(Screen {
+            rows: all_rows(&snapshot, &frame.palettes)?,
+            cursor: read_cursor(&snapshot, frame.blink)?,
+            size: Size::new(
+                snapshot.cols().map_err(Error::Engine)?,
+                snapshot.rows().map_err(Error::Engine)?,
+            ),
+            mouse: frame.mouse,
+            bracketed_paste: frame.bracketed_paste,
+            application_cursor_keys: frame.application_cursor_keys,
+            alternate_screen: frame.alternate_screen,
+            top_row: self.held_top_row(frame)?,
+            oldest_row: self.oldest_row(),
+        })
+    }
+
+    /// The identity now of the held frame's top row: the oldest row kept, if it has been
+    /// pruned since, or if the frame is of the alternate screen.
+    fn held_top_row(&self, frame: &HeldFrame) -> Result<RowId, Error> {
+        let at = match &frame.top {
+            Some(top) => top.point(PointSpace::Screen).map_err(Error::Engine)?,
+            None => None,
+        };
+        Ok(at.map_or_else(
+            || self.oldest_row(),
+            |at| RowId {
+                epoch: self.epoch,
+                offset: self.rows_scrolled_off + u64::from(at.y),
+            },
+        ))
+    }
+
+    /// [`Terminal::changes_since`] while a frame is held: the whole of it for a caller who
+    /// does not have it, and nothing for one who does.
+    fn held_changes(
+        &mut self,
+        frame: &HeldFrame,
+        began: u64,
+        is_current: bool,
+    ) -> Result<ScreenUpdate, Error> {
+        if is_current && self.reported_hold == began {
+            return Ok(ScreenUpdate::Unchanged);
+        }
+        let screen = self.held_screen(frame)?;
+        self.seq += 1;
+        self.reported_hold = began;
+        self.last_reported = Some(ReportedFacts {
+            cursor: screen.cursor,
+            mouse: screen.mouse,
+            bracketed_paste: screen.bracketed_paste,
+            application_cursor_keys: screen.application_cursor_keys,
+            alternate_screen: screen.alternate_screen,
+        });
+        Ok(ScreenUpdate::Full {
+            screen,
+            seq: self.seq,
         })
     }
 
@@ -990,6 +1167,11 @@ impl Terminal {
     /// is itself the single point of truth for "what has this terminal
     /// not yet reported" - cursor included.
     ///
+    /// While the program holds synchronised output on, this and [`Terminal::screen`] give
+    /// the screen as it was when the hold began: a [`ScreenUpdate::Full`] of it for each new
+    /// hold, and for a caller who is not current, and [`ScreenUpdate::Unchanged`] otherwise.
+    /// What was dirty stays dirty, so the first report after the hold covers all of it.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Engine`] if the engine could not report its state.
@@ -999,7 +1181,17 @@ impl Terminal {
         // never "current" - same as a caller with no point at all.
         let is_current = self.seq != 0 && seen == Some(self.seq);
 
-        let snapshot = self.render.update(&self.engine).map_err(Error::Engine)?;
+        if self.holding() {
+            let hold = Rc::clone(&self.hold);
+            let hold = hold.borrow();
+            if let Some(frame) = &hold.frame {
+                return self.held_changes(frame, hold.began, is_current);
+            }
+        }
+
+        let render = Rc::clone(&self.render);
+        let mut render = render.borrow_mut();
+        let snapshot = render.update(&self.engine).map_err(Error::Engine)?;
         let dirty = snapshot.dirty().map_err(Error::Engine)?;
         let palettes = Palettes::of(&self.engine)?;
         let cursor = read_cursor(&snapshot, self.blink_request.current())?;
@@ -1404,6 +1596,9 @@ impl Terminal {
     ///
     /// Returns [`Error::Engine`] if the engine could not report its size or read a cell.
     pub fn joined_screen_text(&self) -> Result<String, Error> {
+        if self.holding() && self.hold.borrow().frame.is_some() {
+            return joined_rows(&self.render.borrow_mut().held());
+        }
         let cols = self.cols()?;
         let mut joined = Joined::default();
         for y in 0..self.rows()? {
@@ -1574,6 +1769,9 @@ impl Terminal {
     /// column count or row total could not be read back afterwards.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
         self.prune_anchor = None;
+        // A resize ends a hold, and the row a held frame tracks must not be live across it,
+        // for the reason the anchor above is not.
+        self.hold.borrow_mut().frame = None;
         let cols_before = self.engine.cols().map_err(Error::Engine)?;
         let result = self.engine.resize(cols, rows, 0, 0).map_err(Error::Engine);
         self.drain_events();
@@ -1997,6 +2195,49 @@ fn all_rows(snapshot: &Snapshot<'_>, palettes: &Palettes) -> Result<Vec<Row>, Er
     Ok(rows)
 }
 
+/// A held frame's rows, joined as [`Terminal::joined_screen_text`] joins the live ones, by
+/// the rule [`wrap::line_columns`] reads: a row runs on when it is marked wrapped and the row
+/// under it is marked as its continuation.
+fn joined_rows(snapshot: &Snapshot<'_>) -> Result<String, Error> {
+    let mut row_iterator = RowIterator::new().map_err(Error::Engine)?;
+    let mut row_iteration = row_iterator.update(snapshot).map_err(Error::Engine)?;
+    let mut cell_iterator = CellIterator::new().map_err(Error::Engine)?;
+
+    // Each row's text, and its two marks.
+    let mut rows = Vec::new();
+    while let Some(row) = row_iteration.next() {
+        let raw = row.raw_row().map_err(Error::Engine)?;
+        let wrapped = raw.is_wrapped().map_err(Error::Engine)?;
+        let continuation = raw.is_wrap_continuation().map_err(Error::Engine)?;
+        let mut cells = cell_iterator.update(row).map_err(Error::Engine)?;
+        let mut line = String::new();
+        while let Some(cell) = cells.next() {
+            let wide = cell
+                .raw_cell()
+                .and_then(ghostty_vt::screen::Cell::wide)
+                .map_err(Error::Engine)?;
+            if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                continue;
+            }
+            let mut text = String::new();
+            cell.graphemes_utf8(&mut text).map_err(Error::Engine)?;
+            line.push_str(if text.is_empty() { " " } else { &text });
+        }
+        rows.push((line, wrapped, continuation));
+    }
+
+    let mut joined = Joined::default();
+    let mut following = rows.iter().skip(1);
+    for (line, wrapped, _) in &rows {
+        joined.line.push_str(line);
+        let runs_on = following.next().is_some_and(|next| *wrapped && next.2);
+        if !runs_on {
+            joined.end_line();
+        }
+    }
+    Ok(joined.finish())
+}
+
 /// Walks only the rows the given snapshot's render state has marked
 /// dirty, each paired with its position from the top of the screen
 /// (`RowIteration::next_dirty`'s own `u16`). Used by
@@ -2091,6 +2332,7 @@ fn finish_row(mut runs: Row, blanks: Vec<CellStyle>) -> Row {
 
 /// The engine's 256 colours as they are now, and as they were before any
 /// program changed one with OSC 4.
+#[derive(Debug)]
 struct Palettes {
     current: [EngineRgb; 256],
     default: [EngineRgb; 256],
@@ -8344,5 +8586,174 @@ mod tests {
             let at = terminal.screen().unwrap().cursor;
             assert_eq!((at.x, at.y), cursor, "{cols} columns");
         }
+    }
+
+    fn shown(screen: &steg_sdk::Screen) -> Vec<String> {
+        screen
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|run| run.text.as_str()).collect())
+            .collect()
+    }
+
+    fn whole(update: ScreenUpdate) -> (steg_sdk::Screen, u64) {
+        match update {
+            ScreenUpdate::Full { screen, seq } => (screen, seq),
+            other @ (ScreenUpdate::Unchanged
+            | ScreenUpdate::Delta { .. }
+            | ScreenUpdate::Ended { .. }) => panic!("expected a whole screen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_marked_frame_is_not_shown_until_it_ends() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"before");
+        let (_, seen) = whole(term.changes_since(None).unwrap());
+        term.write(b"\x1b[?2026h\x1b[Hafter!\x1b[?2004h");
+
+        let held = term.screen().unwrap();
+        assert_eq!(shown(&held)[0], "before");
+        assert_eq!(held.cursor.x, 6);
+        assert!(!held.bracketed_paste);
+        let (frame, seq) = whole(term.changes_since(Some(seen)).unwrap());
+        assert_eq!(frame, held);
+        term.write(b"\r\nmore");
+        assert_eq!(
+            term.changes_since(Some(seq)).unwrap(),
+            ScreenUpdate::Unchanged
+        );
+        let (for_a_new_caller, seq) = whole(term.changes_since(None).unwrap());
+        assert_eq!(for_a_new_caller, held);
+
+        term.write(b"\x1b[?2026l");
+        let ScreenUpdate::Delta {
+            rows,
+            bracketed_paste,
+            ..
+        } = term.changes_since(Some(seq)).unwrap()
+        else {
+            panic!("expected the rows that changed");
+        };
+        let changed: Vec<u16> = rows.iter().map(|(y, _)| *y).collect();
+        assert!(changed.contains(&0) && changed.contains(&1), "{changed:?}");
+        assert!(bracketed_paste);
+    }
+
+    #[test]
+    fn a_frame_ended_and_begun_in_one_write_is_shown() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"\x1b[?2026h");
+        let (_, mut seen) = whole(term.changes_since(None).unwrap());
+        let mut numbers = vec![term.held_frame().unwrap()];
+        for n in 0..5 {
+            term.write(format!("\x1b[Hframe {n}\x1b[?2026l\x1b[?2026h\x1b[Hhidden!").as_bytes());
+            let (screen, seq) = whole(term.changes_since(Some(seen)).unwrap());
+            assert_eq!(shown(&screen)[0], format!("frame {n}"));
+            seen = seq;
+            numbers.push(term.held_frame().unwrap());
+        }
+        assert!(
+            numbers.windows(2).all(|pair| pair[1] > pair[0]),
+            "{numbers:?}"
+        );
+    }
+
+    #[test]
+    fn marking_again_during_a_frame_is_the_same_frame() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"one\x1b[?2026h\x1b[Htwo");
+        let number = term.held_frame();
+        term.write(b"\x1b[?2026h");
+        assert_eq!(term.held_frame(), number);
+        assert_eq!(shown(&term.screen().unwrap())[0], "one");
+
+        term.end_hold();
+        assert_eq!(term.held_frame(), None);
+        assert_eq!(shown(&term.screen().unwrap())[0], "two");
+    }
+
+    #[test]
+    fn a_resize_and_a_reset_end_a_frame() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"one\x1b[?2026h\x1b[Htwo");
+        term.resize(30, 4).unwrap();
+        assert_eq!(term.held_frame(), None);
+        assert_eq!(shown(&term.screen().unwrap())[0], "two");
+
+        term.write(b"\x1b[?2026h\x1b[Hsix");
+        term.write(b"\x1bcafter");
+        assert_eq!(term.held_frame(), None);
+        assert_eq!(shown(&term.screen().unwrap())[0], "after");
+    }
+
+    #[test]
+    fn a_held_frame_of_the_alternate_screen_has_no_row_identity() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"a\r\nb\r\nc\r\nd\r\ne\r\n\x1b[?1049h\x1b[Hfull\x1b[?2026h\x1b[?1049l");
+        let held = term.screen().unwrap();
+        assert!(held.alternate_screen);
+        assert_eq!(held.top_row, held.oldest_row);
+        assert_eq!(shown(&held)[0], "full");
+    }
+
+    #[test]
+    fn a_held_frame_joins_its_wrapped_lines() {
+        let mut term = Terminal::new(10, 4, 100).unwrap();
+        term.write(b"abcdefghijklm\r\nnext");
+        let live = term.joined_screen_text().unwrap();
+        term.write(b"\x1b[?2026h\x1b[2J\x1b[Hgone");
+        assert_eq!(term.joined_screen_text().unwrap(), live);
+        assert!(live.starts_with("abcdefghijklm\nnext"), "{live:?}");
+    }
+
+    #[test]
+    fn frames_that_begin_and_end_as_rows_are_pruned_keep_their_rows() {
+        let mut term = Terminal::new(40, 10, 300).unwrap();
+        let mut written = 0_u64;
+        let mut pruned = 0;
+        for round in 0..200 {
+            let mut bytes = String::new();
+            for _ in 0..20 {
+                bytes.push_str("\x1b[?2026l");
+                bytes.push_str(&line_feed_bytes(written));
+                written += 1;
+                bytes.push_str("\x1b[?2026h");
+            }
+            // Enough after the last frame began to prune its top row, in some rounds.
+            for _ in 0..(round % 7) * 150 {
+                bytes.push_str(&line_feed_bytes(written));
+                written += 1;
+            }
+            term.write(bytes.as_bytes());
+
+            let held = term.screen().unwrap();
+            assert!(held.top_row.epoch == held.oldest_row.epoch);
+            if held.top_row == held.oldest_row {
+                pruned += 1;
+                continue;
+            }
+            let page = term.page(held.top_row, 1).unwrap();
+            let there: String = page.rows[0].1.iter().map(|run| run.text.as_str()).collect();
+            assert_eq!(there, shown(&held)[0], "round {round}");
+        }
+        assert!(pruned > 0, "no frame outlived its top row");
+
+        term.end_hold();
+        let kept = term.text().unwrap();
+        let kept: Vec<&str> = kept.lines().filter(|line| !line.is_empty()).collect();
+        let first = written - kept.len() as u64;
+        for (line, number) in kept.iter().zip(first..) {
+            assert_eq!(*line, line_rendered_text(number));
+        }
+    }
+
+    #[test]
+    fn only_the_mode_for_marked_frames_is_answered_about() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"\x1b[?2026$p\x1b[?2004$p\x1b[?1004$p\x1b[4$p");
+        assert_eq!(term.take_replies(), b"\x1b[?2026;2$y");
+        term.write(b"\x1b[?2026h\x1b[?2026$p");
+        assert_eq!(term.take_replies(), b"\x1b[?2026;1$y");
     }
 }

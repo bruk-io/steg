@@ -11,7 +11,7 @@
 //! to carry prominent notices stating that You changed the files" - this
 //! is that notice). The change adds [`RowRef`], a reference to a row that
 //! can step along its columns (steg, `a-window-to-work-in` R44).
-//! `terminal.rs` is the only other changed file in this crate. See
+//! `render.rs` and `terminal.rs` are the other changed files. See
 //! `../../README.md` (this directory's own, not the crate's) for the exact
 //! diffs, how to re-verify them against a pristine copy, and what dropping
 //! them takes.

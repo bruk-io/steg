@@ -61,7 +61,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::AppWindow;
 use crate::clock::{Clock, SystemClock};
 use crate::ended::Seen;
-use crate::metrics::{CellMetrics, terminal_font_features};
+use crate::metrics::CellMetrics;
 use crate::model::{Model, columns_per_grapheme, run_columns};
 use crate::scrollback::Scrollback;
 use crate::selection::Selection;
@@ -501,7 +501,7 @@ fn paint_grid(
             if column >= visible_columns {
                 break;
             }
-            let text_run = to_text_run(run, theme, &metrics.family);
+            let text_run = to_text_run(run, theme, metrics);
             if text_run.len != 0 {
                 let is_in_current = spans.iter().any(|span| {
                     span.is_current
@@ -698,7 +698,7 @@ fn paint_end_words(
     for (row, text) in (place.row..).zip(lines.take(usize::from(place.lines))) {
         let run = TextRun {
             len: text.len(),
-            font: crate::metrics::terminal_font(&metrics.family),
+            font: crate::metrics::terminal_font(metrics),
             color: words.colour,
             background_color: None,
             underline: None,
@@ -1291,7 +1291,7 @@ fn ansi_colour(number: u8, ansi: &AnsiColours) -> Option<Hsla> {
     })
 }
 
-fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
+fn to_text_run(run: &Run, theme: &TerminalTheme, metrics: &CellMetrics) -> TextRun {
     let style = &run.style;
     let mut fg = drawn_colour(style.fg, style.fg_ansi, theme).unwrap_or(theme.fg);
     let mut bg = drawn_colour(style.bg, style.bg_ansi, theme);
@@ -1332,7 +1332,7 @@ fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
     });
     TextRun {
         len: run.text.len(),
-        font: terminal_font(style, family),
+        font: terminal_font(style, metrics),
         color: fg,
         background_color: bg,
         underline,
@@ -1340,21 +1340,10 @@ fn to_text_run(run: &Run, theme: &TerminalTheme, family: &str) -> TextRun {
     }
 }
 
-/// The font this run paints with - `family` is `CellMetrics`'s own resolved family
-/// (metrics.rs's module doc), never re-derived from `foundations::FONT_TERMINAL`
-/// independently: two call sites resolving separately is the bug this task fixes.
-/// `fallbacks` still carries every other name in `FONT_TERMINAL`, for a glyph `family`
-/// itself lacks - orthogonal to which family was resolved, and still wanted.
-fn terminal_font(style: &CellStyle, family: &str) -> gpui::Font {
-    let fallbacks = steg_ui::foundations::FONT_TERMINAL
-        .iter()
-        .filter(|candidate| **candidate != family)
-        .map(|candidate| (*candidate).to_owned())
-        .collect();
+/// The font this run paints with: the one `metrics` was measured from, in the run's weight
+/// and style.
+fn terminal_font(style: &CellStyle, metrics: &CellMetrics) -> gpui::Font {
     gpui::Font {
-        family: family.to_owned().into(),
-        features: terminal_font_features(),
-        fallbacks: Some(gpui::FontFallbacks::from_fonts(fallbacks)),
         weight: if style.bold {
             FontWeight::BOLD
         } else {
@@ -1365,6 +1354,7 @@ fn terminal_font(style: &CellStyle, family: &str) -> gpui::Font {
         } else {
             FontStyle::Normal
         },
+        ..crate::metrics::terminal_font(metrics)
     }
 }
 
@@ -1783,7 +1773,7 @@ fn paint_cursor_glyph_reveal(
 
     let text_run = TextRun {
         len: grapheme.len(),
-        font: terminal_font(style, &metrics.family),
+        font: terminal_font(style, metrics),
         color: theme.bg,
         background_color: None,
         underline: None,
@@ -1872,6 +1862,17 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn menlo() -> CellMetrics {
+        CellMetrics {
+            cell_width: px(8.0),
+            line_height: px(16.0),
+            family: "Menlo".into(),
+            font_size: px(13.0),
+            ligatures: false,
+            fallbacks: [].into(),
+        }
+    }
+
     use steg_sdk::FindPosition;
 
     use crate::selection::{CellPoint, Granularity, ScreenRows};
@@ -1936,7 +1937,7 @@ mod tests {
                 text: "secret".to_owned(),
                 style,
             };
-            in_colour(&to_text_run(&run, &theme, "Menlo"), ground).color
+            in_colour(&to_text_run(&run, &theme, &menlo()), ground).color
         };
         assert_eq!(recoloured(style()), ground);
         let invisible = CellStyle {
@@ -2118,7 +2119,7 @@ mod tests {
     }
 
     fn drawn_in(run: &Run, theme: &TerminalTheme) -> TextRun {
-        to_text_run(run, theme, "Menlo")
+        to_text_run(run, theme, &menlo())
     }
 
     fn key_in(run: &Run, theme: &TerminalTheme) -> u64 {
@@ -3063,7 +3064,7 @@ mod tests {
         let theme = light();
         assert_ne!(
             cursor_glyph_key(0, 1, "e", theme.bg),
-            run_key(0, 1, &run, &to_text_run(&run, &theme, "Menlo"))
+            run_key(0, 1, &run, &to_text_run(&run, &theme, &menlo()))
         );
     }
 

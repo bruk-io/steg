@@ -4,6 +4,7 @@
 
 use gpui::{Pixels, px, size};
 use steg_sdk::{Connection, Incoming, SettingRecord, WireRole, description};
+use steg_ui::foundations;
 
 use super::*;
 use crate::font_setting::TerminalFont;
@@ -47,6 +48,56 @@ fn setting_changed_changes_what_an_open_window_draws_with(cx: &mut TestAppContex
     // `unset` sends the default.
     shown.setting_is("font-size", "13");
     assert_eq!(shown.drawn_with(), (px(13.0), px(20.0)));
+}
+
+/// R4 for the other three. The test platform has no installed family, so a chosen family is
+/// refused and a chosen fallback skipped. What is made of installed ones is covered over fake
+/// answers in `metrics.rs`.
+#[gpui::test]
+fn setting_changed_changes_the_family_ligatures_and_fallbacks(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    // The settings the window measured with, and what it draws with.
+    let drawn = |shown: &mut Shown<'_>| {
+        shown.with(|window, _, _| {
+            let attachment = attachment_of(&mut window.phase);
+            let whole = &attachment.metrics;
+            for state in attachment.panes.values() {
+                assert_eq!(state.metrics.family, whole.family);
+                assert_eq!(state.metrics.ligatures, whole.ligatures);
+                assert_eq!(state.metrics.fallbacks, whole.fallbacks);
+            }
+            let chosen = &attachment.measured_with;
+            (
+                chosen.family().map(str::to_owned),
+                chosen.fallbacks().to_vec(),
+                whole.family.to_string(),
+                whole.ligatures,
+                whole.fallbacks.to_vec(),
+            )
+        })
+    };
+    let (.., before, ligatures, _) = drawn(&mut shown);
+    assert!(!ligatures);
+
+    shown.setting_is("font", "Not Installed");
+    shown.setting_is("ligatures", "on");
+    shown.setting_is("font-fallbacks", "Nowhere");
+    let own = foundations::FONT_TERMINAL
+        .iter()
+        .map(|name| (*name).to_owned());
+    let own: Vec<String> = own.filter(|name| *name != before).collect();
+    let (family, fallbacks, kept, ligatures, order) = drawn(&mut shown);
+    assert_eq!(family.as_deref(), Some("Not Installed"));
+    assert_eq!(fallbacks, ["Nowhere"]);
+    assert_eq!((kept, ligatures), (before, true));
+    assert_eq!(order, own);
+
+    shown.setting_is("font", "auto");
+    shown.setting_is("ligatures", "off");
+    shown.setting_is("font-fallbacks", "");
+    let (family, fallbacks, _, ligatures, _) = drawn(&mut shown);
+    assert_eq!((family, ligatures), (None, false));
+    assert!(fallbacks.is_empty());
 }
 
 /// Opens a window at the largest text size on a tab of one pane, too small for it, and gives

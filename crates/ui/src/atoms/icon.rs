@@ -32,6 +32,9 @@ pub enum IconKind {
     /// Two right-angle corner strokes pointing away from each other - the caption's own
     /// third control.
     Expand,
+    /// The two corners of [`IconKind::Expand`] turned inwards: "Back to the split layout."
+    /// (`project/IconSet.dc.html`, "Restore").
+    Restore,
     /// An X, two crossing strokes - the caption's own fourth control, and the Tab's own
     /// close glyph (`lv-b` in the artifact's markup): one shape, reused wherever the
     /// artifact reuses it.
@@ -210,6 +213,20 @@ pub fn render(kind: IconKind, size: Pixels, colour: Hsla) -> impl IntoElement {
                 [(6.5, 12.5), (3.5, 12.5)],
                 [(3.5, 12.5), (3.5, 9.5)],
                 [(3.5, 12.5), (7.0, 9.0)],
+            ],
+        )
+        .into_any_element(),
+        IconKind::Restore => stroked(
+            size,
+            colour,
+            2.0,
+            vec![
+                [(13.0, 3.0), (9.5, 6.5)],
+                [(9.5, 3.5), (9.5, 6.5)],
+                [(9.5, 6.5), (12.5, 6.5)],
+                [(3.0, 13.0), (6.5, 9.5)],
+                [(6.5, 12.5), (6.5, 9.5)],
+                [(6.5, 9.5), (3.5, 9.5)],
             ],
         )
         .into_any_element(),

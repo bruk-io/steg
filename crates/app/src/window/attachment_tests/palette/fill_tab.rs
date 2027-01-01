@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::startup::{Attached, PaneAttachment};
+use crate::tooltip;
 use crate::window::{drawn_panes, tab_target};
 
 /// What the server says after filling `zoomed`, or restoring: the same borders.
@@ -301,4 +302,113 @@ fn attaching_to_a_filled_tab_draws_the_fill(cx: &mut TestAppContext) {
         assert!(panes[&pane(1)].last_bounds.get().is_none());
         assert!(panes[&pane(2)].last_bounds.get().is_some());
     });
+}
+
+/// What every `pane.set` sent since the last look says of `zoomed`, and of which pane.
+fn fills_sent(phase: &mut Phase, server: &mut FakeServer) -> Vec<(String, bool)> {
+    mark(phase);
+    let mut sent = Vec::new();
+    loop {
+        match server.next() {
+            Sent::Typed { .. } => return sent,
+            Sent::Call(method, params) if method == "pane.set" => {
+                let target = params.get("target").and_then(Value::as_str);
+                let zoomed = params.get("zoomed").and_then(Value::as_bool);
+                let target = target.expect("a pane").to_owned();
+                sent.push((target, zoomed.expect("whether")));
+            }
+            Sent::Call(..) => {}
+        }
+    }
+}
+
+fn click_the_button(shown: &mut Shown) {
+    let middle = shown.cx.debug_bounds("fill-pane").expect("drawn").center();
+    shown.click(f32::from(middle.x), f32::from(middle.y), 1);
+}
+
+fn fills_asked(shown: &mut Shown) -> Vec<(String, bool)> {
+    let server = &mut shown.server;
+    shown
+        .window
+        .update(shown.cx, |window, _| fills_sent(&mut window.phase, server))
+}
+
+/// Which of the button's two tooltips the frame drawn last has a place for.
+fn named(shown: &mut Shown) -> [bool; 2] {
+    shown.with(|window, _, _| {
+        let names = [
+            tooltip::Button::Fill(pane(1)),
+            tooltip::Button::Restore(pane(1)),
+        ];
+        names.map(|name| window.tooltip_places.of(name).is_some())
+    })
+}
+
+#[gpui::test]
+fn the_button_is_between_split_down_and_close_and_dropped_from_a_narrow_caption(
+    cx: &mut TestAppContext,
+) {
+    let lone = attached(Layout::Pane(pane(1)), 1);
+    let shown = Shown::of(lone, cx);
+    let names = ["split-down", "fill-pane", "close-pane"];
+    let [down, fill, close] = names.map(|name| shown.cx.debug_bounds(name).expect("it is drawn"));
+    assert_eq!(down.right(), fill.left());
+    assert_eq!(fill.right(), close.left());
+
+    shown.cx.simulate_resize(gpui::size(px(190.0), px(600.0)));
+    shown.cx.run_until_parked();
+    assert!(shown.cx.debug_bounds("close-pane").is_some());
+    assert!(shown.cx.debug_bounds("fill-pane").is_none());
+}
+
+#[gpui::test]
+fn the_button_fills_and_then_reads_restore_and_restores(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    assert_eq!(named(&mut shown), [true, false]);
+    click_the_button(&mut shown);
+    assert_eq!(fills_asked(&mut shown), [(pane_target(1, 1), true)]);
+
+    shown.event(filled(Some(1)));
+    assert_eq!(named(&mut shown), [false, true]);
+    click_the_button(&mut shown);
+    assert_eq!(fills_asked(&mut shown), [(pane_target(1, 1), false)]);
+}
+
+#[gpui::test]
+fn the_palette_fills_and_restores_and_renames_the_action_while_open(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    let rows = |shown: &mut Shown| {
+        shown.with(|window, _, _| window.phase.palette().expect("open").row_count())
+    };
+    let choose = |shown: &mut Shown, typed: [&'static str; 4]| {
+        shown.press("cmd-shift-p", false);
+        for letter in typed {
+            shown.press(letter, false);
+        }
+        shown.press("enter", false);
+    };
+    choose(&mut shown, ["f", "i", "l", "l"]);
+    assert_eq!(fills_asked(&mut shown), [(pane_target(1, 1), true)]);
+
+    shown.press("cmd-shift-p", false);
+    for letter in ["r", "e", "s", "t"] {
+        shown.press(letter, false);
+    }
+    assert_eq!(rows(&mut shown), 0);
+    shown.event(filled(Some(1)));
+    assert_eq!(rows(&mut shown), 1);
+    shown.press("enter", false);
+    assert_eq!(fills_asked(&mut shown), [(pane_target(1, 1), false)]);
+
+    choose(&mut shown, ["r", "e", "s", "t"]);
+    assert_eq!(fills_asked(&mut shown), [(pane_target(1, 1), false)]);
+}
+
+#[test]
+fn a_window_that_hears_no_events_asks_for_no_fill() {
+    let (mut phase, mut server) = window();
+    attachment_of(&mut phase).watching = false;
+    phase.act(PaneAction::Fill, false);
+    assert_eq!(fills_sent(&mut phase, &mut server), []);
 }

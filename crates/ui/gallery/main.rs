@@ -985,6 +985,7 @@ fn palette_parts_gallery(theme: &Theme, muted: Hsla) -> impl IntoElement + use<>
         ("palette", IconKind::Command),
         ("search", IconKind::Search),
         ("pane", IconKind::Pane),
+        ("restore", IconKind::Restore),
         ("chevron down", IconKind::ChevronDown),
     ];
     let icons = icons.map(|(label, kind)| {

@@ -737,6 +737,10 @@ impl CursorBlinkRequest {
             // the same "anywhere to escape" rule the string states
             // below use to exit early.
             0x1B => ScanState::Escape,
+            // The other C0 controls, which the engine runs, and DEL, which it ignores: both
+            // leave it waiting, so `ESC`, a line feed and `[>1u` is still a push. CAN and SUB
+            // are not among them.
+            0x00..=0x17 | 0x19 | 0x1C..=0x1F | 0x7F => ScanState::Escape,
             // Not one of the forms this watcher recognises (DECSC/
             // DECRC, `ESC =`/`ESC >`, and so on) - the fact is left
             // exactly as it was.

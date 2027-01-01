@@ -382,6 +382,7 @@ struct ReportedFacts {
     mouse: Option<MouseMode>,
     bracketed_paste: bool,
     application_cursor_keys: bool,
+    disambiguate_keys: bool,
     alternate_screen: bool,
 }
 
@@ -1114,6 +1115,7 @@ impl Terminal {
         let mouse = self.mouse_mode()?;
         let bracketed_paste = self.bracketed_paste()?;
         let application_cursor_keys = self.application_cursor_keys()?;
+        let disambiguate_keys = self.disambiguates_keys();
         let alternate_screen = self.alternate_screen()?;
         let top_row = self.top_row()?;
         let oldest_row = self.oldest_row();
@@ -1124,6 +1126,7 @@ impl Terminal {
             mouse,
             bracketed_paste,
             application_cursor_keys,
+            disambiguate_keys,
             alternate_screen,
             top_row,
             oldest_row,
@@ -1166,6 +1169,8 @@ impl Terminal {
             mouse: frame.mouse,
             bracketed_paste: frame.bracketed_paste,
             application_cursor_keys: frame.application_cursor_keys,
+            // Not held: it says who is in front now, which a key typed now goes to.
+            disambiguate_keys: self.disambiguates_keys(),
             alternate_screen: frame.alternate_screen,
             top_row: self.held_top_row(frame)?,
             oldest_row: self.oldest_row(),
@@ -1207,6 +1212,7 @@ impl Terminal {
             mouse: screen.mouse,
             bracketed_paste: screen.bracketed_paste,
             application_cursor_keys: screen.application_cursor_keys,
+            disambiguate_keys: screen.disambiguate_keys,
             alternate_screen: screen.alternate_screen,
         });
         Ok(ScreenUpdate::Full {
@@ -1301,6 +1307,7 @@ impl Terminal {
         let mouse = mouse_mode_of(&self.engine)?;
         let bracketed_paste = bracketed_paste_of(&self.engine)?;
         let application_cursor_keys = application_cursor_keys_of(&self.engine)?;
+        let disambiguate_keys = self.disambiguates_keys();
         let alternate_screen = alternate_screen_of(&self.engine)?;
         let top_row = top_row_of(&self.engine, self.epoch, self.rows_scrolled_off)?;
         let oldest_row = oldest_row_of(self.epoch, self.rows_scrolled_off);
@@ -1309,6 +1316,7 @@ impl Terminal {
             mouse,
             bracketed_paste,
             application_cursor_keys,
+            disambiguate_keys,
             alternate_screen,
         };
 
@@ -1356,6 +1364,7 @@ impl Terminal {
                     mouse,
                     bracketed_paste,
                     application_cursor_keys,
+                    disambiguate_keys,
                     alternate_screen,
                     top_row,
                     oldest_row,
@@ -1372,6 +1381,7 @@ impl Terminal {
                         mouse,
                         bracketed_paste,
                         application_cursor_keys,
+                        disambiguate_keys,
                         alternate_screen,
                         top_row,
                         oldest_row,
@@ -4084,6 +4094,24 @@ mod tests {
         terminal
             .keyboard
             .flags(terminal.alternate_screen().unwrap())
+    }
+
+    /// The engine runs a C0 control, and ignores DEL, between `ESC` and what follows, and the
+    /// sequence goes on: a request split that way counts here too.
+    #[test]
+    fn a_control_between_esc_and_the_bracket_does_not_lose_a_request() {
+        for byte in [0x00, 0x07, 0x0a, 0x0d, 0x17, 0x19, 0x1c, 0x1f, 0x7f] {
+            let mut terminal = Terminal::new(80, 24, 100).unwrap();
+            terminal.write(&[0x1b, byte, b'[', b'>', b'1', b'u']);
+            assert_eq!(engine_flags(&terminal), 1, "{byte:#x}");
+            assert!(terminal.disambiguates_keys(), "{byte:#x}");
+        }
+        for byte in [0x18, 0x1a] {
+            let mut terminal = Terminal::new(80, 24, 100).unwrap();
+            terminal.write(&[0x1b, byte, b'[', b'>', b'1', b'u']);
+            assert_eq!(engine_flags(&terminal), 0, "{byte:#x}");
+            assert!(!terminal.disambiguates_keys(), "{byte:#x}");
+        }
     }
 
     /// One piece of a run: mostly requests, some of them ones the engine ignores, among
@@ -9018,7 +9046,7 @@ mod tests {
 
 #[cfg(test)]
 mod keyboard_group_tests {
-    use super::{Groups, Terminal};
+    use super::{Groups, ScreenUpdate, Terminal};
 
     const SHELL: Groups = Groups { own: 1, front: 1 };
     const JOB: Groups = Groups { own: 1, front: 2 };
@@ -9108,6 +9136,47 @@ mod keyboard_group_tests {
         assert_eq!(terminal.noted_groups(), [1]);
         terminal.write_from(b"\x1b[<u", || Some(SHELL));
         assert!(terminal.noted_groups().is_empty());
+    }
+
+    #[test]
+    fn a_change_in_who_is_in_front_alone_makes_an_update_and_the_screen_says_it() {
+        let mut terminal = terminal();
+        let ScreenUpdate::Full { screen, mut seq } = terminal.changes_since(None).unwrap() else {
+            panic!("the first update is the whole screen");
+        };
+        assert!(!screen.disambiguate_keys);
+
+        terminal.write_from(PUSH, || Some(JOB));
+        for (front, in_force) in [(JOB, true), (SHELL, false), (JOB, true)] {
+            terminal.set_groups(Some(front));
+            let update = terminal.changes_since(Some(seq)).unwrap();
+            let ScreenUpdate::Delta {
+                rows,
+                disambiguate_keys,
+                seq: next,
+                ..
+            } = update
+            else {
+                panic!("an update with no rows, got {update:?}");
+            };
+            assert!(rows.is_empty());
+            assert_eq!(disambiguate_keys, in_force);
+            assert_eq!(terminal.screen().unwrap().disambiguate_keys, in_force);
+            seq = next;
+        }
+        assert_eq!(
+            terminal.changes_since(Some(seq)).unwrap(),
+            ScreenUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_held_frame_says_who_is_in_front_now() {
+        let mut terminal = terminal();
+        terminal.write_from(b"\x1b[>1u\x1b[?2026h", || Some(JOB));
+        assert!(terminal.screen().unwrap().disambiguate_keys);
+        terminal.set_groups(Some(SHELL));
+        assert!(!terminal.screen().unwrap().disambiguate_keys);
     }
 
     #[test]

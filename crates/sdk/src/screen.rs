@@ -355,6 +355,11 @@ pub struct Screen {
     /// Whether the pane's program has application cursor keys on (R4, R10;
     /// DECCKM).
     pub application_cursor_keys: bool,
+    /// Whether the kitty keyboard protocol is in force: the program in front has asked for
+    /// its level 1, "disambiguate escape codes", on the screen that is up
+    /// (`press-shift-return-and-other-exact-keys` R3 to R7, R9). False when absent.
+    #[serde(default)]
+    pub disambiguate_keys: bool,
     /// Whether the alternate screen is the one currently active (R4).
     pub alternate_screen: bool,
     /// The absolute identity of the row drawn as `rows[0]` of this screen -
@@ -543,6 +548,10 @@ pub enum ScreenUpdate {
         /// Whether the pane's program has application cursor keys on, read
         /// on every call the same way `cursor` is (R4, R10; DECCKM).
         application_cursor_keys: bool,
+        /// Whether the keyboard protocol is in force, read on every call the
+        /// same way `cursor` is (`Screen::disambiguate_keys`).
+        #[serde(default)]
+        disambiguate_keys: bool,
         /// Whether the alternate screen is the one currently active, read
         /// on every call the same way `cursor` is (R4).
         alternate_screen: bool,
@@ -658,6 +667,46 @@ mod tests {
         let back: T = serde_json::from_slice(&json)
             .expect("what this task's own shapes serialise always deserialises back");
         assert_eq!(&back, value, "round trip through JSON changed the value");
+    }
+
+    #[test]
+    fn a_screen_and_a_delta_without_disambiguate_keys_read_it_as_false() {
+        let on = Screen {
+            disambiguate_keys: true,
+            ..sample_screen()
+        };
+        let delta = ScreenUpdate::Delta {
+            rows: Vec::new(),
+            cursor: on.cursor,
+            mouse: on.mouse,
+            bracketed_paste: on.bracketed_paste,
+            application_cursor_keys: on.application_cursor_keys,
+            disambiguate_keys: true,
+            alternate_screen: on.alternate_screen,
+            top_row: on.top_row,
+            oldest_row: on.oldest_row,
+            seq: 1,
+        };
+        round_trips(&on);
+        round_trips(&delta);
+
+        let mut screen = serde_json::to_value(&on).unwrap();
+        screen.as_object_mut().unwrap().remove("disambiguate_keys");
+        let screen: Screen = serde_json::from_value(screen).unwrap();
+        assert!(!screen.disambiguate_keys);
+
+        let mut delta = serde_json::to_value(&delta).unwrap();
+        delta["Delta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("disambiguate_keys");
+        let ScreenUpdate::Delta {
+            disambiguate_keys, ..
+        } = serde_json::from_value(delta).unwrap()
+        else {
+            panic!("still a delta");
+        };
+        assert!(!disambiguate_keys);
     }
 
     /// Exercises every field and every `CellStyle`-adjacent variant at
@@ -817,6 +866,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -985,6 +1035,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -1114,6 +1165,7 @@ mod tests {
             }),
             bracketed_paste: true,
             application_cursor_keys: true,
+            disambiguate_keys: false,
             alternate_screen: true,
             ..sample_screen()
         });
@@ -1134,6 +1186,7 @@ mod tests {
             }),
             bracketed_paste: true,
             application_cursor_keys: true,
+            disambiguate_keys: false,
             alternate_screen: true,
             top_row: RowId {
                 epoch: 1,

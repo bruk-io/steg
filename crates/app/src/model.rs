@@ -67,6 +67,7 @@ pub struct Model {
     mouse: Option<MouseMode>,
     bracketed_paste: bool,
     application_cursor_keys: bool,
+    disambiguate_keys: bool,
     alternate_screen: bool,
     top_row: RowId,
     oldest_row: RowId,
@@ -99,6 +100,7 @@ impl Model {
             mouse: screen.mouse,
             bracketed_paste: screen.bracketed_paste,
             application_cursor_keys: screen.application_cursor_keys,
+            disambiguate_keys: screen.disambiguate_keys,
             alternate_screen: screen.alternate_screen,
             top_row: screen.top_row,
             oldest_row: screen.oldest_row,
@@ -134,6 +136,17 @@ impl Model {
     #[must_use]
     pub fn application_cursor_keys(&self) -> bool {
         self.application_cursor_keys
+    }
+
+    /// Whether the keyboard protocol is in force in this pane
+    /// (`press-shift-return-and-other-exact-keys` R3 to R7). Nothing reads it for a key yet.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the keys are encoded by it in task 06")
+    )]
+    pub fn disambiguate_keys(&self) -> bool {
+        self.disambiguate_keys
     }
 
     /// Whether the pane's program has bracketed paste on, as `Screen`'s own field last
@@ -200,6 +213,7 @@ impl Model {
                 mouse,
                 bracketed_paste,
                 application_cursor_keys,
+                disambiguate_keys,
                 alternate_screen,
                 top_row,
                 oldest_row,
@@ -214,6 +228,7 @@ impl Model {
                 self.mouse = mouse;
                 self.bracketed_paste = bracketed_paste;
                 self.application_cursor_keys = application_cursor_keys;
+                self.disambiguate_keys = disambiguate_keys;
                 self.alternate_screen = alternate_screen;
                 self.top_row = top_row;
                 self.oldest_row = oldest_row;
@@ -226,6 +241,7 @@ impl Model {
                 self.mouse = screen.mouse;
                 self.bracketed_paste = screen.bracketed_paste;
                 self.application_cursor_keys = screen.application_cursor_keys;
+                self.disambiguate_keys = screen.disambiguate_keys;
                 self.alternate_screen = screen.alternate_screen;
                 self.top_row = screen.top_row;
                 self.oldest_row = screen.oldest_row;
@@ -366,6 +382,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             // This task's own two row identities ("a-terminal-to-use-every-day/
             // 15-top-row-identity"): a placeholder, the same way the four mode facts
@@ -417,6 +434,7 @@ mod tests {
             mouse: Some(mouse_mode()),
             bracketed_paste: true,
             application_cursor_keys: true,
+            disambiguate_keys: true,
             alternate_screen: true,
             top_row,
             oldest_row,
@@ -433,6 +451,7 @@ mod tests {
         assert_eq!(model.mouse(), Some(mouse_mode()));
         assert!(model.bracketed_paste());
         assert!(model.application_cursor_keys());
+        assert!(model.disambiguate_keys());
         assert!(model.alternate_screen());
         let (top_row, oldest_row) = top_and_oldest_row();
         assert_eq!(model.top_row(), top_row);
@@ -445,6 +464,7 @@ mod tests {
         assert_eq!(model.mouse(), None);
         assert!(!model.bracketed_paste());
         assert!(!model.application_cursor_keys());
+        assert!(!model.disambiguate_keys());
         assert!(!model.alternate_screen());
         assert_eq!(
             model.top_row(),
@@ -476,6 +496,7 @@ mod tests {
             mouse: Some(mouse_mode()),
             bracketed_paste: true,
             application_cursor_keys: true,
+            disambiguate_keys: false,
             alternate_screen: true,
             top_row,
             oldest_row,
@@ -505,6 +526,7 @@ mod tests {
             mouse: Some(mouse_mode()),
             bracketed_paste: true,
             application_cursor_keys: true,
+            disambiguate_keys: false,
             alternate_screen: true,
             top_row,
             oldest_row,
@@ -534,6 +556,7 @@ mod tests {
         assert_eq!(model.mouse(), Some(mouse_mode()));
         assert!(model.bracketed_paste());
         assert!(model.application_cursor_keys());
+        assert!(model.disambiguate_keys());
         assert!(model.alternate_screen());
         let (top_row, oldest_row) = top_and_oldest_row();
         assert_eq!(model.top_row(), top_row);
@@ -602,6 +625,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -641,6 +665,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -708,6 +733,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -741,6 +767,7 @@ mod tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,

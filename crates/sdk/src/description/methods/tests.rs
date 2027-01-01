@@ -476,6 +476,7 @@ fn pane_attachs_stream_id_field_names_a_real_field_of_its_own_reply() {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
             // this module's own `stream_id_field` test, same reason `size` above is

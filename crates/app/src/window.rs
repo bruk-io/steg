@@ -7900,6 +7900,7 @@ mod key_bytes_for_model_tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys,
+            disambiguate_keys: false,
             alternate_screen: false,
             // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
             // this module's own key-bytes wiring test - an arbitrary but valid value
@@ -7984,6 +7985,7 @@ mod send_pasted_text_tests {
             mouse: None,
             bracketed_paste,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             // This task ("a-terminal-to-use-every-day/15-top-row-identity"): unused by
             // this module's own bracketed-paste wiring test - an arbitrary but valid
@@ -8542,6 +8544,7 @@ mod force_release_every_pane_tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -8710,6 +8713,7 @@ mod selection_gesture_tests {
             mouse,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: id(top),
             oldest_row: id(0),
@@ -9703,6 +9707,7 @@ mod declare_sizes_for_layout_tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -9994,6 +9999,7 @@ mod reconciliation_cycle_tests {
             mouse: None,
             bracketed_paste: false,
             application_cursor_keys: false,
+            disambiguate_keys: false,
             alternate_screen: false,
             top_row: RowId {
                 epoch: 0,
@@ -10054,6 +10060,7 @@ mod reconciliation_cycle_tests {
                 mouse: None,
                 bracketed_paste: false,
                 application_cursor_keys: false,
+                disambiguate_keys: false,
                 alternate_screen: false,
                 top_row: RowId {
                     epoch: 0,

@@ -3,7 +3,7 @@ id: doc-14
 title: 'Spec: wire protocol'
 type: specification
 created_date: '2026-11-15T01:13:00Z'
-updated_date: '2026-11-18T00:36:00Z'
+updated_date: '2027-01-01T00:00:00Z'
 ---
 - Intent: TASK-1, "A terminal like Rex, built in Rust and GPUI and extendable through Python".
 - One of steg's specs. doc-1 is the overview: it has the vocabulary, the release table and the list of specs. Requirement numbers are steg-wide and never reused, so R19 means the same thing in every document.
@@ -106,6 +106,17 @@ decides it.
   the terminal's is sent a full screen at the new size on its next update, even when nothing else
   changed; a delta never carries a size. The server tracks this per attachment, so one that arms
   just after a resize is still told. A client draws at that size, top left, padded or cropped (R91).
+
+### The keyboard protocol, on a screen
+
+- A screen, and each update that carries changed rows, says `disambiguate_keys`: whether the
+  kitty keyboard protocol is in force in the pane, which is when the program in front has asked
+  for its level 1, "disambiguate escape codes"
+  (`press-shift-return-and-other-exact-keys` R3 to R7 and R9). A client sends the pane's keys
+  by it.
+- A change in it alone makes an update, with no rows.
+- A screen or update without the field reads as false, so the protocol's version does not
+  change. A client that does not know the field ignores it.
 
 ### A screen too large for one frame
 

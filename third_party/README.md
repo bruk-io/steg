@@ -4,7 +4,7 @@ Three separate things live here. The first two are for two separate network surf
 `ghostty-vt-sys`'s build otherwise reaches at build time (doc-16 open question; R92;
 decision-3) - both needed for AC #1: the workspace has to build with the network
 unavailable. The third, `ghostty-vt-patched/` (TASK-1.79), is a different kind of
-entry: not a network surface closed, but two small patches to the safe `ghostty-vt` crate
+entry: not a network surface closed, but three small patches to the safe `ghostty-vt` crate
 itself, carried here until upstream has the same things.
 
 Committed size, measured with `du -sh` on this tree (not the "~54 MB" an earlier draft of this
@@ -212,7 +212,9 @@ straight from crates.io.
 
 Nor can its references step along a row: every cell is found again from the top of the
 scrollback. Finding text in a pane reads whole rows (`a-window-to-work-in` R44), so a
-second small patch adds that. Two files are changed, one by each patch.
+second small patch adds that. A frame a program holds back with synchronised output is read
+again without being updated (`trust-full-screen-programs` R7), which a third adds. Three files
+are changed, one by each patch.
 
 **Provenance**, read from the primary sources, not assumed:
 - Crate: `ghostty-vt`, version `0.8.0+ghostty.1.4.0-main.83fb956`, licence Apache-2.0
@@ -258,8 +260,8 @@ second small patch adds that. Two files are changed, one by each patch.
   `ghostty-vt-zig-deps/` sections for no benefit to the one gap this patch closes, so
   this stays on 0.8.0. A later upgrade is a separate, unrelated piece of work.
 
-`Cargo.toml` is byte-identical to the registry's own normalized copy; the two files below
-are the only ones changed.
+`Cargo.toml` is byte-identical to the registry's own normalized copy; the three files below,
+and the crate's `README.md`, which lists them, are the only ones changed.
 
 **The first patch**, `semantic-prompt.patch` (unified diff, `src/terminal.rs` only): wires
 `GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT` as a new `Event::SemanticPrompt` variant,
@@ -286,7 +288,13 @@ carried over to it.
 
 The patch has no `unsafe` of its own, but it is what the crate's `unsafe` reads rely on.
 
-The rest is about both patches. They add no unsafe code to any of steg's own crates: `ghostty-vt` is a dependency, not a
+**The third patch**, `render-held.patch` (unified diff, `src/render.rs` only): adds
+`RenderState::held`, which gives the `Snapshot` of the last update without updating again.
+The engine's render hold callback updates a state at the moment a frame is complete, and
+`crates/kernel/src/terminal.rs` reads that frame back for as long as the hold lasts. It adds
+no `unsafe`: a `Snapshot` is the borrow of the state that `update` already returns.
+
+The rest is about all three patches. They add no unsafe code to any of steg's own crates: `ghostty-vt` is a dependency, not a
 workspace member (`Cargo.toml`'s `[workspace] members` list does not name it), so none
 of this repository's own lints - `undocumented_unsafe_blocks`,
 `crates/kernel/clippy.toml`'s I/O bans, `crates/kernel/src/lib.rs`'s
@@ -298,8 +306,8 @@ already uses) carry a `// SAFETY:` comment following that crate's own convention
 
 **The changed-file notices** (Apache License 2.0, section 4: "You must cause any
 modified files to carry prominent notices stating that You changed the files") are at
-the top of `ghostty-vt-patched/src/terminal.rs` and `ghostty-vt-patched/src/screen.rs`
-themselves, each naming what changed in it and pointing back here.
+the top of `ghostty-vt-patched/src/terminal.rs`, `ghostty-vt-patched/src/screen.rs` and
+`ghostty-vt-patched/src/render.rs` themselves, each naming what changed in it and pointing back here.
 
 **Re-verifying the patches are exactly what they claim, mechanically, not by reading them**,
 from the repository's root. Cargo never downloads a crate that is replaced by a path, so a
@@ -314,26 +322,30 @@ echo "a293a2cc510ce39728e04c35e0dd7797bacb60944fa26c2d3d5f7297529c50a4  $pristin
 tar xzf "$pristine/$name.crate" -C "$pristine"
 
 # 2. It differs from the vendored copy only by the registry-only files
-#    (never vendored), the two patch files, and the two changed files,
-#    src/screen.rs and src/terminal.rs:
+#    (never vendored), the three patch files, README.md, and the three changed
+#    source files, src/render.rs, src/screen.rs and src/terminal.rs:
 diff -rq "$pristine/$name" third_party/ghostty-vt-patched
 
 # 3. Each committed patch, applied to its pristine file, gives the vendored
-#    file byte for byte. Both diffs are empty:
+#    file byte for byte. All three diffs are empty:
 patch "$pristine/$name/src/terminal.rs" < third_party/ghostty-vt-patched/semantic-prompt.patch
 diff -u "$pristine/$name/src/terminal.rs" third_party/ghostty-vt-patched/src/terminal.rs
 patch "$pristine/$name/src/screen.rs" < third_party/ghostty-vt-patched/row-ref.patch
 diff -u "$pristine/$name/src/screen.rs" third_party/ghostty-vt-patched/src/screen.rs
+patch "$pristine/$name/src/render.rs" < third_party/ghostty-vt-patched/render-held.patch
+diff -u "$pristine/$name/src/render.rs" third_party/ghostty-vt-patched/src/render.rs
 ```
 
 **Dropping the patches, once upstream has the same things**: this directory and the
-workspace root `Cargo.toml`'s `[patch.crates-io]` entry go only when neither patch is
+workspace root `Cargo.toml`'s `[patch.crates-io]` entry go only when no patch is
 needed; bump `crates/kernel/Cargo.toml`'s `ghostty-vt` pin then. While one is still needed,
-delete only the other's `.patch` file, restore its source file from the pristine crate, and
+delete only each other's `.patch` file, restore its source file from the pristine crate, and
 correct the notice in the file that stays changed.
 
 `row-ref.patch` can go once upstream has a reference that steps along a row with the column
 checked, or a row's cells in one call. `crates/kernel/src/find.rs` is its only user.
+
+`render-held.patch` can go once upstream can read a render state without updating it.
 
 For `semantic-prompt.patch`, once upstream wires the same callback, update
 `crates/kernel/src/terminal.rs`'s `command_mark_from` to read the real

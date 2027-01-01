@@ -34,21 +34,21 @@
 //!   6=Shift+Control, 7=Alt+Control, 8=Shift+Alt+Control, 9=Meta") is xterm's own `ctlseqs`
 //!   document, section "PC-Style Function Keys"
 //!   (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>) - exactly `1 + shift +
-//!   alt*2 + ctrl*4` for the three modifiers this app ever holds (`modified_named_key_bytes`,
-//!   below).
+//!   alt*2 + ctrl*4` for the three modifiers this app ever holds (`steg_sdk::encode_key`).
 //! - every Shift row (modifier number 2) is checked a second, independent way against this
 //!   machine's own `infocmp xterm-256color`: `kLFT`/`kRIT` (Shift-Left/Right), `kri`/`kind`
 //!   (Shift-Up/Down - the "scroll back"/"scroll forward" capabilities, whose own sequences
 //!   are exactly Shift-Up/Down's), `kHOM`/`kEND`, `kPRV`/`kNXT` (Shift-Page Up/Down), `kDC`
 //!   (Shift-Delete) - every one of them literally `...;2...`, confirming this terminfo entry
 //!   agrees with xterm's own documented code 2.
-//! - the bare-arrow `SS3` form (R10, `bare_cursor_key_bytes`) is the same `infocmp`'s own
+//! - the bare-arrow `SS3` form (R10, `steg_sdk::bare_cursor_key_bytes`) is the same
+//!   `infocmp`'s own
 //!   `kcuu1=\EOA`, `kcud1=\EOB`, `kcuf1=\EOC`, `kcub1=\EOD` - the sequences this terminfo
 //!   entry's own `smkx` (`\E[?1h\E=`, DECCKM plus keypad application mode) switches a
 //!   program into expecting, confirmed against the same `infocmp` run. Review finding: the
 //!   same `infocmp` run's own `khome=\EOH`/`kend=\EOF` show Home and End gaining the
-//!   identical application form under the same `smkx`, so `bare_cursor_key_bytes` covers
-//!   them too, not only the four arrows R10's own text names - a disclosed departure from
+//!   identical application form under the same `smkx`, so
+//!   `steg_sdk::bare_cursor_key_bytes` covers them too, not only the four arrows R10's own text names - a disclosed departure from
 //!   R10's literal "arrows" wording, read against R12 (vim and less usable in a pane)
 //!   instead, and recorded as such on the pull request.
 //! - Option with a printable key follows the `option-key` setting
@@ -63,75 +63,51 @@
 //!   itself already carries the shifted byte for every printable key except a single ASCII
 //!   letter, confirmed directly in the pinned source's `parse_keystroke` - a letter's own
 //!   `key` stays lowercase with `modifiers.shift` still `true` and otherwise unused, so the
-//!   Alt fallback (`key_to_bytes`, step 8 below, under `alt` only) uppercases a single ASCII letter itself
+//!   encoder's Alt fallback (`steg_sdk::encode_key`, reached under `alt` only) uppercases a
+//!   single ASCII letter itself
 //!   when Shift is also held, rather than trusting `key`'s own case.
 //!
 //! Out of scope, left dropping their modifier exactly as before this task (R9 names only the
 //! arrow keys, Home, End, Page Up, Page Down and Delete - no table is built for anything
 //! else): Insert (this machine's own `infocmp` has a `kIC` just like the keys above, R9 does
-//! not ask for it), Tab (already has its own Shift-only case, `named_key_bytes`'s own
+//! not ask for it), Tab (already has its own Shift-only case, `steg_sdk::named_key_bytes`'s own
 //! `shift` parameter, unchanged), and every named function key (F1 through F35).
 
 use gpui::Modifiers;
-use steg_sdk::bare_cursor_key_bytes;
+use steg_sdk::{KeyModifiers, encode_key};
+// The tests' table check reads the named keys through this module.
+#[cfg(test)]
+use steg_sdk::named_key_bytes;
 
 use crate::option_key::OptionKey;
 
 /// Maps one keystroke to the bytes a terminal program expects on its stdin, or `None` if
 /// nothing is sent (a Cmd/fn combination, a key left to the input method, or a key that isn't
-/// mapped).
+/// mapped). The bytes of a key and its Ctrl, Alt and Shift are the sdk's
+/// [`steg_sdk::encode_key`]; what is here is what only the app knows.
 ///
-/// Priority, in order - each one is why a later one is never reached for that keystroke:
+/// Priority, in order:
 ///
 /// 1. `modifiers.platform` (Cmd) or `modifiers.function` -> `None`, always: "Cmd combinations
 ///    never sent to the program" (TASK-1.121 plan). Cmd-V's own paste handling is a separate
 ///    case, handled one level out before this function is ever called, so this function
 ///    never special-cases `V`.
-/// 2. `modifiers.control` with `key` a single ASCII letter or one of `[`/`\`/`]`/`^`/`_`/`?`/
-///    `space` -> the C0 control-code byte. A control combination that doesn't match this
-///    shape falls through to the next steps rather than being swallowed here.
-/// 3. Alt alone (no Control, no Shift) with `key` `"left"`/`"right"`/`"backspace"` -> `ESC
-///    b`/`ESC f`/`ESC` `DEL` (R9) - macOS Terminal.app's own convention, matched before
-///    anything else ever maps these three keys. Alt joined by Control or Shift on the same
-///    key falls through to step 4 instead (spec R9: "every other modifier combination...
-///    including Alt with the others, uses the xterm convention").
-/// 4. A held Shift, Control or Alt (any one, or any pair) together with an arrow, Home, End,
-///    Page Up, Page Down or Delete (R9) -> the xterm modifier convention: `CSI 1 ; n <letter>`
-///    for the four arrows plus Home/End, `CSI <code> ; n ~` for Page Up/Down/Delete, `n = 1 +
-///    shift + alt*2 + ctrl*4`.
-/// 5. A bare, unmodified arrow, Home or End (R10, extended past its own literal "arrows"
-///    wording - see `bare_cursor_key_bytes`'s own doc) -> the `SS3` form when
-///    `application_cursor_keys` is `true`, the `CSI` form (today's behaviour) when `false`.
-///    Reached only once step 4 has already said no modifier is held - a *modified* arrow,
-///    Home or End always sends `CSI` regardless of this parameter, since the `SS3` form has
-///    no parameter slot for a modifier.
-/// 6. A named, non-printable key -> its own fixed byte sequence, regardless of any modifier
-///    steps 3-5 don't specially encode (Shift beyond Tab's own case) - "no xterm
-///    modifier-CSI table is built for this key" is a dropped modifier, not a dropped
-///    keystroke.
-/// 7. Otherwise, if `modifiers.control` is still held here -> `None`: a control combination
-///    with no recognised control byte and no named key (for example `Ctrl-1`) has no
-///    established convention to send, so none is guessed at.
-/// 8. Otherwise, if `modifiers.alt` is held and `option_key` is `Characters`, a printable key
-///    (one character, or `space`) -> `None`: the key is left to macOS's input method, which gives
+/// 2. Alt without Control while `option_key` is `Characters`, with a printable key (one
+///    character, or `space`) -> `None`: the key is left to macOS's input method, which gives
 ///    back the layout's character, or composes a dead key, as committed text
 ///    (`type-as-in-any-mac-terminal` R2, R3). `key_char` is not sent instead: a dead key's is
 ///    already the accent on its own.
-/// 9. Otherwise, if `modifiers.alt` is held -> `ESC` followed by `key`'s own bytes (R4), and a
-///    space for `space` - not `key_char`'s, which macOS's Option layer composes into an entirely
-///    different character (confirmed directly in the pinned `gpui` source's `parse_keystroke`:
-///    alt-only sets `key_char` from the Option layer's own composed character while leaving
-///    `key` itself as the plain, unmodified one). When `modifiers.shift` is also held and `key`
-///    is a single ASCII lowercase letter, that letter is uppercased first (review finding: the
-///    same source leaves a letter's own `key` lowercase even with Shift held, so Alt-Shift-B
-///    would otherwise send `ESC b`, not the `ESC B` xterm's and Terminal.app's own Meta
-///    convention expects - see [`single_ascii_lowercase_letter`]). Every other printable key
-///    needs no such correction: the same source resets `modifiers.shift` to `false` and sets
-///    `key` itself to the already-shifted character before this function ever runs, so `key`'s
-///    own bytes are already right.
-/// 10. Otherwise, if `key_char` is `Some(text)` (a plain printable key, or already composed by
-///     the input method before this function ever saw it) -> `text`'s own UTF-8 bytes.
-/// 11. Otherwise: `None`.
+/// 3. Whatever [`steg_sdk::encode_key`] gives for the key and its modifiers. Under Alt it
+///    uses `key`'s own bytes, not `key_char`'s, which macOS's Option layer composes into an
+///    entirely different character (confirmed directly in the pinned `gpui` source's
+///    `parse_keystroke`: alt-only sets `key_char` from the Option layer's own composed
+///    character while leaving `key` itself as the plain, unmodified one).
+/// 4. Otherwise, with Control held -> `None`: a control combination with no recognised
+///    control byte and no named key (for example `Ctrl-1`) has no established convention to
+///    send, so none is guessed at.
+/// 5. Otherwise, if `key_char` is `Some(text)` (a plain printable key, or already composed by
+///    the input method before this function ever saw it) -> `text`'s own UTF-8 bytes.
+/// 6. Otherwise: `None`.
 pub(crate) fn key_to_bytes(
     key: &str,
     key_char: Option<&str>,
@@ -143,29 +119,20 @@ pub(crate) fn key_to_bytes(
         return None;
     }
 
-    if modifiers.control
-        && let Some(byte) = control_byte(key)
-    {
-        return Some(vec![byte]);
-    }
-
-    if let Some(bytes) = alt_word_motion_bytes(key, modifiers) {
-        return Some(bytes);
-    }
-
-    if let Some(bytes) = modified_named_key_bytes(key, modifiers) {
-        return Some(bytes);
-    }
-
-    if !modifiers.shift
+    if modifiers.alt
         && !modifiers.control
-        && !modifiers.alt
-        && let Some(bytes) = bare_cursor_key_bytes(key, application_cursor_keys)
+        && option_key == OptionKey::Characters
+        && (key == "space" || key.chars().count() == 1)
     {
-        return Some(bytes);
+        return None;
     }
 
-    if let Some(bytes) = named_key_bytes(key, modifiers.shift) {
+    let held = KeyModifiers {
+        control: modifiers.control,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+    };
+    if let Some(bytes) = encode_key(key, held, application_cursor_keys) {
         return Some(bytes);
     }
 
@@ -173,157 +140,7 @@ pub(crate) fn key_to_bytes(
         return None;
     }
 
-    if modifiers.alt {
-        let is_space = key == "space";
-        if option_key == OptionKey::Characters && (is_space || key.chars().count() == 1) {
-            return None;
-        }
-        let mut bytes = vec![0x1b];
-        if modifiers.shift
-            && let Some(letter) = single_ascii_lowercase_letter(key)
-        {
-            // Review finding 3: GPUI's own `key` stays lowercase for a letter even with
-            // Shift held (the pinned source's own `parse_keystroke`), so `key`'s bytes
-            // alone would send the wrong case - uppercase it ourselves, matching what
-            // Shift alone would have produced (xterm's and Terminal.app's own Meta
-            // convention, the one R9 cites).
-            bytes.push(letter.to_ascii_uppercase() as u8);
-        } else if is_space {
-            bytes.push(b' ');
-        } else {
-            // Every other printable key (including a non-letter held with Shift, such as
-            // Shift-period giving `>`) already arrives with `key` itself holding the
-            // shifted byte - the same pinned source resets `modifiers.shift` to `false`
-            // and substitutes the shifted character into `key` before this function ever
-            // runs, so there is nothing left to correct here.
-            bytes.extend_from_slice(key.as_bytes());
-        }
-        return Some(bytes);
-    }
-
     key_char.map(|text| text.as_bytes().to_vec())
-}
-
-/// `key` if it is exactly one ASCII lowercase letter, `None` otherwise - the one shape
-/// GPUI's own `key` field takes for a plain letter even when Shift is held (`key_to_bytes`'s
-/// own Alt fallback, step 9, is the only caller).
-fn single_ascii_lowercase_letter(key: &str) -> Option<char> {
-    let mut chars = key.chars();
-    let only = chars.next()?;
-    if chars.next().is_some() || !only.is_ascii_lowercase() {
-        return None;
-    }
-    Some(only)
-}
-
-/// The C0 control-code byte for `key` held with Control, or `None` if `key` isn't on that
-/// table - the classic derivation (a letter's own code point `& 0x1f`) plus the fixed set of
-/// punctuation every terminal gives its own control byte: space (NUL), `[` (ESC, the same
-/// byte the bare Escape key sends - a genuine, stated ambiguity inherited from the
-/// convention itself), `\` (FS), `]` (GS), `^` (RS), `_` (US), `?` (DEL, the same byte plain
-/// Backspace sends, the same kind of ambiguity).
-fn control_byte(key: &str) -> Option<u8> {
-    match key {
-        "space" => Some(0x00),
-        "[" => Some(0x1b),
-        "\\" => Some(0x1c),
-        "]" => Some(0x1d),
-        "^" => Some(0x1e),
-        "_" => Some(0x1f),
-        "?" => Some(0x7f),
-        _ => {
-            let mut chars = key.chars();
-            let only = chars.next()?;
-            if chars.next().is_some() || !only.is_ascii_alphabetic() {
-                return None;
-            }
-            Some((only.to_ascii_uppercase() as u8) & 0x1f)
-        }
-    }
-}
-
-/// Alt alone (no Control, no Shift) with Left, Right or Backspace - the one named-key
-/// exception to the xterm modifier convention below (R9): macOS Terminal.app's own default
-/// ("word back"/"word forward"/"delete word back"), confirmed on this machine against zsh's
-/// own default `bindkey` table, which binds `^[b`/`^[f` - not the xterm `^[[1;3C`/`^[[1;3D`
-/// form at all - to exactly these. `None` once any other modifier joins Alt on the same key:
-/// Ctrl-Alt-Left and Shift-Alt-Left fall through to [`modified_named_key_bytes`] instead, the
-/// xterm form (spec R9: "every other modifier combination on these keys, including Alt with
-/// the others, uses the xterm convention above").
-fn alt_word_motion_bytes(key: &str, modifiers: Modifiers) -> Option<Vec<u8>> {
-    if !modifiers.alt || modifiers.control || modifiers.shift {
-        return None;
-    }
-    match key {
-        "left" => Some(b"\x1bb".to_vec()),
-        "right" => Some(b"\x1bf".to_vec()),
-        "backspace" => Some(b"\x1b\x7f".to_vec()),
-        _ => None,
-    }
-}
-
-/// The xterm modifier convention (R9): a held Shift, Control or Alt, alone or in any pair,
-/// together with an arrow, Home, End, Page Up, Page Down or Delete - the fixed set R9 names,
-/// not every key [`named_key_bytes`] maps (Insert and the F-keys keep dropping their
-/// modifier, as before this task; no table is built for them). `None` with no modifier held
-/// at all, so a bare key falls through to [`bare_arrow_bytes`] (DECCKM, R10) and then the
-/// named-key table, and `None` for any key outside the six this function covers.
-///
-/// Source for every modifier number: xterm's own `ctlseqs` document ("PC-Style Function
-/// Keys" - <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), "Code 2=Shift,
-/// 3=Alt, 4=Shift+Alt, 5=Control, 6=Shift+Control, 7=Alt+Control" - exactly `1 + shift +
-/// alt*2 + ctrl*4` for the three modifiers this app ever holds (8=Shift+Alt+Control and
-/// 9=Meta are never reached: nothing here sends all three, and this app has no separate Meta
-/// key). The test table below checks the Shift rows (code 2) a second, independent way
-/// against this machine's own `infocmp xterm-256color`.
-fn modified_named_key_bytes(key: &str, modifiers: Modifiers) -> Option<Vec<u8>> {
-    if !(modifiers.shift || modifiers.control || modifiers.alt) {
-        return None;
-    }
-    let n = 1
-        + u32::from(modifiers.shift)
-        + 2 * u32::from(modifiers.alt)
-        + 4 * u32::from(modifiers.control);
-
-    if let Some(letter) = match key {
-        "up" => Some('A'),
-        "down" => Some('B'),
-        "right" => Some('C'),
-        "left" => Some('D'),
-        "home" => Some('H'),
-        "end" => Some('F'),
-        _ => None,
-    } {
-        return Some(format!("\x1b[1;{n}{letter}").into_bytes());
-    }
-
-    let code = match key {
-        "pageup" => 5,
-        "pagedown" => 6,
-        "delete" => 3,
-        _ => return None,
-    };
-    Some(format!("\x1b[{code};{n}~").into_bytes())
-}
-
-/// The fixed byte sequence for a named, non-printable key, or `None` if `key` isn't one of
-/// them (a plain printable key falls through to `key_char` instead, in `key_to_bytes`).
-/// `shift` only ever changes one entry here (`"tab"`, whose shifted form is "back tab", CSI
-/// `Z`) - every other named key this function itself is asked about still drops whatever
-/// modifier reaches it, unchanged: the modifiers R9 does give their own encoding (Shift,
-/// Control, Alt on an arrow/Home/End/PageUp/PageDown/Delete) are intercepted earlier, in
-/// `key_to_bytes`, by [`modified_named_key_bytes`] and [`alt_word_motion_bytes`], before this
-/// function is ever called for them - so a modifier that does reach this function (Insert,
-/// the F-keys, Shift on anything but Tab) is one R9 deliberately leaves unmapped, not one
-/// this function failed to encode.
-///
-/// A thin delegation to `steg_sdk::named_key_bytes` (TASK-1.90, open question 2(a)): the
-/// table itself now lives in the sdk, the one package both this app and the server are
-/// allowed to depend on (doc-16), so `pane send --key` and this app's own keyboard handling
-/// read one definition rather than two. This function's own name, signature and behaviour
-/// are unchanged, so every test below still exercises it exactly as before.
-fn named_key_bytes(key: &str, shift: bool) -> Option<Vec<u8>> {
-    steg_sdk::named_key_bytes(key, shift)
 }
 
 #[cfg(test)]

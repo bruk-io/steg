@@ -1,5 +1,6 @@
-//! The named-key table doc-2's `pane send --key` and the app's own
-//! keyboard handling both need (TASK-1.90, open question 2(a)): one
+//! The bytes a key sends: [`encode_key`], for a key with the Ctrl, Alt and
+//! Shift held with it, and the named-key table doc-2's `pane send --key` and
+//! the app's own keyboard handling both need (TASK-1.90, open question 2(a)): one
 //! table, in the one package both are allowed to depend on (doc-16's own
 //! dependency table - `app` may depend on `sdk` and `ui` only, never the
 //! kernel; `server` depends on the kernel and `sdk` - so `sdk` is the
@@ -7,10 +8,14 @@
 //!
 //! This is a straight lift of `crates/app/src/keys.rs`'s own
 //! `named_key_bytes` match arms, with the same byte sequences and the
-//! same key names - a move, not a rewrite. `crates/app/src/keys.rs`'s
-//! own `key_to_bytes` (the `gpui::Modifiers`/`key_char` priority logic)
-//! and `control_byte` (the `Ctrl`+letter C0 derivation) stay in
-//! `crates/app`.
+//! same key names - a move, not a rewrite. What only the app knows (Cmd and
+//! fn, a keystroke's text, which of Option's characters count) stays in
+//! `crates/app/src/keys.rs`'s own `key_to_bytes`.
+//!
+//! The xterm modifier numbers are from xterm's `ctlseqs`, "PC-Style Function
+//! Keys" (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the
+//! control bytes are the classic ASCII C0 derivation. Nothing was read from a
+//! GPL terminal (doc-13 R59).
 //!
 //! `pane send --key` names two kinds of modified key, lower case and joined
 //! by `+`: `ctrl+a` to `ctrl+z` and `shift+tab`
@@ -20,6 +25,150 @@
 //!
 //! No I/O, no `gpui` type, in keeping with the sdk's own rules (doc-16
 //! R102, R106).
+
+/// The modifiers held with a key, as plain values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyModifiers {
+    /// Control is held.
+    pub control: bool,
+    /// Alt is held. Whether Option counts as Alt is the caller's to say.
+    pub alt: bool,
+    /// Shift is held.
+    pub shift: bool,
+}
+
+/// The bytes `key` sends with `modifiers` held, or `None` if the key and its
+/// modifiers have none of their own: typed text is the caller's to send.
+///
+/// `key` is a named key (`"enter"`, `"left"`, `"f1"`) or a character, with
+/// `"space"` for the space bar, and without Shift for a letter.
+///
+/// In order, each one reached only when those before it gave nothing:
+///
+/// 1. Control with a letter, `space` or one of `[` `\` `]` `^` `_` `?`: the
+///    control byte.
+/// 2. Alt alone with Left, Right or Backspace: `ESC b`, `ESC f`, `ESC DEL`.
+/// 3. Any modifier with an arrow, Home, End, Page Up, Page Down or Delete: the
+///    xterm form.
+/// 4. An unmodified arrow, Home or End with `application_cursor_keys` on: the
+///    `SS3` form ([`bare_cursor_key_bytes`]).
+/// 5. A named key: [`named_key_bytes`], which drops every modifier but Shift
+///    on Tab.
+/// 6. Alt without Control: `ESC` and the key, a letter upper case with Shift.
+#[must_use]
+pub fn encode_key(
+    key: &str,
+    modifiers: KeyModifiers,
+    application_cursor_keys: bool,
+) -> Option<Vec<u8>> {
+    let KeyModifiers {
+        control,
+        alt,
+        shift,
+    } = modifiers;
+
+    if control && let Some(byte) = control_byte(key) {
+        return Some(vec![byte]);
+    }
+    if let Some(bytes) = alt_word_motion_bytes(key, modifiers) {
+        return Some(bytes);
+    }
+    if let Some(bytes) = modified_named_key_bytes(key, modifiers) {
+        return Some(bytes);
+    }
+    if !(control || alt || shift)
+        && let Some(bytes) = bare_cursor_key_bytes(key, application_cursor_keys)
+    {
+        return Some(bytes);
+    }
+    if let Some(bytes) = named_key_bytes(key, shift) {
+        return Some(bytes);
+    }
+    if control || !alt {
+        return None;
+    }
+
+    let mut bytes = vec![0x1b];
+    match key.as_bytes() {
+        // A letter's own key stays lower case with Shift held, so it is upper
+        // cased here. Other shifted keys already arrive as the shifted
+        // character.
+        [letter @ b'a'..=b'z'] if shift => bytes.push(letter.to_ascii_uppercase()),
+        _ if key == "space" => bytes.push(b' '),
+        _ => bytes.extend_from_slice(key.as_bytes()),
+    }
+    Some(bytes)
+}
+
+/// The C0 control byte for `key` held with Control, or `None` if `key` isn't
+/// on that table: a letter's code point `& 0x1f`, and the punctuation every
+/// terminal gives its own control byte. `[` is the byte Escape sends and `?`
+/// the byte Backspace sends, both ambiguities of the convention itself.
+fn control_byte(key: &str) -> Option<u8> {
+    match key {
+        "space" => Some(0x00),
+        "[" => Some(0x1b),
+        "\\" => Some(0x1c),
+        "]" => Some(0x1d),
+        "^" => Some(0x1e),
+        "_" => Some(0x1f),
+        "?" => Some(0x7f),
+        _ => match key.as_bytes() {
+            [letter] if letter.is_ascii_alphabetic() => Some(letter.to_ascii_uppercase() & 0x1f),
+            _ => None,
+        },
+    }
+}
+
+/// Alt alone (no Control, no Shift) with Left, Right or Backspace: word back,
+/// word forward and delete word back, as macOS Terminal.app sends them and
+/// zsh's default `bindkey` table binds them. With another modifier as well
+/// these keys use the xterm form.
+fn alt_word_motion_bytes(key: &str, modifiers: KeyModifiers) -> Option<Vec<u8>> {
+    if !modifiers.alt || modifiers.control || modifiers.shift {
+        return None;
+    }
+    match key {
+        "left" => Some(b"\x1bb".to_vec()),
+        "right" => Some(b"\x1bf".to_vec()),
+        "backspace" => Some(b"\x1b\x7f".to_vec()),
+        _ => None,
+    }
+}
+
+/// The xterm modifier form for an arrow, Home, End, Page Up, Page Down or
+/// Delete: `CSI 1 ; n <letter>` or `CSI <code> ; n ~`, where `n` is 1, plus 1
+/// for Shift, 2 for Alt and 4 for Control. `None` with no modifier held, and
+/// for every other key.
+fn modified_named_key_bytes(key: &str, modifiers: KeyModifiers) -> Option<Vec<u8>> {
+    if !(modifiers.shift || modifiers.control || modifiers.alt) {
+        return None;
+    }
+    let n = 1
+        + u32::from(modifiers.shift)
+        + 2 * u32::from(modifiers.alt)
+        + 4 * u32::from(modifiers.control);
+
+    if let Some(letter) = match key {
+        "up" => Some('A'),
+        "down" => Some('B'),
+        "right" => Some('C'),
+        "left" => Some('D'),
+        "home" => Some('H'),
+        "end" => Some('F'),
+        _ => None,
+    } {
+        return Some(format!("\x1b[1;{n}{letter}").into_bytes());
+    }
+
+    let code = match key {
+        "pageup" => 5,
+        "pagedown" => 6,
+        "delete" => 3,
+        _ => return None,
+    };
+    Some(format!("\x1b[{code};{n}~").into_bytes())
+}
 
 /// The fixed byte sequence for a named, non-printable key, or `None` if
 /// `name` isn't one of them. `shift` only ever changes one entry
@@ -149,7 +298,45 @@ pub fn key_names() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_names, named_key_bytes};
+    use super::{KeyModifiers, encode_key, key_names, named_key_bytes};
+
+    /// One row for each step of [`encode_key`], and the cases with no bytes.
+    /// The app's own table tests cover the keys one by one.
+    #[test]
+    fn encode_key_gives_each_kind_of_key_its_bytes() {
+        let none = KeyModifiers::default();
+        let control = KeyModifiers {
+            control: true,
+            ..none
+        };
+        let alt = KeyModifiers { alt: true, ..none };
+        let shift = KeyModifiers {
+            shift: true,
+            ..none
+        };
+        let alt_shift = KeyModifiers { shift: true, ..alt };
+        let cases: &[(&str, KeyModifiers, bool, Option<&[u8]>)] = &[
+            ("c", control, false, Some(b"\x03")),
+            ("left", alt, false, Some(b"\x1bb")),
+            ("left", control, false, Some(b"\x1b[1;5D")),
+            ("left", none, false, Some(b"\x1b[D")),
+            ("left", none, true, Some(b"\x1bOD")),
+            ("tab", shift, false, Some(b"\x1b[Z")),
+            ("b", alt, false, Some(b"\x1bb")),
+            ("b", alt_shift, false, Some(b"\x1bB")),
+            ("space", alt, false, Some(b"\x1b ")),
+            ("a", none, false, None),
+            ("a", shift, false, None),
+            ("1", control, false, None),
+        ];
+        for (key, modifiers, application, expected) in cases {
+            assert_eq!(
+                encode_key(key, *modifiers, *application).as_deref(),
+                *expected,
+                "{key:?} {modifiers:?} {application}"
+            );
+        }
+    }
 
     /// Every name [`key_names`] lists really maps to something
     /// (`named_key_bytes(name, false)` is never `None` for one of them) -

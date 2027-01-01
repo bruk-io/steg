@@ -33,6 +33,7 @@ pub(crate) use lookup::{
 pub use outcome::Outcome;
 pub(crate) use pane::{find_request, start_request, title_of};
 pub(crate) use server::SERVER_VERSION;
+pub(crate) use theme::answer as answer_theme;
 
 use steg_kernel::{Settings, Tree};
 use steg_sdk::{
@@ -308,7 +309,9 @@ pub(crate) fn dispatch_raw(
         (noun, verb) if setting::HANDLED.contains(&(noun, verb)) => {
             setting::dispatch(settings, request, verb)
         }
-        (noun, verb) if theme::HANDLED.contains(&(noun, verb)) => theme::dispatch(request, verb),
+        (noun, verb) if theme::HANDLED.contains(&(noun, verb)) => {
+            theme::dispatch(request, verb, None)
+        }
         (noun, verb) if server::HANDLED.contains(&(noun, verb)) => {
             server::dispatch(tree, now, verb)
         }

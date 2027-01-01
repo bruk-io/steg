@@ -48,6 +48,7 @@ mod signals;
 mod state_dir;
 #[cfg(test)]
 mod test_support;
+mod themes;
 mod zsh;
 
 pub use arbiter::{Arbitration, Reason as ArbitrationReason, ServerHandle, attempt};

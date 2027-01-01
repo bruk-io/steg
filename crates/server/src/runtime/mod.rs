@@ -451,6 +451,7 @@ impl Runtime {
             "pane.capture" => self.capture_and_dispatch(description, context, resolved),
             "pane.page" => self.page_and_dispatch(description, context, resolved),
             "pane.find" => self.find_and_dispatch(description, context, resolved),
+            "theme.list" | "theme.show" => self.read_themes(description, resolved),
             _ => {
                 let mut guard = self.lock();
                 // One explicit deref first: `&mut guard.tree`/`&mut
@@ -490,6 +491,14 @@ impl Runtime {
                 response
             }
         }
+    }
+
+    /// `theme.list` and `theme.show`: read with the state lock not held, so that
+    /// a slow themes folder stalls nobody else's typing.
+    fn read_themes(&self, description: &Description, request: &Request) -> Response {
+        let folder = crate::paths::config_dir(&self.login.base_env, &self.login.home)
+            .map(|config| config.join("themes"));
+        dispatch::answer_theme(description, request, folder.as_deref())
     }
 
     /// `server.show`: the tree's own answer, with what became of the layout
@@ -614,6 +623,37 @@ mod tests {
                 panic!("expected Ok after recovering from the poison, got {error:?}")
             }
         }
+    }
+
+    #[test]
+    fn the_themes_folder_is_read_without_the_state_lock() {
+        let runtime = Runtime::new(
+            std::sync::Arc::new(RealLauncher::default()),
+            login(),
+            TEST_GRACE,
+            TEST_TICK,
+            test_random(),
+        );
+        let state_handle = std::sync::Arc::clone(&runtime.state);
+        let held = state_handle.lock().unwrap();
+        // The runtime is handed back, since dropping it takes the lock.
+        let (response, _runtime) = run_bounded(
+            "theme.list while the state lock is held",
+            Duration::from_secs(5),
+            move || {
+                let request = steg_sdk::Request {
+                    method: "theme.list".to_string(),
+                    params: serde_json::Map::new(),
+                };
+                let response = runtime.read_themes(&steg_sdk::description(), &request);
+                (response, runtime)
+            },
+        );
+        drop(held);
+        assert!(
+            matches!(response, steg_sdk::Response::Ok(_)),
+            "{response:?}"
+        );
     }
 
     /// A runtime whose identifiers have used half of the block its mark

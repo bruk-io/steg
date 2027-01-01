@@ -35,6 +35,7 @@ mod setting;
 mod tab;
 mod target;
 mod terminal;
+mod theme;
 mod tree;
 mod wrap;
 
@@ -52,6 +53,7 @@ pub use setting::Settings;
 pub use tab::{DirectionalFocus, PaneClosed, Tab};
 pub use target::{Candidate, pane_part_new, strip_local_scheme};
 pub use terminal::{CommandMark, Reported, Terminal};
+pub use theme::{ThemeFault, parse_theme};
 pub use tree::{ClosedPane, ExitOutcome, FocusMove, Focused, MovedPane, SizeChanged, Tree};
 
 #[cfg(test)]

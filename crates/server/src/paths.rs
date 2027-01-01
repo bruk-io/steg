@@ -10,6 +10,7 @@
 //! than left untested. Every other branch is proved against a real file
 //! or a real socket (`crates/server/src/paths.rs`'s own tests).
 
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,26 @@ pub fn lock_path(socket_path: &Path) -> PathBuf {
     let mut path = socket_path.as_os_str().to_owned();
     path.push(".lock");
     PathBuf::from(path)
+}
+
+/// Steg's config folder: `$XDG_CONFIG_HOME/steg` from the login environment,
+/// or `.config/steg` in the login home when that is unset, empty or not an
+/// absolute path, as `steg_sdk::state_dir` reads its variable. `None` when the
+/// home is needed and is not absolute either. Never read from the server
+/// process's own environment, which it may have from a client (R99).
+#[must_use]
+pub(crate) fn config_dir(login_env: &[(OsString, OsString)], home: &str) -> Option<PathBuf> {
+    let xdg = login_env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "XDG_CONFIG_HOME")
+        .map(|(_, value)| Path::new(value));
+    if let Some(dir) = xdg.filter(|dir| dir.is_absolute()) {
+        return Some(dir.join("steg"));
+    }
+    Some(Path::new(home))
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".config/steg"))
 }
 
 /// Why a directory, or an existing file, was refused.
@@ -134,7 +155,23 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{ExistingFile, Reason, directory_is_safe, existing_file, lock_path, owned_by_us};
+    use super::{
+        ExistingFile, Reason, config_dir, directory_is_safe, existing_file, lock_path, owned_by_us,
+    };
+
+    #[test]
+    fn the_config_folder_follows_xdg_config_home_and_falls_back_to_the_home() {
+        let env = |value: &str| vec![("XDG_CONFIG_HOME".into(), value.into())];
+        let under_home = Some(std::path::PathBuf::from("/h/.config/steg"));
+        assert_eq!(
+            config_dir(&env("/x"), "/h"),
+            Some(std::path::PathBuf::from("/x/steg"))
+        );
+        assert_eq!(config_dir(&[], "/h"), under_home);
+        assert_eq!(config_dir(&env(""), "/h"), under_home);
+        assert_eq!(config_dir(&env("relative"), "/h"), under_home);
+        assert_eq!(config_dir(&[], ""), None);
+    }
 
     /// `label` names the test in a comment or a variable, never in the
     /// path itself - kept short against `sockaddr_un`'s 104-byte

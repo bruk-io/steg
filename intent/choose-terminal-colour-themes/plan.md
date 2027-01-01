@@ -33,6 +33,7 @@ kind: plan
 - crates/server/tests/dispatch/setting.rs
 - crates/steg/src/cli/output.rs
 - crates/steg/tests/cli_themes.rs (new)
+- crates/steg/Cargo.toml
 - justfile
 - crates/app/src/theme_colours.rs (new)
 - crates/app/src/lib.rs

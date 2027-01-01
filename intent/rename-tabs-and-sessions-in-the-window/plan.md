@@ -97,6 +97,8 @@ A press outside the field now saves, as Return does, instead of sending nothing:
 
 Add the window tests of the double click, the cut-off tab, the press inside and the press elsewhere to `attachment_tests/rename.rs`. `just check`, then rebuild the owner's app.
 
+**As built.** The first click asks the server for the tab, which need not be shown by the second press, so a double click opens the field on the tab pressed even while that is on its way, and does not move the row itself. `strip.rs` remembers which tab's name the last press was on. A name sent by a press elsewhere is waited for in `rename::Left`, which keeps the reason for a refusal.
+
 ### Step 5: Rename the open session, and come back to it
 - delivers: R2, R3, R5, R6, R8, R9, R10, R11, R13, R14
 

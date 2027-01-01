@@ -3338,6 +3338,7 @@ pub struct AppWindow {
     /// Renaming a tab where its name is. Here and not on [`Phase`], as the keyboard stays held
     /// once the connection is lost.
     renaming: Renaming,
+    left_rename: crate::rename::Left,
     /// What can be seen of the name field, as it was last drawn.
     rename_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// What the pointer is doing to the bar's tabs.
@@ -3470,6 +3471,7 @@ impl AppWindow {
             _appearance_subscription: appearance_subscription,
             ime: ImeState::default(),
             renaming: Renaming::default(),
+            left_rename: crate::rename::Left::default(),
             rename_drawn: Rc::default(),
             tab_pointer: Pointer::default(),
             held_tabs: tabs::HeldWidth::default(),
@@ -7299,6 +7301,11 @@ impl Render for AppWindow {
                                 this.phase.click_in_bar(click, event.click_count());
                             });
                             cx.notify();
+                        })
+                    },
+                    |tab| {
+                        cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+                            this.press_on_tab_name(tab, event.click_count, cx);
                         })
                     },
                     |spot| {

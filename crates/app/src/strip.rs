@@ -1,8 +1,11 @@
 //! The strip at the top of the window stands in for macOS's title bar: what a press on it has
-//! begun, decided without a window.
+//! begun, decided without a window. It also knows
+//! a double click on a tab's name, which takes both presses to be on that name.
 //!
 //! Every press is judged afresh. The window records it first, before anything can stop it, and
 //! only the bar's own listener, last in the same press, can make it one on empty bar.
+
+use steg_sdk::TabId;
 
 /// What macOS is asked to do with the window, as its own title bar would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +23,8 @@ enum Place {
     Elsewhere,
     /// A tab, a chip or a button in the bar.
     Control,
+    /// A tab's name, which is part of that control.
+    TabName(TabId),
     EmptyBar,
 }
 
@@ -41,12 +46,22 @@ impl Strip {
 
     /// The press is on a control in the bar. Heard before [`Self::press_on_bar`].
     pub(crate) fn press_on_control(&mut self) {
-        self.latest = Place::Control;
+        // The tab around a name hears of the press after the name has.
+        if !matches!(self.latest, Place::TabName(_)) {
+            self.latest = Place::Control;
+        }
+    }
+
+    /// The left button went down on the name of `tab`. Returns whether this is the second press
+    /// of a double click whose first was on that name too.
+    pub(crate) fn press_on_tab_name(&mut self, tab: TabId, click_count: usize) -> bool {
+        self.latest = Place::TabName(tab);
+        click_count == 2 && self.before == self.latest
     }
 
     /// The left button went down on the bar, on a control or not.
     pub(crate) fn press_on_bar(&mut self, click_count: usize) -> Option<TitleBarAction> {
-        if self.latest == Place::Control {
+        if matches!(self.latest, Place::Control | Place::TabName(_)) {
             return None;
         }
         self.latest = Place::EmptyBar;
@@ -72,6 +87,8 @@ impl Strip {
 
 #[cfg(test)]
 mod tests {
+    use steg_sdk::TabId;
+
     use super::{Strip, TitleBarAction};
 
     fn press_empty(strip: &mut Strip, click_count: usize) -> Option<TitleBarAction> {
@@ -114,6 +131,28 @@ mod tests {
         let mut strip = Strip::default();
         press_control(&mut strip, 1);
         assert_eq!(strip.movement(true), None);
+    }
+
+    fn press_name(strip: &mut Strip, tab: u64, click_count: usize) -> bool {
+        strip.press();
+        let is_double = strip.press_on_tab_name(TabId::from_raw(tab), click_count);
+        strip.press_on_control();
+        assert_eq!(strip.press_on_bar(click_count), None);
+        assert_eq!(strip.movement(true), None);
+        is_double
+    }
+
+    #[test]
+    fn a_double_click_on_a_name_takes_both_presses_on_the_name_of_one_tab() {
+        let mut strip = Strip::default();
+        assert!(!press_name(&mut strip, 1, 1));
+        assert!(press_name(&mut strip, 1, 2));
+        assert!(!press_name(&mut strip, 1, 3));
+        assert!(!press_name(&mut strip, 2, 2));
+        press_control(&mut strip, 1);
+        assert!(!press_name(&mut strip, 1, 2));
+        press_empty(&mut strip, 1);
+        assert!(!press_name(&mut strip, 1, 2));
     }
 
     #[test]

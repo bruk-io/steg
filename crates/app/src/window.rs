@@ -31,7 +31,9 @@ use steg_ui::foundations::{self, Appearance, Theme};
 use steg_ui::molecules::pane_caption;
 
 use crate::accessibility::{self, Accessibility};
-use crate::actions::{Action, PaneAction, ScrollAction, SessionAction, TabAction, action_for};
+use crate::actions::{
+    Action, PaneAction, ScrollAction, SessionAction, SizeAction, TabAction, action_for,
+};
 use crate::bar_setting::{self, BarPosition};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
@@ -41,7 +43,7 @@ use crate::divider::{self, Divider, Drag};
 use crate::empty;
 use crate::ended::{self, Answer, Does, Offer, OpenLines, ReturnPress, Seen};
 use crate::find::{self, Find};
-use crate::font_setting::TerminalFont;
+use crate::font_setting::{self, SizeCall, SizeCalls, TerminalFont};
 use crate::ime::{self, ImeState};
 use crate::input_method;
 use crate::keys;
@@ -264,6 +266,8 @@ struct Attachment {
     option_key: OptionKey,
     /// The themes asked for and not answered yet. Not the palette's, which may close first.
     themes_sent: HashMap<CallTag, ThemeSetting>,
+    /// What has been asked about the text size and not answered yet.
+    size_calls: SizeCalls,
     /// The panes whose typed text no Return has ended yet.
     lines: OpenLines,
     /// The `pane.start` calls not answered yet, by the pane and the run whose ending was seen.
@@ -1975,6 +1979,65 @@ impl Phase {
         }
     }
 
+    /// Asks the server for another text size, as a key or a row of the palette asked. It closes
+    /// an open find field. `in_force` is the size the window draws at.
+    fn change_text_size(&mut self, action: SizeAction, in_force: u16) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment.palette.is_some() {
+            return;
+        }
+        attachment.find = None;
+        let Attachment {
+            size_calls,
+            writer,
+            next_call_tag,
+            ..
+        } = &mut **attachment;
+        size_calls.press(action, in_force, |call| {
+            send_size_call(writer, next_call_tag, call)
+        });
+    }
+
+    /// Follows `event` for what has been asked about the text size, once `font` has taken what
+    /// an event says. A reply no event has told of is taken into `font`: true if it was.
+    fn follow_text_size(&mut self, event: &ClientEvent, font: &mut TerminalFont) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        let Attachment {
+            size_calls,
+            writer,
+            next_call_tag,
+            ..
+        } = &mut **attachment;
+        match event {
+            ClientEvent::Tree(steg_sdk::TreeEvent::SettingChanged { name, .. })
+                if name == font_setting::FONT_SIZE =>
+            {
+                size_calls.heard();
+                false
+            }
+            ClientEvent::CallReply { tag, result } => {
+                let told = size_calls.answered(*tag, result, font.size(), |call| {
+                    send_size_call(writer, next_call_tag, call)
+                });
+                if let Some(size) = told {
+                    font.set_size(size);
+                }
+                told.is_some()
+            }
+            ClientEvent::Tree(_)
+            | ClientEvent::Update { .. }
+            | ClientEvent::Ended { .. }
+            | ClientEvent::Attached { .. }
+            | ClientEvent::Detached { .. }
+            | ClientEvent::Page { .. }
+            | ClientEvent::Disconnected => false,
+        }
+    }
+
     /// Text from an input method, if the palette or the find field is open. False if neither is.
     fn type_text_in_overlay(&mut self, text: &str) -> bool {
         let Some(palette) = self.palette_mut() else {
@@ -2452,6 +2515,26 @@ fn send_call(attachment: &mut Attachment, method: &str, params: Map<String, Valu
 fn next_tag(attachment: &Attachment) -> CallTag {
     let tag = attachment.next_call_tag.get();
     attachment.next_call_tag.set(tag + 1);
+    tag
+}
+
+/// Sends `call` with this connection's next tag, as [`send_call`] does.
+fn send_size_call(writer: &mut Writer, next_call_tag: &Cell<CallTag>, call: SizeCall) -> CallTag {
+    let tag = next_call_tag.get();
+    next_call_tag.set(tag + 1);
+    let mut params = Map::from_iter([(
+        "target".to_owned(),
+        serde_json::json!(font_setting::FONT_SIZE),
+    )]);
+    let method = match call {
+        SizeCall::Set(size) => {
+            params.insert("value".to_owned(), serde_json::json!(size.to_string()));
+            "setting.set"
+        }
+        SizeCall::Unset => "setting.unset",
+        SizeCall::Show => "setting.show",
+    };
+    writer.call(tag, method.to_owned(), params);
     tag
 }
 
@@ -4259,6 +4342,7 @@ impl AppWindow {
             find_call: None,
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
+            size_calls: SizeCalls::default(),
             option_key: attached.option_key,
             lines: OpenLines::default(),
             starts: HashMap::new(),
@@ -4372,6 +4456,9 @@ impl AppWindow {
             && let Some(font) = self.terminal_font.told_by(event)
         {
             self.terminal_font = font;
+            cx.notify();
+        }
+        if self.phase.follow_text_size(&event, &mut self.terminal_font) {
             cx.notify();
         }
         if let ClientEvent::Tree(steg_sdk::TreeEvent::SettingChanged { name, value }) = &event
@@ -5899,6 +5986,12 @@ impl AppWindow {
             }
             Action::Session(action) => {
                 self.minding_composition(|this| this.phase.act_on_sessions(action, is_held));
+                cx.notify();
+            }
+            // A held key steps.
+            Action::TextSize(action) => {
+                let in_force = self.terminal_font.size();
+                self.minding_composition(|this| this.phase.change_text_size(action, in_force));
                 cx.notify();
             }
             Action::NewTab
@@ -11308,7 +11401,7 @@ mod attachment_tests {
     use crate::client::{Client, ClientEvent, Writer};
     use crate::clock::{Clock, SystemClock};
     use crate::ended::OpenLines;
-    use crate::font_setting::TerminalFont;
+    use crate::font_setting::{SizeCalls, TerminalFont};
     use crate::mouse;
     use crate::option_key::OptionKey;
     use crate::size::{self, GridSize};
@@ -11418,6 +11511,7 @@ mod attachment_tests {
             find_call: None,
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
+            size_calls: SizeCalls::default(),
             option_key: OptionKey::default(),
             lines: OpenLines::default(),
             starts: HashMap::new(),

@@ -1079,6 +1079,9 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
         ("Session: New", "cmd-n"),
         ("Session: Previous", "cmd-ctrl-up"),
         ("Session: Next", "cmd-ctrl-down"),
+        ("Text: Larger", "cmd-="),
+        ("Text: Smaller", "cmd--"),
+        ("Text: Default size", "cmd-0"),
     ];
     // "Session: End", "Session: Set colour…" and "Settings: Theme…" have neither, and ask before
     // they do anything: `closing.rs`, `colour.rs` and `theme.rs` here. "Pane: Find…" and the four
@@ -1157,12 +1160,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(39));
+    assert_eq!(count(&mut shown), Some(42));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(39));
+    assert_eq!(count(&mut shown), Some(42));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

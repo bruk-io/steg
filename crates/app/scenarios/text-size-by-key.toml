@@ -1,0 +1,78 @@
+# The three size keys and their rows (`choose-the-terminal-font-and-text-size` R10, R11, R14).
+# The pane prints its size as `stty` gives it at start and again whenever it changes. A key pressed
+# here is scripted: it does not show what a real keyboard reports for Cmd-+.
+program = ["sh", "-c", "cd /tmp; trap 'stty size' WINCH; stty size; while :; do sleep 0.1; done"]
+
+[[step]]
+wait_ms = 500
+
+# Cmd-=, then Cmd-+ both as the shifted character and as `=` with shift: 16px.
+[[step]]
+key = "cmd-="
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+key = "cmd-+"
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+key = "cmd-shift-="
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+wait_ms = 800
+
+# Cmd--: 15px.
+[[step]]
+key = "cmd--"
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+wait_ms = 800
+
+# A size set from the CLI, then Cmd-0 returns to 13px.
+[[step]]
+call = "setting.set"
+[step.params]
+target = "font-size"
+value = "24"
+
+[[step]]
+wait_ms = 800
+
+[[step]]
+key = "cmd-0"
+expect_tab = { panes = 1, current = 1 }
+
+[[step]]
+wait_ms = 800
+
+# The three rows and their keys.
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 42 }
+
+[[step]]
+key = "t"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "e"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "x"
+confirm = "no-output"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "t"
+expect_palette = { typed = ">text", rows = 3 }

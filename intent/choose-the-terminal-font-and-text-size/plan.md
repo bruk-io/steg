@@ -80,7 +80,7 @@ Add `crates/app/scenarios/font-size-by-server-call.toml`, modelled on `theme-by-
 
 `crates/app/src/window.rs`: `run` does these, without the `is_held` guard, so a held key steps. With the palette or the find field open the keys do what other app shortcuts do there, and never reach a program.
 
-Add `crates/app/scenarios/text-size-by-key.toml`. Raise the row counts in `palette-actions.toml` and `palette-actions-listed.toml`.
+Add `crates/app/scenarios/text-size-by-key.toml`. Raise the row counts in every scenario whose count the three actions change: `palette-actions.toml`, `palette-actions-listed.toml`, `palette-help.toml`, `palette-parity.toml`, `session-colour*.toml`, `session-end.toml`, `session-wash*.toml`, `rename-session*.toml`, `rename-tab*.toml`, `fill-the-tab.toml` and `move-border-from-palette.toml`. The counts in the tests in `palette.rs` and `attachment_tests/palette.rs` follow too.
 
 ### Step 5: Family, ligatures and fallback fonts are drawn
 - delivers: R4, R5, R7, R8

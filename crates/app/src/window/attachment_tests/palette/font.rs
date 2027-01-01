@@ -198,3 +198,96 @@ fn a_window_opened_too_small_for_its_text_tells_the_tab_no_size(cx: &mut TestApp
     let methods: Vec<_> = declared.iter().map(|(method, _)| method.as_str()).collect();
     assert_eq!(methods, ["pane.declare-size"]);
 }
+
+fn call(method: &str, value: Option<&str>) -> Sent {
+    let mut params = Map::from_iter([("target".to_owned(), json!("font-size"))]);
+    if let Some(value) = value {
+        params.insert("value".to_owned(), json!(value));
+    }
+    Sent::Call(method.to_owned(), params)
+}
+
+impl Shown<'_> {
+    /// Every setting call sent and not read yet. Nothing may have been typed into a pane.
+    fn setting_calls(&mut self) -> Vec<Sent> {
+        self.with(|window, _, _| mark(&mut window.phase));
+        let mut calls = Vec::new();
+        loop {
+            match self.server.next() {
+                Sent::Typed { bytes, .. } if bytes == b"mark" => return calls,
+                Sent::Call(method, params) if method.starts_with("setting.") => {
+                    calls.push(Sent::Call(method, params));
+                }
+                Sent::Call(..) => {}
+                typed @ Sent::Typed { .. } => panic!("{typed:?} reached a pane"),
+            }
+        }
+    }
+}
+
+/// R11: nothing but `font-size` is unset.
+#[gpui::test]
+fn cmd_0_unsets_the_text_size_and_nothing_else(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.setting_is("font-size", "18");
+    shown.press("cmd-0", false);
+    assert_eq!(shown.setting_calls(), [call("setting.unset", None)]);
+}
+
+/// R10: the window counts from what it has sent, and a held key steps.
+#[gpui::test]
+fn the_size_keys_send_the_size_from_the_one_in_force(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.press("cmd-=", false);
+    shown.press("cmd-=", true);
+    shown.press("cmd-+", false);
+    shown.press("cmd--", false);
+    let sets = ["14", "15", "16", "15"].map(|size| call("setting.set", Some(size)));
+    assert_eq!(shown.setting_calls(), sets);
+}
+
+/// R10: neither the palette nor the size keys leak to a program, and the palette sends nothing.
+#[gpui::test]
+fn with_the_palette_open_the_size_keys_do_nothing(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.press("cmd-shift-p", false);
+    for key in ["cmd-=", "cmd-+", "cmd--", "cmd-0"] {
+        shown.press(key, false);
+    }
+    assert_eq!(shown.setting_calls(), []);
+    assert!(shown.with(|window, _, _| is_open(&window.phase)));
+}
+
+#[gpui::test]
+fn a_size_key_closes_the_find_field(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.press("cmd-f", false);
+    shown.let_go("cmd-f");
+    assert!(shown.with(|window, _, _| window.phase.find().is_some()));
+    shown.press("cmd-=", false);
+    assert!(shown.with(|window, _, _| window.phase.find().is_none()));
+    assert_eq!(shown.setting_calls(), [call("setting.set", Some("14"))]);
+}
+
+/// R14.
+#[gpui::test]
+fn choosing_a_size_action_in_the_palette_runs_it_and_closes_the_palette(cx: &mut TestAppContext) {
+    let rows = [
+        ("text: larger", call("setting.set", Some("14"))),
+        ("text: smaller", call("setting.set", Some("12"))),
+        ("text: default", call("setting.unset", None)),
+    ];
+    for (typed, sent) in rows {
+        let mut shown = Shown::new(cx);
+        shown.press("cmd-shift-p", false);
+        shown.with(|window, _, _| {
+            window.phase.press_palette_key(Key::Text(typed.to_owned()));
+        });
+        shown.press("enter", false);
+        assert!(
+            !shown.with(|window, _, _| is_open(&window.phase)),
+            "{typed}"
+        );
+        assert_eq!(shown.setting_calls(), [sent], "{typed}");
+    }
+}

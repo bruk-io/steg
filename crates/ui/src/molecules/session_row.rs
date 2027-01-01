@@ -26,7 +26,7 @@ const CLOSED_WEIGHT: f32 = 500.0;
 
 /// Draws the row of the session `name`. The open session's row has the tint of the session's
 /// colour, which is `theme`'s. `focus_ring` draws the ring outside the row and shows the x, as
-/// keyboard focus does.
+/// keyboard focus does. With no `on_end` there is no x, and its place stays empty.
 #[expect(
     clippy::too_many_arguments,
     reason = "the row's own props, and what each of its three places to press does"
@@ -42,7 +42,7 @@ pub fn render(
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_new_tab: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_end: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_end: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 ) -> impl IntoElement {
     // The open row keeps its tint under the pointer and while pressed: the card's `.lv-srow.on`
     // comes after `:hover` and `:active`.
@@ -75,7 +75,7 @@ pub fn render(
             on_new_tab,
         )
     });
-    let end = (hovered || focus_ring).then(|| {
+    let end = on_end.filter(|_| hovered || focus_ring).map(|on_end| {
         control(
             "end-session",
             IconKind::Close,

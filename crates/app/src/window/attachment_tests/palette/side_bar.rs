@@ -2,6 +2,7 @@
 //! and dispatches for real, over a server that answers only when it is told to.
 
 use gpui::{Bounds, Pixels};
+use steg_sdk::{ApiError, ErrorCode};
 
 use super::*;
 use crate::bar_setting::{self, BarPosition};
@@ -198,4 +199,197 @@ fn no_name_field_is_open_with_the_side_bar(cx: &mut TestAppContext) {
 
     shown.with(|window, _, _| window.open_session_rename());
     shown.assert_the_next_key_reaches_the_pane();
+}
+
+impl Shown<'_> {
+    fn point_to(&mut self, position: gpui::Point<Pixels>) {
+        self.dispatch(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            ..gpui::MouseMoveEvent::default()
+        }));
+    }
+
+    /// Where the open session's row has its new tab button: the first of its two places.
+    fn new_tab_place(&mut self, selector: &'static str) -> gpui::Point<Pixels> {
+        let row = self.drawn_at(selector).expect(selector);
+        gpui::point(row.right() - px(39.0), row.center().y)
+    }
+
+    fn point_and_click(&mut self, position: gpui::Point<Pixels>) {
+        self.point_to(position);
+        self.click(position.x.as_f32(), position.y.as_f32(), 1);
+    }
+
+    fn tab_is_hovered(&mut self, tab: u64) -> bool {
+        self.with(|window, _, _| {
+            let spot = crate::tabs::Spot::Tab(TabId::from_raw(tab));
+            window.tab_pointer.is_over(spot)
+        })
+    }
+}
+
+fn with_side_bar(cx: &mut TestAppContext) -> Shown<'_> {
+    let mut shown = Shown::new(cx);
+    shown.bar_is("side");
+    shown.methods();
+    shown
+}
+
+#[gpui::test]
+fn the_open_rows_plus_asks_for_a_tab_and_a_closed_row_has_none(cx: &mut TestAppContext) {
+    let mut shown = with_side_bar(cx);
+    let closed = shown.new_tab_place("side-session-2");
+    shown.point_and_click(closed);
+    let sent = shown.methods();
+    assert!(!sent.contains(&"tab.new".to_owned()), "{sent:?}");
+    assert!(sent.contains(&"session.list".to_owned()), "{sent:?}");
+
+    let mut shown = with_side_bar(cx);
+    let open = shown.new_tab_place("side-session-1");
+    shown.point_and_click(open);
+    assert_eq!(shown.methods(), ["tab.new"]);
+}
+
+#[gpui::test]
+fn the_plus_above_the_rows_asks_for_a_session(cx: &mut TestAppContext) {
+    let mut shown = with_side_bar(cx);
+    shown.click_on("side-new-session");
+    assert_eq!(shown.methods(), ["session.new"]);
+}
+
+#[gpui::test]
+fn the_side_bars_palette_button_opens_the_palette(cx: &mut TestAppContext) {
+    let mut shown = with_side_bar(cx);
+    shown.click_on("side-palette");
+    assert!(shown.with(|window, _, _| is_open(&window.phase)));
+}
+
+/// The close button is there under the pointer, on the selected tab too, and stays as the
+/// pointer moves within its row.
+#[gpui::test]
+fn a_tabs_close_under_the_pointer_asks_for_it_and_asks_first_when_refused(cx: &mut TestAppContext) {
+    for (tab, slot) in [(1, "side-slot-1"), (5, "side-slot-5")] {
+        let mut shown = with_side_bar(cx);
+        let slot = shown.drawn_at(slot).expect(slot).center();
+        shown.point_to(slot - gpui::point(px(100.0), px(0.0)));
+        shown.point_to(slot - gpui::point(px(50.0), px(0.0)));
+        assert!(shown.tab_is_hovered(tab));
+        shown.point_and_click(slot);
+        assert_eq!(shown.methods(), ["tab.close"]);
+    }
+
+    let mut shown = with_side_bar(cx);
+    let slot = shown.drawn_at("side-slot-1").expect("the slot").center();
+    shown.point_and_click(slot);
+    shown.answer(
+        "tab.close",
+        Response::Error(ApiError::new(ErrorCode::ProgramRunning, "running")),
+    );
+    let panes = serde_json::to_value([caption::tests::record(1, "make")]).expect("records");
+    shown.answer("pane.list", Response::Ok(panes));
+    let asks = shown.with(|window, _, _| window.phase.palette()?.asks());
+    assert_eq!(asks.as_deref(), Some("Close tab: tab 1"));
+}
+
+#[gpui::test]
+fn a_row_is_hovered_and_pressed_until_the_pointer_leaves_the_bar(cx: &mut TestAppContext) {
+    let mut shown = with_side_bar(cx);
+    let tab = shown.drawn_at("side-tab-5").expect("the tab").center();
+    let spot = crate::tabs::Spot::Tab(TabId::from_raw(5));
+    shown.point_to(tab);
+    assert!(shown.tab_is_hovered(5));
+    shown.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: tab,
+        click_count: 1,
+        ..MouseDownEvent::default()
+    }));
+    assert!(shown.with(|window, _, _| window.tab_pointer.is_held(spot)));
+    shown.point_to(gpui::point(px(500.0), px(300.0)));
+    assert!(!shown.tab_is_hovered(5));
+
+    // The open session's row, which is no chip to be forgotten.
+    let row = shown.drawn_at("side-session-1").expect("the row").center();
+    shown.point_to(row);
+    shown.with(|_, _, cx| cx.notify());
+    let open = shown.with(|window, _, _| {
+        let id = attachment_of(&mut window.phase).session_id;
+        window.tab_pointer.is_over(crate::tabs::Spot::Session(id))
+    });
+    assert!(open);
+}
+
+/// R14: with `side` remembered, the side bar with nothing to press and no rows.
+#[gpui::test]
+fn connecting_or_disconnected_with_side_remembered_is_an_empty_side_bar(cx: &mut TestAppContext) {
+    {
+        let mut first = Shown::new(cx);
+        first.bar_is("side");
+    }
+    for phase in [Phase::Connecting, Phase::Disconnected("gone".to_owned())] {
+        let (_, server) = window();
+        let mut later = Shown::of((phase, server), cx);
+        assert!(later.drawn_at("side-bar").is_some());
+        for control in ["side-palette", "side-new-session", "side-session-1"] {
+            assert_eq!(later.drawn_at(control), None, "{control}");
+        }
+    }
+}
+
+/// R14: before a server has said where the bar is, and with `top`, the strip with no tabs,
+/// which still moves the window.
+#[gpui::test]
+fn connecting_with_top_or_nothing_remembered_is_the_strip_alone(cx: &mut TestAppContext) {
+    for remembered in [None, Some("top")] {
+        if let Some(value) = remembered {
+            let mut first = Shown::new(cx);
+            first.bar_is(value);
+        }
+        let (_, server) = window();
+        let mut later = Shown::of((Phase::Connecting, server), cx);
+        assert_eq!(later.drawn_at("side-bar"), None);
+        assert_eq!(later.drawn_at("tabs"), None);
+        later.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: gpui::point(px(300.0), px(20.0)),
+            click_count: 1,
+            ..MouseDownEvent::default()
+        }));
+        later.dispatch(PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position: gpui::point(px(320.0), px(30.0)),
+            pressed_button: Some(MouseButton::Left),
+            ..gpui::MouseMoveEvent::default()
+        }));
+        assert_eq!(later.asked.take(), [TitleBarAction::Move]);
+    }
+}
+
+/// R14: where the first control is: after the lights' room in the top bar, below their strip
+/// in the side bar.
+#[gpui::test]
+fn the_first_control_is_clear_of_the_lights_in_each_position(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    let name = shown.drawn_at("open-name").expect("the session's name");
+    assert_eq!(name.left(), px(88.0));
+    shown.bar_is("side");
+    let palette = shown
+        .drawn_at("side-palette")
+        .expect("the palette's button");
+    assert_eq!((palette.top(), palette.right()), (px(40.0), px(222.0)));
+}
+
+/// The frame that moves the bar drops a composition, and may be the last for a while.
+#[gpui::test]
+fn a_composition_dropped_as_the_bar_moves_is_told_in_that_frame(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.with(|window, _, cx| {
+        window.open_rename();
+        cx.notify();
+    });
+    shown.compose("ni");
+    shown.bar_is("side");
+    shown.with(|window, _, _| {
+        assert!(window.ime.marked_range_utf16().is_none());
+        assert!(!window.composition_dropped);
+    });
 }

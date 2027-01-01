@@ -67,9 +67,10 @@
 //!   single ASCII letter itself
 //!   when Shift is also held, rather than trusting `key`'s own case.
 //!
-//! Cmd is sent to the program in one case only (`type-as-in-any-mac-terminal` R8, R13): Cmd
-//! alone with Left or Right, as the start-of-line or end-of-line key. Every other Cmd
-//! combination sends nothing.
+//! Cmd is sent to the program in two cases only (`type-as-in-any-mac-terminal` R8, R11, R13):
+//! Cmd alone with Left or Right, as the start-of-line or end-of-line key, and Cmd alone with
+//! Backspace, as Ctrl-X Delete on the main screen only. Every other Cmd combination sends
+//! nothing.
 //!
 //! Out of scope, left dropping their modifier exactly as before this task (R9 names only the
 //! arrow keys, Home, End, Page Up, Page Down and Delete - no table is built for anything
@@ -86,19 +87,21 @@ use steg_sdk::named_key_bytes;
 use crate::option_key::OptionKey;
 
 /// Maps one keystroke to the bytes a terminal program expects on its stdin, or `None` if
-/// nothing is sent (an fn combination, a Cmd combination other than Cmd-Left and Cmd-Right, a
-/// key left to the input method, or a key that isn't mapped). `alternate_screen` is whether the
-/// pane shows the alternate screen, which only Cmd-Left and Cmd-Right depend on.
-/// `disambiguate_keys` is whether the keyboard protocol is in force there. The bytes of a key
-/// and its Ctrl, Alt and Shift are the sdk's [`steg_sdk::encode_key`], with the protocol's
-/// forms where it is in force; what is here is what only the app knows. The protocol changes
-/// neither what is text nor what a Cmd key sends.
+/// nothing is sent (an fn combination, a Cmd combination other than Cmd-Left, Cmd-Right and
+/// Cmd-Backspace, Cmd-Backspace on the alternate screen, a key left to the input method, or a
+/// key that isn't mapped). `alternate_screen` is whether the pane shows the alternate screen,
+/// which only those three Cmd keys depend on. `disambiguate_keys` is whether the keyboard
+/// protocol is in force there. The bytes of a key and its Ctrl, Alt and Shift are the sdk's
+/// [`steg_sdk::encode_key`], with the protocol's forms where it is in force; what is here is
+/// what only the app knows. The protocol changes neither what is text nor what a Cmd key sends.
 ///
 /// Priority, in order:
 ///
 /// 1. Cmd alone (no Shift, Control, Alt or fn) with `"left"`/`"right"` -> on the main screen
 ///    Ctrl-A/Ctrl-E, and on the alternate screen what bare Home/End send, because Ctrl-A
-///    changes the file in some editors (R8). Any other `modifiers.platform` (Cmd) or
+///    changes the file in some editors (R8). Cmd alone with `"backspace"` -> on the main screen
+///    Ctrl-X Delete (`0x18 0x7f`), and on the alternate screen `None` (R11). Never Ctrl-U,
+///    which in stock zsh deletes the whole line. Any other `modifiers.platform` (Cmd) or
 ///    `modifiers.function` -> `None`. A Cmd key the app binds, Cmd-V among them, is handled one
 ///    level out and never reaches this function.
 /// 2. Alt without Control while `option_key` is `Characters`, with a printable key (one
@@ -126,9 +129,7 @@ pub(crate) fn key_to_bytes(
     alternate_screen: bool,
     option_key: OptionKey,
 ) -> Option<Vec<u8>> {
-    if let Some(bytes) =
-        command_arrow_bytes(key, modifiers, application_cursor_keys, alternate_screen)
-    {
+    if let Some(bytes) = command_bytes(key, modifiers, application_cursor_keys, alternate_screen) {
         return Some(bytes);
     }
 
@@ -162,8 +163,11 @@ pub(crate) fn key_to_bytes(
 
 /// Cmd alone with Left or Right: the start-of-line or end-of-line key (R8). The main screen gets
 /// the control characters a shell's emacs bindings read, and the alternate screen gets what bare
-/// Home and End send. `None` for any other key, and with any further modifier (R13).
-fn command_arrow_bytes(
+/// Home and End send. Cmd alone with Backspace: Ctrl-X Delete on the main screen, which deletes
+/// back to the start of the line at a bash prompt and at a prompt of the zsh steg starts (R10,
+/// R11). `None` for it on the alternate screen, for any other key, and with any further modifier
+/// (R13).
+fn command_bytes(
     key: &str,
     modifiers: Modifiers,
     application_cursor_keys: bool,
@@ -182,6 +186,7 @@ fn command_arrow_bytes(
     let (control_byte, named) = match key {
         "left" => (0x01, "home"),
         "right" => (0x05, "end"),
+        "backspace" => return (!alternate_screen).then(|| vec![0x18, 0x7f]),
         _ => return None,
     };
     if alternate_screen {
@@ -1336,6 +1341,79 @@ mod tests {
                         "cmd-{key}, alternate {alternate}, application {application}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_backspace_sends_ctrl_x_delete_on_the_main_screen_and_nothing_on_the_other() {
+        for application in [false, true] {
+            for (alternate, expected) in [(false, Some(b"\x18\x7f".as_slice())), (true, None)] {
+                let bytes = key_to_bytes(
+                    "backspace",
+                    None,
+                    command(false, false, false),
+                    application,
+                    false,
+                    alternate,
+                    OptionKey::Characters,
+                );
+                assert_eq!(
+                    bytes.as_deref(),
+                    expected,
+                    "alternate {alternate}, application {application}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_backspace_with_a_further_modifier_sends_nothing() {
+        let further = [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ];
+        for (control, alt, shift) in further {
+            for alternate in [false, true] {
+                for option_key in [OptionKey::Characters, OptionKey::Alt] {
+                    let modifiers = command(control, alt, shift);
+                    let bytes = key_to_bytes(
+                        "backspace",
+                        None,
+                        modifiers,
+                        false,
+                        false,
+                        alternate,
+                        option_key,
+                    );
+                    assert_eq!(bytes, None, "{modifiers:?}, alternate {alternate}");
+                }
+            }
+        }
+    }
+
+    /// `press-shift-return-and-other-exact-keys` R6: the protocol changes none of a Cmd key's
+    /// bytes and adds no Cmd combination.
+    #[test]
+    fn cmd_backspace_sends_the_same_with_the_protocol_in_force() {
+        let bare = command(false, false, false);
+        let cases: [(Modifiers, bool, Option<&[u8]>); 5] = [
+            (bare, false, Some(b"\x18\x7f")),
+            (bare, true, None),
+            (command(true, false, false), false, None),
+            (command(false, true, false), false, None),
+            (command(false, false, true), false, None),
+        ];
+        for (held, alternate, expected) in cases {
+            for option_key in [OptionKey::Characters, OptionKey::Alt] {
+                let actual =
+                    key_to_bytes("backspace", None, held, false, true, alternate, option_key);
+                assert_eq!(
+                    actual.as_deref(),
+                    expected,
+                    "{held:?}, alternate {alternate}"
+                );
             }
         }
     }

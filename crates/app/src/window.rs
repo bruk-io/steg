@@ -1122,9 +1122,11 @@ impl Phase {
         }
         let option_key = self.option_key();
         if let Some(hold) = self.hold_mut() {
-            // The pane that gets the key is not known yet. Of its modes only the keyboard
-            // protocol changes whether a key means anything (Ctrl-1 does only with it), so a
-            // key is kept if it means bytes either way.
+            // The pane that gets the key is not known yet, so this asks as for the main screen.
+            // Of its modes the keyboard protocol changes whether a key means anything (Ctrl-1
+            // does only with it), so a key is kept if it means bytes either way. The alternate
+            // screen takes away the bytes of one key only: a held Cmd-Backspace that is
+            // replayed onto it sends none.
             let means_bytes = [false, true].into_iter().any(|disambiguate_keys| {
                 keys::key_to_bytes(
                     &keystroke.key,
@@ -12991,6 +12993,48 @@ mod attachment_tests {
         assert_eq!(reached(&mut phase, &mut server), [], "nothing yet");
         server.show(&mut phase, side_by_side(), 1);
         assert_eq!(reached(&mut phase, &mut server), [(7, "\x1bb".to_owned())]);
+    }
+
+    /// `type-as-in-any-mac-terminal` R11: a key held for a pane not yet ready is sent for the
+    /// screen the pane shows when it is ready.
+    #[test]
+    fn a_held_cmd_backspace_sends_nothing_to_the_alternate_screen() {
+        for is_alternate in [false, true] {
+            let (mut phase, mut server) = two_tabs();
+            phase.focus_tab(TabId::from_raw(1));
+            assert!(phase.type_key(&key("cmd-backspace")), "held");
+            phase.handle_tree_event(&tab_focused(1));
+            let state = attachment_of(&mut phase)
+                .panes
+                .get_mut(&pane(1))
+                .expect("pane 1");
+            let mut shown = screen(0, vec![line(0)], None);
+            shown.alternate_screen = is_alternate;
+            apply_update(
+                state,
+                ScreenUpdate::Full {
+                    screen: shown,
+                    seq: 1,
+                },
+            );
+            assert_eq!(reached(&mut phase, &mut server), [], "nothing yet");
+            server.show(&mut phase, side_by_side(), 1);
+            assert_eq!(phase.type_key(&key("cmd-backspace")), !is_alternate);
+            phase.type_key(&key("c"));
+            let expected: &[&str] = if is_alternate {
+                &["c"]
+            } else {
+                &["\x18\x7f", "\x18\x7f", "c"]
+            };
+            let sent: String = reached(&mut phase, &mut server)
+                .into_iter()
+                .map(|(stream, text)| {
+                    assert_eq!(stream, 7);
+                    text
+                })
+                .collect();
+            assert_eq!(sent, expected.concat(), "alternate {is_alternate}");
+        }
     }
 
     #[test]

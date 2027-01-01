@@ -19,6 +19,7 @@
 //! new process group, which this does not reach — named, not fixed,
 //! TASK-1.78's own plan, §0.
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
@@ -32,6 +33,12 @@ pub(crate) fn send(pid: u32, signal: Signal) {
     let _ = killpg(Pid::from_raw(pid as i32), signal);
 }
 
+/// Whether the process group `group` still has a process, stopped ones included. Sends no
+/// signal. Only "no such process" means it has none.
+pub(crate) fn group_exists(group: i32) -> bool {
+    killpg(Pid::from_raw(group), None) != Err(Errno::ESRCH)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::CommandExt;
@@ -40,7 +47,29 @@ mod tests {
 
     use nix::sys::signal::Signal;
 
-    use super::send;
+    use super::{group_exists, send};
+
+    #[test]
+    fn a_stopped_group_is_still_there_and_a_finished_one_is_gone() {
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+        use nix::unistd::Pid;
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = child.id() as i32;
+
+        send(child.id(), Signal::SIGSTOP);
+        let stopped = waitpid(Pid::from_raw(group), Some(WaitPidFlag::WUNTRACED)).unwrap();
+        assert!(matches!(stopped, WaitStatus::Stopped(..)), "{stopped:?}");
+        assert!(group_exists(group));
+
+        send(child.id(), Signal::SIGKILL);
+        child.wait().unwrap();
+        assert!(!group_exists(group));
+    }
 
     /// Guarantees a real pid is dead by the time this value drops,
     /// including when a panic unwinds through it - a test's own fixture

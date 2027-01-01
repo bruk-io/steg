@@ -71,6 +71,7 @@ use crate::outbound::{EnqueueDataError, Outbound};
 use crate::process;
 use crate::program_input::{Intake, ProgramInput};
 use crate::pty::{LaunchSpec, ProgramLauncher, SpawnedProgram};
+use crate::signal;
 
 /// doc-9 R15's default scrollback, in lines. Not exposed as a parameter
 /// here: nothing in this task's acceptance criteria needs a different
@@ -1552,6 +1553,11 @@ fn worker_loop(
         // printing leaves no gap for one.
         if front.look_at().is_some_and(|at| at <= Instant::now()) {
             look_in_front(&mut front, gate, pane, &events);
+            let was = terminal.disambiguates_keys();
+            refresh_keyboard(&mut terminal, || gate.groups(), signal::group_exists);
+            if terminal.disambiguates_keys() != was {
+                maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
+            }
         }
         let now = Instant::now();
         hold = time_hold(hold, terminal.held_frame(), now);
@@ -1667,7 +1673,8 @@ fn worker_loop(
                 }
             }
             PaneCommand::PtyBytes(bytes) => {
-                terminal.write(&bytes);
+                refresh_keyboard(&mut terminal, || gate.groups(), signal::group_exists);
+                terminal.write_from(&bytes, || gate.groups());
                 send_replies(&mut terminal, current.as_ref());
                 drain_command_marks(&mut terminal, pane, &events, &mut front);
                 front.output(Instant::now(), &mut terminal, || gate.groups());
@@ -2150,6 +2157,23 @@ fn look_in_front(front: &mut Front, gate: &RunGate, pane: PaneId, events: &Sende
     if let Some(folder) = front.take_process_folder() {
         let _ = events.send(PaneEvent::ProcessFolderChanged { pane, folder });
     }
+}
+
+/// Tells `terminal` which of the groups that asked something of the keyboard protocol are
+/// gone, and which is in front (`press-shift-return-and-other-exact-keys` R9). Where nothing
+/// has been asked it asks the system nothing.
+fn refresh_keyboard(
+    terminal: &mut Terminal,
+    groups: impl FnOnce() -> Option<Groups>,
+    exists: impl Fn(i32) -> bool,
+) {
+    let mut gone = terminal.noted_groups();
+    if gone.is_empty() {
+        return;
+    }
+    gone.retain(|&group| !exists(group));
+    terminal.drop_groups(&gone);
+    terminal.set_groups(groups());
 }
 
 /// Sends the running program what its terminal has to tell it (doc-9 R14).
@@ -4601,5 +4625,41 @@ mod attach_tests {
                 writer.join().unwrap();
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod keyboard_refresh_tests {
+    use steg_kernel::Terminal;
+
+    use super::{Groups, refresh_keyboard};
+
+    const JOB: Groups = Groups { own: 1, front: 2 };
+    const SHELL: Groups = Groups { own: 1, front: 1 };
+
+    #[test]
+    fn with_nothing_asked_the_system_is_asked_nothing() {
+        let mut terminal = Terminal::new(20, 5, 100).unwrap();
+        terminal.write_from(b"text\r\n\x1b[31mmore", || panic!("no request"));
+        refresh_keyboard(
+            &mut terminal,
+            || panic!("no group to read"),
+            |_| panic!("no group to look for"),
+        );
+    }
+
+    #[test]
+    fn a_gone_group_loses_its_entry_and_the_front_group_is_taken() {
+        let mut terminal = Terminal::new(20, 5, 100).unwrap();
+        terminal.write_from(b"\x1b[>1u", || Some(JOB));
+
+        refresh_keyboard(&mut terminal, || Some(SHELL), |_| true);
+        assert!(!terminal.disambiguates_keys());
+        assert_eq!(terminal.noted_groups(), [2]);
+        refresh_keyboard(&mut terminal, || Some(JOB), |_| true);
+        assert!(terminal.disambiguates_keys());
+
+        refresh_keyboard(&mut terminal, || Some(SHELL), |_| false);
+        assert!(terminal.noted_groups().is_empty());
     }
 }

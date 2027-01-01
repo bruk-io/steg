@@ -1121,6 +1121,7 @@ impl Phase {
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
                 false,
+                false,
                 option_key,
             )
             .is_some();
@@ -1142,6 +1143,7 @@ impl Phase {
                 &keystroke.key,
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
+                false,
                 false,
                 option_key,
             )
@@ -6438,6 +6440,8 @@ fn arrow_key_bytes_for_whole_rows(
         None,
         Modifiers::none(),
         application_cursor_keys,
+        // Only the alternate screen is scrolled this way.
+        true,
         OptionKey::default(),
     )?;
     let mut bytes = Vec::new();
@@ -6695,8 +6699,8 @@ fn force_release_every_pane(
         .collect()
 }
 
-/// `on_key_down`'s raw key path, joined with where its fourth argument (`application_cursor_
-/// keys`, R10) comes from: `Model`'s own accessor, read at the moment the key is handled,
+/// `on_key_down`'s raw key path, joined with where `application_cursor_keys` (R10) and
+/// `alternate_screen` come from: `Model`'s own accessors, read at the moment the key is handled,
 /// rather than Step 6's literal `false` placeholder. Pulled out of the handler into its own
 /// plain function - the same shape `app.md` asks any window-touching decision to have - so
 /// this join itself has a test that runs without a window, not only `key_to_bytes` on its
@@ -6713,6 +6717,7 @@ fn key_bytes_for_model(
         key_char,
         modifiers,
         model.application_cursor_keys(),
+        model.alternate_screen(),
         option_key,
     )
 }

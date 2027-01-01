@@ -4086,6 +4086,24 @@ mod tests {
             .flags(terminal.alternate_screen().unwrap())
     }
 
+    /// The engine runs a C0 control, and ignores DEL, between `ESC` and what follows, and the
+    /// sequence goes on: a request split that way counts here too.
+    #[test]
+    fn a_control_between_esc_and_the_bracket_does_not_lose_a_request() {
+        for byte in [0x00, 0x07, 0x0a, 0x0d, 0x17, 0x19, 0x1c, 0x1f, 0x7f] {
+            let mut terminal = Terminal::new(80, 24, 100).unwrap();
+            terminal.write(&[0x1b, byte, b'[', b'>', b'1', b'u']);
+            assert_eq!(engine_flags(&terminal), 1, "{byte:#x}");
+            assert!(terminal.disambiguates_keys(), "{byte:#x}");
+        }
+        for byte in [0x18, 0x1a] {
+            let mut terminal = Terminal::new(80, 24, 100).unwrap();
+            terminal.write(&[0x1b, byte, b'[', b'>', b'1', b'u']);
+            assert_eq!(engine_flags(&terminal), 0, "{byte:#x}");
+            assert!(!terminal.disambiguates_keys(), "{byte:#x}");
+        }
+    }
+
     /// One piece of a run: mostly requests, some of them ones the engine ignores, among
     /// changes of screen, resets and text.
     fn keyboard_output(random: &mut Lcg) -> String {

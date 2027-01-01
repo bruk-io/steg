@@ -41,6 +41,8 @@ kind: plan
 - crates/app/scenarios/session-end.toml
 - crates/app/scenarios/session-wash.toml
 - crates/app/scenarios/session-wash-dark.toml
+- crates/app/scenarios/move-border-from-palette.toml
+- crates/app/scenarios/palette-parity.toml
 
 ## Order of work
 

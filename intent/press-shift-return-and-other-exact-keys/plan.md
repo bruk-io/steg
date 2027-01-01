@@ -19,6 +19,7 @@ kind: plan
 - crates/kernel/src/setting.rs
 - crates/kernel/src/lib.rs
 - crates/kernel/src/keyboard.rs (new)
+- crates/kernel/tests/key_encoding.rs (new)
 - crates/server/src/pane.rs
 - crates/server/src/signal.rs
 - crates/server/src/fit.rs

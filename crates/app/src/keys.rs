@@ -145,7 +145,9 @@ pub(crate) fn key_to_bytes(
         alt: modifiers.alt,
         shift: modifiers.shift,
     };
-    if let Some(bytes) = encode_key(key, held, application_cursor_keys) {
+    // The keyboard protocol is not in force: the app is not told yet what the
+    // program in the pane has asked for.
+    if let Some(bytes) = encode_key(key, held, application_cursor_keys, false) {
         return Some(bytes);
     }
 
@@ -181,7 +183,14 @@ fn command_arrow_bytes(
         _ => return None,
     };
     if alternate_screen {
-        encode_key(named, KeyModifiers::default(), application_cursor_keys)
+        // The protocol changes none of a Cmd key's bytes (R6 of
+        // `press-shift-return-and-other-exact-keys`), so it is not asked.
+        encode_key(
+            named,
+            KeyModifiers::default(),
+            application_cursor_keys,
+            false,
+        )
     } else {
         Some(vec![control_byte])
     }

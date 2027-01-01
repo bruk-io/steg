@@ -317,6 +317,26 @@ mod tests {
         }
     }
 
+    /// `choose-terminal-colour-themes` R1. Which names are themes is the
+    /// server's to check, before it calls `set`.
+    #[test]
+    fn a_terminal_theme_is_any_text_and_unset_returns_it_to_stegs_own() {
+        let mut settings = Settings::new();
+        for (name, own) in [
+            ("terminal-theme-light", "steg light"),
+            ("terminal-theme-dark", "steg dark"),
+        ] {
+            assert_eq!(settings.value_of(name).unwrap(), own);
+            // A dark theme may be chosen for light windows, and the reverse.
+            for theme in ["steg dark", "steg light", "Dusk"] {
+                assert_eq!(settings.set(name, theme), Ok(()), "{name} {theme}");
+                assert_eq!(settings.value_of(name).unwrap(), theme);
+            }
+            settings.unset(name).unwrap();
+            assert_eq!(settings.value_of(name).unwrap(), own);
+        }
+    }
+
     #[test]
     fn value_of_rejects_an_unknown_setting_name() {
         let settings = Settings::new();

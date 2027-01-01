@@ -22,9 +22,9 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     let records = value.as_array().unwrap();
     assert_eq!(
         records.len(),
-        9,
+        11,
         "the registered settings: appearance, cursor-animation, option-key, the five of the \
-         terminal's font and bar-position"
+         terminal's font, bar-position, terminal-theme-light and terminal-theme-dark"
     );
     assert_eq!(records[0]["name"], json!("appearance"));
     assert_eq!(records[0]["value"], json!("system"));
@@ -49,6 +49,14 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     assert_eq!(
         records[8],
         json!({"name": "bar-position", "value": "top", "default": "top"})
+    );
+    assert_eq!(
+        records[9],
+        json!({"name": "terminal-theme-light", "value": "steg light", "default": "steg light"})
+    );
+    assert_eq!(
+        records[10],
+        json!({"name": "terminal-theme-dark", "value": "steg dark", "default": "steg dark"})
     );
 }
 

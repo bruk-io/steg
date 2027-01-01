@@ -1950,3 +1950,43 @@ fn tab_changed_tells_the_label_and_place_only_when_one_changed() {
 fn at_tab(tab: &str) -> String {
     format!("@{tab}")
 }
+
+/// `choose-terminal-colour-themes`: a window reads a theme's colours again on this event, so
+/// choosing the name already chosen sends it too.
+#[test]
+fn choosing_the_same_terminal_theme_again_broadcasts_setting_changed() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+
+    let (mut sub_stream, mut sub_connection) = connect_and_handshake(&socket_path);
+    subscribe(
+        &mut sub_stream,
+        &mut sub_connection,
+        None,
+        Some("setting.changed"),
+        true,
+    );
+
+    let (mut client_stream, mut client_connection) = connect_and_handshake(&socket_path);
+    for _ in 0..2 {
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!("terminal-theme-dark"));
+        params.insert("value".to_string(), json!("steg dark"));
+        let response = call(
+            &mut client_stream,
+            &mut client_connection,
+            "setting.set",
+            params,
+        );
+        assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+        assert_eq!(
+            read_event(&mut sub_stream, &mut sub_connection),
+            TreeEvent::SettingChanged {
+                name: "terminal-theme-dark".into(),
+                value: "steg dark".into(),
+            }
+        );
+    }
+
+    stop_server(&stop, handle);
+}

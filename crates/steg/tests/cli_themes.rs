@@ -168,3 +168,46 @@ fn a_theme_file_is_listed_and_shown_and_a_broken_one_says_why() {
     let text = stdout(&steg(&["theme", "show", "broken"], &socket));
     assert!(text.contains(why) && !text.contains("teal"), "{text}");
 }
+
+#[test]
+fn the_two_theme_settings_are_listed_shown_set_and_unset() {
+    let (_dir, socket) = scoped_socket_path("s.sock");
+    let _server = Server::start(&socket);
+    let folder = socket
+        .parent()
+        .expect("a socket path has a directory")
+        .join(".config/steg/themes");
+    std::fs::create_dir_all(&folder).expect("the themes folder");
+    std::fs::write(folder.join("broken"), "background = teal\n").expect("a theme file");
+    let value =
+        |name: &str| json(&steg(&["setting", "show", name, "--json"], &socket))["value"].clone();
+    let listed = json(&steg(&["setting", "list", "--json"], &socket));
+
+    for (name, own) in [
+        ("terminal-theme-light", "steg light"),
+        ("terminal-theme-dark", "steg dark"),
+    ] {
+        let record = serde_json::json!({"name": name, "value": own, "default": own});
+        assert!(
+            listed.as_array().expect("a list").contains(&record),
+            "{listed}"
+        );
+        assert_eq!(value(name), own);
+
+        // A dark theme may be chosen for light.
+        stdout(&steg(
+            &["setting", "set", name, "--value", "steg dark"],
+            &socket,
+        ));
+        assert_eq!(value(name), "steg dark");
+
+        let refused = steg(&["setting", "set", name, "--value", "broken"], &socket);
+        assert_ne!(refused.status.code(), Some(0), "{refused:?}");
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(why.contains("line 1: background is not a colour"), "{why}");
+        assert_eq!(value(name), "steg dark");
+
+        stdout(&steg(&["setting", "unset", name], &socket));
+        assert_eq!(value(name), own);
+    }
+}

@@ -3,13 +3,15 @@
 
 use std::path::Path;
 
+use steg_kernel::Error;
 use steg_sdk::{
-    ApiError, BuiltinTheme, Description, ErrorCode, Request, Response, STEG_DARK, STEG_LIGHT,
+    ApiError, BuiltinTheme, Description, ErrorCode, PaletteColours, Request, Response, STEG_DARK,
+    STEG_LIGHT, ThemeRecord,
 };
 
 use super::outcome::Outcome;
-use super::{bad_request, param_str, validate};
-use crate::themes;
+use super::{bad_request, map_kernel_error, param_str, validate};
+use crate::themes::{self, THEME_SETTINGS};
 
 /// Every `theme.*` method this module matches on, checked against
 /// `description().methods` by `mod.rs`'s own completeness test.
@@ -18,16 +20,73 @@ pub(super) const HANDLED: &[(&str, &str)] = &[("theme", "list"), ("theme", "show
 /// The built-in themes, in the order they are listed.
 const BUILT_IN: [BuiltinTheme; 2] = [STEG_LIGHT, STEG_DARK];
 
+/// A file theme that a `setting.set` chooses, with the colours read for it.
+pub(crate) struct Chosen {
+    pub(crate) name: String,
+    pub(crate) colours: PaletteColours,
+}
+
+/// Reads the theme `request` chooses, when it is a `setting.set` of a theme
+/// setting to a file theme of `folder`. Any other request, and a built-in
+/// theme, reads nothing. Like [`answer`] it takes nothing of the server's
+/// state, so the caller holds no lock over the file read.
+///
+/// # Errors
+///
+/// The setting's invalid value error, saying why, when the name is no usable
+/// theme. A request the description refuses is refused the same way here.
+pub(crate) fn chosen(
+    description: &Description,
+    request: &Request,
+    folder: Option<&Path>,
+) -> Result<Option<Chosen>, ApiError> {
+    if request.method != "setting.set" {
+        return Ok(None);
+    }
+    let (Some(setting), Some(name)) = (param_str(request, "target"), param_str(request, "value"))
+    else {
+        return Ok(None);
+    };
+    if !THEME_SETTINGS.contains(&setting) || BUILT_IN.iter().any(|theme| theme.name == name) {
+        return Ok(None);
+    }
+    validate(description, request)?;
+    let refused = |reason: &str| {
+        let mut error = map_kernel_error(Error::InvalidSettingValue {
+            name: setting.to_owned(),
+            value: name.to_owned(),
+        });
+        error.message = format!("{}: {reason}", error.message);
+        error
+    };
+    let record = folder
+        .and_then(|folder| themes::find(folder, name))
+        .ok_or_else(|| refused("no theme has that name"))?;
+    match record.colours {
+        Some(colours) => Ok(Some(Chosen {
+            name: record.name,
+            colours,
+        })),
+        None => Err(refused(
+            record.reason.as_deref().unwrap_or("it is not usable"),
+        )),
+    }
+}
+
 /// `theme.list` and `theme.show` with the files of `folder`. It takes nothing
 /// of the server's state, so the caller holds no lock over the file reads.
+/// `kept` is the theme asked for as it was when chosen, which `theme.show`
+/// answers with in place of reading its file.
 pub(crate) fn answer(
     description: &Description,
     request: &Request,
     folder: Option<&Path>,
+    kept: Option<ThemeRecord>,
 ) -> Response {
-    let outcome = validate(description, request).and_then(|()| match &*request.method {
-        "theme.list" => dispatch(request, "list", folder),
-        _ => dispatch(request, "show", folder),
+    let outcome = validate(description, request).and_then(|()| match (&*request.method, kept) {
+        ("theme.list", _) => dispatch(request, "list", folder),
+        (_, Some(record)) => Ok(Outcome::ThemeRecord(Box::new(record))),
+        (_, None) => dispatch(request, "show", folder),
     });
     match outcome {
         Ok(outcome) => Response::Ok(outcome.into_value()),

@@ -4,7 +4,11 @@
 //! C1), so only a regular file of at most 64 KiB is read, no link is followed,
 //! the open never blocks, and what is said of a bad one quotes none of it.
 //! The folder itself may be a link.
+//!
+//! The colours of a chosen theme are kept here too ([`KeptThemes`]), so that a
+//! later edit of its file changes nothing until it is chosen again.
 
+use std::collections::HashMap;
 use std::fs::{self, DirEntry, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -12,7 +16,7 @@ use std::path::Path;
 
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
-use steg_kernel::parse_theme;
+use steg_kernel::{Settings, parse_theme};
 use steg_sdk::{PaletteColours, ThemeRecord, ThemeSource};
 
 const MAX_BYTES: u64 = 64 * 1024;
@@ -21,6 +25,39 @@ const LINK: &str = "it is a symbolic link";
 const NOT_A_FILE: &str = "it is not a regular file";
 const TOO_LARGE: &str = "it is over 64 KiB";
 const UNREADABLE: &str = "it cannot be read";
+
+/// The settings that name a theme.
+pub(crate) const THEME_SETTINGS: [&str; 2] = ["terminal-theme-light", "terminal-theme-dark"];
+
+/// The colours of the file themes the settings name, one copy for a name,
+/// whichever setting chose it. A built-in theme needs none.
+#[derive(Debug, Default)]
+pub(crate) struct KeptThemes(HashMap<String, PaletteColours>);
+
+impl KeptThemes {
+    /// Keeps `colours` as `name`'s, in place of any read before.
+    pub(crate) fn keep(&mut self, name: String, colours: PaletteColours) {
+        self.0.insert(name, colours);
+    }
+
+    /// Drops every theme that no setting names now.
+    pub(crate) fn drop_unnamed(&mut self, settings: &Settings) {
+        let named = THEME_SETTINGS.map(|setting| settings.value_of(setting).ok());
+        self.0
+            .retain(|name, _| named.iter().flatten().any(|chosen| chosen == name));
+    }
+
+    /// `name`'s theme as it was when last chosen, if its colours are kept.
+    pub(crate) fn record(&self, name: &str) -> Option<ThemeRecord> {
+        self.0.get(name).map(|colours| ThemeRecord {
+            name: name.to_owned(),
+            source: ThemeSource::File,
+            usable: true,
+            reason: None,
+            colours: Some(colours.clone()),
+        })
+    }
+}
 
 /// Every file's theme, by name, with no colours, leaving out those named as
 /// one of `shadowing`. A folder that is missing or cannot be listed has none.

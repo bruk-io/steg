@@ -154,7 +154,7 @@ fn json_of(output: &Output) -> serde_json::Value {
 /// methods/session.rs`) - hardcoded here as what the description says,
 /// the same way `cli_api_call.rs`'s own existing tests already parse
 /// specific field names, never re-derived from the running binary.
-const SESSION_FIELD_NAMES: &[&str] = &["id", "label", "position", "colour", "current_tab"];
+const SESSION_FIELD_NAMES: &[&str] = &["id", "label", "position", "colour", "current_tab", "key"];
 
 /// One table cell's own expected text (R3), built independently of
 /// `output.rs::table_cell_text` - never by calling the renderer under

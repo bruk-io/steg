@@ -194,6 +194,7 @@ mod tests {
             position: 1,
             colour: steg_sdk::Colour::Violet,
             current_tab: TabId::from_raw(2),
+            key: Some(7),
         };
 
         let value = Outcome::SessionRecord(record.clone()).into_value();

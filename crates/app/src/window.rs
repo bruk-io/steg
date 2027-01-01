@@ -43,6 +43,7 @@ use crate::find::{self, Find};
 use crate::ime::{self, ImeState};
 use crate::input_method;
 use crate::keys;
+use crate::last_session::{self, LastShown};
 use crate::layout;
 use crate::metrics::{self, CellMetrics};
 use crate::model::{Model, describe_end};
@@ -57,7 +58,7 @@ use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
 use crate::size::{self, GridSize};
 use crate::smallest_window;
-use crate::startup::{self, Attached, ShutdownSlot, StartupError};
+use crate::startup::{self, Attached, Opening, ShutdownSlot, StartupError};
 use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
 use crate::tabs;
@@ -3368,6 +3369,7 @@ pub struct AppWindow {
     strip: Strip,
     /// Moves the window, or does what macOS does for a double click on its title bar.
     act_as_title_bar: ActAsTitleBar,
+    last_shown: LastShown,
     /// Whether the window was in full screen when it was last drawn, and so had no lights.
     drawn_full_screen: bool,
     /// How small macOS lets the window be made.
@@ -3400,9 +3402,8 @@ const FULL_SCREEN_CHECKS: usize = 20;
 const DRAG_SCROLL: Duration = Duration::from_millis(50);
 
 impl AppWindow {
-    /// Builds the window: `program` is the pane program a scenario chooses (R4) - empty
-    /// keeps today's behaviour, the login shell, unchanged (`startup::spawn`'s own doc);
-    /// `clock` is what `CursorFadeState`'s phase is read from once attached (R8). Both are
+    /// Builds the window onto `opening` (its own doc);
+    /// `clock` is what `CursorFadeState`'s phase is read from once attached (R8). Both were
     /// widened parameters on a function `main.rs` already called before this task, not a
     /// new one opened for an example's own sake (R11). `accessibility` is asked at every
     /// frame. `read_appearance` says whether the window is light or dark: the
@@ -3411,12 +3412,16 @@ impl AppWindow {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        program: Vec<String>,
+        opening: Opening,
         clock: Rc<dyn Clock>,
         accessibility: Accessibility,
         read_appearance: fn(&Window) -> WindowAppearance,
         act_as_title_bar: ActAsTitleBar,
     ) -> Self {
+        let Opening {
+            program,
+            last_session,
+        } = opening;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -3431,7 +3436,8 @@ impl AppWindow {
             }
         });
 
-        let (startup_thread, startup_receiver, startup_shutdown) = startup::spawn(program);
+        let (startup_thread, startup_receiver, startup_shutdown) =
+            startup::spawn(program, last_session.clone());
         let startup_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
             let result = startup_receiver.await;
             let _ = weak.update_in(cx, move |this, window, cx| {
@@ -3475,6 +3481,7 @@ impl AppWindow {
             accessibility,
             strip: Strip::default(),
             act_as_title_bar,
+            last_shown: LastShown::new(last_session),
             drawn_full_screen: false,
             smallest: smallest_window::Limit::new(smallest_window::room_on_screen),
             full_screen_watch: None,
@@ -4074,7 +4081,20 @@ impl AppWindow {
         }));
         // Reads the sessions and this one's tabs, and catches a change made while attaching.
         self.phase.begin_reconciliation_cycle();
+        self.record_shown();
         cx.notify();
+    }
+
+    /// Records the session shown, as the one to open next time (R17). One made just now is not
+    /// among the sessions until they are next read, and one that has ended is taken out of them.
+    fn record_shown(&mut self) {
+        let Phase::Attached(attachment) = &self.phase else {
+            return;
+        };
+        let shown = attachment.session_id;
+        if let Some(session) = attachment.sessions.iter().find(|one| one.id == shown) {
+            self.last_shown.show(session);
+        }
     }
 
     /// Applies one event from the reader thread to the model, or moves the window into
@@ -4099,6 +4119,7 @@ impl AppWindow {
             this.hold_the_keyboard_if_gone(is_closed, key_down, cx);
             this.phase.follow_find();
             this.time_find_rest(cx);
+            this.record_shown();
             stop
         })
     }
@@ -7415,7 +7436,10 @@ pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
                 AppWindow::new(
                     window,
                     cx,
-                    Vec::new(),
+                    Opening {
+                        program: Vec::new(),
+                        last_session: last_session::path(),
+                    },
                     Rc::new(SystemClock),
                     Accessibility::MACOS,
                     accessibility::appearance,
@@ -10989,6 +11013,7 @@ mod attachment_tests {
             position: usize::try_from(id).expect("a small id"),
             colour: Colour::Violet,
             current_tab: TabId::from_raw(current),
+            key: None,
         }
     }
 

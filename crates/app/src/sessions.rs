@@ -256,6 +256,7 @@ pub(crate) mod tests {
             position: usize::try_from(id).expect("a small id"),
             colour: Colour::Violet,
             current_tab: TabId::from_raw(id),
+            key: None,
         }
     }
 

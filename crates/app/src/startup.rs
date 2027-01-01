@@ -41,7 +41,7 @@
 use std::env;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -49,12 +49,13 @@ use std::time::Duration;
 use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 use steg_sdk::{
-    ClientKind, ConnectError, ConnectOptions, Connection, Incoming, PaneAttached, PaneId, Response,
-    SessionId, SettingRecord, TabId, TabRecord, TreeEvent, WaitError, WireRole, connect,
-    description, parse_server_hello, wait_for,
+    ClientKind, ConnectError, ConnectOptions, Connection, ErrorCode, Incoming, PaneAttached,
+    PaneId, Response, SessionId, SessionRecord, SettingRecord, TabId, TabRecord, TreeEvent,
+    WaitError, WireRole, connect, description, parse_server_hello, wait_for,
 };
 
 use crate::client::ClientEvent;
+use crate::last_session;
 use crate::option_key::{self, OptionKey};
 use crate::theme_setting::{self, ThemeSetting};
 use crate::window::{CURSOR_ANIMATION, resolved_cursor_animation_enabled};
@@ -248,6 +249,16 @@ pub fn interrupt(slot: &ShutdownSlot) {
     }
 }
 
+/// What a window opens onto.
+pub struct Opening {
+    /// The pane program a scenario chooses (R4) - empty is the login shell.
+    pub program: Vec<String>,
+    /// The record of the session shown last, read at the start and written as sessions are
+    /// shown. `None` reads and writes none: a scenario and a test give that or a folder of
+    /// their own, never the person's.
+    pub last_session: Option<PathBuf>,
+}
+
 /// Starts the whole blocking sequence on its own dedicated thread and hands the result
 /// back over a oneshot the caller `.await`s - never gpui's own background executor
 /// (module doc). The third value is the [`ShutdownSlot`] a concurrent `teardown` locks to
@@ -256,6 +267,7 @@ pub fn interrupt(slot: &ShutdownSlot) {
 /// login shell, unchanged (`find_or_make_session`'s own doc).
 pub fn spawn(
     program: Vec<String>,
+    last_session: Option<PathBuf>,
 ) -> (
     JoinHandle<()>,
     oneshot::Receiver<Result<Attached, StartupError>>,
@@ -265,7 +277,7 @@ pub fn spawn(
     let (sender, receiver) = oneshot::channel();
     let slot = Arc::clone(&shutdown_slot);
     let handle = thread::spawn(move || {
-        let _ = sender.send(run(&slot, program));
+        let _ = sender.send(run(&slot, program, last_session.as_deref()));
     });
     (handle, receiver, shutdown_slot)
 }
@@ -280,7 +292,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// independent of whether a racing `interrupt` ever manages to shut the socket down sooner.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn run(shutdown_slot: &ShutdownSlot, program: Vec<String>) -> Result<Attached, StartupError> {
+fn run(
+    shutdown_slot: &ShutdownSlot,
+    program: Vec<String>,
+    record: Option<&Path>,
+) -> Result<Attached, StartupError> {
     let binary = resolve_binary()?;
     let options = ConnectOptions {
         binary,
@@ -289,7 +305,8 @@ fn run(shutdown_slot: &ShutdownSlot, program: Vec<String>) -> Result<Attached, S
         connect_timeout: CONNECT_TIMEOUT,
     };
     let stream = connect(&options).map_err(StartupError::Connect)?;
-    attach_over(stream, shutdown_slot, READ_TIMEOUT, &program)
+    let remembered = record.and_then(last_session::read);
+    attach_over(stream, shutdown_slot, READ_TIMEOUT, &program, remembered)
 }
 
 /// Everything after `connect()` has a socket in hand: the handshake, finding or making the
@@ -298,12 +315,14 @@ fn run(shutdown_slot: &ShutdownSlot, program: Vec<String>) -> Result<Attached, S
 /// (module doc's own second finding: this is also where the slot-clearing race is decided).
 /// `read_timeout` is a parameter (not always [`READ_TIMEOUT`]) so a test can use a short one
 /// and stay fast rather than waiting out a production-sized bound. `program` is threaded
-/// straight through to [`find_or_make_session`]'s own `session.new` call.
+/// straight through to [`find_or_make_session`]'s own `session.new` call. `remembered` is the
+/// lasting key of the session a window showed last (R17), which is taken when it is listed.
 fn attach_over(
     stream: UnixStream,
     shutdown_slot: &ShutdownSlot,
     read_timeout: Duration,
     program: &[String],
+    remembered: Option<u64>,
 ) -> Result<Attached, StartupError> {
     stream.set_read_timeout(Some(read_timeout)).map_err(|err| {
         StartupError::Protocol(format!("could not set the socket's read timeout: {err}"))
@@ -361,23 +380,26 @@ fn attach_over(
     parse_server_hello(&hello_reply)
         .map_err(|err| StartupError::Protocol(format!("hello: {err}")))?;
 
-    let sessions = ok_value(call(
+    let mut sessions = ok_value(call(
         &mut stream,
         &mut connection,
         &mut pending_tree_events,
         "session.list",
         Map::new(),
     )?)?;
-    let session_id = find_or_make_session(
-        &mut stream,
-        &mut connection,
-        &mut pending_tree_events,
-        &sessions,
-        program,
-    )?;
-    let typed_session_id: SessionId = session_id
-        .parse()
-        .map_err(|err| StartupError::Protocol(format!("session id {session_id}: {err}")))?;
+    // Unreadable, no session is taken for the one shown last.
+    let listed: Vec<SessionRecord> = serde_json::from_value(sessions.clone()).unwrap_or_default();
+    let last_shown = last_session::pick(remembered, &listed).map(|session| session.id.to_string());
+    let mut session_id = match &last_shown {
+        Some(id) => id.clone(),
+        None => find_or_make_session(
+            &mut stream,
+            &mut connection,
+            &mut pending_tree_events,
+            &sessions,
+            program,
+        )?,
+    };
 
     // `a-window-to-work-in` task 10: the one subscription this app ever opens, alongside
     // the other control requests above and below, before this connection is ever handed
@@ -462,13 +484,39 @@ fn attach_over(
         .map(OptionKey::from_wire)
         .unwrap_or_default();
 
-    let tabs = ok_value(call(
+    let mut tabs = call(
         &mut stream,
         &mut connection,
         &mut pending_tree_events,
         "tab.list",
         params(&[("target", json!(session_id))]),
-    )?)?;
+    )?;
+    // The one shown last has ended since it was listed.
+    if last_shown.is_some() && is_gone(&tabs) {
+        if let Some(records) = sessions.as_array_mut() {
+            records.retain(|record| {
+                record.get("id").and_then(Value::as_str) != Some(session_id.as_str())
+            });
+        }
+        session_id = find_or_make_session(
+            &mut stream,
+            &mut connection,
+            &mut pending_tree_events,
+            &sessions,
+            program,
+        )?;
+        tabs = call(
+            &mut stream,
+            &mut connection,
+            &mut pending_tree_events,
+            "tab.list",
+            params(&[("target", json!(session_id))]),
+        )?;
+    }
+    let tabs = ok_value(tabs)?;
+    let typed_session_id: SessionId = session_id
+        .parse()
+        .map_err(|err| StartupError::Protocol(format!("session id {session_id}: {err}")))?;
     let tab_id = choose_tab(&tabs, current_tab_of(&sessions, &session_id))?;
 
     let (tab_id, tab_record) = resolve_tab(
@@ -602,6 +650,11 @@ fn setting_records(
         Response::Ok(value) => serde_json::from_value(value).unwrap_or_default(),
         Response::Error(_) => Vec::new(),
     })
+}
+
+/// Whether the call's target is no longer there.
+fn is_gone(response: &Response) -> bool {
+    matches!(response, Response::Error(error) if error.code == ErrorCode::NoSuchTarget)
 }
 
 /// Finds a session labelled [`SESSION_LABEL`] (the server's own order, R6 - "take the
@@ -1203,6 +1256,7 @@ mod tests {
                     position: 1,
                     colour: steg_sdk::Colour::Violet,
                     current_tab: tab_id,
+                    key: None,
                 },
                 tabs: vec![steg_sdk::TabTree {
                     tab: TabRecord {
@@ -1510,7 +1564,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -1554,7 +1608,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -1614,7 +1668,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -1853,7 +1907,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -1949,7 +2003,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -2029,7 +2083,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -2168,7 +2222,7 @@ mod tests {
         );
 
         let started = Instant::now();
-        let result = attach_over(client_side, &slot, TEST_READ_TIMEOUT, &[]);
+        let result = attach_over(client_side, &slot, TEST_READ_TIMEOUT, &[], None);
         assert!(
             started.elapsed() < TEST_READ_TIMEOUT / 2,
             "a startup that finds the slot already cancelled before it could publish must \
@@ -2209,7 +2263,7 @@ mod tests {
         let slot_for_worker = Arc::clone(&slot);
         let started = Instant::now();
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         // Confirms the worker reached its first blocked read (waiting for a hello reply
@@ -2261,7 +2315,7 @@ mod tests {
         let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
         let slot_for_worker = Arc::clone(&slot);
         let worker = thread::spawn(move || {
-            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[])
+            attach_over(client_side, &slot_for_worker, TEST_READ_TIMEOUT, &[], None)
         });
 
         let mut server_connection = Connection::new(WireRole::Server, description());
@@ -2397,13 +2451,13 @@ mod tests {
     /// A server of this test's own, on its own socket and home, ended on drop.
     struct RealServer {
         child: Child,
+        binary: PathBuf,
         dir: PathBuf,
     }
 
     impl RealServer {
         fn start() -> Self {
             static STARTED: AtomicUsize = AtomicUsize::new(0);
-            let binary = built_steg();
             let number = STARTED.fetch_add(1, Ordering::Relaxed);
             let name = format!("steg-app-{}-{number}", std::process::id());
             let dir = env::temp_dir().join(name);
@@ -2411,22 +2465,51 @@ mod tests {
                 .mode(0o700)
                 .create(&dir)
                 .expect("make the server's directory");
-            let child = Command::new(binary)
-                .args(["server", "start"])
+            let binary = built_steg();
+            let child = Self::spawn(&binary, &dir);
+            Self { child, binary, dir }
+        }
+
+        /// A `steg` that sees this server's own folder and socket, and nothing of the
+        /// person's.
+        fn command(binary: &Path, dir: &Path) -> Command {
+            let mut command = Command::new(binary);
+            command
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &dir)
+                .env("HOME", dir)
                 .env("STEG_SERVER", dir.join("s"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        }
+
+        fn spawn(binary: &Path, dir: &Path) -> Child {
+            Self::command(binary, dir)
+                .args(["server", "start"])
                 .spawn()
-                .expect("start the server");
-            Self { child, dir }
+                .expect("start the server")
+        }
+
+        /// Stops the server as a person does, which saves the layout, and starts another.
+        fn restart(&mut self) {
+            let stopped = Self::command(&self.binary, &self.dir)
+                .args(["server", "stop", "--force"])
+                .status()
+                .expect("stop the server");
+            assert!(stopped.success(), "the server did not stop");
+            self.child.wait().expect("the server ends");
+            self.child = Self::spawn(&self.binary, &self.dir);
         }
 
         /// What [`run`] does, with this server's socket in place of the person's.
         fn open_the_app(&self) -> Attached {
+            self.open_the_app_remembering(None)
+        }
+
+        /// The same, for a window that showed the session with `remembered` as its key.
+        fn open_the_app_remembering(&self, remembered: Option<u64>) -> Attached {
             let options = ConnectOptions {
                 binary: PathBuf::new(),
                 socket_path: Some(self.dir.join("s")),
@@ -2443,7 +2526,8 @@ mod tests {
             };
             let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
             // A program that stays running, and is not the person's shell.
-            attach_over(stream, &slot, READ_TIMEOUT, &["/bin/cat".to_owned()])
+            let program = ["/bin/cat".to_owned()];
+            attach_over(stream, &slot, READ_TIMEOUT, &program, remembered)
                 .expect("the app's startup should attach")
         }
     }
@@ -2510,5 +2594,152 @@ mod tests {
             let tab = tabs.iter().find(|tab| tab.id.to_string() == shown);
             assert_eq!(tab.expect("the tab").label.as_deref(), kept);
         }
+    }
+
+    /// One call on what a window attached, as a script would make it.
+    fn ask(attached: &mut Attached, method: &str, entries: &[(&str, Value)]) -> Value {
+        let reply = call(
+            &mut attached.stream,
+            &mut attached.connection,
+            &mut Vec::new(),
+            method,
+            params(entries),
+        )
+        .expect("a reply");
+        ok_value(reply).expect("the server takes it")
+    }
+
+    /// What is shown, by what a restart keeps: the session's label and key, and where the tab
+    /// and pane are among their own.
+    fn places(attached: &mut Attached) -> (Option<String>, Option<u64>, usize, usize) {
+        let sessions = ask(attached, "session.list", &[]);
+        let sessions: Vec<SessionRecord> = serde_json::from_value(sessions).expect("sessions");
+        let shown = sessions.iter().find(|one| one.id == attached.session_id);
+        let shown = shown.expect("the session shown");
+        let target = json!(attached.session_id.to_string());
+        let tabs = ask(attached, "tab.list", &[("target", target)]);
+        let tabs: Vec<TabRecord> = serde_json::from_value(tabs).expect("tabs");
+        let tab = tabs.iter().position(|tab| tab.id == attached.tab_id);
+        let leaves = attached.layout.leaves();
+        let pane = leaves.iter().position(|id| *id == attached.current_pane);
+        (
+            shown.label.clone(),
+            shown.key,
+            tab.expect("the tab shown"),
+            pane.expect("the current pane"),
+        )
+    }
+
+    /// `restore-layout-after-restart` R17.
+    #[test]
+    fn reopening_opens_the_session_shown_last_also_after_two_restarts() {
+        let mut server = RealServer::start();
+        let mut first = server.open_the_app();
+        let made = ask(&mut first, "session.new", &[("label", json!("work"))]);
+        let work = json!(made["id"].as_str().expect("a new session's id"));
+        // A second tab with two panes, so the current ones are not the first.
+        ask(&mut first, "tab.new", &[("target", work.clone())]);
+        let tabs = ask(&mut first, "tab.list", &[("target", work.clone())]);
+        let tabs: Vec<TabRecord> = serde_json::from_value(tabs).expect("tabs");
+        let pane = format!(
+            "{}:{}.{}",
+            made["id"].as_str().expect("an id"),
+            tabs[1].id,
+            tabs[1].current_pane
+        );
+        ask(
+            &mut first,
+            "pane.split",
+            &[("target", json!(pane)), ("direction", json!("right"))],
+        );
+        let sessions = ask(&mut first, "session.list", &[]);
+        let sessions: Vec<SessionRecord> = serde_json::from_value(sessions).expect("sessions");
+        let key = sessions
+            .iter()
+            .find(|one| one.label.as_deref() == Some("work"))
+            .and_then(|one| one.key);
+        assert!(key.is_some(), "the server sends no key");
+        drop(first);
+
+        let mut reopened = server.open_the_app_remembering(key);
+        let shown = places(&mut reopened);
+        assert_eq!(shown, (Some("work".to_owned()), key, 1, 1));
+        drop(reopened);
+
+        server.restart();
+        drop(server.open_the_app_remembering(key));
+        server.restart();
+        let mut restarted = server.open_the_app_remembering(key);
+        assert_eq!(places(&mut restarted), shown);
+        let listed = restarted.sessions.len();
+        assert_eq!(listed, 2, "a session was made");
+    }
+
+    /// `restore-layout-after-restart` R17: no record and a record in another form both come to
+    /// no key (`last_session.rs`).
+    #[test]
+    fn an_unknown_key_no_record_and_an_ended_session_give_the_apps_own() {
+        let server = RealServer::start();
+        let mut first = server.open_the_app();
+        let own = first.session_id;
+        let made = ask(&mut first, "session.new", &[("label", json!("work"))]);
+        let sessions = ask(&mut first, "session.list", &[]);
+        let sessions: Vec<SessionRecord> = serde_json::from_value(sessions).expect("sessions");
+        let key = sessions[1].key.expect("a key");
+        ask(
+            &mut first,
+            "session.close",
+            &[
+                ("target", json!(made["id"].as_str())),
+                ("force", json!(true)),
+            ],
+        );
+        for remembered in [None, Some(key), Some(key.wrapping_add(1))] {
+            let attached = server.open_the_app_remembering(remembered);
+            assert_eq!(attached.session_id, own, "{remembered:?}");
+        }
+    }
+
+    /// A record of the session with this id and key, labelled `label`.
+    fn listed_session(id: u64, label: &str, key: Option<u64>) -> Value {
+        serde_json::to_value(SessionRecord {
+            id: SessionId::from_raw(id),
+            label: Some(label.to_owned()),
+            position: 1,
+            colour: steg_sdk::Colour::Violet,
+            current_tab: TabId::from_raw(1),
+            key,
+        })
+        .expect("a record")
+    }
+
+    #[test]
+    fn the_remembered_session_ending_before_its_tabs_are_read_opens_the_apps_own() {
+        let (client_side, mut server_side) = bounded_pair();
+        let slot: ShutdownSlot = Arc::new(Mutex::new(Slot::Pending));
+        let worker =
+            thread::spawn(move || attach_over(client_side, &slot, TEST_READ_TIMEOUT, &[], Some(7)));
+        let mut connection = Connection::new(WireRole::Server, description());
+        answer_hello(&mut server_side, &mut connection);
+        let listed = json!([
+            listed_session(1, SESSION_LABEL, Some(5)),
+            listed_session(2, "work", Some(7)),
+        ]);
+        answer_one(&mut server_side, &mut connection, "session.list", listed);
+        let watched = sample_tree_snapshot_value();
+        answer_one(&mut server_side, &mut connection, "event.watch", watched);
+        answer_setting(&mut server_side, &mut connection);
+
+        let target = |id| Some(json!(SessionId::from_raw(id).to_string()));
+        let (call_id, params) = read_one_request(&mut server_side, &mut connection, "tab.list");
+        assert_eq!(params.get("target").cloned(), target(2));
+        let gone = steg_sdk::ApiError::new(ErrorCode::NoSuchTarget, "it has ended");
+        let bytes = Connection::reply(call_id, Response::Error(gone));
+        server_side.write_all(&bytes).expect("write the reply");
+        let (_, params) = read_one_request(&mut server_side, &mut connection, "tab.list");
+        assert_eq!(params.get("target").cloned(), target(1));
+
+        drop(server_side);
+        let _ = bounded_join(worker);
     }
 }

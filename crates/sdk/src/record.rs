@@ -50,6 +50,10 @@ pub struct SessionRecord {
     pub colour: Colour,
     /// The id of its current tab (doc-15 R85).
     pub current_tab: TabId,
+    /// Its lasting key: random, kept across a restart of the server, and not a target. `None`
+    /// from a server that predates it.
+    #[serde(default)]
+    pub key: Option<u64>,
 }
 
 /// One client, as `client.show`/`client.list` return it (TASK-1.141),
@@ -298,7 +302,16 @@ mod tests {
             position: 1,
             colour: Colour::Violet,
             current_tab: TabId::from_raw(2),
+            key: Some(u64::MAX),
         }
+    }
+
+    #[test]
+    fn a_record_from_a_server_with_no_key_decodes_with_none() {
+        let mut value = serde_json::to_value(example()).unwrap();
+        value.as_object_mut().unwrap().remove("key");
+        let record: SessionRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(record.key, None);
     }
 
     #[test]
@@ -319,7 +332,7 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            vec!["colour", "current_tab", "id", "label", "position"]
+            vec!["colour", "current_tab", "id", "key", "label", "position"]
         );
     }
 

@@ -1352,6 +1352,7 @@ pub(crate) mod tests {
             label: Some(label.to_owned()),
             position: usize::try_from(id).expect("a small number"),
             current_tab: TabId::from_raw(id * 10),
+            key: None,
             colour: Colour::Violet,
         }
     }

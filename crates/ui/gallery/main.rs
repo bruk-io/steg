@@ -36,8 +36,8 @@ use steg_ui::foundations::{
     TRACK_LAYOUT_DESCRIPTION, Theme, UI_BODY, UI_LABEL, UI_SMALL, WASH_LAYOUT_DESCRIPTION,
 };
 use steg_ui::molecules::{
-    empty_result, name_field, palette_input, palette_row, pane_caption, session_chip, split_handle,
-    tab,
+    empty_result, name_field, palette_input, palette_row, pane_caption, session_chip, session_row,
+    split_handle, tab,
 };
 use steg_ui::organisms::{bar, palette};
 
@@ -944,6 +944,228 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
         ))
 }
 
+/// The width of a row of the side bar: the bar's, less its padding (the cards' 212px).
+const SIDE_ROW: Pixels = px(212.0);
+
+/// `project/Molecules.dc.html`, "Session row": its states, and a name too long for the row.
+fn session_row_gallery(
+    theme: &Theme,
+    muted: Hsla,
+    cx: &mut Context<Gallery>,
+) -> impl IntoElement + use<> {
+    // The label, the name, then open, under the pointer, pressed and with keyboard focus.
+    let states = [
+        ("closed", "homelab", [false, false, false, false]),
+        (
+            "closed, under the pointer",
+            "homelab",
+            [false, true, false, false],
+        ),
+        ("closed, pressed", "homelab", [false, false, true, false]),
+        ("keyboard focus", "homelab", [false, true, false, true]),
+        ("open", "steg", [true, false, false, false]),
+        (
+            "open, under the pointer",
+            "steg",
+            [true, true, false, false],
+        ),
+        (
+            "a long name",
+            "integration tests of the whole server",
+            [false, false, false, false],
+        ),
+    ];
+    let drawn = states.map(|(label, name, [open, hovered, pressed, focus_ring])| {
+        let row = session_row::render(
+            format!("gallery-session-row-{label}"),
+            name,
+            open,
+            hovered,
+            pressed,
+            focus_ring,
+            cx.focus_handle(),
+            theme,
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
+        );
+        labeled(label, div().w(SIDE_ROW).child(row), muted)
+    });
+    div().flex().flex_col().gap(px(6.0)).children(drawn)
+}
+
+fn gallery_side_tab(
+    id: String,
+    title: &'static str,
+    [selected, hovered, pressed, focus_ring]: [bool; 4],
+    status: Option<Status>,
+    theme: &Theme,
+    cx: &mut Context<Gallery>,
+) -> gpui::AnyElement {
+    tab::render_side(
+        id,
+        title,
+        selected,
+        hovered,
+        pressed,
+        focus_ring,
+        status.map(|status| (status, Motion::STILL)),
+        cx.focus_handle(),
+        theme,
+        |_, _, _| {},
+        |_, _, _| {},
+        |_, _, _| {},
+        None,
+        None,
+    )
+    .into_any_element()
+}
+
+/// The "Tab" story's states, in the side bar's form.
+fn side_tab_gallery(
+    theme: &Theme,
+    muted: Hsla,
+    cx: &mut Context<Gallery>,
+) -> impl IntoElement + use<> {
+    // Selected, under the pointer, pressed and with keyboard focus.
+    let running = Some(Status::Running { progress: 62.0 });
+    let states = [
+        ("at rest", "tests", [false, false, false, false], None),
+        (
+            "under the pointer",
+            "tests",
+            [false, true, false, false],
+            None,
+        ),
+        ("pressed", "tests", [false, false, true, false], None),
+        ("keyboard focus", "tests", [false, true, false, true], None),
+        ("selected", "tests", [true, false, false, false], None),
+        (
+            "selected, under the pointer",
+            "tests",
+            [true, true, false, false],
+            None,
+        ),
+        (
+            "with a status",
+            "tests",
+            [false, false, false, false],
+            running,
+        ),
+        (
+            "a long title",
+            "integration tests of the whole server",
+            [false, false, false, false],
+            running,
+        ),
+    ];
+    let drawn = states.map(|(label, title, stands, status)| {
+        let id = format!("gallery-side-tab-{label}");
+        let tab = gallery_side_tab(id, title, stands, status, theme, cx);
+        labeled(label, div().w(SIDE_ROW).child(tab), muted)
+    });
+    div().flex().flex_col().gap(px(6.0)).children(drawn)
+}
+
+/// `project/Organisms.dc.html`, "Bar, on the side", with the card's sessions and tabs.
+fn side_bar_gallery(theme: &Theme, cx: &mut Context<Gallery>) -> impl IntoElement + use<> {
+    let session = |name: &'static str, open, hovered, cx: &mut Context<Gallery>| {
+        session_row::render(
+            format!("gallery-side-bar-session-{name}"),
+            name,
+            open,
+            hovered,
+            false,
+            false,
+            cx.focus_handle(),
+            theme,
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
+        )
+        .into_any_element()
+    };
+    let tabs = [
+        ("shell", true, None),
+        ("tests", false, Some(Status::Running { progress: 62.0 })),
+        ("agent", false, Some(Status::Blocked { progress: 40.0 })),
+        ("build", false, Some(Status::Done)),
+        ("server", false, Some(Status::Error { progress: 80.0 })),
+    ];
+    let mut rows = vec![session("steg", true, false, cx)];
+    for (title, selected, status) in tabs {
+        let id = format!("gallery-side-bar-tab-{title}");
+        let stands = [selected, false, false, false];
+        rows.push(gallery_side_tab(id, title, stands, status, theme, cx));
+    }
+    rows.push(session("asdlc", false, false, cx));
+    rows.push(session("homelab", false, true, cx));
+    let button = |id: &'static str, kind, size| {
+        icon_button::render(
+            id,
+            kind,
+            size,
+            icon_button::State::AtRest,
+            theme,
+            |_, _, _| {},
+        )
+        .into_any_element()
+    };
+    let buttons = vec![
+        button(
+            "gallery-side-bar-move",
+            IconKind::BarOnTop,
+            bar::SIDE_BUTTON,
+        ),
+        button(
+            "gallery-side-bar-palette",
+            IconKind::Command,
+            bar::SIDE_BUTTON,
+        ),
+    ];
+    let new_session = button(
+        "gallery-side-bar-new",
+        IconKind::Plus,
+        bar::SIDE_NEW_SESSION,
+    );
+    // Outlined by its own ground, since the bar has no fill.
+    div()
+        .flex_none()
+        .h(px(392.0))
+        .bg(theme.surface_ground())
+        .border_1()
+        .border_color(theme.outline())
+        .child(bar::side(buttons, new_session, rows, theme))
+}
+
+/// The side bar and its parts, side by side.
+fn side_gallery(theme: &Theme, muted: Hsla, cx: &mut Context<Gallery>) -> impl IntoElement + use<> {
+    let icons = [
+        ("chevron right", IconKind::ChevronRight),
+        ("bar on the side", IconKind::BarOnSide),
+        ("bar on top", IconKind::BarOnTop),
+    ];
+    // At the size they are drawn, and larger to check their shapes.
+    let icons = icons.map(|(label, kind)| {
+        let sizes = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(icon::render(kind, px(16.0), theme.text_secondary()))
+            .child(icon::render(kind, px(64.0), theme.text_secondary()));
+        labeled(label, sizes, muted)
+    });
+    div()
+        .flex()
+        .gap(px(32.0))
+        // The size the app gives the whole window.
+        .text_size(UI_BODY.size)
+        .child(side_bar_gallery(theme, cx))
+        .child(session_row_gallery(theme, muted, cx))
+        .child(side_tab_gallery(theme, muted, cx))
+        .child(div().flex().flex_col().gap(px(12.0)).children(icons))
+}
+
 /// `project/Molecules.dc.html`, "Session chip": its states, and its size when short of room.
 fn session_chip_gallery(
     theme: &Theme,
@@ -1317,6 +1539,7 @@ impl Render for Gallery {
         let chips = session_chip_gallery(theme, muted, cx);
         let pane_captions = pane_caption_gallery(theme, muted);
         let bar = bar_gallery(theme, cx);
+        let side = side_gallery(theme, muted, cx);
 
         let other_values = other_named_values(theme);
         let column_size = other_values.len().div_ceil(5);
@@ -1364,6 +1587,7 @@ impl Render for Gallery {
                 },
             ))
             // First, as the window is too short for all there is and does not scroll.
+            .child(section("Side bar", muted, side))
             .child(section(
                 "Name field",
                 muted,

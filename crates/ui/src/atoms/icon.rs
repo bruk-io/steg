@@ -51,6 +51,13 @@ pub enum IconKind {
     /// Two strokes pointing down: "Open" (the same page), and "Next match"
     /// (`project/States.dc.html`, "Search in a pane").
     ChevronDown,
+    /// A chevron pointing right: a closed session's row (`project/Molecules.dc.html`, "Session
+    /// row", whose path this is).
+    ChevronRight,
+    /// A window with its left part filled: "Bar on the side" (`project/IconSet.dc.html`).
+    BarOnSide,
+    /// A window with its top part filled: "Bar on top" (the same page).
+    BarOnTop,
 }
 
 /// A rounded rectangle at the glyph's own 16-unit coordinates, scaled by `scale` (the
@@ -190,6 +197,69 @@ fn pane(size: Pixels, colour: Hsla) -> gpui::Div {
         .child(stroked(size, colour, 1.75, prompt).absolute())
 }
 
+/// Draws the outline of a part of a glyph, given where a point of the 16-unit space is and how
+/// round its corners are.
+type Outline = fn(&mut gpui::PathBuilder, &dyn Fn(f32, f32) -> gpui::Point<Pixels>, Pixels);
+
+/// [`IconKind::BarOnSide`] and [`IconKind::BarOnTop`]: a window (`rect x=1.5 y=2.5 width=13
+/// height=11 rx=3`) at 35% strength, and over it the part the bar takes, drawn by `outline`. Its
+/// corners are 3, more than half its shorter side, which a styled `div` would cut down.
+fn window_with_bar(size: Pixels, colour: Hsla, outline: Outline) -> gpui::Div {
+    let scale = size.as_f32() / 16.0;
+    let filled = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let scale = bounds.size.width.as_f32() / 16.0;
+            let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+            let mut builder = gpui::PathBuilder::fill();
+            outline(&mut builder, &at, px(3.0 * scale));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, colour);
+            }
+        },
+    );
+    div()
+        .relative()
+        .w(size)
+        .h(size)
+        .child(bar(1.5, 2.5, 13.0, 11.0, scale, colour, true).rounded(px(3.0 * scale)))
+        .child(filled.absolute().size_full())
+}
+
+/// `M4.5 2.5h1.75v11H4.5a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3z`
+fn side_part(
+    path: &mut gpui::PathBuilder,
+    at: &dyn Fn(f32, f32) -> gpui::Point<Pixels>,
+    radius: Pixels,
+) {
+    let radii = point(radius, radius);
+    path.move_to(at(4.5, 2.5));
+    path.line_to(at(6.25, 2.5));
+    path.line_to(at(6.25, 13.5));
+    path.line_to(at(4.5, 13.5));
+    path.arc_to(radii, px(0.0), false, true, at(1.5, 10.5));
+    path.line_to(at(1.5, 5.5));
+    path.arc_to(radii, px(0.0), false, true, at(4.5, 2.5));
+    path.close();
+}
+
+/// `M4.5 2.5h7a3 3 0 0 1 3 3v1h-13v-1a3 3 0 0 1 3-3z`
+fn top_part(
+    path: &mut gpui::PathBuilder,
+    at: &dyn Fn(f32, f32) -> gpui::Point<Pixels>,
+    radius: Pixels,
+) {
+    let radii = point(radius, radius);
+    path.move_to(at(4.5, 2.5));
+    path.line_to(at(11.5, 2.5));
+    path.arc_to(radii, px(0.0), false, true, at(14.5, 5.5));
+    path.line_to(at(14.5, 6.5));
+    path.line_to(at(1.5, 6.5));
+    path.line_to(at(1.5, 5.5));
+    path.arc_to(radii, px(0.0), false, true, at(4.5, 2.5));
+    path.close();
+}
+
 /// Draws `kind` at `size` (square) in `colour` - the one entry point every caller of this
 /// atom uses, `IconKind`'s own variants each reading their colour from the theme in
 /// force the same way the rest of this crate does (R123), through whatever the caller
@@ -254,5 +324,14 @@ pub fn render(kind: IconKind, size: Pixels, colour: Hsla) -> impl IntoElement {
             vec![[(3.5, 6.0), (8.0, 10.5)], [(8.0, 10.5), (12.5, 6.0)]],
         )
         .into_any_element(),
+        IconKind::ChevronRight => stroked(
+            size,
+            colour,
+            2.0,
+            vec![[(6.0, 3.5), (10.5, 8.0)], [(10.5, 8.0), (6.0, 12.5)]],
+        )
+        .into_any_element(),
+        IconKind::BarOnSide => window_with_bar(size, colour, side_part).into_any_element(),
+        IconKind::BarOnTop => window_with_bar(size, colour, top_part).into_any_element(),
     }
 }

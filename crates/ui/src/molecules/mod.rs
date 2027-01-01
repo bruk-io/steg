@@ -10,5 +10,6 @@ pub mod palette_input;
 pub mod palette_row;
 pub mod pane_caption;
 pub mod session_chip;
+pub mod session_row;
 pub mod split_handle;
 pub mod tab;

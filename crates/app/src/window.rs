@@ -68,7 +68,7 @@ use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
 use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
-use crate::theme_colours::TerminalThemes;
+use crate::theme_colours::{Drawn, TerminalThemes};
 use crate::theme_setting::{self, ThemeSetting};
 use crate::tooltip::{self, Moment, Places, Tooltips};
 use crate::traffic_lights;
@@ -7391,12 +7391,9 @@ impl Render for AppWindow {
             // silently left for that task to notice.
             Phase::Attached(attachment) => {
                 let content = tabs::pane_area(window.viewport_size(), bar_position);
-                // The unfocused (and program-requested `BlockHollow`) cursor's outline
-                // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
-                // outline otherwise"), read from this same `theme` - built once, above, for
-                // this frame's light or dark - so the session colour the terminal theme
-                // carries and this outline colour can never disagree with each other.
-                let unfocused_outline_colour = theme.text_secondary();
+                // The colours of the hollow cursor and of an ended program's words, read
+                // once for this frame from the theme the terminal theme was built with.
+                let over = over_terminal(&terminal, &theme);
                 // Task 10's own addition: `.on_mouse_down` takes one `gpui::MouseButton`
                 // per fluent registration, with no "any button" form of its own
                 // (confirmed directly against the pinned `gpui` source, `elements/div.rs`'s
@@ -7580,7 +7577,7 @@ impl Render for AppWindow {
                         highlights,
                         state.metrics.clone(),
                         terminal.theme,
-                        unfocused_outline_colour,
+                        over.hollow_cursor,
                         Rc::clone(&state.row_cache),
                         self.focus_handle.clone(),
                         cx.entity(),
@@ -7592,7 +7589,7 @@ impl Render for AppWindow {
                             terminal_element::EndWords {
                                 first: describe_end(reason).into(),
                                 second: offer.map(|offer| offer.words().into()),
-                                colour: theme.text_muted(),
+                                colour: over.end_words,
                                 seen: Rc::clone(&state.seen),
                                 now: takes_keys.then(|| self.clock.now()),
                             }
@@ -7865,6 +7862,25 @@ pub(crate) fn pane_fill(pane_focused: bool, theme: &Theme) -> gpui::Hsla {
     }
 }
 
+/// The colours of what steg draws over a pane's terminal area.
+struct OverTerminal {
+    /// The outline of an unfocused pane's cursor, and of one a program asked to be hollow.
+    hollow_cursor: gpui::Hsla,
+    /// The words under an ended program.
+    end_words: gpui::Hsla,
+}
+
+/// Under steg's own theme these are the design's `text.secondary` (`Atoms.dc.html`, card 07,
+/// "a hollow outline otherwise") and `text.muted`. Under any other, which the design does not
+/// draw, both are the theme's foreground (`choose-terminal-colour-themes` R12).
+fn over_terminal(terminal: &Drawn, theme: &Theme) -> OverTerminal {
+    let others = terminal.ground.map(|_| terminal.theme.fg);
+    OverTerminal {
+        hollow_cursor: others.unwrap_or_else(|| theme.text_secondary()),
+        end_words: others.unwrap_or_else(|| theme.text_muted()),
+    }
+}
+
 fn placeholder(theme: &Theme, message: &str, hearing: impl IntoElement) -> gpui::Div {
     div()
         .child(hearing)
@@ -7986,6 +8002,56 @@ mod cursor_animation_tests {
                 };
                 assert_eq!(apply(apply(before)), apply(before), "{value} from {before}");
             }
+        }
+    }
+}
+
+/// `choose-terminal-colour-themes` R12.
+#[cfg(test)]
+mod over_terminal_tests {
+    use std::convert::Infallible;
+
+    use serde_json::json;
+    use steg_ui::foundations::{Appearance, Theme};
+
+    use super::over_terminal;
+    use crate::sessions;
+    use crate::theme_colours::TerminalThemes;
+
+    const APPEARANCES: [Appearance; 2] = [Appearance::Light, Appearance::Dark];
+
+    fn colours(themes: &TerminalThemes, theme: &Theme) -> [gpui::Hsla; 2] {
+        let terminal = themes.drawn(theme.appearance(), theme.session());
+        let over = over_terminal(&terminal, theme);
+        [over.hollow_cursor, over.end_words]
+    }
+
+    #[test]
+    fn under_stegs_own_theme_they_are_the_designs_secondary_and_muted_text() {
+        for appearance in APPEARANCES {
+            let theme = sessions::theme(appearance, None);
+            assert_eq!(
+                colours(&TerminalThemes::default(), &theme),
+                [theme.text_secondary(), theme.text_muted()],
+            );
+        }
+    }
+
+    #[test]
+    fn under_a_files_theme_both_are_its_foreground() {
+        let file = json!({
+            "name": "night", "source": "file", "usable": true, "reason": null,
+            "background": "#102030", "foreground": "#abcdef",
+            "selection_background": "#040506", "palette": vec!["#0a0b0c"; 16],
+        });
+        let themes = TerminalThemes::at_start(Some("night"), Some("night"), |_| {
+            Ok::<_, Infallible>(Ok(file.clone()))
+        })
+        .expect("it cannot fail");
+        let foreground: gpui::Hsla = gpui::rgb(0xab_cdef).into();
+        for appearance in APPEARANCES {
+            let theme = sessions::theme(appearance, None);
+            assert_eq!(colours(&themes, &theme), [foreground; 2]);
         }
     }
 }

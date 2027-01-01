@@ -1135,6 +1135,11 @@ pub(crate) enum Click {
     Row(Choice),
 }
 
+/// The note on the row that sets `value`, at the step for the setting `name`.
+fn value_note(value: &str, name: &str, in_force: InForce) -> &'static str {
+    note(value == in_force.value(name))
+}
+
 /// What the row of `action` says at the far end, in place of a shortcut: the value of a setting.
 fn value_of(action: Action, in_force: InForce) -> &'static str {
     match action {
@@ -1274,7 +1279,7 @@ where
             list.extend((0..).zip(rows).map(|(place, (title, value))| {
                 let kind = palette_row::Kind::Choice {
                     swatch: None,
-                    note: note(*value == in_force.value(name)).into(),
+                    note: value_note(value, name, in_force).into(),
                 };
                 draw(place, (*title).to_owned(), Choice::Value(value), kind)
             }));
@@ -1830,6 +1835,36 @@ pub(crate) mod tests {
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
         assert_eq!((palette.typed(), palette.row_count()), (">", 37));
+    }
+
+    #[test]
+    fn the_step_for_the_option_key_marks_the_value_in_force_and_says_a_refusal() {
+        let mut palette = opened(&[], 1);
+        palette.list_settings();
+        palette.ask_setting(&option_key::CHOICES);
+        let Listed::Values(rows) = palette.listed() else {
+            panic!("a setting's values");
+        };
+        assert_eq!(rows, [("Characters", "characters"), ("Alt", "alt")]);
+        for (option_key, notes) in [
+            (OptionKey::Characters, ["current", ""]),
+            (OptionKey::Alt, ["", "current"]),
+        ] {
+            let in_force = InForce {
+                theme: ThemeSetting::Dark,
+                option_key,
+                cursor_animation_enabled: true,
+            };
+            let noted: Vec<_> = rows
+                .iter()
+                .map(|(_, value)| value_note(value, option_key::NAME, in_force))
+                .collect();
+            assert_eq!(noted, notes);
+        }
+        palette.choice_sent(7);
+        let refused = Err(ApiError::new(ErrorCode::BadRequest, ""));
+        assert_eq!(palette.choice_answered(7, &refused), Some(Answered::Stay));
+        assert_eq!(palette.footer(&palette.listed())[0], "needs a newer server");
     }
 
     /// Unlike a colour's, for which there may be no such session.

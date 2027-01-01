@@ -1069,8 +1069,8 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
     // they do anything: `closing.rs`, `colour.rs` and `theme.rs` here. "Pane: Find…" and the four
     // that move the view type nothing: `find.rs` and `scroll_keys.rs` here. The rows that move a
     // border have neither key nor button: `move_border.rs` here, with those that split left or up
-    // and those that swap. The other two settings ask too: `option_key.rs`. "Tab: Rename" has
-    // neither: `rename.rs` here.
+    // and those that swap. The other two settings ask too: `option_key.rs`. "Tab: Rename" and
+    // "Session: Rename" have neither: `rename.rs` here.
     let titles = TABLE.iter().filter_map(|entry| entry.title);
     let titles: Vec<_> = titles
         .filter(|title| {
@@ -1097,6 +1097,7 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Settings: Option key\u{2026}",
                 "Settings: Cursor animation\u{2026}",
                 "Tab: Rename",
+                "Session: Rename",
             ];
             !elsewhere.contains(title)
         })

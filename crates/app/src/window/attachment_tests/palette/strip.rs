@@ -86,10 +86,10 @@ fn with_two_tabs(cx: &mut TestAppContext) -> (Shown<'_>, Bar) {
 }
 
 #[gpui::test]
-fn empty_bar_and_the_name_move_the_window_and_take_a_double_click(cx: &mut TestAppContext) {
+fn empty_bar_moves_the_window_and_takes_a_double_click(cx: &mut TestAppContext) {
     let (mut shown, bar) = with_two_tabs(cx);
     // The lights' own room is macOS's only where the lights are.
-    for x in [bar.empty, bar.name, 80.0] {
+    for x in [bar.empty, 80.0] {
         drag(&mut shown, x);
         move_to(&mut shown, 310.0, 300.0, Some(MouseButton::Left));
         assert_eq!(asked(&shown), [TitleBarAction::Move], "{x}");
@@ -102,6 +102,39 @@ fn empty_bar_and_the_name_move_the_window_and_take_a_double_click(cx: &mut TestA
     }
     shown.assert_nothing_reached_a_pane();
     shown.assert_the_next_key_reaches_the_pane();
+}
+
+/// R2 of `rename-tabs-and-sessions-in-the-window`: the name is empty bar for a drag only.
+#[gpui::test]
+fn the_sessions_name_moves_the_window_and_is_renamed_by_a_double_click(cx: &mut TestAppContext) {
+    let (mut shown, bar) = with_two_tabs(cx);
+    drag(&mut shown, bar.name);
+    assert_eq!(asked(&shown), [TitleBarAction::Move]);
+    // The name and then empty bar, and the other way round, ask for nothing.
+    for (first, second) in [(bar.name, bar.empty), (bar.empty, bar.name)] {
+        press(&mut shown, first, 1);
+        let_go(&mut shown);
+        press(&mut shown, second, 2);
+        let_go(&mut shown);
+        assert_eq!(asked(&shown), [], "{first} then {second}");
+        assert!(shown.with(|window, _, _| window.renaming.is_closed()));
+    }
+    shown.click(bar.name, MIDDLE, 1);
+    press(&mut shown, bar.name, 2);
+    // The field is under the pointer now, and a drag from it moves nothing.
+    move_to(&mut shown, 300.0, 300.0, Some(MouseButton::Left));
+    let_go(&mut shown);
+    assert_eq!(asked(&shown), []);
+    assert!(shown.with(|window, _, _| window.renaming.field().is_some()));
+    // Nor does a drag or a double click that begins on the field.
+    let field = shown.cx.debug_bounds("name-field").expect("the field");
+    let x = field.center().x.as_f32();
+    drag(&mut shown, x);
+    let_go(&mut shown);
+    shown.click(x, MIDDLE, 1);
+    shown.click(x, MIDDLE, 2);
+    assert_eq!(asked(&shown), []);
+    shown.assert_nothing_reached_a_pane();
 }
 
 #[gpui::test]
@@ -194,6 +227,13 @@ fn a_press_that_closes_the_palette_is_not_one_on_empty_bar(cx: &mut TestAppConte
     assert_eq!(shown.typed(), None);
     press(&mut shown, bar.empty, 2);
     assert_eq!(asked(&shown), []);
+    // Nor is it one on the session's name.
+    shown.press("cmd-p", false);
+    press(&mut shown, bar.name, 1);
+    let_go(&mut shown);
+    press(&mut shown, bar.name, 2);
+    assert_eq!(asked(&shown), []);
+    assert!(shown.with(|window, _, _| window.renaming.is_closed()));
 }
 
 #[gpui::test]

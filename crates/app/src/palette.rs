@@ -1167,6 +1167,7 @@ fn value_of(action: Action, in_force: InForce) -> &'static str {
         | Action::RenameTab
         | Action::NewSession
         | Action::SetSessionColour
+        | Action::RenameSession
         | Action::EndSession => "",
     }
 }

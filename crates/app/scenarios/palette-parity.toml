@@ -19,7 +19,7 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "s"
-expect_palette = { typed = ">s", rows = 22 }
+expect_palette = { typed = ">s", rows = 23 }
 
 [[step]]
 key = "w"

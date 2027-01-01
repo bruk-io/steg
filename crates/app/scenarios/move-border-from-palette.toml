@@ -48,11 +48,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -68,11 +68,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -88,11 +88,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -108,11 +108,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -128,11 +128,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -148,11 +148,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -168,11 +168,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -188,11 +188,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -208,11 +208,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -228,11 +228,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "r"
@@ -248,11 +248,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "l"
@@ -269,11 +269,11 @@ expect_palette = { typed = ">", rows = 38 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 14 }
+expect_palette = { typed = ">r", rows = 15 }
 
 [[step]]
 key = "space"
-expect_palette = { typed = ">r ", rows = 14 }
+expect_palette = { typed = ">r ", rows = 15 }
 
 [[step]]
 key = "d"

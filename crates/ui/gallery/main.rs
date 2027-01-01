@@ -913,7 +913,7 @@ fn bar_gallery<'a>(theme: &'a Theme, cx: &mut Context<Gallery>) -> impl IntoElem
             |_, _, _| {},
         )
         .into_any_element()]);
-    let name = bar::open_name("steg", px(52.0), theme).into_any_element();
+    let name = bar::open_name("steg", px(52.0), theme, None).into_any_element();
     let chips = [("asdlc", px(60.0)), ("homelab", px(78.0))];
     let chips = chips.into_iter().map(|(name, width)| {
         session_chip::render(

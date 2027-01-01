@@ -33,8 +33,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Pixels, Point, ScrollEvent,
-    Size, Window, canvas, div, point, prelude::*, px, size,
+    App, Bounds, ClickEvent, FocusHandle, IntoElement, MouseButton, MouseDownEvent, Pixels, Point,
+    ScrollEvent, Size, Window, canvas, div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -47,7 +47,7 @@ use steg_ui::organisms::bar;
 use crate::actions::TabAction;
 use crate::caption;
 use crate::pointer::{Pointer, PointerChange, watched};
-use crate::rename::Field;
+use crate::rename::{Field, Thing};
 use crate::sessions::{Arrangement, Measured};
 use crate::tooltip::{self, Places};
 
@@ -400,9 +400,9 @@ type OnPress = Box<dyn Fn(&mut Window, &mut App)>;
 /// What is told where in the name field's text a press was.
 type OnPlace = Box<dyn Fn(usize, &mut Window, &mut App)>;
 
-/// The tab whose name is being edited.
+/// The tab or session whose name is being edited.
 pub(crate) struct NameEdit<'a> {
-    pub(crate) tab: TabId,
+    pub(crate) thing: Thing,
     pub(crate) field: &'a Field,
     /// Told what can be seen of the field, each time it is drawn.
     pub(crate) drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -413,23 +413,27 @@ pub(crate) struct NameEdit<'a> {
 }
 
 impl NameEdit<'_> {
-    /// The field, in a tab `width` wide. A press on it goes no further: the tab is not clicked
-    /// and the window does not move.
+    /// The field, `width` wide. A press on it goes no further: nothing is clicked and the window
+    /// does not move.
     fn draw(self, width: Pixels, theme: &Theme) -> gpui::AnyElement {
         let Self {
-            tab: id,
+            thing,
             field,
             drawn,
             on_press,
             on_place,
         } = self;
+        let id = match thing {
+            Thing::Tab { tab, .. } => ("name-field", tab.into_raw()),
+            Thing::Session(session) => ("session-name-field", session.into_raw()),
+        };
         let text = name_field::render(
-            ("name-field", id.into_raw()),
+            id,
             field.text().to_owned(),
             field.caret(),
             field.selection(),
             field.marked(),
-            tab::field_width(width),
+            width,
             theme,
             on_place,
         );
@@ -461,10 +465,11 @@ impl NameEdit<'_> {
 /// none shown no session is open, and there is no track, only the chips and the buttons after
 /// them. `pointer_at` is where the pointer is, if it is over the bar and nothing covers that: once
 /// `row` has moved, it is on the tab that came under it. `measure` is the width of a tab's title
-/// when shown. `motion` is asked how each ring drawn moves.
+/// when shown. `motion` is asked how each ring drawn moves. `on_session_name_press` hears of the
+/// left button going down on the open session's name.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, how it moves, and the four things it reports"
+    reason = "what the bar shows, how it moves, and the five things it reports"
 )]
 pub(crate) fn render<C, N, P>(
     strip: gpui::Div,
@@ -486,6 +491,7 @@ pub(crate) fn render<C, N, P>(
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
     on_name_press: impl Fn(TabId) -> N,
+    on_session_name_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_pointer: impl Fn(Spot) -> P,
     on_scroll: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement
@@ -531,7 +537,18 @@ where
     }
     let pointer = &*pointer;
     let track = shown.zip(row.laid.as_ref()).map(|(shown, laid)| {
-        let name = bar::open_name(sessions.open_name.clone(), name_width, theme);
+        let field = renaming
+            .take_if(|edit| edit.thing == Thing::Session(sessions.open))
+            .map(|edit| edit.draw(bar::name_field_width(name_width), theme));
+        let is_named = field.is_none();
+        let name = bar::open_name(sessions.open_name.clone(), name_width, theme, field)
+            .debug_selector(|| "open-name".into());
+        // With the field in its place, what is left around that is empty bar like any other.
+        let name = if is_named {
+            name.on_mouse_down(MouseButton::Left, on_session_name_press)
+        } else {
+            name
+        };
         let mut items = vec![name.into_any_element()];
         let drawn = tabs.iter().zip(&titles).map(|(record, title)| {
             let id = record.id;
@@ -544,8 +561,8 @@ where
                 Some((ring(status), motion(pane, status)))
             });
             let field = renaming
-                .take_if(|edit| edit.tab == id)
-                .map(|edit| edit.draw(width, theme));
+                .take_if(|edit| matches!(edit.thing, Thing::Tab { tab, .. } if tab == id))
+                .map(|edit| edit.draw(tab::field_width(width), theme));
             let close = field
                 .is_none()
                 .then(|| places.mark(tooltip::Button::CloseTab(id)));

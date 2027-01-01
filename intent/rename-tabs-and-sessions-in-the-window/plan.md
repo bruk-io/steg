@@ -21,6 +21,8 @@ kind: plan
 - crates/app/src/sessions.rs
 - crates/app/src/strip.rs
 - crates/app/src/startup.rs
+- crates/app/src/window/attachment_tests/palette.rs
+- crates/app/src/window/attachment_tests/palette/strip.rs
 - crates/app/src/window/attachment_tests/rename.rs (new)
 - crates/ui/src/molecules/name_field.rs (new)
 - crates/ui/src/molecules/mod.rs
@@ -39,6 +41,8 @@ kind: plan
 - crates/app/scenarios/session-end.toml
 - crates/app/scenarios/session-wash.toml
 - crates/app/scenarios/session-wash-dark.toml
+- crates/app/scenarios/move-border-from-palette.toml
+- crates/app/scenarios/palette-parity.toml
 
 ## Order of work
 
@@ -107,6 +111,8 @@ Waits on C5: step 8 of `restore-layout-after-restart`'s plan (R17, pull request 
 `actions.rs` gains `Action::RenameSession`, "Session: Rename", after "Session: Set colour…". `organisms/bar.rs` `open_name` takes the field in place of the name, `name_width` wide (`tabs.rs`; `sessions.rs` measures it), so a session called `2` gets a field that narrow, as C4 says for now. `strip.rs` gains a place for the name: a drag from it moves the window, two presses on it ask to rename, and a press on it and one on other empty bar ask for nothing. Every other empty bar keeps today's zoom, connecting and disconnected included. The field, saving and going away are Steps 3 and 4's, with `session.set` and `session.unset` through `session_params`, and `session.changed` leaving an open field's text alone. The listing scenarios of Step 3 gain one more row. `rename-session.toml` and its dark copy give the stills.
 
 Then `just check` and rebuild the owner's app.
+
+**As built.** The name's place stays `name_width` wide, and the field in it is 12px narrower, 6px in from each end (`bar::name_field_width`): a field `name_width` wide with 6px at each side of the text would have moved the text, which R3 keeps where it was. The caret after the last character is now drawn in the field's right padding (`name_field.rs`), or a name that just fits would be moved by the caret's width.
 
 ### Step 6: The window says why a name was refused
 - delivers: R9

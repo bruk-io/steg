@@ -28,6 +28,8 @@ pub(crate) enum Action {
     NewSession,
     /// Ask which colour the open session is to have.
     SetSessionColour,
+    /// Open the field that renames the open session.
+    RenameSession,
     /// Ask whether to end the open session.
     EndSession,
     /// Ask whether the window is to be dark, light or the same as macOS.
@@ -192,6 +194,7 @@ pub(crate) static TABLE: [Entry; 47] = [
     listed(COMMAND_CONTROL, "up", Action::Session(SessionAction::Previous), "Session: Previous"),
     listed(COMMAND_CONTROL, "down", Action::Session(SessionAction::Next), "Session: Next"),
     Entry { key: None, action: Action::SetSessionColour, title: Some("Session: Set colour\u{2026}") },
+    Entry { key: None, action: Action::RenameSession, title: Some("Session: Rename") },
     Entry { key: None, action: Action::EndSession, title: Some("Session: End") },
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
     Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
@@ -394,6 +397,7 @@ mod tests {
             ("Session: Previous", "⌃⌘↑"),
             ("Session: Next", "⌃⌘↓"),
             ("Session: Set colour…", ""),
+            ("Session: Rename", ""),
             ("Session: End", ""),
             ("Settings: Theme…", ""),
             ("Settings: Option key…", ""),

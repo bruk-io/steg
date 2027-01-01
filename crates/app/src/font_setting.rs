@@ -87,6 +87,21 @@ impl TerminalFont {
         true
     }
 
+    /// The family chosen, or `None` for steg's own list.
+    pub(crate) fn family(&self) -> Option<&str> {
+        Some(self.family.as_str()).filter(|family| *family != AUTO)
+    }
+
+    /// Whether ligatures are turned on.
+    pub(crate) fn ligatures(&self) -> bool {
+        self.ligatures
+    }
+
+    /// The fallback families chosen, in order, installed or not.
+    pub(crate) fn fallbacks(&self) -> &[String] {
+        &self.fallbacks
+    }
+
     /// The text size in pixels.
     pub(crate) fn size(&self) -> u16 {
         self.size

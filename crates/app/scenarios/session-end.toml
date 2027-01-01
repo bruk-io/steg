@@ -28,7 +28,7 @@ expect_palette = { typed = ">e", rows = 38 }
 
 [[step]]
 key = "n"
-expect_palette = { typed = ">en", rows = 2 }
+expect_palette = { typed = ">en", rows = 3 }
 
 [[step]]
 key = "d"
@@ -59,7 +59,7 @@ expect_palette = { typed = ">e", rows = 38 }
 
 [[step]]
 key = "n"
-expect_palette = { typed = ">en", rows = 2 }
+expect_palette = { typed = ">en", rows = 3 }
 
 [[step]]
 key = "d"

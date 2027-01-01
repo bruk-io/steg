@@ -42,6 +42,7 @@ mod side_bar;
 mod smallest;
 mod strip;
 mod tabs_scroll;
+mod terminal_theme;
 mod theme;
 mod tooltip;
 
@@ -596,7 +597,10 @@ impl<'a> Shown<'a> {
             // Its colours too: the window starts dark.
             attachment.declared_theme_colours = Some((
                 attachment.session_id,
-                crate::window::theme_colours_of(steg_ui::foundations::Appearance::Dark),
+                // Neither colour depends on the session's.
+                crate::window::theme_colours_of(&steg_ui::foundations::steg_dark(
+                    gpui::Hsla::default(),
+                )),
             ));
         }
         let test_clock = Rc::new(TestClock(Cell::new(Instant::now())));
@@ -613,6 +617,7 @@ impl<'a> Shown<'a> {
                 tab_focus: cx.focus_handle(),
                 macos: steg_ui::foundations::Appearance::Dark,
                 theme_setting: ThemeSetting::default(),
+                terminal_themes: crate::theme_colours::TerminalThemes::default(),
                 bar_position: crate::bar_setting::remembered(cx),
                 laid_bar: crate::bar_setting::remembered(cx).unwrap_or_default(),
                 terminal_font: crate::font_setting::TerminalFont::default(),

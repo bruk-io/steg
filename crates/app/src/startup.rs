@@ -59,6 +59,7 @@ use crate::client::ClientEvent;
 use crate::font_setting::TerminalFont;
 use crate::last_session;
 use crate::option_key::{self, OptionKey};
+use crate::theme_colours::{self, TerminalThemes};
 use crate::theme_setting::{self, ThemeSetting};
 use crate::window::{CURSOR_ANIMATION, resolved_cursor_animation_enabled};
 
@@ -171,6 +172,9 @@ pub struct Attached {
     /// The server's font settings, read as `theme_setting` is. The first size declared is
     /// measured with them.
     pub terminal_font: TerminalFont,
+    /// The two terminal themes the settings name, with the colours of any from a file, so that
+    /// the first frame with a pane is drawn in them.
+    pub(crate) terminal_themes: TerminalThemes,
     /// Every tree event this connection actually received while `attach_over`'s own
     /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
     /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
@@ -494,6 +498,23 @@ fn attach_over(
         .map(OptionKey::from_wire)
         .unwrap_or_default();
     let terminal_font = TerminalFont::from_records(&settings);
+    let terminal_themes = TerminalThemes::at_start(
+        value_of(theme_colours::LIGHT_NAME),
+        value_of(theme_colours::DARK_NAME),
+        |name| {
+            let response = call(
+                &mut stream,
+                &mut connection,
+                &mut pending_tree_events,
+                "theme.show",
+                params(&[("target", json!(name))]),
+            )?;
+            Ok::<_, StartupError>(match response {
+                Response::Ok(value) => Ok(value),
+                Response::Error(error) => Err(error),
+            })
+        },
+    )?;
 
     let mut tabs = call(
         &mut stream,
@@ -642,6 +663,7 @@ fn attach_over(
         cursor_animation_enabled,
         option_key,
         terminal_font,
+        terminal_themes,
         pending_tree_events,
     })
 }
@@ -943,6 +965,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Instant;
+
+    use steg_ui::foundations::Appearance;
 
     use super::*;
     use crate::rename::Field;
@@ -1853,6 +1877,66 @@ mod tests {
                 "{kept:?}"
             );
         }
+    }
+
+    /// Opens with these settings, and answers each `theme.show` for the name beside it.
+    fn attach_with_themes(settings: &[(&str, &str)], shows: &[(&str, Response)]) -> Attached {
+        let records = setting_list(settings);
+        let shows = shows.to_vec();
+        let attached = attach_fully(
+            |server_side, _connection, id| {
+                let bytes = Connection::reply(id, Response::Ok(sample_tree_snapshot_value()));
+                server_side.write_all(&bytes).expect("write the reply");
+            },
+            move |server_side, connection| {
+                answer_one(server_side, connection, "setting.list", records);
+                for (name, answer) in shows {
+                    let (id, params) = read_one_request(server_side, connection, "theme.show");
+                    assert_eq!(params["target"], json!(name));
+                    server_side
+                        .write_all(&Connection::reply(id, answer))
+                        .expect("write the reply");
+                }
+            },
+        );
+        attached.expect("the window opens")
+    }
+
+    /// `choose-the-terminal-colour-themes` R8: both themes are read before a pane is drawn, and
+    /// a refusal is steg's own.
+    #[test]
+    fn a_chosen_files_colours_are_read_at_the_opening_and_a_refusal_is_stegs_own() {
+        let record = json!({
+            "name": "night", "source": "file", "usable": true, "reason": null,
+            "background": "#102030", "foreground": "#eeeeee",
+            "selection_background": "#444444", "palette": vec!["#777777"; 16],
+        });
+        let refused = Response::Error(steg_sdk::ApiError::new(
+            steg_sdk::ErrorCode::NoSuchTarget,
+            "no",
+        ));
+        let attached = attach_with_themes(
+            &[
+                ("terminal-theme-light", "gone"),
+                ("terminal-theme-dark", "night"),
+            ],
+            &[("gone", refused), ("night", Response::Ok(record))],
+        );
+        let ground = |appearance| {
+            attached
+                .terminal_themes
+                .drawn(appearance, gpui::Hsla::default())
+                .ground
+        };
+        assert_eq!(ground(Appearance::Light), None);
+        assert_eq!(ground(Appearance::Dark), Some(gpui::rgb(0x10_2030).into()));
+
+        // Steg's own names are not asked for.
+        let attached = attach_with_themes(&[("terminal-theme-dark", "steg light")], &[]);
+        let drawn = attached
+            .terminal_themes
+            .drawn(Appearance::Dark, gpui::Hsla::default());
+        assert!(drawn.ground.is_some());
     }
 
     #[test]

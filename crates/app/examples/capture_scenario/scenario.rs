@@ -7,6 +7,7 @@
 //! Parsing lives here, in the example, never in `crates/app/src`: nothing the shipped app
 //! needs reaches for a TOML-parsing crate (R11).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,6 +18,9 @@ use serde_json::Map;
 pub struct Scenario {
     /// What the first pane runs.
     pub program: PaneProgram,
+    /// Theme files, each name to its text, written to the themes folder of the throwaway home
+    /// before the server starts. Only a scenario with a `zshrc` has that home.
+    pub themes: BTreeMap<String, String>,
     /// How often the sampler takes a frame, on the scenario's own clock (R5).
     pub interval: Duration,
     /// Calls `main.rs` makes, in order, after the session and its first pane exist but
@@ -106,6 +110,25 @@ fn pane_program_from_raw(
         (None, Some(zshrc)) => Ok(PaneProgram::Zsh { zshrc }),
         (Some(_), Some(_)) => Err("gives both `program` and `zshrc` - it must give one"),
         (None, None) => Err("gives neither `program` nor `zshrc` - it must give one"),
+    }
+}
+
+/// # Errors
+/// If theme files are given with no throwaway home to hold them, or one is named as more than
+/// a file.
+fn check_themes(
+    program: &PaneProgram,
+    themes: &BTreeMap<String, String>,
+) -> Result<(), &'static str> {
+    let is_file_name = |name: &String| Path::new(name).file_name() == Some(name.as_ref());
+    if themes.is_empty() {
+        Ok(())
+    } else if !matches!(program, PaneProgram::Zsh { .. }) {
+        Err("gives `themes` without a `zshrc`, so there is no throwaway home to hold them")
+    } else if !themes.keys().all(is_file_name) {
+        Err("names a theme that is not a plain file name")
+    } else {
+        Ok(())
     }
 }
 
@@ -477,6 +500,8 @@ struct RawFile {
     program: Option<Vec<String>>,
     #[serde(default)]
     zshrc: Option<String>,
+    #[serde(default)]
+    themes: BTreeMap<String, String>,
     #[serde(default)]
     interval_ms: Option<u64>,
     #[serde(default)]
@@ -1082,6 +1107,8 @@ impl Scenario {
             .unwrap_or_else(|error| panic!("could not parse scenario {path:?}: {error}"));
         let program = pane_program_from_raw(raw.program, raw.zshrc)
             .unwrap_or_else(|reason| panic!("scenario {path:?} {reason}"));
+        check_themes(&program, &raw.themes)
+            .unwrap_or_else(|reason| panic!("scenario {path:?} {reason}"));
         let interval_ms = raw.interval_ms.unwrap_or(DEFAULT_INTERVAL_MS);
         assert!(
             interval_ms > 0,
@@ -1164,6 +1191,7 @@ impl Scenario {
         );
         Self {
             program,
+            themes: raw.themes,
             interval: Duration::from_millis(interval_ms),
             setup,
             stills: raw.stills,
@@ -1182,13 +1210,28 @@ mod tests {
 
     use super::{
         Appearance, Confirm, MouseAction, MouseAt, MouseButton, PaneProgram, RawFile, RawSetupCall,
-        RawStep, SCROLL_AT, Step, TabShape, api_call_from_raw, pane_program_from_raw,
+        RawStep, SCROLL_AT, Step, TabShape, api_call_from_raw, check_themes, pane_program_from_raw,
         setup_call_from_raw, step_from_raw,
     };
 
     fn pane_program(text: &str) -> Result<PaneProgram, &'static str> {
         let raw: RawFile = toml::from_str(text).expect("a scenario");
         pane_program_from_raw(raw.program, raw.zshrc)
+    }
+
+    #[test]
+    fn theme_files_need_a_throwaway_home_and_plain_names() {
+        let themes = |name: &str| [(name.to_owned(), String::new())].into_iter().collect();
+        let shell = PaneProgram::Zsh {
+            zshrc: String::new(),
+        };
+        let command = PaneProgram::Command(vec!["sh".to_owned()]);
+        assert!(check_themes(&shell, &themes("night")).is_ok());
+        assert!(check_themes(&command, &std::collections::BTreeMap::new()).is_ok());
+        assert!(check_themes(&command, &themes("night")).is_err());
+        for name in ["../night", "a/night", "/night", "..", ""] {
+            assert!(check_themes(&shell, &themes(name)).is_err(), "{name}");
+        }
     }
 
     #[test]

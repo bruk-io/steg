@@ -57,7 +57,7 @@
 //!   that home; against any other server this refuses, having started only `/bin/cat`.
 //!
 //! Usage: `capture_scenario <name> <home>`, where `<home>` is this run's throwaway home. With
-//! `--write-zshrc` after it, only writes the scenario's `.zshrc` there, if it gives one, which
+//! `--write-zshrc` after it, only writes the scenario's `.zshrc` there, and its theme files, if it gives them, which
 //! is how the recipe learns which server to start.
 
 mod calls;
@@ -114,6 +114,14 @@ fn main() {
         if let PaneProgram::Zsh { zshrc } = &scenario.program {
             std::fs::create_dir(&home).expect("make this run's throwaway home");
             std::fs::write(home.join(".zshrc"), zshrc).expect("write the scenario's .zshrc");
+            if !scenario.themes.is_empty() {
+                // Where the server looks for this home, which sets no XDG_CONFIG_HOME.
+                let folder = home.join(".config/steg/themes");
+                std::fs::create_dir_all(&folder).expect("make the themes folder");
+                for (name, text) in &scenario.themes {
+                    std::fs::write(folder.join(name), text).expect("write a scenario's theme");
+                }
+            }
         }
         return;
     }

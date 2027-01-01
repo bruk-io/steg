@@ -2216,6 +2216,88 @@ mod tests {
         }
     }
 
+    /// A theme from a file, which shares no colour with steg's two.
+    fn from_a_file() -> TerminalTheme {
+        let colour = |value: u32| Hsla::from(gpui::rgb(value));
+        let base = dark();
+        TerminalTheme {
+            bg: colour(0x10_2030),
+            fg: colour(0xab_cdef),
+            ansi: AnsiColours {
+                red: colour(0xd0_4010),
+                blue: colour(0x10_40d0),
+                ..base.ansi
+            },
+            ..base
+        }
+    }
+
+    /// `choose-the-terminal-colour-themes` R9.
+    #[test]
+    fn one_run_is_drawn_in_each_themes_colours_and_is_not_reused() {
+        let themes = [dark(), from_a_file()];
+        for style in [
+            numbered(1),
+            CellStyle {
+                inverse: true,
+                bg_ansi: Some(4),
+                ..numbered(1)
+            },
+        ] {
+            let run = run_with(style.clone());
+            let [own, file] = themes.map(|theme| drawn_in(&run, &theme));
+            let expected = |theme: &TerminalTheme| {
+                if style.inverse {
+                    (theme.ansi.blue, theme.ansi.red)
+                } else {
+                    (theme.ansi.red, theme.ansi.red)
+                }
+            };
+            for (drawn, theme) in [(&own, &themes[0]), (&file, &themes[1])] {
+                let (text, ground) = expected(theme);
+                assert_eq!(drawn.color, text);
+                assert_eq!(drawn.background_color, Some(ground));
+            }
+            assert_eq!(file.underline.unwrap().color, Some(themes[1].ansi.red));
+            assert_ne!(key_in(&run, &themes[0]), key_in(&run, &themes[1]));
+        }
+        let plain = run_with(CellStyle {
+            inverse: true,
+            ..style()
+        });
+        let drawn = drawn_in(&plain, &from_a_file());
+        assert_eq!(drawn.color, from_a_file().bg);
+        assert_eq!(drawn.background_color, Some(from_a_file().fg));
+    }
+
+    /// R10: a 24-bit colour, one of the 240 and one changed with OSC 4 all arrive with no
+    /// number; one put back with OSC 104 arrives with its number again.
+    #[test]
+    fn under_a_files_theme_a_programs_own_colour_is_its_own_until_it_is_put_back() {
+        let theme = from_a_file();
+        for own in [
+            Rgb {
+                r: 10,
+                g: 20,
+                b: 30,
+            },
+            Rgb { r: 0, g: 0, b: 95 },
+        ] {
+            let style = CellStyle {
+                fg: Some(own),
+                bg: Some(own),
+                underline_colour: Some(own),
+                ..style()
+            };
+            let drawn = drawn_in(&run_with(style), &theme);
+            assert_eq!(drawn.color, rgb_to_hsla(own));
+            assert_eq!(drawn.background_color, Some(rgb_to_hsla(own)));
+            assert_eq!(drawn.underline.unwrap().color, Some(rgb_to_hsla(own)));
+        }
+        let put_back = drawn_in(&run_with(numbered(1)), &theme);
+        assert_eq!(put_back.color, theme.ansi.red);
+    }
+
     #[test]
     fn a_run_shaped_in_light_is_not_reused_in_dark() {
         let only = |change: fn(&mut CellStyle)| {

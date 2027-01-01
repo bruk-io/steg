@@ -50,7 +50,7 @@ impl Shown<'_> {
         self.read(panes);
     }
 
-    fn read(&mut self, panes: &[PaneRecord]) {
+    pub(super) fn read(&mut self, panes: &[PaneRecord]) {
         let panes = serde_json::to_value(panes).expect("records encode");
         self.answer("pane.list", Response::Ok(panes));
     }
@@ -62,12 +62,12 @@ impl Shown<'_> {
     }
 
     /// The title of the question, if one is asked.
-    fn question(&mut self) -> Option<String> {
+    pub(super) fn question(&mut self) -> Option<String> {
         self.with(|window, _, _| window.phase.palette()?.asks())
     }
 
     /// Every close sent and not read yet.
-    fn closes(&mut self) -> Vec<Sent> {
+    pub(super) fn closes(&mut self) -> Vec<Sent> {
         self.with(|window, _, _| mark(&mut window.phase));
         let mut closes = Vec::new();
         loop {
@@ -510,7 +510,7 @@ impl Shown<'_> {
     }
 
     /// Leaves unanswered whatever was asked but the last `tab.list`, which is the question's.
-    fn forget_the_lists(&mut self) {
+    pub(super) fn forget_the_lists(&mut self) {
         self.with(|window, _, _| mark(&mut window.phase));
         while !matches!(self.server.next(), Sent::Typed { .. }) {}
         let unanswered = &mut self.server.unanswered;

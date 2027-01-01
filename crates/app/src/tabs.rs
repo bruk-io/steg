@@ -171,6 +171,8 @@ pub(crate) enum Click {
     Session(SessionId),
     NewSession,
     Palette,
+    /// The x on a session's row in the side bar.
+    EndSession(SessionId),
 }
 
 /// How a status is drawn in a ring. A program's status carries no progress, and

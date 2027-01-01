@@ -100,15 +100,33 @@ pub const SIDE_BUTTON: Pixels = px(24.0);
 /// `aria-label="New session"`: `width: 22px; height: 22px`).
 pub const SIDE_NEW_SESSION: Pixels = px(22.0);
 
+/// How far down the side bar its rows start: the room for the lights (40px), the buttons with
+/// the space below them (24px and 10px), and the header with its own (22px and 6px).
+pub const SIDE_ABOVE_ROWS: Pixels = px(102.0);
+
+/// The side bar's padding below its rows (`project/App.dc.html`, `nav`:
+/// `padding: 0 10px 10px 10px`).
+pub const SIDE_BELOW_ROWS: Pixels = foundations::SPACE[4];
+
+/// The side bar's rows, each a session row or a side tab, 2px apart (the same passage:
+/// `gap: 2px`).
+pub fn side_rows(rows: Vec<AnyElement>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(foundations::SPACE[0])
+        .children(rows)
+}
+
 /// Lays out the bar down the side (`project/App.dc.html`, `nav`, "Sessions and tabs", and the
 /// buttons as `project/Organisms.dc.html`, "Bar, on the side", draws them), from the top: the
 /// room for the traffic lights; `buttons` at the right; the word "Sessions" with `new_session`;
-/// and `rows`, each a session row or a side tab. It is `nav.side` wide, as high as it is given,
-/// and has no fill of its own.
+/// and `list`, the rows, which has what height is left. It is `nav.side` wide, as high as it is
+/// given, and has no fill of its own.
 pub fn side(
     buttons: Vec<AnyElement>,
     new_session: AnyElement,
-    rows: Vec<AnyElement>,
+    list: impl IntoElement,
     theme: &Theme,
 ) -> impl IntoElement {
     let label = foundations::UI_LABEL;
@@ -155,11 +173,12 @@ pub fn side(
         )
         .child(
             div()
+                .flex_grow(1.0)
+                // No higher than what is left, however many rows there are.
+                .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                // `gap: 2px`.
-                .gap(foundations::SPACE[0])
-                .children(rows),
+                .child(list),
         )
 }
 

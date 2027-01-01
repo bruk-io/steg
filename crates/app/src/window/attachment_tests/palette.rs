@@ -634,6 +634,7 @@ impl<'a> Shown<'a> {
                 tab_pointer: Pointer::default(),
                 held_tabs: tabs::HeldWidth::default(),
                 tab_row: tabs::Row::default(),
+                side_column: crate::side_bar::Column::default(),
                 empty_pointer: Pointer::default(),
                 caption_pointer: Pointer::default(),
                 divider_pointer: Pointer::default(),

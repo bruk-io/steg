@@ -105,6 +105,8 @@ Connecting or disconnected: with `side` remembered, the side bar with the lights
 
 **Parity.** Repeat the top bar's click and key window tests with the side bar, in `attachment_tests/palette/side_bar.rs`. Add the side bar's controls to the keyboard traversal.
 
+**Left out of step 5 as built.** `use-the-window-without-a-mouse`'s traversal and `described()` were not on `main`, so the step was built without them: the "with keyboard focus" halves of R8 and R11, the side bar's place in the keyboard order, its controls' names, roles and states, and the VoiceOver walk are still owed.
+
 ### Step 6: The button and the palette move the bar
 - delivers: R4, R5, R6, R13, R17
 

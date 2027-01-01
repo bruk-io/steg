@@ -54,6 +54,7 @@ use steg_sdk::{
     WaitError, WireRole, connect, description, parse_server_hello, wait_for,
 };
 
+use crate::bar_setting::{self, BarPosition};
 use crate::client::ClientEvent;
 use crate::font_setting::TerminalFont;
 use crate::last_session;
@@ -160,6 +161,9 @@ pub struct Attached {
     /// The server's `appearance` setting as it was after `event.watch`: a later change is among
     /// the events.
     pub theme_setting: ThemeSetting,
+    /// The server's `bar-position` setting, read as `theme_setting` is. `None` from a server
+    /// that does not have it.
+    pub bar_position: Option<BarPosition>,
     /// The server's `cursor-animation` setting, read as `theme_setting` is.
     pub cursor_animation_enabled: bool,
     /// The server's `option-key` setting, read as `theme_setting` is.
@@ -480,6 +484,8 @@ fn attach_over(
     let theme_setting = value_of(theme_setting::NAME)
         .map(ThemeSetting::from_wire)
         .unwrap_or_default();
+    // No default: a server that does not say has no side bar to move to.
+    let bar_position = value_of(bar_setting::NAME).map(BarPosition::from_wire);
     // A server that does not say is one that animates, as this app always has.
     let cursor_animation_enabled = value_of(CURSOR_ANIMATION)
         .and_then(|value| resolved_cursor_animation_enabled(CURSOR_ANIMATION, value))
@@ -632,6 +638,7 @@ fn attach_over(
         watching,
         pane_records,
         theme_setting,
+        bar_position,
         cursor_animation_enabled,
         option_key,
         terminal_font,
@@ -1865,6 +1872,24 @@ mod tests {
                 attach_with_setting(answer).cursor_animation_enabled,
                 expected
             );
+        }
+    }
+
+    /// `put-the-bar-on-the-side` R2 and R6.
+    #[test]
+    fn the_bar_position_is_read_and_a_server_that_does_not_have_it_gives_none() {
+        let shown = |value: &str| Response::Ok(setting_list(&[("bar-position", value)]));
+        let refused = Response::Error(steg_sdk::ApiError::new(
+            steg_sdk::ErrorCode::BadRequest,
+            "refused",
+        ));
+        for (answer, expected) in [
+            (shown("side"), Some(BarPosition::Side)),
+            (shown("top"), Some(BarPosition::Top)),
+            (Response::Ok(setting_list(&[("appearance", "dark")])), None),
+            (refused, None),
+        ] {
+            assert_eq!(attach_with_setting(answer).bar_position, expected);
         }
     }
 

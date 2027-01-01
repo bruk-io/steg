@@ -185,6 +185,10 @@ impl AppWindow {
 
     /// Opens the field on what is `asked`. Returns whether it did.
     fn open_field(&mut self, asked: Asked) -> bool {
+        // The side bar has no field yet, and one out of sight would take every key.
+        if self.bar() == BarPosition::Side {
+            return false;
+        }
         let Some((thing, name)) = self.phase.start_rename(asked) else {
             return false;
         };

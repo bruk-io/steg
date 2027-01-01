@@ -711,9 +711,9 @@ fn its_buttons_step_and_close(cx: &mut TestAppContext) {
     });
     let says = |shown: &mut Shown| shown.with(|window, _, _| count(&window.phase));
     assert_eq!(says(&mut shown), "2 of 2");
-    let content = shown
-        .cx
-        .update(|window, _| tabs::pane_area(window.viewport_size()));
+    let content = shown.cx.update(|window, _| {
+        tabs::pane_area(window.viewport_size(), crate::bar_setting::BarPosition::Top)
+    });
     let rects = crate::layout::pane_rectangles(&side_by_side(), content);
     let caption = rects[0].1;
     let (right, y) = (caption.right().as_f32(), caption.top().as_f32() + 15.0);

@@ -5,7 +5,7 @@
 
 use gpui::{App, KeyBinding, Menu, MenuItem, actions};
 
-use crate::window;
+use crate::{bar_setting, window};
 
 actions!(steg, [Quit]);
 
@@ -21,6 +21,7 @@ pub fn run() {
     });
     application.run(|cx: &mut App| {
         make_quittable(cx, App::quit);
+        cx.set_global(bar_setting::Remembered::default());
         if let Err(error) = window::open(cx) {
             eprintln!("steg-app: failed to open window: {error}");
             cx.quit();

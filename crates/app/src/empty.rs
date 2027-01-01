@@ -12,6 +12,7 @@ use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::{button, icon_button};
 use steg_ui::foundations::{self, Theme};
 
+use crate::bar_setting::BarPosition;
 use crate::palette;
 use crate::pointer::{PointerChange, watched};
 use crate::window::AppWindow;
@@ -31,7 +32,7 @@ fn words(ended: &str, others_remain: bool) -> (String, &'static str) {
     }
 }
 
-/// Draws it over the window below the bar. `state` is the button's.
+/// Draws it over the window below the top bar, or beside the side one. `state` is the button's.
 #[expect(
     clippy::too_many_arguments,
     reason = "what it says, where typing goes, and the two things it reports"
@@ -39,6 +40,7 @@ fn words(ended: &str, others_remain: bool) -> (String, &'static str) {
 pub(crate) fn render(
     ended: &str,
     others_remain: bool,
+    bar: BarPosition,
     state: icon_button::State,
     focus_handle: &FocusHandle,
     window: Entity<AppWindow>,
@@ -58,9 +60,11 @@ pub(crate) fn render(
     );
     div()
         .absolute()
-        .top(foundations::NAV_TOP.height)
+        .map(|empty| match bar {
+            BarPosition::Top => empty.top(foundations::NAV_TOP.height).left_0(),
+            BarPosition::Side => empty.top_0().left(foundations::NAV_SIDE.width),
+        })
         .bottom_0()
-        .left_0()
         .right_0()
         .flex()
         .flex_col()

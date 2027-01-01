@@ -286,6 +286,7 @@ fn attaching_to_a_filled_tab_draws_the_fill(cx: &mut TestAppContext) {
         watching: true,
         pane_records: Vec::new(),
         theme_setting: ThemeSetting::Dark,
+        bar_position: None,
         terminal_font: crate::font_setting::TerminalFont::default(),
         cursor_animation_enabled: true,
         option_key: crate::option_key::OptionKey::default(),

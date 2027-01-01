@@ -217,7 +217,10 @@ mod tests {
         let least = size(px(230.0), px(130.0));
         let row = |first| split(ACROSS, 500, pane(first), pane(first + 1));
         let four = split(DOWN, 500, row(1), row(3));
-        let content = pane_area(with_panes(&four, least));
+        let content = pane_area(
+            with_panes(&four, least),
+            crate::bar_setting::BarPosition::Top,
+        );
         let drawn = pane_rectangles(&four, content);
         assert_eq!(drawn.len(), 4);
         for (_, Bounds { size, .. }) in drawn {

@@ -466,7 +466,10 @@ fn press_through(cx: &mut TestAppContext, reached: Reached) {
     let under = shown.painted().expect("it is drawn").center();
     let second = shown.with(|window, gpui_window, _| {
         let attachment = attachment_of(&mut window.phase);
-        let area = tabs::pane_area(gpui_window.viewport_size());
+        let area = tabs::pane_area(
+            gpui_window.viewport_size(),
+            crate::bar_setting::BarPosition::Top,
+        );
         let places = crate::layout::pane_rectangles(&attachment.layout, area);
         places.into_iter().find(|(id, _)| *id == pane(2))
     });

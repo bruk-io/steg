@@ -45,6 +45,7 @@ use steg_ui::molecules::{name_field, session_chip, tab};
 use steg_ui::organisms::bar;
 
 use crate::actions::TabAction;
+use crate::bar_setting::BarPosition;
 use crate::caption;
 use crate::pointer::{Pointer, PointerChange, watched};
 use crate::rename::{Field, Thing};
@@ -54,17 +55,33 @@ use crate::tooltip::{self, Places};
 /// The area the panes are laid out in. It starts one gap short of the bar's foot, since
 /// `layout::pane_rectangles` insets the panes by that gap: the top pane starts where the
 /// bar ends.
-pub(crate) fn pane_area(viewport: Size<Pixels>) -> Bounds<Pixels> {
-    let top = foundations::NAV_TOP.height - foundations::PANE_GAP.resting;
+/// Beside a side bar the same is so of its right edge, and there is nothing above (R3 of
+/// `put-the-bar-on-the-side`).
+pub(crate) fn pane_area(viewport: Size<Pixels>, bar: BarPosition) -> Bounds<Pixels> {
+    let gap = foundations::PANE_GAP.resting;
+    let start = match bar {
+        BarPosition::Top => point(px(0.0), foundations::NAV_TOP.height - gap),
+        BarPosition::Side => point(foundations::NAV_SIDE.width - gap, px(0.0)),
+    };
     Bounds::new(
-        point(px(0.0), top),
-        size(viewport.width, (viewport.height - top).max(px(0.0))),
+        start,
+        size(
+            (viewport.width - start.x).max(px(0.0)),
+            (viewport.height - start.y).max(px(0.0)),
+        ),
     )
 }
 
 /// Whether `position` in a window of size `viewport` is over the bar.
-pub(crate) fn is_over_bar(position: Point<Pixels>, viewport: Size<Pixels>) -> bool {
-    let bar = size(viewport.width, foundations::NAV_TOP.height);
+pub(crate) fn is_over_bar(
+    position: Point<Pixels>,
+    viewport: Size<Pixels>,
+    bar: BarPosition,
+) -> bool {
+    let bar = match bar {
+        BarPosition::Top => size(viewport.width, foundations::NAV_TOP.height),
+        BarPosition::Side => size(foundations::NAV_SIDE.width, viewport.height),
+    };
     Bounds::new(Point::default(), bar).contains(&position)
 }
 
@@ -702,6 +719,7 @@ mod tests {
         ring, smallest_width, tab_width, tabs_width, title, wanted_width,
     };
     use crate::actions::TabAction;
+    use crate::bar_setting::BarPosition;
     use crate::caption::tests::record as pane_record;
     use crate::layout::pane_rectangles;
     use crate::sessions::tests::{measured, session};
@@ -719,9 +737,32 @@ mod tests {
         }
     }
 
+    /// `put-the-bar-on-the-side` R3: nothing along the top, and `App.dc.html`'s `panePad`
+    /// ("6px 6px 6px 0") once the panes are inset.
+    #[test]
+    fn beside_the_side_bar_the_panes_start_at_its_edge_and_6px_from_the_rest() {
+        let window = size(px(600.0), px(400.0));
+        let area = pane_area(window, BarPosition::Side);
+        let panes = crate::layout::pane_rectangles(&Layout::Pane(PaneId::from_raw(1)), area);
+        let pane = panes[0].1;
+        assert_eq!((pane.left(), pane.top()), (px(232.0), px(6.0)));
+        assert_eq!((pane.right(), pane.bottom()), (px(594.0), px(394.0)));
+        let narrow = pane_area(size(px(100.0), px(400.0)), BarPosition::Side);
+        assert_eq!(narrow.size.width, px(0.0));
+        for (x, y, over) in [(231.0, 399.0, true), (232.0, 0.0, false)] {
+            let at = point(px(x), px(y));
+            assert_eq!(super::is_over_bar(at, window, BarPosition::Side), over);
+        }
+        assert!(super::is_over_bar(
+            point(px(599.0), px(0.0)),
+            window,
+            BarPosition::Top
+        ));
+    }
+
     #[test]
     fn the_top_pane_starts_where_the_bar_ends_and_the_bottom_keeps_its_gap() {
-        let area = pane_area(size(px(600.0), px(400.0)));
+        let area = pane_area(size(px(600.0), px(400.0)), BarPosition::Top);
         let rects = pane_rectangles(&Layout::Pane(PaneId::from_raw(1)), area);
         let (_, pane) = rects[0];
         assert_eq!(pane.origin, point(px(6.0), px(40.0)));
@@ -730,7 +771,12 @@ mod tests {
 
     #[test]
     fn a_window_shorter_than_the_bar_leaves_no_negative_height() {
-        assert_eq!(pane_area(size(px(600.0), px(10.0))).size.height, px(0.0));
+        assert_eq!(
+            pane_area(size(px(600.0), px(10.0)), BarPosition::Top)
+                .size
+                .height,
+            px(0.0)
+        );
     }
 
     #[test]

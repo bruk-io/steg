@@ -41,6 +41,22 @@ if [[ -o interactive ]]; then
 
   preexec_functions+=(_steg_preexec)
   precmd_functions+=(_steg_precmd)
+
+  # Ctrl-X Delete, which steg sends for Cmd-Backspace, deletes back to the start of the line,
+  # as bash has it. Once, before the first prompt, so after the person's own files, and only
+  # where they have bound nothing to it.
+  _steg_bind_line_delete() {
+    emulate -L zsh
+    local keymap
+    for keymap in emacs viins; do
+      if [[ $(builtin bindkey -M $keymap '^X^?' 2>/dev/null) == *' undefined-key' ]]; then
+        builtin bindkey -M $keymap '^X^?' backward-kill-line
+      fi
+    done
+    precmd_functions=(${precmd_functions:#_steg_bind_line_delete})
+  }
+
+  precmd_functions+=(_steg_bind_line_delete)
 fi
 
 # Last, so that nothing of steg's runs after the person's own file.

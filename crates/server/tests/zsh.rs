@@ -233,3 +233,33 @@ fn a_pane_started_after_stegs_file_is_deleted_loads_the_configuration_and_shows_
         client.wait_until(&second, "status", "finished");
     });
 }
+
+/// Every binding of every keymap, as `bindkey -L` lists it, each line after its keymap's name.
+const BINDINGS: &str = r#"{ for m in $(bindkey -l); do bindkey -M $m -L | while read -r l; do print -r -- "$m: $l"; done; done; print end } > $HOME/bound"#;
+
+/// `type-as-in-any-mac-terminal` R12. The person binds the keys in one keymap, and steg's part
+/// in the other, which they left alone.
+#[test]
+fn ctrl_x_delete_is_bound_only_where_the_person_has_not_bound_it() {
+    let home = Home::new();
+    home.write(".zshrc", "bindkey -M emacs '^X^?' kill-word\n");
+    let bound = |before: fn(&Path)| {
+        let mut found = String::new();
+        with_zsh_from(&home, &[], before, |client, _| {
+            let (_, pane) = first_pane(client);
+            client.type_line(&pane, BINDINGS);
+            found = home.wait_for("bound");
+        });
+        std::fs::remove_file(home.path.join("bound")).unwrap();
+        found
+    };
+
+    let without = bound(blocked);
+    let with = bound(|_| ());
+    let kept = r#"emacs: bindkey -M emacs "^X^?" kill-word"#;
+    assert!(without.lines().any(|line| line == kept), "{without}");
+    let added = r#"viins: bindkey -M viins "^X^?" backward-kill-line"#;
+    assert!(with.lines().any(|line| line == added), "{with}");
+    let others: Vec<_> = with.lines().filter(|line| *line != added).collect();
+    assert_eq!(others, without.lines().collect::<Vec<_>>());
+}

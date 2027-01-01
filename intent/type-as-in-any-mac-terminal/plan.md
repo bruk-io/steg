@@ -18,6 +18,7 @@ kind: plan
 - crates/app/src/window/attachment_tests/palette.rs
 - crates/app/src/window/attachment_tests/palette/theme.rs
 - crates/app/src/window/attachment_tests/palette/option_key.rs (new)
+- crates/app/src/window/attachment_tests/palette/scroll_keys.rs
 - crates/app/scenarios/theme.toml
 - crates/app/scenarios/theme-dark.toml
 - crates/app/scenarios/palette-actions.toml

@@ -358,3 +358,24 @@ fn cmd_left_and_right_reach_no_pane_with_the_palette_or_the_find_field_open(
     }
     assert!(keys.phase(|phase, _| phase.palette().is_some()));
 }
+
+#[gpui::test]
+fn cmd_backspace_is_typed_on_the_main_screen_only(cx: &mut TestAppContext) {
+    let mut keys = Keys::new(cx);
+    keys.press("cmd-backspace");
+    assert_eq!(keys.hear(true).typed, [(7, "\x18\x7f".to_owned())]);
+    keys.alternate_screen();
+    keys.press("cmd-backspace");
+    assert_eq!(keys.hear(true).typed, []);
+}
+
+#[gpui::test]
+fn cmd_backspace_reaches_no_pane_with_the_palette_or_the_find_field_open(cx: &mut TestAppContext) {
+    let mut keys = Keys::new(cx);
+    for open in [Phase::open_find, Phase::open_palette] {
+        keys.phase(|phase, _| open(phase));
+        keys.press("cmd-backspace");
+        assert_eq!(keys.hear(false).typed, []);
+    }
+    assert!(keys.phase(|phase, _| phase.palette().is_some()));
+}

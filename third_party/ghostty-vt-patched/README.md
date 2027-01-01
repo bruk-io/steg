@@ -24,7 +24,7 @@ getter returns `Result`. The differences:
   newer terminal options (device attributes, XTVERSION, ENQ, terminfo name,
   title report, scrollback and clipboard limits, resize behavior, mode
   defaults, Kitty image limits), OSC 5522 clipboard writes, render state
-  overscan, row ids, `next_dirty`, `clean`, the `search` module, the
+  overscan, row ids, `next_dirty`, `clean`, `RenderState::held`, the `search` module, the
   `snapshot` module, and the `terminfo` and `shell_integration` modules.
 
 Handles are `!Send + !Sync`: drive a terminal from one thread.

@@ -145,6 +145,7 @@ fn declared_on_opening_too_small(cx: &mut TestAppContext) -> (Vec<(String, Value
         cursor_animation_enabled: true,
         option_key: OptionKey::Alt,
         terminal_font: TerminalFont::from_records(&[largest]),
+        terminal_themes: crate::theme_colours::TerminalThemes::default(),
         pending_tree_events: Vec::new(),
     };
     shown.with(|window, gpui_window, cx| {

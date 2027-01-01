@@ -203,6 +203,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             theme_setting: ThemeSetting::Dark,
             bar_position: None,
             terminal_font: crate::font_setting::TerminalFont::default(),
+            terminal_themes: crate::theme_colours::TerminalThemes::default(),
             cursor_animation_enabled: true,
             option_key: OptionKey::Alt,
             pending_tree_events: events.chain([last]).collect(),
@@ -417,7 +418,7 @@ fn declared(appearance: Appearance) -> (String, String) {
 
 impl Shown<'_> {
     /// The colours declared since this was last asked.
-    fn declared_colours(&mut self) -> Vec<(String, String)> {
+    pub(super) fn declared_colours(&mut self) -> Vec<(String, String)> {
         self.cx.run_until_parked();
         self.with(|window, _, _| mark(&mut window.phase));
         let mut said = Vec::new();

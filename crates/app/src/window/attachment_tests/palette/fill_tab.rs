@@ -350,10 +350,9 @@ fn the_button_is_between_split_down_and_close_and_dropped_from_a_narrow_caption(
     cx: &mut TestAppContext,
 ) {
     let lone = attached(Layout::Pane(pane(1)), 1);
-    let mut shown = Shown::of(lone, cx);
+    let shown = Shown::of(lone, cx);
     let names = ["split-down", "fill-pane", "close-pane"];
-    let [down, fill, close] =
-        names.map(|name| shown.cx.debug_bounds(name).expect("it is drawn"));
+    let [down, fill, close] = names.map(|name| shown.cx.debug_bounds(name).expect("it is drawn"));
     assert_eq!(down.right(), fill.left());
     assert_eq!(fill.right(), close.left());
 

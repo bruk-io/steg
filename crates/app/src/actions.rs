@@ -211,10 +211,10 @@ impl Entry {
     /// Its title in the palette, which for [`PaneAction::Fill`] says what it would do now
     /// (`App.dc.html`, `zoomLabel`).
     pub(crate) fn title_while(&self, is_filled: bool) -> Option<&'static str> {
-        match self.action {
-            Action::Pane(PaneAction::Fill) if is_filled => Some("Pane: Restore the split"),
-            _ => self.title,
+        if is_filled && self.action == Action::Pane(PaneAction::Fill) {
+            return Some("Pane: Restore the split");
         }
+        self.title
     }
 
     /// Its key as the palette shows it: "the macOS symbols in the macOS order: control, option,

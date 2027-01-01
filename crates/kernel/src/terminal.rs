@@ -242,6 +242,10 @@ pub struct Terminal {
     command_marks: Vec<CommandMark>,
     /// What the program is owed for its questions since [`Terminal::take_replies`].
     replies: Vec<u8>,
+    /// Whether the pane has the keyboard, if anyone has said ([`Terminal::set_keyboard`]).
+    keyboard: Option<bool>,
+    /// Whether focus reporting (mode 1004) was on when last looked at.
+    focus_reporting: bool,
 }
 
 /// The frames a program holds back with synchronised output (mode 2026), as the engine's
@@ -302,7 +306,7 @@ impl HeldFrame {
 /// Whether a reply the engine made is one to pass on to the program. A reply is a promise, so
 /// this lists the ones steg keeps: whether the terminal is well and where its cursor is (DSR),
 /// what it is (DA1, DA2 and DA3), its size in cells, asked for or in reports (mode 2048), and
-/// whether it has synchronised output (mode 2026).
+/// whether it has synchronised output (mode 2026) and focus reporting (mode 1004).
 ///
 /// The engine also answers for what steg does not do or has not decided, and those stay unsaid:
 /// the kitty keyboard protocol, whose keys the app does not send; colours, which are the
@@ -321,7 +325,12 @@ fn is_reply_to_pass_on(reply: &[u8]) -> bool {
         Some(b't') => [&b"8;"[..], b"9;", b"48;"]
             .iter()
             .any(|kind| sequence.starts_with(kind)),
-        Some(b'y') => sequence.starts_with(b"?2026;") && sequence.ends_with(b"$y"),
+        Some(b'y') => {
+            [&b"?2026;"[..], b"?1004;"]
+                .iter()
+                .any(|mode| sequence.starts_with(mode))
+                && sequence.ends_with(b"$y")
+        }
         _ => false,
     }
 }
@@ -468,6 +477,8 @@ impl Terminal {
             last_reported: None,
             command_marks: Vec::new(),
             replies: Vec::new(),
+            keyboard: None,
+            focus_reporting: false,
         })
     }
 
@@ -680,7 +691,38 @@ impl Terminal {
         }
 
         self.drain_events();
+        self.note_focus_reporting();
         self.reconcile_prune();
+    }
+
+    /// Says whether the pane has the keyboard. A program with focus reporting (mode 1004) on is
+    /// owed a report when this changes (`trust-full-screen-programs` R11).
+    pub fn set_keyboard(&mut self, has: bool) {
+        if self.keyboard != Some(has) {
+            self.keyboard = Some(has);
+            if self.focus_reporting {
+                self.report_focus();
+            }
+        }
+    }
+
+    /// Looks at mode 1004 after a piece was written: a program that has just turned it on is
+    /// told where it stands (R12).
+    fn note_focus_reporting(&mut self) {
+        let on = self.engine.mode(EngineMode::FOCUS_EVENT).unwrap_or(false);
+        if on && !self.focus_reporting {
+            self.report_focus();
+        }
+        self.focus_reporting = on;
+    }
+
+    /// Owes the program a report of the keyboard as it stands, if anyone has said how it does.
+    fn report_focus(&mut self) {
+        match self.keyboard {
+            Some(true) => self.replies.extend_from_slice(b"\x1b[I"),
+            Some(false) => self.replies.extend_from_slice(b"\x1b[O"),
+            None => {}
+        }
     }
 
     /// A precision optimisation, never a correctness mechanism on its
@@ -8848,11 +8890,65 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mode_for_marked_frames_is_answered_about() {
+    fn only_the_modes_for_marked_frames_and_focus_are_answered_about() {
         let mut term = Terminal::new(20, 4, 100).unwrap();
         term.write(b"\x1b[?2026$p\x1b[?2004$p\x1b[?1004$p\x1b[4$p");
-        assert_eq!(term.take_replies(), b"\x1b[?2026;2$y");
+        assert_eq!(term.take_replies(), b"\x1b[?2026;2$y\x1b[?1004;2$y");
         term.write(b"\x1b[?2026h\x1b[?2026$p");
         assert_eq!(term.take_replies(), b"\x1b[?2026;1$y");
+    }
+
+    #[test]
+    fn turning_focus_reporting_on_reports_the_keyboard_as_it_stands() {
+        for (has, reply) in [
+            (Some(true), &b"\x1b[I"[..]),
+            (Some(false), b"\x1b[O"),
+            (None, b""),
+        ] {
+            let mut term = Terminal::new(20, 4, 100).unwrap();
+            if let Some(has) = has {
+                term.set_keyboard(has);
+            }
+            assert_eq!(term.take_replies(), b"", "{has:?}: the mode is off");
+
+            term.write(b"\x1b[?1004h");
+            assert_eq!(term.take_replies(), reply, "{has:?}");
+
+            term.write(b"\x1b[?1004h more");
+            assert_eq!(term.take_replies(), b"", "{has:?}: it was on already");
+        }
+    }
+
+    #[test]
+    fn each_change_of_the_keyboard_is_reported_once_while_the_mode_is_on() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"\x1b[?1004h");
+        for (has, reply) in [
+            (true, &b"\x1b[I"[..]),
+            (true, b""),
+            (false, b"\x1b[O"),
+            (false, b""),
+        ] {
+            term.set_keyboard(has);
+            assert_eq!(term.take_replies(), reply, "{has}");
+        }
+
+        term.write(b"\x1b[?1004l");
+        term.set_keyboard(true);
+        assert_eq!(term.take_replies(), b"");
+    }
+
+    #[test]
+    fn a_new_run_has_focus_reporting_off_and_is_told_when_it_turns_it_on() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.set_keyboard(true);
+        term.write(b"\x1b[?1004h");
+        term.start_again(20, 4);
+        assert_eq!(term.take_replies(), b"");
+
+        term.set_keyboard(false);
+        assert_eq!(term.take_replies(), b"");
+        term.write(b"\x1b[?1004h");
+        assert_eq!(term.take_replies(), b"\x1b[O");
     }
 }

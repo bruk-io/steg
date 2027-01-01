@@ -21,6 +21,7 @@ fn doc_2_section_8_plus_pane_page_and_pane_find() -> Vec<(&'static str, &'static
         ("session", "set"),
         ("session", "unset"),
         ("session", "focus"),
+        ("session", "declare-keyboard"),
         ("tab", "list"),
         ("tab", "show"),
         ("tab", "new"),
@@ -77,8 +78,9 @@ fn the_method_set_is_exactly_doc_2_section_8s_47_pairs_plus_pane_page_and_pane_f
     let api = description();
     assert_eq!(
         api.methods.len(),
-        49,
-        "doc-2 section 8 lists 47 methods (45 plus a-window-to-work-in task 28's own \
+        50,
+        "session.declare-keyboard (trust-full-screen-programs) is a 50th; before it, \
+         doc-2 section 8 lists 47 methods (45 plus a-window-to-work-in task 28's own \
          pane.declare-size and task 57's pane.start); TASK-1.115 adds pane.page as a 48th \
          (doc-2's own spec document is not updated by that task - see its own pull request), \
          and a-window-to-work-in task 53 adds pane.find as a 49th, likewise"
@@ -537,6 +539,7 @@ fn doc_2_section_8_targets() -> Vec<(
         ("session.set", Some((false, ValueKind::Target))),
         ("session.unset", Some((false, ValueKind::Target))),
         ("session.focus", Some((false, ValueKind::Target))),
+        ("session.declare-keyboard", Some((false, ValueKind::Target))),
         ("tab.list", Some((false, ValueKind::Target))),
         ("tab.show", Some((false, ValueKind::Target))),
         ("tab.new", Some((false, ValueKind::Target))),

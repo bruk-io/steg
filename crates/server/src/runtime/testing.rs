@@ -98,6 +98,7 @@ pub(super) fn test_state(
     State {
         tree,
         panes,
+        told_keyboard: HashMap::new(),
         settings: steg_kernel::Settings::new(),
         clock_origin: Instant::now(),
         subscribers: HashMap::new(),

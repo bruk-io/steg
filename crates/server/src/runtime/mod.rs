@@ -42,6 +42,7 @@ mod start;
 mod testing;
 mod tree;
 mod wait;
+mod window_facts;
 
 use arrangement::Arrangement;
 use events::{
@@ -62,6 +63,8 @@ pub(crate) use wait::Waiting;
 struct State {
     tree: Tree,
     panes: HashMap<PaneId, PaneHandle>,
+    /// What each pane's worker was last told of the keyboard ([`window_facts`]).
+    told_keyboard: HashMap<PaneId, bool>,
     // TASK-1.48 merged into `origin/main` while this task was being
     // built (named in the plan's own Risks as something to adapt to,
     // not guessed at): `dispatch` and `api::call` both now take a
@@ -256,6 +259,7 @@ impl Runtime {
         let state = Arc::new(Mutex::new(State {
             tree,
             panes: HashMap::new(),
+            told_keyboard: HashMap::new(),
             settings: Settings::new(),
             clock_origin: Instant::now(),
             subscribers: HashMap::new(),
@@ -409,7 +413,11 @@ impl Runtime {
         let response = self.answer(description, context, &resolved);
         // Here for every method, so that none that changes the layout can be
         // missed.
-        save_if_changed(&mut self.lock());
+        {
+            let mut state = self.lock();
+            window_facts::tell_panes(&mut state);
+            save_if_changed(&mut state);
+        }
         self.keep_id_mark_ahead();
         // decision-1: a method's `errors` are the codes it can answer with.
         if let Response::Error(error) = &response {

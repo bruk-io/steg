@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{FIRST, field, flag, method, program, switch, target};
+use super::shared::{FIRST, VERSION, field, flag, method, program, switch, target};
 
 /// The five words of [`crate::Colour`], which `methods::tests` holds them to.
 pub(super) fn colour() -> ValueKind {
@@ -208,6 +208,32 @@ pub(super) fn session_methods() -> Vec<Method> {
             ],
             follows: Follows::Nothing,
             since: FIRST,
+        },
+        Method {
+            name: method("session", "declare-keyboard"),
+            summary: "Declare whether the caller's window has the keyboard".into(),
+            // doc-15 R91, `trust-full-screen-programs` R11.
+            details: "Says for the target session, which the caller shows, whether the caller's \
+                      window has the keyboard. The current pane of the session's current tab \
+                      then has it, and a program there with focus reporting (mode 1004) on is \
+                      told of each change. It is not input: no client becomes latest. Refused \
+                      unless this connection is attached to a pane in the session, so from the \
+                      command line it always fails: a command makes a new connection each time."
+                .into(),
+            params: vec![
+                target("The session shown. Defaults to the current session"),
+                switch("keyboard", "The window has the keyboard")
+                    .with_off_summary("It does not have it (the default)"),
+            ],
+            returns: Returns::Nothing,
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
+                ErrorCode::NotAttached,
+            ],
+            follows: Follows::Nothing,
+            since: VERSION,
         },
     ]
 }

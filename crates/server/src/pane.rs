@@ -546,6 +546,8 @@ impl PendingSend {
 /// A command sent to a pane's worker thread. Private: [`PaneHandle`] is
 /// the only public surface this module offers.
 enum PaneCommand {
+    /// Whether the pane has the keyboard, for `Terminal::set_keyboard`.
+    SetKeyboard(bool),
     /// Bytes for the program's standard input.
     Input(Vec<u8>),
     /// Input from `pane.send`, which is answered with what became of it.
@@ -793,6 +795,11 @@ impl PaneHandle {
             .send(PaneCommand::Send { input, reply })
             .map_err(|_| Error::PaneGone)?;
         Ok(PendingSend(answer))
+    }
+
+    /// Says whether the pane has the keyboard. A pane whose worker has gone is nobody to tell.
+    pub(crate) fn set_keyboard(&self, has: bool) {
+        let _ = self.commands.send(PaneCommand::SetKeyboard(has));
     }
 
     /// Resizes the pane's terminal and, if a program is running, the
@@ -1600,6 +1607,10 @@ fn worker_loop(
                 });
                 // Nobody is left to hear it if the caller has stopped waiting.
                 let _ = reply.send(intake);
+            }
+            PaneCommand::SetKeyboard(has) => {
+                terminal.set_keyboard(has);
+                send_replies(&mut terminal, current.as_ref());
             }
             PaneCommand::Resize(cols, rows) => {
                 let _ = terminal.resize(cols, rows);

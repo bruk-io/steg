@@ -177,6 +177,7 @@ impl Runtime {
         if let Some(handle) = state.panes.get(&pane) {
             let _ = handle.detach(attachment_id);
         }
+        super::window_facts::tell_panes(&mut state);
     }
 
     /// Tells `pane`'s own worker thread to drop one attachment, with no

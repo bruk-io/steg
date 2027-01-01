@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Event, Follows, Method, Returns, ValueKind};
 
-use super::shared::{FIRST, VERSION, field, flag, method, switch, target};
+use super::shared::{FIRST, SECOND_ADDITION, field, flag, method, switch, target};
 
 pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
     vec![Method {
@@ -124,7 +124,7 @@ pub(super) fn events() -> Vec<Event> {
                     "Its one-based position among its session's tabs now",
                 ),
             ],
-            since: VERSION,
+            since: SECOND_ADDITION,
         },
         Event {
             name: "tab.closed".into(),

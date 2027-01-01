@@ -1,0 +1,46 @@
+# A dark theme file chosen for light windows, read as the window opens, with two panes: each
+# terminal area is filled with the theme's ground and the rest of the window is as it was (R11).
+zshrc = '''
+cd /tmp
+PS1='> '
+for n in 1 2 3 4 5 6; do printf '\033[38;5;%sm colour %s \033[0m\033[48;5;%sm    \033[0m\n' $n $n $n; done
+printf '\033[38;2;224;112;26m 24-bit \033[0m\033[48;2;224;112;26m    \033[0m\n'
+printf '\033[38;5;99m one of the 240 \033[0m\033[48;5;99m    \033[0m\n'
+printf ' default text, \033[7m inverse \033[0m\n'
+'''
+
+[themes]
+night = """
+background = #0b2230
+foreground = #d8e8e4
+selection-background = #1f4a5c
+palette = 0=#0f2f40
+palette = 1=#f07060
+palette = 2=#7cc47c
+palette = 3=#e0b458
+palette = 4=#5c9ce0
+palette = 5=#c88ad8
+palette = 6=#58c0c0
+palette = 7=#b8c8c8
+palette = 8=#4a6a78
+palette = 9=#ff9080
+palette = 10=#98e098
+palette = 11=#f8d070
+palette = 12=#80b8f8
+palette = 13=#e0a8f0
+palette = 14=#78e0e0
+palette = 15=#f0f8f8
+"""
+
+[[setup]]
+call = "setting.set"
+target = "terminal-theme-light"
+value = "night"
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+
+[[step]]
+wait_ms = 1000

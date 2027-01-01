@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use steg_ui::atoms::icon::IconKind;
 use steg_ui::atoms::outline::{self, Around};
 use steg_ui::atoms::tooltip as tooltip_atom;
-use steg_ui::foundations::{self, Appearance, Theme};
+use steg_ui::foundations::{self, Appearance, TerminalTheme, Theme};
 use steg_ui::molecules::pane_caption;
 
 use crate::accessibility::{self, Accessibility};
@@ -68,6 +68,7 @@ use crate::status_motion::StatusMotion;
 use crate::strip::{Strip, TitleBarAction};
 use crate::tabs;
 use crate::terminal_element::{self, CursorFadeState, RowCache};
+use crate::theme_colours::TerminalThemes;
 use crate::theme_setting::{self, ThemeSetting};
 use crate::tooltip::{self, Moment, Places, Tooltips};
 use crate::traffic_lights;
@@ -1979,6 +1980,22 @@ impl Phase {
         }
     }
 
+    /// Gives `themes` what `event` says of them, and asks for the colours it needs. True if
+    /// what is drawn changed at once.
+    fn follow_terminal_themes(
+        &mut self,
+        event: &steg_sdk::TreeEvent,
+        themes: &mut TerminalThemes,
+    ) -> bool {
+        let Self::Attached(attachment) = self else {
+            return false;
+        };
+        themes.told_by(event, |name| {
+            let params = Map::from_iter([("target".to_owned(), serde_json::json!(name))]);
+            send_call(attachment, "theme.show", params)
+        })
+    }
+
     /// Asks the server for another text size, as a key or a row of the palette asked. It closes
     /// an open find field. `in_force` is the size the window draws at.
     fn change_text_size(&mut self, action: SizeAction, in_force: u16) {
@@ -3483,6 +3500,8 @@ pub struct AppWindow {
     terminal_font: TerminalFont,
     /// The server's `cursor-animation` setting.
     cursor_animation_enabled: bool,
+    /// The two terminal themes chosen, with the colours of any from a file.
+    terminal_themes: TerminalThemes,
     /// Joined as soon as [`startup::spawn`]'s own oneshot resolves, or by
     /// `on_window_should_close` if the window closes first - either way, before the
     /// window's own lifetime ends (TASK-1.117's plan: every thread started is joined on
@@ -3638,6 +3657,7 @@ impl AppWindow {
             tab_focus: cx.focus_handle(),
             macos: appearance_from(read_appearance(window)),
             theme_setting: ThemeSetting::default(),
+            terminal_themes: TerminalThemes::default(),
             terminal_font: TerminalFont::default(),
             cursor_animation_enabled: true,
             startup_thread: Some(startup_thread),
@@ -4067,6 +4087,7 @@ impl AppWindow {
         self.laid_bar = self.bar();
         self.terminal_font = attached.terminal_font;
         self.cursor_animation_enabled = attached.cursor_animation_enabled;
+        self.terminal_themes = attached.terminal_themes;
 
         // The font's own shaped metrics are one value for the whole window (there are no
         // per-pane font settings) - measured here and cloned into every pane's own
@@ -4441,6 +4462,19 @@ impl AppWindow {
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         self.phase.follow_option_key(&event);
+        if let ClientEvent::CallReply { tag, result } = &event
+            && self.terminal_themes.answered(*tag, result)
+        {
+            cx.notify();
+            return false;
+        }
+        if let ClientEvent::Tree(event) = &event
+            && self
+                .phase
+                .follow_terminal_themes(event, &mut self.terminal_themes)
+        {
+            cx.notify();
+        }
         if let Some(setting) = self.phase.theme_told_by(&event) {
             self.theme_setting = setting;
             cx.notify();
@@ -5351,13 +5385,13 @@ impl Phase {
             .declare_keyboard(attachment.session_id.to_string(), has);
     }
 
-    /// Tells the server what this window draws a terminal with in `appearance`, for the session
+    /// Tells the server what this window draws a terminal with, `theme`, for the session
     /// it shows, when that differs from what it was last told (`trust-full-screen-programs` R14).
-    fn declare_theme_colours(&mut self, appearance: Appearance) {
+    fn declare_theme_colours(&mut self, theme: &TerminalTheme) {
         let Self::Attached(attachment) = self else {
             return;
         };
-        let now = (attachment.session_id, theme_colours_of(appearance));
+        let now = (attachment.session_id, theme_colours_of(theme));
         if attachment.ended_name.is_some() || attachment.declared_theme_colours == Some(now) {
             return;
         }
@@ -7285,7 +7319,10 @@ impl Render for AppWindow {
             open.map(|session| session.colour),
         );
         let theme = Rc::new(theme.with_outlines((self.accessibility.increase_contrast)()));
-        self.phase.declare_theme_colours(theme.appearance());
+        let terminal = self
+            .terminal_themes
+            .drawn(theme.appearance(), theme.session());
+        self.phase.declare_theme_colours(&terminal.theme);
         self.drawn_full_screen = window.is_fullscreen();
         let left = tabs::left_edge(self.drawn_full_screen);
         let strip = tabs::strip(cx.listener(|this: &mut Self, event, window, _| {
@@ -7335,14 +7372,10 @@ impl Render for AppWindow {
             // silently left for that task to notice.
             Phase::Attached(attachment) => {
                 let content = tabs::pane_area(window.viewport_size(), bar_position);
-                let terminal_theme = match theme.appearance() {
-                    Appearance::Dark => foundations::steg_dark(theme.session()),
-                    Appearance::Light => foundations::steg_light(theme.session()),
-                };
                 // The unfocused (and program-requested `BlockHollow`) cursor's outline
                 // colour: the design's `text.secondary` (Atoms.dc.html, card 07, "a hollow
                 // outline otherwise"), read from this same `theme` - built once, above, for
-                // this frame's light or dark - so the session colour `terminal_theme`
+                // this frame's light or dark - so the session colour the terminal theme
                 // carries and this outline colour can never disagree with each other.
                 let unfocused_outline_colour = theme.text_secondary();
                 // Task 10's own addition: `.on_mouse_down` takes one `gpui::MouseButton`
@@ -7521,13 +7554,13 @@ impl Render for AppWindow {
                             )
                             .into_any_element()
                         });
-                    let terminal = terminal_element::terminal(
+                    let element = terminal_element::terminal(
                         Rc::clone(&state.model),
                         Rc::clone(&state.scrollback),
                         Rc::clone(&state.selection),
                         highlights,
                         state.metrics.clone(),
-                        terminal_theme,
+                        terminal.theme,
                         unfocused_outline_colour,
                         Rc::clone(&state.row_cache),
                         self.focus_handle.clone(),
@@ -7558,7 +7591,17 @@ impl Render for AppWindow {
                         .flex()
                         .flex_col()
                         .child(div().flex_none().child(strip))
-                        .child(div().flex_1().min_h(px(0.0)).child(terminal))
+                        .child(
+                            // Under another theme the terminal area is filled, padding and
+                            // all, and rounded with the pane, which does not clip it (R11).
+                            div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .when_some(terminal.ground, |area, ground| {
+                                    area.bg(ground).rounded_b(foundations::RADIUS_SURFACE)
+                                })
+                                .child(element),
+                        )
                         .children(outline::render(
                             if pane_focused {
                                 Around::Active
@@ -7802,15 +7845,9 @@ fn placeholder(theme: &Theme, message: &str, hearing: impl IntoElement) -> gpui:
         .child(message.to_owned())
 }
 
-/// The terminal theme's text and ground colours in `appearance`, as the server is told them:
-/// the theme's named ones, not the pixels a pane's see-through fill comes to (spec C1).
-fn theme_colours_of(appearance: Appearance) -> steg_sdk::ThemeColours {
-    // Neither colour depends on the session's.
-    let session = gpui::Hsla::default();
-    let theme = match appearance {
-        Appearance::Dark => foundations::steg_dark(session),
-        Appearance::Light => foundations::steg_light(session),
-    };
+/// `theme`'s text and ground colours, as the server is told them: the theme's named ones, not
+/// the pixels a pane's see-through fill comes to (spec C1).
+fn theme_colours_of(theme: &TerminalTheme) -> steg_sdk::ThemeColours {
     let rgb = |colour: gpui::Hsla| {
         let colour = gpui::Rgba::from(colour);
         // A channel of a colour is from 0 to 1, so the byte holds it.

@@ -1,0 +1,46 @@
+# A light theme file chosen for dark windows, read as the window opens, with two panes (R11).
+appearance = "dark"
+zshrc = '''
+cd /tmp
+PS1='> '
+for n in 1 2 3 4 5 6; do printf '\033[38;5;%sm colour %s \033[0m\033[48;5;%sm    \033[0m\n' $n $n $n; done
+printf '\033[38;2;224;112;26m 24-bit \033[0m\033[48;2;224;112;26m    \033[0m\n'
+printf '\033[38;5;99m one of the 240 \033[0m\033[48;5;99m    \033[0m\n'
+printf ' default text, \033[7m inverse \033[0m\n'
+'''
+
+[themes]
+day = """
+background = #f4ecd8
+foreground = #2c2418
+selection-background = #dcd0b0
+palette = 0=#2c2418
+palette = 1=#a82818
+palette = 2=#3c6c14
+palette = 3=#8a5c00
+palette = 4=#1c54a0
+palette = 5=#80307c
+palette = 6=#10686c
+palette = 7=#6c6050
+palette = 8=#50463a
+palette = 9=#c83c28
+palette = 10=#508820
+palette = 11=#a87400
+palette = 12=#2c6cc0
+palette = 13=#9c449c
+palette = 14=#207f84
+palette = 15=#8c8070
+"""
+
+[[setup]]
+call = "setting.set"
+target = "terminal-theme-dark"
+value = "day"
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+
+[[step]]
+wait_ms = 1000

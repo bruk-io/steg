@@ -1293,6 +1293,7 @@ impl Phase {
                 | tabs::Click::NewSession
                 | tabs::Click::Close(_)
                 | tabs::Click::Palette
+                | tabs::Click::EndSession(_)
         );
         if click_count <= 1 {
             attachment.click_spent = counts_once;
@@ -1307,6 +1308,7 @@ impl Phase {
             tabs::Click::Session(session) => self.show_session(session),
             tabs::Click::NewSession => self.new_session(),
             tabs::Click::Palette => self.open_palette(),
+            tabs::Click::EndSession(session) => self.ask_to_end_session(session),
         }
     }
 
@@ -1734,16 +1736,24 @@ impl Phase {
         self.open_palette_at(|_| {});
     }
 
-    /// Asks whether to end the open session, whatever is running in it, and reads what that is
-    /// behind the question. Nothing while none is open or another is on its way.
-    fn ask_to_end_session(&mut self) {
+    /// Asks whether to end the open session, for "Session: End". Nothing while none is open or
+    /// another is on its way.
+    fn ask_to_end_open_session(&mut self) {
         let Self::Attached(attachment) = self else {
             return;
         };
-        if !may_act_on_tabs(attachment) {
-            return;
+        if may_act_on_tabs(attachment) {
+            let session = attachment.session_id;
+            self.ask_to_end_session(session);
         }
-        let session = attachment.session_id;
+    }
+
+    /// Asks whether to end `session`, open or not, whatever is running in it, and reads what that
+    /// is behind the question.
+    fn ask_to_end_session(&mut self, session: steg_sdk::SessionId) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
         let record = attachment.sessions.iter().find(|open| open.id == session);
         let closing = Closing {
             target: Target::Session(session),
@@ -3511,6 +3521,8 @@ pub struct AppWindow {
     held_tabs: tabs::HeldWidth,
     /// How far the bar's tabs are scrolled.
     tab_row: tabs::Row,
+    /// How far the side bar's rows are scrolled.
+    side_column: side_bar::Column,
     /// What the pointer is doing to the button shown when no session is open.
     empty_pointer: Pointer<()>,
     /// What the pointer is doing to the buttons in the panes' captions.
@@ -3652,6 +3664,7 @@ impl AppWindow {
             tab_pointer: Pointer::default(),
             held_tabs: tabs::HeldWidth::default(),
             tab_row: tabs::Row::default(),
+            side_column: side_bar::Column::default(),
             empty_pointer: Pointer::default(),
             caption_pointer: Pointer::default(),
             divider_pointer: Pointer::default(),
@@ -3758,6 +3771,7 @@ impl AppWindow {
         }
         // Where the top bar's tabs were is no place of anything now.
         self.tab_row = tabs::Row::default();
+        self.side_column = side_bar::Column::default();
         self.held_tabs = tabs::HeldWidth::default();
         self.tab_pointer = Pointer::default();
         if bar == BarPosition::Side {
@@ -3921,11 +3935,15 @@ impl AppWindow {
     /// keyboard was in use is one GPUI never says it left.
     fn pointer_moved(&mut self, position: Point<Pixels>, is_over_bar: bool) -> bool {
         let before = self.tab_pointer;
-        // The side bar's rows are told by GPUI alone, but for a pointer that has left the bar.
+        // A row that scrolled under the pointer while the keyboard was in use is one GPUI never
+        // says it left, in either bar.
         if self.bar() == BarPosition::Top {
             let under = self.tab_row.tab_at(position).filter(|_| is_over_bar);
             tabs::leave_other_tabs(&mut self.tab_pointer, under);
-        } else if !is_over_bar {
+        } else if is_over_bar {
+            let under = self.side_column.spot_at(position);
+            side_bar::leave_other_rows(&mut self.tab_pointer, under);
+        } else {
             self.tab_pointer.leave(|_| true);
         }
         self.held_tabs.set_over(is_over_bar) || self.tab_pointer != before
@@ -6022,7 +6040,7 @@ impl AppWindow {
                 cx.notify();
             }
             Action::EndSession => {
-                self.minding_composition(|this| this.phase.ask_to_end_session());
+                self.minding_composition(|this| this.phase.ask_to_end_open_session());
                 cx.notify();
             }
             Action::SetSessionColour => {
@@ -7292,12 +7310,16 @@ impl Render for AppWindow {
             this.press_on_strip(event, window);
         }));
         let bar_position = self.bar();
-        // With no rows until a server has listed them.
-        let empty_side_bar = (bar_position == BarPosition::Side
-            && !matches!(self.phase, Phase::Attached(_)))
-        .then(|| {
-            side_bar::render(
+        let hearing = Self::hear_first(cx);
+        self.tooltip_places.clear();
+        let tooltips = Self::draw_tooltips(Rc::clone(&theme), cx);
+        // The strip alone, or the side bar with no rows until a server has listed them.
+        let unconnected = |strip: gpui::Div| match bar_position {
+            BarPosition::Top => strip.into_any_element(),
+            BarPosition::Side => side_bar::render(
+                strip,
                 Vec::new(),
+                &side_bar::Column::default(),
                 false,
                 &Pointer::default(),
                 &self.tab_focus,
@@ -7305,15 +7327,12 @@ impl Render for AppWindow {
                 |_, _| steg_ui::atoms::status::Motion::STILL,
                 |click| Self::bar_click(click, cx),
                 |spot| Self::bar_pointer(spot, cx),
-            )
-        });
-        let hearing = Self::hear_first(cx);
-        self.tooltip_places.clear();
-        let tooltips = Self::draw_tooltips(Rc::clone(&theme), cx);
+                |_, _, _| {},
+            ),
+        };
         match &self.phase {
             Phase::Connecting => placeholder(&theme, "connecting…", hearing)
-                .children(empty_side_bar)
-                .child(strip)
+                .child(unconnected(strip))
                 .child(tooltips),
             Phase::Disconnected(message) => {
                 let mut lost = placeholder(&theme, &format!("disconnected: {message}"), hearing);
@@ -7324,7 +7343,7 @@ impl Render for AppWindow {
                         .on_key_down(cx.listener(Self::on_key_down))
                         .on_key_up(cx.listener(Self::on_key_up));
                 }
-                lost.children(empty_side_bar).child(strip).child(tooltips)
+                lost.child(unconnected(strip)).child(tooltips)
             }
             // R2/R3/R4 (this intent's own spec): one terminal element per attached pane,
             // at the rectangle `layout::pane_rectangles` computes for it, in `Layout::
@@ -7633,7 +7652,7 @@ impl Render for AppWindow {
                 });
                 // Under the palette the pointer is on no tab.
                 let is_over_tabs = self.held_tabs.is_over() && attachment.palette.is_none();
-                let brought = self.tab_row.brought();
+                let brought = (self.tab_row.brought(), self.side_column.brought());
                 // Drawn before the tabs are known, so the panes never move.
                 let container = if bar_position == BarPosition::Side {
                     let rows = side_bar::rows(
@@ -7643,8 +7662,18 @@ impl Render for AppWindow {
                         is_open.then_some(attachment.tab_id),
                         &attachment.records,
                     );
+                    self.side_column.lay(
+                        &rows,
+                        attachment.session_id,
+                        window.viewport_size(),
+                        self.held_tabs.is_over(),
+                        &mut self.tab_pointer,
+                        is_over_tabs.then(|| window.mouse_position()),
+                    );
                     let side = side_bar::render(
+                        strip,
                         rows,
+                        &self.side_column,
                         true,
                         &self.tab_pointer,
                         &self.tab_focus,
@@ -7652,11 +7681,14 @@ impl Render for AppWindow {
                         |pane, status| motion.ring(pane, status),
                         |click| Self::bar_click(click, cx),
                         |spot| Self::bar_pointer(spot, cx),
+                        cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
+                            let by = event.delta.pixel_delta(window.line_height());
+                            if this.side_column.scroll(by) {
+                                cx.notify();
+                            }
+                        }),
                     );
-                    // The lights' strip moves the window as the top bar does.
-                    container
-                        .child(side)
-                        .child(strip.w(foundations::NAV_SIDE.width))
+                    container.child(side)
                 } else {
                     container.child(tabs::render(
                         strip,
@@ -7699,7 +7731,7 @@ impl Render for AppWindow {
                     ))
                 };
                 // The rest of a scroll would take the new current tab out of view again.
-                if self.tab_row.brought() != brought {
+                if (self.tab_row.brought(), self.side_column.brought()) != brought {
                     self.scrolls.drop_the_bars();
                 }
                 let container = container.children(held.map(divider::cover));

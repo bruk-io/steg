@@ -1,12 +1,16 @@
 //! The bar down the side of the window (`put-the-bar-on-the-side` R7, R9): every session, with
 //! the open one's tabs under it. [`rows`] decides what is listed, without a window.
 //!
-//! The design: `App.dc.html`, `nav`, "Sessions and tabs". A session row has no x yet.
+//! The design: `App.dc.html`, `nav`, "Sessions and tabs".
+//!
+//! A list too long for the bar scrolls (R12): [`Column`] is where it has scrolled to. The buttons
+//! and the header stay where they are. The whole bar is the strip that moves the window (R15).
 
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, ClickEvent, FocusHandle, IntoElement, MouseDownEvent, Window, div, prelude::*,
+    AnyElement, App, Bounds, ClickEvent, FocusHandle, IntoElement, Pixels, Point, ScrollEvent,
+    Size, Window, div, point, prelude::*, px, size,
 };
 use steg_sdk::{PaneId, PaneRecord, SessionId, SessionRecord, Status, TabId, TabRecord};
 use steg_ui::atoms::icon::IconKind;
@@ -69,6 +73,135 @@ pub(crate) fn rows(
     rows
 }
 
+/// The height of `count` rows, with the gaps between them.
+fn rows_height(count: usize) -> Pixels {
+    let count = u16::try_from(count).map_or(f32::from(u16::MAX), f32::from);
+    let gaps = foundations::SPACE[0] * (count - 1.0).max(0.0);
+    foundations::NAV_SIDE.row_height * count + gaps
+}
+
+/// The part of a window of size `viewport` that the rows are seen in.
+fn rows_place(viewport: Size<Pixels>) -> Bounds<Pixels> {
+    let start = point(foundations::SPACE[4], bar::SIDE_ABOVE_ROWS);
+    let width = foundations::NAV_SIDE.width - foundations::SPACE[4] * 2.0;
+    let height = viewport.height - start.y - bar::SIDE_BELOW_ROWS;
+    Bounds::new(start, size(width, height.max(px(0.0))))
+}
+
+/// The shown tab of a session.
+type Shown = (SessionId, TabId);
+
+/// Where the list of rows is, as [`tabs::Row`] is for the tabs of the top bar.
+#[derive(Debug, Default)]
+pub(crate) struct Column {
+    /// How far it is moved up from where its first row is whole.
+    scrolled: Pixels,
+    /// The furthest it can be, which is nothing when the rows all fit.
+    most: Pixels,
+    /// The tab it was last brought to.
+    brought: Option<Shown>,
+    /// The part of the window the rows were last seen in.
+    seen: Bounds<Pixels>,
+    /// What each row drawn there was.
+    laid: Vec<tabs::Spot>,
+}
+
+impl Column {
+    /// Moves it with a scroll, and says whether it moved.
+    pub(crate) fn scroll(&mut self, by: Point<Pixels>) -> bool {
+        self.move_to(self.scrolled - by.y)
+    }
+
+    fn move_to(&mut self, to: Pixels) -> bool {
+        let to = to.min(self.most).max(px(0.0));
+        std::mem::replace(&mut self.scrolled, to) != to
+    }
+
+    /// Takes in how the rows are now: `count` of them in `room`, with the tab `shown` in the row
+    /// at the place given. It is kept between the first row and the last, and the shown tab is
+    /// brought whole into it by the shortest way when it is another than before, or the pointer
+    /// is not over the bar. One not listed yet is brought in once it is.
+    fn settle(&mut self, count: usize, room: Pixels, shown: Option<(Shown, usize)>, is_over: bool) {
+        self.most = (rows_height(count) - room).max(px(0.0));
+        let mut to = self.scrolled.min(self.most);
+        if let Some((shown, place)) = shown
+            && (!is_over || self.brought != Some(shown))
+        {
+            let end = rows_height(place + 1);
+            to = to
+                .max(end - room)
+                .min(end - foundations::NAV_SIDE.row_height);
+            self.brought = Some(shown);
+        }
+        self.move_to(to);
+    }
+
+    /// Takes in what is about to be drawn in a window of size `viewport`, with the session `open`.
+    /// Once the rows have moved, the pointer at `pointer_at`, which is over the bar with nothing
+    /// covering it, is on the row that came under it.
+    pub(crate) fn lay(
+        &mut self,
+        rows: &[Row],
+        open: SessionId,
+        viewport: Size<Pixels>,
+        is_over: bool,
+        pointer: &mut Pointer<tabs::Spot>,
+        pointer_at: Option<Point<Pixels>>,
+    ) {
+        let before = self.scrolled;
+        self.seen = rows_place(viewport);
+        self.laid = rows
+            .iter()
+            .map(|row| match row {
+                Row::Session { id, .. } => tabs::Spot::Session(*id),
+                Row::Tab { id, .. } => tabs::Spot::Tab(*id),
+            })
+            .collect();
+        let shown = rows.iter().enumerate().find_map(|(place, row)| match row {
+            Row::Tab {
+                id, selected: true, ..
+            } => Some(((open, *id), place)),
+            Row::Tab { .. } | Row::Session { .. } => None,
+        });
+        self.settle(rows.len(), self.seen.size.height, shown, is_over);
+        // GPUI finds this out by itself only while the pointer was used last, and not the
+        // keyboard.
+        if before != self.scrolled {
+            let under = pointer_at.and_then(|at| self.spot_at(at));
+            leave_other_rows(pointer, under);
+            if let Some(under) = under {
+                pointer.apply(under, PointerChange::Over(true));
+            }
+        }
+    }
+
+    /// The tab it was last brought to, which changes when the shown one does.
+    pub(crate) fn brought(&self) -> Option<Shown> {
+        self.brought
+    }
+
+    /// The row drawn at `position`.
+    pub(crate) fn spot_at(&self, position: Point<Pixels>) -> Option<tabs::Spot> {
+        if !self.seen.contains(&position) {
+            return None;
+        }
+        let along = position.y - self.seen.top() + self.scrolled;
+        let row = foundations::NAV_SIDE.row_height;
+        let under = (0..self.laid.len()).find(|place| {
+            let end = rows_height(place + 1);
+            (end - row..end).contains(&along)
+        })?;
+        Some(self.laid[under])
+    }
+}
+
+/// The pointer is on no row but `under`, if it is on that.
+pub(crate) fn leave_other_rows(pointer: &mut Pointer<tabs::Spot>, under: Option<tabs::Spot>) {
+    pointer.leave(|spot| {
+        matches!(spot, tabs::Spot::Tab(_) | tabs::Spot::Session(_)) && Some(spot) != under
+    });
+}
+
 /// How a tab's row stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TabLook {
@@ -92,16 +225,18 @@ fn tab_look(
     }
 }
 
-/// Draws the side bar at the window's left edge. No press on it takes the keyboard, and neither
-/// a press nor a scroll reaches what is behind. While the window is not connected it has no
-/// buttons, as the top strip has none, and their places are kept. `motion` is asked how each
-/// ring drawn moves.
+/// Draws the side bar in `strip`, which becomes as wide as the bar and as high as the window: a
+/// press that no row or button takes is one on empty bar. The rows are moved up by `column`.
+/// While the window is not connected it has no buttons, as the top strip has none, and their
+/// places are kept. `motion` is asked how each ring drawn moves.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, how it moves, and the two things it reports"
+    reason = "what the bar shows, how it moves, and the three things it reports"
 )]
 pub(crate) fn render<C, P>(
+    strip: gpui::Div,
     rows: Vec<Row>,
+    column: &Column,
     is_connected: bool,
     pointer: &Pointer<tabs::Spot>,
     focus_handle: &FocusHandle,
@@ -109,6 +244,7 @@ pub(crate) fn render<C, P>(
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(tabs::Click) -> C,
     on_pointer: impl Fn(tabs::Spot) -> P,
+    on_scroll: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -160,22 +296,26 @@ where
         tabs::Spot::NewSession,
         tabs::Click::NewSession,
     );
-    let mut bar = div()
-        .id("side-bar")
-        .debug_selector(|| "side-bar".into())
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
+    // As high as what is left, with the rows behind the buttons and the header.
+    let list = div()
+        .id("side-rows")
+        .debug_selector(|| "side-rows".into())
+        .flex_grow(1.0)
+        .min_h(px(0.0))
         .overflow_hidden()
+        .on_scroll(on_scroll)
+        .child(bar::side_rows(rows).relative().top(-column.scrolled));
+    let bar = div()
+        .debug_selector(|| "side-bar".into())
+        .size_full()
+        .overflow_hidden()
+        .child(bar::side(vec![palette], new_session, list, theme));
+    strip
+        .w(foundations::NAV_SIDE.width)
+        .h_full()
         .text_size(foundations::UI_BODY.size)
-        // Before a row sees it, or the one pressed would take the keyboard.
-        .capture_any_mouse_down(|_, window, _| window.prevent_default())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(bar::side(vec![palette], new_session, rows, theme));
-    bar.interactivity()
-        .on_any_mouse_down(|_: &MouseDownEvent, _, cx| cx.stop_propagation());
-    bar.into_any_element()
+        .child(bar)
+        .into_any_element()
 }
 
 fn draw<C, P>(
@@ -205,7 +345,7 @@ where
                 theme,
                 on_click(tabs::Click::Session(id)),
                 on_click(tabs::Click::New),
-                None::<fn(&ClickEvent, &mut Window, &mut App)>,
+                Some(on_click(tabs::Click::EndSession(id))),
             );
             div()
                 .flex_none()
@@ -389,6 +529,96 @@ mod tests {
             tab_look(spot, true, status, &pointer),
             look(true, true, None)
         );
+    }
+
+    const ROW: f32 = 30.0;
+    const STEP: f32 = 32.0;
+
+    fn settle(column: &mut Column, count: usize, room: f32, place: usize, is_over: bool) -> f32 {
+        let id = u64::try_from(place).expect("a small place") + 1;
+        let shown = (SessionId::from_raw(1), TabId::from_raw(id));
+        column.settle(count, px(room), Some((shown, place)), is_over);
+        column.scrolled.as_f32()
+    }
+
+    fn down(by: f32) -> Point<Pixels> {
+        point(px(0.0), px(by))
+    }
+
+    #[test]
+    fn rows_are_30px_high_and_2px_apart() {
+        assert_eq!(rows_height(0), px(0.0));
+        assert_eq!(rows_height(1), px(30.0));
+        assert_eq!(rows_height(40), px(40.0 * STEP - 2.0));
+    }
+
+    /// R12: forty rows, at both ends.
+    #[test]
+    fn the_column_stops_at_its_first_row_and_at_its_last() {
+        for (count, room, most) in [
+            (40, 400.0, 40.0 * STEP - 2.0 - 400.0),
+            (3, 400.0, 0.0),
+            (40, 40.0 * STEP - 2.0, 0.0),
+        ] {
+            let mut column = Column::default();
+            assert_eq!(settle(&mut column, count, room, 0, true), 0.0);
+            assert!(!column.scroll(down(30.0)));
+            assert_eq!(column.scroll(down(-5000.0)), most > 0.0);
+            assert_eq!(column.scrolled, px(most));
+            // It turns at once, with nothing of what went past the end to undo.
+            assert_eq!(column.scroll(down(30.0)), most > 0.0);
+            assert_eq!(column.scrolled, px((most - 30.0).max(0.0)));
+        }
+    }
+
+    #[test]
+    fn a_tab_that_becomes_current_is_brought_whole_into_view_by_the_shortest_way() {
+        for is_over in [true, false] {
+            let mut column = Column::default();
+            let mut show = |place| settle(&mut column, 40, 400.0, place, is_over);
+            assert_eq!(show(0), 0.0);
+            assert_eq!(show(11), 0.0, "already whole");
+            // Against the foot, then no move, then against the head, and the last row.
+            assert_eq!(show(20), 20.0 * STEP + ROW - 400.0);
+            assert_eq!(show(15), 20.0 * STEP + ROW - 400.0);
+            assert_eq!(show(2), 2.0 * STEP);
+            assert_eq!(show(39), 40.0 * STEP - 2.0 - 400.0);
+            assert_eq!(show(0), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_scroll_may_hide_the_current_tab_until_the_pointer_leaves_the_bar() {
+        let mut column = Column::default();
+        settle(&mut column, 40, 400.0, 2, true);
+        column.scroll(down(-500.0));
+        assert_eq!(settle(&mut column, 40, 400.0, 2, true), 500.0);
+        // Rows that go leave it where it is, until it is too short for its place.
+        assert_eq!(settle(&mut column, 30, 400.0, 2, true), 500.0);
+        assert_eq!(
+            settle(&mut column, 20, 400.0, 2, true),
+            20.0 * STEP - 2.0 - 400.0
+        );
+        assert_eq!(settle(&mut column, 20, 400.0, 2, false), 2.0 * STEP);
+    }
+
+    #[test]
+    fn the_same_tab_is_brought_in_again_for_another_session_and_once_it_is_listed() {
+        let mut column = Column::default();
+        settle(&mut column, 40, 400.0, 0, true);
+        column.scroll(down(-500.0));
+        column.settle(40, px(400.0), None, true);
+        assert_eq!(column.scrolled, px(500.0));
+        let shown = (SessionId::from_raw(2), TabId::from_raw(1));
+        column.settle(40, px(400.0), Some((shown, 0)), true);
+        assert_eq!(column.scrolled, px(0.0));
+    }
+
+    /// A window lower than one row shows the top of the current one.
+    #[test]
+    fn with_no_room_for_a_row_its_top_is_shown() {
+        let mut column = Column::default();
+        assert_eq!(settle(&mut column, 40, 10.0, 3, false), 3.0 * STEP);
     }
 
     #[test]

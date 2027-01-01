@@ -25,8 +25,8 @@
 //! reason to re-derive it as a second, caller-tracked boolean the way hover and press are.
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, Pixels,
-    SharedString, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement, MouseButton, MouseDownEvent,
+    Pixels, SharedString, Window, div, prelude::*, px,
 };
 
 use crate::atoms::fill;
@@ -58,7 +58,8 @@ pub fn field_width(width: Pixels) -> Pixels {
     width - (PADDING_START - name_field::PADDING) - PADDING_END
 }
 
-/// Draws the tab. `over_slot` is laid over the slot at its right end, where the close button is
+/// Draws the tab. `on_title_press` hears of the left button going down on the title, which is all
+/// of the tab's height from where the title starts to where the slot does. `over_slot` is laid over the slot at its right end, where the close button is
 /// drawn, for a caller that needs to know where that is. A `field`, [`field_width`] wide, takes
 /// the place of the title and the slot while the tab is renamed.
 #[expect(
@@ -81,6 +82,7 @@ pub fn render(
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_title_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     over_slot: Option<AnyElement>,
     field: Option<AnyElement>,
 ) -> impl IntoElement {
@@ -178,10 +180,19 @@ pub fn render(
                 div()
                     .flex_grow(1.0)
                     .min_w(px(0.0))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(title),
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, on_title_press)
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .min_w(px(0.0))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(title),
+                    ),
             )
             .child(slot),
     };

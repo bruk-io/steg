@@ -607,6 +607,7 @@ impl<'a> Shown<'a> {
                 _appearance_subscription: Subscription::new(|| {}),
                 ime: ImeState::default(),
                 renaming: crate::rename::Renaming::default(),
+                left_rename: crate::rename::Left::default(),
                 rename_drawn: Rc::default(),
                 tab_pointer: Pointer::default(),
                 held_tabs: tabs::HeldWidth::default(),

@@ -397,6 +397,9 @@ pub(crate) fn strip(
 /// What a press on the name field is told to.
 type OnPress = Box<dyn Fn(&mut Window, &mut App)>;
 
+/// What is told where in the name field's text a press was.
+type OnPlace = Box<dyn Fn(usize, &mut Window, &mut App)>;
+
 /// The tab whose name is being edited.
 pub(crate) struct NameEdit<'a> {
     pub(crate) tab: TabId,
@@ -405,6 +408,8 @@ pub(crate) struct NameEdit<'a> {
     pub(crate) drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Told of a press on the field.
     pub(crate) on_press: OnPress,
+    /// Told where in the text a press of the left button was, as a byte offset.
+    pub(crate) on_place: OnPlace,
 }
 
 impl NameEdit<'_> {
@@ -416,6 +421,7 @@ impl NameEdit<'_> {
             field,
             drawn,
             on_press,
+            on_place,
         } = self;
         let text = name_field::render(
             ("name-field", id.into_raw()),
@@ -425,7 +431,7 @@ impl NameEdit<'_> {
             field.marked(),
             tab::field_width(width),
             theme,
-            |_, _, _| {},
+            on_place,
         );
         let seen = canvas(
             move |bounds, window, _| {
@@ -458,9 +464,9 @@ impl NameEdit<'_> {
 /// when shown. `motion` is asked how each ring drawn moves.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the bar shows, how it moves, and the three things it reports"
+    reason = "what the bar shows, how it moves, and the four things it reports"
 )]
-pub(crate) fn render<C, P>(
+pub(crate) fn render<C, N, P>(
     strip: gpui::Div,
     tabs: &[TabRecord],
     shown: Option<TabId>,
@@ -479,11 +485,13 @@ pub(crate) fn render<C, P>(
     measure: impl Fn(&str) -> Pixels,
     motion: impl Fn(PaneId, Status) -> Motion,
     on_click: impl Fn(Click) -> C,
+    on_name_press: impl Fn(TabId) -> N,
     on_pointer: impl Fn(Spot) -> P,
     on_scroll: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement
 where
     C: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    N: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     P: Fn(&PointerChange, &mut Window, &mut App) + 'static,
 {
     let titles: Vec<String> = tabs
@@ -557,6 +565,7 @@ where
                     theme,
                     on_click(Click::Show(id)),
                     on_click(Click::Close(id)),
+                    on_name_press(id),
                     close,
                     field,
                 ),

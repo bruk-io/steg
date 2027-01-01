@@ -34,6 +34,11 @@ pub(super) fn session_fields() -> Vec<Field> {
             ValueKind::Text,
             "The identifier of its current tab",
         ),
+        field(
+            "key",
+            ValueKind::Integer,
+            "Its lasting key, which a restart keeps. It is not a target",
+        ),
     ]
 }
 

@@ -75,7 +75,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyWindowHandle, Empty, HeadlessAppContext, WindowAppearance, prelude::*, px, size};
 use scenario::{Appearance, PaneProgram};
 use serde_json::{Map, Value, json};
-use steg_app::{Accessibility, AppWindow};
+use steg_app::{Accessibility, AppWindow, Opening};
 use steg_sdk::{
     ClientKind, ConnectOptions, Connection, Incoming, PaneAttached, Response, WireRole, connect,
     description, parse_server_hello,
@@ -297,7 +297,11 @@ fn main() {
                 AppWindow::new(
                     window,
                     cx,
-                    scenario.program.argv().to_vec(),
+                    // A capture reads and writes nobody's record of the session shown last.
+                    Opening {
+                        program: scenario.program.argv().to_vec(),
+                        last_session: None,
+                    },
                     Rc::clone(&scenario_clock) as Rc<dyn steg_app::clock::Clock>,
                     Accessibility {
                         reduce_motion: always(scenario.reduce_motion),

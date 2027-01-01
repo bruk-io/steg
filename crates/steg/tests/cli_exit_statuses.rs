@@ -330,7 +330,7 @@ fn without_json_a_successful_command_prints_nothing_on_stdout() {
     // `cli_output_formats.rs::expected_table` is), never by calling the
     // renderer under test. One record, so each column's width is simply
     // the wider of its header and this one row's own cell.
-    let field_names = ["id", "label", "position", "colour", "current_tab"];
+    let field_names = ["id", "label", "position", "colour", "current_tab", "key"];
     let cell_text = |name: &str| match created_value.get(name) {
         None | Some(serde_json::Value::Null) => "-".to_owned(),
         Some(serde_json::Value::Bool(flag)) => (if *flag { "yes" } else { "no" }).to_owned(),

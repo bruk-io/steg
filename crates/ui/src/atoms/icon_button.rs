@@ -42,6 +42,7 @@ fn icon_size(kind: IconKind) -> Pixels {
         IconKind::SplitVertical
         | IconKind::SplitHorizontal
         | IconKind::Expand
+        | IconKind::Restore
         | IconKind::Plus
         | IconKind::Command
         | IconKind::Search

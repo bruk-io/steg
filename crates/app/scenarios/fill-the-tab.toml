@@ -1,0 +1,64 @@
+# The tab is split, its current pane fills it by the caption's button, and the palette restores the
+# split (`fill-the-tab-with-one-pane` R1 to R3). The button is between "Split down" and "Close
+# pane", and draws the Restore glyph while the pane fills the tab.
+program = ["sh", "-c", "printf 'ONE '; exec sleep 1000"]
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+program = ["sh", "-c", "printf 'TWO '; exec sleep 1000"]
+
+[[step]]
+wait_ms = 300
+
+# The button of pane 2.
+[[step]]
+mouse = "move"
+x = 850.0
+y = 55.0
+confirm = "no-output"
+
+[[step]]
+wait_ms = 100
+
+[[step]]
+mouse = "down"
+x = 850.0
+y = 55.0
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+mouse = "up"
+x = 850.0
+y = 55.0
+expect_tab = { panes = 2, current = 2 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-shift-p"
+expect_palette = { typed = ">", rows = 39 }
+
+[[step]]
+key = "r"
+expect_palette = { typed = ">r", rows = 16 }
+
+[[step]]
+key = "e"
+expect_palette = { typed = ">re", rows = 5 }
+
+[[step]]
+key = "s"
+expect_palette = { typed = ">res", rows = 1 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+[[step]]
+wait_ms = 300

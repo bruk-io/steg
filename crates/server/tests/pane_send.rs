@@ -779,6 +779,72 @@ fn pane_send_delivers_each_named_key_with_its_documented_bytes() {
     stop_server(&stop, handle);
 }
 
+/// A key is sent as the program in the pane asked (`press-shift-return-and-other-exact-keys`
+/// R1): Escape as `CSI 27 u` once it has pushed level 1, and as ESC when it has not.
+#[test]
+fn pane_send_encodes_escape_as_the_program_asked() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    for (push, expected) in [
+        ("", &["1b"][..]),
+        ("\\033[>1u", &["1b", "5b", "32", "37", "75"][..]),
+    ] {
+        let (mut sender_stream, mut sender_connection) = connect_and_handshake(&socket_path);
+        let script = format!(
+            "stty -icanon -echo -icrnl min 1 time 0; printf '{push}READY\\n'; \
+             while :; do dd bs=1 count=1 2>/dev/null | od -An -tx1; done"
+        );
+        let pane = new_pane_running(
+            &mut sender_stream,
+            &mut sender_connection,
+            vec!["sh", "-c", &script],
+        );
+        let (mut observer_stream, mut observer_connection) = connect_and_handshake(&socket_path);
+        let attached = attach(&mut observer_stream, &mut observer_connection, &pane);
+        let mut held = attached.snapshot;
+        declare_and_see_size(
+            &mut observer_stream,
+            &mut observer_connection,
+            &tab_path_of(&pane),
+            attached.stream,
+            &mut held,
+            (80, 100),
+        );
+        wait_for_exact_line(
+            &mut observer_stream,
+            &mut observer_connection,
+            &mut held,
+            attached.stream,
+            "READY",
+            Duration::from_secs(15),
+        );
+
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(pane));
+        params.insert("key".to_string(), json!("escape"));
+        let response = call_and_read_reply(
+            &mut sender_stream,
+            &mut sender_connection,
+            "pane.send",
+            params,
+        );
+        assert!(
+            matches!(response, Response::Ok(Value::Null)),
+            "pane.send --key escape: {response:?}"
+        );
+        wait_for_hex_line_count(
+            &mut observer_stream,
+            &mut observer_connection,
+            &mut held,
+            attached.stream,
+            expected.len(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(hex_lines(&held), expected, "pushed {push:?}");
+    }
+
+    stop_server(&stop, handle);
+}
+
 /// The cursor keys take the form the program asked for (DECSET 1, DECCKM), as
 /// a key typed in the window does (`a-terminal-to-use-every-day` R10).
 #[test]

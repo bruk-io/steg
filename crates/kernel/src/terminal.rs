@@ -318,9 +318,10 @@ impl HeldFrame {
 /// whether it has synchronised output (mode 2026) and focus reporting (mode 1004).
 ///
 /// The engine also answers for what steg does not do or has not decided, and those stay unsaid:
-/// the kitty keyboard protocol, whose keys the app does not send; pictures and the clipboard;
-/// and sizes in pixels, which the kernel does not know (doc-16 R102). Colours are the window's,
-/// and are answered by [`push_colour_replies`] instead.
+/// pictures and the clipboard, and sizes in pixels, which the kernel does not know (doc-16
+/// R102). Colours are the window's, and are answered by [`push_colour_replies`] instead. Its
+/// answer about the kitty keyboard protocol is never passed on either: it is of the engine's
+/// own flags, and [`Terminal::drain_events`] gives the kernel's answer in its place.
 fn is_reply_to_pass_on(reply: &[u8]) -> bool {
     if reply.starts_with(b"\x1bP!|") {
         return true;
@@ -599,8 +600,9 @@ impl Terminal {
         for mut chunk in bytes.chunks(piece_len) {
             while !chunk.is_empty() {
                 self.hold.borrow_mut().blink = self.blink_request.current();
-                // A piece ends where a keyboard request does, so that the request is applied
-                // to the screen that is up at that byte, after what the marks before it say.
+                // A piece ends where a keyboard request or question does, so that it is
+                // applied or answered on the screen that is up at that byte, after what the
+                // marks before it say.
                 let (length, request) = self.blink_request.observe_until_request(chunk);
                 let (piece, rest) = chunk.split_at(length);
                 self.write_piece(piece);
@@ -623,7 +625,7 @@ impl Terminal {
                 self.groups = groups();
                 self.groups.map(|groups| groups.front)
             }),
-            Request::Pop(_) | Request::Reset => None,
+            Request::Pop(_) | Request::Query | Request::Reset => None,
         };
         self.keyboard.apply(request, alternate, front);
     }
@@ -1138,6 +1140,15 @@ impl Terminal {
                         if let Some(colours) = self.theme_colours {
                             push_colour_replies(&mut self.replies, &reply, colours);
                         }
+                    } else if reply.starts_with(b"\x1b[?") && reply.ends_with(b"u") {
+                        // Level 1 is all steg has, whatever was asked for, and only while
+                        // the program that asked is in front.
+                        let answer: &[u8] = if self.disambiguates_keys() {
+                            b"\x1b[?1u"
+                        } else {
+                            b"\x1b[?0u"
+                        };
+                        self.replies.extend_from_slice(answer);
                     } else if is_reply_to_pass_on(&reply) {
                         self.replies.extend_from_slice(&reply);
                     }
@@ -4280,11 +4291,6 @@ mod tests {
     #[test]
     fn a_question_about_what_steg_does_not_do_is_not_answered() {
         for (question, about) in [
-            ("\x1b[?u", "the kitty keyboard protocol"),
-            (
-                "\x1b[>1u\x1b[?u",
-                "the kitty keyboard protocol, once asked for",
-            ),
             (
                 "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07",
                 "the main colours",
@@ -4304,6 +4310,30 @@ mod tests {
             term.write(question.as_bytes());
             let replies = String::from_utf8(term.take_replies()).unwrap();
             assert_eq!(replies, "", "{about}");
+        }
+    }
+
+    /// The answer to `CSI ? u` to each write in turn (R1).
+    fn protocol_answers(terminal: &mut Terminal, output: &str) -> String {
+        terminal.write(output.as_bytes());
+        String::from_utf8(terminal.take_replies()).unwrap()
+    }
+
+    #[test]
+    fn a_program_that_asks_about_the_keyboard_protocol_is_told_level_1_or_none() {
+        for (output, reply) in [
+            ("\x1b[?u", "\x1b[?0u"),
+            ("\x1b[>1u\x1b[?u", "\x1b[?1u"),
+            ("\x1b[>31u\x1b[?u", "\x1b[?1u"),
+            ("\x1b[>2u\x1b[?u", "\x1b[?0u"),
+            ("\x1b[>1u\x1b[<u\x1b[?u", "\x1b[?0u"),
+            ("\x1b[?u\x1b[>1u", "\x1b[?0u"),
+            // The screen that is up where the question is asked, not where the output ends.
+            ("\x1b[>1u\x1b[?u\x1b[?1049h", "\x1b[?1u"),
+            ("\x1b[?1049h\x1b[>1u\x1b[?u\x1b[?1049l", "\x1b[?1u"),
+        ] {
+            let mut terminal = Terminal::new(10, 3, 100).unwrap();
+            assert_eq!(protocol_answers(&mut terminal, output), reply, "{output:?}");
         }
     }
 
@@ -9253,6 +9283,20 @@ mod keyboard_group_tests {
         terminal.drop_groups(&[2]);
         assert!(terminal.noted_groups().is_empty());
         assert!(!terminal.disambiguates_keys());
+    }
+
+    #[test]
+    fn a_program_is_told_none_when_the_group_that_asked_is_not_in_front() {
+        let mut terminal = terminal();
+        terminal.write_from(PUSH, || Some(JOB));
+
+        terminal.set_groups(Some(SHELL));
+        terminal.write(b"\x1b[?u");
+        assert_eq!(terminal.take_replies(), b"\x1b[?0u");
+
+        terminal.set_groups(Some(JOB));
+        terminal.write(b"\x1b[?u");
+        assert_eq!(terminal.take_replies(), b"\x1b[?1u");
     }
 
     #[test]

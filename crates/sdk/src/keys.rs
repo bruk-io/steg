@@ -62,7 +62,8 @@ pub struct KeyModifiers {
 ///    `SS3` form ([`bare_cursor_key_bytes`]).
 /// 5. A named key: [`named_key_bytes`], which drops every modifier but Shift
 ///    on Tab.
-/// 6. Alt without Control: `ESC` and the key, a letter upper case with Shift.
+/// 6. Alt without Control with one character or `space`: `ESC` and the key, a letter upper
+///    case with Shift.
 ///
 /// With it on, these come first, where `n` is 1, plus 1 for Shift, 2 for Alt
 /// and 4 for Control, and every other key sends what it sends with it off:
@@ -112,7 +113,8 @@ pub fn encode_key(
     if let Some(bytes) = named_key_bytes(key, shift) {
         return Some(bytes);
     }
-    if control || !alt {
+    // A longer name is a named key with no bytes of its own, not text to send.
+    if control || !alt || !(key == "space" || key.chars().count() == 1) {
         return None;
     }
 
@@ -430,6 +432,8 @@ mod tests {
             ("b", alt, false, Some(b"\x1bb")),
             ("b", alt_shift, false, Some(b"\x1bB")),
             ("space", alt, false, Some(b"\x1b ")),
+            ("f13", alt, false, None),
+            ("capslock", alt_shift, false, None),
             ("a", none, false, None),
             ("a", shift, false, None),
             ("1", control, false, None),

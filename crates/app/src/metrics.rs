@@ -1,4 +1,5 @@
-//! The terminal's own cell grid, measured from the font steg-ui's foundations name
+//! The terminal's own cell grid, measured from the font steg-ui's foundations name, at the
+//! size and line height the server keeps ([`TerminalFont`])
 //! (TASK-1.117's plan §2) - plain data, no `gpui::Window`/`Context` parameter, so this is
 //! testable without a window.
 //!
@@ -22,29 +23,32 @@ use std::sync::Arc;
 use gpui::{Bounds, Pixels, Point, SharedString, Window, px};
 use steg_ui::foundations;
 
-/// A terminal font's own metrics, measured once (this task never resizes the font), and the
-/// family they were measured from - carried alongside them so `terminal_element.rs` paints
-/// with the exact family `cell_width`/`line_height` were measured from, never a second,
-/// independently resolved one (module doc).
+use crate::font_setting::TerminalFont;
+
+/// A terminal font's own metrics, measured again when the text size or line height changes,
+/// and the family and size they were measured from - carried alongside them so
+/// `terminal_element.rs` paints with the exact family and size `cell_width` was measured from,
+/// never a second, independently resolved one (module doc).
 #[derive(Debug, Clone)]
 pub struct CellMetrics {
     pub cell_width: Pixels,
     pub line_height: Pixels,
     pub family: SharedString,
+    pub font_size: Pixels,
 }
 
 impl CellMetrics {
-    /// Shapes ten `'M'`s at `foundations::TERMINAL`'s own size and divides by ten -
+    /// Shapes ten `'M'`s at `chosen`'s size and divides by ten -
     /// `spikes/task-1.1-terminal-library/probe-core/src/element.rs`'s own
     /// `Metrics::cell_width` technique (steg's own prior MIT code, written fresh here for
-    /// this crate, not copied), with `line_height` taken straight from foundations rather
-    /// than re-derived, since steg already has the design's own real value.
+    /// this crate, not copied), with `line_height` taken from `chosen`, which with nothing
+    /// chosen is the design's own value.
     #[must_use]
-    pub fn measure(window: &mut Window) -> Self {
+    pub fn measure(window: &mut Window, chosen: &TerminalFont) -> Self {
         let installed = window.text_system().all_font_names();
         let family = resolve_family(foundations::FONT_TERMINAL, &installed).to_owned();
         let font = terminal_font(&family);
-        let font_size = foundations::TERMINAL.size;
+        let font_size = px(f32::from(chosen.size()));
         let probe: gpui::SharedString = "MMMMMMMMMM".into();
         let run = gpui::TextRun {
             len: probe.len(),
@@ -59,8 +63,9 @@ impl CellMetrics {
             .shape_line(probe, font_size, &[run], None);
         Self {
             cell_width: line.width / 10.0,
-            line_height: foundations::TERMINAL.line_height,
+            line_height: px(f32::from(chosen.line_height())),
             family: family.into(),
+            font_size,
         }
     }
 
@@ -494,6 +499,7 @@ mod tests {
             cell_width: px(8.0),
             line_height: px(10.0),
             family: "test".into(),
+            font_size: px(13.0),
         };
         // `grid()` is 60px tall at a 10px line height - 6 rows actually fit on screen,
         // whatever the model itself claims to hold.
@@ -538,6 +544,7 @@ mod tests {
             cell_width: px(8.0),
             line_height: px(10.0),
             family: "test".into(),
+            font_size: px(13.0),
         };
         let model_row_count = 4; // the held-at-the-floor model: MIN_ROWS rows exactly.
         let model_column_count = 20; // MIN_COLUMNS, the other half of the same floor.

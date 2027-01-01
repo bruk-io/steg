@@ -23,6 +23,7 @@ mod divider;
 mod empty;
 mod ended;
 mod find;
+mod font_setting;
 mod ime;
 mod input_method;
 mod keys;

@@ -40,6 +40,7 @@ use crate::divider::{self, Divider, Drag};
 use crate::empty;
 use crate::ended::{self, Answer, Does, Offer, OpenLines, ReturnPress, Seen};
 use crate::find::{self, Find};
+use crate::font_setting::TerminalFont;
 use crate::ime::{self, ImeState};
 use crate::input_method;
 use crate::keys;
@@ -180,9 +181,11 @@ struct Attachment {
     followed_fill: Option<steg_sdk::PaneId>,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
-    /// The font's measurements, taken once and given to each pane: with no session open there is
-    /// no pane to take them from.
+    /// The font's measurements, given to each pane: with no session open there is no pane to
+    /// take them from.
     metrics: CellMetrics,
+    /// What `metrics` was measured with. A render measures again when the window's differs.
+    measured_with: TerminalFont,
     /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
     /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
     /// `false` when the server refused it or its reply did not decode. No
@@ -902,7 +905,7 @@ impl Phase {
         let moved = drag.follow(
             &attachment.layout,
             &layout::dividers(&attachment.layout, attachment.content.get()),
-            attachment.declared_tab_size.get(),
+            tab_cells(attachment),
             smallest_pane(attachment),
             position,
         );
@@ -2265,6 +2268,27 @@ fn split_fits(
     })
 }
 
+/// The tab's size in cells, which a border is moved by: what it was told, or, where it was told
+/// none, what its panes' sizes add up to.
+fn tab_cells(attachment: &Attachment) -> GridSize {
+    let told = attachment.declared_tab_size.get();
+    if told != size::UNDECLARED {
+        return told;
+    }
+    divider::cells_of_panes(&attachment.layout, &|pane| {
+        attachment
+            .panes
+            .get(&pane)
+            .map_or(size::UNDECLARED, |state| {
+                let size = state.model.borrow().size();
+                GridSize {
+                    columns: size.columns(),
+                    rows: size.rows(),
+                }
+            })
+    })
+}
+
 /// The smallest a pane may be made by a drag or a split, from the size of a cell.
 fn smallest_pane(attachment: &Attachment) -> gpui::Size<Pixels> {
     let CellMetrics {
@@ -2288,7 +2312,7 @@ fn take_hold(attachment: &mut Attachment, place: &divider::Place, event: &MouseD
         drag.even_out(
             &attachment.layout,
             &layout::dividers(&attachment.layout, attachment.content.get()),
-            attachment.declared_tab_size.get(),
+            tab_cells(attachment),
             smallest_pane(attachment),
         );
     }
@@ -2314,7 +2338,7 @@ fn move_border(
     let moved = drag.nudge(
         &attachment.layout,
         &places,
-        attachment.declared_tab_size.get(),
+        tab_cells(attachment),
         smallest_pane(attachment),
         direction,
     );
@@ -2333,7 +2357,7 @@ fn drive_drag(attachment: &mut Attachment) -> bool {
     let Some(drag) = attachment.drag else {
         return false;
     };
-    let next = drag.next(&attachment.layout, attachment.declared_tab_size.get());
+    let next = drag.next(&attachment.layout, tab_cells(attachment));
     match next {
         divider::Next::Wait => return false,
         divider::Next::GiveUp => attachment.drag = None,
@@ -2355,6 +2379,19 @@ fn drive_drag(attachment: &mut Attachment) -> bool {
         }
     }
     true
+}
+
+/// Has every pane draw with `metrics`, and tells the server the sizes that gives.
+fn take_metrics(attachment: &mut Attachment, metrics: CellMetrics) {
+    for state in attachment.panes.values_mut() {
+        state.metrics = metrics.clone();
+        // What was shaped is the old font's, and a run's key says neither font nor size.
+        state.row_cache = terminal_element::row_cache();
+    }
+    attachment.metrics = metrics;
+    attachment.writer.gather();
+    declare_drawn_sizes(attachment);
+    attachment.writer.send_gathered();
 }
 
 /// Gives every pane, and the tab, the size it is drawn at.
@@ -2688,10 +2725,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     for (pane_id, state) in &mut attachment.panes {
         state.pane_target = format!("{}.{pane_id}", attachment.tab_target);
         state.layout_gone = false;
-        state.declared_size.set(GridSize {
-            columns: size::MIN_COLUMNS,
-            rows: size::MIN_ROWS,
-        });
+        state.declared_size.set(size::UNDECLARED);
     }
     attachment.layout = fresh.layout;
     attachment.current_pane = fresh.current_pane;
@@ -2702,10 +2736,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     attachment.undrawn_pane = None;
     attachment.drag = None;
     // The new tab has been told no size, whatever the old one was.
-    attachment.declared_tab_size.set(GridSize {
-        columns: 0,
-        rows: 0,
-    });
+    attachment.declared_tab_size.set(size::UNDECLARED);
     follow_fill(attachment);
     declare_drawn_sizes(attachment);
 }
@@ -3081,6 +3112,7 @@ fn declare_sizes_for_layout(
     declared_tab_size: &Cell<GridSize>,
     current_pane: steg_sdk::PaneId,
 ) {
+    let mut is_any_pane_held = false;
     for &(pane_id, rect) in rects {
         let Some(state) = panes.get_mut(&pane_id) else {
             continue;
@@ -3095,11 +3127,22 @@ fn declare_sizes_for_layout(
             f32::from(state.metrics.cell_width),
             f32::from(state.metrics.line_height),
         );
-        let Some(next) = size::declare_pane_size_if_due(
+        let due = size::declare_pane_size_if_due(
             state.ended.is_some(),
             state.declared_size.get(),
             computed,
-        ) else {
+        );
+        is_any_pane_held |= size::is_under_floor(computed);
+        // Under the floor, a pane told no size yet is told the one the server has it at, or it
+        // has its share of the tab's (`choose-the-terminal-font-and-text-size` R9).
+        let kept = (state.declared_size.get() == size::UNDECLARED).then(|| {
+            let kept = state.model.borrow().size();
+            GridSize {
+                columns: kept.columns(),
+                rows: kept.rows(),
+            }
+        });
+        let Some(next) = due.or(kept) else {
             continue;
         };
         state.declared_size.set(next);
@@ -3111,6 +3154,12 @@ fn declare_sizes_for_layout(
         );
     }
 
+    // Nothing is said of the tab while a pane is under the floor. The server gives a pane its
+    // share of the tab's size once this window stops showing it, and a share of a size counted
+    // in cells this large would be smaller than what the pane keeps (R9).
+    if is_any_pane_held {
+        return;
+    }
     // The tab-wide call, sent last - see this function's own doc. Keyed by a *live*
     // pane's own stream, preferring `current_pane` when it still qualifies
     // (`on_resize`'s own doc on why a happens-to-have-ended pane must never be the key).
@@ -3301,6 +3350,8 @@ pub struct AppWindow {
     macos: Appearance,
     /// The server's setting, which may say otherwise. It outlives the connection.
     theme_setting: ThemeSetting,
+    /// The server's font settings. They outlive the connection.
+    terminal_font: TerminalFont,
     /// The server's `cursor-animation` setting.
     cursor_animation_enabled: bool,
     /// Joined as soon as [`startup::spawn`]'s own oneshot resolves, or by
@@ -3451,6 +3502,7 @@ impl AppWindow {
             tab_focus: cx.focus_handle(),
             macos: appearance_from(read_appearance(window)),
             theme_setting: ThemeSetting::default(),
+            terminal_font: TerminalFont::default(),
             cursor_animation_enabled: true,
             startup_thread: Some(startup_thread),
             startup_shutdown,
@@ -3552,6 +3604,20 @@ impl AppWindow {
                 }
             }
         }));
+    }
+
+    /// Measures the font again if the settings have changed since it was measured. Here because
+    /// shaping needs the window, and before anything is laid out from the cells' size.
+    fn follow_font(&mut self, window: &mut Window) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        if attachment.measured_with == self.terminal_font {
+            return;
+        }
+        attachment.measured_with.clone_from(&self.terminal_font);
+        let metrics = CellMetrics::measure(window, &self.terminal_font);
+        take_metrics(attachment, metrics);
     }
 
     /// Has the window stop where the panes it draws are at their smallest, whoever last changed
@@ -3796,12 +3862,13 @@ impl AppWindow {
         };
 
         self.theme_setting = attached.theme_setting;
+        self.terminal_font = attached.terminal_font;
         self.cursor_animation_enabled = attached.cursor_animation_enabled;
 
-        // The font's own shaped metrics are one value for the whole window (no per-pane
-        // font settings exist yet) - measured once and cloned into every pane's own
-        // `AttachedState` below.
-        let metrics = CellMetrics::measure(window);
+        // The font's own shaped metrics are one value for the whole window (there are no
+        // per-pane font settings) - measured here and cloned into every pane's own
+        // `AttachedState` below. `follow_font` measures again.
+        let metrics = CellMetrics::measure(window, &self.terminal_font);
 
         // One shared event channel for both threads (review finding 1): the reader's own
         // `Disconnected` and the writer thread's own now travel the exact same path to the
@@ -3891,6 +3958,7 @@ impl AppWindow {
 
         let mut streams = HashMap::new();
         let mut panes = HashMap::new();
+        let mut is_any_pane_held = false;
         for pane_attachment in attached.panes {
             // Falls back to the whole content area only if this leaf's own rectangle is
             // somehow missing (never expected - `rects` is built from the same `Layout`
@@ -3907,18 +3975,22 @@ impl AppWindow {
             // (`a-window-to-work-in` task 04/28), sent before the tab-wide call below -
             // never this pane's own source of truth once this call lands, regardless of
             // whatever the tab-wide call, sent after, later gives any undeclared sibling.
-            // Never checked against the floor here, unlike `on_resize`'s own
-            // `declare_pane_size_if_due`: this is the first size this window has ever
-            // declared for this pane, so there is no prior, floor-or-above size to hold
-            // instead - a deliberate choice, not a gap (`size.rs`'s own `MIN_COLUMNS`/
-            // `MIN_ROWS` doc).
+            // Under the floor (large text, say) the pane is declared at the size the server
+            // has it at, so that it keeps it (`choose-the-terminal-font-and-text-size` R9).
             let padded = caption::grid_bounds(rect);
-            let declared_size = size::grid_size(
+            let computed = size::grid_size(
                 f32::from(padded.size.width),
                 f32::from(padded.size.height),
                 f32::from(metrics.cell_width),
                 f32::from(metrics.line_height),
             );
+            is_any_pane_held |= size::is_under_floor(computed);
+            let kept = GridSize {
+                columns: pane_attachment.snapshot.size.columns(),
+                rows: pane_attachment.snapshot.size.rows(),
+            };
+            let declared_size =
+                size::declare_pane_size_if_due(false, kept, computed).unwrap_or(kept);
             writer.declare_pane_size(
                 pane_attachment.stream_id,
                 pane_attachment.pane_target.clone(),
@@ -3992,14 +4064,19 @@ impl AppWindow {
             f32::from(metrics.cell_width),
             f32::from(metrics.line_height),
         );
-        if let Some(current_pane_stream) = current_pane_stream {
-            writer.declare_size(
-                current_pane_stream,
-                attached.tab_target.clone(),
-                tab_wide_size.columns,
-                tab_wide_size.rows,
-            );
-        }
+        // Not said while a pane is under the floor (`declare_sizes_for_layout`'s own reason).
+        let declared_tab_size = match current_pane_stream {
+            Some(current_pane_stream) if !is_any_pane_held => {
+                writer.declare_size(
+                    current_pane_stream,
+                    attached.tab_target.clone(),
+                    tab_wide_size.columns,
+                    tab_wide_size.rows,
+                );
+                tab_wide_size
+            }
+            _ => size::UNDECLARED,
+        };
 
         writer.send_gathered();
 
@@ -4034,8 +4111,9 @@ impl AppWindow {
             streams,
             panes,
             metrics,
+            measured_with: self.terminal_font.clone(),
             watching: attached.watching,
-            declared_tab_size: Cell::new(tab_wide_size),
+            declared_tab_size: Cell::new(declared_tab_size),
             tab_id: attached.tab_id,
             session_id: attached.session_id,
             ended_name: None,
@@ -4159,6 +4237,12 @@ impl AppWindow {
         self.phase.follow_option_key(&event);
         if let Some(setting) = self.phase.theme_told_by(&event) {
             self.theme_setting = setting;
+            cx.notify();
+        }
+        if let ClientEvent::Tree(event) = &event
+            && let Some(font) = self.terminal_font.told_by(event)
+        {
+            self.terminal_font = font;
             cx.notify();
         }
         if let ClientEvent::Tree(steg_sdk::TreeEvent::SettingChanged { name, value }) = &event
@@ -5053,7 +5137,7 @@ impl Phase {
     /// "all or nothing" decision below - never silently dropped as if nothing else about
     /// this cycle's own fetch were affected by it.
     ///
-    /// `declared_size` is seeded with the floor, never computed here: this pane's own
+    /// `declared_size` is left undeclared, never computed here: this pane's own
     /// rectangle does not exist against the *old* layout, only the fresh one
     /// `commit_reconciliation` is about to install - that is where its real size is first
     /// declared, the same single call site every other pane's own resize already goes
@@ -5126,10 +5210,7 @@ impl Phase {
                     cursor_fade,
                     stream: attached.stream,
                     pane_target,
-                    declared_size: Cell::new(GridSize {
-                        columns: size::MIN_COLUMNS,
-                        rows: size::MIN_ROWS,
-                    }),
+                    declared_size: Cell::new(size::UNDECLARED),
                     last_bounds: Rc::new(Cell::new(None)),
                     ended: None,
                     scrollback: Rc::new(RefCell::new(scrollback)),
@@ -6912,6 +6993,7 @@ impl Render for AppWindow {
             cx.spawn(async |_, _| input_method::discard_composition())
                 .detach();
         }
+        self.follow_font(window);
         self.keep_room_for_the_panes(cx);
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
@@ -8404,6 +8486,7 @@ mod force_release_every_pane_tests {
                 cell_width: px(8.0),
                 line_height: px(16.0),
                 family: "test".into(),
+                font_size: px(13.0),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -9562,6 +9645,7 @@ mod declare_sizes_for_layout_tests {
                 cell_width: px(8.0),
                 line_height: px(16.0),
                 family: "test".into(),
+                font_size: px(13.0),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -9850,6 +9934,7 @@ mod reconciliation_cycle_tests {
                 cell_width: px(8.0),
                 line_height: px(16.0),
                 family: "test".into(),
+                font_size: px(13.0),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -10956,12 +11041,13 @@ mod attachment_tests {
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, apply_update,
         current_pane_for_display, declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
-        read_panes, view_top,
+        read_panes, take_metrics, view_top,
     };
     use crate::actions::{PaneAction, SessionAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
     use crate::clock::{Clock, SystemClock};
     use crate::ended::OpenLines;
+    use crate::font_setting::TerminalFont;
     use crate::mouse;
     use crate::option_key::OptionKey;
     use crate::size::{self, GridSize};
@@ -11044,6 +11130,7 @@ mod attachment_tests {
                 .collect(),
             panes,
             metrics: test_pane(0, "").metrics,
+            measured_with: TerminalFont::default(),
             watching: true,
             declared_tab_size: Cell::new(GridSize {
                 columns: size::MIN_COLUMNS,
@@ -11999,6 +12086,61 @@ mod attachment_tests {
 
     fn call_of(method: &str, target: String) -> (String, String) {
         (method.to_owned(), target)
+    }
+
+    /// `choose-the-terminal-font-and-text-size` R9: a split tab shown once the text is too large
+    /// for its panes. Each keeps its size and is told so, and the tab is told none.
+    #[test]
+    fn a_tab_shown_too_small_for_its_text_keeps_its_panes_sizes() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        let mut metrics = attachment_of(&mut phase).metrics.clone();
+        metrics.cell_width = px(100.0);
+        take_metrics(attachment_of(&mut phase), metrics);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+
+        phase.send_typed(b"mark".to_vec());
+        let mut declared = Vec::new();
+        loop {
+            match server.next() {
+                Sent::Call(method, params) if method.ends_with(".declare-size") => {
+                    let target = params["target"].as_str().expect("a target").to_owned();
+                    let size = (params["columns"].clone(), params["rows"].clone());
+                    // The old tab's own came first, at the change of metrics.
+                    if target.starts_with(&target_of(2)) {
+                        declared.push((method, target, size));
+                    }
+                }
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => break,
+            }
+        }
+        declared.sort_by(|a, b| a.1.cmp(&b.1));
+        let kept = sample_attached(9).snapshot.size;
+        let kept = (json!(kept.columns()), json!(kept.rows()));
+        let pane_kept = |id| {
+            let method = "pane.declare-size".to_owned();
+            (method, pane_target(2, id), kept.clone())
+        };
+        assert_eq!(declared, [pane_kept(3), pane_kept(4)]);
+    }
+
+    /// R9: a split tab whose text is made too large for its panes, then left and come back to.
+    /// The server gives a pane it no longer shows its share of the tab's size, so the tab is
+    /// told no size counted in the large cells.
+    #[test]
+    fn a_tab_made_too_small_for_its_text_is_told_no_size() {
+        let (mut phase, mut server) = two_sessions();
+        let mut metrics = attachment_of(&mut phase).metrics.clone();
+        metrics.cell_width = px(100.0);
+        take_metrics(attachment_of(&mut phase), metrics);
+
+        phase.send_typed(b"mark".to_vec());
+        let (calls, _) = server.calls_until_typed();
+        assert!(
+            calls.iter().all(|(method, _)| method != "tab.declare-size"),
+            "{calls:?}"
+        );
     }
 
     /// The old tab stays drawn and takes the keys until the last pane of the new one is
@@ -13783,6 +13925,64 @@ mod attachment_tests {
         declare_drawn_sizes(attachment_of(&mut phase));
         resizes_sent(&mut phase, &mut server);
         (phase, server)
+    }
+
+    /// `choose-the-terminal-font-and-text-size` R9. The left pane is wider than the right one.
+    #[test]
+    fn a_change_of_metrics_declares_each_pane_that_is_still_20_by_4_or_more() {
+        let uneven = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(600).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let (mut phase, mut server) = attached(uneven, 1);
+        declare_drawn_sizes(attachment_of(&mut phase));
+        let both = [pane_target(1, 1), pane_target(1, 2)];
+        assert_eq!(panes_declared(&mut phase, &mut server), both);
+
+        let mut metrics = attachment_of(&mut phase).metrics.clone();
+        metrics.cell_width = px(9.0);
+        let old_cache = Rc::clone(&attachment_of(&mut phase).panes[&pane(1)].row_cache);
+        take_metrics(attachment_of(&mut phase), metrics.clone());
+        assert_eq!(panes_declared(&mut phase, &mut server), both);
+        for state in attachment_of(&mut phase).panes.values() {
+            assert_eq!(state.metrics.cell_width, px(9.0));
+            assert!(!Rc::ptr_eq(&state.row_cache, &old_cache));
+        }
+
+        // The right pane is now narrower than 20 columns.
+        let right = attachment_of(&mut phase).panes[&pane(2)]
+            .declared_size
+            .get();
+        metrics.cell_width = px(9.0 * f32::from(right.columns) / 18.0);
+        take_metrics(attachment_of(&mut phase), metrics);
+        assert_eq!(panes_declared(&mut phase, &mut server), [pane_target(1, 1)]);
+        assert_eq!(
+            attachment_of(&mut phase).panes[&pane(2)]
+                .declared_size
+                .get(),
+            right
+        );
+    }
+
+    /// The target of every `pane.declare-size` sent so far.
+    fn panes_declared(phase: &mut Phase, server: &mut FakeServer) -> Vec<String> {
+        phase.send_typed(b"mark".to_vec());
+        let mut declared = Vec::new();
+        loop {
+            match server.next() {
+                Sent::Call(method, params) if method == "pane.declare-size" => {
+                    let target = params["target"].as_str().expect("a target");
+                    declared.push(target.to_owned());
+                }
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => {
+                    declared.sort();
+                    return declared;
+                }
+            }
+        }
     }
 
     fn attachment_of(phase: &mut Phase) -> &mut Attachment {

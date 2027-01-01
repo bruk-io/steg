@@ -515,13 +515,7 @@ fn paint_grid(
                 let key = run_key(index, column, run, &text_run);
                 let per_grapheme_width = columns_per_grapheme(run);
                 let cached = row_cache.borrow_mut().painted(key, || {
-                    shape_and_check_run(
-                        window,
-                        &run.text,
-                        text_run,
-                        metrics.cell_width,
-                        per_grapheme_width,
-                    )
+                    shape_and_check_run(window, &run.text, text_run, metrics, per_grapheme_width)
                 });
                 let place = || RunPlacement {
                     start_column: column,
@@ -545,7 +539,7 @@ fn paint_grid(
                             window,
                             &run.text,
                             text_run,
-                            metrics.cell_width,
+                            metrics,
                             per_grapheme_width,
                         )
                     });
@@ -710,7 +704,7 @@ fn paint_end_words(
             underline: None,
             strikethrough: None,
         };
-        let line = shape_text(window, text, run);
+        let line = shape_text(window, text, run, metrics.font_size);
         let origin = cell_origin(
             bounds.origin,
             metrics.cell_width,
@@ -1103,11 +1097,11 @@ fn shape_and_check_run(
     window: &mut Window,
     text: &str,
     text_run: TextRun,
-    cell_width: Pixels,
+    metrics: &CellMetrics,
     columns_per_grapheme: u16,
 ) -> CachedRun {
-    let whole = shape_text(window, text, text_run.clone());
-    if every_glyph_sits_on_its_own_column(&whole, text, cell_width, columns_per_grapheme) {
+    let whole = shape_text(window, text, text_run.clone(), metrics.font_size);
+    if every_glyph_sits_on_its_own_column(&whole, text, metrics.cell_width, columns_per_grapheme) {
         return CachedRun::Whole(Box::new(whole));
     }
     let per_grapheme = text
@@ -1115,7 +1109,7 @@ fn shape_and_check_run(
         .map(|grapheme| {
             let mut grapheme_run = text_run.clone();
             grapheme_run.len = grapheme.len();
-            shape_text(window, grapheme, grapheme_run)
+            shape_text(window, grapheme, grapheme_run, metrics.font_size)
         })
         .collect();
     CachedRun::PerGrapheme(per_grapheme)
@@ -1374,9 +1368,8 @@ fn terminal_font(style: &CellStyle, family: &str) -> gpui::Font {
     }
 }
 
-fn shape_text(window: &mut Window, text: &str, run: TextRun) -> ShapedLine {
+fn shape_text(window: &mut Window, text: &str, run: TextRun, font_size: Pixels) -> ShapedLine {
     let text: SharedString = text.to_owned().into();
-    let font_size = steg_ui::foundations::TERMINAL.size;
     window
         .text_system()
         .shape_line(text, font_size, &[run], None)
@@ -1798,7 +1791,12 @@ fn paint_cursor_glyph_reveal(
     };
     let key = cursor_glyph_key(cursor.y, cursor.x, grapheme, theme.bg);
     let cached = row_cache.borrow_mut().painted(key, || {
-        CachedRun::Whole(Box::new(shape_text(window, grapheme, text_run)))
+        CachedRun::Whole(Box::new(shape_text(
+            window,
+            grapheme,
+            text_run,
+            metrics.font_size,
+        )))
     });
     let CachedRun::Whole(shaped) = cached else {
         // `shape_and_check_run`'s own per-grapheme path never mints a key through

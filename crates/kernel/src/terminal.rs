@@ -8369,14 +8369,14 @@ mod tests {
         );
     }
 
+    /// A resize clears no prompt, so one that wrapped is reflowed as any wrapped line is.
     #[test]
-    fn a_prompt_cleared_by_a_resize_is_not_joined_to_what_is_written_over_it() {
+    fn a_wrapped_prompt_is_kept_and_reflowed_by_a_resize() {
         let mut terminal = written(10, 4, "\x1b]133;A;redraw=1\x07abcdefghijklmno");
         terminal.resize(12, 4).unwrap();
-        terminal.write(b"\x1b[2;4Hzz");
         assert_eq!(
             terminal.joined_screen_text().unwrap(),
-            "abcdefghijkl\n   zz\n\n"
+            "abcdefghijklmno\n\n"
         );
     }
 

@@ -12,6 +12,12 @@
 //! fn, a keystroke's text, which of Option's characters count) stays in
 //! `crates/app/src/keys.rs`'s own `key_to_bytes`.
 //!
+//! The level 1 half of [`encode_key`], for a program that has asked for the
+//! kitty keyboard protocol's flag 1, "disambiguate escape codes", is written
+//! from the protocol's publication
+//! (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>) and
+//! `press-shift-return-and-other-exact-keys` R3 to R7.
+//!
 //! The xterm modifier numbers are from xterm's `ctlseqs`, "PC-Style Function
 //! Keys" (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the
 //! control bytes are the classic ASCII C0 derivation. Nothing was read from a
@@ -43,7 +49,9 @@ pub struct KeyModifiers {
 /// `key` is a named key (`"enter"`, `"left"`, `"f1"`) or a character, with
 /// `"space"` for the space bar, and without Shift for a letter.
 ///
-/// In order, each one reached only when those before it gave nothing:
+/// `disambiguate_keys` says whether the keyboard protocol is in force: the
+/// program in front has asked for level 1. With it off, the bytes are, in
+/// order, each one reached only when those before it gave nothing:
 ///
 /// 1. Control with a letter, `space` or one of `[` `\` `]` `^` `_` `?`: the
 ///    control byte.
@@ -55,12 +63,32 @@ pub struct KeyModifiers {
 /// 5. A named key: [`named_key_bytes`], which drops every modifier but Shift
 ///    on Tab.
 /// 6. Alt without Control: `ESC` and the key, a letter upper case with Shift.
+///
+/// With it on, these come first, where `n` is 1, plus 1 for Shift, 2 for Alt
+/// and 4 for Control, and every other key sends what it sends with it off:
+///
+/// - Escape: `CSI 27 u`, or `CSI 27 ; n u` with a modifier.
+/// - Enter, Tab and Backspace with a modifier: `CSI 13 ; n u`,
+///   `CSI 9 ; n u` and `CSI 127 ; n u`.
+/// - Any modifier with an arrow, Home, End, Page Up, Page Down, Insert, Delete
+///   or F1 to F12: the publication's form with `n`.
+/// - A character or `space` with Control or Alt: `CSI code ; n u`, where
+///   `code` is the character, lower case for a letter.
+///
+/// A character with no modifier or with Shift alone is text either way. A
+/// shifted punctuation character that arrives with Shift already cleared is
+/// reported as the character given (the spec's C5).
 #[must_use]
 pub fn encode_key(
     key: &str,
     modifiers: KeyModifiers,
     application_cursor_keys: bool,
+    disambiguate_keys: bool,
 ) -> Option<Vec<u8>> {
+    if disambiguate_keys && let Some(bytes) = disambiguated_key_bytes(key, modifiers) {
+        return Some(bytes);
+    }
+
     let KeyModifiers {
         control,
         alt,
@@ -98,6 +126,86 @@ pub fn encode_key(
         _ => bytes.extend_from_slice(key.as_bytes()),
     }
     Some(bytes)
+}
+
+/// The number the protocol and xterm give the modifiers held: 1, plus 1 for
+/// Shift, 2 for Alt and 4 for Control.
+fn modifier_number(modifiers: KeyModifiers) -> u32 {
+    1 + u32::from(modifiers.shift) + 2 * u32::from(modifiers.alt) + 4 * u32::from(modifiers.control)
+}
+
+/// The bytes of `key` where the keyboard protocol's level 1 says something
+/// other than the legacy encoding, or `None` where the legacy bytes stand.
+fn disambiguated_key_bytes(key: &str, modifiers: KeyModifiers) -> Option<Vec<u8>> {
+    let n = modifier_number(modifiers);
+    let modified = n > 1;
+    let csi_u = |code: u32| {
+        if modified {
+            format!("\x1b[{code};{n}u").into_bytes()
+        } else {
+            format!("\x1b[{code}u").into_bytes()
+        }
+    };
+
+    match key {
+        "escape" => return Some(csi_u(27)),
+        "enter" => return modified.then(|| csi_u(13)),
+        "tab" => return modified.then(|| csi_u(9)),
+        "backspace" => return modified.then(|| csi_u(127)),
+        _ => {}
+    }
+    if let Some(bytes) = modified_named_key_bytes(key, modifiers) {
+        return Some(bytes);
+    }
+    if let Some(bytes) = modified_insert_or_function_key_bytes(key, n) {
+        return modified.then_some(bytes);
+    }
+    if !(modifiers.control || modifiers.alt) {
+        return None;
+    }
+    text_key_code(key).map(csi_u)
+}
+
+/// The publication's modified form of Insert or F1 to F12, with the modifier
+/// number `n`. F3 is `CSI 13 ~`, not `CSI R`, which a cursor position report
+/// also is.
+fn modified_insert_or_function_key_bytes(key: &str, n: u32) -> Option<Vec<u8>> {
+    if let Some(letter) = match key {
+        "f1" => Some('P'),
+        "f2" => Some('Q'),
+        "f4" => Some('S'),
+        _ => None,
+    } {
+        return Some(format!("\x1b[1;{n}{letter}").into_bytes());
+    }
+
+    let code = match key {
+        "insert" => 2,
+        "f3" => 13,
+        "f5" => 15,
+        "f6" => 17,
+        "f7" => 18,
+        "f8" => 19,
+        "f9" => 20,
+        "f10" => 21,
+        "f11" => 23,
+        "f12" => 24,
+        _ => return None,
+    };
+    Some(format!("\x1b[{code};{n}~").into_bytes())
+}
+
+/// The code the protocol reports a text key by: its character without Shift,
+/// lower case for a letter. `None` for a named key.
+fn text_key_code(key: &str) -> Option<u32> {
+    if key == "space" {
+        return Some(u32::from(' '));
+    }
+    let mut characters = key.chars();
+    match (characters.next(), characters.next()) {
+        (Some(character), None) => character.to_lowercase().next().map(u32::from),
+        _ => None,
+    }
 }
 
 /// The C0 control byte for `key` held with Control, or `None` if `key` isn't
@@ -144,10 +252,7 @@ fn modified_named_key_bytes(key: &str, modifiers: KeyModifiers) -> Option<Vec<u8
     if !(modifiers.shift || modifiers.control || modifiers.alt) {
         return None;
     }
-    let n = 1
-        + u32::from(modifiers.shift)
-        + 2 * u32::from(modifiers.alt)
-        + 4 * u32::from(modifiers.control);
+    let n = modifier_number(modifiers);
 
     if let Some(letter) = match key {
         "up" => Some('A'),
@@ -331,11 +436,195 @@ mod tests {
         ];
         for (key, modifiers, application, expected) in cases {
             assert_eq!(
-                encode_key(key, *modifiers, *application).as_deref(),
+                encode_key(key, *modifiers, *application, false).as_deref(),
                 *expected,
                 "{key:?} {modifiers:?} {application}"
             );
         }
+    }
+
+    /// The seven sets of Shift, Alt and Control, each with the number the
+    /// publication's modifier table gives it.
+    fn modifier_sets() -> [(KeyModifiers, u32); 7] {
+        [
+            (held(false, false, true), 2),
+            (held(false, true, false), 3),
+            (held(false, true, true), 4),
+            (held(true, false, false), 5),
+            (held(true, false, true), 6),
+            (held(true, true, false), 7),
+            (held(true, true, true), 8),
+        ]
+    }
+
+    fn held(control: bool, alt: bool, shift: bool) -> KeyModifiers {
+        KeyModifiers {
+            control,
+            alt,
+            shift,
+        }
+    }
+
+    /// What `key` sends with the protocol in force, as text. Application
+    /// cursor keys are off.
+    fn level_1(key: &str, modifiers: KeyModifiers) -> Option<String> {
+        encode_key(key, modifiers, false, true)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// R3: `CSI code ; n u` with each modifier set, and today's byte bare.
+    #[test]
+    fn level_1_tells_modified_enter_tab_and_backspace_from_the_bare_key() {
+        for (key, code, bare) in [
+            ("enter", 13, "\r"),
+            ("tab", 9, "\t"),
+            ("backspace", 127, "\x7f"),
+        ] {
+            assert_eq!(
+                level_1(key, KeyModifiers::default()).as_deref(),
+                Some(bare),
+                "{key}"
+            );
+            for (modifiers, n) in modifier_sets() {
+                assert_eq!(
+                    level_1(key, modifiers),
+                    Some(format!("\x1b[{code};{n}u")),
+                    "{key} {modifiers:?}"
+                );
+            }
+        }
+    }
+
+    /// R4 and R7: a text key with Control or Alt is reported as its code, and
+    /// with nothing or Shift alone it is left to be sent as text.
+    #[test]
+    fn level_1_reports_a_text_key_held_with_control_or_alt() {
+        // The key as given, and its code: letters, digits, punctuation, the
+        // shifted punctuation GPUI gives with Shift cleared (C5), Space, and
+        // characters beyond ASCII, upper case included.
+        let keys: &[(&str, u32)] = &[
+            ("a", 97),
+            ("c", 99),
+            ("i", 105),
+            ("m", 109),
+            ("z", 122),
+            ("0", 48),
+            ("1", 49),
+            ("2", 50),
+            ("9", 57),
+            ("`", 96),
+            ("-", 45),
+            ("=", 61),
+            ("[", 91),
+            ("]", 93),
+            ("\\", 92),
+            (";", 59),
+            ("'", 39),
+            (",", 44),
+            (".", 46),
+            ("/", 47),
+            (">", 62),
+            ("?", 63),
+            ("!", 33),
+            ("space", 32),
+            ("é", 233),
+            ("É", 233),
+        ];
+        for (key, code) in keys {
+            for (modifiers, n) in modifier_sets() {
+                let expected =
+                    (modifiers.control || modifiers.alt).then(|| format!("\x1b[{code};{n}u"));
+                assert_eq!(level_1(key, modifiers), expected, "{key:?} {modifiers:?}");
+            }
+            assert_eq!(level_1(key, KeyModifiers::default()), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn level_1_tells_ctrl_i_from_tab_and_ctrl_shift_c_from_ctrl_c() {
+        let control = held(true, false, false);
+        assert_eq!(level_1("i", control).as_deref(), Some("\x1b[105;5u"));
+        assert_eq!(
+            level_1("tab", KeyModifiers::default()).as_deref(),
+            Some("\t")
+        );
+        assert_eq!(level_1("c", control).as_deref(), Some("\x1b[99;5u"));
+        assert_eq!(
+            level_1("c", held(true, false, true)).as_deref(),
+            Some("\x1b[99;6u")
+        );
+    }
+
+    /// R5.
+    #[test]
+    fn level_1_sends_escape_as_a_sequence_of_its_own() {
+        assert_eq!(
+            level_1("escape", KeyModifiers::default()).as_deref(),
+            Some("\x1b[27u")
+        );
+        for (modifiers, n) in modifier_sets() {
+            assert_eq!(
+                level_1("escape", modifiers),
+                Some(format!("\x1b[27;{n}u")),
+                "{modifiers:?}"
+            );
+        }
+    }
+
+    /// R6: the other named keys keep every modifier, and bare they send what
+    /// they send with the protocol off, application cursor keys included.
+    #[test]
+    fn level_1_keeps_every_modifier_on_the_other_named_keys() {
+        // The key, and what comes before and after the modifier number.
+        let keys: &[(&str, &str, &str)] = &[
+            ("up", "\x1b[1;", "A"),
+            ("down", "\x1b[1;", "B"),
+            ("right", "\x1b[1;", "C"),
+            ("left", "\x1b[1;", "D"),
+            ("home", "\x1b[1;", "H"),
+            ("end", "\x1b[1;", "F"),
+            ("pageup", "\x1b[5;", "~"),
+            ("pagedown", "\x1b[6;", "~"),
+            ("insert", "\x1b[2;", "~"),
+            ("delete", "\x1b[3;", "~"),
+            ("f1", "\x1b[1;", "P"),
+            ("f2", "\x1b[1;", "Q"),
+            ("f3", "\x1b[13;", "~"),
+            ("f4", "\x1b[1;", "S"),
+            ("f5", "\x1b[15;", "~"),
+            ("f6", "\x1b[17;", "~"),
+            ("f7", "\x1b[18;", "~"),
+            ("f8", "\x1b[19;", "~"),
+            ("f9", "\x1b[20;", "~"),
+            ("f10", "\x1b[21;", "~"),
+            ("f11", "\x1b[23;", "~"),
+            ("f12", "\x1b[24;", "~"),
+        ];
+        for (key, before, after) in keys {
+            for (modifiers, n) in modifier_sets() {
+                assert_eq!(
+                    level_1(key, modifiers),
+                    Some(format!("{before}{n}{after}")),
+                    "{key} {modifiers:?}"
+                );
+            }
+            for application in [false, true] {
+                let bare = KeyModifiers::default();
+                assert_eq!(
+                    encode_key(key, bare, application, true),
+                    encode_key(key, bare, application, false),
+                    "{key} {application}"
+                );
+                assert!(
+                    encode_key(key, bare, application, true).is_some(),
+                    "{key} {application}"
+                );
+            }
+        }
+        assert_eq!(
+            encode_key("up", KeyModifiers::default(), true, true).as_deref(),
+            Some(&b"\x1bOA"[..])
+        );
     }
 
     /// Every name [`key_names`] lists really maps to something

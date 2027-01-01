@@ -8,13 +8,21 @@
 //! kitty/key.zig`): a ring of eight, in which a push onto a full stack drops the oldest.
 
 /// The protocol's flag 1, "disambiguate escape codes", the only level steg has.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing reads the answer yet"))]
 const DISAMBIGUATE: u8 = 1;
 
 const DEPTH: usize = 8;
 
 /// Whose request an entry is: a value that is only ever compared.
 pub(crate) type Group = i32;
+
+/// The process groups that matter in a pane's terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Groups {
+    /// The pane's own program's.
+    pub own: i32,
+    /// The one in the foreground: the same, unless a shell is running something.
+    pub front: i32,
+}
 
 /// A request that changes what is kept, as the engine's grammar reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +90,27 @@ impl Stack {
         };
         self.entries[self.top] = Some(Entry { flags, group });
     }
+
+    /// The entries, from the top down. They sit together: a pop empties what it passes.
+    fn downward(&self) -> impl Iterator<Item = Entry> {
+        (0..DEPTH).map_while(|below| self.entries[(self.top + DEPTH - below) % DEPTH])
+    }
+
+    /// Takes out every entry of `groups`, from under the top too, and closes the gaps.
+    fn drop_groups(&mut self, groups: &[Group]) {
+        let asked_by_one = |entry: &Entry| entry.group.is_some_and(|by| groups.contains(&by));
+        if !self.downward().any(|entry| asked_by_one(&entry)) {
+            return;
+        }
+        let kept: Vec<Entry> = self
+            .downward()
+            .filter(|entry| !asked_by_one(entry))
+            .collect();
+        *self = Self::default();
+        for entry in kept.into_iter().rev() {
+            self.push(entry.flags, entry.group);
+        }
+    }
 }
 
 /// The stacks of the primary and the alternate screen.
@@ -107,6 +136,25 @@ impl Keyboard {
         }
     }
 
+    /// Takes out, on both screens, every entry that one of `groups` asked for.
+    pub(crate) fn drop_groups(&mut self, groups: &[Group]) {
+        self.primary.drop_groups(groups);
+        self.alternate.drop_groups(groups);
+    }
+
+    /// The groups that have an entry on either screen, each once.
+    pub(crate) fn groups(&self) -> Vec<Group> {
+        let mut groups: Vec<Group> = self
+            .primary
+            .downward()
+            .chain(self.alternate.downward())
+            .filter_map(|entry| entry.group)
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups
+    }
+
     /// The flags at the top of a screen's stack.
     #[cfg(test)]
     pub(crate) fn flags(&self, alternate: bool) -> u8 {
@@ -116,14 +164,12 @@ impl Keyboard {
     /// Whether the protocol is in force: the top entry of the screen that is up has level 1
     /// and was asked for by `front`, the group in front. Where no group is known, none equals
     /// none.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing reads the answer yet"))]
     pub(crate) fn in_force(&self, alternate: bool, front: Option<Group>) -> bool {
         let stack = self.stack(alternate);
         stack.entries[stack.top]
             .is_some_and(|entry| entry.flags & DISAMBIGUATE != 0 && entry.group == front)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing reads the answer yet"))]
     fn stack(&self, alternate: bool) -> &Stack {
         if alternate {
             &self.alternate
@@ -221,6 +267,25 @@ mod tests {
             keyboard.apply(Request::Push(1), !screen, None);
             keyboard.apply(Request::Reset, screen, None);
             assert_eq!(keyboard, Keyboard::default());
+        }
+    }
+
+    #[test]
+    fn dropping_a_group_closes_the_gaps_it_leaves_in_a_full_stack() {
+        for screen in SCREENS {
+            let mut keyboard = Keyboard::default();
+            // Nine pushes, so that the ring has wrapped and holds 2 to 9.
+            for flags in 1..=9 {
+                let group = if flags % 2 == 0 { 2 } else { 3 };
+                keyboard.apply(Request::Push(flags), screen, Some(group));
+            }
+            keyboard.drop_groups(&[2]);
+            assert_eq!(keyboard.groups(), [3]);
+            for flags in [9, 7, 5, 3] {
+                assert_eq!(keyboard.flags(screen), flags);
+                keyboard.apply(Request::Pop(1), screen, None);
+            }
+            assert_eq!(keyboard.flags(screen), 0);
         }
     }
 

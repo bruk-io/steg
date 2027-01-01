@@ -75,7 +75,7 @@ use crate::byte_scan::find_byte;
 use crate::cursor_blink_request::CursorBlinkRequest;
 use crate::error::Error;
 use crate::find;
-use crate::keyboard::{Keyboard, Request};
+use crate::keyboard::{Groups, Keyboard, Request};
 use crate::wrap;
 
 /// A terminal: ghostty's VT engine, plus the facts the kernel reports that
@@ -105,6 +105,11 @@ pub struct Terminal {
     blink_request: CursorBlinkRequest,
     /// What programs asked of the keyboard protocol, on each screen.
     keyboard: Keyboard,
+    /// The groups last given, which is what `keyboard`'s entries are compared against.
+    groups: Option<Groups>,
+    /// Whether a group source has ever been given. Without one no group is ever known and
+    /// every entry counts; with one, a group that could not be read matches nothing.
+    has_group_source: bool,
     /// The one render state this terminal ever creates (doc-9's scrollback
     /// task: proved by test that a second, independent render state
     /// against the same engine does not work - its own first update sees
@@ -243,7 +248,7 @@ pub struct Terminal {
     /// What the program is owed for its questions since [`Terminal::take_replies`].
     replies: Vec<u8>,
     /// Whether the pane has the keyboard, if anyone has said ([`Terminal::set_keyboard`]).
-    keyboard: Option<bool>,
+    has_keyboard: Option<bool>,
     /// Whether focus reporting (mode 1004) was on when last looked at.
     focus_reporting: bool,
 }
@@ -464,6 +469,8 @@ impl Terminal {
             engine,
             blink_request,
             keyboard: Keyboard::default(),
+            groups: None,
+            has_group_source: false,
             render,
             hold,
             reported_hold: 0,
@@ -477,7 +484,7 @@ impl Terminal {
             last_reported: None,
             command_marks: Vec::new(),
             replies: Vec::new(),
-            keyboard: None,
+            has_keyboard: None,
             focus_reporting: false,
         })
     }
@@ -541,6 +548,18 @@ impl Terminal {
     /// does not try to recover an exact count by any other means - see
     /// [`Terminal::reconcile_prune`].
     pub fn write(&mut self, bytes: &[u8]) {
+        self.feed(bytes, None);
+    }
+
+    /// [`Terminal::write`] with a group source: it is asked at the moment a push or a set of
+    /// the keyboard protocol is applied, and what it answers is who asked
+    /// (`press-shift-return-and-other-exact-keys` R9). It is not asked otherwise.
+    pub fn write_from(&mut self, bytes: &[u8], groups: impl Fn() -> Option<Groups>) {
+        self.has_group_source = true;
+        self.feed(bytes, Some(&groups));
+    }
+
+    fn feed(&mut self, bytes: &[u8], groups: Option<&dyn Fn() -> Option<Groups>>) {
         let piece_len = self.split_bound().max(1);
         for mut chunk in bytes.chunks(piece_len) {
             while !chunk.is_empty() {
@@ -551,17 +570,55 @@ impl Terminal {
                 let (piece, rest) = chunk.split_at(length);
                 self.write_piece(piece);
                 if let Some(request) = request {
-                    self.apply_keyboard_request(request);
+                    self.apply_keyboard_request(request, groups);
                 }
                 chunk = rest;
             }
         }
     }
 
-    fn apply_keyboard_request(&mut self, request: Request) {
+    fn apply_keyboard_request(
+        &mut self,
+        request: Request,
+        groups: Option<&dyn Fn() -> Option<Groups>>,
+    ) {
         let alternate = self.alternate_screen().unwrap_or(false);
-        // No group source yet: every entry is noted against none.
-        self.keyboard.apply(request, alternate, None);
+        let front = match request {
+            Request::Push(_) | Request::Set { .. } => groups.and_then(|groups| {
+                self.groups = groups();
+                self.groups.map(|groups| groups.front)
+            }),
+            Request::Pop(_) | Request::Reset => None,
+        };
+        self.keyboard.apply(request, alternate, front);
+    }
+
+    /// Takes the group in front and the pane's own, as they are now; `None` when they cannot
+    /// be read.
+    pub fn set_groups(&mut self, groups: Option<Groups>) {
+        self.groups = groups;
+    }
+
+    /// The groups that have asked for something of the keyboard protocol that is still kept.
+    #[must_use]
+    pub fn noted_groups(&self) -> Vec<i32> {
+        self.keyboard.groups()
+    }
+
+    /// Forgets what `gone`, groups with no process left, asked of the keyboard protocol.
+    pub fn drop_groups(&mut self, gone: &[i32]) {
+        self.keyboard.drop_groups(gone);
+    }
+
+    /// Whether the keyboard protocol is in force: the program in front has asked for level 1
+    /// on the screen that is up.
+    #[must_use]
+    pub fn disambiguates_keys(&self) -> bool {
+        let front = self.groups.map(|groups| groups.front);
+        (front.is_some() || !self.has_group_source)
+            && self
+                .keyboard
+                .in_force(self.alternate_screen().unwrap_or(false), front)
     }
 
     /// The largest number of bytes [`Terminal::write`] ever feeds the
@@ -698,8 +755,8 @@ impl Terminal {
     /// Says whether the pane has the keyboard. A program with focus reporting (mode 1004) on is
     /// owed a report when this changes (`trust-full-screen-programs` R11).
     pub fn set_keyboard(&mut self, has: bool) {
-        if self.keyboard != Some(has) {
-            self.keyboard = Some(has);
+        if self.has_keyboard != Some(has) {
+            self.has_keyboard = Some(has);
             if self.focus_reporting {
                 self.report_focus();
             }
@@ -718,7 +775,7 @@ impl Terminal {
 
     /// Owes the program a report of the keyboard as it stands, if anyone has said how it does.
     fn report_focus(&mut self) {
-        match self.keyboard {
+        match self.has_keyboard {
             Some(true) => self.replies.extend_from_slice(b"\x1b[I"),
             Some(false) => self.replies.extend_from_slice(b"\x1b[O"),
             None => {}
@@ -1011,6 +1068,11 @@ impl Terminal {
                 }
                 Event::SemanticPrompt(prompt) => {
                     if let Some(mark) = command_mark_from(prompt) {
+                        // The shell is back: what is noted against its own group was written
+                        // by a program that had left the front before it was read.
+                        if let (CommandMark::Ended { .. }, Some(groups)) = (mark, self.groups) {
+                            self.keyboard.drop_groups(&[groups.own]);
+                        }
                         self.command_marks.push(mark);
                     }
                 }
@@ -1873,6 +1935,7 @@ impl Terminal {
         self.blink_request = CursorBlinkRequest::new();
         // The sequences above leave an entry of no flags; a new terminal has none.
         self.keyboard = Keyboard::default();
+        self.groups = None;
     }
 
     /// How many rows of the active area reach down to the last one with something on it, by
@@ -8950,5 +9013,108 @@ mod tests {
         assert_eq!(term.take_replies(), b"");
         term.write(b"\x1b[?1004h");
         assert_eq!(term.take_replies(), b"\x1b[O");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_group_tests {
+    use super::{Groups, Terminal};
+
+    const SHELL: Groups = Groups { own: 1, front: 1 };
+    const JOB: Groups = Groups { own: 1, front: 2 };
+    const OTHER: Groups = Groups { own: 1, front: 3 };
+    const PUSH: &[u8] = b"\x1b[>1u";
+
+    fn terminal() -> Terminal {
+        Terminal::new(20, 5, 100).unwrap()
+    }
+
+    #[test]
+    fn a_terminal_with_no_group_source_has_the_protocol_in_force_after_a_push() {
+        let mut terminal = terminal();
+        terminal.write(PUSH);
+        assert!(terminal.disambiguates_keys());
+        assert!(terminal.noted_groups().is_empty());
+    }
+
+    #[test]
+    fn the_first_push_is_noted_against_the_group_in_front_and_goes_when_it_is_gone() {
+        let mut terminal = terminal();
+        terminal.write_from(PUSH, || Some(JOB));
+        assert_eq!(terminal.noted_groups(), [2]);
+        assert!(terminal.disambiguates_keys());
+
+        terminal.set_groups(Some(SHELL));
+        assert!(
+            !terminal.disambiguates_keys(),
+            "the program is not in front"
+        );
+        terminal.set_groups(Some(JOB));
+        assert!(terminal.disambiguates_keys());
+
+        terminal.drop_groups(&[2]);
+        assert!(terminal.noted_groups().is_empty());
+        assert!(!terminal.disambiguates_keys());
+    }
+
+    #[test]
+    fn a_set_renames_the_top_entry_to_the_group_that_set_it() {
+        let mut terminal = terminal();
+        terminal.write_from(PUSH, || Some(JOB));
+        terminal.write_from(b"\x1b[=1u", || Some(OTHER));
+        assert_eq!(terminal.noted_groups(), [3]);
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_read_matches_nothing() {
+        let mut terminal = terminal();
+        terminal.write_from(PUSH, || None);
+        assert!(!terminal.disambiguates_keys());
+        terminal.set_groups(Some(JOB));
+        assert!(!terminal.disambiguates_keys());
+    }
+
+    #[test]
+    fn a_gone_group_under_the_top_loses_its_entry() {
+        let mut terminal = terminal();
+        terminal.write_from(PUSH, || Some(JOB));
+        terminal.write_from(PUSH, || Some(OTHER));
+        terminal.drop_groups(&[2]);
+        assert_eq!(terminal.noted_groups(), [3]);
+        assert!(terminal.disambiguates_keys());
+
+        terminal.write_from(b"\x1b[<u", || Some(OTHER));
+        terminal.set_groups(Some(JOB));
+        assert!(!terminal.disambiguates_keys());
+        assert!(terminal.noted_groups().is_empty());
+    }
+
+    #[test]
+    fn a_command_ended_mark_drops_the_panes_own_entries_and_no_other() {
+        for mark in [&b"\x1b]133;D;0\x07"[..], b"\x1b]133;D\x07"] {
+            let mut terminal = terminal();
+            terminal.write_from(PUSH, || Some(JOB));
+            terminal.write_from(PUSH, || Some(SHELL));
+            terminal.write_from(b"\x1b[?1049h\x1b[>1u", || Some(SHELL));
+            terminal.write_from(mark, || Some(SHELL));
+            assert_eq!(terminal.noted_groups(), [2], "{mark:?}");
+        }
+    }
+
+    #[test]
+    fn a_mark_in_the_same_piece_as_a_later_push_leaves_that_push() {
+        let mut terminal = terminal();
+        terminal.write_from(b"\x1b[>1u\x1b]133;D;0\x07\x1b[>1u", || Some(SHELL));
+        assert_eq!(terminal.noted_groups(), [1]);
+        terminal.write_from(b"\x1b[<u", || Some(SHELL));
+        assert!(terminal.noted_groups().is_empty());
+    }
+
+    #[test]
+    fn output_with_no_push_or_set_does_not_ask_for_the_groups() {
+        let mut terminal = terminal();
+        terminal.write_from(b"text\x1b[<u\x1bc\x1b]133;D;0\x07", || {
+            panic!("nothing was asked")
+        });
     }
 }

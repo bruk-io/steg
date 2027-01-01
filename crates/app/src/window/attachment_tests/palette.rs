@@ -38,6 +38,7 @@ mod keyboard;
 mod move_border;
 mod option_key;
 mod scroll_keys;
+mod side_bar;
 mod smallest;
 mod strip;
 mod tabs_scroll;
@@ -612,6 +613,8 @@ impl<'a> Shown<'a> {
                 tab_focus: cx.focus_handle(),
                 macos: steg_ui::foundations::Appearance::Dark,
                 theme_setting: ThemeSetting::default(),
+                bar_position: crate::bar_setting::remembered(cx),
+                laid_bar: crate::bar_setting::remembered(cx).unwrap_or_default(),
                 terminal_font: crate::font_setting::TerminalFont::default(),
                 cursor_animation_enabled: true,
                 startup_thread: None,

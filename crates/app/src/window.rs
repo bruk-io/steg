@@ -32,6 +32,7 @@ use steg_ui::molecules::pane_caption;
 
 use crate::accessibility::{self, Accessibility};
 use crate::actions::{Action, PaneAction, ScrollAction, SessionAction, TabAction, action_for};
+use crate::bar_setting::{self, BarPosition};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
 use crate::clock::{Clock, SystemClock};
@@ -57,6 +58,7 @@ use crate::scrollback::Scrollback;
 use crate::scrolls::{Owner, Scrolls};
 use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
+use crate::side_bar;
 use crate::size::{self, GridSize};
 use crate::smallest_window;
 use crate::startup::{self, Attached, Opening, ShutdownSlot, StartupError};
@@ -3389,6 +3391,11 @@ pub struct AppWindow {
     macos: Appearance,
     /// The server's setting, which may say otherwise. It outlives the connection.
     theme_setting: ThemeSetting,
+    /// The server's `bar-position` setting, which outlives the connection too. `None` before a
+    /// server has said, and with a server that does not have it.
+    bar_position: Option<BarPosition>,
+    /// Where the bar was when the panes were last laid out.
+    laid_bar: BarPosition,
     /// The server's font settings. They outlive the connection.
     terminal_font: TerminalFont,
     /// The server's `cursor-animation` setting.
@@ -3538,7 +3545,11 @@ impl AppWindow {
             });
         });
 
+        let bar_position = bar_setting::remembered(cx);
+
         Self {
+            bar_position,
+            laid_bar: bar_position.unwrap_or_default(),
             phase: Phase::Connecting,
             focus_handle,
             tab_focus: cx.focus_handle(),
@@ -3647,6 +3658,30 @@ impl AppWindow {
                 }
             }
         }));
+    }
+
+    /// Which edge the bar is drawn along.
+    fn bar(&self) -> BarPosition {
+        self.bar_position.unwrap_or_default()
+    }
+
+    /// Lays the panes out again if the bar has moved, as a change of the window's size does:
+    /// macOS sends none. A name field has no place in the side bar, so one that is open there
+    /// goes, and the keyboard is held so that the rest of the name runs nowhere.
+    fn follow_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.bar();
+        if std::mem::replace(&mut self.laid_bar, bar) == bar {
+            return;
+        }
+        // Where the top bar's tabs were is no place of anything now.
+        self.tab_row = tabs::Row::default();
+        self.held_tabs = tabs::HeldWidth::default();
+        self.tab_pointer = Pointer::default();
+        if bar == BarPosition::Side {
+            let key_down = self.phase.key_down();
+            self.hold_the_keyboard_if_gone(true, key_down, cx);
+        }
+        self.on_resize(window);
     }
 
     /// Measures the font again if the settings have changed since it was measured. Here because
@@ -3763,6 +3798,19 @@ impl AppWindow {
         .absolute()
     }
 
+    /// What a press on a button, a tab or a row of either bar does.
+    fn bar_click(
+        click: tabs::Click,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
+            this.minding_composition(|this| {
+                this.phase.click_in_bar(click, event.click_count());
+            });
+            cx.notify();
+        })
+    }
+
     fn press_on_strip(&mut self, event: &MouseDownEvent, window: &mut Window) {
         if event.button == MouseButton::Left
             && let Some(action) = self.strip.press_on_bar(event.click_count)
@@ -3820,8 +3868,10 @@ impl AppWindow {
                 });
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let is_over_bar = tabs::is_over_bar(event.position, window.viewport_size());
+                        let viewport = window.viewport_size();
                         entity.update(cx, |this, cx| {
+                            let is_over_bar =
+                                tabs::is_over_bar(event.position, viewport, this.bar());
                             // It may be the first that is heard of where the pointer is.
                             if this.held_tabs.set_over(is_over_bar) {
                                 cx.notify();
@@ -3836,8 +3886,10 @@ impl AppWindow {
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let is_left_down = event.pressed_button == Some(MouseButton::Left);
-                        let is_over_bar = tabs::is_over_bar(event.position, window.viewport_size());
+                        let viewport = window.viewport_size();
                         moved.update(cx, |this, cx| {
+                            let is_over_bar =
+                                tabs::is_over_bar(event.position, viewport, this.bar());
                             if this.pointer_moved(event.position, is_over_bar) {
                                 cx.notify();
                             }
@@ -3906,6 +3958,11 @@ impl AppWindow {
         };
 
         self.theme_setting = attached.theme_setting;
+        self.bar_position = attached.bar_position;
+        if let Some(position) = attached.bar_position {
+            bar_setting::remember(cx, position);
+        }
+        self.laid_bar = self.bar();
         self.terminal_font = attached.terminal_font;
         self.cursor_animation_enabled = attached.cursor_animation_enabled;
 
@@ -3966,7 +4023,7 @@ impl AppWindow {
         // own edge and at every split boundary (`crate::layout`'s own module doc), which
         // is why each pane's own `padded_bounds` call below composes the content padding
         // *alone*, never `PANE_GAP.resting + content padding` a second time.
-        let content = tabs::pane_area(window.viewport_size());
+        let content = tabs::pane_area(window.viewport_size(), self.bar());
         let filled = attached
             .zoomed
             .filter(|pane| *pane == attached.current_pane);
@@ -4283,6 +4340,13 @@ impl AppWindow {
         self.phase.follow_option_key(&event);
         if let Some(setting) = self.phase.theme_told_by(&event) {
             self.theme_setting = setting;
+            cx.notify();
+        }
+        if let ClientEvent::Tree(event) = &event
+            && let Some(position) = BarPosition::told_by(event)
+        {
+            self.bar_position = Some(position);
+            bar_setting::remember(cx, position);
             cx.notify();
         }
         if let ClientEvent::Tree(event) = &event
@@ -5686,6 +5750,7 @@ impl AppWindow {
     /// so this is reachable only while `Phase::Attached` anyway; the `let else` is
     /// defensive, not expected.
     fn on_resize(&mut self, window: &mut Window) {
+        let bar = self.bar();
         let Phase::Attached(attachment) = &mut self.phase else {
             return;
         };
@@ -5693,7 +5758,7 @@ impl AppWindow {
         // consumed entirely by `pane_rectangles`, both at the window's own edge and at
         // every split boundary - each pane's own `padded_bounds` call below composes the
         // content padding alone.
-        let content = tabs::pane_area(window.viewport_size());
+        let content = tabs::pane_area(window.viewport_size(), bar);
         // `a-window-to-work-in` task 11: cached here for reconciliation's own completion
         // step, which has no `&mut Window` of its own to read this from directly
         // (`Attachment::content`'s own doc).
@@ -7093,6 +7158,7 @@ impl Render for AppWindow {
                 .detach();
         }
         self.follow_font(window);
+        self.follow_bar(window, cx);
         self.keep_room_for_the_panes(cx);
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
@@ -7112,11 +7178,21 @@ impl Render for AppWindow {
         let strip = tabs::strip(cx.listener(|this: &mut Self, event, window, _| {
             this.press_on_strip(event, window);
         }));
+        let bar_position = self.bar();
+        // With no rows until a server has listed them.
+        let empty_side_bar = (bar_position == BarPosition::Side
+            && !matches!(self.phase, Phase::Attached(_)))
+        .then(|| {
+            side_bar::render(Vec::new(), &self.tab_focus, &theme, |click| {
+                Self::bar_click(click, cx)
+            })
+        });
         let hearing = Self::hear_first(cx);
         self.tooltip_places.clear();
         let tooltips = Self::draw_tooltips(Rc::clone(&theme), cx);
         match &self.phase {
             Phase::Connecting => placeholder(&theme, "connecting…", hearing)
+                .children(empty_side_bar)
                 .child(strip)
                 .child(tooltips),
             Phase::Disconnected(message) => {
@@ -7128,7 +7204,7 @@ impl Render for AppWindow {
                         .on_key_down(cx.listener(Self::on_key_down))
                         .on_key_up(cx.listener(Self::on_key_up));
                 }
-                lost.child(strip).child(tooltips)
+                lost.children(empty_side_bar).child(strip).child(tooltips)
             }
             // R2/R3/R4 (this intent's own spec): one terminal element per attached pane,
             // at the rectangle `layout::pane_rectangles` computes for it, in `Layout::
@@ -7138,7 +7214,7 @@ impl Render for AppWindow {
             // the same fill, stated plainly on this task's own pull request rather than
             // silently left for that task to notice.
             Phase::Attached(attachment) => {
-                let content = tabs::pane_area(window.viewport_size());
+                let content = tabs::pane_area(window.viewport_size(), bar_position);
                 let terminal_theme = match theme.appearance() {
                     Appearance::Dark => foundations::steg_dark(theme.session()),
                     Appearance::Light => foundations::steg_light(theme.session()),
@@ -7378,6 +7454,7 @@ impl Render for AppWindow {
                     empty::render(
                         ended,
                         !attachment.sessions.is_empty(),
+                        bar_position,
                         self.empty_pointer.state(()),
                         &self.focus_handle,
                         cx.entity(),
@@ -7437,56 +7514,70 @@ impl Render for AppWindow {
                 let is_over_tabs = self.held_tabs.is_over() && attachment.palette.is_none();
                 let brought = self.tab_row.brought();
                 // Drawn before the tabs are known, so the panes never move.
-                let container = container.child(tabs::render(
-                    strip,
-                    &attachment.tabs,
-                    is_open.then_some(attachment.tab_id),
-                    &sessions::Measured::of(&attachment.sessions, attachment.session_id, window),
-                    &mut self.held_tabs,
-                    &mut self.tab_row,
-                    name_edit(&self.renaming, &self.rename_drawn, cx),
-                    &attachment.records,
-                    &mut self.tab_pointer,
-                    is_over_tabs.then(|| window.mouse_position()),
-                    &self.tooltip_places,
-                    window.viewport_size().width,
-                    left,
-                    &self.tab_focus,
-                    &theme,
-                    |title| sessions::shown_width(title, window),
-                    |pane, status| motion.ring(pane, status),
-                    |click| {
-                        cx.listener(move |this: &mut Self, event: &ClickEvent, _, cx| {
-                            this.minding_composition(|this| {
-                                this.phase.click_in_bar(click, event.click_count());
-                            });
-                            cx.notify();
-                        })
-                    },
-                    |tab| {
-                        cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
-                            this.press_on_tab_name(tab, event.click_count, cx);
-                        })
-                    },
-                    cx.listener(|this: &mut Self, event: &MouseDownEvent, _, cx| {
-                        this.press_on_session_name(event.click_count, cx);
-                    }),
-                    |spot| {
-                        cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
-                            if *change == PointerChange::Held(true) {
-                                this.strip.press_on_control();
+                let container = if bar_position == BarPosition::Side {
+                    let rows = side_bar::rows(
+                        &attachment.sessions,
+                        is_open.then_some(attachment.session_id),
+                        &attachment.tabs,
+                        is_open.then_some(attachment.tab_id),
+                        &attachment.records,
+                    );
+                    let side = side_bar::render(rows, &self.tab_focus, &theme, |click| {
+                        Self::bar_click(click, cx)
+                    });
+                    // The lights' strip moves the window as the top bar does.
+                    container
+                        .child(side)
+                        .child(strip.w(foundations::NAV_SIDE.width))
+                } else {
+                    container.child(tabs::render(
+                        strip,
+                        &attachment.tabs,
+                        is_open.then_some(attachment.tab_id),
+                        &sessions::Measured::of(
+                            &attachment.sessions,
+                            attachment.session_id,
+                            window,
+                        ),
+                        &mut self.held_tabs,
+                        &mut self.tab_row,
+                        name_edit(&self.renaming, &self.rename_drawn, cx),
+                        &attachment.records,
+                        &mut self.tab_pointer,
+                        is_over_tabs.then(|| window.mouse_position()),
+                        &self.tooltip_places,
+                        window.viewport_size().width,
+                        left,
+                        &self.tab_focus,
+                        &theme,
+                        |title| sessions::shown_width(title, window),
+                        |pane, status| motion.ring(pane, status),
+                        |click| Self::bar_click(click, cx),
+                        |tab| {
+                            cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+                                this.press_on_tab_name(tab, event.click_count, cx);
+                            })
+                        },
+                        cx.listener(|this: &mut Self, event: &MouseDownEvent, _, cx| {
+                            this.press_on_session_name(event.click_count, cx);
+                        }),
+                        |spot| {
+                            cx.listener(move |this: &mut Self, change: &PointerChange, _, cx| {
+                                if *change == PointerChange::Held(true) {
+                                    this.strip.press_on_control();
+                                }
+                                this.tab_pointer.apply(spot, *change);
+                                cx.notify();
+                            })
+                        },
+                        cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
+                            let by = event.delta.pixel_delta(window.line_height());
+                            if this.tab_row.scroll(by) {
+                                cx.notify();
                             }
-                            this.tab_pointer.apply(spot, *change);
-                            cx.notify();
-                        })
-                    },
-                    cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
-                        let by = event.delta.pixel_delta(window.line_height());
-                        if this.tab_row.scroll(by) {
-                            cx.notify();
-                        }
-                    }),
-                ));
+                        }),
+                    ))
+                };
                 // The rest of a scroll would take the new current tab out of view again.
                 if self.tab_row.brought() != brought {
                     self.scrolls.drop_the_bars();

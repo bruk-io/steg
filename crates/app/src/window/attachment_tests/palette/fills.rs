@@ -10,7 +10,7 @@ fn a_panes_fill_is_painted_once_current_or_not(cx: &mut TestAppContext) {
     let current =
         shown.with(|window, _, _| current_pane_for_display(attachment_of(&mut window.phase)));
     let (rectangles, scale, quads, whole) = shown.with(|_, window, _| {
-        let content = tabs::pane_area(window.viewport_size());
+        let content = tabs::pane_area(window.viewport_size(), crate::bar_setting::BarPosition::Top);
         let scale = window.scale_factor();
         (
             pane_rectangles(&side_by_side(), content),

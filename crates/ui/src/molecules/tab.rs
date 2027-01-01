@@ -242,7 +242,8 @@ fn draw(
         .on_click(on_click)
         .map(|tab| match form {
             Form::Top(width) => tab.h(foundations::NAV_TOP.tab_height).w(width),
-            Form::Side => tab.h(foundations::NAV_SIDE.row_height).w_full(),
+            // A column short of room does not squeeze it, as it does not a session row.
+            Form::Side => tab.flex_none().h(foundations::NAV_SIDE.row_height).w_full(),
         })
         .flex()
         .items_center()

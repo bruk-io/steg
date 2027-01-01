@@ -39,7 +39,8 @@ impl Shown<'_> {
         let current =
             self.with(|window, _, _| current_pane_for_display(attachment_of(&mut window.phase)));
         self.with(|_, window, _| {
-            let content = tabs::pane_area(window.viewport_size());
+            let content =
+                tabs::pane_area(window.viewport_size(), crate::bar_setting::BarPosition::Top);
             let scale = window.scale_factor();
             let whole = window.viewport_size().scale(scale);
             let rectangles = pane_rectangles(&side_by_side(), content);
@@ -200,6 +201,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             watching: true,
             pane_records: Vec::new(),
             theme_setting: ThemeSetting::Dark,
+            bar_position: None,
             terminal_font: crate::font_setting::TerminalFont::default(),
             cursor_animation_enabled: true,
             option_key: OptionKey::Alt,

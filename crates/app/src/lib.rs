@@ -15,6 +15,7 @@
 mod accessibility;
 mod actions;
 mod application;
+mod bar_setting;
 mod caption;
 mod client;
 pub mod clock;
@@ -40,6 +41,7 @@ mod scrollback;
 mod scrolls;
 mod selection;
 mod sessions;
+mod side_bar;
 mod size;
 mod smallest_window;
 mod startup;

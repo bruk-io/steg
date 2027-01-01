@@ -66,7 +66,9 @@ impl Shown<'_> {
     /// The line round each of the two panes, the first of them first.
     fn round_the_panes(&mut self) -> [Option<(Pixels, Hsla)>; 2] {
         let lines = self.lines();
-        let content = self.with(|_, window, _| tabs::pane_area(window.viewport_size()));
+        let content = self.with(|_, window, _| {
+            tabs::pane_area(window.viewport_size(), crate::bar_setting::BarPosition::Top)
+        });
         let rectangles = pane_rectangles(&side_by_side(), content);
         [0, 1].map(|place| {
             let mut round = lines.iter().filter(|line| line.0 == rectangles[place].1);

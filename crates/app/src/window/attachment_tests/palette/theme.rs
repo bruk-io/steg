@@ -200,6 +200,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             watching: true,
             pane_records: Vec::new(),
             theme_setting: ThemeSetting::Dark,
+            terminal_font: crate::font_setting::TerminalFont::default(),
             cursor_animation_enabled: true,
             option_key: OptionKey::Alt,
             pending_tree_events: events.chain([last]).collect(),

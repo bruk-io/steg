@@ -55,6 +55,7 @@ use steg_sdk::{
 };
 
 use crate::client::ClientEvent;
+use crate::font_setting::TerminalFont;
 use crate::option_key::{self, OptionKey};
 use crate::theme_setting::{self, ThemeSetting};
 use crate::window::{CURSOR_ANIMATION, resolved_cursor_animation_enabled};
@@ -162,6 +163,9 @@ pub struct Attached {
     pub cursor_animation_enabled: bool,
     /// The server's `option-key` setting, read as `theme_setting` is.
     pub option_key: OptionKey,
+    /// The server's font settings, read as `theme_setting` is. The first size declared is
+    /// measured with them.
+    pub terminal_font: TerminalFont,
     /// Every tree event this connection actually received while `attach_over`'s own
     /// remaining synchronous calls (`tab.list`, `pane.list`, `tab.show`, each
     /// `pane.attach`) were still running (review finding 2): decoded or skipped by the
@@ -461,6 +465,7 @@ fn attach_over(
     let option_key = value_of(option_key::NAME)
         .map(OptionKey::from_wire)
         .unwrap_or_default();
+    let terminal_font = TerminalFont::from_records(&settings);
 
     let tabs = ok_value(call(
         &mut stream,
@@ -581,6 +586,7 @@ fn attach_over(
         theme_setting,
         cursor_animation_enabled,
         option_key,
+        terminal_font,
         pending_tree_events,
     })
 }

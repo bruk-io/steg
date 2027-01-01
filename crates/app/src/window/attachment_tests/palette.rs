@@ -33,6 +33,7 @@ mod ended;
 mod fill_tab;
 mod fills;
 mod find;
+mod font;
 mod move_border;
 mod option_key;
 mod scroll_keys;
@@ -600,6 +601,7 @@ impl<'a> Shown<'a> {
                 tab_focus: cx.focus_handle(),
                 macos: steg_ui::foundations::Appearance::Dark,
                 theme_setting: ThemeSetting::default(),
+                terminal_font: crate::font_setting::TerminalFont::default(),
                 cursor_animation_enabled: true,
                 startup_thread: None,
                 startup_shutdown: Arc::new(Mutex::new(Slot::Pending)),

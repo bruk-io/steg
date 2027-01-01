@@ -1,0 +1,44 @@
+# The text is made larger and set back by calls to the server, as `steg setting set font-size
+# --value 18` and `steg setting unset font-size` do, and the window follows. Each pane prints its
+# size as `stty` gives it at start and again whenever it changes: the one shown, and the one in the
+# second tab once it is shown (`choose-the-terminal-font-and-text-size` R4, R9).
+program = ["sh", "-c", "trap 'stty size' WINCH; stty size; while :; do sleep 0.1; done"]
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "two"
+program = ["sh", "-c", "trap 'stty size' WINCH; stty size; while :; do sleep 0.1; done"]
+
+# Whichever tab the new one left current, start on the first.
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+call = "setting.set"
+[step.params]
+target = "font-size"
+value = "18"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+call = "tab.focus"
+[step.params]
+target = "$last_tab"
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+call = "setting.unset"
+[step.params]
+target = "font-size"
+
+[[step]]
+wait_ms = 500

@@ -40,6 +40,7 @@ use crate::divider::{self, Divider, Drag};
 use crate::empty;
 use crate::ended::{self, Answer, Does, Offer, OpenLines, ReturnPress, Seen};
 use crate::find::{self, Find};
+use crate::font_setting::TerminalFont;
 use crate::ime::{self, ImeState};
 use crate::input_method;
 use crate::keys;
@@ -179,9 +180,11 @@ struct Attachment {
     followed_fill: Option<steg_sdk::PaneId>,
     streams: HashMap<u32, steg_sdk::PaneId>,
     panes: HashMap<steg_sdk::PaneId, AttachedState>,
-    /// The font's measurements, taken once and given to each pane: with no session open there is
-    /// no pane to take them from.
+    /// The font's measurements, given to each pane: with no session open there is no pane to
+    /// take them from.
     metrics: CellMetrics,
+    /// What `metrics` was measured with. A render measures again when the window's differs.
+    measured_with: TerminalFont,
     /// Whether `startup::attach_over`'s own `event.watch` subscription actually ended up
     /// live on this connection (`a-window-to-work-in` task 10, review finding 1) -
     /// `false` when the server refused it or its reply did not decode. No
@@ -2356,6 +2359,19 @@ fn drive_drag(attachment: &mut Attachment) -> bool {
     true
 }
 
+/// Has every pane draw with `metrics`, and tells the server the sizes that gives.
+fn take_metrics(attachment: &mut Attachment, metrics: CellMetrics) {
+    for state in attachment.panes.values_mut() {
+        state.metrics = metrics.clone();
+        // What was shaped is the old font's, and a run's key says neither font nor size.
+        state.row_cache = terminal_element::row_cache();
+    }
+    attachment.metrics = metrics;
+    attachment.writer.gather();
+    declare_drawn_sizes(attachment);
+    attachment.writer.send_gathered();
+}
+
 /// Gives every pane, and the tab, the size it is drawn at.
 fn declare_drawn_sizes(attachment: &mut Attachment) {
     let rects = layout::sized_rectangles(
@@ -3300,6 +3316,8 @@ pub struct AppWindow {
     macos: Appearance,
     /// The server's setting, which may say otherwise. It outlives the connection.
     theme_setting: ThemeSetting,
+    /// The server's font settings. They outlive the connection.
+    terminal_font: TerminalFont,
     /// The server's `cursor-animation` setting.
     cursor_animation_enabled: bool,
     /// Joined as soon as [`startup::spawn`]'s own oneshot resolves, or by
@@ -3444,6 +3462,7 @@ impl AppWindow {
             tab_focus: cx.focus_handle(),
             macos: appearance_from(read_appearance(window)),
             theme_setting: ThemeSetting::default(),
+            terminal_font: TerminalFont::default(),
             cursor_animation_enabled: true,
             startup_thread: Some(startup_thread),
             startup_shutdown,
@@ -3543,6 +3562,20 @@ impl AppWindow {
                 }
             }
         }));
+    }
+
+    /// Measures the font again if the settings have changed since it was measured. Here because
+    /// shaping needs the window, and before anything is laid out from the cells' size.
+    fn follow_font(&mut self, window: &mut Window) {
+        let Phase::Attached(attachment) = &mut self.phase else {
+            return;
+        };
+        if attachment.measured_with == self.terminal_font {
+            return;
+        }
+        attachment.measured_with.clone_from(&self.terminal_font);
+        let metrics = CellMetrics::measure(window, &self.terminal_font);
+        take_metrics(attachment, metrics);
     }
 
     /// Has the window stop where the panes it draws are at their smallest, whoever last changed
@@ -3787,12 +3820,13 @@ impl AppWindow {
         };
 
         self.theme_setting = attached.theme_setting;
+        self.terminal_font = attached.terminal_font;
         self.cursor_animation_enabled = attached.cursor_animation_enabled;
 
-        // The font's own shaped metrics are one value for the whole window (no per-pane
-        // font settings exist yet) - measured once and cloned into every pane's own
-        // `AttachedState` below.
-        let metrics = CellMetrics::measure(window);
+        // The font's own shaped metrics are one value for the whole window (there are no
+        // per-pane font settings) - measured here and cloned into every pane's own
+        // `AttachedState` below. `follow_font` measures again.
+        let metrics = CellMetrics::measure(window, &self.terminal_font);
 
         // One shared event channel for both threads (review finding 1): the reader's own
         // `Disconnected` and the writer thread's own now travel the exact same path to the
@@ -4025,6 +4059,7 @@ impl AppWindow {
             streams,
             panes,
             metrics,
+            measured_with: self.terminal_font.clone(),
             watching: attached.watching,
             declared_tab_size: Cell::new(tab_wide_size),
             tab_id: attached.tab_id,
@@ -4136,6 +4171,12 @@ impl AppWindow {
         self.phase.follow_option_key(&event);
         if let Some(setting) = self.phase.theme_told_by(&event) {
             self.theme_setting = setting;
+            cx.notify();
+        }
+        if let ClientEvent::Tree(event) = &event
+            && let Some(font) = self.terminal_font.told_by(event)
+        {
+            self.terminal_font = font;
             cx.notify();
         }
         if let ClientEvent::Tree(steg_sdk::TreeEvent::SettingChanged { name, value }) = &event
@@ -6889,6 +6930,7 @@ impl Render for AppWindow {
             cx.spawn(async |_, _| input_method::discard_composition())
                 .detach();
         }
+        self.follow_font(window);
         self.keep_room_for_the_panes(cx);
         let open = match &self.phase {
             Phase::Attached(attachment) => attachment
@@ -8373,6 +8415,7 @@ mod force_release_every_pane_tests {
                 cell_width: px(8.0),
                 line_height: px(16.0),
                 family: "test".into(),
+                font_size: px(13.0),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -9531,6 +9574,7 @@ mod declare_sizes_for_layout_tests {
                 cell_width: px(8.0),
                 line_height: px(16.0),
                 family: "test".into(),
+                font_size: px(13.0),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -9819,6 +9863,7 @@ mod reconciliation_cycle_tests {
                 cell_width: px(8.0),
                 line_height: px(16.0),
                 family: "test".into(),
+                font_size: px(13.0),
             },
             row_cache: terminal_element::row_cache(),
             cursor_fade: terminal_element::cursor_fade_state(Rc::new(SystemClock)),
@@ -10925,12 +10970,13 @@ mod attachment_tests {
     use super::{
         AttachedState, Attachment, Phase, Pressed, Reconciliation, apply_update,
         current_pane_for_display, declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
-        read_panes, view_top,
+        read_panes, take_metrics, view_top,
     };
     use crate::actions::{PaneAction, SessionAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
     use crate::clock::{Clock, SystemClock};
     use crate::ended::OpenLines;
+    use crate::font_setting::TerminalFont;
     use crate::mouse;
     use crate::option_key::OptionKey;
     use crate::size::{self, GridSize};
@@ -11012,6 +11058,7 @@ mod attachment_tests {
                 .collect(),
             panes,
             metrics: test_pane(0, "").metrics,
+            measured_with: TerminalFont::default(),
             watching: true,
             declared_tab_size: Cell::new(GridSize {
                 columns: size::MIN_COLUMNS,
@@ -13751,6 +13798,64 @@ mod attachment_tests {
         declare_drawn_sizes(attachment_of(&mut phase));
         resizes_sent(&mut phase, &mut server);
         (phase, server)
+    }
+
+    /// `choose-the-terminal-font-and-text-size` R9. The left pane is wider than the right one.
+    #[test]
+    fn a_change_of_metrics_declares_each_pane_that_is_still_20_by_4_or_more() {
+        let uneven = Layout::Split {
+            orientation: Orientation::Horizontal,
+            ratio: Ratio::new(600).expect("a valid ratio"),
+            first: Box::new(Layout::Pane(pane(1))),
+            second: Box::new(Layout::Pane(pane(2))),
+        };
+        let (mut phase, mut server) = attached(uneven, 1);
+        declare_drawn_sizes(attachment_of(&mut phase));
+        let both = [pane_target(1, 1), pane_target(1, 2)];
+        assert_eq!(panes_declared(&mut phase, &mut server), both);
+
+        let mut metrics = attachment_of(&mut phase).metrics.clone();
+        metrics.cell_width = px(9.0);
+        let old_cache = Rc::clone(&attachment_of(&mut phase).panes[&pane(1)].row_cache);
+        take_metrics(attachment_of(&mut phase), metrics.clone());
+        assert_eq!(panes_declared(&mut phase, &mut server), both);
+        for state in attachment_of(&mut phase).panes.values() {
+            assert_eq!(state.metrics.cell_width, px(9.0));
+            assert!(!Rc::ptr_eq(&state.row_cache, &old_cache));
+        }
+
+        // The right pane is now narrower than 20 columns.
+        let right = attachment_of(&mut phase).panes[&pane(2)]
+            .declared_size
+            .get();
+        metrics.cell_width = px(9.0 * f32::from(right.columns) / 18.0);
+        take_metrics(attachment_of(&mut phase), metrics);
+        assert_eq!(panes_declared(&mut phase, &mut server), [pane_target(1, 1)]);
+        assert_eq!(
+            attachment_of(&mut phase).panes[&pane(2)]
+                .declared_size
+                .get(),
+            right
+        );
+    }
+
+    /// The target of every `pane.declare-size` sent so far.
+    fn panes_declared(phase: &mut Phase, server: &mut FakeServer) -> Vec<String> {
+        phase.send_typed(b"mark".to_vec());
+        let mut declared = Vec::new();
+        loop {
+            match server.next() {
+                Sent::Call(method, params) if method == "pane.declare-size" => {
+                    let target = params["target"].as_str().expect("a target");
+                    declared.push(target.to_owned());
+                }
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => {
+                    declared.sort();
+                    return declared;
+                }
+            }
+        }
     }
 
     fn attachment_of(phase: &mut Phase) -> &mut Attachment {

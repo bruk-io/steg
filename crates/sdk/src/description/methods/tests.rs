@@ -763,3 +763,28 @@ fn since_is_the_first_version_for_what_was_in_it_and_later_for_the_rest() {
         );
     }
 }
+
+/// A later addition raises the API's version and must not move the `since`
+/// of anything added before it.
+#[test]
+fn everything_added_after_the_first_version_keeps_the_since_it_was_added_in() {
+    let api = description();
+    let methods = api.methods.iter().map(|m| (m.name.dotted(), m.since));
+    let events = api.events.iter().map(|e| (e.name.clone(), e.since));
+    let mut later: Vec<(String, u32, u32)> = methods
+        .chain(events)
+        .map(|(name, since)| (name, since.major, since.minor))
+        .filter(|&(_, major, minor)| (major, minor) != (1, 0))
+        .collect();
+    later.sort();
+
+    let expected = [
+        ("session.declare-keyboard", 1, 3),
+        ("session.declare-theme-colours", 1, 4),
+        ("tab.changed", 1, 2),
+        ("theme.list", 1, 5),
+        ("theme.show", 1, 5),
+    ]
+    .map(|(name, major, minor)| (name.to_string(), major, minor));
+    assert_eq!(later, expected);
+}

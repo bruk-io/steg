@@ -63,9 +63,11 @@ def ui_runs(changed: tuple[str, ...], crates: tuple[Crate, ...]) -> bool:
     one: a change confined to crates/app/ (which depends on steg-ui) must not turn this on,
     since nothing under crates/app/ is steg-ui's own content - or the change touches either
     of check-design's own two saved pages or the generated theme file
-    (`UI_FAMILY_EXTRA_PATHS`), which live outside crates/ui/ entirely. The other four steps don't read those two pages, but running them
-    too for a diff confined to one is the safe direction (over-selecting, never missing the
-    one step - check-design - that does), not a new, narrower condition of their own.
+    (`UI_FAMILY_EXTRA_PATHS`), which live outside crates/ui/ entirely. Not every step in
+    the family reads every one of those files, but running the whole family for a diff
+    confined to one is the safe direction (over-selecting, never missing the step that
+    does read it - check-design the pages, check-foundations the theme file), not a new,
+    narrower condition of their own.
     """
     return (
         any(is_global(path) for path in changed)

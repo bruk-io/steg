@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{VERSION, field, method, target_of_kind};
+use super::shared::{FIFTH_ADDITION, field, method, target_of_kind};
 
 /// What `theme.list` gives of each theme.
 fn listed_fields() -> Vec<Field> {
@@ -58,7 +58,7 @@ pub(super) fn theme_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIFTH_ADDITION,
         },
         Method {
             name: method("theme", "show"),
@@ -74,7 +74,7 @@ pub(super) fn theme_methods() -> Vec<Method> {
             },
             errors: vec![ErrorCode::BadRequest, ErrorCode::NoSuchTarget],
             follows: Follows::Nothing,
-            since: VERSION,
+            since: FIFTH_ADDITION,
         },
     ]
 }

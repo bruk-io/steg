@@ -2703,10 +2703,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     for (pane_id, state) in &mut attachment.panes {
         state.pane_target = format!("{}.{pane_id}", attachment.tab_target);
         state.layout_gone = false;
-        state.declared_size.set(GridSize {
-            columns: size::MIN_COLUMNS,
-            rows: size::MIN_ROWS,
-        });
+        state.declared_size.set(size::UNDECLARED);
     }
     attachment.layout = fresh.layout;
     attachment.current_pane = fresh.current_pane;
@@ -2717,10 +2714,7 @@ fn switch_tab(attachment: &mut Attachment, fresh: steg_sdk::TabRecord) {
     attachment.undrawn_pane = None;
     attachment.drag = None;
     // The new tab has been told no size, whatever the old one was.
-    attachment.declared_tab_size.set(GridSize {
-        columns: 0,
-        rows: 0,
-    });
+    attachment.declared_tab_size.set(size::UNDECLARED);
     follow_fill(attachment);
     declare_drawn_sizes(attachment);
 }
@@ -3110,11 +3104,21 @@ fn declare_sizes_for_layout(
             f32::from(state.metrics.cell_width),
             f32::from(state.metrics.line_height),
         );
-        let Some(next) = size::declare_pane_size_if_due(
+        let due = size::declare_pane_size_if_due(
             state.ended.is_some(),
             state.declared_size.get(),
             computed,
-        ) else {
+        );
+        // Under the floor, a pane told no size yet is told the one the server has it at, or the
+        // tab-wide call would give it its share (`choose-the-terminal-font-and-text-size` R9).
+        let kept = (state.declared_size.get() == size::UNDECLARED).then(|| {
+            let kept = state.model.borrow().size();
+            GridSize {
+                columns: kept.columns(),
+                rows: kept.rows(),
+            }
+        });
+        let Some(next) = due.or(kept) else {
             continue;
         };
         state.declared_size.set(next);
@@ -5076,7 +5080,7 @@ impl Phase {
     /// "all or nothing" decision below - never silently dropped as if nothing else about
     /// this cycle's own fetch were affected by it.
     ///
-    /// `declared_size` is seeded with the floor, never computed here: this pane's own
+    /// `declared_size` is left undeclared, never computed here: this pane's own
     /// rectangle does not exist against the *old* layout, only the fresh one
     /// `commit_reconciliation` is about to install - that is where its real size is first
     /// declared, the same single call site every other pane's own resize already goes
@@ -5149,10 +5153,7 @@ impl Phase {
                     cursor_fade,
                     stream: attached.stream,
                     pane_target,
-                    declared_size: Cell::new(GridSize {
-                        columns: size::MIN_COLUMNS,
-                        rows: size::MIN_ROWS,
-                    }),
+                    declared_size: Cell::new(size::UNDECLARED),
                     last_bounds: Rc::new(Cell::new(None)),
                     ended: None,
                     scrollback: Rc::new(RefCell::new(scrollback)),
@@ -12024,6 +12025,45 @@ mod attachment_tests {
 
     fn call_of(method: &str, target: String) -> (String, String) {
         (method.to_owned(), target)
+    }
+
+    /// `choose-the-terminal-font-and-text-size` R9: a split tab shown once the text is too large
+    /// for its panes. Each keeps its size, and is told so before the tab is told its own.
+    #[test]
+    fn a_tab_shown_too_small_for_its_text_keeps_its_panes_sizes() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        let mut metrics = attachment_of(&mut phase).metrics.clone();
+        metrics.cell_width = px(100.0);
+        take_metrics(attachment_of(&mut phase), metrics);
+        server.attach_next(&mut phase, 3);
+        server.attach_next(&mut phase, 4);
+
+        phase.send_typed(b"mark".to_vec());
+        let mut declared = Vec::new();
+        loop {
+            match server.next() {
+                Sent::Call(method, params) if method.ends_with(".declare-size") => {
+                    let target = params["target"].as_str().expect("a target").to_owned();
+                    let size = (params["columns"].clone(), params["rows"].clone());
+                    // The old tab's own came first, at the change of metrics.
+                    if target.starts_with(&target_of(2)) {
+                        declared.push((method, target, size));
+                    }
+                }
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => break,
+            }
+        }
+        let last = declared.pop().expect("sizes declared");
+        assert_eq!((last.0, last.1), ("tab.declare-size".to_owned(), target_of(2)));
+        declared.sort_by(|a, b| a.1.cmp(&b.1));
+        let kept = sample_attached(9).snapshot.size;
+        let kept = (json!(kept.columns()), json!(kept.rows()));
+        let pane_kept = |id| {
+            let method = "pane.declare-size".to_owned();
+            (method, pane_target(2, id), kept.clone())
+        };
+        assert_eq!(declared, [pane_kept(3), pane_kept(4)]);
     }
 
     /// The old tab stays drawn and takes the keys until the last pane of the new one is

@@ -19,6 +19,12 @@ pub(crate) struct GridSize {
     pub(crate) rows: u16,
 }
 
+/// What a pane or a tab has been told before it has been told any size: no [`grid_size`] gives it.
+pub(crate) const UNDECLARED: GridSize = GridSize {
+    columns: 0,
+    rows: 0,
+};
+
 /// How many whole cells fit a viewport of `width` by `height` pixels, given a cell
 /// `cell_width` by `line_height` pixels. Floors to one column and one row even when the
 /// viewport is smaller than a single cell - a terminal always has at least one cell to draw

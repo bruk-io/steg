@@ -47,7 +47,7 @@ pub use description::{
 pub use ending::{ComesBack, what_a_restart_ends};
 pub use find::{FindMatch, FindPosition, Found, MAX_FIND_MATCHES, MAX_FIND_TEXT};
 pub use ids::{ClientId, PaneId, SessionId, TabId};
-pub use keys::{bare_cursor_key_bytes, key_names, named_key_bytes};
+pub use keys::{KeyModifiers, bare_cursor_key_bytes, encode_key, key_names, named_key_bytes};
 pub use layout::{Direction, Layout, Orientation, Ratio, Size};
 pub use pane_kind::PaneKind;
 pub use program::{Program, ProgramStatus};

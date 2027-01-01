@@ -2840,6 +2840,74 @@ mod tests {
         format!("line{i:010}")
     }
 
+    // --- Prompt marks erase and keep nothing ---------------------------------
+    // (`move-through-scrollback-from-the-keyboard` R7, R17)
+
+    /// Each way of marking a prompt that the engine obeys. The last three are the ones that
+    /// ask it to clear the prompt on a resize: two by name, one by a full reset, which puts
+    /// the engine's own default back.
+    const PROMPT_MARKS: [(&str, &str); 5] = [
+        ("P", "\x1b]133;P\x07"),
+        ("A", "\x1b]133;A\x07"),
+        ("A redraw=1", "\x1b]133;A;redraw=1\x07"),
+        ("A redraw=last", "\x1b]133;A;redraw=last\x07"),
+        ("A after RIS", "\x1bc\x1b]133;A\x07"),
+    ];
+
+    /// A 20 by 6 pane showing a line of output, then a prompt that starts with `mark` and
+    /// runs onto a second row, where the cursor is left.
+    fn at_a_prompt(mark: &str) -> Terminal {
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+        // The mark's own sequence goes where the prompt starts, after the output, but a
+        // reset in it has to come before the output it would otherwise clear.
+        let (reset, mark) = match mark.strip_prefix("\x1bc") {
+            Some(mark) => ("\x1bc", mark),
+            None => ("", mark),
+        };
+        terminal.write(format!("{reset}output\r\n{mark}$ first\r\nsecond").as_bytes());
+        terminal
+    }
+
+    #[test]
+    fn a_resize_keeps_every_row_of_a_marked_prompt() {
+        for (name, mark) in PROMPT_MARKS {
+            for (cols, rows) in [(15, 6), (30, 6), (20, 2), (20, 10)] {
+                let mut terminal = at_a_prompt(mark);
+                terminal.resize(cols, rows).unwrap();
+                assert_eq!(
+                    lines(&terminal),
+                    ["output", "$ first", "second"],
+                    "133;{name}, resized to {cols} by {rows}"
+                );
+            }
+        }
+    }
+
+    /// Ctrl-L at a prompt and `clear` send these bytes.
+    #[test]
+    fn clearing_the_screen_at_a_marked_prompt_keeps_no_more_than_without_the_mark() {
+        const CLEAR: &[u8] = b"\x1b[H\x1b[2J";
+        let mut unmarked = at_a_prompt("");
+        unmarked.write(CLEAR);
+        for (name, mark) in PROMPT_MARKS {
+            let mut terminal = at_a_prompt(mark);
+            terminal.write(CLEAR);
+            assert_eq!(
+                terminal.text().unwrap(),
+                unmarked.text().unwrap(),
+                "133;{name}"
+            );
+        }
+    }
+
+    /// ED 22 is a program asking by name for the screen to be kept, mark or no mark.
+    #[test]
+    fn clearing_the_screen_into_the_history_still_keeps_it() {
+        let mut terminal = at_a_prompt("\x1b]133;P\x07");
+        terminal.write(b"\x1b[H\x1b[22J");
+        assert_eq!(lines(&terminal), ["output", "$ first", "second"]);
+    }
+
     // --- OSC 133 command marks (doc-9 R14; TASK-1.79) -----------------------
 
     /// The text of every row kept, without the blanks that end it.
@@ -8845,14 +8913,14 @@ mod tests {
         );
     }
 
+    /// A resize clears no prompt, so one that wrapped is reflowed as any wrapped line is.
     #[test]
-    fn a_prompt_cleared_by_a_resize_is_not_joined_to_what_is_written_over_it() {
+    fn a_wrapped_prompt_is_kept_and_reflowed_by_a_resize() {
         let mut terminal = written(10, 4, "\x1b]133;A;redraw=1\x07abcdefghijklmno");
         terminal.resize(12, 4).unwrap();
-        terminal.write(b"\x1b[2;4Hzz");
         assert_eq!(
             terminal.joined_screen_text().unwrap(),
-            "abcdefghijkl\n   zz\n\n"
+            "abcdefghijklmno\n\n"
         );
     }
 

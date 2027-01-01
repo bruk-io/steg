@@ -243,7 +243,7 @@ pub struct Terminal {
     /// What the program is owed for its questions since [`Terminal::take_replies`].
     replies: Vec<u8>,
     /// Whether the pane has the keyboard, if anyone has said ([`Terminal::set_keyboard`]).
-    keyboard: Option<bool>,
+    has_keyboard: Option<bool>,
     /// Whether focus reporting (mode 1004) was on when last looked at.
     focus_reporting: bool,
 }
@@ -477,7 +477,7 @@ impl Terminal {
             last_reported: None,
             command_marks: Vec::new(),
             replies: Vec::new(),
-            keyboard: None,
+            has_keyboard: None,
             focus_reporting: false,
         })
     }
@@ -698,8 +698,8 @@ impl Terminal {
     /// Says whether the pane has the keyboard. A program with focus reporting (mode 1004) on is
     /// owed a report when this changes (`trust-full-screen-programs` R11).
     pub fn set_keyboard(&mut self, has: bool) {
-        if self.keyboard != Some(has) {
-            self.keyboard = Some(has);
+        if self.has_keyboard != Some(has) {
+            self.has_keyboard = Some(has);
             if self.focus_reporting {
                 self.report_focus();
             }
@@ -718,7 +718,7 @@ impl Terminal {
 
     /// Owes the program a report of the keyboard as it stands, if anyone has said how it does.
     fn report_focus(&mut self) {
-        match self.keyboard {
+        match self.has_keyboard {
             Some(true) => self.replies.extend_from_slice(b"\x1b[I"),
             Some(false) => self.replies.extend_from_slice(b"\x1b[O"),
             None => {}

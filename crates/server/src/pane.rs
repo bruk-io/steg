@@ -60,8 +60,8 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 use steg_kernel::{CommandMark, Terminal};
 use steg_sdk::{
-    Connection, EndReason, FindPosition, Found, MAX_PAYLOAD, Page, PaneId, RowId, Screen,
-    ScreenUpdate, Size, ThemeColours,
+    Connection, EndReason, FindPosition, Found, KeyModifiers, MAX_PAYLOAD, Page, PaneId, RowId,
+    Screen, ScreenUpdate, Size, ThemeColours,
 };
 
 use crate::error::Error;
@@ -515,17 +515,41 @@ fn input_bytes(input: SendInput, terminal: &mut Terminal) -> Vec<u8> {
         SendInput::Text(text) => text.into_bytes(),
         SendInput::Keys(names) => {
             let application = terminal.application_cursor_keys().unwrap_or(false);
+            let disambiguate = terminal.disambiguates_keys();
             names
                 .iter()
-                .map(|name| {
-                    steg_sdk::bare_cursor_key_bytes(name, application)
-                        .or_else(|| steg_sdk::named_key_bytes(name, false))
-                })
+                .map(|name| key_bytes(name, application, disambiguate))
                 .collect::<Option<Vec<_>>>()
                 .unwrap_or_default()
                 .concat()
         }
     }
+}
+
+/// The bytes of the key `name`, as a person's keyboard would send them to a program that has
+/// asked for these, or `None` for a name [`steg_sdk::key_names`] does not list.
+fn key_bytes(name: &str, application_cursor_keys: bool, disambiguate: bool) -> Option<Vec<u8>> {
+    // Only a listed name is a key: the encoder takes any key with any modifiers.
+    steg_sdk::named_key_bytes(name, false)?;
+    let none = KeyModifiers::default();
+    let (key, modifiers) = match name.split_once('+') {
+        Some(("ctrl", key)) => (
+            key,
+            KeyModifiers {
+                control: true,
+                ..none
+            },
+        ),
+        Some(("shift", key)) => (
+            key,
+            KeyModifiers {
+                shift: true,
+                ..none
+            },
+        ),
+        _ => (name, none),
+    };
+    steg_sdk::encode_key(key, modifiers, application_cursor_keys, disambiguate)
 }
 
 /// The answer to a [`PaneCommand::Send`] that is already queued.
@@ -1615,6 +1639,12 @@ fn worker_loop(
                 }
             }
             PaneCommand::Send { input, reply } => {
+                // Who is in front may have changed since the program last wrote.
+                let was = terminal.disambiguates_keys();
+                refresh_keyboard(&mut terminal, || gate.groups(), signal::group_exists);
+                if terminal.disambiguates_keys() != was {
+                    maybe_arm_tick(&mut next_tick, attach_tick, &attachments);
+                }
                 let intake = current.as_ref().map_or(Intake::Gone, |running| {
                     running.input.write(input_bytes(input, &mut terminal))
                 });

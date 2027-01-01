@@ -298,6 +298,26 @@ mod tests {
     }
 
     #[test]
+    fn bar_position_is_set_to_side_or_top_and_unset_returns_it_to_top() {
+        let mut settings = Settings::new();
+        assert_eq!(settings.value_of("bar-position").unwrap(), "top");
+        settings.set("bar-position", "side").unwrap();
+        assert_eq!(settings.value_of("bar-position").unwrap(), "side");
+        settings.set("bar-position", "top").unwrap();
+        assert_eq!(settings.value_of("bar-position").unwrap(), "top");
+        settings.set("bar-position", "side").unwrap();
+        settings.unset("bar-position").unwrap();
+        assert_eq!(settings.value_of("bar-position").unwrap(), "top");
+    }
+
+    #[test]
+    fn a_refused_bar_position_changes_nothing() {
+        for value in ["bottom", "left", "Side", ""] {
+            refuses("bar-position", "side", value);
+        }
+    }
+
+    #[test]
     fn value_of_rejects_an_unknown_setting_name() {
         let settings = Settings::new();
         assert_eq!(

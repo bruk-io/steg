@@ -1122,18 +1122,23 @@ impl Phase {
         }
         let option_key = self.option_key();
         if let Some(hold) = self.hold_mut() {
-            // The pane's modes are not known yet, so this asks as for the main screen. The modes
-            // take away the bytes of one key only: a held Cmd-Backspace that is replayed onto
-            // the alternate screen sends none.
-            let means_bytes = keys::key_to_bytes(
-                &keystroke.key,
-                keystroke.key_char.as_deref(),
-                keystroke.modifiers,
-                false,
-                false,
-                option_key,
-            )
-            .is_some();
+            // The pane that gets the key is not known yet, so this asks as for the main screen.
+            // Of its modes the keyboard protocol changes whether a key means anything (Ctrl-1
+            // does only with it), so a key is kept if it means bytes either way. The alternate
+            // screen takes away the bytes of one key only: a held Cmd-Backspace that is
+            // replayed onto it sends none.
+            let means_bytes = [false, true].into_iter().any(|disambiguate_keys| {
+                keys::key_to_bytes(
+                    &keystroke.key,
+                    keystroke.key_char.as_deref(),
+                    keystroke.modifiers,
+                    false,
+                    disambiguate_keys,
+                    false,
+                    option_key,
+                )
+                .is_some()
+            });
             if means_bytes {
                 hold.typed.push(Typed::Key(keystroke.clone()));
             }
@@ -1152,6 +1157,7 @@ impl Phase {
                 &keystroke.key,
                 keystroke.key_char.as_deref(),
                 keystroke.modifiers,
+                false,
                 false,
                 false,
                 option_key,
@@ -6490,6 +6496,8 @@ fn arrow_key_bytes_for_whole_rows(
         None,
         Modifiers::none(),
         application_cursor_keys,
+        // The keyboard protocol changes nothing about an arrow with no modifier.
+        false,
         // Only the alternate screen is scrolled this way.
         true,
         OptionKey::default(),
@@ -6767,6 +6775,7 @@ fn key_bytes_for_model(
         key_char,
         modifiers,
         model.application_cursor_keys(),
+        model.disambiguate_keys(),
         model.alternate_screen(),
         option_key,
     )
@@ -11173,9 +11182,9 @@ mod attachment_tests {
     use super::reconciliation_cycle_tests::{sample_attached, start_full_pair, test_pane};
     use super::selection_gesture_tests::{line, reporting, screen};
     use super::{
-        AttachedState, Attachment, Phase, Pressed, Reconciliation, apply_update,
+        AttachedState, Attachment, Phase, Pressed, Reconciliation, Wanted, apply_update,
         current_pane_for_display, declare_drawn_sizes, declare_sizes_for_layout, end_to_say,
-        read_panes, take_metrics, view_top,
+        read_panes, start_hold, take_metrics, view_top,
     };
     use crate::actions::{PaneAction, SessionAction, TabAction};
     use crate::client::{Client, ClientEvent, Writer};
@@ -11865,6 +11874,40 @@ mod attachment_tests {
         }));
         phase.type_key(&key("a"));
         assert_eq!(server.next(), typed(7, b"a"));
+    }
+
+    /// `press-shift-return-and-other-exact-keys` task 06: a key held for a pane that is not
+    /// ready is encoded by what that pane has when it is sent, not when it was typed. Ctrl-1
+    /// means nothing without the keyboard protocol, and is kept for a pane that may have it.
+    #[test]
+    fn a_held_key_is_encoded_by_the_protocol_in_force_when_it_is_sent() {
+        let cases: [(bool, &[u8]); 2] =
+            [(true, b"\x1b[49;5u\x1b[105;5u\x1b[13;2u"), (false, b"\t\r")];
+        for (in_force, expected) in cases {
+            let (mut phase, mut server) = attached(side_by_side(), 2);
+            // The opposite of what the pane has by the time the keys are sent.
+            set_disambiguate_keys(&mut phase, 2, !in_force);
+            let wanted = Wanted::Pane {
+                tab: TabId::from_raw(1),
+                pane: pane(2),
+            };
+            start_hold(attachment_of(&mut phase), 1, wanted);
+            for source in ["ctrl-1", "ctrl-i", "shift-enter"] {
+                assert!(phase.type_key(&key(source)), "{source}");
+            }
+            set_disambiguate_keys(&mut phase, 2, in_force);
+            phase.settle_hold(2);
+            assert_eq!(server.next(), typed(8, expected), "{in_force}");
+        }
+    }
+
+    fn set_disambiguate_keys(phase: &mut Phase, id: u64, disambiguate_keys: bool) {
+        let model = &attachment_of(phase).panes[&pane(id)].model;
+        let mut screen = screen(0, Vec::new(), None);
+        screen.disambiguate_keys = disambiguate_keys;
+        model
+            .borrow_mut()
+            .apply(ScreenUpdate::Full { screen, seq: 1 });
     }
 
     #[test]

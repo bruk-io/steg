@@ -123,6 +123,10 @@ Nothing reads the answer yet, so there is nothing to try by hand.
   `type_key`, a key held while the pane is not ready counts as meaning bytes if it means them
   with the protocol in force or not (Ctrl-1 does only with it). A key that was held is encoded
   by the pane's state when it is sent.
+- `crates/kernel/src/terminal.rs`: while a program holds a frame back (mode 2026), a change in
+  whether the protocol is in force is still sent, as the held frame again. Without it the app
+  encodes by what was in force before the hold for up to a second, and a program stopped or
+  killed in the middle of a frame leaves the shell getting `CSI u` keys (R9).
 
 To try, in the rebuilt app: run `sh -c "printf '\033[>1u'; exec cat -v"`; Shift-Return shows
 `^[[13;2u` and Ctrl-I shows `^[[105;5u`. Ctrl-C now arrives as `^[[99;5u` too, so end `cat` with

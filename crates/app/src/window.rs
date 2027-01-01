@@ -904,7 +904,7 @@ impl Phase {
         let moved = drag.follow(
             &attachment.layout,
             &layout::dividers(&attachment.layout, attachment.content.get()),
-            attachment.declared_tab_size.get(),
+            tab_cells(attachment),
             smallest_pane(attachment),
             position,
         );
@@ -2267,6 +2267,27 @@ fn split_fits(
     })
 }
 
+/// The tab's size in cells, which a border is moved by: what it was told, or, where it was told
+/// none, what its panes' sizes add up to.
+fn tab_cells(attachment: &Attachment) -> GridSize {
+    let told = attachment.declared_tab_size.get();
+    if told != size::UNDECLARED {
+        return told;
+    }
+    divider::cells_of_panes(&attachment.layout, &|pane| {
+        attachment
+            .panes
+            .get(&pane)
+            .map_or(size::UNDECLARED, |state| {
+                let size = state.model.borrow().size();
+                GridSize {
+                    columns: size.columns(),
+                    rows: size.rows(),
+                }
+            })
+    })
+}
+
 /// The smallest a pane may be made by a drag or a split, from the size of a cell.
 fn smallest_pane(attachment: &Attachment) -> gpui::Size<Pixels> {
     let CellMetrics {
@@ -2290,7 +2311,7 @@ fn take_hold(attachment: &mut Attachment, place: &divider::Place, event: &MouseD
         drag.even_out(
             &attachment.layout,
             &layout::dividers(&attachment.layout, attachment.content.get()),
-            attachment.declared_tab_size.get(),
+            tab_cells(attachment),
             smallest_pane(attachment),
         );
     }
@@ -2316,7 +2337,7 @@ fn move_border(
     let moved = drag.nudge(
         &attachment.layout,
         &places,
-        attachment.declared_tab_size.get(),
+        tab_cells(attachment),
         smallest_pane(attachment),
         direction,
     );
@@ -2335,7 +2356,7 @@ fn drive_drag(attachment: &mut Attachment) -> bool {
     let Some(drag) = attachment.drag else {
         return false;
     };
-    let next = drag.next(&attachment.layout, attachment.declared_tab_size.get());
+    let next = drag.next(&attachment.layout, tab_cells(attachment));
     match next {
         divider::Next::Wait => return false,
         divider::Next::GiveUp => attachment.drag = None,
@@ -3090,6 +3111,7 @@ fn declare_sizes_for_layout(
     declared_tab_size: &Cell<GridSize>,
     current_pane: steg_sdk::PaneId,
 ) {
+    let mut is_any_pane_held = false;
     for &(pane_id, rect) in rects {
         let Some(state) = panes.get_mut(&pane_id) else {
             continue;
@@ -3109,8 +3131,9 @@ fn declare_sizes_for_layout(
             state.declared_size.get(),
             computed,
         );
-        // Under the floor, a pane told no size yet is told the one the server has it at, or the
-        // tab-wide call would give it its share (`choose-the-terminal-font-and-text-size` R9).
+        is_any_pane_held |= size::is_under_floor(computed);
+        // Under the floor, a pane told no size yet is told the one the server has it at, or it
+        // has its share of the tab's (`choose-the-terminal-font-and-text-size` R9).
         let kept = (state.declared_size.get() == size::UNDECLARED).then(|| {
             let kept = state.model.borrow().size();
             GridSize {
@@ -3130,6 +3153,12 @@ fn declare_sizes_for_layout(
         );
     }
 
+    // Nothing is said of the tab while a pane is under the floor. The server gives a pane its
+    // share of the tab's size once this window stops showing it, and a share of a size counted
+    // in cells this large would be smaller than what the pane keeps (R9).
+    if is_any_pane_held {
+        return;
+    }
     // The tab-wide call, sent last - see this function's own doc. Keyed by a *live*
     // pane's own stream, preferring `current_pane` when it still qualifies
     // (`on_resize`'s own doc on why a happens-to-have-ended pane must never be the key).
@@ -3922,6 +3951,7 @@ impl AppWindow {
 
         let mut streams = HashMap::new();
         let mut panes = HashMap::new();
+        let mut is_any_pane_held = false;
         for pane_attachment in attached.panes {
             // Falls back to the whole content area only if this leaf's own rectangle is
             // somehow missing (never expected - `rects` is built from the same `Layout`
@@ -3947,6 +3977,7 @@ impl AppWindow {
                 f32::from(metrics.cell_width),
                 f32::from(metrics.line_height),
             );
+            is_any_pane_held |= size::is_under_floor(computed);
             let kept = GridSize {
                 columns: pane_attachment.snapshot.size.columns(),
                 rows: pane_attachment.snapshot.size.rows(),
@@ -4026,14 +4057,19 @@ impl AppWindow {
             f32::from(metrics.cell_width),
             f32::from(metrics.line_height),
         );
-        if let Some(current_pane_stream) = current_pane_stream {
-            writer.declare_size(
-                current_pane_stream,
-                attached.tab_target.clone(),
-                tab_wide_size.columns,
-                tab_wide_size.rows,
-            );
-        }
+        // Not said while a pane is under the floor (`declare_sizes_for_layout`'s own reason).
+        let declared_tab_size = match current_pane_stream {
+            Some(current_pane_stream) if !is_any_pane_held => {
+                writer.declare_size(
+                    current_pane_stream,
+                    attached.tab_target.clone(),
+                    tab_wide_size.columns,
+                    tab_wide_size.rows,
+                );
+                tab_wide_size
+            }
+            _ => size::UNDECLARED,
+        };
 
         writer.send_gathered();
 
@@ -4070,7 +4106,7 @@ impl AppWindow {
             metrics,
             measured_with: self.terminal_font.clone(),
             watching: attached.watching,
-            declared_tab_size: Cell::new(tab_wide_size),
+            declared_tab_size: Cell::new(declared_tab_size),
             tab_id: attached.tab_id,
             session_id: attached.session_id,
             ended_name: None,
@@ -12028,7 +12064,7 @@ mod attachment_tests {
     }
 
     /// `choose-the-terminal-font-and-text-size` R9: a split tab shown once the text is too large
-    /// for its panes. Each keeps its size, and is told so before the tab is told its own.
+    /// for its panes. Each keeps its size and is told so, and the tab is told none.
     #[test]
     fn a_tab_shown_too_small_for_its_text_keeps_its_panes_sizes() {
         let (mut phase, mut server) = switching_to(&second_tab());
@@ -12054,11 +12090,6 @@ mod attachment_tests {
                 Sent::Typed { .. } => break,
             }
         }
-        let last = declared.pop().expect("sizes declared");
-        assert_eq!(
-            (last.0, last.1),
-            ("tab.declare-size".to_owned(), target_of(2))
-        );
         declared.sort_by(|a, b| a.1.cmp(&b.1));
         let kept = sample_attached(9).snapshot.size;
         let kept = (json!(kept.columns()), json!(kept.rows()));
@@ -12067,6 +12098,24 @@ mod attachment_tests {
             (method, pane_target(2, id), kept.clone())
         };
         assert_eq!(declared, [pane_kept(3), pane_kept(4)]);
+    }
+
+    /// R9: a split tab whose text is made too large for its panes, then left and come back to.
+    /// The server gives a pane it no longer shows its share of the tab's size, so the tab is
+    /// told no size counted in the large cells.
+    #[test]
+    fn a_tab_made_too_small_for_its_text_is_told_no_size() {
+        let (mut phase, mut server) = two_sessions();
+        let mut metrics = attachment_of(&mut phase).metrics.clone();
+        metrics.cell_width = px(100.0);
+        take_metrics(attachment_of(&mut phase), metrics);
+
+        phase.send_typed(b"mark".to_vec());
+        let (calls, _) = server.calls_until_typed();
+        assert!(
+            calls.iter().all(|(method, _)| method != "tab.declare-size"),
+            "{calls:?}"
+        );
     }
 
     /// The old tab stays drawn and takes the keys until the last pane of the new one is

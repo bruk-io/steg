@@ -49,10 +49,10 @@ fn setting_changed_changes_what_an_open_window_draws_with(cx: &mut TestAppContex
     assert_eq!(shown.drawn_with(), (px(13.0), px(20.0)));
 }
 
-/// R9, for a window opened when the text is already too large for its pane. The window's own
-/// thread reads the socket, which GPUI's test scheduler has to be told to allow.
-#[gpui::test]
-fn a_window_opened_too_small_for_its_text_keeps_the_panes_size(cx: &mut TestAppContext) {
+/// Opens a window at the largest text size on a tab of one pane, too small for it, and gives
+/// the sizes it declares, up to and including the pane's and whatever was sent with it, with the
+/// size the server has the pane at.
+fn declared_on_opening_too_small(cx: &mut TestAppContext) -> (Vec<(String, Value)>, (u16, u16)) {
     cx.executor().allow_parking();
     let mut shown = Shown::new(cx);
     shown.cx.simulate_resize(size(px(400.0), px(300.0)));
@@ -101,18 +101,48 @@ fn a_window_opened_too_small_for_its_text_keeps_the_panes_size(cx: &mut TestAppC
 
     let mut connection = Connection::new(WireRole::Server, description());
     connection.open_stream(7);
-    let declared = loop {
-        if let Some(Incoming::Request { request, .. }) = connection.poll() {
-            if request.method == "pane.declare-size" {
-                break request.params;
+    let mut declared = Vec::new();
+    // Startup sends all it has to say at once: after the first of it, the rest is read until
+    // the socket has been quiet for a while.
+    loop {
+        while let Some(incoming) = connection.poll() {
+            if let Incoming::Request { request, .. } = incoming
+                && request.method.ends_with(".declare-size")
+            {
+                declared.push((request.method, request.params.into()));
             }
-            continue;
+        }
+        if !declared.is_empty() {
+            server
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("set a read timeout");
         }
         let mut buf = [0_u8; 65536];
-        let n = server.read(&mut buf).expect("read what the window sent");
-        assert_ne!(n, 0, "the connection closed with no size declared");
-        connection.receive(&buf[..n]);
-    };
-    assert_eq!(declared["columns"], json!(kept.0));
-    assert_eq!(declared["rows"], json!(kept.1));
+        match server.read(&mut buf) {
+            Ok(0) => panic!("the connection closed"),
+            Ok(n) => connection.receive(&buf[..n]),
+            Err(_) if !declared.is_empty() => break,
+            Err(error) => panic!("no size declared: {error}"),
+        }
+    }
+    (declared, kept)
+}
+
+/// R9, for a window opened when the text is already too large for its pane. The window's own
+/// thread reads the socket, which GPUI's test scheduler has to be told to allow.
+#[gpui::test]
+fn a_window_opened_too_small_for_its_text_keeps_the_panes_size(cx: &mut TestAppContext) {
+    let (declared, kept) = declared_on_opening_too_small(cx);
+    let (method, params) = &declared[0];
+    assert_eq!(method, "pane.declare-size");
+    assert_eq!(params["columns"], json!(kept.0));
+    assert_eq!(params["rows"], json!(kept.1));
+}
+
+/// R9: the server would give the pane its share of a tab's size once no window shows it.
+#[gpui::test]
+fn a_window_opened_too_small_for_its_text_tells_the_tab_no_size(cx: &mut TestAppContext) {
+    let (declared, _) = declared_on_opening_too_small(cx);
+    let methods: Vec<_> = declared.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(methods, ["pane.declare-size"]);
 }

@@ -113,6 +113,11 @@ pub(crate) fn declare_if_changed(declared: GridSize, computed: GridSize) -> Opti
 pub(crate) const MIN_COLUMNS: u16 = 20;
 pub(crate) const MIN_ROWS: u16 = 4;
 
+/// Whether a pane of this size is under doc-15 R100's floor, and so keeps the size it has.
+pub(crate) fn is_under_floor(size: GridSize) -> bool {
+    size.columns < MIN_COLUMNS || size.rows < MIN_ROWS
+}
+
 /// The per-pane half of the resize coalescer (`a-window-to-work-in` task 04) - the same
 /// decision [`declare_if_changed`] makes, with two cases checked first, both decided here
 /// rather than at the call site so a test can drive them with no `gpui::Window` at all
@@ -140,7 +145,7 @@ pub(crate) fn declare_pane_size_if_due(
     declared: GridSize,
     computed: GridSize,
 ) -> Option<GridSize> {
-    if ended || computed.columns < MIN_COLUMNS || computed.rows < MIN_ROWS {
+    if ended || is_under_floor(computed) {
         return None;
     }
     declare_if_changed(declared, computed)

@@ -52,6 +52,7 @@ impl Runtime {
         for change in &changes {
             apply_size_changed_locked(&mut state, change);
         }
+        super::window_facts::tell_panes(&mut state);
     }
 
     /// A cheap, repeatable way to read the live session count, usable

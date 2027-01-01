@@ -764,6 +764,7 @@ impl Tree {
             client.stop_viewing(pane);
             client.forget_pane(pane);
         }
+        self.forget_keyboard_of_unviewed();
     }
 
     /// Drops `tab` from every client's declared-size records (TASK-1.42:
@@ -1630,6 +1631,7 @@ impl Tree {
             .tab_by_id_mut(target_tab)
             .expect("confirmed present above, and nothing else ran meanwhile");
         target.insert_pane_for_move(direction, removed_pane);
+        self.forget_keyboard_of_unviewed();
 
         Ok(MovedPane {
             pane,
@@ -1783,6 +1785,7 @@ impl Tree {
         // mean - the per-pane mirror of `forget_pane_everywhere`'s own
         // reason, for the narrower case of one client, one pane.
         client_mut.forget_pane(pane);
+        self.forget_keyboard_of_unviewed();
         Ok(self.reapply_latest(session))
     }
 
@@ -1964,6 +1967,73 @@ impl Tree {
         Ok(Some(self.size_changed(tab)))
     }
 
+    /// `client` says whether its window, showing `session`, has the keyboard
+    /// (`trust-full-screen-programs` R11). It is not activity: nobody becomes latest and no
+    /// pane's status is cleared. It is dropped when the client disconnects or stops viewing
+    /// the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ClientNotFound`] if `client` is unknown,
+    /// [`Error::SessionNotFound`] if `session` is, or [`Error::ClientNotViewingSession`] if
+    /// `client` views no pane of it.
+    pub fn declare_keyboard(
+        &mut self,
+        client: ClientId,
+        session: SessionId,
+        has: bool,
+    ) -> Result<(), Error> {
+        if !self.sessions_viewed(client)?.contains(&session) {
+            if self.session(session).is_none() {
+                return Err(Error::SessionNotFound(session));
+            }
+            return Err(Error::ClientNotViewingSession { client, session });
+        }
+        if let Some(client) = self.client_mut(client) {
+            client.declare_keyboard(session, has);
+        }
+        if let Some(session) = self.session_mut(session) {
+            session.note_keyboard_declared();
+        }
+        Ok(())
+    }
+
+    /// Whether `pane` has the keyboard: it is the current pane of the current tab, and a
+    /// window viewing the session has declared that it holds the keyboard. `None` until some
+    /// window has declared for the session, or if there is no such pane.
+    #[must_use]
+    pub fn pane_has_keyboard(&self, pane: PaneId) -> Option<bool> {
+        let id = self.session_id_owning_pane(pane)?;
+        let session = self
+            .session(id)
+            .filter(|session| session.keyboard_declared())?;
+        let is_current = session
+            .tab(session.current_tab())
+            .is_some_and(|tab| tab.current() == pane);
+        Some(
+            is_current
+                && self.clients.iter().any(|client| {
+                    client.has_keyboard_in(id)
+                        && client
+                            .viewing()
+                            .iter()
+                            .any(|&viewed| self.session_id_owning_pane(viewed) == Some(id))
+                }),
+        )
+    }
+
+    /// Drops what each client declared of the keyboard for a session it no longer views.
+    fn forget_keyboard_of_unviewed(&mut self) {
+        for index in 0..self.clients.len() {
+            let viewed: Vec<SessionId> = self.clients[index]
+                .viewing()
+                .iter()
+                .filter_map(|&pane| self.session_id_owning_pane(pane))
+                .collect();
+            self.clients[index].keep_keyboard_for(&viewed);
+        }
+    }
+
     /// Every session `client` views (doc-15 R86, doc-14: derived from its
     /// attachments, never sent by the client itself - see [`Client::viewing`]'s
     /// own doc comment). Deduplicated; order is not meaningful.
@@ -2038,13 +2108,107 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
+    /// A tree with one session of two panes, the second current, and a client viewing both.
+    fn viewed_split() -> (Tree, ClientId, SessionId, PaneId, PaneId) {
+        let mut tree = Tree::new();
+        let session = tree.new_session(None).unwrap();
+        let first = tree.session(session).unwrap().tabs()[0].current();
+        let second = tree
+            .split_pane(first, Direction::Right, PaneKind::Terminal)
+            .unwrap();
+        tree.focus_pane(second).unwrap();
+        let client = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(client, first).unwrap();
+        tree.view_pane(client, second).unwrap();
+        (tree, client, session, first, second)
+    }
+
+    #[test]
+    fn no_pane_is_known_to_have_the_keyboard_until_a_window_says() {
+        let (tree, _, _, first, second) = viewed_split();
+
+        assert_eq!(tree.pane_has_keyboard(first), None);
+        assert_eq!(tree.pane_has_keyboard(second), None);
+    }
+
+    #[test]
+    fn the_current_pane_of_a_window_with_the_keyboard_has_it() {
+        let (mut tree, client, session, first, second) = viewed_split();
+
+        tree.declare_keyboard(client, session, true).unwrap();
+        assert_eq!(tree.pane_has_keyboard(first), Some(false));
+        assert_eq!(tree.pane_has_keyboard(second), Some(true));
+
+        tree.focus_pane(first).unwrap();
+        assert_eq!(tree.pane_has_keyboard(first), Some(true));
+        assert_eq!(tree.pane_has_keyboard(second), Some(false));
+
+        tree.declare_keyboard(client, session, false).unwrap();
+        assert_eq!(tree.pane_has_keyboard(first), Some(false));
+    }
+
+    #[test]
+    fn a_pane_of_a_tab_that_is_not_current_does_not_have_the_keyboard() {
+        let (mut tree, client, session, _, second) = viewed_split();
+        tree.declare_keyboard(client, session, true).unwrap();
+
+        tree.new_tab(session, None).unwrap();
+
+        assert_eq!(tree.pane_has_keyboard(second), Some(false));
+    }
+
+    #[test]
+    fn a_declaration_goes_when_its_client_leaves_and_the_session_remembers_one_was_made() {
+        let (mut tree, client, session, first, second) = viewed_split();
+        tree.declare_keyboard(client, session, true).unwrap();
+
+        tree.stop_viewing(client, first).unwrap();
+        assert_eq!(
+            tree.pane_has_keyboard(second),
+            Some(true),
+            "it views one yet"
+        );
+
+        tree.stop_viewing(client, second).unwrap();
+        assert_eq!(tree.pane_has_keyboard(second), Some(false));
+        tree.view_pane(client, second).unwrap();
+        assert_eq!(
+            tree.pane_has_keyboard(second),
+            Some(false),
+            "declared anew or not at all"
+        );
+
+        tree.declare_keyboard(client, session, true).unwrap();
+        tree.disconnect_client(client).unwrap();
+        assert_eq!(tree.pane_has_keyboard(second), Some(false));
+    }
+
+    #[test]
+    fn a_client_that_views_no_pane_of_the_session_cannot_declare_and_declaring_is_not_activity() {
+        let (mut tree, client, session, _, second) = viewed_split();
+        let stranger = tree.connect_client(ClientKind::Cli, None);
+
+        assert!(matches!(
+            tree.declare_keyboard(stranger, session, true),
+            Err(Error::ClientNotViewingSession { .. })
+        ));
+        assert_eq!(tree.pane_has_keyboard(second), None);
+
+        tree.declare_keyboard(client, session, true).unwrap();
+        assert_eq!(tree.latest_client(session).unwrap(), None);
+    }
+
     use super::{
         Arc, CommandEnded, CommandOutputStarted, FocusMove, Focused, RandomIndex, Session, Tree,
     };
+    use crate::error::Error;
     use crate::moment::Moment;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use steg_sdk::{ClientId, Colour, Direction, Layout, PaneId, PaneKind, Size, Status, TabId};
+    use steg_sdk::{
+        ClientId, ClientKind, Colour, Direction, Layout, PaneId, PaneKind, SessionId, Size, Status,
+        TabId,
+    };
 
     /// A `Moment` this many seconds after an arbitrary origin - plain
     /// data, no clock, used throughout this module's tests.

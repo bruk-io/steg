@@ -718,6 +718,11 @@ fn extra_params_for(
         }
         "client.show" => vec![("target", json!("x"))],
 
+        "session.declare-keyboard" => {
+            let other_session = tree.new_session(None).unwrap();
+            vec![("target", json!(other_session.to_string()))]
+        }
+
         "setting.show" | "setting.unset" => vec![("target", json!("appearance"))],
         "setting.set" => vec![("target", json!("appearance")), ("value", json!("light"))],
 

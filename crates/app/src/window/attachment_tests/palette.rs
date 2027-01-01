@@ -34,6 +34,7 @@ mod fill_tab;
 mod fills;
 mod find;
 mod font;
+mod keyboard;
 mod move_border;
 mod option_key;
 mod scroll_keys;
@@ -586,7 +587,12 @@ impl<'a> Shown<'a> {
         Self::of(window(), cx)
     }
 
-    pub(super) fn of((phase, server): (Phase, FakeServer), cx: &'a mut TestAppContext) -> Self {
+    pub(super) fn of((mut phase, server): (Phase, FakeServer), cx: &'a mut TestAppContext) -> Self {
+        // A test window starts without the keyboard. Taken as already said, so that only what a
+        // test does is among the calls it reads.
+        if let Phase::Attached(attachment) = &mut phase {
+            attachment.declared_keyboard = Some((attachment.session_id, false));
+        }
         let test_clock = Rc::new(TestClock(Cell::new(Instant::now())));
         let clock = Rc::clone(&test_clock);
         let asked = Rc::new(RefCell::new(Vec::new()));
@@ -607,6 +613,7 @@ impl<'a> Shown<'a> {
                 startup_shutdown: Arc::new(Mutex::new(Slot::Pending)),
                 _startup_task: Task::ready(()),
                 _appearance_subscription: Subscription::new(|| {}),
+                _activation_subscription: Subscription::new(|| {}),
                 ime: ImeState::default(),
                 renaming: crate::rename::Renaming::default(),
                 left_rename: crate::rename::Left::default(),

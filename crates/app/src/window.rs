@@ -200,6 +200,10 @@ struct Attachment {
     /// leaf this window has not yet declared its own size for, so it still needs
     /// declaring on its own schedule, deduplicated the same way, not on every pane's.
     declared_tab_size: Cell<GridSize>,
+    /// What the server was last told of the keyboard, and for which session
+    /// ([`Phase::declare_keyboard`]). Forgotten at each pane attached: the server drops what a
+    /// window said once it is attached to no pane of the session.
+    declared_keyboard: Option<(steg_sdk::SessionId, bool)>,
     /// The tab's own typed identifier (`a-window-to-work-in` task 11, `startup::Attached`'s
     /// own new field) - what `qualifies_for_reconciliation` compares a `pane.focused`/
     /// `tab.focused` event's own `tab` field against, never `tab_target` (a formatted
@@ -3390,6 +3394,7 @@ pub struct AppWindow {
     startup_shutdown: ShutdownSlot,
     _startup_task: Task<()>,
     _appearance_subscription: Subscription,
+    _activation_subscription: Subscription,
     /// The IME's own composition state (TASK-1.121 plan §2) - meaningless before
     /// `Phase::Attached`, harmless either way (nothing reads it until then).
     ime: ImeState,
@@ -3511,6 +3516,8 @@ impl AppWindow {
             }
         });
 
+        let activation_subscription = Self::watch_activation(window, cx);
+
         let (startup_thread, startup_receiver, startup_shutdown) =
             startup::spawn(program, last_session.clone());
         let startup_task = window.spawn(cx, async move |cx: &mut AsyncWindowContext| {
@@ -3532,6 +3539,7 @@ impl AppWindow {
             startup_shutdown,
             _startup_task: startup_task,
             _appearance_subscription: appearance_subscription,
+            _activation_subscription: activation_subscription,
             ime: ImeState::default(),
             renaming: Renaming::default(),
             left_rename: crate::rename::Left::default(),
@@ -4138,6 +4146,7 @@ impl AppWindow {
             metrics,
             measured_with: self.terminal_font.clone(),
             watching: attached.watching,
+            declared_keyboard: None,
             declared_tab_size: Cell::new(declared_tab_size),
             tab_id: attached.tab_id,
             session_id: attached.session_id,
@@ -5143,6 +5152,23 @@ impl Phase {
         true
     }
 
+    /// Tells the server whether this window has the keyboard, for the session it shows, when
+    /// that differs from what it was last told. The palette and the find field are the
+    /// window's own, so they change nothing here.
+    fn declare_keyboard(&mut self, has: bool) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let now = (attachment.session_id, has);
+        if attachment.ended_name.is_some() || attachment.declared_keyboard == Some(now) {
+            return;
+        }
+        attachment.declared_keyboard = Some(now);
+        attachment
+            .writer
+            .declare_keyboard(attachment.session_id.to_string(), has);
+    }
+
     /// A run-time `pane.attach`'s own reply (`a-window-to-work-in` task 11) - ignored
     /// outright if `tag` is not one `handle_tabs_reply` is actually waiting on (not this
     /// attachment's own cycle, or a stale reply). `Ok` builds this pane's own
@@ -5208,6 +5234,7 @@ impl Phase {
             // Nothing more is needed for a cycle that cannot commit.
             waiting.clear();
         } else {
+            attachment.declared_keyboard = None;
             of_this_cycle.push(pane_id);
         }
         if let Ok(attached) = result {
@@ -6983,6 +7010,16 @@ impl EntityInputHandler for AppWindow {
     }
 }
 
+impl AppWindow {
+    /// Declares the keyboard as the window's activation changes. A window another app covers
+    /// draws no frame, so `render` alone would say nothing.
+    fn watch_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.observe_window_activation(window, |this: &mut Self, window, _| {
+            this.phase.declare_keyboard(window.is_window_active());
+        })
+    }
+}
+
 impl Focusable for AppWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -6993,14 +7030,9 @@ impl Render for AppWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Task 10's own fix (the first Important finding): the window losing active
         // status while a *reported* button is still held must not leave the program
-        // believing it is still down. Checked here, not through a dedicated observer,
-        // because none exists at the pinned gpui commit (confirmed directly against the
-        // source, re-confirmed again in review round 3: `Window::
-        // activation_observers` is `pub(crate)`, with no public registration method at
-        // all) - `render` is instead guaranteed to run again after any activation change
-        // (the platform's own `on_active_status_change` callback always calls `Window::
-        // refresh`, which marks the window dirty), so this is the one place that change
-        // is ever actually observable. Sent at most once per pane: `force_release` clears
+        // believing it is still down. Checked here because `render` runs again after any
+        // activation change (the platform's own `on_active_status_change` callback always calls
+        // `Window::refresh`, which marks the window dirty). Sent at most once per pane: `force_release` clears
         // the held state the moment it answers `Some` (`mouse::tests::force_release_sends_
         // the_release_at_most_once` proves the pure half of this directly), so a second
         // render while the window stays inactive finds nothing held and this is a no-op -
@@ -7019,6 +7051,8 @@ impl Render for AppWindow {
                 attachment.writer.send_input(stream, bytes);
             }
         }
+        // Here for a session newly shown, and by the activation observer for the rest.
+        self.phase.declare_keyboard(window.is_window_active());
         // Read at every frame. `redraw_at` draws one when it is switched.
         cx.set_reduce_motion((self.accessibility.reduce_motion)());
         if std::mem::take(&mut self.composition_dropped) {
@@ -11176,6 +11210,7 @@ mod attachment_tests {
             metrics: test_pane(0, "").metrics,
             measured_with: TerminalFont::default(),
             watching: true,
+            declared_keyboard: None,
             declared_tab_size: Cell::new(GridSize {
                 columns: size::MIN_COLUMNS,
                 rows: size::MIN_ROWS,
@@ -12185,6 +12220,28 @@ mod attachment_tests {
             calls.iter().all(|(method, _)| method != "tab.declare-size"),
             "{calls:?}"
         );
+    }
+
+    /// The server drops what a window said once it views no pane of the session, as when the
+    /// one pane of its tab closes, so it is said again after each attach.
+    #[test]
+    fn the_keyboard_is_declared_again_once_a_pane_is_attached() {
+        let (mut phase, mut server) = switching_to(&second_tab());
+        phase.declare_keyboard(true);
+        server.attach_next(&mut phase, 3);
+
+        phase.declare_keyboard(true);
+
+        let mut said = 0;
+        phase.send_typed(b"mark".to_vec());
+        loop {
+            match server.next() {
+                Sent::Call(method, _) if method == "session.declare-keyboard" => said += 1,
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => break,
+            }
+        }
+        assert_eq!(said, 2);
     }
 
     /// The old tab stays drawn and takes the keys until the last pane of the new one is

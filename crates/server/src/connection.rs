@@ -778,6 +778,16 @@ fn handle_request(
             let bytes = Connection::reply(id, response);
             outbound.enqueue_control(bytes).is_ok()
         }
+        "session.declare-keyboard" => {
+            // It needs this connection's `ClientId`, as `tab.declare-size` does.
+            let response =
+                match runtime.declare_keyboard(description, context, &resolved, client_id) {
+                    Ok(()) => Response::Ok(serde_json::Value::Null),
+                    Err(error) => Response::Error(error),
+                };
+            let bytes = Connection::reply(id, response);
+            outbound.enqueue_control(bytes).is_ok()
+        }
         "tab.declare-size" => {
             // Params are read and range-checked here, before `Runtime::
             // declare_size` is even called: `columns`/`rows` are the one

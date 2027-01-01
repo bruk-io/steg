@@ -113,6 +113,7 @@ A label, a colour and a zoomed state are properties, so they are `set` and `unse
 | `pane split` | Split the target pane and run a program in the new one | The new pane's identifier |
 | `pane resize` | Move the border of the target pane | Nothing |
 | `pane swap` | Exchange the target with the pane given by `--with` | Nothing |
+| `session declare-keyboard` | Declare whether the caller's window, showing the target session, has the keyboard | Nothing |
 | `tab declare-size` | Declare the caller's own size for the target tab, in columns and rows | Nothing |
 | `pane declare-size` | Declare the caller's own size for the target pane, in columns and rows | Nothing |
 | `pane send` | Send text or keys to the program in the target | Nothing |
@@ -313,6 +314,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `tab move` | tab | `--position`, `--to` another session. `--to` is not yet built: it is refused with status 1 |
 | `tab set`, `tab unset` | tab | `--label` |
 | `tab focus` | tab | Makes it the current tab of its session |
+| `session declare-keyboard` | session | Needs an attached client (below the table). `--keyboard` says the calling client's window has the keyboard; without it, that it does not. The current pane of the session's current tab then has it, and a program there with focus reporting on is told (`intent/trust-full-screen-programs` R11) |
 | `tab declare-size` | tab | Needs an attached client (below the table). `--columns`, `--rows`, both required and above zero. The size is the calling client's for that tab; the terminal's size follows the rule of doc-15 R91, and each attached client is told the size in force (decided by Bruk on 2026-11-16 with TASK-1.114's plan) |
 | `pane declare-size` | pane | Needs an attached client (below the table). `--columns`, `--rows`, both required and above zero. The size is the calling client's for that pane, independent of its siblings and of any size declared for its tab; a pane's effective size is its own declared size once declared, and its tab's own ratio share otherwise (decided by the orchestrator on 2026-12-22, task `a-window-to-work-in/28-pane-declare-size`: the client that draws several panes itself is the authority on each one's own real size, which the server's ratio arithmetic cannot know) |
 | `pane list` | tab | The panes of that tab |
@@ -348,7 +350,7 @@ Generated from the API, so this table describes the API as much as the CLI. Each
 | `version` | none | Not an API method; no server |
 | `completion` | shell | Not an API method; no server |
 
-**Commands that need an attached client.** `tab declare-size`, `pane declare-size` and `pane detach` act on what the calling connection is attached to. A command makes a new connection each time, with nothing attached, so from the command line they fail with status 1 and a message that says so. They are here because every API method is (R32); the app and other programs call them on a connection that has attached.
+**Commands that need an attached client.** `session declare-keyboard`, `tab declare-size`, `pane declare-size` and `pane detach` act on what the calling connection is attached to. A command makes a new connection each time, with nothing attached, so from the command line they fail with status 1 and a message that says so. They are here because every API method is (R32); the app and other programs call them on a connection that has attached.
 
 Later releases add `config check`, `config reload`, `plugin list`, `action list`, `action run`, `status list`, promoting a pane's status to its tab (TASK-1.30), and the `host` noun.
 

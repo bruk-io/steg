@@ -31,6 +31,8 @@ pub struct Client {
     /// mirror of `declared` above, but keyed by `PaneId` instead of `TabId`.
     declared_panes: Vec<(PaneId, Size)>,
     activity: Vec<(SessionId, u64)>,
+    /// Whether this client's window has the keyboard, as it last declared for each session.
+    keyboard: Vec<(SessionId, bool)>,
 }
 
 impl Client {
@@ -45,6 +47,7 @@ impl Client {
             lost: Vec::new(),
             declared_panes: Vec::new(),
             activity: Vec::new(),
+            keyboard: Vec::new(),
         }
     }
 
@@ -200,6 +203,24 @@ impl Client {
     pub(crate) fn forget_pane(&mut self, pane: PaneId) {
         self.declared_panes
             .retain(|(declared_pane, _)| *declared_pane != pane);
+    }
+
+    /// Whether this client last declared that it has the keyboard in `session`.
+    #[must_use]
+    pub(crate) fn has_keyboard_in(&self, session: SessionId) -> bool {
+        self.keyboard.contains(&(session, true))
+    }
+
+    /// Records what this client declares of the keyboard for `session`.
+    pub(crate) fn declare_keyboard(&mut self, session: SessionId, has: bool) {
+        self.keyboard.retain(|(declared, _)| *declared != session);
+        self.keyboard.push((session, has));
+    }
+
+    /// Drops what was declared of the keyboard for every session but those in `viewed`.
+    pub(crate) fn keep_keyboard_for(&mut self, viewed: &[SessionId]) {
+        self.keyboard
+            .retain(|(session, _)| viewed.contains(session));
     }
 
     /// Drops this client's activity record for `session`, if it has one

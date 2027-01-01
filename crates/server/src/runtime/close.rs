@@ -146,6 +146,8 @@ impl Runtime {
             .filter_map(|pane| state.panes.remove(&pane).map(|handle| (pane, handle)))
             .collect();
         reapply_every_sized_tab(&mut state);
+        // Before the programs are ended, which can take a while.
+        super::window_facts::tell_panes(&mut state);
         drop(state);
 
         // Lock-free: no other pane's request is ever stalled by this

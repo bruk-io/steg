@@ -315,6 +315,11 @@ enum WriterCommand {
     /// (a-window-to-work-in/26) - `Writer::new` no longer carries one fixed stream for the
     /// life of the struct, since several panes now share the one writer thread.
     Input { stream: u32, bytes: Vec<u8> },
+    /// `session.declare-keyboard`: whether the window has the keyboard, for the session shown.
+    DeclareKeyboard {
+        session_target: String,
+        keyboard: bool,
+    },
     /// `stream` is carried even though `DeclareSize`'s own wire target is the *tab*'s, not
     /// the pane's - needed only as the key `write_loop`'s own per-stream `disarm` check
     /// reads (`Writer::disarm`'s own doc), not for the RPC call itself. `tab_target` is this
@@ -519,6 +524,16 @@ impl Writer {
             tab_target,
             columns,
             rows,
+        });
+    }
+
+    /// Says for `session_target` whether this window has the keyboard
+    /// (`session.declare-keyboard`), in order with everything else the UI sends. A server that
+    /// does not know the method refuses it, which is left unread as a size's reply is.
+    pub(crate) fn declare_keyboard(&mut self, session_target: String, keyboard: bool) {
+        self.try_send(WriterCommand::DeclareKeyboard {
+            session_target,
+            keyboard,
         });
     }
 
@@ -792,6 +807,7 @@ fn write_loop(
             | WriterCommand::DeclarePaneSize { stream, .. } => Some(*stream),
             // A pane whose program has ended can still be scrolled back through its history.
             WriterCommand::Page { .. }
+            | WriterCommand::DeclareKeyboard { .. }
             | WriterCommand::Call { .. }
             | WriterCommand::Attach { .. }
             | WriterCommand::Detach { .. }
@@ -812,6 +828,18 @@ fn write_loop(
         }
         let frame = match command {
             WriterCommand::Input { stream, bytes } => connection.send_data(stream, &bytes).ok(),
+            WriterCommand::DeclareKeyboard {
+                session_target,
+                keyboard,
+            } => {
+                let mut params = Map::new();
+                params.insert("target".to_owned(), Value::String(session_target));
+                params.insert("keyboard".to_owned(), Value::Bool(keyboard));
+                connection
+                    .call("session.declare-keyboard", params)
+                    .ok()
+                    .map(|(_id, frame)| frame)
+            }
             WriterCommand::DeclareSize {
                 tab_target,
                 columns,

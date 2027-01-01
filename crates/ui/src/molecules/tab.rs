@@ -58,7 +58,17 @@ pub fn field_width(width: Pixels) -> Pixels {
     width - (PADDING_START - name_field::PADDING) - PADDING_END
 }
 
-/// Draws the tab. `on_title_press` hears of the left button going down on the title, which is all
+/// Which bar a tab is drawn in.
+#[derive(Clone, Copy)]
+enum Form {
+    /// In the top bar's track, this wide.
+    Top(Pixels),
+    /// A row of the side bar (`project/Organisms.dc.html`, "Bar, on the side"): as wide as the
+    /// bar's rows, its title set in under the open session.
+    Side,
+}
+
+/// Draws the tab in the top bar. `on_title_press` hears of the left button going down on the title, which is all
 /// of the tab's height from where the title starts to where the slot does. `over_slot` is laid over the slot at its right end, where the close button is
 /// drawn, for a caller that needs to know where that is. A `field`, [`field_width`] wide, takes
 /// the place of the title and the slot while the tab is renamed.
@@ -86,7 +96,89 @@ pub fn render(
     over_slot: Option<AnyElement>,
     field: Option<AnyElement>,
 ) -> impl IntoElement {
-    let title = title.into();
+    draw(
+        id.into(),
+        title.into(),
+        selected,
+        hovered,
+        pressed,
+        focus_ring,
+        status,
+        Form::Top(width),
+        focus_handle,
+        theme,
+        on_click,
+        on_close,
+        on_title_press,
+        over_slot,
+        field,
+    )
+}
+
+/// Draws the tab in the side bar: as [`render`] does, with the same single slot at its right end,
+/// but as wide as it is given room for, as high as a row of the side bar, and with
+/// `nav.side`'s indent before the title.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the props of the top bar's tab, but for its width"
+)]
+pub fn render_side(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    selected: bool,
+    hovered: bool,
+    pressed: bool,
+    focus_ring: bool,
+    status: Option<(Status, Motion)>,
+    focus_handle: FocusHandle,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_title_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    over_slot: Option<AnyElement>,
+    field: Option<AnyElement>,
+) -> impl IntoElement {
+    draw(
+        id.into(),
+        title.into(),
+        selected,
+        hovered,
+        pressed,
+        focus_ring,
+        status,
+        Form::Side,
+        focus_handle,
+        theme,
+        on_click,
+        on_close,
+        on_title_press,
+        over_slot,
+        field,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "the two forms' shared props")]
+fn draw(
+    id: ElementId,
+    title: SharedString,
+    selected: bool,
+    hovered: bool,
+    pressed: bool,
+    focus_ring: bool,
+    status: Option<(Status, Motion)>,
+    form: Form,
+    focus_handle: FocusHandle,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_title_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    over_slot: Option<AnyElement>,
+    field: Option<AnyElement>,
+) -> impl IntoElement {
+    let padding_start = match form {
+        Form::Top(_) => PADDING_START,
+        Form::Side => foundations::NAV_SIDE.tab_indent,
+    };
     let (background, text_colour, weight) = if selected {
         (
             theme.fill_raised(),
@@ -143,21 +235,22 @@ pub fn render(
     };
     // Whether or not the close button is drawn in it, so its place is always the same.
     let slot = div().flex_none().relative().child(slot).children(over_slot);
-    let id = id.into();
     let tab = div()
         .id(id.clone())
         .track_focus(&focus_handle)
         .cursor_pointer()
         .on_click(on_click)
-        .h(foundations::NAV_TOP.tab_height)
-        .w(width)
+        .map(|tab| match form {
+            Form::Top(width) => tab.h(foundations::NAV_TOP.tab_height).w(width),
+            Form::Side => tab.h(foundations::NAV_SIDE.row_height).w_full(),
+        })
         .flex()
         .items_center()
         .gap(foundations::ROW_GAP.tab)
         .pl(if field.is_some() {
-            PADDING_START - name_field::PADDING
+            padding_start - name_field::PADDING
         } else {
-            PADDING_START
+            padding_start
         })
         .pr(PADDING_END)
         .rounded(foundations::RADIUS_INNER)

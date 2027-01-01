@@ -1,5 +1,6 @@
 //! Bar (doc-17's own organism test: "arranges several independent units into a region of
-//! the window, owns their layout and what happens between them") - the track of tabs
+//! the window, owns their layout and what happens between them") - along the top, or down the
+//! side ([`side`]). Along the top it is the track of tabs
 //! `project/Molecules.dc.html`'s own "Tab" story draws in its own "Try it" demo: "a rounded
 //! container holding items of one height" (`foundations::TRACK_LAYOUT`'s own doc, citing
 //! `Layout.dc.html`), each tab the same width, same gap.
@@ -88,6 +89,77 @@ pub fn open_name(
                 .overflow_hidden()
                 .text_ellipsis()
                 .child(name),
+        )
+}
+
+/// A button at the top of the side bar (`project/Organisms.dc.html`, "Bar, on the side":
+/// `width: 24px; height: 24px`).
+pub const SIDE_BUTTON: Pixels = px(24.0);
+
+/// The + that makes a session, in the side bar's header (`project/App.dc.html`, `nav`,
+/// `aria-label="New session"`: `width: 22px; height: 22px`).
+pub const SIDE_NEW_SESSION: Pixels = px(22.0);
+
+/// Lays out the bar down the side (`project/App.dc.html`, `nav`, "Sessions and tabs", and the
+/// buttons as `project/Organisms.dc.html`, "Bar, on the side", draws them), from the top: the
+/// room for the traffic lights; `buttons` at the right; the word "Sessions" with `new_session`;
+/// and `rows`, each a session row or a side tab. It is `nav.side` wide, as high as it is given,
+/// and has no fill of its own.
+pub fn side(
+    buttons: Vec<AnyElement>,
+    new_session: AnyElement,
+    rows: Vec<AnyElement>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let label = foundations::UI_LABEL;
+    div()
+        .flex_none()
+        .w(foundations::NAV_SIDE.width)
+        .h_full()
+        .flex()
+        .flex_col()
+        // `padding: 0 10px 10px 10px`.
+        .px(foundations::SPACE[4])
+        .pb(foundations::SPACE[4])
+        // The lights' strip, as high as the top bar: `height: 40px`.
+        .child(div().flex_none().h(foundations::NAV_TOP.height))
+        .child(
+            // The card: `justify-content: flex-end; gap: 4px; padding: 0 0 10px 8px`.
+            div()
+                .flex_none()
+                .flex()
+                .justify_end()
+                .gap(foundations::SPACE[1])
+                .pl(foundations::SPACE[3])
+                .pb(foundations::SPACE[4])
+                .children(buttons),
+        )
+        .child(
+            // `padding: 0 4px 6px 8px; min-height: 22px`.
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .pl(foundations::SPACE[3])
+                .pr(foundations::SPACE[1])
+                .pb(foundations::SPACE[2])
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .text_size(label.size)
+                        .font_weight(gpui::FontWeight(label.weight))
+                        .text_color(theme.text_muted())
+                        .child("Sessions".to_uppercase()),
+                )
+                .child(new_session),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                // `gap: 2px`.
+                .gap(foundations::SPACE[0])
+                .children(rows),
         )
 }
 

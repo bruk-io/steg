@@ -47,7 +47,10 @@ fn icon_size(kind: IconKind) -> Pixels {
         | IconKind::Command
         | IconKind::Search
         | IconKind::Pane
-        | IconKind::ChevronDown => foundations::ICON.usual,
+        | IconKind::ChevronDown
+        | IconKind::ChevronRight
+        | IconKind::BarOnSide
+        | IconKind::BarOnTop => foundations::ICON.usual,
     }
 }
 

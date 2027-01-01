@@ -142,7 +142,10 @@ fn action_of(kind: IconKind, pane: PaneId) -> Option<(&'static str, PaneAction, 
         | IconKind::Command
         | IconKind::Search
         | IconKind::Pane
-        | IconKind::ChevronDown => None,
+        | IconKind::ChevronDown
+        | IconKind::ChevronRight
+        | IconKind::BarOnSide
+        | IconKind::BarOnTop => None,
     }
 }
 

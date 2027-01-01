@@ -25,6 +25,7 @@ Values not named by the spec's design section are read from the artifact (versio
 - crates/app/src/side_bar.rs (new)
 - crates/app/src/lib.rs
 - crates/app/src/application.rs
+- crates/app/src/caption.rs
 - crates/app/src/startup.rs
 - crates/app/src/window.rs
 - crates/app/src/tabs.rs
@@ -40,6 +41,7 @@ Values not named by the spec's design section are read from the artifact (versio
 - crates/app/src/window/attachment_tests/palette/tooltip.rs
 - crates/app/src/window/attachment_tests/palette/side_bar.rs (new)
 - crates/ui/src/atoms/icon.rs
+- crates/ui/src/atoms/icon_button.rs
 - crates/ui/src/molecules/mod.rs
 - crates/ui/src/molecules/session_row.rs (new)
 - crates/ui/src/molecules/tab.rs
@@ -70,7 +72,7 @@ Add `bar-position` to `settings()` in `crates/sdk/src/setting.rs`: `ValueKind::C
 
 Groundwork for steps 3 and 4: nothing the app draws changes.
 
-New `crates/ui/src/molecules/session_row.rs`; a side form of `tab::render` (full width, 28px before the title, the same slot, so R8 reuses `tabs::ring` and the rule for which pane's status shows); the arrangement in `organisms/bar.rs`: 40px strip for the lights, the buttons, the "Sessions" header with its 22px +, the rows, 2px apart. `icon.rs` gains a chevron pointing right (`M6 3.5L10.5 8 6 12.5`) and the two bar icons, on a 16 viewBox, each a `rect x=1.5 y=2.5 width=13 height=11 rx=3` at 0.35 opacity plus: "Bar on the side" `M4.5 2.5h1.75v11H4.5a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3z`; "Bar on top" `M4.5 2.5h7a3 3 0 0 1 3 3v1h-13v-1a3 3 0 0 1 3-3z`. The gallery shows each.
+New `crates/ui/src/molecules/session_row.rs`; a side form of `tab::render` (full width, 28px before the title, the same slot, so R8 reuses `tabs::ring` and the rule for which pane's status shows); the arrangement in `organisms/bar.rs`: 40px strip for the lights, the buttons, the "Sessions" header with its 22px +, the rows, 2px apart. `icon.rs` gains a chevron pointing right (`M6 3.5L10.5 8 6 12.5`) and the two bar icons, on a 16 viewBox, each a `rect x=1.5 y=2.5 width=13 height=11 rx=3` at 0.35 opacity plus: "Bar on the side" `M4.5 2.5h1.75v11H4.5a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3z`; "Bar on top" `M4.5 2.5h7a3 3 0 0 1 3 3v1h-13v-1a3 3 0 0 1 3-3z`. The gallery shows each. `icon_button.rs` and `crates/app/src/caption.rs` match every `IconKind`, so each takes the three new ones in the arm that already says nothing of them.
 
 A person can try: look at each in the gallery.
 

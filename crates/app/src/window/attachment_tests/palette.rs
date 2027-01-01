@@ -592,6 +592,11 @@ impl<'a> Shown<'a> {
         // test does is among the calls it reads.
         if let Phase::Attached(attachment) = &mut phase {
             attachment.declared_keyboard = Some((attachment.session_id, false));
+            // Its colours too: the window starts dark.
+            attachment.declared_theme_colours = Some((
+                attachment.session_id,
+                crate::window::theme_colours_of(steg_ui::foundations::Appearance::Dark),
+            ));
         }
         let test_clock = Rc::new(TestClock(Cell::new(Instant::now())));
         let clock = Rc::clone(&test_clock);

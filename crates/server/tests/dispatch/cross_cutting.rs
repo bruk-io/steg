@@ -318,6 +318,7 @@ fn every_nothing_or_identifier_returning_method_matches_its_declared_shape() {
         "tab.declare-size",
         // Intercepted in `connection.rs` for the same reason.
         "session.declare-keyboard",
+        "session.declare-theme-colours",
         // `a-window-to-work-in` task 28: the exact same reason, one pane
         // at a time - intercepted in `connection.rs` too.
         "pane.declare-size",

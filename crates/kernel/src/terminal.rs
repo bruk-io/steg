@@ -68,7 +68,8 @@ use ghostty_vt::terminal::{Mode as EngineMode, Options, Point, PointCoordinate, 
 use ghostty_vt::{Event, Terminal as Engine};
 use steg_sdk::{
     BlinkRequest, CellStyle, Cursor, CursorShape, FindPosition, Found, MouseFormat, MouseMode,
-    MouseTracking, Page, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Size, Underline, Wide,
+    MouseTracking, Page, Rgb, Row, RowId, Run, Screen, ScreenUpdate, Size, ThemeColours, Underline,
+    Wide,
 };
 
 use crate::byte_scan::find_byte;
@@ -251,6 +252,9 @@ pub struct Terminal {
     has_keyboard: Option<bool>,
     /// Whether focus reporting (mode 1004) was on when last looked at.
     focus_reporting: bool,
+    /// What a colour question is answered with, if any window has said
+    /// ([`Terminal::set_theme_colours`]).
+    theme_colours: Option<ThemeColours>,
 }
 
 /// The frames a program holds back with synchronised output (mode 2026), as the engine's
@@ -314,9 +318,9 @@ impl HeldFrame {
 /// whether it has synchronised output (mode 2026) and focus reporting (mode 1004).
 ///
 /// The engine also answers for what steg does not do or has not decided, and those stay unsaid:
-/// the kitty keyboard protocol, whose keys the app does not send; colours, which are the
-/// window's (C-program-colours, `intent/a-window-to-work-in/spec.md`); pictures and the
-/// clipboard; and sizes in pixels, which the kernel does not know (doc-16 R102).
+/// the kitty keyboard protocol, whose keys the app does not send; pictures and the clipboard;
+/// and sizes in pixels, which the kernel does not know (doc-16 R102). Colours are the window's,
+/// and are answered by [`push_colour_replies`] instead.
 fn is_reply_to_pass_on(reply: &[u8]) -> bool {
     if reply.starts_with(b"\x1bP!|") {
         return true;
@@ -337,6 +341,35 @@ fn is_reply_to_pass_on(reply: &[u8]) -> bool {
                 && sequence.ends_with(b"$y")
         }
         _ => false,
+    }
+}
+
+/// Answers the text and ground colour questions among `reply`, the engine's answers to one
+/// sequence, from `colours` alone (`trust-full-screen-programs` R14, R16): the engine answers
+/// with whatever the program has set, which the window does not draw. Each answer ends as the
+/// engine's did, in ST or BEL. Every other part is dropped.
+fn push_colour_replies(replies: &mut Vec<u8>, reply: &[u8], colours: ThemeColours) {
+    let mut rest = reply;
+    while let Some(end) = rest.iter().position(|&byte| byte == 0x07 || byte == b'\\') {
+        let (part, after) = rest.split_at(end + 1);
+        rest = after;
+        let colour = if part.starts_with(b"\x1b]10;") {
+            (10, colours.text)
+        } else if part.starts_with(b"\x1b]11;") {
+            (11, colours.background)
+        } else {
+            continue;
+        };
+        let (number, Rgb { r, g, b }) = colour;
+        let terminator = if part.ends_with(b"\x07") {
+            "\x07"
+        } else {
+            "\x1b\\"
+        };
+        // Each component twice over is its 16 bits, which is the engine's form.
+        let answer =
+            format!("\x1b]{number};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}");
+        replies.extend_from_slice(answer.as_bytes());
     }
 }
 
@@ -486,6 +519,7 @@ impl Terminal {
             replies: Vec::new(),
             has_keyboard: None,
             focus_reporting: false,
+            theme_colours: None,
         })
     }
 
@@ -760,6 +794,28 @@ impl Terminal {
             if self.focus_reporting {
                 self.report_focus();
             }
+        }
+    }
+
+    /// Says what a program asking for the text or ground colour (OSC 10 and 11) is told
+    /// (`trust-full-screen-programs` R14). The engine answers only for colours it has, so they
+    /// are also its defaults, which no row sent to a client carries.
+    pub fn set_theme_colours(&mut self, colours: ThemeColours) {
+        let engine = |rgb: Rgb| {
+            Some(EngineRgb {
+                r: rgb.r,
+                g: rgb.g,
+                b: rgb.b,
+            })
+        };
+        // On an error nothing is answered, which R15 allows.
+        if self
+            .engine
+            .set_default_fg_color(engine(colours.text))
+            .and_then(|engine_| engine_.set_default_bg_color(engine(colours.background)))
+            .is_ok()
+        {
+            self.theme_colours = Some(colours);
         }
     }
 
@@ -1077,7 +1133,11 @@ impl Terminal {
                     }
                 }
                 Event::PtyWrite(reply) => {
-                    if is_reply_to_pass_on(&reply) {
+                    if reply.starts_with(b"\x1b]") {
+                        if let Some(colours) = self.theme_colours {
+                            push_colour_replies(&mut self.replies, &reply, colours);
+                        }
+                    } else if is_reply_to_pass_on(&reply) {
                         self.replies.extend_from_slice(&reply);
                     }
                 }
@@ -9013,6 +9073,106 @@ mod tests {
         assert_eq!(term.take_replies(), b"");
         term.write(b"\x1b[?1004h");
         assert_eq!(term.take_replies(), b"\x1b[O");
+    }
+}
+
+#[cfg(test)]
+mod theme_colour_tests {
+    use steg_sdk::{Rgb, ThemeColours};
+
+    use super::Terminal;
+
+    // The bytes of a line ending among them, so that a reply holding one would show.
+    const COLOURS: ThemeColours = ThemeColours {
+        text: Rgb {
+            r: 0x0d,
+            g: 0x0a,
+            b: 0xff,
+        },
+        background: Rgb {
+            r: 0x1c,
+            g: 0x1b,
+            b: 0x21,
+        },
+    };
+
+    const TEXT: &[u8] = b"\x1b]10;rgb:0d0d/0a0a/ffff";
+    const GROUND: &[u8] = b"\x1b]11;rgb:1c1c/1b1b/2121";
+
+    fn terminal() -> Terminal {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.set_theme_colours(COLOURS);
+        term
+    }
+
+    fn replies(term: &mut Terminal, written: &[u8]) -> Vec<u8> {
+        term.write(written);
+        term.take_replies()
+    }
+
+    #[test]
+    fn a_colour_question_goes_unanswered_until_a_window_has_said() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        assert_eq!(replies(&mut term, b"\x1b]10;?\x07\x1b]11;?\x07"), b"");
+        // Nor when the program has set colours the engine could answer with.
+        let set = b"\x1b]10;#ff0000\x07\x1b]11;#00ff00\x07\x1b]10;?;?\x07";
+        assert_eq!(replies(&mut term, set), b"");
+    }
+
+    #[test]
+    fn each_answer_is_the_windows_colour_and_ends_as_the_question_did() {
+        let mut term = terminal();
+        for (question, answer) in [
+            (&b"\x1b]10;?\x07"[..], [TEXT, b"\x07"].concat()),
+            (b"\x1b]10;?\x1b\\", [TEXT, b"\x1b\\"].concat()),
+            (b"\x1b]11;?\x07", [GROUND, b"\x07"].concat()),
+            (b"\x1b]11;?\x1b\\", [GROUND, b"\x1b\\"].concat()),
+        ] {
+            assert_eq!(replies(&mut term, question), answer, "{question:?}");
+        }
+    }
+
+    #[test]
+    fn a_colour_the_program_set_itself_changes_no_answer() {
+        let mut term = terminal();
+        let written = b"\x1b]10;#ff0000\x07\x1b]11;#00ff00\x07\x1b]10;?\x07\x1b]11;?\x07";
+        let answer = [TEXT, b"\x07", GROUND, b"\x07"].concat();
+        assert_eq!(replies(&mut term, written), answer);
+    }
+
+    #[test]
+    fn one_question_for_both_is_answered_for_both_and_nothing_else_it_asks() {
+        let mut term = terminal();
+        let both = [TEXT, b"\x1b\\", GROUND, b"\x1b\\"].concat();
+        assert_eq!(replies(&mut term, b"\x1b]10;?;?\x1b\\"), both);
+        // The third is the cursor's, which the engine answers once the program has set one.
+        let asked = b"\x1b]12;#ff0000\x07\x1b]10;?;?;?\x1b\\";
+        assert_eq!(replies(&mut term, asked), both);
+        let unanswered = b"\x1b]12;?\x07\x1b]4;1;?\x07\x1b[?996n\x1b]21;foreground=?\x07";
+        assert_eq!(replies(&mut term, unanswered), b"");
+    }
+
+    #[test]
+    fn a_run_started_again_is_still_told() {
+        let mut term = terminal();
+        term.start_again(20, 4);
+        term.take_replies();
+        assert_eq!(
+            replies(&mut term, b"\x1b]11;?\x07"),
+            [GROUND, b"\x07"].concat()
+        );
+    }
+
+    #[test]
+    fn saying_the_colours_changes_no_row_sent_to_a_client() {
+        let mut term = Terminal::new(20, 4, 100).unwrap();
+        term.write(b"plain \x1b[7minverse\x1b[m \x1b[31;44mred\x1b[m\r\n\x1b[1mbold");
+        let before = term.screen().unwrap();
+
+        term.set_theme_colours(COLOURS);
+
+        assert_eq!(term.screen().unwrap().rows, before.rows);
+        assert_eq!(term.screen().unwrap().cursor, before.cursor);
     }
 }
 

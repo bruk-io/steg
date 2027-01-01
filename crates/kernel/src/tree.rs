@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use steg_sdk::{
     ClientId, ClientKind, Direction, Layout, PaneId, PaneKind, Program, Ratio, SessionId, Size,
-    TabId,
+    TabId, ThemeColours,
 };
 
 use crate::client::Client;
@@ -764,7 +764,7 @@ impl Tree {
             client.stop_viewing(pane);
             client.forget_pane(pane);
         }
-        self.forget_keyboard_of_unviewed();
+        self.forget_declarations_of_unviewed();
     }
 
     /// Drops `tab` from every client's declared-size records (TASK-1.42:
@@ -1631,7 +1631,7 @@ impl Tree {
             .tab_by_id_mut(target_tab)
             .expect("confirmed present above, and nothing else ran meanwhile");
         target.insert_pane_for_move(direction, removed_pane);
-        self.forget_keyboard_of_unviewed();
+        self.forget_declarations_of_unviewed();
 
         Ok(MovedPane {
             pane,
@@ -1718,6 +1718,7 @@ impl Tree {
             .sessions_viewed(id)
             .expect("just found this client above");
         self.clients.remove(position);
+        self.remember_theme_colours();
 
         let mut changes = Vec::new();
         for session in sessions {
@@ -1785,7 +1786,7 @@ impl Tree {
         // mean - the per-pane mirror of `forget_pane_everywhere`'s own
         // reason, for the narrower case of one client, one pane.
         client_mut.forget_pane(pane);
-        self.forget_keyboard_of_unviewed();
+        self.forget_declarations_of_unviewed();
         Ok(self.reapply_latest(session))
     }
 
@@ -1834,6 +1835,7 @@ impl Tree {
         let client_mut = self.client_mut(client).expect("checked above");
         client_mut.declare_size(tab, size);
         client_mut.record_activity(session, tick);
+        self.remember_theme_colours_of(session);
         let lost = self.note_lost(client, tab, size);
 
         self.set_tab_size(tab, size, lost)
@@ -1891,6 +1893,7 @@ impl Tree {
         let client_mut = self.client_mut(client).expect("checked above");
         client_mut.declare_pane_size(pane, size);
         client_mut.record_activity(session, tick);
+        self.remember_theme_colours_of(session);
 
         Ok(self.size_changed(tab))
     }
@@ -1947,9 +1950,12 @@ impl Tree {
             .clear_status();
 
         let tick = self.tick();
+        self.client_mut(client)
+            .expect("checked above")
+            .record_activity(session, tick);
+        self.remember_theme_colours_of(session);
         let declared = {
-            let client_mut = self.client_mut(client).expect("checked above");
-            client_mut.record_activity(session, tick);
+            let client_mut = self.client(client).expect("checked above");
             client_mut
                 .declared_size(tab)
                 .map(|size| (size, client_mut.lost_in(tab)))
@@ -2022,8 +2028,81 @@ impl Tree {
         )
     }
 
-    /// Drops what each client declared of the keyboard for a session it no longer views.
-    fn forget_keyboard_of_unviewed(&mut self) {
+    /// `client` says what text and ground colour its window, showing `session`, draws with
+    /// (`trust-full-screen-programs` R14). It is not activity. It is dropped when the client
+    /// disconnects or stops viewing the session.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tree::declare_keyboard`].
+    pub fn declare_theme_colours(
+        &mut self,
+        client: ClientId,
+        session: SessionId,
+        colours: ThemeColours,
+    ) -> Result<(), Error> {
+        if !self.sessions_viewed(client)?.contains(&session) {
+            if self.session(session).is_none() {
+                return Err(Error::SessionNotFound(session));
+            }
+            return Err(Error::ClientNotViewingSession { client, session });
+        }
+        let order = self.tick();
+        if let Some(client) = self.client_mut(client) {
+            client.declare_theme_colours(session, colours, order);
+        }
+        self.remember_theme_colours_of(session);
+        Ok(())
+    }
+
+    /// The colours a program in `session` is told: those of the latest window viewing it that
+    /// has declared any, and once the last such window has gone, the ones it left. `None`
+    /// until some window has declared, or if there is no such session.
+    #[must_use]
+    pub fn session_theme_colours(&self, session: SessionId) -> Option<ThemeColours> {
+        self.viewers_theme_colours(session)
+            .or_else(|| self.session(session)?.theme_colours())
+    }
+
+    /// [`Tree::session_theme_colours`] for the session holding `pane`.
+    #[must_use]
+    pub fn pane_theme_colours(&self, pane: PaneId) -> Option<ThemeColours> {
+        self.session_theme_colours(self.session_id_owning_pane(pane)?)
+    }
+
+    /// The colours of the declaring viewer that is latest by [`Tree::latest_client`]'s order,
+    /// the most recent declaration deciding between two with no activity to tell them apart.
+    fn viewers_theme_colours(&self, session: SessionId) -> Option<ThemeColours> {
+        self.clients
+            .iter()
+            .filter_map(|client| {
+                let (colours, order) = client.theme_colours_in(session)?;
+                Some(((client.activity_in(session), order), colours))
+            })
+            .max_by_key(|&(latest, _)| latest)
+            .map(|(_, colours)| colours)
+    }
+
+    /// Keeps the session's note of its colours up with its viewers, so that it is there when
+    /// the last of them goes. Called after anything that can change who is latest.
+    fn remember_theme_colours_of(&mut self, session: SessionId) {
+        if let Some(colours) = self.viewers_theme_colours(session)
+            && let Some(session) = self.session_mut(session)
+        {
+            session.note_theme_colours(colours);
+        }
+    }
+
+    /// [`Tree::remember_theme_colours_of`] every session.
+    fn remember_theme_colours(&mut self) {
+        let ids: Vec<SessionId> = self.sessions().iter().map(Session::id).collect();
+        for id in ids {
+            self.remember_theme_colours_of(id);
+        }
+    }
+
+    /// Drops what each client declared for a session it no longer views.
+    fn forget_declarations_of_unviewed(&mut self) {
         for index in 0..self.clients.len() {
             let viewed: Vec<SessionId> = self.clients[index]
                 .viewing()
@@ -2031,7 +2110,9 @@ impl Tree {
                 .filter_map(|&pane| self.session_id_owning_pane(pane))
                 .collect();
             self.clients[index].keep_keyboard_for(&viewed);
+            self.clients[index].keep_theme_colours_for(&viewed);
         }
+        self.remember_theme_colours();
     }
 
     /// Every session `client` views (doc-15 R86, doc-14: derived from its
@@ -5709,5 +5790,69 @@ mod tests {
             tree.next_status_deadline(moment(0)),
             Some(moment(0).plus(Duration::from_secs(600)))
         );
+    }
+}
+
+#[cfg(test)]
+mod theme_colour_tests {
+    use steg_sdk::{ClientKind, PaneId, Rgb, SessionId, Size, TabId, ThemeColours};
+
+    use super::Tree;
+    use crate::error::Error;
+
+    const fn grey(level: u8) -> ThemeColours {
+        let colour = Rgb {
+            r: level,
+            g: level,
+            b: level,
+        };
+        ThemeColours {
+            text: colour,
+            background: colour,
+        }
+    }
+
+    fn session() -> (Tree, SessionId, TabId, PaneId) {
+        let mut tree = Tree::new();
+        let session = tree.new_session(None).unwrap();
+        let tab = tree.session(session).unwrap().current_tab();
+        let pane = tree.session(session).unwrap().tab(tab).unwrap().current();
+        (tree, session, tab, pane)
+    }
+
+    #[test]
+    fn the_latest_declaring_viewer_decides_and_its_colours_outlive_it() {
+        let (mut tree, session, tab, pane) = session();
+        let first = tree.connect_client(ClientKind::App, None);
+        let second = tree.connect_client(ClientKind::App, None);
+        tree.view_pane(first, pane).unwrap();
+        tree.view_pane(second, pane).unwrap();
+        assert_eq!(tree.session_theme_colours(session), None);
+
+        tree.declare_theme_colours(first, session, grey(1)).unwrap();
+        tree.declare_theme_colours(second, session, grey(2))
+            .unwrap();
+        assert_eq!(tree.session_theme_colours(session), Some(grey(2)));
+        assert_eq!(tree.latest_client(session), Ok(None), "not activity");
+
+        tree.declare_size(first, tab, Size::new(80, 24)).unwrap();
+        assert_eq!(tree.session_theme_colours(session), Some(grey(1)));
+
+        tree.disconnect_client(first).unwrap();
+        assert_eq!(tree.session_theme_colours(session), Some(grey(2)));
+        tree.stop_viewing(second, pane).unwrap();
+        assert_eq!(tree.session_theme_colours(session), Some(grey(2)));
+        assert_eq!(tree.pane_theme_colours(pane), Some(grey(2)));
+    }
+
+    #[test]
+    fn a_client_that_views_no_pane_of_the_session_is_refused() {
+        let (mut tree, session, _, _) = session();
+        let stranger = tree.connect_client(ClientKind::App, None);
+        assert!(matches!(
+            tree.declare_theme_colours(stranger, session, grey(1)),
+            Err(Error::ClientNotViewingSession { .. })
+        ));
+        assert_eq!(tree.session_theme_colours(session), None);
     }
 }

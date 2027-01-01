@@ -99,6 +99,7 @@ pub(super) fn test_state(
         tree,
         panes,
         told_keyboard: HashMap::new(),
+        told_theme_colours: HashMap::new(),
         settings: steg_kernel::Settings::new(),
         clock_origin: Instant::now(),
         subscribers: HashMap::new(),

@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Field, Follows, Method, Returns, ValueKind};
 
-use super::shared::{FIRST, VERSION, field, flag, method, program, switch, target};
+use super::shared::{FIRST, THIRD_ADDITION, VERSION, field, flag, method, program, switch, target};
 
 /// The five words of [`crate::Colour`], which `methods::tests` holds them to.
 pub(super) fn colour() -> ValueKind {
@@ -224,6 +224,43 @@ pub(super) fn session_methods() -> Vec<Method> {
                 target("The session shown. Defaults to the current session"),
                 switch("keyboard", "The window has the keyboard")
                     .with_off_summary("It does not have it (the default)"),
+            ],
+            returns: Returns::Nothing,
+            errors: vec![
+                ErrorCode::BadRequest,
+                ErrorCode::NoSuchTarget,
+                ErrorCode::AmbiguousTarget,
+                ErrorCode::NotAttached,
+            ],
+            follows: Follows::Nothing,
+            since: THIRD_ADDITION,
+        },
+        Method {
+            name: method("session", "declare-theme-colours"),
+            summary: "Declare the colours the caller's window draws with".into(),
+            // `trust-full-screen-programs` R14.
+            details: "Says for the target session, which the caller shows, what text and \
+                      background colour the caller's window draws a terminal with. A program \
+                      there that asks (OSC 10 or 11) is told those of the latest window that \
+                      has said, and they are kept after it leaves. It is not input: no client \
+                      becomes latest. Refused unless this connection is attached to a pane in \
+                      the session, so from the command line it always fails: a command makes a \
+                      new connection each time."
+                .into(),
+            params: vec![
+                target("The session shown. Defaults to the current session"),
+                flag(
+                    "text",
+                    ValueKind::Text,
+                    true,
+                    "The text colour, written #rrggbb",
+                ),
+                flag(
+                    "background",
+                    ValueKind::Text,
+                    true,
+                    "The background colour, written #rrggbb",
+                ),
             ],
             returns: Returns::Nothing,
             errors: vec![

@@ -135,3 +135,8 @@ fn a_program_that_asks_about_marked_frames_is_told_and_about_other_modes_is_not(
 fn a_program_that_asks_about_focus_reporting_is_told() {
     assert_eq!(reply_to("\\033[?1004$p"), "033[?1004;2$y");
 }
+
+#[test]
+fn a_program_that_asks_for_colours_before_any_window_has_said_is_told_nothing() {
+    assert_eq!(reply_to("\\033]10;?\\007\\033]11;?\\007"), "");
+}

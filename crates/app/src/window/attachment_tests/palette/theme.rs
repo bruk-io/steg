@@ -385,3 +385,49 @@ fn no_key_at_the_settings_or_the_step_reaches_a_pane(cx: &mut TestAppContext) {
     }
     assert_eq!(shown.themes(), [set_to("system")]);
 }
+
+#[gpui::test]
+fn the_colours_drawn_with_are_declared_again_when_the_theme_changes(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    shown.declared_colours();
+
+    shown.macos_is(Appearance::Light);
+    let light = shown.declared_colours();
+    assert_eq!(light, [declared(Appearance::Light)]);
+
+    // Another frame in the same theme says nothing.
+    shown.with(|_, window, _| window.refresh());
+    assert_eq!(shown.declared_colours(), [] as [(String, String); 0]);
+
+    shown.theme_is("dark");
+    assert_eq!(shown.declared_colours(), [declared(Appearance::Dark)]);
+}
+
+/// The text and ground colour of "steg light" and "steg dark", as the server is told them: `fg`
+/// and `bg` of each in `crates/ui/src/foundations/generated.rs`.
+fn declared(appearance: Appearance) -> (String, String) {
+    let (text, ground) = match appearance {
+        Appearance::Light => ("#1b1a1f", "#ffffff"),
+        Appearance::Dark => ("#ecebee", "#1c1b21"),
+    };
+    (text.to_owned(), ground.to_owned())
+}
+
+impl Shown<'_> {
+    /// The colours declared since this was last asked.
+    fn declared_colours(&mut self) -> Vec<(String, String)> {
+        self.cx.run_until_parked();
+        self.with(|window, _, _| mark(&mut window.phase));
+        let mut said = Vec::new();
+        loop {
+            match self.server.next() {
+                Sent::Call(method, params) if method == "session.declare-theme-colours" => {
+                    let written = |name| params[name].as_str().unwrap().to_owned();
+                    said.push((written("text"), written("background")));
+                }
+                Sent::Call(..) => {}
+                Sent::Typed { .. } => return said,
+            }
+        }
+    }
+}

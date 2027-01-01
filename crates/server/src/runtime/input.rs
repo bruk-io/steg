@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use steg_kernel::{Moment, SizeChanged};
 use steg_sdk::{
     ApiError, ClientId, Description, ErrorCode, MAX_PAGE_ROWS, MAX_PAYLOAD, Page, PaneId, Request,
-    Response, RowId, Size, validate,
+    Response, Rgb, RowId, Size, ThemeColours, validate,
 };
 
 use super::attach::map_pane_error;
@@ -574,6 +574,42 @@ impl Runtime {
         Ok(())
     }
 
+    /// `session.declare-theme-colours`: `client` says what text and ground colour its window,
+    /// showing the target session, draws with.
+    ///
+    /// # Errors
+    ///
+    /// `BadRequest` for a colour that is not `#rrggbb`, and otherwise as
+    /// [`Runtime::declare_keyboard`].
+    pub(crate) fn declare_theme_colours(
+        &self,
+        description: &Description,
+        context: &Context,
+        request: &Request,
+        client: ClientId,
+    ) -> Result<(), ApiError> {
+        validate(description, request)?;
+        let colour = |name: &str| {
+            dispatch::param_str(request, name)
+                .and_then(hex_colour)
+                .ok_or_else(|| {
+                    dispatch::bad_request(format!("--{name} must be a colour written #rrggbb"))
+                })
+        };
+        let colours = ThemeColours {
+            text: colour("text")?,
+            background: colour("background")?,
+        };
+        let mut state = self.lock();
+        let session = dispatch::target_session(&state.tree, context, request)?;
+        state
+            .tree
+            .declare_theme_colours(client, session, colours)
+            .map_err(dispatch::map_kernel_error)?;
+        super::window_facts::tell_panes(&mut state);
+        Ok(())
+    }
+
     /// `pane.declare-size` (`a-window-to-work-in` task 28), the mirror of
     /// [`Runtime::declare_size`] above, one pane at a time: `client`
     /// declares its own size for `pane`, in whole cells, independent of
@@ -610,6 +646,17 @@ impl Runtime {
         super::window_facts::tell_panes(&mut state);
         Ok(())
     }
+}
+
+/// A colour written exactly `#rrggbb`, in either case.
+fn hex_colour(written: &str) -> Option<Rgb> {
+    let digits = written.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    let [_, r, g, b] = value.to_be_bytes();
+    Some(Rgb { r, g, b })
 }
 
 /// The core of [`Runtime::apply_size_changed`] (§4), taking an already-

@@ -723,6 +723,15 @@ fn extra_params_for(
             vec![("target", json!(other_session.to_string()))]
         }
 
+        "session.declare-theme-colours" => {
+            let other_session = tree.new_session(None).unwrap();
+            vec![
+                ("target", json!(other_session.to_string())),
+                ("text", json!("#000000")),
+                ("background", json!("#ffffff")),
+            ]
+        }
+
         "setting.show" | "setting.unset" => vec![("target", json!("appearance"))],
         "setting.set" => vec![("target", json!("appearance")), ("value", json!("light"))],
 

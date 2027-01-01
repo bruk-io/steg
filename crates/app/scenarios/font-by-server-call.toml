@@ -2,9 +2,9 @@
 # font --value Monaco` does, and the window follows
 # (`choose-the-terminal-font-and-text-size` R4, R5, R7, R8). Helvetica is installed and
 # proportional, so it is refused and the family before stays. Monaco, Menlo and JetBrains Mono
-# must be installed. The last line ends in a private-use character, which nothing draws until
-# STIX Two Math, which ships with macOS, is chosen as a fallback.
-program = ["sh", "-c", "printf 'iiiiiiiiii|\\nMMMMMMMMMM|\\na => b != c |\\n0123456789|\\nfallback \\356\\200\\200 |\\n'; exec sleep 60"]
+# must be installed. The last line ends in a character none of them has, which the system draws
+# until Songti SC, which ships with macOS, is chosen as a fallback and draws it with serifs.
+program = ["sh", "-c", "printf 'iiiiiiiiii|\\nMMMMMMMMMM|\\na => b != c |\\n0123456789|\\nfallback \\346\\260\\270 |\\n'; exec sleep 60"]
 
 [[step]]
 wait_ms = 500
@@ -49,7 +49,7 @@ wait_ms = 500
 call = "setting.set"
 [step.params]
 target = "font-fallbacks"
-value = "STIX Two Math"
+value = "Songti SC"
 
 [[step]]
 wait_ms = 500

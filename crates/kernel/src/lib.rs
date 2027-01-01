@@ -24,6 +24,7 @@ mod error;
 mod find;
 mod held;
 mod ids;
+mod keyboard;
 mod label;
 mod moment;
 mod name;

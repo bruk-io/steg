@@ -75,6 +75,7 @@ use crate::byte_scan::find_byte;
 use crate::cursor_blink_request::CursorBlinkRequest;
 use crate::error::Error;
 use crate::find;
+use crate::keyboard::{Keyboard, Request};
 use crate::wrap;
 
 /// A terminal: ghostty's VT engine, plus the facts the kernel reports that
@@ -89,9 +90,8 @@ use crate::wrap;
 #[derive(Debug)]
 pub struct Terminal {
     engine: Engine,
-    /// Watches the same bytes [`Terminal::write_piece`] and
-    /// [`Terminal::feed_settling_an_owed_anchor_if_the_alternate_screen_is_left`]
-    /// feed `engine`, for the one fact R5
+    /// Watches the bytes [`Terminal::write`] feeds `engine`, for the keyboard
+    /// protocol's requests and for the one fact R5
     /// (`the-cursor-animates-by-default`) needs that the engine's own
     /// public surface never exposes (`cursor_blink_request`'s own module
     /// doc). One watcher per pane, matching one engine per pane
@@ -103,6 +103,8 @@ pub struct Terminal {
     /// this file: only [`Terminal::new`]'s own constructor sets it), so
     /// there is no separate reset path for this field to miss.
     blink_request: CursorBlinkRequest,
+    /// What programs asked of the keyboard protocol, on each screen.
+    keyboard: Keyboard,
     /// The one render state this terminal ever creates (doc-9's scrollback
     /// task: proved by test that a second, independent render state
     /// against the same engine does not work - its own first update sees
@@ -452,6 +454,7 @@ impl Terminal {
         Ok(Self {
             engine,
             blink_request,
+            keyboard: Keyboard::default(),
             render,
             hold,
             reported_hold: 0,
@@ -528,9 +531,26 @@ impl Terminal {
     /// [`Terminal::reconcile_prune`].
     pub fn write(&mut self, bytes: &[u8]) {
         let piece_len = self.split_bound().max(1);
-        for piece in bytes.chunks(piece_len) {
-            self.write_piece(piece);
+        for mut chunk in bytes.chunks(piece_len) {
+            while !chunk.is_empty() {
+                self.hold.borrow_mut().blink = self.blink_request.current();
+                // A piece ends where a keyboard request does, so that the request is applied
+                // to the screen that is up at that byte, after what the marks before it say.
+                let (length, request) = self.blink_request.observe_until_request(chunk);
+                let (piece, rest) = chunk.split_at(length);
+                self.write_piece(piece);
+                if let Some(request) = request {
+                    self.apply_keyboard_request(request);
+                }
+                chunk = rest;
+            }
         }
+    }
+
+    fn apply_keyboard_request(&mut self, request: Request) {
+        let alternate = self.alternate_screen().unwrap_or(false);
+        // No group source yet: every entry is noted against none.
+        self.keyboard.apply(request, alternate, None);
     }
 
     /// The largest number of bytes [`Terminal::write`] ever feeds the
@@ -649,28 +669,14 @@ impl Terminal {
     /// and [`Terminal::reconcile_prune`]'s own existing `None`-branch
     /// check (unchanged since round 1) is what catches it if the scan was
     /// wrong to say so.
-    ///
-    /// **`blink_request.observe` runs alongside every direct `vt_write`
-    /// call this function makes** (`the-cursor-animates-by-default/
-    /// 02-the-watcher-wired-into-the-write-path`), on the exact same
-    /// `bytes` slice, in the same order, never instead of `vt_write` and
-    /// never altering or delaying what reaches it - the same read-only
-    /// relationship [`Terminal::might_leave_the_alternate_screen`]'s own
-    /// scan already has to this path. The one branch that does not call
-    /// it directly, below, delegates to [`Terminal::feed_settling_an_
-    /// owed_anchor_if_the_alternate_screen_is_left`], whose own calls
-    /// cover it instead.
     fn write_piece(&mut self, bytes: &[u8]) {
-        self.hold.borrow_mut().blink = self.blink_request.current();
         if !self.alternate_screen().unwrap_or(false) {
             self.reanchor();
             self.engine.vt_write(bytes);
-            self.blink_request.observe(bytes);
         } else if self.prune_anchor.is_none() && Self::might_leave_the_alternate_screen(bytes) {
             self.feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(bytes);
         } else {
             self.engine.vt_write(bytes);
-            self.blink_request.observe(bytes);
         }
 
         self.drain_events();
@@ -768,24 +774,11 @@ impl Terminal {
     /// through, is to notice the instant it does and anchor right then -
     /// before any more of this piece's own bytes reach the primary
     /// screen, not after.
-    ///
-    /// **`blink_request.observe` runs alongside each `vt_write` call
-    /// here too** (`the-cursor-animates-by-default/02-the-watcher-
-    /// wired-into-the-write-path`): one byte at a time inside the loop
-    /// below, with the exact same single byte `vt_write` just took, and
-    /// once more alongside the final `vt_write(remaining)` with that
-    /// same slice - so the watcher is fed byte-at-a-time here and
-    /// whole-piece in [`Terminal::write_piece`]'s own other two call
-    /// sites, resolving identically either way (confirmed by this task's
-    /// own differential test, not merely assumed - the watcher's own
-    /// scan state already carries any partial sequence across calls,
-    /// `cursor_blink_request`'s own module doc).
     fn feed_settling_an_owed_anchor_if_the_alternate_screen_is_left(&mut self, bytes: &[u8]) {
         let mut consumed = bytes.len();
         for (i, &byte) in bytes.iter().enumerate() {
             let one_byte = std::slice::from_ref(&byte);
             self.engine.vt_write(one_byte);
-            self.blink_request.observe(one_byte);
             if !self.alternate_screen().unwrap_or(false) {
                 consumed = i + 1;
                 break;
@@ -808,7 +801,6 @@ impl Terminal {
         let remaining = &bytes[consumed..];
         if !remaining.is_empty() {
             self.engine.vt_write(remaining);
-            self.blink_request.observe(remaining);
         }
     }
 
@@ -1837,6 +1829,8 @@ impl Terminal {
         self.command_marks.clear();
         self.replies.clear();
         self.blink_request = CursorBlinkRequest::new();
+        // The sequences above leave an entry of no flags; a new terminal has none.
+        self.keyboard = Keyboard::default();
     }
 
     /// How many rows of the active area reach down to the last one with something on it, by
@@ -3973,6 +3967,111 @@ mod tests {
             assert_eq!(replies, reply, "{question:?}");
             assert_eq!(term.take_replies(), b"", "{question:?} is answered once");
         }
+    }
+
+    // --- The keyboard protocol's stacks (R2) ------------------------------
+
+    fn engine_flags(terminal: &Terminal) -> u8 {
+        terminal.engine.kitty_keyboard_flags().unwrap().bits()
+    }
+
+    fn kept_flags(terminal: &Terminal) -> u8 {
+        terminal
+            .keyboard
+            .flags(terminal.alternate_screen().unwrap())
+    }
+
+    /// One piece of a run: mostly requests, some of them ones the engine ignores, among
+    /// changes of screen, resets and text.
+    fn keyboard_output(random: &mut Lcg) -> String {
+        let flags = random.range(0, 40);
+        match random.range(0, 16) {
+            0 => format!("\x1b[>{flags}u"),
+            1 => "\x1b[>u".into(),
+            2 => format!("\x1b[>{flags};1u"),
+            3 => format!("\x1b[<{}u", random.range(0, 11)),
+            4 => "\x1b[<u".into(),
+            5 => format!("\x1b[={flags}u"),
+            6 => format!("\x1b[={flags};{}u", random.range(0, 5)),
+            7 => "\x1b[=u".into(),
+            8 => format!("\x1b[={flags};2;9u"),
+            9 => [
+                "\x1b[?1049h",
+                "\x1b[?1049l",
+                "\x1b[?47h",
+                "\x1b[?47l",
+                "\x1b[?1047h",
+                "\x1b[?1047l",
+            ][random.range(0, 6)]
+            .into(),
+            10 if random.percent(30) => "\x1bc".into(),
+            11 => "\x1b[!p\x1b[u\x1b[?u".into(),
+            12 => [
+                "\x1b[>1:1u",
+                "\x1b[>1 u",
+                "\x1b[?>1u",
+                "\x1b]0;\x1b[>1u",
+                "\x1bP\x1b[>3u",
+            ][random.range(0, 5)]
+            .into(),
+            13 => format!("\x1b[>{flags}\x18u"),
+            14 => format!("\x1b[>;{flags}u"),
+            _ => "text\r\n".into(),
+        }
+    }
+
+    #[test]
+    fn the_kept_flags_agree_with_the_engines_over_generated_runs() {
+        for seed in 0..200 {
+            let mut random = Lcg::new(seed);
+            let mut terminal = Terminal::new(20, 6, 100).unwrap();
+            let mut sent = String::new();
+            for _ in 0..60 {
+                let piece: String = (0..random.range(1, 4))
+                    .map(|_| keyboard_output(&mut random))
+                    .collect();
+                let split = random.range(0, piece.len() + 1);
+                terminal.write(&piece.as_bytes()[..split]);
+                terminal.write(&piece.as_bytes()[split..]);
+                sent.push_str(&piece);
+                assert_eq!(
+                    kept_flags(&terminal),
+                    engine_flags(&terminal),
+                    "seed {seed}: {sent:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_split_across_two_writes_is_applied() {
+        let request = b"\x1b[=1;1u";
+        for split in 0..=request.len() {
+            let mut terminal = Terminal::new(20, 6, 100).unwrap();
+            terminal.write(&request[..split]);
+            terminal.write(&request[split..]);
+            assert!(terminal.keyboard.in_force(false, None), "{split}");
+        }
+    }
+
+    #[test]
+    fn a_request_is_applied_to_the_screen_that_is_up_where_it_ends() {
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+
+        terminal.write(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[?1049l\x1b[>3u\x1b[<1u");
+
+        assert_eq!(terminal.keyboard.flags(false), 1);
+        assert_eq!(terminal.keyboard.flags(true), 5);
+    }
+
+    #[test]
+    fn started_again_a_terminal_keeps_nothing_of_what_was_asked() {
+        let mut terminal = Terminal::new(20, 6, 100).unwrap();
+        terminal.write(b"\x1b[>1u\x1b[?1049h\x1b[>1u");
+
+        terminal.start_again(20, 6);
+
+        assert_eq!(terminal.keyboard, crate::keyboard::Keyboard::default());
     }
 
     #[test]

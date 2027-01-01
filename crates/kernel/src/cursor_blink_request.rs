@@ -1,4 +1,6 @@
-//! Watching the same bytes `Terminal::write` feeds the engine for the one
+//! Watching the same bytes `Terminal::write` feeds the engine for what the
+//! engine does not say: the keyboard protocol's requests
+//! (`press-shift-return-and-other-exact-keys` R2, [`Request`]), and the one
 //! fact R5 (`the-cursor-animates-by-default`) needs: whether the
 //! program's most recent request was for a blinking cursor, a steady
 //! one, or no request at all - a distinction nothing the engine's own
@@ -10,7 +12,8 @@
 //! real, residual risk named in full in
 //! `intent/the-cursor-animates-by-default/spec.md`'s Design section,
 //! "The program's own choice, decided", not closed by this module. It
-//! recognises exactly four sequences (DECSCUSR, mode 12, RIS, DECSTR),
+//! recognises four sequences for that fact (DECSCUSR, mode 12, RIS, DECSTR)
+//! and the protocol's push, pop and set,
 //! skips the five VT100.net string types without scanning their
 //! payload for those four sequences' own bytes, and otherwise leaves
 //! the fact exactly as it was rather than guessing - the conservative
@@ -88,6 +91,7 @@
 //! reopened or waited on here.
 
 use crate::byte_scan::find_byte;
+use crate::keyboard::{Request, SetMode};
 use steg_sdk::BlinkRequest;
 
 /// The engine's own cap on how many parameters one CSI sequence carries
@@ -238,6 +242,9 @@ struct CsiState {
     /// The most recently finalised parameter's own value, meaningful
     /// only once `params_idx >= 1`.
     last_finalized_param: u16,
+    /// The first two parameters finalised by a separator, which the
+    /// keyboard protocol's set needs both of.
+    leading_params: [u16; 2],
     /// The parameter currently being accumulated (not yet finalised
     /// by a separator).
     param_acc: u16,
@@ -297,13 +304,26 @@ impl CsiState {
             self.saw_param_12 = true;
         }
         self.last_finalized_param = self.param_acc;
+        if let Some(leading) = self.leading_params.get_mut(usize::from(self.params_idx)) {
+            *leading = self.param_acc;
+        }
         self.params_idx += 1;
         self.param_acc = 0;
         self.param_has_digit = false;
     }
 
+    /// The parameter at `index`, for the first two, or `None` if the
+    /// sequence has none there.
+    fn param(&self, index: u8) -> Option<u16> {
+        if index < self.params_idx {
+            self.leading_params.get(usize::from(index)).copied()
+        } else {
+            (index == self.params_idx && self.param_has_digit).then_some(self.param_acc)
+        }
+    }
+
     /// Resolves this sequence against its final byte, to one of the
-    /// four recognised forms or [`CsiOutcome::Unrecognised`]. Does not
+    /// recognised forms or [`CsiOutcome::Unrecognised`]. Does not
     /// mutate `self` - the watcher's own fact is set from the result,
     /// by [`CursorBlinkRequest::transition_csi`], not from here.
     fn resolve(mut self, final_byte: u8) -> CsiOutcome {
@@ -331,6 +351,9 @@ impl CsiState {
         };
 
         match (self.marker, self.intermediate_count, final_byte) {
+            (Some(marker @ (b'>' | b'<' | b'=')), 0, b'u') => self
+                .keyboard_request(marker, total_params)
+                .map_or(CsiOutcome::Unrecognised, CsiOutcome::Keyboard),
             (None, 1, b'q') if self.first_intermediate == b' ' => {
                 decscusr_outcome(total_params, single_param_value)
             }
@@ -344,12 +367,39 @@ impl CsiState {
     }
 }
 
-/// Whether `final_byte` is one of the four final bytes
+impl CsiState {
+    /// The keyboard protocol's request, read as the engine reads it
+    /// (`stream.zig`'s own `'u'` arm): `None` where it does nothing,
+    /// which is flags above 31 or a set mode other than 1, 2 or 3.
+    fn keyboard_request(&self, marker: u8, total_params: u8) -> Option<Request> {
+        let flags = |value: u16| u8::try_from(value).ok().filter(|&flags| flags < 32);
+        match marker {
+            b'>' if total_params == 1 => flags(self.param(0)?).map(Request::Push),
+            b'>' => Some(Request::Push(0)),
+            b'<' if total_params == 1 => self.param(0).map(Request::Pop),
+            b'<' => Some(Request::Pop(1)),
+            _ => {
+                let mode = match self.param(1).unwrap_or(1) {
+                    1 => SetMode::Replace,
+                    2 => SetMode::Add,
+                    3 => SetMode::Remove,
+                    _ => return None,
+                };
+                Some(Request::Set {
+                    flags: flags(self.param(0).unwrap_or(0))?,
+                    mode,
+                })
+            }
+        }
+    }
+}
+
+/// Whether `final_byte` is one of the five final bytes
 /// [`CsiState::resolve`]'s own match (`:249-258`) can dispatch on - the
 /// only bytes any input could possibly make it return anything other
 /// than [`CsiOutcome::Unrecognised`] for: `b'q'` (`:250`, DECSCUSR),
-/// `b'h'` (`:253`, mode set), `b'l'` (`:254`, mode reset) and `b'p'`
-/// (`:255-257`, DECSTR). Every other final byte falls to `resolve`'s own
+/// `b'h'` (`:253`, mode set), `b'l'` (`:254`, mode reset), `b'p'`
+/// (`:255-257`, DECSTR) and `b'u'` (the keyboard protocol). Every other final byte falls to `resolve`'s own
 /// catch-all (`:258`) regardless of marker, intermediate count,
 /// parameter values or anything else about the sequence.
 ///
@@ -364,7 +414,7 @@ impl CsiState {
 /// (`the_fast_path_agrees_with_a_byte_at_a_time_reference_over_a_seeded_corpus`)
 /// is the mechanical guard that catches a mismatch between the two.
 fn final_byte_may_dispatch(byte: u8) -> bool {
-    matches!(byte, b'q' | b'h' | b'l' | b'p')
+    matches!(byte, b'q' | b'h' | b'l' | b'p' | b'u')
 }
 
 /// What a complete CSI sequence resolved to: confidently one of the
@@ -389,7 +439,10 @@ enum CsiOutcome {
     Mode12Reset,
     /// DECSTR (`CSI ! p`).
     Decstr,
-    /// Not confidently any of the four sequences, in this exact form -
+    /// A push, pop or set of the keyboard protocol, which is not about
+    /// the cursor.
+    Keyboard(Request),
+    /// Not confidently any of the sequences above, in this exact form -
     /// left exactly as it was.
     Unrecognised,
 }
@@ -406,7 +459,7 @@ impl CsiOutcome {
             }
             Self::DecscusrBlinking | Self::Mode12Set => Some(BlinkRequest::Blinking),
             Self::DecscusrSteady => Some(BlinkRequest::Steady),
-            Self::Unrecognised => None,
+            Self::Keyboard(_) | Self::Unrecognised => None,
         }
     }
 }
@@ -455,6 +508,8 @@ enum ScanState {
 pub(crate) struct CursorBlinkRequest {
     fact: BlinkRequest,
     state: ScanState,
+    /// A keyboard request or RIS that the byte just stepped completed.
+    request: Option<Request>,
     /// Test-only: how many bytes this watcher's own `observe_byte`
     /// actually stepped through its per-byte state machine, as opposed
     /// to how many `observe`'s own fast path (below) skipped in one
@@ -477,6 +532,7 @@ impl CursorBlinkRequest {
         Self {
             fact: BlinkRequest::NoRequest,
             state: ScanState::Ground,
+            request: None,
             #[cfg(test)]
             bytes_stepped: 0,
         }
@@ -539,7 +595,12 @@ impl CursorBlinkRequest {
     /// as it already runs today; a `CsiState` carried in from an earlier
     /// call with any non-default field never reaches this branch, so it
     /// is excluded by construction, not by a separate check.
-    pub(crate) fn observe(&mut self, bytes: &[u8]) {
+    ///
+    /// The scan stops after the first byte that completes a keyboard
+    /// request or RIS. It returns how many bytes it took, up to and
+    /// including that one, with the request, or all of `bytes` and
+    /// `None`.
+    pub(crate) fn observe_until_request(&mut self, bytes: &[u8]) -> (usize, Option<Request>) {
         let mut i = 0;
         while i < bytes.len() {
             if matches!(self.state, ScanState::Ground) {
@@ -588,6 +649,19 @@ impl CursorBlinkRequest {
                 self.observe_byte(bytes[i]);
                 i += 1;
             }
+            if let Some(request) = self.request.take() {
+                return (i, Some(request));
+            }
+        }
+        (bytes.len(), None)
+    }
+
+    /// Scans all of `bytes`, whatever requests are among them.
+    #[cfg(test)]
+    pub(crate) fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let (taken, _) = self.observe_until_request(bytes);
+            bytes = &bytes[taken..];
         }
     }
 
@@ -651,6 +725,7 @@ impl CursorBlinkRequest {
                 // (`Terminal.fullReset`'s own `setCursorStyle(.default)`
                 // call).
                 self.fact = BlinkRequest::NoRequest;
+                self.request = Some(Request::Reset);
                 ScanState::Ground
             }
             b']' => ScanState::String(StringKind::Osc),
@@ -739,7 +814,11 @@ impl CursorBlinkRequest {
         }
 
         if is_final_byte(byte) {
-            if let Some(fact) = csi.resolve(byte).into_fact() {
+            let outcome = csi.resolve(byte);
+            if let CsiOutcome::Keyboard(request) = outcome {
+                self.request = Some(request);
+            }
+            if let Some(fact) = outcome.into_fact() {
                 self.fact = fact;
             }
             return ScanState::Ground;

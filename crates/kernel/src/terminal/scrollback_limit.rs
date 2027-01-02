@@ -203,3 +203,89 @@ fn the_limit_is_kept_on_very_wide_screens() {
         assert!(least >= 100, "{cols} columns: {least} of 100 kept");
     }
 }
+
+/// Every row a client can read now, as its id and text.
+fn rows_by_id(terminal: &Terminal) -> Vec<(steg_sdk::RowId, String)> {
+    let mut rows = Vec::new();
+    let mut id = terminal.oldest_row();
+    loop {
+        let page = terminal.page(id, 500).unwrap();
+        if page.rows.is_empty() {
+            return rows;
+        }
+        id.offset += page.rows.len() as u64;
+        rows.extend(
+            page.rows
+                .into_iter()
+                .map(|(id, row)| (id, row.iter().map(|run| run.text.as_str()).collect())),
+        );
+    }
+}
+
+fn assert_ids_still_read(terminal: &Terminal, before: &[(steg_sdk::RowId, String)]) {
+    let now: HashMap<_, _> = rows_by_id(terminal).into_iter().collect();
+    for (id, text) in before {
+        assert_eq!(now.get(id), Some(text), "{id:?}");
+    }
+}
+
+fn print_numbered(terminal: &mut Terminal, lines: std::ops::Range<usize>) {
+    for number in lines {
+        terminal.write(format!("n{number}\r\n").as_bytes());
+    }
+}
+
+#[test]
+fn row_ids_taken_before_a_raise_still_read() {
+    for (limit, alternate) in [(1_000, false), (1_000, true), (0, false), (0, true)] {
+        let mut terminal = Terminal::new(80, HEIGHT, limit).unwrap();
+        print_numbered(&mut terminal, 0..3_000);
+        let before = rows_by_id(&terminal);
+        let oldest = terminal.oldest_row();
+        if alternate {
+            terminal.write(b"\x1b[?1049h");
+        }
+        terminal.raise_scrollback_limit(10_000).unwrap();
+        if alternate {
+            terminal.write(b"\x1b[?1049l");
+        }
+        assert_eq!(terminal.oldest_row(), oldest, "nothing came back or went");
+
+        // The last row read is the blank one the next line is printed on.
+        let before = &before[..before.len() - 1];
+        print_numbered(&mut terminal, 3_000..8_000);
+        assert_ids_still_read(&terminal, before);
+        // Changes of height that drop nothing keep the epoch.
+        for height in [10, 60, HEIGHT] {
+            terminal.resize(80, height).unwrap();
+        }
+        assert_ids_still_read(&terminal, before);
+    }
+}
+
+#[test]
+fn a_raised_limit_is_kept_through_later_resizes() {
+    for limit in [0, 100] {
+        let mut terminal = Terminal::new(80, HEIGHT, limit).unwrap();
+        print_numbered(&mut terminal, 0..2_000);
+        terminal.raise_scrollback_limit(10_000).unwrap();
+        for (cols, rows) in [(80, 10), (200, HEIGHT), (40, HEIGHT)] {
+            terminal.resize(cols, rows).unwrap();
+            let (least, _) = swing(&mut terminal, 10_000, enough(10_000, cols), |_| {
+                "x\r\n".into()
+            });
+            assert!(least >= 10_000, "{cols}x{rows}: {least} kept");
+        }
+    }
+}
+
+#[test]
+fn a_lower_limit_does_not_lower_the_one_it_has() {
+    let mut terminal = Terminal::new(80, HEIGHT, 5_000).unwrap();
+    print_numbered(&mut terminal, 0..4_000);
+    let before = rows_by_id(&terminal);
+    for lines in [0, 100, 5_000] {
+        terminal.raise_scrollback_limit(lines).unwrap();
+    }
+    assert_eq!(rows_by_id(&terminal), before);
+}

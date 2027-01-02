@@ -214,10 +214,21 @@ impl Tree {
         self.shell_name = name;
     }
 
-    /// Says how many lines of history each pane made from now on keeps
-    /// (`keep-more-scrollback` R3). Panes already here keep what they have.
-    pub const fn set_new_pane_scrollback_limit(&mut self, lines: usize) {
+    /// Takes `lines` as the limit for new panes, and raises every pane that keeps less
+    /// (`keep-more-scrollback` R4). No pane's limit is lowered (R5). Gives the panes raised.
+    pub fn apply_scrollback_limit(&mut self, lines: usize) -> Vec<PaneId> {
         self.new_pane_scrollback_limit = lines;
+        self.sessions
+            .iter_mut()
+            .flat_map(Session::tabs_mut)
+            .flat_map(Tab::panes_mut)
+            .filter_map(|pane| {
+                (pane.scrollback_limit() < lines).then(|| {
+                    pane.set_scrollback_limit(lines);
+                    pane.id()
+                })
+            })
+            .collect()
     }
 
     /// Has every identifier from now on minted from `first` or above. It

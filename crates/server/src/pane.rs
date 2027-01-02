@@ -615,6 +615,8 @@ enum PaneCommand {
     SetKeyboard(bool),
     /// What a colour question is answered with, for `Terminal::set_theme_colours`.
     SetThemeColours(ThemeColours),
+    /// A higher limit of history, for `Terminal::raise_scrollback_limit`.
+    RaiseScrollbackLimit(usize),
     /// Bytes for the program's standard input.
     Input(Vec<u8>),
     /// Input from `pane.send`, which is answered with what became of it.
@@ -885,6 +887,12 @@ impl PaneHandle {
     /// Says what colours a program that asks is told.
     pub(crate) fn set_theme_colours(&self, colours: ThemeColours) {
         let _ = self.commands.send(PaneCommand::SetThemeColours(colours));
+    }
+
+    /// Has the pane keep `lines` of history from the output queued after this. A pane whose
+    /// worker has gone keeps nothing to raise.
+    pub(crate) fn raise_scrollback_limit(&self, lines: usize) {
+        let _ = self.commands.send(PaneCommand::RaiseScrollbackLimit(lines));
     }
 
     /// Resizes the pane's terminal and, if a program is running, the
@@ -1737,6 +1745,9 @@ fn worker_loop(
                 send_replies(&mut terminal, current.as_ref());
             }
             PaneCommand::SetThemeColours(colours) => terminal.set_theme_colours(colours),
+            PaneCommand::RaiseScrollbackLimit(lines) => {
+                let _ = terminal.raise_scrollback_limit(lines);
+            }
             PaneCommand::Resize(cols, rows) => {
                 let _ = terminal.resize(cols, rows);
                 if let Some(running) = &current {

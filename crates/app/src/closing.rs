@@ -448,6 +448,7 @@ mod tests {
             program_status: Some(RUNNING.to_owned()),
             blocks_close,
             restored: None,
+            scrollback_limit: None,
             ..record(id, SHELL)
         }
     }
@@ -471,6 +472,7 @@ mod tests {
             exit_code,
             blocks_close: blocks,
             restored: None,
+            scrollback_limit: None,
             ..record(id, program)
         }
     }

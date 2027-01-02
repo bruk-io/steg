@@ -59,6 +59,11 @@ pub(super) fn pane_fields() -> Vec<Field> {
             "Whether it was restored and nothing has been typed or sent into it since. Absent \
              when the server does not say",
         ),
+        field(
+            "scrollback_limit",
+            ValueKind::Integer,
+            "How many lines of history it keeps. Absent when the server does not say",
+        ),
     ]
 }
 

@@ -104,6 +104,7 @@ pub(super) fn record_for(
         // Needs the live panes, which this is not given: `Runtime` fills it in.
         blocks_close: None,
         restored: Some(pane.restored()),
+        scrollback_limit: u32::try_from(pane.scrollback_limit()).ok(),
     }
 }
 

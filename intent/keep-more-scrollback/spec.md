@@ -24,7 +24,7 @@ that is accepted reads back in plain digits, so `+500` reads back as `500`.
 ### R3: A new pane keeps as much history as the setting says when it is made
 
 It keeps at least that many of its newest lines of history. It may keep somewhat more, up to one
-of the terminal engine's pages, as it does today. A pane made by any client, in any way, follows
+of the terminal engine's pages. A pane made by any client, in any way, follows
 this.
 
 ### R4: Raising the limit applies to panes that already exist
@@ -98,8 +98,8 @@ Read on `main` at `cac30b60`. This implements doc-9 R15 and doc-10 R80 and ends 
 no requirement of an earlier intent. `a-window-to-work-in.R61` calls the theme the only setting
 "for now", and `a-window-to-work-in.R36` says each further setting joins the palette with the work
 that builds it. No decision record needs changing: decision-9 holds as written. decision-3 records
-that the engine of its spike bounded scrollback in bytes; the kernel now sets a line limit and no
-byte limit (`crates/kernel/src/terminal.rs`), and the choice of engine is unaffected.
+that the engine of its spike bounded scrollback in bytes; the kernel now sets a line limit, and a byte
+limit of 0 only where the line limit is 0 (`crates/kernel/src/terminal.rs`), and the choice of engine is unaffected.
 
 **The setting.** `crates/sdk/src/setting.rs` gains a `scrollback-lines` entry of kind `Integer`,
 with the default and the maximum as named constants that the kernel and the app read.
@@ -114,7 +114,8 @@ pane is made (`crates/kernel/src/tree.rs`) and only ever raised. The server pass
 pane's worker when it starts one (`crates/server/src/runtime/start.rs`). When the value in force rises, whether by `setting set`,
 `setting unset` or `config reload`, the runtime (`crates/server/src/runtime/mod.rs`) sends each worker the new
 number, on the same queue as the worker's other commands, and the kernel's `Terminal` sets it on
-the engine. The engine's `set_scrollback_max_lines`
+the engine, with one page of rows added so that at least the limit is kept, and lifting the byte
+limit when it raises from 0. The engine's `set_scrollback_max_lines`
 (`third_party/ghostty-vt-patched/src/terminal.rs`) takes a new value on a live terminal, and
 `Terminal::split_bound` already reads the limit from the engine each time.
 

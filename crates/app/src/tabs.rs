@@ -449,7 +449,7 @@ pub(crate) struct NameEdit<'a> {
 impl NameEdit<'_> {
     /// The field, `width` wide. A press on it goes no further: nothing is clicked and the window
     /// does not move.
-    fn draw(self, width: Pixels, theme: &Theme) -> gpui::AnyElement {
+    pub(crate) fn draw(self, width: Pixels, theme: &Theme) -> gpui::AnyElement {
         let Self {
             thing,
             field,

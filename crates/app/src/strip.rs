@@ -1,12 +1,13 @@
 //! The strip at the top of the window stands in for macOS's title bar: what a press on it has
 //! begun, decided without a window. It also knows
 //! a double click on a tab's name or the open session's, which takes both presses to be on that
-//! name. The session's name is still empty bar for a drag.
+//! name. Along the top the session's name is still empty bar for a drag; in the side bar it is
+//! part of its row.
 //!
 //! Every press is judged afresh. The window records it first, before anything can stop it, and
 //! only the bar's own listener, last in the same press, can make it one on empty bar.
 
-use steg_sdk::TabId;
+use steg_sdk::{SessionId, TabId};
 
 /// What macOS is asked to do with the window, as its own title bar would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ enum Place {
     TabName(TabId),
     /// The open session's name, which is part of the empty bar for a drag only.
     SessionName,
+    /// The name in the open session's row of the side bar, which is part of that control.
+    RowName(SessionId),
     EmptyBar,
 }
 
@@ -50,7 +53,7 @@ impl Strip {
     /// The press is on a control in the bar. Heard before [`Self::press_on_bar`].
     pub(crate) fn press_on_control(&mut self) {
         // The tab around a name hears of the press after the name has.
-        if !matches!(self.latest, Place::TabName(_)) {
+        if !matches!(self.latest, Place::TabName(_) | Place::RowName(_)) {
             self.latest = Place::Control;
         }
     }
@@ -69,10 +72,18 @@ impl Strip {
         click_count == 2 && self.before == self.latest
     }
 
+    /// The left button went down on the name in the side bar's row of `session`, which is the
+    /// open one. Returns whether this is the second press of a double click whose first was on
+    /// that name too.
+    pub(crate) fn press_on_row_name(&mut self, session: SessionId, click_count: usize) -> bool {
+        self.latest = Place::RowName(session);
+        click_count == 2 && self.before == self.latest
+    }
+
     /// The left button went down on the bar, on a control or not.
     pub(crate) fn press_on_bar(&mut self, click_count: usize) -> Option<TitleBarAction> {
         match self.latest {
-            Place::Control | Place::TabName(_) => return None,
+            Place::Control | Place::TabName(_) | Place::RowName(_) => return None,
             // The second press of a double click there renames, and the field is under the
             // pointer from then on.
             Place::SessionName => {
@@ -104,7 +115,7 @@ impl Strip {
 
 #[cfg(test)]
 mod tests {
-    use steg_sdk::TabId;
+    use steg_sdk::{SessionId, TabId};
 
     use super::{Strip, TitleBarAction};
 
@@ -207,6 +218,27 @@ mod tests {
         // The session's name, then a tab's.
         press_session_name(&mut strip, 1);
         assert!(!press_name(&mut strip, 1, 2));
+    }
+
+    fn press_row_name(strip: &mut Strip, click_count: usize) -> bool {
+        strip.press();
+        let is_double = strip.press_on_row_name(SessionId::from_raw(1), click_count);
+        strip.press_on_control();
+        assert_eq!(strip.press_on_bar(click_count), None);
+        assert_eq!(strip.movement(true), None);
+        is_double
+    }
+
+    #[test]
+    fn a_rows_name_never_moves_the_window_and_takes_both_presses_of_a_double_click() {
+        let mut strip = Strip::default();
+        assert!(!press_row_name(&mut strip, 1));
+        assert!(press_row_name(&mut strip, 2));
+        // The rest of a double click that began on the row before it was the open one.
+        press_control(&mut strip, 1);
+        assert!(!press_row_name(&mut strip, 2));
+        press_empty(&mut strip, 1);
+        assert!(!press_row_name(&mut strip, 2));
     }
 
     #[test]

@@ -290,6 +290,7 @@ fn attaching_to_a_filled_tab_draws_the_fill(cx: &mut TestAppContext) {
         terminal_font: crate::font_setting::TerminalFont::default(),
         terminal_themes: crate::theme_colours::TerminalThemes::default(),
         cursor_animation_enabled: true,
+        program_clipboard: None,
         option_key: crate::option_key::OptionKey::default(),
         pending_tree_events: Vec::new(),
     };

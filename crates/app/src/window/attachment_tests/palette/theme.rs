@@ -205,6 +205,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             terminal_font: crate::font_setting::TerminalFont::default(),
             terminal_themes: crate::theme_colours::TerminalThemes::default(),
             cursor_animation_enabled: true,
+            program_clipboard: None,
             option_key: OptionKey::Alt,
             pending_tree_events: events.chain([last]).collect(),
         };

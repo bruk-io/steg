@@ -15,11 +15,11 @@ wait_ms = 500
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 46 }
+expect_palette = { typed = ">", rows = 47 }
 
 [[step]]
 key = "s"
-expect_palette = { typed = ">s", rows = 29 }
+expect_palette = { typed = ">s", rows = 30 }
 
 [[step]]
 key = "w"
@@ -46,22 +46,22 @@ call = "tab.show"
 
 [[step]]
 key = "cmd-,"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 wait_ms = 200
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "enter"
@@ -85,23 +85,23 @@ target = "option-key"
 
 [[step]]
 key = "cmd-,"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "down"
-expect_palette = { typed = ">settings", rows = 6 }
+expect_palette = { typed = ">settings", rows = 7 }
 
 [[step]]
 key = "enter"

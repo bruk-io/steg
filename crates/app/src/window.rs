@@ -37,6 +37,7 @@ use crate::actions::{
 use crate::bar_setting::{self, BarPosition};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
+use crate::clipboard_setting::{self, ClipboardSetting};
 use crate::clock::{Clock, SystemClock};
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::divider::{self, Divider, Drag};
@@ -55,10 +56,11 @@ use crate::mouse::{self, Decision, Gesture, MouseDownOutcome, PointerCapture};
 use crate::option_key::{self, OptionKey};
 use crate::palette::{self, Palette, Question};
 use crate::pointer::{Pointer, PointerChange};
+use crate::reach::{Gathered, Pending};
 use crate::rename::Renaming;
 use crate::scrollback::Scrollback;
 use crate::scrolls::{Owner, Scrolls};
-use crate::selection::{CellPoint, Granularity, ScreenRows, Selection};
+use crate::selection::{Begun, CellPoint, Granularity, ScreenRows, Selection};
 use crate::sessions;
 use crate::side_bar;
 use crate::size::{self, GridSize};
@@ -131,6 +133,8 @@ struct AttachedState {
     /// The text selected in this pane, if any. Shared with the paint closure like `model`
     /// and `scrollback`, so the highlight is read at the moment it is drawn.
     selection: Rc<RefCell<Option<Selection>>>,
+    /// A double-click or triple-click waiting for rows, during which nothing is selected.
+    reaching: RefCell<Option<Pending>>,
     /// `a-window-to-work-in` task 11's own half of the two-fact removal rule: `true` once
     /// a fresh layout no longer names this pane, before its own `Ended` has arrived. Kept
     /// drawn either way; `Ended`'s own arm (`handle_client_event`) is what actually removes
@@ -265,6 +269,9 @@ struct Attachment {
     /// The server's `bar-position`, or `None` from one without it: then nothing offers to move
     /// the bar (`put-the-bar-on-the-side` R6).
     bar_position: Option<BarPosition>,
+    /// The server's `program-clipboard` setting, or `None` when it has not said: each attach
+    /// gives it anew.
+    program_clipboard: Option<ClipboardSetting>,
     /// The server's `option-key` setting. Here and not beside the window's theme, as every place
     /// a key becomes bytes has the attachment.
     option_key: OptionKey,
@@ -654,6 +661,34 @@ impl Phase {
         }
     }
 
+    /// A held button moving. `None` with no pane holding it, and otherwise whether to repaint.
+    fn move_pointer(&mut self, event: &MouseMoveEvent) -> Option<bool> {
+        let (state, writer) = self.capturing_pane_and_writer_mut()?;
+        let effect = drag_in_pane(state, event);
+        if let Some(bytes) = effect.report {
+            writer.send_input(state.stream, bytes);
+        }
+        self.drive_reaches();
+        Some(effect.repaint)
+    }
+
+    /// A held button coming up, as [`Self::move_pointer`].
+    fn release_pointer(&mut self, event: &MouseUpEvent) -> Option<bool> {
+        let (state, writer) = self.capturing_pane_and_writer_mut()?;
+        let effect = release_in_pane(state, event);
+        if let Some(bytes) = effect.report {
+            writer.send_input(state.stream, bytes);
+        }
+        self.drive_reaches();
+        Some(effect.repaint)
+    }
+
+    fn drive_reaches(&mut self) {
+        if let Self::Attached(attachment) = self {
+            drive_reaches(attachment);
+        }
+    }
+
     /// [`Self::current_pane_and_writer_mut`]'s read-only half, for the two call sites
     /// that read the current pane's state but send nothing (`on_key_down`'s cursor-fade
     /// check, `bounds_for_range`).
@@ -690,6 +725,12 @@ impl Phase {
         let Self::Attached(attachment) = self else {
             return Pressed::default();
         };
+        // A new left press ends any press still waiting for rows, in whichever pane.
+        if event.button == gpui::MouseButton::Left {
+            for state in attachment.panes.values() {
+                state.reaching.take();
+            }
+        }
         if attachment.palette.is_some() {
             return Pressed::default();
         }
@@ -791,6 +832,7 @@ impl Phase {
             MouseDownOutcome::Ordinary(_) if on_caption => false,
             MouseDownOutcome::Ordinary(_) => press_in_pane(state, event),
         };
+        drive_reaches(attachment);
         Pressed {
             handled: true,
             repaint,
@@ -856,6 +898,7 @@ impl Phase {
             // Never the answer for a wheel.
             Decision::Select => false,
         };
+        drive_reaches(attachment);
         Some(repaint)
     }
 
@@ -909,6 +952,7 @@ impl Phase {
         let cell = cell_for_captured_event(state, position);
         let extended = (state.pointer_capture.moved(cell) || view_top(state) != before)
             && extend_selection(state, cell);
+        drive_reaches(attachment);
         Some(moved || extended)
     }
 
@@ -1104,6 +1148,27 @@ impl Phase {
         if let Some(tab) = tabs::chosen(&attachment.tabs, from, action) {
             self.focus_tab(tab);
         }
+    }
+
+    /// Whether programs may copy, as the server said.
+    fn program_clipboard(&self) -> Option<ClipboardSetting> {
+        match self {
+            Self::Attached(attachment) => attachment.program_clipboard,
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// Takes the `program-clipboard` setting from `event`, if it is about that. Returns whether it
+    /// was.
+    fn follow_program_clipboard(&mut self, event: &ClientEvent) -> bool {
+        if let Self::Attached(attachment) = self
+            && let ClientEvent::Tree(event) = event
+            && let Some(value) = ClipboardSetting::told_by(event)
+        {
+            attachment.program_clipboard = value;
+            return true;
+        }
+        false
     }
 
     /// What Option with a printable key does: the server's, or the default with no server.
@@ -1751,6 +1816,7 @@ impl Phase {
         {
             find.screen_changed(find_view(state));
         }
+        drive_reaches(attachment);
         self.follow_find();
         true
     }
@@ -4407,6 +4473,7 @@ impl AppWindow {
                     scroll_carry: Cell::new(0.0),
                     pointer_capture: PointerCapture::default(),
                     selection: Rc::default(),
+                    reaching: RefCell::default(),
                     layout_gone: false,
                     run: pane_attachment.run,
                     asked: 0,
@@ -4510,6 +4577,7 @@ impl AppWindow {
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
+            program_clipboard: attached.program_clipboard,
             option_key: attached.option_key,
             bar_position: attached.bar_position,
             lines: OpenLines::default(),
@@ -4609,6 +4677,9 @@ impl AppWindow {
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         self.phase.follow_option_key(&event);
+        if self.phase.follow_program_clipboard(&event) {
+            cx.notify();
+        }
         self.phase.follow_bar_position(&event);
         if let ClientEvent::CallReply { tag, result } = &event
             && self.terminal_themes.answered(*tag, result)
@@ -4872,6 +4943,7 @@ impl Phase {
             }
             Err(_error) => state.scrollback.borrow_mut().fail_fetch(),
         }
+        drive_reaches(attachment);
         true
     }
 
@@ -5016,6 +5088,15 @@ impl Phase {
     }
 
     fn take_call_reply(&mut self, tag: CallTag, result: Result<Value, steg_sdk::ApiError>) -> bool {
+        if let Self::Attached(attachment) = self
+            && attachment
+                .panes
+                .values()
+                .any(|state| take_reach_page(state, tag, &result))
+        {
+            drive_reaches(attachment);
+            return true;
+        }
         if self.handle_new_session_reply(tag, &result) {
             return false;
         }
@@ -5661,6 +5742,7 @@ impl Phase {
                     scroll_carry: Cell::new(0.0),
                     pointer_capture: PointerCapture::default(),
                     selection: Rc::default(),
+                    reaching: RefCell::default(),
                     layout_gone: false,
                     run: attached.run,
                     asked: tag,
@@ -6201,6 +6283,7 @@ impl AppWindow {
             | Action::EndSession
             | Action::SetTheme
             | Action::SetTerminalTheme(_)
+            | Action::SetProgramClipboard
             | Action::SetOptionKey
             | Action::SetCursorAnimation
             | Action::MoveBar(_)
@@ -6236,6 +6319,12 @@ impl AppWindow {
             }
             Action::SetTerminalTheme(appearance) => {
                 self.minding_composition(|this| this.phase.ask_terminal_theme(appearance));
+                cx.notify();
+            }
+            Action::SetProgramClipboard => {
+                self.minding_composition(|this| {
+                    this.phase.ask_setting(&clipboard_setting::CHOICES);
+                });
                 cx.notify();
             }
             Action::SetOptionKey => {
@@ -6408,15 +6497,11 @@ impl AppWindow {
             }
             return;
         }
-        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
+        let Some(repaint) = self.phase.release_pointer(event) else {
             return;
         };
         self.drag_scroll = None;
-        let effect = release_in_pane(state, event);
-        if let Some(bytes) = effect.report {
-            writer.send_input(state.stream, bytes);
-        }
-        if effect.repaint {
+        if repaint {
             cx.notify();
         }
     }
@@ -6435,14 +6520,10 @@ impl AppWindow {
             }
             return;
         }
-        let Some((state, writer)) = self.phase.capturing_pane_and_writer_mut() else {
+        let Some(repaint) = self.phase.move_pointer(event) else {
             return;
         };
-        let effect = drag_in_pane(state, event);
-        if let Some(bytes) = effect.report {
-            writer.send_input(state.stream, bytes);
-        }
-        if effect.repaint {
+        if repaint {
             cx.notify();
         }
         self.scroll_with_drag(event.position, cx);
@@ -6537,14 +6618,20 @@ fn press_in_pane(state: &mut AttachedState, event: &MouseDownEvent) -> bool {
     if !selects {
         return cleared;
     }
-    let selection = Selection::begin(
+    let begun = Selection::start(
         cell_point(state, cell),
         Granularity::from_click_count(event.click_count),
         &ScreenRows::new(&state.model.borrow(), &state.scrollback.borrow()),
     );
-    let begun = selection.is_some();
+    let (selection, waiting) = match begun {
+        Some(Begun::Selected(selection)) => (Some(selection), None),
+        Some(Begun::Waiting(pending)) => (None, Some(pending)),
+        None => (None, None),
+    };
+    let selected = selection.is_some();
     *state.selection.borrow_mut() = selection;
-    cleared || begun
+    state.reaching.replace(waiting);
+    cleared || selected
 }
 
 /// The pointer moving with a button held. It follows what the press decided, never the mode
@@ -6675,6 +6762,10 @@ fn cell_point(state: &AttachedState, (column, row): (u16, u16)) -> CellPoint {
 fn extend_selection(state: &AttachedState, cell: (u16, u16)) -> bool {
     let to = cell_point(state, cell);
     let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+    if let Some(pending) = state.reaching.borrow_mut().as_mut() {
+        pending.target = to;
+        return false;
+    }
     state
         .selection
         .borrow_mut()
@@ -6682,9 +6773,9 @@ fn extend_selection(state: &AttachedState, cell: (u16, u16)) -> bool {
         .is_some_and(|selection| selection.extend(to, &ScreenRows::new(&model, &scrollback)))
 }
 
-/// Brings the pane's selection up to date with rows that have changed, and drops it if its
-/// text is gone.
-fn reconcile_selection(state: &AttachedState) {
+/// Brings the pane's selection, or the press waiting to make one, up to date with rows that
+/// have changed, and drops it if its text is gone. Returns whether the waiting one was made.
+fn reconcile_selection(state: &AttachedState) -> bool {
     let dragging = state.pointer_capture.selecting_cell().is_some();
     let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
     let screen = ScreenRows::new(&model, &scrollback);
@@ -6695,6 +6786,98 @@ fn reconcile_selection(state: &AttachedState) {
     {
         *selection = None;
     }
+    let mut reaching = state.reaching.borrow_mut();
+    let Some(pending) = reaching.as_mut() else {
+        return false;
+    };
+    if !pending.observe(&screen) {
+        *reaching = None;
+        return false;
+    }
+    let Some(made) = pending.resolve(&screen) else {
+        return false;
+    };
+    *reaching = None;
+    *selection = Some(made);
+    true
+}
+
+/// Asks for the page each pane's gesture wants, if none is already on its way. These are
+/// requests of their own: the scrollback's one request and the view are left alone.
+fn drive_reaches(attachment: &mut Attachment) {
+    let Attachment {
+        panes,
+        writer,
+        next_call_tag,
+        ..
+    } = attachment;
+    for state in panes.values() {
+        let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+        let screen = ScreenRows::new(&model, &scrollback);
+        let mut ask = |gathered: &mut Gathered| {
+            let Some((first, rows)) = gathered.next_request(&screen) else {
+                return;
+            };
+            let tag = next_call_tag.get();
+            next_call_tag.set(tag + 1);
+            let params = Map::from_iter([
+                ("target".to_owned(), Value::from(state.pane_target.clone())),
+                ("epoch".to_owned(), Value::from(first.epoch)),
+                ("offset".to_owned(), Value::from(first.offset)),
+                ("rows".to_owned(), Value::from(rows)),
+            ]);
+            writer.call(tag, "pane.page".to_owned(), params);
+            gathered.asked(tag, first, rows);
+        };
+        if let Some(pending) = state.reaching.borrow_mut().as_mut() {
+            ask(&mut pending.gathered);
+        }
+        if let Some(selection) = state.selection.borrow_mut().as_mut() {
+            ask(&mut selection.gathered);
+        }
+    }
+}
+
+/// Folds in the page one pane's gesture asked for, if `tag` is one. Returns whether it was.
+fn take_reach_page(
+    state: &AttachedState,
+    tag: CallTag,
+    result: &Result<Value, steg_sdk::ApiError>,
+) -> bool {
+    let page = || {
+        let value = result.as_ref().ok()?;
+        serde_json::from_value::<steg_sdk::Page>(value.clone()).ok()
+    };
+    {
+        let (model, scrollback) = (state.model.borrow(), state.scrollback.borrow());
+        let screen = ScreenRows::new(&model, &scrollback);
+        let mut reaching = state.reaching.borrow_mut();
+        let mut selection = state.selection.borrow_mut();
+        if let Some(pending) = reaching
+            .as_mut()
+            .filter(|pending| pending.gathered.is_waiting_for(tag))
+        {
+            match page() {
+                Some(page) => pending.gathered.landed(page, &screen),
+                None => *reaching = None,
+            }
+        } else if let Some(selection) = selection
+            .as_mut()
+            .filter(|selection| selection.gathered.is_waiting_for(tag))
+        {
+            match page() {
+                Some(page) => {
+                    selection.gathered.landed(page, &screen);
+                    selection.observe(&screen, state.pointer_capture.selecting_cell().is_some());
+                }
+                None => selection.gathered.refused(),
+            }
+        } else {
+            return false;
+        }
+    }
+    reconcile_selection(state);
+    true
 }
 
 /// Takes a dragged selection to the text now under a still pointer, if the view has moved
@@ -7968,6 +8151,7 @@ impl Render for AppWindow {
                             theme: &theme,
                             in_force: palette::InForce {
                                 theme: self.theme_setting,
+                                program_clipboard: self.phase.program_clipboard(),
                                 option_key: self.phase.option_key(),
                                 cursor_animation_enabled: self.cursor_animation_enabled,
                                 light_terminal_theme: self.terminal_themes.name(Appearance::Light),
@@ -9164,6 +9348,7 @@ mod force_release_every_pane_tests {
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
             selection: Rc::default(),
+            reaching: RefCell::default(),
             layout_gone: false,
             run: Some(1),
             asked: 0,
@@ -10335,6 +10520,7 @@ mod declare_sizes_for_layout_tests {
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
             selection: Rc::default(),
+            reaching: RefCell::default(),
             layout_gone: false,
             run: Some(1),
             asked: 0,
@@ -10628,6 +10814,7 @@ mod reconciliation_cycle_tests {
             scroll_carry: Cell::new(0.0),
             pointer_capture: PointerCapture::default(),
             selection: Rc::default(),
+            reaching: RefCell::default(),
             layout_gone: false,
             run: Some(1),
             asked: 0,
@@ -11734,6 +11921,7 @@ mod attachment_tests {
     use crate::tabs;
 
     mod palette;
+    mod reach;
     mod rename;
 
     #[gpui::test]
@@ -11880,6 +12068,7 @@ mod attachment_tests {
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
+            program_clipboard: None,
             option_key: OptionKey::default(),
             bar_position: None,
             lines: OpenLines::default(),
@@ -13773,12 +13962,16 @@ mod attachment_tests {
     #[test]
     fn nothing_acts_on_a_pane_while_a_tab_is_on_its_way() {
         let (mut phase, mut server) = two_panes_with_history([None, None]);
+        // The press is on the top row, which waits for a page if there may be rows above it.
+        history_from(&mut phase, 100);
         let whole_row = MouseDownEvent {
             click_count: 3,
             ..left_press(100.0, 50.0)
         };
         phase.press(&whole_row);
         assert!(phase.text_to_copy().is_some());
+        // Rows to scroll to again, or the wheel could move nothing in any case.
+        history_from(&mut phase, 0);
         phase.focus_tab(TabId::from_raw(2));
         assert_eq!(phase.text_to_copy(), None);
         let before = scrolled_to(&mut phase);
@@ -15142,6 +15335,17 @@ mod attachment_tests {
             apply_update(state, ScreenUpdate::Full { screen, seq: 1 });
         }
         (phase, server)
+    }
+
+    /// Says that the first row there is, in pane 1 of [`two_panes_with_history`], is `oldest`.
+    fn history_from(phase: &mut Phase, oldest: u64) {
+        let state = attachment_of(phase)
+            .panes
+            .get_mut(&pane(1))
+            .expect("the pane");
+        let mut screen = screen(100, (100..105).map(line).collect(), None);
+        screen.oldest_row.offset = oldest;
+        apply_update(state, ScreenUpdate::Full { screen, seq: 2 });
     }
 
     const OVER_PANE_1: f32 = 150.0;

@@ -24,6 +24,7 @@ use crate::theme_setting::ThemeSetting;
 use crate::tooltip::{Places, Tooltips};
 use crate::window::{AppWindow, ClipboardItem, Palette, wanted_session};
 
+mod clipboard_setting;
 mod closing;
 mod colour;
 mod contrast;
@@ -185,6 +186,8 @@ fn every_way_of_reaching_a_pane_reaches_none_while_the_palette_is_open() {
 #[test]
 fn nothing_is_copied_while_the_palette_is_open() {
     let (mut phase, _server) = two_panes_with_history([None, None]);
+    // The press is on the top row, which waits for a page if there may be rows above it.
+    history_from(&mut phase, 100);
     phase.press(&MouseDownEvent {
         click_count: 3,
         ..left_press(100.0, 50.0)
@@ -1128,6 +1131,7 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Bar: Move to the side",
                 "Bar: Move to the top",
                 "Settings: Bar position\u{2026}",
+                "Settings: Copy from programs\u{2026}",
             ];
             !elsewhere.contains(title)
         })
@@ -1172,12 +1176,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(44));
+    assert_eq!(count(&mut shown), Some(45));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(44));
+    assert_eq!(count(&mut shown), Some(45));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

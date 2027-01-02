@@ -11,13 +11,13 @@
 //! fetches scrollback, so a selected row that scrolls off could not be read again. The
 //! highlight and the copied text both come from that copy, so they cannot disagree.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use steg_sdk::{Row, RowId};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::model::{Model, columns_per_grapheme, run_columns};
+use crate::reach::{Gathered, Pending, Reach, Read, reach};
 use crate::scrollback::Scrollback;
 
 /// The characters that end a word, besides whitespace and box drawing.
@@ -51,13 +51,13 @@ impl Granularity {
 /// A stretch of cells across one or more rows. `end.row` is the last row in it, and
 /// `end.column` is exclusive; `u16::MAX` there means "to the end of the row".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Span {
-    start: CellPoint,
-    end: CellPoint,
+pub(crate) struct Span {
+    pub(crate) start: CellPoint,
+    pub(crate) end: CellPoint,
 }
 
 impl Span {
-    fn on_row(row: RowId, columns: Range<u16>) -> Self {
+    pub(crate) fn on_row(row: RowId, columns: Range<u16>) -> Self {
         Self {
             start: CellPoint {
                 row,
@@ -120,12 +120,12 @@ impl<'a> ScreenRows<'a> {
     }
 
     /// The row `id` names, with the columns its line runs to if it wraps.
-    fn row(&self, id: RowId) -> Option<(&'a Row, Option<u16>)> {
+    pub(crate) fn row(&self, id: RowId) -> Option<(&'a Row, Option<u16>)> {
         let row = self.held.row_at(id, self.top_row, self.live)?;
         Some((row, self.held.wraps_at(id, self.top_row, self.live_wraps)))
     }
 
-    fn live_rows(&self) -> impl Iterator<Item = (RowId, (&'a Row, Option<u16>))> {
+    pub(crate) fn live_rows(&self) -> impl Iterator<Item = (RowId, (&'a Row, Option<u16>))> {
         let top_row = self.top_row;
         (top_row.offset..)
             .zip(self.live)
@@ -135,8 +135,17 @@ impl<'a> ScreenRows<'a> {
             })
     }
 
+    /// The first row there is to read: the alternate screen has no history.
+    pub(crate) fn floor(&self) -> RowId {
+        if self.alternate_screen {
+            self.top_row
+        } else {
+            self.oldest_row
+        }
+    }
+
     /// Whether `id` belongs on the live grid but past its end.
-    fn is_past_the_grid(&self, id: RowId) -> bool {
+    pub(crate) fn is_past_the_grid(&self, id: RowId) -> bool {
         id >= self.top_row && self.row(id).is_none()
     }
 }
@@ -154,40 +163,76 @@ pub(crate) struct Selection {
     /// so selects nothing.
     dragged: bool,
     alternate_screen: bool,
-    /// Every row in `range`, with the columns its line runs to if it wraps. During a drag, also every live row seen since the press, so the
-    /// pointer can still reach the ones that have scrolled off.
-    rows: BTreeMap<RowId, (Row, Option<u16>)>,
+    /// Holds every row in `range`, with the columns its line runs to if it wraps. During a
+    /// drag, also every live row seen since the press, so the pointer can still reach the ones
+    /// that have scrolled off. A word or line drag fetches through it.
+    pub(crate) gathered: Gathered,
+}
+
+/// What a press starts.
+pub(crate) enum Begun {
+    Selected(Selection),
+    /// The word or line may run into rows not held yet (R4, R5).
+    Waiting(Pending),
 }
 
 impl Selection {
-    /// Starts a selection at a press. `None` if the pressed row cannot be read.
+    /// The selection a press makes at once: `None` if the pressed row cannot be read, or rows
+    /// around it are needed first.
+    #[cfg(test)]
     pub(crate) fn begin(
         at: CellPoint,
         granularity: Granularity,
         screen: &ScreenRows<'_>,
     ) -> Option<Self> {
-        let (pressed, wraps) = screen.row(at.row)?;
-        let origin = Span::on_row(at.row, unit_at(pressed, at.column, granularity));
-        let mut rows: BTreeMap<RowId, (Row, Option<u16>)> = screen
-            .live_rows()
-            .map(|(id, (row, wraps))| (id, (row.clone(), wraps)))
-            .collect();
-        rows.insert(at.row, (pressed.clone(), wraps));
-        Some(Self {
+        match Self::start(at, granularity, screen)? {
+            Begun::Selected(selection) => Some(selection),
+            Begun::Waiting(_) => None,
+        }
+    }
+
+    /// Starts a selection at a press. `None` if the pressed row cannot be read.
+    pub(crate) fn start(
+        at: CellPoint,
+        granularity: Granularity,
+        screen: &ScreenRows<'_>,
+    ) -> Option<Begun> {
+        let mut pending = Pending::new(at, granularity, screen)?;
+        Some(match pending.resolve(screen) {
+            Some(selection) => Begun::Selected(selection),
+            None => Begun::Waiting(pending),
+        })
+    }
+
+    /// The selection of the unit `origin`, pressed at `at`, whose rows can all be read.
+    pub(crate) fn of(
+        origin: Span,
+        granularity: Granularity,
+        at: CellPoint,
+        alternate_screen: bool,
+        gathered: Gathered,
+        screen: &ScreenRows<'_>,
+    ) -> Self {
+        let mut selection = Self {
             granularity,
             origin,
             target: at,
             range: origin,
             dragged: false,
-            alternate_screen: screen.alternate_screen,
-            rows,
-        })
+            alternate_screen,
+            gathered,
+        };
+        selection.remember_range(screen);
+        selection
     }
 
     /// Moves the end to the cell the pointer reached. Returns whether what is selected
     /// changed.
     pub(crate) fn extend(&mut self, to: CellPoint, screen: &ScreenRows<'_>) -> bool {
         let before = (self.range, self.dragged);
+        if self.target != to {
+            self.gathered.try_again();
+        }
         self.target = to;
         self.reach_for_target(screen);
         self.dragged |= self.range != self.origin;
@@ -206,15 +251,28 @@ impl Selection {
         }
         if dragging {
             for (id, row) in screen.live_rows() {
-                self.refresh(id, row);
+                self.gathered.refresh(id, row);
             }
-            self.rows = self.rows.split_off(&screen.oldest_row);
+            self.gathered.rows = self.gathered.rows.split_off(&screen.oldest_row);
             // The target is an absolute row, so output scrolling under a still pointer does
             // not move the end, and a hole that has since filled is crossed.
             self.reach_for_target(screen);
             return true;
         }
-        self.is_selecting() && self.selected_text_is_unchanged(screen)
+        if !self.is_selecting() || !self.selected_text_is_unchanged(screen) {
+            return false;
+        }
+        // Let go of while rows were on their way: the range still reaches them when they land.
+        if self.gathered.is_wanting() {
+            self.extend(self.target, screen);
+        }
+        if !self.gathered.is_wanting() {
+            let range = self.range;
+            self.gathered
+                .rows
+                .retain(|id, _| range.columns_on(*id).is_some());
+        }
+        true
     }
 
     /// The columns to highlight on `row`, if any of it is selected.
@@ -223,7 +281,7 @@ impl Selection {
             return None;
         }
         let columns = self.range.columns_on(row)?;
-        Some(whole_cells(&self.rows.get(&row)?.0, columns))
+        Some(whole_cells(&self.gathered.rows.get(&row)?.0, columns))
     }
 
     /// The text to copy, or `None` when there is nothing but blanks to copy.
@@ -233,7 +291,7 @@ impl Selection {
         }
         let mut lines = Vec::new();
         let mut line = String::new();
-        for (id, (row, wraps)) in &self.rows {
+        for (id, (row, wraps)) in &self.gathered.rows {
             let Some(columns) = self.range.columns_on(*id) else {
                 continue;
             };
@@ -257,8 +315,7 @@ impl Selection {
     /// compared, so a new colour, or an edit beside it on the same row, does not end it.
     fn selected_text_is_unchanged(&mut self, screen: &ScreenRows<'_>) -> bool {
         let range = self.range;
-        self.rows.retain(|id, _| range.columns_on(*id).is_some());
-        for (id, (copy, copy_wraps)) in &mut self.rows {
+        for (id, (copy, copy_wraps)) in &mut self.gathered.rows {
             let Some((now, wraps)) = screen.row(*id) else {
                 continue;
             };
@@ -277,16 +334,23 @@ impl Selection {
         true
     }
 
-    /// Sets `range` from `origin` towards `target`, stopping at the first row that can be
-    /// neither read nor remembered. Going on past it would copy text with a line missing.
+    /// Sets `range` from `origin` towards `target`. A drag by cell stops at the first row
+    /// that can be neither read nor remembered: going on past it would copy text with a line
+    /// missing. A drag by word or line leaves the range as it was until every row of it is
+    /// held, and notes which one is wanted.
     fn reach_for_target(&mut self, screen: &ScreenRows<'_>) {
         let from = self.origin.start.row;
         let to = self.target.row;
         if from.epoch != to.epoch {
             return;
         }
-        let mut reached = from;
-        self.remember(from, screen);
+        // From whichever end of the unit pressed is nearer the target.
+        let mut reached = if to > from {
+            self.origin.end.row.min(to)
+        } else {
+            from
+        };
+        self.gathered.remember(reached, screen);
         while reached != to {
             let offset = if to > reached {
                 reached.offset + 1
@@ -294,44 +358,63 @@ impl Selection {
                 reached.offset - 1
             };
             let next = RowId { offset, ..reached };
-            if !self.remember(next, screen) {
+            if !self.gathered.remember(next, screen) {
                 break;
             }
             reached = next;
         }
-        let columns = match self.rows.get(&reached) {
-            Some((row, _)) if reached == to => unit_at(row, self.target.column, self.granularity),
-            // Stopped short: take the rest of the last row reached, down to its end or up to
-            // its first column.
-            _ if to > reached => 0..u16::MAX,
-            _ => 0..1,
-        };
-        self.range = self.origin.joined_with(Span::on_row(reached, columns));
-    }
-
-    /// Brings the copy of `id` up to date if the row can be read. Returns whether there is a
-    /// copy at all.
-    fn remember(&mut self, id: RowId, screen: &ScreenRows<'_>) -> bool {
-        match screen.row(id) {
-            Some(row) => {
-                self.refresh(id, row);
-                true
-            }
-            None => self.rows.contains_key(&id),
-        }
-    }
-
-    fn refresh(&mut self, id: RowId, (row, wraps): (&Row, Option<u16>)) {
-        match self.rows.get_mut(&id) {
-            Some((copy, copy_wraps)) => {
-                *copy_wraps = wraps;
-                if copy != row {
-                    copy.clone_from(row);
+        let target_unit = if self.granularity == Granularity::Cell {
+            let columns = match self.gathered.rows.get(&reached) {
+                Some((row, _)) if reached == to => {
+                    unit_at(row, self.target.column, self.granularity)
                 }
+                // Stopped short: take the rest of the last row reached, down to its end or up
+                // to its first column.
+                _ if to > reached => 0..u16::MAX,
+                _ => 0..1,
+            };
+            Span::on_row(reached, columns)
+        } else {
+            let mut wanted = Some(RowId {
+                offset: if to > reached {
+                    reached.offset + 1
+                } else {
+                    reached.offset.saturating_sub(1)
+                },
+                ..reached
+            });
+            if reached == to {
+                let found = reach(self.target, self.granularity, screen.floor(), |id| {
+                    self.gathered.read(screen, id)
+                });
+                wanted = match found {
+                    Reach::Needs(row) => Some(row),
+                    Reach::Span(unit) => {
+                        self.gathered.want(None);
+                        self.range = self.origin.joined_with(unit);
+                        self.remember_range(screen);
+                        return;
+                    }
+                };
             }
-            None => {
-                self.rows.insert(id, (row.clone(), wraps));
-            }
+            // A row that is not to be had is not waited for: output must not extend a
+            // selection later.
+            let wanted = wanted
+                .filter(|row| matches!(self.gathered.read(screen, *row), Read::Unheld))
+                .map(|row| (row, row < self.origin.start.row));
+            self.gathered.want(wanted);
+            return;
+        };
+        self.range = self.origin.joined_with(target_unit);
+    }
+
+    fn remember_range(&mut self, screen: &ScreenRows<'_>) {
+        for offset in self.range.start.row.offset..=self.range.end.row.offset {
+            let id = RowId {
+                offset,
+                ..self.range.start.row
+            };
+            self.gathered.remember(id, screen);
         }
     }
 }
@@ -366,7 +449,7 @@ fn whole_cells(row: &Row, columns: Range<u16>) -> Range<u16> {
 
 /// The columns of the unit under `column`. A delimiter, a blank or a cell past the end of the
 /// text is a unit by itself.
-fn unit_at(row: &Row, column: u16, granularity: Granularity) -> Range<u16> {
+pub(crate) fn unit_at(row: &Row, column: u16, granularity: Granularity) -> Range<u16> {
     let cell = whole_cells(row, column..column.saturating_add(1));
     match granularity {
         Granularity::Cell => cell,
@@ -386,6 +469,12 @@ fn unit_at(row: &Row, column: u16, granularity: Granularity) -> Range<u16> {
             word.filter(|word| overlap(word, &cell)).unwrap_or(cell)
         }
     }
+}
+
+/// Whether the cell at `column` holds a character of a word.
+pub(crate) fn is_word_at(row: &Row, column: u16) -> bool {
+    let cell = column..column.saturating_add(1);
+    cells(row).any(|(columns, grapheme)| overlap(&columns, &cell) && is_in_a_word(grapheme))
 }
 
 fn is_in_a_word(grapheme: &str) -> bool {
@@ -420,7 +509,7 @@ fn part_of_line(row: &Row, columns: Range<u16>, wraps: Option<u16>) -> String {
 
 /// The text of every character `columns` touches, without trailing blanks: a terminal row does
 /// not say whether those were ever written.
-fn text_in(row: &Row, columns: Range<u16>) -> String {
+pub(crate) fn text_in(row: &Row, columns: Range<u16>) -> String {
     let mut text = characters_in(row, &columns);
     text.truncate(text.trim_end().len());
     text
@@ -559,7 +648,11 @@ mod tests {
         }
 
         fn press(&self, at: CellPoint, clicks: usize) -> Selection {
-            Selection::begin(at, Granularity::from_click_count(clicks), &self.rows()).unwrap()
+            let granularity = Granularity::from_click_count(clicks);
+            match Selection::start(at, granularity, &self.rows()).unwrap() {
+                Begun::Selected(selection) => selection,
+                Begun::Waiting(_) => panic!("the press needs rows not held"),
+            }
         }
 
         /// A whole gesture: press, move, and the release that ends the drag.
@@ -724,7 +817,8 @@ mod tests {
 
     #[test]
     fn a_double_click_dragged_either_way_keeps_both_words_whole() {
-        let pane = Pane::showing(&["one two three"]);
+        let mut pane = Pane::showing(&["one two three"]);
+        pane.oldest_row = id(TOP);
         let selection = pane.drag(at(100, 5), at(100, 1), 2);
         assert_eq!(selection.text().as_deref(), Some("one two"));
         assert_eq!(pane.dragged_text(at(100, 5), at(100, 9), 2), "two three");
@@ -732,7 +826,8 @@ mod tests {
 
     #[test]
     fn a_triple_click_takes_the_row_and_dragging_adds_whole_rows() {
-        let pane = Pane::showing(&["one", "two", "three"]);
+        let mut pane = Pane::showing(&["one", "two", "three"]);
+        pane.oldest_row = id(TOP);
         let mut selection = pane.press(at(101, 1), 3);
         assert_eq!(selection.text().as_deref(), Some("two"));
         assert_eq!(selection.columns_on(id(101)), Some(0..u16::MAX));

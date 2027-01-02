@@ -186,6 +186,8 @@ fn every_way_of_reaching_a_pane_reaches_none_while_the_palette_is_open() {
 #[test]
 fn nothing_is_copied_while_the_palette_is_open() {
     let (mut phase, _server) = two_panes_with_history([None, None]);
+    // The press is on the top row, which waits for a page if there may be rows above it.
+    history_from(&mut phase, 100);
     phase.press(&MouseDownEvent {
         click_count: 3,
         ..left_press(100.0, 50.0)

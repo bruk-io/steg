@@ -817,7 +817,8 @@ mod tests {
 
     #[test]
     fn a_double_click_dragged_either_way_keeps_both_words_whole() {
-        let pane = Pane::showing(&["one two three"]);
+        let mut pane = Pane::showing(&["one two three"]);
+        pane.oldest_row = id(TOP);
         let selection = pane.drag(at(100, 5), at(100, 1), 2);
         assert_eq!(selection.text().as_deref(), Some("one two"));
         assert_eq!(pane.dragged_text(at(100, 5), at(100, 9), 2), "two three");
@@ -825,7 +826,8 @@ mod tests {
 
     #[test]
     fn a_triple_click_takes_the_row_and_dragging_adds_whole_rows() {
-        let pane = Pane::showing(&["one", "two", "three"]);
+        let mut pane = Pane::showing(&["one", "two", "three"]);
+        pane.oldest_row = id(TOP);
         let mut selection = pane.press(at(101, 1), 3);
         assert_eq!(selection.text().as_deref(), Some("two"));
         assert_eq!(selection.columns_on(id(101)), Some(0..u16::MAX));

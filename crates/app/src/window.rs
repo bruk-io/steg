@@ -13962,12 +13962,16 @@ mod attachment_tests {
     #[test]
     fn nothing_acts_on_a_pane_while_a_tab_is_on_its_way() {
         let (mut phase, mut server) = two_panes_with_history([None, None]);
+        // The press is on the top row, which waits for a page if there may be rows above it.
+        history_from(&mut phase, 100);
         let whole_row = MouseDownEvent {
             click_count: 3,
             ..left_press(100.0, 50.0)
         };
         phase.press(&whole_row);
         assert!(phase.text_to_copy().is_some());
+        // Rows to scroll to again, or the wheel could move nothing in any case.
+        history_from(&mut phase, 0);
         phase.focus_tab(TabId::from_raw(2));
         assert_eq!(phase.text_to_copy(), None);
         let before = scrolled_to(&mut phase);
@@ -15331,6 +15335,17 @@ mod attachment_tests {
             apply_update(state, ScreenUpdate::Full { screen, seq: 1 });
         }
         (phase, server)
+    }
+
+    /// Says that the first row there is, in pane 1 of [`two_panes_with_history`], is `oldest`.
+    fn history_from(phase: &mut Phase, oldest: u64) {
+        let state = attachment_of(phase)
+            .panes
+            .get_mut(&pane(1))
+            .expect("the pane");
+        let mut screen = screen(100, (100..105).map(line).collect(), None);
+        screen.oldest_row.offset = oldest;
+        apply_update(state, ScreenUpdate::Full { screen, seq: 2 });
     }
 
     const OVER_PANE_1: f32 = 150.0;

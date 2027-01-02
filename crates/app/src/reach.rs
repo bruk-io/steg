@@ -272,7 +272,11 @@ impl Gathered {
                         offset: newest.offset + 1,
                         ..newest
                     });
-                } else if newest >= wanted && !self.rows.contains_key(&wanted) {
+                } else if wanted >= asked.first
+                    && newest >= wanted
+                    && !self.rows.contains_key(&wanted)
+                {
+                    // Only a row the request covered: the want may have moved since.
                     self.gone.insert(wanted);
                 }
             }
@@ -579,6 +583,25 @@ mod tests {
         assert_eq!(
             requests((500, true), &[short, rest]),
             [Some((373, 128)), Some((375, 126)), None]
+        );
+    }
+
+    #[test]
+    fn a_page_does_not_say_a_row_it_was_not_asked_for_is_gone() {
+        let (held, live) = (Scrollback::new(), vec![row("live")]);
+        let screen = over_history(&held, &live, 0);
+        let mut gathered = Gathered::default();
+        gathered.want(Some((id(800), false)));
+        let (first, count) = gathered.next_request(&screen).expect("a request");
+        gathered.asked(1, first, count);
+        // The pointer has moved above the rows on their way.
+        gathered.want(Some((id(500), true)));
+        gathered.landed(page(&[(800, "a"), (801, "b")]), &screen);
+        assert!(matches!(gathered.read(&screen, id(500)), Read::Unheld));
+        let next = gathered.next_request(&screen);
+        assert_eq!(
+            next.map(|(first, count)| (first.offset, count)),
+            Some((373, 128))
         );
     }
 

@@ -1229,6 +1229,7 @@ mod tests {
         Scrollback::request_page(&mut writer, 7, "sess/tab-1/pane-1", first, 10);
 
         let server_reply = Page {
+            wraps: Vec::new(),
             rows: vec![
                 (row_id(0, 0), sample_row("hello")),
                 (row_id(0, 1), sample_row("world")),
@@ -1271,6 +1272,7 @@ mod tests {
         // (`Page`'s own doc), simulated here rather than actually built wide enough to
         // overflow a real frame.
         let first_reply = Page {
+            wraps: Vec::new(),
             rows: vec![
                 (row_id(3, 10), sample_row("ten")),
                 (row_id(3, 11), sample_row("eleven")),
@@ -1289,6 +1291,7 @@ mod tests {
         let next = row_id(3, 12);
         Scrollback::request_page(&mut writer, 7, "sess/tab-1/pane-1", next, 5);
         let second_reply = Page {
+            wraps: Vec::new(),
             rows: vec![
                 (row_id(3, 12), sample_row("twelve")),
                 (row_id(3, 13), sample_row("thirteen")),
@@ -1319,6 +1322,7 @@ mod tests {
 
         scrollback.apply_page(
             Page {
+                wraps: Vec::new(),
                 rows: vec![(row_id(0, 0), sample_row("stray"))],
             },
             24,
@@ -1347,7 +1351,10 @@ mod tests {
                 )
             })
             .collect();
-        scrollback.apply_page_for_test(Page { rows });
+        scrollback.apply_page_for_test(Page {
+            wraps: Vec::new(),
+            rows,
+        });
         scrollback
     }
 
@@ -1418,6 +1425,7 @@ mod tests {
     fn page_of(first: u64, count: u16) -> Page {
         let rows = (first..).take(usize::from(count));
         Page {
+            wraps: Vec::new(),
             rows: rows
                 .map(|offset| (row_id(0, offset), sample_row(&format!("row {offset}"))))
                 .collect(),
@@ -1571,6 +1579,7 @@ mod tests {
         // The old epoch's own reply lands late, naming rows under the retired epoch.
         scrollback.apply_page(
             Page {
+                wraps: Vec::new(),
                 rows: vec![(
                     RowId {
                         epoch: first.epoch,
@@ -1759,7 +1768,13 @@ mod tests {
                 return asked;
             };
             scrollback.begin_fetch(first, count);
-            scrollback.apply_page(Page { rows: Vec::new() }, 24);
+            scrollback.apply_page(
+                Page {
+                    wraps: Vec::new(),
+                    rows: Vec::new(),
+                },
+                24,
+            );
         }
         panic!("the same rows are asked for again and again");
     }
@@ -1870,6 +1885,7 @@ mod tests {
 
         scrollback.apply_page(
             Page {
+                wraps: Vec::new(),
                 rows: vec![(first, sample_row("row 999"))],
             },
             24,
@@ -1924,6 +1940,7 @@ mod tests {
         // A short reply: only 10 of the 20 rows asked for, but non-empty - the server's
         // own byte-budget trim, simulated here (`Page`'s own doc).
         let short_reply = Page {
+            wraps: Vec::new(),
             rows: (0..10)
                 .map(|index| (row_id(0, 970 + index), sample_row("x")))
                 .collect(),
@@ -1948,7 +1965,13 @@ mod tests {
         // where it asked (970..979, just received, have since been pruned) - a real,
         // if quick, sequence: nothing from 980 on is retained any more either.
         scrollback.observe_screen(row_id(0, 1000), row_id(0, 980), false);
-        scrollback.apply_page(Page { rows: Vec::new() }, 24);
+        scrollback.apply_page(
+            Page {
+                wraps: Vec::new(),
+                rows: Vec::new(),
+            },
+            24,
+        );
 
         assert_eq!(
             scrollback.fetch_decision(row_id(0, 1000), row_id(0, 980), 24),
@@ -1974,6 +1997,7 @@ mod tests {
             .expect("more should be requested, down to oldest_row");
         scrollback.begin_fetch(first, count);
         let short_reply = Page {
+            wraps: Vec::new(),
             rows: (0..10)
                 .map(|index| (row_id(0, 970 + index), sample_row("x")))
                 .collect(),
@@ -2012,7 +2036,13 @@ mod tests {
         assert_eq!((first, count), (row_id(0, 952), 48));
 
         scrollback.begin_fetch(first, count);
-        scrollback.apply_page(Page { rows: Vec::new() }, 24);
+        scrollback.apply_page(
+            Page {
+                wraps: Vec::new(),
+                rows: Vec::new(),
+            },
+            24,
+        );
 
         assert_eq!(
             scrollback.fetch_decision(row_id(0, 1050), row_id(0, 900), 24),
@@ -2037,7 +2067,13 @@ mod tests {
         // Before the reply lands, oldest_row advances past `first` - the rows this
         // request wanted were pruned in the meantime.
         scrollback.observe_screen(row_id(0, 1010), row_id(0, 980), false);
-        scrollback.apply_page(Page { rows: Vec::new() }, 24);
+        scrollback.apply_page(
+            Page {
+                wraps: Vec::new(),
+                rows: Vec::new(),
+            },
+            24,
+        );
 
         // fetch_decision must try again, from the corrected floor - not give up.
         let retried = scrollback.fetch_decision(row_id(0, 1010), row_id(0, 980), 24);
@@ -2058,7 +2094,13 @@ mod tests {
         // Entering the alternate screen returns the anchor to Live on its own (item 9) -
         // the reply for the request above still lands while it is active.
         scrollback.observe_screen(row_id(0, 1010), row_id(0, 0), true);
-        scrollback.apply_page(Page { rows: Vec::new() }, 24);
+        scrollback.apply_page(
+            Page {
+                wraps: Vec::new(),
+                rows: Vec::new(),
+            },
+            24,
+        );
 
         // Back on the primary screen (the anchor stays at Live - returning from the
         // alternate screen does not restore it, the same as a key press would not), the
@@ -2121,7 +2163,10 @@ mod tests {
             .map(|offset| (row_id(0, offset), sample_row("x")))
             .collect();
 
-        scrollback.apply_page_for_test(Page { rows });
+        scrollback.apply_page_for_test(Page {
+            wraps: Vec::new(),
+            rows,
+        });
 
         assert_eq!(
             scrollback.row(row_id(0, 0)),
@@ -2150,7 +2195,10 @@ mod tests {
         let initial_rows = (0..total)
             .map(|offset| (row_id(0, offset + 1000), sample_row("x"))) // offsets 1000..5095
             .collect();
-        scrollback.apply_page_for_test(Page { rows: initial_rows });
+        scrollback.apply_page_for_test(Page {
+            wraps: Vec::new(),
+            rows: initial_rows,
+        });
 
         // Scroll all the way back to the oldest held row (1000) - the edge a further
         // backward fetch would be answering.
@@ -2168,7 +2216,13 @@ mod tests {
             .map(|offset| (row_id(0, offset), sample_row("y")))
             .collect();
         scrollback.begin_fetch(row_id(0, 900), 100);
-        scrollback.apply_page(Page { rows: more_rows }, 24);
+        scrollback.apply_page(
+            Page {
+                wraps: Vec::new(),
+                rows: more_rows,
+            },
+            24,
+        );
 
         for offset in 900..1024 {
             assert!(
@@ -2391,6 +2445,7 @@ mod tests {
         scrollback.begin_fetch(row_id(0, 500), 2);
         scrollback.apply_page(
             Page {
+                wraps: Vec::new(),
                 rows: vec![
                     (row_id(0, 500), sample_row("island 0")),
                     (row_id(0, 501), sample_row("island 1")),
@@ -2461,6 +2516,7 @@ mod tests {
         scrollback.begin_fetch(first, count);
 
         let reply = Page {
+            wraps: Vec::new(),
             rows: (0..u64::from(count))
                 .map(|index| {
                     (
@@ -2513,6 +2569,7 @@ mod tests {
             };
             scrollback.begin_fetch(first, count);
             let reply = Page {
+                wraps: Vec::new(),
                 rows: (0..u64::from(count))
                     .map(|index| {
                         let offset = first.offset + index;
@@ -2554,6 +2611,7 @@ mod tests {
         // (975), leaving a gap (962..989) strictly between this reply and the row 990
         // already held.
         let short_reply = Page {
+            wraps: Vec::new(),
             rows: (0..20)
                 .map(|index| {
                     (
@@ -2592,6 +2650,7 @@ mod tests {
         );
         scrollback.begin_fetch(continuation.0, continuation.1);
         let fill = Page {
+            wraps: Vec::new(),
             rows: (0..28)
                 .map(|index| (row_id(0, 962 + index), sample_row(&format!("fill {index}"))))
                 .collect(),
@@ -2619,6 +2678,7 @@ mod tests {
 
         // A reply entirely of rows this struct already held - nothing new.
         let stale_reply = Page {
+            wraps: Vec::new(),
             rows: vec![(row_id(0, 1000), sample_row("row 0"))],
         };
         scrollback.apply_page(stale_reply, 24);
@@ -2731,6 +2791,7 @@ mod tests {
                         match next(&mut rng) % 4 {
                             0 => {
                                 let reply = Page {
+                                    wraps: Vec::new(),
                                     rows: (0..u64::from(count))
                                         .map(|index| {
                                             let offset = first.offset + index;
@@ -2743,6 +2804,7 @@ mod tests {
                             1 => {
                                 let short_count = u64::from(count / 2).max(1);
                                 let reply = Page {
+                                    wraps: Vec::new(),
                                     rows: (0..short_count)
                                         .map(|index| {
                                             let offset = first.offset + index;
@@ -2753,7 +2815,13 @@ mod tests {
                                 scrollback.apply_page(reply, 24);
                             }
                             2 => {
-                                scrollback.apply_page(Page { rows: Vec::new() }, 24);
+                                scrollback.apply_page(
+                                    Page {
+                                        wraps: Vec::new(),
+                                        rows: Vec::new(),
+                                    },
+                                    24,
+                                );
                             }
                             _ => {
                                 epoch += 1;
@@ -2766,6 +2834,7 @@ mod tests {
                                 );
                                 scrollback.apply_page(
                                     Page {
+                                        wraps: Vec::new(),
                                         rows: vec![(first, offset_row(first.offset))],
                                     },
                                     24,

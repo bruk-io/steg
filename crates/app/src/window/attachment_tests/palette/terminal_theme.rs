@@ -180,6 +180,7 @@ fn answer_pages(shown: &mut Shown<'_>) -> usize {
                         let rows = (first..first + count)
                             .map(|offset| (RowId { epoch: 0, offset }, red_row(offset)));
                         let page = Page {
+                            wraps: Vec::new(),
                             rows: rows.collect(),
                         };
                         let page = serde_json::to_value(page).expect("a page serialises");

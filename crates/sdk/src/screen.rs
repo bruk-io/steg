@@ -352,6 +352,14 @@ pub struct MouseMode {
 pub struct Screen {
     /// The screen's rows, top to bottom.
     pub rows: Vec<Row>,
+    /// The rows that wrap - whose text ran on into the next row at the right edge - each by
+    /// its position from the top of the screen, with the number of columns its line runs to:
+    /// the screen's width, or a column short of it before a wide character that did not fit.
+    /// Every cell up to there that a row's runs do not reach is one space of the line. No
+    /// other row wraps. A server too old to say sends none, and so no row is to be joined
+    /// (`copy-a-wrapped-line-as-one-line` R6, R9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wraps: Vec<(u16, u16)>,
     /// The cursor.
     pub cursor: Cursor,
     /// The terminal's size in whole cells, read fresh at the moment this
@@ -545,6 +553,11 @@ pub enum ScreenUpdate {
     Delta {
         /// Each changed row, by its position from the top of the screen.
         rows: Vec<(u16, Row)>,
+        /// Every row of the screen that wraps, as [`Screen::wraps`] has it - not only the
+        /// rows this update carries. It replaces the list a client holds; an older server
+        /// sends none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wraps: Vec<(u16, u16)>,
         /// The cursor, read on every call.
         cursor: Cursor,
         /// The pane's program's mouse-reporting mode, read on every call
@@ -636,7 +649,7 @@ pub const MAX_PAGE_ROWS: u16 = 128;
 /// A page of rows fetched by absolute identity (AC #2, #3; decision-2
 /// section 3's "a page request says which rows it wants and the answer
 /// says which rows it got").
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     /// The rows this page actually holds, each with its own id.
     ///
@@ -659,6 +672,11 @@ pub struct Page {
     /// until a reply comes back empty, which is the only signal that
     /// there is truly nothing more.
     pub rows: Vec<(RowId, Row)>,
+    /// The rows of [`rows`](Page::rows) that wrap, each with the columns its line runs to,
+    /// as [`Screen::wraps`] has it. The last row's entry says it runs on into the row after
+    /// the page. An older server sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wraps: Vec<(RowId, u16)>,
 }
 
 #[cfg(test)]
@@ -686,6 +704,7 @@ mod tests {
             ..sample_screen()
         };
         let delta = ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: on.cursor,
             mouse: on.mouse,
@@ -717,6 +736,72 @@ mod tests {
             panic!("still a delta");
         };
         assert!(!disambiguate_keys);
+    }
+
+    #[test]
+    fn an_update_without_wraps_reads_as_none_and_an_empty_list_is_not_sent() {
+        let screen = Screen {
+            wraps: vec![(0, 80)],
+            ..sample_screen()
+        };
+        let delta = ScreenUpdate::Delta {
+            rows: Vec::new(),
+            wraps: vec![(1, 79)],
+            cursor: screen.cursor,
+            mouse: screen.mouse,
+            bracketed_paste: screen.bracketed_paste,
+            application_cursor_keys: screen.application_cursor_keys,
+            disambiguate_keys: screen.disambiguate_keys,
+            alternate_screen: screen.alternate_screen,
+            top_row: screen.top_row,
+            oldest_row: screen.oldest_row,
+            seq: 1,
+        };
+        let page = Page {
+            rows: Vec::new(),
+            wraps: vec![(screen.top_row, 80)],
+        };
+        round_trips(&screen);
+        round_trips(&delta);
+        round_trips(&page);
+
+        let mut sent = serde_json::to_value(&screen).unwrap();
+        sent.as_object_mut().unwrap().remove("wraps");
+        assert_eq!(serde_json::from_value::<Screen>(sent).unwrap().wraps, []);
+        let mut sent = serde_json::to_value(&delta).unwrap();
+        sent["Delta"].as_object_mut().unwrap().remove("wraps");
+        let ScreenUpdate::Delta { wraps, .. } = serde_json::from_value(sent).unwrap() else {
+            panic!("still a delta");
+        };
+        assert_eq!(wraps, []);
+        let sent = serde_json::json!({"rows": []});
+        assert_eq!(
+            serde_json::from_value::<Page>(sent).unwrap(),
+            Page::default()
+        );
+
+        let screen = sample_screen();
+        assert!(screen.wraps.is_empty());
+        let delta = ScreenUpdate::Delta {
+            rows: Vec::new(),
+            wraps: Vec::new(),
+            cursor: screen.cursor,
+            mouse: screen.mouse,
+            bracketed_paste: screen.bracketed_paste,
+            application_cursor_keys: screen.application_cursor_keys,
+            disambiguate_keys: screen.disambiguate_keys,
+            alternate_screen: screen.alternate_screen,
+            top_row: screen.top_row,
+            oldest_row: screen.oldest_row,
+            seq: 1,
+        };
+        for sent in [
+            serde_json::to_value(&screen).unwrap(),
+            serde_json::to_value(&delta).unwrap()["Delta"].clone(),
+            serde_json::to_value(Page::default()).unwrap(),
+        ] {
+            assert!(sent.get("wraps").is_none(), "{sent}");
+        }
     }
 
     /// Exercises every field and every `CellStyle`-adjacent variant at
@@ -855,6 +940,7 @@ mod tests {
 
     fn sample_screen() -> Screen {
         Screen {
+            wraps: Vec::new(),
             rows: every_underline_and_wide_style()
                 .into_iter()
                 .map(|style| {
@@ -1040,6 +1126,7 @@ mod tests {
     #[test]
     fn screen_update_delta_round_trips() {
         round_trips(&ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: vec![(0, sample_screen().rows[0].clone()), (2, vec![])],
             cursor: sample_screen().cursor,
             mouse: None,
@@ -1068,6 +1155,7 @@ mod tests {
     #[test]
     fn a_page_with_several_rows_from_different_epochs_round_trips() {
         round_trips(&Page {
+            wraps: Vec::new(),
             rows: vec![
                 (
                     RowId {
@@ -1106,7 +1194,10 @@ mod tests {
     /// of an empty `Vec`.
     #[test]
     fn a_page_with_every_row_gone_round_trips() {
-        round_trips(&Page { rows: Vec::new() });
+        round_trips(&Page {
+            wraps: Vec::new(),
+            rows: Vec::new(),
+        });
     }
 
     /// Exercises every `MouseTracking` variant, so a forgotten
@@ -1188,6 +1279,7 @@ mod tests {
     #[test]
     fn screen_update_delta_with_every_input_mode_fact_on_round_trips() {
         round_trips(&ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: vec![(0, sample_screen().rows[0].clone())],
             cursor: sample_screen().cursor,
             mouse: Some(MouseMode {

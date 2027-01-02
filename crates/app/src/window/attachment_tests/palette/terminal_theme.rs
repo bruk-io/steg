@@ -316,3 +316,160 @@ fn the_first_frame_with_a_pane_is_drawn_in_the_theme_read_at_the_opening(cx: &mu
     assert!(shown.backgrounds(colour(NIGHT.1)) >= 1);
     assert_eq!(shown.backgrounds(dark_red()), 0);
 }
+
+/// The middle of the second row of a step, from the top of the window, as `theme.rs` has it.
+const SECOND_ROW: f32 = 232.0;
+
+impl Shown<'_> {
+    /// Opens the settings with Cmd-comma and runs the row `downs` below the first.
+    fn runs_setting(&mut self, downs: usize) {
+        self.press("cmd-,", false);
+        for _ in 0..downs {
+            self.press("down", false);
+        }
+        self.press("enter", false);
+        self.let_go("enter");
+    }
+
+    fn step_says(&mut self) -> Option<(String, usize)> {
+        self.with(|window, _, _| window.phase.palette()?.shown())
+    }
+
+    fn palette_is_closed(&mut self) -> bool {
+        self.with(|window, _, _| !is_open(&window.phase))
+    }
+
+    /// Every `theme.list` and `setting.set` sent and not read yet, by method, with what a set
+    /// gave. Nothing may have been typed into a pane.
+    fn step_calls(&mut self) -> Vec<(String, String, String)> {
+        self.with(|window, _, _| mark(&mut window.phase));
+        let mut calls = Vec::new();
+        loop {
+            match self.server.next() {
+                Sent::Typed { bytes, .. } if bytes == b"mark" => return calls,
+                Sent::Call(method, params) if method == "theme.list" || method == "setting.set" => {
+                    let text = |name| params.get(name).and_then(Value::as_str);
+                    let target = text("target").unwrap_or_default().to_owned();
+                    let value = text("value").unwrap_or_default().to_owned();
+                    calls.push((method, target, value));
+                }
+                Sent::Call(..) => {}
+                typed @ Sent::Typed { .. } => panic!("{typed:?} reached a pane"),
+            }
+        }
+    }
+
+    fn answers_step(&mut self, method: &str, response: Response) {
+        let event = self.server.answered(method, response);
+        self.with(|window, _, cx| {
+            window.handle_client_event(event, cx);
+        });
+    }
+}
+
+fn listed_themes() -> Response {
+    let record = |name: &str, source: &str| json!({ "name": name, "source": source, "usable": true, "reason": null });
+    Response::Ok(json!([
+        record("steg dark", "builtin"),
+        record("steg light", "builtin"),
+        record("night", "file"),
+    ]))
+}
+
+fn set_call(setting: &str, theme: &str) -> (String, String, String) {
+    (
+        "setting.set".to_owned(),
+        setting.to_owned(),
+        theme.to_owned(),
+    )
+}
+
+fn list_call() -> (String, String, String) {
+    ("theme.list".to_owned(), String::new(), String::new())
+}
+
+/// The step for the light windows' theme, or the dark's, with its rows drawn.
+fn at_terminal_themes<'a>(is_dark: bool, cx: &'a mut TestAppContext) -> Shown<'a> {
+    let mut shown = Shown::of(red_panes(), cx);
+    // "Settings: Theme" is first, then the light terminal theme and the dark.
+    shown.runs_setting(1 + usize::from(is_dark));
+    let title = if is_dark { "Dark" } else { "Light" };
+    assert_eq!(shown.step_calls(), [list_call()]);
+    assert_eq!(shown.step_says(), None, "no row until it is answered");
+    shown.answers_step("theme.list", listed_themes());
+    let title = format!("Settings: {title} terminal theme");
+    assert_eq!(shown.step_says(), Some((title, 3)));
+    shown
+}
+
+#[gpui::test]
+fn a_terminal_theme_chosen_by_key_is_sent_and_the_panes_change(cx: &mut TestAppContext) {
+    let mut shown = at_terminal_themes(true, cx);
+    shown.press("down", false);
+    shown.press("down", false);
+    shown.press("enter", false);
+    assert_eq!(shown.step_calls(), [set_call(DARK_NAME, "night")]);
+    assert_eq!(shown.step_says(), None, "it waits");
+    assert_eq!(shown.backgrounds(colour(NIGHT.0)), 0);
+    // The server says that it is chosen, and then answers.
+    shown.chooses(DARK_NAME, "night");
+    assert_eq!(shown.asked_themes(), ["night"]);
+    shown.answers_step("setting.set", Response::Ok(json!({})));
+    assert!(shown.palette_is_closed());
+    shown.shows_colours(NIGHT);
+    assert_eq!(shown.backgrounds(colour(NIGHT.0)), 2);
+}
+
+#[gpui::test]
+fn a_terminal_theme_chosen_by_click_is_sent_for_its_setting(cx: &mut TestAppContext) {
+    let mut shown = at_terminal_themes(false, cx);
+    shown.click_at(SECOND_ROW, 1);
+    assert_eq!(shown.step_calls(), [set_call(LIGHT_NAME, "steg light")]);
+    shown.answers_step("setting.set", Response::Ok(json!({})));
+    assert!(shown.palette_is_closed());
+}
+
+#[gpui::test]
+fn a_refused_terminal_theme_is_said_and_leaves_the_step_open(cx: &mut TestAppContext) {
+    let mut shown = at_terminal_themes(true, cx);
+    shown.press("enter", false);
+    assert_eq!(shown.step_calls(), [set_call(DARK_NAME, "steg dark")]);
+    let refusal = ApiError::new(ErrorCode::BadRequest, "line 1: background");
+    shown.answers_step("setting.set", Response::Error(refusal));
+    let title = "Settings: Dark terminal theme".to_owned();
+    assert_eq!(shown.step_says(), Some((title, 3)));
+}
+
+#[gpui::test]
+fn no_key_reaches_a_pane_while_a_terminal_themes_step_is_open(cx: &mut TestAppContext) {
+    let mut shown = Shown::of(red_panes(), cx);
+    shown.runs_setting(2);
+    // Before the list, with it, and waiting on what was chosen.
+    for stage in 0..3 {
+        for key in ["x", "tab", "ctrl-c", "cmd-w", "cmd-t", "left"] {
+            assert!(!shown.is_passed_on(key, false), "{key} {stage}");
+            shown.press(key, true);
+        }
+        shown.with(|window, _, _| window.phase.paste(Some("y")));
+        match stage {
+            0 => {
+                shown.press("enter", false);
+                shown.let_go("enter");
+                // Return chose nothing of a list with no rows.
+                assert_eq!(shown.step_calls(), [list_call()]);
+                shown.answers_step("theme.list", listed_themes());
+            }
+            1 => {
+                for _ in 0..20 {
+                    shown.press("backspace", false);
+                    if shown.step_says().is_some_and(|said| said.1 == 3) {
+                        break;
+                    }
+                }
+                shown.press("enter", false);
+                assert_eq!(shown.step_calls().len(), 1);
+            }
+            _ => assert_eq!(shown.step_calls(), []),
+        }
+    }
+}

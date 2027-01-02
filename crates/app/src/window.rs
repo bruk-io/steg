@@ -1825,6 +1825,25 @@ impl Phase {
         self.open_palette_at(Palette::ask_theme);
     }
 
+    /// Opens the palette at the step for the terminal theme of windows in `appearance`, and asks
+    /// the server which themes there are. It needs no open session.
+    fn ask_terminal_theme(&mut self, appearance: Appearance) {
+        self.open_palette_at(|palette| palette.ask_terminal_theme(appearance));
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment
+            .palette
+            .as_ref()
+            .is_some_and(Palette::wants_themes)
+        {
+            let tag = send_call(attachment, "theme.list", Map::new());
+            if let Some(palette) = &mut attachment.palette {
+                palette.themes_asked(tag);
+            }
+        }
+    }
+
     /// Opens the palette at the step for a setting's value.
     fn ask_setting(&mut self, choices: &'static palette::Choices) {
         self.open_palette_at(|palette| palette.ask_setting(choices));
@@ -1946,6 +1965,10 @@ impl Phase {
                 self.send_setting(value);
                 None
             }
+            palette::Choice::TerminalTheme(place) => {
+                self.send_terminal_theme(place);
+                None
+            }
         }
     }
 
@@ -1979,6 +2002,27 @@ impl Phase {
         ]);
         let tag = send_call(attachment, "setting.set", params);
         attachment.themes_sent.insert(tag, setting);
+        if let Some(palette) = &mut attachment.palette {
+            palette.choice_sent(tag);
+        }
+    }
+
+    /// Asks the server to choose the theme listed at `place`. The palette closes when that is
+    /// done, and the server's event says that it is chosen.
+    fn send_terminal_theme(&mut self, place: usize) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        let asked_about = attachment.palette.as_ref();
+        let Some((setting, name)) = asked_about.and_then(|palette| palette.terminal_theme(place))
+        else {
+            return;
+        };
+        let params = Map::from_iter([
+            ("target".to_owned(), serde_json::json!(setting)),
+            ("value".to_owned(), serde_json::json!(name)),
+        ]);
+        let tag = send_call(attachment, "setting.set", params);
         if let Some(palette) = &mut attachment.palette {
             palette.choice_sent(tag);
         }
@@ -6098,6 +6142,7 @@ impl AppWindow {
             | Action::RenameSession
             | Action::EndSession
             | Action::SetTheme
+            | Action::SetTerminalTheme(_)
             | Action::SetOptionKey
             | Action::SetCursorAnimation
             | Action::MoveBar(_)
@@ -6129,6 +6174,10 @@ impl AppWindow {
             }
             Action::SetTheme => {
                 self.minding_composition(|this| this.phase.ask_theme());
+                cx.notify();
+            }
+            Action::SetTerminalTheme(appearance) => {
+                self.minding_composition(|this| this.phase.ask_terminal_theme(appearance));
                 cx.notify();
             }
             Action::SetOptionKey => {
@@ -7856,6 +7905,8 @@ impl Render for AppWindow {
                                 theme: self.theme_setting,
                                 option_key: self.phase.option_key(),
                                 cursor_animation_enabled: self.cursor_animation_enabled,
+                                light_terminal_theme: self.terminal_themes.name(Appearance::Light),
+                                dark_terminal_theme: self.terminal_themes.name(Appearance::Dark),
                                 bar_position,
                             },
                         },

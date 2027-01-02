@@ -1,0 +1,83 @@
+# A dark theme file in a light window, with what steg draws over a terminal area (R12): the
+# hollow cursor of the unfocused pane at the top right, the words under the ended program at the
+# bottom right, and on the left the find field with a current match and another one.
+zshrc = '''
+cd /tmp
+PS1='> '
+printf 'error: port in use\nretrying\nerror: gave up\n'
+'''
+
+[themes]
+night = """
+background = #0b2230
+foreground = #d8e8e4
+selection-background = #1f4a5c
+palette = 0=#0f2f40
+palette = 1=#f07060
+palette = 2=#7cc47c
+palette = 3=#e0b458
+palette = 4=#5c9ce0
+palette = 5=#c88ad8
+palette = 6=#58c0c0
+palette = 7=#b8c8c8
+palette = 8=#4a6a78
+palette = 9=#ff9080
+palette = 10=#98e098
+palette = 11=#f8d070
+palette = 12=#80b8f8
+palette = 13=#e0a8f0
+palette = 14=#78e0e0
+palette = 15=#f0f8f8
+"""
+
+[[setup]]
+call = "setting.set"
+target = "terminal-theme-light"
+value = "night"
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "right"
+focus = false
+
+[[setup]]
+call = "pane.split"
+target = "$last_pane"
+direction = "down"
+focus = false
+program = ["sh", "-c", "cd /tmp; echo 'ok  build  41.2s'"]
+
+[[step]]
+wait_ms = 1000
+
+[[step]]
+key = "cmd-f"
+expect_find = { typed = "", count = "" }
+
+[[step]]
+key = "e"
+expect_find = { typed = "e", count = "5 of 5" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "er", count = "2 of 2" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "err", count = "2 of 2" }
+
+[[step]]
+key = "o"
+expect_find = { typed = "erro", count = "2 of 2" }
+
+[[step]]
+key = "r"
+expect_find = { typed = "error", count = "2 of 2" }
+
+[[step]]
+key = "enter"
+expect_find = { typed = "error", count = "1 of 2" }
+
+[[step]]
+wait_ms = 500

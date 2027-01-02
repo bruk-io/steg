@@ -20,7 +20,9 @@ use steg_ui::foundations::{self, Theme};
 use steg_ui::molecules::{session_row, tab};
 use steg_ui::organisms::bar;
 
+use crate::bar_setting::BarPosition;
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::tooltip::{self, Places};
 use crate::{sessions, tabs};
 
 /// One row under the "Sessions" header.
@@ -229,7 +231,9 @@ fn tab_look(
 /// Draws the side bar in `strip`, which becomes as wide as the bar and as high as the window: a
 /// press that no row or button takes is one on empty bar. The rows are moved up by `column`.
 /// While the window is not connected it has no buttons, as the top strip has none, and their
-/// places are kept. `motion` is asked how each ring drawn moves.
+/// places are kept. With `is_movable` there is a button that moves the bar to the top. Every
+/// button drawn notes its place in `places`, for its tooltip. `motion` is asked how each ring
+/// drawn moves.
 #[expect(
     clippy::too_many_arguments,
     reason = "what the bar shows, how it moves, and the three things it reports"
@@ -239,6 +243,8 @@ pub(crate) fn render<C, P>(
     rows: Vec<Row>,
     column: &Column,
     is_connected: bool,
+    is_movable: bool,
+    places: &Places,
     pointer: &Pointer<tabs::Spot>,
     focus_handle: &FocusHandle,
     theme: &Theme,
@@ -257,6 +263,7 @@ where
             draw(
                 row,
                 pointer,
+                places,
                 focus_handle,
                 theme,
                 &motion,
@@ -265,7 +272,7 @@ where
             )
         })
         .collect();
-    let button = |name: &'static str, kind, size, spot, click| {
+    let button = |name: &'static str, kind, size, spot, click, named| {
         if !is_connected {
             return div().flex_none().size(size).into_any_element();
         }
@@ -280,7 +287,11 @@ where
         div()
             .flex_none()
             .debug_selector(move || name.into())
-            .child(watched((name, 0_u64), on_pointer(spot), button))
+            .child(watched(
+                (name, 0_u64),
+                on_pointer(spot),
+                places.marked(named, button),
+            ))
             .into_any_element()
     };
     let palette = button(
@@ -289,13 +300,25 @@ where
         bar::SIDE_BUTTON,
         tabs::Spot::Palette,
         tabs::Click::Palette,
+        tooltip::Button::Palette,
     );
+    let to_the_top = is_movable.then(|| {
+        button(
+            "side-move-bar",
+            IconKind::BarOnTop,
+            bar::SIDE_BUTTON,
+            tabs::Spot::MoveBar,
+            tabs::Click::MoveBar(BarPosition::Top),
+            tooltip::Button::MoveBar(BarPosition::Top),
+        )
+    });
     let new_session = button(
         "side-new-session",
         IconKind::Plus,
         bar::SIDE_NEW_SESSION,
         tabs::Spot::NewSession,
         tabs::Click::NewSession,
+        tooltip::Button::NewSession,
     );
     // As high as what is left, with the rows behind the buttons and the header.
     let list = div()
@@ -310,7 +333,12 @@ where
         .debug_selector(|| "side-bar".into())
         .size_full()
         .overflow_hidden()
-        .child(bar::side(vec![palette], new_session, list, theme));
+        .child(bar::side(
+            to_the_top.into_iter().chain([palette]).collect(),
+            new_session,
+            list,
+            theme,
+        ));
     strip
         .w(foundations::NAV_SIDE.width)
         .h_full()
@@ -319,9 +347,14 @@ where
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a row is drawn with, and the two things it reports"
+)]
 fn draw<C, P>(
     row: Row,
     pointer: &Pointer<tabs::Spot>,
+    places: &Places,
     focus_handle: &FocusHandle,
     theme: &Theme,
     motion: &impl Fn(PaneId, Status) -> Motion,
@@ -347,6 +380,10 @@ where
                 on_click(tabs::Click::Session(id)),
                 on_click(tabs::Click::New),
                 Some(on_click(tabs::Click::EndSession(id))),
+                [
+                    open.then(|| places.mark(tooltip::Button::NewTab)),
+                    Some(places.mark(tooltip::Button::EndSession(id))),
+                ],
             );
             div()
                 .flex_none()
@@ -373,7 +410,8 @@ where
             let slot = div()
                 .absolute()
                 .inset_0()
-                .debug_selector(move || format!("side-slot-{}", id.into_raw()));
+                .debug_selector(move || format!("side-slot-{}", id.into_raw()))
+                .child(places.mark(tooltip::Button::CloseTab(id)));
             let tab = tab::render_side(
                 ("side-tab", id.into_raw()),
                 title,

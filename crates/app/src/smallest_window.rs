@@ -172,11 +172,11 @@ mod tests {
     fn it_has_room_for_each_pane_the_gaps_and_the_bar() {
         let smallest = |layout| with_panes(&layout, size(px(200.0), px(110.0)));
         // One pane is narrower than the bar.
-        assert_eq!(smallest(pane(1)), size(px(350.0), px(156.0)));
+        assert_eq!(smallest(pane(1)), size(px(386.0), px(156.0)));
         assert_eq!(smallest(pane(1)), with_one_pane());
         let two = |orientation, first| split(orientation, 500, pane(first), pane(first + 1));
         assert_eq!(smallest(two(ACROSS, 1)), size(px(418.0), px(156.0)));
-        assert_eq!(smallest(two(DOWN, 1)), size(px(350.0), px(272.0)));
+        assert_eq!(smallest(two(DOWN, 1)), size(px(386.0), px(272.0)));
         // One beside two, and each of those nested the other way.
         let beside = split(ACROSS, 500, pane(1), two(ACROSS, 2));
         assert_eq!(smallest(beside), size(px(624.0), px(156.0)));

@@ -39,11 +39,11 @@ wait_ms = 300
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 44 }
+expect_palette = { typed = ">", rows = 46 }
 
 [[step]]
 key = "r"
-expect_palette = { typed = ">r", rows = 20 }
+expect_palette = { typed = ">r", rows = 22 }
 
 [[step]]
 key = "e"

@@ -44,6 +44,7 @@ use steg_ui::molecules::{empty_result, palette_input, palette_row};
 use steg_ui::organisms;
 
 use crate::actions::{Action, TABLE};
+use crate::bar_setting::{self, BarPosition};
 use crate::client::CallTag;
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::option_key::{self, OptionKey};
@@ -368,6 +369,7 @@ pub(crate) struct InForce<'a> {
     pub(crate) light_terminal_theme: &'a str,
     /// The same for dark ones.
     pub(crate) dark_terminal_theme: &'a str,
+    pub(crate) bar_position: BarPosition,
 }
 
 impl<'a> InForce<'a> {
@@ -385,6 +387,7 @@ impl<'a> InForce<'a> {
             option_key::NAME => self.option_key.to_wire(),
             CURSOR_ANIMATION if self.cursor_animation_enabled => "on",
             CURSOR_ANIMATION => "off",
+            bar_setting::NAME => self.bar_position.to_wire(),
             _ => "",
         }
     }
@@ -539,6 +542,9 @@ pub(crate) struct Palette {
     home: Option<String>,
     /// Whether a pane fills the window's tab, as drawn.
     is_filled: bool,
+    /// Where the bar is. `None` with a server that does not have the setting, which lists
+    /// nothing that would set it.
+    bar: Option<BarPosition>,
     read: Vec<Tabs>,
     /// What is still to be asked, and what has been and is not answered.
     questions: VecDeque<Question>,
@@ -567,6 +573,7 @@ impl Palette {
             current,
             home,
             is_filled: false,
+            bar: None,
             read: Vec::new(),
             asked: HashMap::new(),
             step: None,
@@ -578,6 +585,20 @@ impl Palette {
     /// called by.
     pub(crate) fn set_filled(&mut self, is_filled: bool) {
         self.is_filled = is_filled;
+    }
+
+    /// The server's bar is at `bar`, or it has no such setting.
+    pub(crate) fn set_bar(&mut self, bar: Option<BarPosition>) {
+        self.bar = bar;
+    }
+
+    /// Whether `action` is one to list, whatever is typed: of the bar's, only the move that
+    /// would move it, and none without the setting.
+    fn offers(&self, action: Action) -> bool {
+        if let Action::MoveBar(to) = action {
+            return self.bar.is_some_and(|at| at != to);
+        }
+        action != Action::SetBarPosition || self.bar.is_some()
     }
 
     /// Asks whether to close what `closing` names, of which `found` is known. It is asked until
@@ -1135,7 +1156,8 @@ impl Palette {
             Mode::Actions => {}
         }
         let wanted = self.wanted();
-        let rows = TABLE.iter().filter_map(|entry| {
+        let offered = TABLE.iter().filter(|entry| self.offers(entry.action));
+        let rows = offered.filter_map(|entry| {
             let title = entry.title_while(self.is_filled)?;
             title.to_lowercase().contains(&wanted).then(|| ActionRow {
                 title,
@@ -1324,6 +1346,7 @@ fn value_of(action: Action, in_force: InForce<'_>) -> &str {
         Action::SetTheme => in_force.theme.words(),
         Action::SetOptionKey => in_force.value(option_key::NAME),
         Action::SetCursorAnimation => in_force.value(CURSOR_ANIMATION),
+        Action::SetBarPosition => in_force.value(bar_setting::NAME),
         Action::Copy
         | Action::Paste
         | Action::Find
@@ -1338,6 +1361,7 @@ fn value_of(action: Action, in_force: InForce<'_>) -> &str {
         | Action::SetSessionColour
         | Action::RenameSession
         | Action::EndSession
+        | Action::MoveBar(_)
         | Action::TextSize(_) => "",
     }
 }
@@ -1848,6 +1872,8 @@ pub(crate) mod tests {
         }
         seen.dedup();
         let table = TABLE.iter().filter(|entry| entry.title.is_some());
+        // This palette's server has no bar setting, so the bar's rows are not offered.
+        let table = table.filter(|entry| palette.offers(entry.action));
         let all: Vec<_> = table
             .map(|entry| Some(Choice::Action(entry.action)))
             .collect();
@@ -2029,6 +2055,7 @@ pub(crate) mod tests {
                 cursor_animation_enabled: false,
                 light_terminal_theme: "paper",
                 dark_terminal_theme: "night",
+                bar_position: BarPosition::Top,
             };
             let light = Action::SetTerminalTheme(Appearance::Light);
             assert_eq!(value_of(light, in_force), "paper");
@@ -2039,6 +2066,53 @@ pub(crate) mod tests {
             assert_eq!(value_of(Action::SetCursorAnimation, in_force), "off");
             assert_eq!(value_of(Action::EndSession, in_force), "");
         }
+    }
+
+    /// `put-the-bar-on-the-side` R5 and R6.
+    #[test]
+    fn of_the_bars_rows_only_the_move_that_applies_is_listed_and_none_without_the_setting() {
+        for (bar, moving, to) in [
+            (BarPosition::Top, "Bar: Move to the side", BarPosition::Side),
+            (BarPosition::Side, "Bar: Move to the top", BarPosition::Top),
+        ] {
+            let mut palette = opened(&[], 1);
+            palette.set_bar(Some(bar));
+            palette.list(Mode::Actions);
+            palette.insert("bar");
+            assert_eq!(titles(&palette), [moving, "Settings: Bar position…"]);
+            assert_eq!(palette.chosen(), Some(Choice::Action(Action::MoveBar(to))));
+            palette.list_settings();
+            assert_eq!(titles(&palette).len(), 6);
+            assert_eq!(titles(&palette)[5], "Settings: Bar position…");
+            let in_force = InForce {
+                theme: ThemeSetting::Dark,
+                option_key: OptionKey::Alt,
+                cursor_animation_enabled: true,
+                bar_position: bar,
+                light_terminal_theme: "steg light",
+                dark_terminal_theme: "steg dark",
+            };
+            assert_eq!(value_of(Action::SetBarPosition, in_force), bar.to_wire());
+
+            palette.ask_setting(&bar_setting::CHOICES);
+            let Listed::Values(rows) = palette.listed() else {
+                panic!("a setting's values");
+            };
+            assert_eq!(rows, [("Top", "top"), ("Side", "side")]);
+            let noted: Vec<_> = rows
+                .iter()
+                .map(|(_, value)| value_note(value, bar_setting::NAME, in_force))
+                .collect();
+            let current = match bar {
+                BarPosition::Top => ["current", ""],
+                BarPosition::Side => ["", "current"],
+            };
+            assert_eq!(noted, current);
+        }
+        let mut palette = opened(&[], 1);
+        palette.list(Mode::Actions);
+        palette.insert("bar");
+        assert_eq!(titles(&palette), [""; 0]);
     }
 
     #[test]
@@ -2101,6 +2175,7 @@ pub(crate) mod tests {
                 cursor_animation_enabled: true,
                 light_terminal_theme: "steg light",
                 dark_terminal_theme: "steg dark",
+                bar_position: BarPosition::Top,
             };
             let noted: Vec<_> = rows
                 .iter()

@@ -13,9 +13,10 @@
     reason = "this whole file is a test; see routing.rs's own comment"
 )]
 
-use std::io::{Read, Write};
+use std::io::{PipeWriter, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -23,7 +24,9 @@ use steg_sdk::{
     ClientKind, Connection, ErrorCode, Incoming, MAX_PAGE_ROWS, Page, PaneAttached, Response,
     RowId, ScreenUpdate, WireRole as Role, description, parse_server_hello,
 };
-use steg_server::{LoginShell, ServerConfig, Stopper, serve};
+use steg_server::{
+    Error, LaunchSpec, LoginShell, ProgramLauncher, ServerConfig, SpawnedProgram, Stopper, serve,
+};
 
 #[path = "support/mod.rs"]
 mod support;
@@ -52,11 +55,18 @@ fn test_login() -> LoginShell {
 }
 
 fn start_server() -> (ScopedTempDir, PathBuf, Stopper, std::thread::JoinHandle<()>) {
+    start_server_launching(ServerConfig::default().launcher)
+}
+
+fn start_server_launching(
+    launcher: Arc<dyn ProgramLauncher>,
+) -> (ScopedTempDir, PathBuf, Stopper, std::thread::JoinHandle<()>) {
     let (socket_dir, socket_path) = scoped_socket_path("s.sock");
     let config = ServerConfig {
         socket_path: Some(socket_path.clone()),
         handshake_timeout: Duration::from_secs(5),
         login: test_login(),
+        launcher,
         ..ServerConfig::default()
     };
     let stop = Stopper::new();
@@ -1158,4 +1168,220 @@ cat
 
     close_pane_forced(&mut sender_stream, &mut sender_connection, &pane);
     stop_server(&stop, handle);
+}
+
+// --- Fifty thousand lines (`keep-more-scrollback` R11, R13) -------------------------------------
+
+/// Hands on what the program is sent, as it is written.
+struct Sent(mpsc::Sender<Vec<u8>>);
+
+impl Write for Sent {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // Nobody listens once a test has what it asked for.
+        let _ = self.0.send(bytes.to_vec());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A program that prints what the test writes to `output`, and ends once that is dropped.
+struct FakeProgram {
+    output: PipeWriter,
+    sent: mpsc::Receiver<Vec<u8>>,
+}
+
+struct FakeLauncher(Mutex<mpsc::Sender<FakeProgram>>);
+
+impl ProgramLauncher for FakeLauncher {
+    fn spawn(&self, _spec: &LaunchSpec) -> Result<SpawnedProgram, Error> {
+        let (reader, output) = std::io::pipe()?;
+        let (sent_tx, sent) = mpsc::channel();
+        let program = FakeProgram { output, sent };
+        self.0.lock().unwrap().send(program).unwrap();
+        Ok(SpawnedProgram {
+            writer: Box::new(Sent(sent_tx)),
+            reader: Box::new(reader),
+            resize: Box::new(|_cols, _rows| Ok(())),
+            foreground_pgid: Box::new(|| None),
+            child: Box::new(EndedChild),
+            open_attempts: 1,
+        })
+    }
+}
+
+/// Asked for its exit code only once its output has ended.
+#[derive(Debug)]
+struct EndedChild;
+
+impl portable_pty::Child for EndedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        self.wait().map(Some)
+    }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        Ok(portable_pty::ExitStatus::with_exit_code(0))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl portable_pty::ChildKiller for EndedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(EndedChild)
+    }
+}
+
+/// A server with one pane that keeps 50,000 lines and has printed `line 1` to `line 50000`.
+struct Long {
+    _socket_dir: ScopedTempDir,
+    socket_path: PathBuf,
+    stop: Stopper,
+    handle: std::thread::JoinHandle<()>,
+    stream: UnixStream,
+    connection: Connection,
+    pane: String,
+    program: FakeProgram,
+}
+
+fn fifty_thousand_lines() -> Long {
+    let (programs_tx, programs) = mpsc::channel();
+    let launcher = Arc::new(FakeLauncher(Mutex::new(programs_tx)));
+    let (socket_dir, socket_path, stop, handle) = start_server_launching(launcher);
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!("scrollback-lines"));
+    params.insert("value".to_string(), json!("50000"));
+    let response = call_and_read_reply(&mut stream, &mut connection, "setting.set", params);
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let pane = new_pane_running(&mut stream, &mut connection, vec!["fake"]);
+    let mut program = programs.recv_timeout(DEFAULT_READ_TIMEOUT).unwrap();
+    let (mut watching, mut watcher) = connect_and_handshake(&socket_path);
+    let attached = attach(&mut watching, &mut watcher, &pane);
+    let mut held = attached.snapshot.clone();
+    let lines: String = (1..=50_000).map(|i| format!("line {i}\r\n")).collect();
+    program.output.write_all(lines.as_bytes()).unwrap();
+    wait_for_marker(
+        &mut watching,
+        &mut watcher,
+        &mut held,
+        attached.stream,
+        "line 50000",
+        Duration::from_secs(60),
+    );
+
+    Long {
+        _socket_dir: socket_dir,
+        socket_path,
+        stop,
+        handle,
+        stream,
+        connection,
+        pane,
+        program,
+    }
+}
+
+/// The pane's oldest row, as a client that attaches now is told it.
+fn oldest_row(long: &Long) -> RowId {
+    let (mut stream, mut connection) = connect_and_handshake(&long.socket_path);
+    attach(&mut stream, &mut connection, &long.pane)
+        .snapshot
+        .oldest_row
+}
+
+#[test]
+fn the_first_of_fifty_thousand_lines_is_read_at_the_oldest_row() {
+    let mut long = fifty_thousand_lines();
+    let oldest = oldest_row(&long);
+
+    let response = page(
+        &mut long.stream,
+        &mut long.connection,
+        &long.pane,
+        oldest.epoch,
+        oldest.offset,
+        2,
+    );
+    let Response::Ok(value) = response else {
+        panic!("pane.page failed: {response:?}")
+    };
+    let decoded: Page = serde_json::from_value(value).unwrap();
+    assert_eq!(page_lines(&decoded), ["line 1", "line 2"]);
+
+    close_pane_forced(&mut long.stream, &mut long.connection, &long.pane);
+    stop_server(&long.stop, long.handle);
+}
+
+/// R13: the pane takes its input between two reads of a long history. The three requests and
+/// the second input are sent at once, and no reply is read until the program has its input.
+#[test]
+fn input_sent_between_two_reads_of_a_long_history_reaches_the_program() {
+    let mut long = fifty_thousand_lines();
+    let oldest = oldest_row(&long);
+
+    let read = || {
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(long.pane));
+        params.insert("epoch".to_string(), json!(oldest.epoch));
+        params.insert("offset".to_string(), json!(oldest.offset));
+        params.insert("rows".to_string(), json!(100));
+        ("pane.page", params)
+    };
+    let typed = |text: &str| {
+        let mut params = Map::new();
+        params.insert("target".to_string(), json!(long.pane));
+        params.insert("text".to_string(), json!(text));
+        ("pane.send", params)
+    };
+    let requests = [read(), typed("typed "), typed("between"), read()];
+    let mut ids = Vec::new();
+    let mut bytes = Vec::new();
+    for (method, params) in requests {
+        let (id, frame) = long.connection.call(method, params).unwrap();
+        ids.push(id);
+        bytes.extend(frame);
+    }
+    long.stream.write_all(&bytes).unwrap();
+
+    let mut written = Vec::new();
+    while written.len() < "typed between".len() {
+        written.extend(
+            long.program
+                .sent
+                .recv_timeout(DEFAULT_READ_TIMEOUT)
+                .unwrap(),
+        );
+    }
+    assert_eq!(String::from_utf8(written).unwrap(), "typed between");
+
+    let mut answered = Vec::new();
+    while answered.len() < ids.len() {
+        match long.connection.poll() {
+            Some(Incoming::Reply { id, response }) => {
+                assert!(matches!(response, Response::Ok(_)), "{response:?}");
+                answered.push(id);
+            }
+            Some(_) => {}
+            None => {
+                let mut buf = [0_u8; 65536];
+                let n = long.stream.read(&mut buf).unwrap();
+                assert!(n > 0, "server closed before replying");
+                long.connection.receive(&buf[..n]);
+            }
+        }
+    }
+    assert_eq!(answered, ids);
+
+    close_pane_forced(&mut long.stream, &mut long.connection, &long.pane);
+    stop_server(&long.stop, long.handle);
 }

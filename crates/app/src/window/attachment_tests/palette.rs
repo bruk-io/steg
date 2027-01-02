@@ -39,6 +39,7 @@ mod keyboard;
 mod move_border;
 mod option_key;
 mod scroll_keys;
+mod scrollback_setting;
 mod side_bar;
 mod smallest;
 mod strip;

@@ -23,7 +23,8 @@
 //! too ([`Palette::ask_terminal_theme`]), whose rows are what `theme.list` answers.
 //!
 //! Every other setting with a fixed list of choices has one step shaped as the theme's
-//! ([`Palette::ask_setting`], [`Choices`]).
+//! ([`Palette::ask_setting`], [`Choices`]). `scrollback-lines` has one too, where a number can be
+//! typed ([`Palette::ask_scrollback`]).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -50,6 +51,7 @@ use crate::clipboard_setting::{self, ClipboardSetting};
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::option_key::{self, OptionKey};
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::scrollback_setting;
 use crate::theme_colours;
 use crate::theme_setting::ThemeSetting;
 use crate::window::CURSOR_ANIMATION;
@@ -259,6 +261,8 @@ pub(crate) enum Choice {
     Colour(Colour),
     /// Set it on the server.
     Theme(ThemeSetting),
+    /// Have new panes keep this many lines of history.
+    Scrollback(usize),
     /// Set the setting the step is of to this value.
     Value(&'static str),
     /// Give the setting the step is of the theme at this place in what the server listed.
@@ -430,6 +434,8 @@ enum Step {
     Colour(Colouring),
     /// Choosing a theme. Which it is now is the window's to know.
     Theme(Sent),
+    /// Choosing how many lines of history a new pane keeps.
+    Scrollback(Sent),
     /// Choosing a value of a setting. Which it is now is the window's to know, too.
     Setting(&'static Choices, Sent),
     TerminalTheme(ThemeChoosing),
@@ -440,7 +446,7 @@ impl Step {
     fn sent(&self) -> Option<Sent> {
         match self {
             Self::Colour(colouring) => Some(colouring.sent),
-            Self::Theme(sent) | Self::Setting(_, sent) => Some(*sent),
+            Self::Theme(sent) | Self::Scrollback(sent) | Self::Setting(_, sent) => Some(*sent),
             Self::TerminalTheme(choosing) => Some(choosing.sent),
             Self::Close(_) => None,
         }
@@ -449,7 +455,7 @@ impl Step {
     fn sent_mut(&mut self) -> Option<&mut Sent> {
         match self {
             Self::Colour(colouring) => Some(&mut colouring.sent),
-            Self::Theme(sent) | Self::Setting(_, sent) => Some(sent),
+            Self::Theme(sent) | Self::Scrollback(sent) | Self::Setting(_, sent) => Some(sent),
             Self::TerminalTheme(choosing) => Some(&mut choosing.sent),
             Self::Close(_) => None,
         }
@@ -466,6 +472,8 @@ enum Listed {
     Answers([Answer; 2]),
     Colours(Vec<ColourRow>),
     Themes(Vec<ThemeSetting>),
+    /// The rows of the scrollback step, each a number of lines.
+    Scrollback(Vec<usize>),
     /// The rows of a setting's step: each a title and a value.
     Values(Vec<(&'static str, &'static str)>),
     /// The rows of a terminal theme's step: each its place in what the server listed, and its
@@ -497,6 +505,7 @@ impl Listed {
             Self::Answers(answers) => answers.map(Choice::Answer).to_vec(),
             Self::Colours(rows) => rows.iter().map(|row| Choice::Colour(row.colour)).collect(),
             Self::Themes(rows) => rows.iter().copied().map(Choice::Theme).collect(),
+            Self::Scrollback(rows) => rows.iter().copied().map(Choice::Scrollback).collect(),
             Self::Values(rows) => rows.iter().map(|(_, value)| Choice::Value(value)).collect(),
             Self::TerminalThemes(rows) => rows
                 .iter()
@@ -519,6 +528,7 @@ impl Listed {
             | Self::Answers(_)
             | Self::Colours(_)
             | Self::Themes(_)
+            | Self::Scrollback(_)
             | Self::Values(_)
             | Self::TerminalThemes(_) => place,
         }
@@ -549,6 +559,8 @@ pub(crate) struct Palette {
     /// Where the bar is. `None` with a server that does not have the setting, which lists
     /// nothing that would set it.
     bar: Option<BarPosition>,
+    /// The lines of history a new pane keeps. `None` until the server has said.
+    scrollback: Option<usize>,
     read: Vec<Tabs>,
     /// What is still to be asked, and what has been and is not answered.
     questions: VecDeque<Question>,
@@ -578,6 +590,7 @@ impl Palette {
             home,
             is_filled: false,
             bar: None,
+            scrollback: None,
             read: Vec::new(),
             asked: HashMap::new(),
             step: None,
@@ -594,6 +607,17 @@ impl Palette {
     /// The server's bar is at `bar`, or it has no such setting.
     pub(crate) fn set_bar(&mut self, bar: Option<BarPosition>) {
         self.bar = bar;
+    }
+
+    /// A new pane keeps `lines` of history, or the server has not said.
+    pub(crate) fn set_scrollback(&mut self, lines: Option<usize>) {
+        self.scrollback = lines;
+    }
+
+    /// What the scrollback's row says at its far end: nothing until the server has said.
+    pub(crate) fn scrollback_words(&self) -> String {
+        let words = self.scrollback.map(scrollback_setting::words);
+        words.unwrap_or_default()
     }
 
     /// Whether `action` is one to list, whatever is typed: of the bar's, only the move that
@@ -630,6 +654,13 @@ impl Palette {
     /// Asks what the theme is to be, until the palette lists something else instead.
     pub(crate) fn ask_theme(&mut self) {
         self.step = Some(Step::Theme(Sent::Not));
+        self.retype(String::new());
+    }
+
+    /// Asks how many lines of history a new pane is to keep, until the palette lists something
+    /// else instead.
+    pub(crate) fn ask_scrollback(&mut self) {
+        self.step = Some(Step::Scrollback(Sent::Not));
         self.retype(String::new());
     }
 
@@ -680,9 +711,14 @@ impl Palette {
     fn theme_choosing(&self) -> Option<&ThemeChoosing> {
         match &self.step {
             Some(Step::TerminalTheme(choosing)) => Some(choosing),
-            Some(Step::Close(_) | Step::Colour(_) | Step::Theme(_) | Step::Setting(..)) | None => {
-                None
-            }
+            Some(
+                Step::Close(_)
+                | Step::Colour(_)
+                | Step::Theme(_)
+                | Step::Scrollback(_)
+                | Step::Setting(..),
+            )
+            | None => None,
         }
     }
 
@@ -690,7 +726,13 @@ impl Palette {
     pub(crate) fn setting_to_set(&self) -> Option<&'static str> {
         match self.step {
             Some(Step::Setting(choices, _)) => Some(choices.name),
-            Some(Step::Close(_) | Step::Colour(_) | Step::Theme(_) | Step::TerminalTheme(_))
+            Some(
+                Step::Close(_)
+                | Step::Colour(_)
+                | Step::Theme(_)
+                | Step::Scrollback(_)
+                | Step::TerminalTheme(_),
+            )
             | None => None,
         }
     }
@@ -698,7 +740,13 @@ impl Palette {
     fn asking(&self) -> Option<&Asking> {
         match &self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            Some(
+                Step::Colour(_)
+                | Step::Theme(_)
+                | Step::Scrollback(_)
+                | Step::Setting(..)
+                | Step::TerminalTheme(_),
+            )
             | None => None,
         }
     }
@@ -706,7 +754,13 @@ impl Palette {
     fn asking_mut(&mut self) -> Option<&mut Asking> {
         match &mut self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            Some(
+                Step::Colour(_)
+                | Step::Theme(_)
+                | Step::Scrollback(_)
+                | Step::Setting(..)
+                | Step::TerminalTheme(_),
+            )
             | None => None,
         }
     }
@@ -714,7 +768,13 @@ impl Palette {
     fn colouring(&self) -> Option<&Colouring> {
         match &self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            Some(
+                Step::Close(_)
+                | Step::Theme(_)
+                | Step::Scrollback(_)
+                | Step::Setting(..)
+                | Step::TerminalTheme(_),
+            )
             | None => None,
         }
     }
@@ -722,7 +782,13 @@ impl Palette {
     fn colouring_mut(&mut self) -> Option<&mut Colouring> {
         match &mut self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            Some(
+                Step::Close(_)
+                | Step::Theme(_)
+                | Step::Scrollback(_)
+                | Step::Setting(..)
+                | Step::TerminalTheme(_),
+            )
             | None => None,
         }
     }
@@ -788,7 +854,10 @@ impl Palette {
         match &self.step {
             Some(Step::Close(asking)) => asking.closing.target.is_closed_by(event),
             Some(Step::Colour(colouring)) => Target::Session(colouring.session).is_closed_by(event),
-            Some(Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_)) | None => false,
+            Some(
+                Step::Theme(_) | Step::Scrollback(_) | Step::Setting(..) | Step::TerminalTheme(_),
+            )
+            | None => false,
         }
     }
 
@@ -943,6 +1012,12 @@ impl Palette {
         &self.typed
     }
 
+    /// What is said along its foot.
+    #[cfg(test)]
+    pub(crate) fn footer_words(&self) -> Vec<String> {
+        self.footer(&self.listed())
+    }
+
     /// What is asked, if anything is.
     pub(crate) fn asks(&self) -> Option<String> {
         self.asking().map(|asking| asking.closing.title())
@@ -971,6 +1046,7 @@ impl Palette {
         match self.step {
             Some(Step::Colour(_)) => Some(SET_COLOUR),
             Some(Step::Theme(_)) => Some(SET_THEME),
+            Some(Step::Scrollback(_)) => Some(scrollback_setting::TITLE),
             Some(Step::Setting(choices, _)) => Some(choices.title),
             Some(Step::TerminalTheme(ref choosing)) => Some(match choosing.appearance {
                 Appearance::Light => SET_LIGHT_TERMINAL_THEME,
@@ -1028,6 +1104,9 @@ impl Palette {
                     Some("There are three: follows macOS, dark and light."),
                 ));
             }
+            Some(Step::Scrollback(_)) => {
+                return Some((scrollback_setting::HINT.to_owned(), None));
+            }
             Some(Step::Setting(choices, _)) => {
                 return Some((format!("No choice matches \"{typed}\""), Some(choices.hint)));
             }
@@ -1081,6 +1160,7 @@ impl Palette {
             }
             Listed::Colours(_)
             | Listed::Themes(_)
+            | Listed::Scrollback(_)
             | Listed::Values(_)
             | Listed::TerminalThemes(_) => {
                 let refused = match self.sent() {
@@ -1135,6 +1215,10 @@ impl Palette {
                 let matches = |row: &ThemeSetting| row.title().to_lowercase().contains(&wanted);
                 let rows = ThemeSetting::ALL.into_iter().filter(matches);
                 return Listed::Themes(rows.collect());
+            }
+            Some(Step::Scrollback(_)) => {
+                let rows = scrollback_setting::rows(&self.wanted(), self.scrollback);
+                return Listed::Scrollback(rows);
             }
             Some(Step::Setting(choices, _)) => {
                 let wanted = self.wanted();
@@ -1348,6 +1432,8 @@ fn value_of(action: Action, in_force: InForce<'_>) -> &str {
     match action {
         Action::SetTerminalTheme(appearance) => in_force.terminal_theme(appearance),
         Action::SetTheme => in_force.theme.words(),
+        // The palette's own, as its step's rows depend on it (`far_end`).
+        Action::SetScrollback => "",
         Action::SetProgramClipboard => in_force.value(clipboard_setting::NAME),
         Action::SetOptionKey => in_force.value(option_key::NAME),
         Action::SetCursorAnimation => in_force.value(CURSOR_ANIMATION),
@@ -1369,6 +1455,14 @@ fn value_of(action: Action, in_force: InForce<'_>) -> &str {
         | Action::MoveBar(_)
         | Action::TextSize(_) => "",
     }
+}
+
+/// The same for any action, of the palette `palette`.
+fn far_end(palette: &Palette, action: Action, in_force: InForce<'_>) -> String {
+    if action == Action::SetScrollback {
+        return palette.scrollback_words();
+    }
+    value_of(action, in_force).to_owned()
 }
 
 /// What the row of a choice says at the far end.
@@ -1421,6 +1515,7 @@ where
             Choice::Answer(_) => ("palette-answer", "palette-answer-pointer"),
             Choice::Colour(_) => ("palette-colour", "palette-colour-pointer"),
             Choice::Theme(_) => ("palette-theme", "palette-theme-pointer"),
+            Choice::Scrollback(_) => ("palette-scrollback", "palette-scrollback-pointer"),
             Choice::Value(_) => ("palette-value", "palette-value-pointer"),
             Choice::TerminalTheme(_) => {
                 ("palette-terminal-theme", "palette-terminal-theme-pointer")
@@ -1459,7 +1554,7 @@ where
         Listed::Actions(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
             let kind = palette_row::Kind::Action {
                 keys: row.keys.clone().map(Into::into),
-                hint: value_of(row.action, in_force).to_owned().into(),
+                hint: far_end(palette, row.action, in_force).into(),
             };
             let choice = Choice::Action(row.action);
             draw(place, row.title.to_owned(), choice, kind)
@@ -1485,6 +1580,14 @@ where
                 note: note(*row == in_force.theme).into(),
             };
             draw(place, row.title().to_owned(), Choice::Theme(*row), kind)
+        })),
+        Listed::Scrollback(rows) => list.extend((0..).zip(rows).map(|(place, lines)| {
+            let kind = palette_row::Kind::Choice {
+                swatch: None,
+                note: scrollback_setting::note(*lines, palette.scrollback).into(),
+            };
+            let title = scrollback_setting::words(*lines);
+            draw(place, title, Choice::Scrollback(*lines), kind)
         })),
         Listed::Values(rows) => {
             let name = palette.setting_to_set().unwrap_or_default();
@@ -1669,6 +1772,7 @@ pub(crate) mod tests {
             | Choice::Answer(_)
             | Choice::Colour(_)
             | Choice::Theme(_)
+            | Choice::Scrollback(_)
             | Choice::Value(_)
             | Choice::TerminalTheme(_)) => {
                 panic!("{other:?} is not a pane")
@@ -1791,6 +1895,7 @@ pub(crate) mod tests {
             | Listed::Answers(_)
             | Listed::Colours(_)
             | Listed::Themes(_)
+            | Listed::Scrollback(_)
             | Listed::Values(_)
             | Listed::TerminalThemes(_) => {
                 panic!("the actions are not listed")
@@ -1802,7 +1907,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 45, "with nothing read yet");
+        assert_eq!(palette.row_count(), 46, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1853,6 +1958,7 @@ pub(crate) mod tests {
             | Listed::Answers(_)
             | Listed::Colours(_)
             | Listed::Themes(_)
+            | Listed::Scrollback(_)
             | Listed::Values(_)
             | Listed::TerminalThemes(_) => panic!("the actions are not listed"),
         };
@@ -1871,7 +1977,7 @@ pub(crate) mod tests {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..45 {
+        for _ in 0..46 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1915,6 +2021,7 @@ pub(crate) mod tests {
             | Listed::Modes
             | Listed::Answers(_)
             | Listed::Themes(_)
+            | Listed::Scrollback(_)
             | Listed::Values(_)
             | Listed::TerminalThemes(_) => {
                 panic!("the colours are not listed")
@@ -1985,7 +2092,7 @@ pub(crate) mod tests {
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 45);
+            assert_eq!(palette.row_count(), 46);
         }
     }
 
@@ -2023,6 +2130,95 @@ pub(crate) mod tests {
         }
     }
 
+    fn lengthening(in_force: Option<usize>) -> Palette {
+        let mut palette = opened(&[], 1);
+        palette.set_scrollback(in_force);
+        palette.list_settings();
+        palette.ask_scrollback();
+        palette
+    }
+
+    /// Each row's words and what it says at the far end.
+    fn lengths(palette: &Palette) -> Vec<(String, &'static str)> {
+        let Listed::Scrollback(rows) = palette.listed() else {
+            panic!("not the scrollback step");
+        };
+        let row = |lines: usize| {
+            let note = scrollback_setting::note(lines, palette.scrollback);
+            (scrollback_setting::words(lines), note)
+        };
+        rows.into_iter().map(row).collect()
+    }
+
+    fn expected(rows: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+        let row = |(words, note): &(&str, &'static str)| ((*words).to_owned(), *note);
+        rows.iter().map(row).collect()
+    }
+
+    /// `keep-more-scrollback` R8, R9.
+    #[test]
+    fn the_scrollback_step_marks_the_current_row_and_each_lower_one() {
+        let palette = lengthening(Some(10_000));
+        assert_eq!(
+            palette.shown(),
+            Some(("Settings: Scrollback".to_owned(), 4))
+        );
+        assert_eq!(
+            lengths(&palette),
+            expected(&[
+                ("1,000 lines", "new panes only"),
+                ("10,000 lines", "current"),
+                ("25,000 lines", ""),
+                ("50,000 lines", ""),
+            ])
+        );
+        // One that is not among the four is listed too, in its place.
+        assert_eq!(
+            lengths(&lengthening(Some(30_000))),
+            expected(&[
+                ("1,000 lines", "new panes only"),
+                ("10,000 lines", "new panes only"),
+                ("25,000 lines", "new panes only"),
+                ("30,000 lines", "current"),
+                ("50,000 lines", ""),
+            ])
+        );
+        // A server that has not said marks none.
+        assert!(
+            lengths(&lengthening(None))
+                .iter()
+                .all(|(_, note)| note.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_typed_number_is_the_one_row_and_anything_else_is_none() {
+        for (typed, words, note) in [
+            ("0", "0 lines", "new panes only"),
+            ("10000", "10,000 lines", "current"),
+            (" 50000 ", "50,000 lines", ""),
+        ] {
+            let mut palette = lengthening(Some(10_000));
+            palette.insert(typed);
+            assert_eq!(lengths(&palette), expected(&[(words, note)]), "{typed}");
+        }
+        for typed in [
+            "50001",
+            "abc",
+            "-1",
+            "+5",
+            "1.5",
+            "25,000",
+            "99999999999999999999",
+        ] {
+            let mut palette = lengthening(Some(10_000));
+            palette.insert(typed);
+            assert_eq!(palette.chosen(), None, "{typed}");
+            let words = "Type a number from 0 to 50,000.".to_owned();
+            assert_eq!(palette.nothing_matches(), Some((words, None)), "{typed}");
+        }
+    }
+
     fn theming() -> Palette {
         let mut palette = opened(&[], 1);
         palette.list_settings();
@@ -2040,6 +2236,7 @@ pub(crate) mod tests {
             assert_eq!(palette.typed(), ">settings");
             let settings = [
                 "Settings: Theme…",
+                "Settings: Scrollback…",
                 "Settings: Light terminal theme…",
                 "Settings: Dark terminal theme…",
                 "Settings: Option key…",
@@ -2048,7 +2245,7 @@ pub(crate) mod tests {
             ];
             assert_eq!(titles(&palette), settings);
         }
-        let expected = "6 actions, \u{21b5} run, \u{232b} on > to go to";
+        let expected = "7 actions, \u{21b5} run, \u{232b} on > to go to";
         assert_eq!(palette.footer(&palette.listed()).join(", "), expected);
         for (setting, words) in [
             (ThemeSetting::FollowsMacos, "follows macOS"),
@@ -2089,8 +2286,8 @@ pub(crate) mod tests {
             assert_eq!(titles(&palette), [moving, "Settings: Bar position…"]);
             assert_eq!(palette.chosen(), Some(Choice::Action(Action::MoveBar(to))));
             palette.list_settings();
-            assert_eq!(titles(&palette).len(), 7);
-            assert_eq!(titles(&palette)[5], "Settings: Bar position…");
+            assert_eq!(titles(&palette).len(), 8);
+            assert_eq!(titles(&palette)[6], "Settings: Bar position…");
             let in_force = InForce {
                 theme: ThemeSetting::Dark,
                 program_clipboard: None,
@@ -2133,6 +2330,7 @@ pub(crate) mod tests {
             | Listed::Modes
             | Listed::Answers(_)
             | Listed::Colours(_)
+            | Listed::Scrollback(_)
             | Listed::Values(_)
             | Listed::TerminalThemes(_) => Vec::new(),
         };
@@ -2161,7 +2359,7 @@ pub(crate) mod tests {
         }
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
-        assert_eq!((palette.typed(), palette.row_count()), (">", 45));
+        assert_eq!((palette.typed(), palette.row_count()), (">", 46));
     }
 
     #[test]
@@ -2284,6 +2482,7 @@ pub(crate) mod tests {
             | Listed::Answers(_)
             | Listed::Colours(_)
             | Listed::Themes(_)
+            | Listed::Scrollback(_)
             | Listed::Values(_) => panic!("the themes are not listed"),
         }
     }

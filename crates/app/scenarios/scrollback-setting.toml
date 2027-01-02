@@ -1,0 +1,83 @@
+# Cmd-comma and "Settings: Scrollback…" (`keep-more-scrollback` R7, R8, R9): the row with its value,
+# the step, a typed number with its note, what is no number, and the step once a value that is not
+# one of the four is chosen.
+program = ["sh", "-c", "cd /tmp; printf 'ONE '; exec sleep 1000"]
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 1 }
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 8 }
+
+[[step]]
+wait_ms = 200
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 8 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Scrollback", rows = 4 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "5"
+expect_palette = { typed = "Settings: Scrollback 5", rows = 1 }
+
+[[step]]
+key = "0"
+expect_palette = { typed = "Settings: Scrollback 50", rows = 1 }
+
+[[step]]
+key = "0"
+expect_palette = { typed = "Settings: Scrollback 500", rows = 1 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "x"
+expect_palette = { typed = "Settings: Scrollback 500x", rows = 0 }
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "backspace"
+expect_palette = { typed = "Settings: Scrollback 500", rows = 1 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+# The run's log has the reply: the setting is "500".
+[[step]]
+call = "setting.show"
+[step.params]
+target = "scrollback-lines"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 8 }
+
+[[step]]
+wait_ms = 300
+
+# The lower value is current, and the higher ones are not marked.
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 8 }
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Scrollback", rows = 5 }
+
+[[step]]
+wait_ms = 300

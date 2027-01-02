@@ -60,6 +60,7 @@ use crate::clipboard_setting::{self, ClipboardSetting};
 use crate::font_setting::TerminalFont;
 use crate::last_session;
 use crate::option_key::{self, OptionKey};
+use crate::scrollback_setting;
 use crate::theme_colours::{self, TerminalThemes};
 use crate::theme_setting::{self, ThemeSetting};
 use crate::window::{CURSOR_ANIMATION, resolved_cursor_animation_enabled};
@@ -173,6 +174,8 @@ pub struct Attached {
     pub program_clipboard: Option<ClipboardSetting>,
     /// The server's `option-key` setting, read as `theme_setting` is.
     pub option_key: OptionKey,
+    /// The server's `scrollback-lines` setting. `None` when it did not say.
+    pub scrollback_lines: Option<usize>,
     /// The server's font settings, read as `theme_setting` is. The first size declared is
     /// measured with them.
     pub terminal_font: TerminalFont,
@@ -503,6 +506,9 @@ fn attach_over(
     let option_key = value_of(option_key::NAME)
         .map(OptionKey::from_wire)
         .unwrap_or_default();
+    // No default: the palette says a number only when the server has.
+    let scrollback_lines =
+        value_of(scrollback_setting::NAME).and_then(scrollback_setting::from_wire);
     let terminal_font = TerminalFont::from_records(&settings);
     let terminal_themes = TerminalThemes::at_start(
         value_of(theme_colours::LIGHT_NAME),
@@ -669,6 +675,7 @@ fn attach_over(
         cursor_animation_enabled,
         program_clipboard,
         option_key,
+        scrollback_lines,
         terminal_font,
         terminal_themes,
         pending_tree_events,
@@ -1056,6 +1063,7 @@ mod tests {
             ("appearance", "system"),
             ("cursor-animation", "on"),
             ("program-clipboard", "on"),
+            ("scrollback-lines", "10000"),
         ]);
         answer_one(server_side, server_connection, "setting.list", records);
     }
@@ -2011,6 +2019,25 @@ mod tests {
             "refused",
         ));
         assert_eq!(attach_with_setting(refused).program_clipboard, None);
+    }
+
+    /// `keep-more-scrollback` R7: never the setting's default.
+    #[test]
+    fn the_scrollback_setting_is_read_and_a_reply_without_it_gives_none() {
+        let shown = |value: &str| Response::Ok(setting_list(&[("scrollback-lines", value)]));
+        let refused = Response::Error(steg_sdk::ApiError::new(
+            steg_sdk::ErrorCode::BadRequest,
+            "refused",
+        ));
+        for (answer, expected) in [
+            (shown("25000"), Some(25_000)),
+            (shown("0"), Some(0)),
+            (shown("many"), None),
+            (Response::Ok(setting_list(&[("appearance", "dark")])), None),
+            (refused, None),
+        ] {
+            assert_eq!(attach_with_setting(answer).scrollback_lines, expected);
+        }
     }
 
     /// `type-as-in-any-mac-terminal` R6.

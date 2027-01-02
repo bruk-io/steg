@@ -45,6 +45,11 @@ kind: plan
 - crates/app/src/window/attachment_tests/palette.rs
 - crates/app/src/window/attachment_tests/palette/closing.rs
 - crates/app/src/window/attachment_tests/palette/scrollback_setting.rs (new)
+- crates/app/src/window/attachment_tests/palette/clipboard_setting.rs
+- crates/app/src/window/attachment_tests/palette/fill_tab.rs
+- crates/app/src/window/attachment_tests/palette/font.rs
+- crates/app/src/window/attachment_tests/palette/terminal_theme.rs
+- crates/app/src/window/attachment_tests/palette/theme.rs
 - crates/app/scenarios/theme.toml
 - crates/app/scenarios/theme-dark.toml
 - crates/app/scenarios/palette-actions.toml
@@ -57,6 +62,18 @@ kind: plan
 - crates/app/scenarios/session-wash-dark.toml
 - crates/app/scenarios/scrollback-setting.toml (new)
 - crates/app/scenarios/scrollback-setting-dark.toml (new)
+- crates/app/scenarios/fill-the-tab.toml
+- crates/app/scenarios/move-border-from-palette.toml
+- crates/app/scenarios/palette-parity.toml
+- crates/app/scenarios/rename-session.toml
+- crates/app/scenarios/rename-session-dark.toml
+- crates/app/scenarios/rename-tab.toml
+- crates/app/scenarios/rename-tab-dark.toml
+- crates/app/scenarios/text-size-by-key.toml
+- crates/app/scenarios/theme-palette.toml
+- crates/app/scenarios/theme-palette-dark.toml
+- crates/app/scenarios/turn-off-program-copies.toml
+- crates/app/scenarios/turn-off-program-copies-dark.toml
 - crates/app/scenarios/scrollback-deep.toml (new)
 
 ## Order of work
@@ -192,8 +209,9 @@ in one reply" (`Connection::reply`, `crates/sdk/src/wire/connection.rs`); C3 acc
 - `crates/app/src/scrollback_setting.rs`, declared in `lib.rs`: the setting's name, reading its
   value from a record or a `TreeEvent`, the four listed values, the words "10,000 lines", and the
   parsing of a typed whole number against `MAX_SCROLLBACK_LINES`. As `theme_setting.rs`.
-- `crates/app/src/startup.rs`: read `setting.show scrollback-lines` beside the theme; a server that
-  does not know it gives no value. Its fake server in the tests answers the extra request.
+- `crates/app/src/startup.rs`: take `scrollback-lines` by name from the one `setting.list` reply
+  (`type-as-in-any-mac-terminal` R6); a reply without the name, or a refused call, gives no value.
+  Its fake server's answer in the tests gains the record.
 - `crates/app/src/window.rs`: hold the value, follow `setting.changed` and the reply to its own
   call (as `theme_told_by` does), and send `setting.set`.
 - `crates/app/src/actions.rs`: "Settings: Scrollback…" after "Settings: Theme…".
@@ -209,6 +227,13 @@ in one reply" (`Connection::reply`, `crates/sdk/src/wire/connection.rs`); C3 acc
   `session-colour.toml`, `session-colour-dark.toml`, `session-end.toml`, `session-wash.toml` and
   `session-wash-dark.toml`, and the lists in the tests of `actions.rs` and `palette.rs`.
   `just check` runs no scenario, so run these ten.
+- The row also moves what is below it and counts in other scenarios: `fill-the-tab.toml`,
+  `move-border-from-palette.toml`, `palette-parity.toml`, `rename-session.toml`,
+  `rename-session-dark.toml`, `rename-tab.toml`, `rename-tab-dark.toml`, `text-size-by-key.toml`,
+  `theme-palette.toml`, `theme-palette-dark.toml`, `turn-off-program-copies.toml` and
+  `turn-off-program-copies-dark.toml`. Run these too. In tests, the count and the row's place also
+  change in `window/attachment_tests/palette.rs` and `palette/terminal_theme.rs`, and the
+  `Attached` built by the others gains the field.
 - Add `scrollback-setting.toml` and `scrollback-setting-dark.toml`: Cmd-comma, the step, a typed
   number, and a lower value's note. Their stills go on the pull request.
 

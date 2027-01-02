@@ -39,6 +39,8 @@ pub(crate) enum Action {
     EndSession,
     /// Ask whether the window is to be dark, light or the same as macOS.
     SetTheme,
+    /// Ask how many lines of history a new pane is to keep.
+    SetScrollback,
     /// Asks whether programs may copy to the clipboard.
     SetProgramClipboard,
     /// Ask which terminal theme light windows, or dark ones, are to have.
@@ -190,7 +192,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 59] = [
+pub(crate) static TABLE: [Entry; 60] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
@@ -236,6 +238,7 @@ pub(crate) static TABLE: [Entry; 59] = [
     listed(COMMAND, "-", Action::TextSize(SizeAction::Smaller), "Text: Smaller"),
     listed(COMMAND, "0", Action::TextSize(SizeAction::Default), "Text: Default size"),
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
+    Entry { key: None, action: Action::SetScrollback, title: Some("Settings: Scrollback\u{2026}") },
     Entry { key: None, action: Action::SetTerminalTheme(Appearance::Light), title: Some("Settings: Light terminal theme\u{2026}") },
     Entry { key: None, action: Action::SetTerminalTheme(Appearance::Dark), title: Some("Settings: Dark terminal theme\u{2026}") },
     Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
@@ -464,6 +467,7 @@ mod tests {
             ("Text: Smaller", "⌘-"),
             ("Text: Default size", "⌘0"),
             ("Settings: Theme…", ""),
+            ("Settings: Scrollback…", ""),
             ("Settings: Light terminal theme…", ""),
             ("Settings: Dark terminal theme…", ""),
             ("Settings: Option key…", ""),

@@ -207,6 +207,7 @@ fn a_change_during_the_opening_is_applied_after_the_value_read(cx: &mut TestAppC
             cursor_animation_enabled: true,
             program_clipboard: None,
             option_key: OptionKey::Alt,
+            scrollback_lines: None,
             pending_tree_events: events.chain([last]).collect(),
         };
         shown.with(|window, gpui_window, cx| {

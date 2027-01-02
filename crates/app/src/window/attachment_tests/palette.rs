@@ -1107,6 +1107,7 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Session: End",
                 "Session: Set colour\u{2026}",
                 "Settings: Theme\u{2026}",
+                "Settings: Scrollback\u{2026}",
                 "Pane: Fill the tab",
                 "Pane: Find\u{2026}",
                 "Pane: Page up",
@@ -1177,12 +1178,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(45));
+    assert_eq!(count(&mut shown), Some(46));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(45));
+    assert_eq!(count(&mut shown), Some(46));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

@@ -56,7 +56,9 @@ pub(super) fn setting_methods() -> Vec<Method> {
             // doc-2 section 8.
             details: "The setting is named by the target and its new value is the flag, since \
                       here the property is the thing addressed - unlike `session set --label`, \
-                      where the target is the session and the property is its own flag."
+                      where the target is the session and the property is its own flag. A lower \
+                      scrollback-lines applies to new panes only: panes already there keep their \
+                      history."
                 .into(),
             params: vec![
                 target_of_kind(ValueKind::Text, true, "The setting to change, by its name"),
@@ -70,7 +72,9 @@ pub(super) fn setting_methods() -> Vec<Method> {
         Method {
             name: method("setting", "unset"),
             summary: "Clear a setting's override, reverting it to its default".into(),
-            details: String::new(),
+            details: "When this lowers scrollback-lines, the lower value applies to new panes \
+                      only: panes already there keep their history."
+                .into(),
             params: vec![target_of_kind(
                 ValueKind::Text,
                 true,

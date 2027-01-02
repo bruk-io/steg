@@ -146,6 +146,11 @@ pub struct PaneRecord {
     /// the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<bool>,
+    /// How many lines of history it keeps (`keep-more-scrollback` R6): the highest value the
+    /// setting has had while the pane has existed, starting from the value when it was made.
+    /// `None` is "not said": a server that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback_limit: Option<u32>,
 }
 
 /// `pane.wait`'s own reply (TASK-1.140), with the same one field
@@ -479,6 +484,7 @@ mod tests {
             name: "logs".to_string(),
             blocks_close: Some(true),
             restored: Some(true),
+            scrollback_limit: Some(10_000),
         }
     }
 
@@ -500,6 +506,21 @@ mod tests {
 
         let record: PaneRecord = serde_json::from_value(value).unwrap();
         assert_eq!(record.name, String::default());
+    }
+
+    /// An older server's record has no `scrollback_limit`, which is "not said".
+    #[test]
+    fn a_pane_record_without_a_scrollback_limit_decodes() {
+        let mut value = serde_json::to_value(pane_example()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("scrollback_limit")
+            .unwrap();
+
+        let record: PaneRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(record.scrollback_limit, None);
+        assert_eq!(serde_json::to_value(record).unwrap(), value);
     }
 
     /// An older server's record has no `blocks_close`, which is "not said".

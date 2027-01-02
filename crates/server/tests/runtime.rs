@@ -11,6 +11,8 @@
     reason = "this whole file is a test; see dispatch/main.rs's own comment"
 )]
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2626,4 +2628,288 @@ fn a_pane_made_at_0_keeps_less_than_one_engine_page() {
 
     let lines = text.lines().count();
     assert!(lines < 1000, "{lines} lines kept");
+}
+
+// --- keep-more-scrollback R4 to R6: raising, lowering and reading a pane's limit ---
+
+/// Prints `count` lines named `tag-1` onward.
+fn prints(tag: &str, count: usize) -> String {
+    format!("seq -f '{tag}-%g' 1 {count}")
+}
+
+/// Makes a session whose one pane runs `script`, and gives that pane.
+fn pane_running(runtime: &Runtime, api: &Description, script: &str) -> String {
+    let before = pane_ids(runtime, api);
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request(
+            "session.new",
+            vec![("program", json!(["sh", "-c", script]))],
+        ),
+    ));
+    pane_ids(runtime, api)
+        .into_iter()
+        .find(|id| !before.contains(id))
+        .expect("session.new makes a pane")
+}
+
+/// The pane's history and screen, once they hold `marker`.
+fn kept_once(runtime: &Runtime, api: &Description, pane: &str, marker: &str) -> Vec<String> {
+    poll(|| {
+        let text = ok(runtime.handle(
+            api,
+            &no_context(),
+            &request(
+                "pane.capture",
+                vec![("target", json!(pane)), ("scrollback", json!(true))],
+            ),
+        ));
+        let text = text.as_str().unwrap();
+        text.contains(marker)
+            .then(|| text.lines().map(str::to_owned).collect())
+    })
+}
+
+fn has(lines: &[String], line: &str) -> bool {
+    lines.iter().any(|kept| kept == line)
+}
+
+fn send_enter(runtime: &Runtime, api: &Description, pane: &str) {
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request(
+            "pane.send",
+            vec![("target", json!(pane)), ("text", json!("\n"))],
+        ),
+    ));
+}
+
+fn record_of(runtime: &Runtime, api: &Description, pane: &str) -> Value {
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request("pane.show", vec![("target", json!(pane))]),
+    ))
+}
+
+fn run_again_once_ended(runtime: &Runtime, api: &Description, pane: &str) {
+    poll(|| (record_of(runtime, api, pane)["program_status"] != "running").then_some(()));
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request("pane.start", vec![("target", json!(pane))]),
+    ));
+}
+
+/// A script whose first run does `first`, and every later run `later`.
+fn first_then(mark: &std::path::Path, first: &str, later: &str) -> String {
+    let mark = mark.display();
+    format!("if [ -e '{mark}' ]; then {later}; else touch '{mark}'; {first}; fi")
+}
+
+fn unset_scrollback(runtime: &Runtime, api: &Description) {
+    ok(runtime.handle(
+        api,
+        &no_context(),
+        &request("setting.unset", vec![("target", json!("scrollback-lines"))]),
+    ));
+}
+
+/// Raises panes made at `made_at`, to 20,000 by `set` or to the default by `unset`: one running,
+/// one ended and then run again, and one on the alternate screen.
+fn assert_a_raise_reaches_panes_already_there(made_at: usize, by_unset: bool) {
+    let (runtime, api) = runtime();
+    let folder = support::ScopedTempDir::new();
+    let raised = if by_unset { 10_000 } else { 20_000 };
+    // More than the new limit, so that what is kept of it is what the limit says.
+    let new = prints("new", raised + 2_000);
+    let old = prints("old", 3_000);
+    set_scrollback(&runtime, &api, &made_at.to_string());
+
+    let running = pane_running(
+        &runtime,
+        &api,
+        &format!("{old}; echo printed-old; read x; {new}; echo printed-new; exec sleep 600"),
+    );
+    let ended = pane_running(
+        &runtime,
+        &api,
+        &first_then(
+            &folder.path("ran"),
+            &format!("{old}; echo printed-old"),
+            &format!("{new}; echo printed-new; exec sleep 600"),
+        ),
+    );
+    let alternate = pane_running(
+        &runtime,
+        &api,
+        &format!(
+            "{old}; printf '\\033[?1049h'; echo on-alternate; read x; \
+             printf '\\033[?1049l'; {new}; echo printed-new; exec sleep 600"
+        ),
+    );
+    let before = kept_once(&runtime, &api, &running, "printed-old");
+    kept_once(&runtime, &api, &ended, "printed-old");
+    // A history capture is empty on the alternate screen, so the screen is what is read.
+    poll(|| {
+        let screen = ok(runtime.handle(
+            &api,
+            &no_context(),
+            &request("pane.capture", vec![("target", json!(alternate))]),
+        ));
+        screen.as_str()?.contains("on-alternate").then_some(())
+    });
+    assert!(!has(&before, "old-1"), "made at {made_at}, it dropped none");
+    poll(|| (record_of(&runtime, &api, &ended)["program_status"] != "running").then_some(()));
+
+    if by_unset {
+        unset_scrollback(&runtime, &api);
+    } else {
+        set_scrollback(&runtime, &api, &raised.to_string());
+    }
+
+    let after = kept_once(&runtime, &api, &running, "printed-old");
+    assert_eq!(after, before, "nothing dropped comes back");
+    send_enter(&runtime, &api, &running);
+    run_again_once_ended(&runtime, &api, &ended);
+    send_enter(&runtime, &api, &alternate);
+
+    for (name, pane) in [
+        ("running", running),
+        ("ended", ended),
+        ("alternate", alternate),
+    ] {
+        let kept = kept_once(&runtime, &api, &pane, "printed-new");
+        let oldest_wanted = format!("new-{}", raised + 2_000 - raised);
+        assert!(
+            has(&kept, &oldest_wanted),
+            "{name}, made at {made_at}: fewer than {raised} kept, starting {:?}",
+            kept.first()
+        );
+        assert!(!has(&kept, "old-1"), "{name}: a dropped line came back");
+        assert_eq!(record_of(&runtime, &api, &pane)["scrollback_limit"], raised);
+    }
+}
+
+#[test]
+fn raising_by_set_reaches_panes_already_there() {
+    assert_a_raise_reaches_panes_already_there(1_000, false);
+}
+
+#[test]
+fn raising_by_unset_reaches_panes_already_there() {
+    assert_a_raise_reaches_panes_already_there(1_000, true);
+}
+
+#[test]
+fn raising_from_0_by_set_reaches_panes_already_there() {
+    assert_a_raise_reaches_panes_already_there(0, false);
+}
+
+#[test]
+fn raising_from_0_by_unset_reaches_panes_already_there() {
+    assert_a_raise_reaches_panes_already_there(0, true);
+}
+
+/// Lowers under panes made at 20,000, to 100 by `set` or to the default by `unset`.
+fn assert_a_lowering_drops_nothing(by_unset: bool) {
+    let (runtime, api) = runtime();
+    let folder = support::ScopedTempDir::new();
+    let old = prints("old", 15_000);
+    let more = prints("more", 2_000);
+    set_scrollback(&runtime, &api, "20000");
+    let running = pane_running(
+        &runtime,
+        &api,
+        &format!("{old}; echo printed-old; read x; {more}; echo printed-more; exec sleep 600"),
+    );
+    let ended = pane_running(
+        &runtime,
+        &api,
+        &first_then(
+            &folder.path("ran"),
+            &format!("{old}; echo printed-old"),
+            &format!("{more}; echo printed-more; exec sleep 600"),
+        ),
+    );
+    kept_once(&runtime, &api, &running, "printed-old");
+    kept_once(&runtime, &api, &ended, "printed-old");
+
+    let lowered = if by_unset {
+        unset_scrollback(&runtime, &api);
+        10_000
+    } else {
+        set_scrollback(&runtime, &api, "100");
+        100
+    };
+    send_enter(&runtime, &api, &running);
+    run_again_once_ended(&runtime, &api, &ended);
+
+    for pane in [&running, &ended] {
+        let kept = kept_once(&runtime, &api, pane, "printed-more");
+        assert!(has(&kept, "old-1"), "it starts {:?}", kept.first());
+        assert_eq!(record_of(&runtime, &api, pane)["scrollback_limit"], 20_000);
+    }
+    let new = pane_running(
+        &runtime,
+        &api,
+        &format!("{old}; echo printed-old; exec sleep 600"),
+    );
+    let kept = kept_once(&runtime, &api, &new, "printed-old");
+    assert!(!has(&kept, "old-1"), "a new pane follows the lower value");
+    assert_eq!(record_of(&runtime, &api, &new)["scrollback_limit"], lowered);
+}
+
+#[test]
+fn lowering_by_set_drops_no_history() {
+    assert_a_lowering_drops_nothing(false);
+}
+
+#[test]
+fn lowering_by_unset_drops_no_history() {
+    assert_a_lowering_drops_nothing(true);
+}
+
+#[test]
+fn pane_show_and_pane_list_give_the_highest_limit_the_pane_has_had() {
+    let (runtime, api) = runtime();
+    set_scrollback(&runtime, &api, "1000");
+    let pane = pane_running(&runtime, &api, "exec sleep 600");
+    let limits = || {
+        let tab = listed(
+            &runtime,
+            &api,
+            "tab.list",
+            Some(&listed(&runtime, &api, "session.list", None)[0]),
+        )
+        .remove(0);
+        let listing = ok(runtime.handle(
+            &api,
+            &no_context(),
+            &request("pane.list", vec![("target", json!(tab))]),
+        ));
+        (
+            record_of(&runtime, &api, &pane)["scrollback_limit"].clone(),
+            listing[0]["scrollback_limit"].clone(),
+        )
+    };
+    assert_eq!(limits(), (json!(1_000), json!(1_000)), "at creation");
+
+    ok(runtime.handle(
+        &api,
+        &no_context(),
+        &api_call(
+            "setting.set",
+            vec![
+                ("target", json!("scrollback-lines")),
+                ("value", json!("30000")),
+            ],
+        ),
+    ));
+    assert_eq!(limits(), (json!(30_000), json!(30_000)), "after a raise");
+
+    set_scrollback(&runtime, &api, "5");
+    assert_eq!(limits(), (json!(30_000), json!(30_000)), "after a lowering");
 }

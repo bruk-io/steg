@@ -263,6 +263,7 @@ mod tests {
             name: "quiet-otter".to_string(),
             blocks_close: None,
             restored: None,
+            scrollback_limit: None,
         }
     }
 

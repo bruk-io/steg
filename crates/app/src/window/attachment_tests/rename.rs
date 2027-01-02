@@ -12,7 +12,7 @@ use crate::actions::Action;
 use crate::client::ClientEvent;
 use crate::rename::{Renaming, Thing};
 use crate::strip::TitleBarAction;
-use crate::window::ClipboardItem;
+use crate::window::{ClipboardItem, tab_target};
 
 /// Session 1 with its two panes side by side in tab 1, shown, and tab 5.
 fn window() -> (Phase, FakeServer) {
@@ -968,4 +968,181 @@ fn a_change_of_the_session_leaves_an_open_fields_text_alone(cx: &mut TestAppCont
         cx.notify();
     });
     assert_eq!(name(&mut shown).as_deref(), Some("half ty"));
+}
+
+// --- the side bar (`put-the-bar-on-the-side` R20) -------------------------------------
+
+/// With the bar told to be at the side.
+fn beside(cx: &mut TestAppContext) -> Shown<'_> {
+    let mut shown = Shown::of(window(), cx);
+    let told = TreeEvent::SettingChanged {
+        name: crate::bar_setting::NAME.to_owned(),
+        value: "side".to_owned(),
+    };
+    hear(&mut shown, ClientEvent::Tree(told));
+    calls(&mut shown);
+    shown
+}
+
+fn drawn(shown: &mut Shown, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
+    shown.cx.debug_bounds(selector).expect(selector)
+}
+
+/// A point on the name in the row drawn as `row`, whose title starts `indent` in.
+fn on_name(shown: &mut Shown, row: &'static str, indent: f32) -> (f32, f32) {
+    let bounds = drawn(shown, row);
+    (
+        f32::from(bounds.left()) + indent + 4.0,
+        f32::from(bounds.center().y),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    TabName,
+    SessionName,
+    TabAction,
+    SessionAction,
+}
+
+fn open_by(shown: &mut Shown, way: Way) {
+    match way {
+        Way::TabName => {
+            let at = on_name(shown, "side-tab-1", 28.0);
+            double_click(shown, at);
+        }
+        Way::SessionName => {
+            let at = on_name(shown, "side-session-1", 28.0);
+            double_click(shown, at);
+        }
+        Way::TabAction | Way::SessionAction => {
+            let row = match way {
+                Way::TabAction => "tab: rename",
+                Way::TabName | Way::SessionName | Way::SessionAction => "session: rename",
+            };
+            shown.press("cmd-shift-p", false);
+            for letter in row.chars() {
+                shown.commit(&letter.to_string());
+            }
+            shown.press("enter", false);
+            shown.let_go("enter");
+        }
+    }
+}
+
+/// R20: each way in, kept with Return and left with Escape, with the field in the row it is on.
+#[gpui::test]
+fn each_way_in_opens_the_field_in_its_row_of_the_side_bar(cx: &mut TestAppContext) {
+    let tab = tab_target(session(1), TabId::from_raw(1));
+    for (way, row, method, target) in [
+        (Way::TabName, "side-tab-1", "tab.set", tab.clone()),
+        (Way::TabAction, "side-tab-1", "tab.set", tab),
+        (
+            Way::SessionName,
+            "side-session-1",
+            "session.set",
+            session(1).to_string(),
+        ),
+        (
+            Way::SessionAction,
+            "side-session-1",
+            "session.set",
+            session(1).to_string(),
+        ),
+    ] {
+        let mut shown = beside(cx);
+        let place = drawn(&mut shown, row);
+        open_by(&mut shown, way);
+        calls(&mut shown);
+        let field = drawn(&mut shown, "name-field");
+        // The text stays where it was, 28px in, less the field's own 6px; no slot is left.
+        assert_eq!(field.left(), place.left() + px(22.0), "{way:?}");
+        assert_eq!(field.right(), place.right() - px(4.0), "{way:?}");
+        assert!(place.contains(&field.center()), "{way:?}");
+        assert_eq!(drawn(&mut shown, row), place, "{way:?}");
+        shown.press("a", false);
+        shown.press("escape", false);
+        shown.let_go("escape");
+        assert!(is_closed(&mut shown), "{way:?}");
+        assert_eq!(sent(&mut shown), [], "{way:?}");
+
+        open_by(&mut shown, way);
+        calls(&mut shown);
+        shown.commit("web");
+        shown.press("enter", false);
+        shown.let_go("enter");
+        let params = serde_json::json!({ "target": target, "label": "web" });
+        assert_eq!(sent(&mut shown), [(method.to_owned(), params)], "{way:?}");
+        answer(&mut shown, method, Response::Ok(Value::Null));
+        assert!(is_closed(&mut shown), "{way:?}");
+        shown.assert_nothing_reached_a_pane();
+        assert_eq!(*shown.asked.borrow(), [], "{way:?}");
+    }
+}
+
+/// R15: a name in the side bar is part of its row, so a drag from it moves nothing, and one click
+/// on it or a double click across it and another opens nothing.
+#[gpui::test]
+fn a_name_in_the_side_bar_is_part_of_its_row(cx: &mut TestAppContext) {
+    let mut shown = beside(cx);
+    let session_name = on_name(&mut shown, "side-session-1", 28.0);
+    let tab_name = on_name(&mut shown, "side-tab-1", 28.0);
+    for (x, y) in [session_name, tab_name] {
+        shown.dispatch(PlatformInput::MouseDown(left_press(x, y)));
+        shown.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(x + 40.0), px(y)),
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: Modifiers::none(),
+        }));
+        shown.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: point(px(x + 40.0), px(y)),
+            ..MouseUpEvent::default()
+        }));
+        assert!(is_closed(&mut shown));
+    }
+    shown.click(session_name.0, session_name.1, 1);
+    shown.click(tab_name.0, tab_name.1, 2);
+    assert!(is_closed(&mut shown));
+    assert_eq!(*shown.asked.borrow(), []);
+}
+
+/// A list scrolled so that the open session's row is out of view brings it back for its field.
+#[gpui::test]
+fn the_open_sessions_row_is_brought_into_view_for_its_field(cx: &mut TestAppContext) {
+    let mut shown = beside(cx);
+    shown.with(|window, _, cx| {
+        let attachment = attachment_of(&mut window.phase);
+        let more = (10..50).map(|id| tab_record(id, Layout::Pane(pane(id)), 10));
+        attachment.tabs.extend(more);
+        attachment.tab_id = TabId::from_raw(49);
+        cx.notify();
+    });
+    let rows = drawn(&mut shown, "side-rows");
+    assert!(drawn(&mut shown, "side-session-1").bottom() < rows.top());
+    shown.with(|window, _, cx| window.run(Action::RenameSession, false, cx));
+    shown.cx.run_until_parked();
+    let field = drawn(&mut shown, "name-field");
+    assert!(
+        field.top() >= rows.top() && field.bottom() <= rows.bottom(),
+        "{field:?}"
+    );
+}
+
+/// An open field goes with its name when the bar moves, and still takes every key.
+#[gpui::test]
+fn an_open_field_moves_with_its_name_to_the_other_bar(cx: &mut TestAppContext) {
+    let mut shown = opened(cx);
+    for (value, row) in [("side", "side-tab-1"), ("top", "tab-1")] {
+        let told = TreeEvent::SettingChanged {
+            name: crate::bar_setting::NAME.to_owned(),
+            value: value.to_owned(),
+        };
+        hear(&mut shown, ClientEvent::Tree(told));
+        let field = drawn(&mut shown, "name-field");
+        assert!(drawn(&mut shown, row).contains(&field.center()), "{value}");
+        shown.press("x", false);
+        shown.assert_nothing_reached_a_pane();
+    }
+    assert_eq!(name(&mut shown).as_deref(), Some("xx"));
 }

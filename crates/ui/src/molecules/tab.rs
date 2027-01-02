@@ -58,6 +58,13 @@ pub fn field_width(width: Pixels) -> Pixels {
     width - (PADDING_START - name_field::PADDING) - PADDING_END
 }
 
+/// [`field_width`] for a tab of the side bar, `width` wide, whose title starts further in (the
+/// same card, "a tab, in the side bar").
+#[must_use]
+pub fn side_field_width(width: Pixels) -> Pixels {
+    width - (foundations::NAV_SIDE.tab_indent - name_field::PADDING) - PADDING_END
+}
+
 /// Which bar a tab is drawn in.
 #[derive(Clone, Copy)]
 enum Form {
@@ -117,7 +124,7 @@ pub fn render(
 
 /// Draws the tab in the side bar: as [`render`] does, with the same single slot at its right end,
 /// but as wide as it is given room for, as high as a row of the side bar, and with
-/// `nav.side`'s indent before the title.
+/// `nav.side`'s indent before the title. A `field` is [`side_field_width`] wide.
 #[expect(
     clippy::too_many_arguments,
     reason = "the props of the top bar's tab, but for its width"

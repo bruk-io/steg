@@ -3866,8 +3866,8 @@ impl AppWindow {
     }
 
     /// Lays the panes out again if the bar has moved, as a change of the window's size does:
-    /// macOS sends none. A name field has no place in the side bar, so one that is open there
-    /// goes, and the keyboard is held so that the rest of the name runs nowhere.
+    /// macOS sends none. An open name field goes with its name to the other bar: an input method's
+    /// composition in it ends, and its text stays.
     fn follow_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bar = self.bar();
         if std::mem::replace(&mut self.laid_bar, bar) == bar {
@@ -3878,9 +3878,11 @@ impl AppWindow {
         self.side_column = side_bar::Column::default();
         self.held_tabs = tabs::HeldWidth::default();
         self.tab_pointer = Pointer::default();
-        if bar == BarPosition::Side {
-            let key_down = self.phase.key_down();
-            self.hold_the_keyboard_if_gone(true, key_down, cx);
+        if let Some(field) = self.renaming.field_mut() {
+            field.unmark();
+            self.rename_drawn.set(None);
+            self.drop_composition();
+            cx.notify();
         }
         self.on_resize(window);
     }
@@ -4009,6 +4011,26 @@ impl AppWindow {
                 this.phase.click_in_bar(click, event.click_count());
             });
             cx.notify();
+        })
+    }
+
+    /// What a press on a tab's name does, in either bar.
+    fn bar_tab_name_press(
+        tab: steg_sdk::TabId,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+            this.press_on_tab_name(tab, event.click_count, cx);
+        })
+    }
+
+    /// What a press on the name in the open session's row of the side bar does.
+    fn bar_row_name_press(
+        session: steg_sdk::SessionId,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+            this.press_on_row_name(session, event.click_count, cx);
         })
     }
 
@@ -7459,6 +7481,7 @@ impl Render for AppWindow {
                 strip,
                 Vec::new(),
                 &side_bar::Column::default(),
+                None,
                 false,
                 false,
                 &self.tooltip_places,
@@ -7467,6 +7490,8 @@ impl Render for AppWindow {
                 &theme,
                 |_, _| steg_ui::atoms::status::Motion::STILL,
                 |click| Self::bar_click(click, cx),
+                |tab| Self::bar_tab_name_press(tab, cx),
+                |session| Self::bar_row_name_press(session, cx),
                 |spot| Self::bar_pointer(spot, cx),
                 |_, _, _| {},
             ),
@@ -7814,11 +7839,13 @@ impl Render for AppWindow {
                         self.held_tabs.is_over(),
                         &mut self.tab_pointer,
                         is_over_tabs.then(|| window.mouse_position()),
+                        self.renaming.thing().as_ref(),
                     );
                     let side = side_bar::render(
                         strip,
                         rows,
                         &self.side_column,
+                        name_edit(&self.renaming, &self.rename_drawn, cx),
                         true,
                         is_movable,
                         &self.tooltip_places,
@@ -7827,6 +7854,8 @@ impl Render for AppWindow {
                         &theme,
                         |pane, status| motion.ring(pane, status),
                         |click| Self::bar_click(click, cx),
+                        |tab| Self::bar_tab_name_press(tab, cx),
+                        |session| Self::bar_row_name_press(session, cx),
                         |spot| Self::bar_pointer(spot, cx),
                         cx.listener(|this: &mut Self, event: &ScrollEvent, window, cx| {
                             let by = event.delta.pixel_delta(window.line_height());
@@ -7861,11 +7890,7 @@ impl Render for AppWindow {
                         |title| sessions::shown_width(title, window),
                         |pane, status| motion.ring(pane, status),
                         |click| Self::bar_click(click, cx),
-                        |tab| {
-                            cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
-                                this.press_on_tab_name(tab, event.click_count, cx);
-                            })
-                        },
+                        |tab| Self::bar_tab_name_press(tab, cx),
                         cx.listener(|this: &mut Self, event: &MouseDownEvent, _, cx| {
                             this.press_on_session_name(event.click_count, cx);
                         }),

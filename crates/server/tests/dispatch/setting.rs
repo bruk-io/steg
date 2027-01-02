@@ -20,12 +20,14 @@ fn setting_list_returns_every_registered_setting_with_its_current_value() {
     ));
 
     let records = value.as_array().unwrap();
-    assert_eq!(
-        records.len(),
-        12,
-        "the registered settings: appearance, cursor-animation, option-key, the five of the \
-         terminal's font, bar-position, terminal-theme-light, terminal-theme-dark and program-clipboard"
-    );
+    let listed: Vec<_> = records.iter().map(|record| &record["name"]).collect();
+    let registered: Vec<_> = steg_sdk::settings()
+        .iter()
+        .map(|setting| json!(setting.name))
+        .collect();
+    assert_eq!(listed, registered.iter().collect::<Vec<_>>());
+    assert!(listed.contains(&&json!("appearance")));
+    assert!(listed.contains(&&json!("scrollback-lines")));
     assert_eq!(records[0]["name"], json!("appearance"));
     assert_eq!(records[0]["value"], json!("system"));
     assert_eq!(records[0]["default"], json!("system"));

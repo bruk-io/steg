@@ -923,6 +923,7 @@ mod tests {
             std::sync::Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         state.panes.insert(pane, handle);
@@ -1269,6 +1270,7 @@ mod tests {
             std::sync::Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         state.panes.insert(pane, handle);

@@ -62,7 +62,7 @@ pub use screen::{
     MouseTracking, Page, PaneAttached, Rgb, Row, RowId, Run, Screen, ScreenUpdate, ThemeColours,
     Underline, Wide,
 };
-pub use setting::{Setting, settings};
+pub use setting::{DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, Setting, settings};
 pub use status::Status;
 pub use theme::{BuiltinTheme, PaletteColours, ThemeRecord, ThemeSource};
 pub use theme_builtin::{STEG_DARK, STEG_LIGHT};

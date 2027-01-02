@@ -55,6 +55,7 @@ pub(crate) fn chosen(
         let mut error = map_kernel_error(Error::InvalidSettingValue {
             name: setting.to_owned(),
             value: name.to_owned(),
+            reason: None,
         });
         error.message = format!("{}: {reason}", error.message);
         error

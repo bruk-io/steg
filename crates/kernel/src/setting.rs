@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use steg_sdk::{Setting, ValueKind, settings};
+use steg_sdk::{MAX_SCROLLBACK_LINES, Setting, ValueKind, settings};
 
 use crate::error::Error;
 
@@ -49,7 +49,8 @@ impl Settings {
             .unwrap_or_else(|| schema.default.to_string()))
     }
 
-    /// Changes `name`'s override to `value`, applying at once.
+    /// Changes `name`'s override to `value`, applying at once. A number that has one
+    /// plain form is kept in it.
     ///
     /// # Errors
     ///
@@ -58,8 +59,8 @@ impl Settings {
     /// own declared kind, or is outside the limits on that one setting.
     /// Nothing changes then.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), Error> {
-        check(name, value)?;
-        self.overrides.insert(name.to_string(), value.to_string());
+        let value = check(name, value)?;
+        self.overrides.insert(name.to_string(), value);
         Ok(())
     }
 
@@ -89,28 +90,45 @@ fn find(name: &str) -> Result<Setting, Error> {
 const MOST_FONT_BYTES: usize = 256;
 
 /// Whether `value` may be `name`'s, wherever it came from: its kind ([`accepts`]), then the
-/// limits on that one setting (`choose-the-terminal-font-and-text-size` R2). Whether a family
-/// is installed is not checked: the server draws nothing.
+/// limits on that one setting (`choose-the-terminal-font-and-text-size` R2,
+/// `keep-more-scrollback` R2). Whether a family is installed is not checked: the server draws
+/// nothing. Gives the text to keep: `value`, or a count of lines in plain digits.
 ///
 /// # Errors
 ///
 /// [`Error::UnknownSetting`] if `name` is not in `steg_sdk::settings()`;
 /// [`Error::InvalidSettingValue`] if `value` is refused.
-fn check(name: &str, value: &str) -> Result<(), Error> {
+fn check(name: &str, value: &str) -> Result<String, Error> {
     let schema = find(name)?;
+    let mut kept = value.to_string();
+    let mut reason = None;
     let within = match name {
         "font-size" => is_whole_within(value, 6, 72),
         "line-height" => value == "auto" || is_whole_within(value, 6, 144),
         "font" => !value.is_empty() && is_font_text(value),
         "font-fallbacks" => is_font_text(value),
+        "scrollback-lines" => {
+            reason = Some(format!(
+                "it takes a whole number from 0 to {MAX_SCROLLBACK_LINES}"
+            ));
+            let lines = value
+                .parse::<usize>()
+                .ok()
+                .filter(|lines| *lines <= MAX_SCROLLBACK_LINES);
+            if let Some(lines) = lines {
+                kept = lines.to_string();
+            }
+            lines.is_some()
+        }
         _ => true,
     };
     if accepts(&schema.value, value) && within {
-        Ok(())
+        Ok(kept)
     } else {
         Err(Error::InvalidSettingValue {
             name: name.to_string(),
             value: value.to_string(),
+            reason,
         })
     }
 }
@@ -182,6 +200,7 @@ mod tests {
             Err(Error::InvalidSettingValue {
                 name: "appearance".to_string(),
                 value: "neon".to_string(),
+                reason: None,
             })
         );
     }
@@ -234,6 +253,7 @@ mod tests {
             Err(Error::InvalidSettingValue {
                 name: name.to_string(),
                 value: value.to_string(),
+                reason: None,
             })
         );
         assert_eq!(settings.value_of(name).unwrap(), before, "{name} {value:?}");
@@ -334,6 +354,41 @@ mod tests {
             }
             settings.unset(name).unwrap();
             assert_eq!(settings.value_of(name).unwrap(), own);
+        }
+    }
+
+    /// `keep-more-scrollback` R2.
+    #[test]
+    fn scrollback_lines_takes_0_to_50000() {
+        takes("scrollback-lines", "0");
+        takes("scrollback-lines", "50000");
+    }
+
+    #[test]
+    fn a_refused_scrollback_lines_names_the_range_and_changes_nothing() {
+        for value in ["50001", "-1", "1.5", "many", ""] {
+            let mut settings = Settings::new();
+            settings.set("scrollback-lines", "500").unwrap();
+
+            let error = settings.set("scrollback-lines", value).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{value:?} is not a valid value for \"scrollback-lines\": \
+                     it takes a whole number from 0 to 50000"
+                )
+            );
+            assert_eq!(settings.value_of("scrollback-lines").unwrap(), "500");
+        }
+    }
+
+    #[test]
+    fn scrollback_lines_reads_back_in_plain_digits() {
+        let mut settings = Settings::new();
+        for (given, kept) in [("+500", "500"), ("007", "7")] {
+            settings.set("scrollback-lines", given).unwrap();
+            assert_eq!(settings.value_of("scrollback-lines").unwrap(), kept);
         }
     }
 

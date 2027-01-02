@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use steg_sdk::{
-    ClientId, ClientKind, Direction, Layout, PaneId, PaneKind, Program, Ratio, SessionId, Size,
-    TabId, ThemeColours,
+    ClientId, ClientKind, DEFAULT_SCROLLBACK_LINES, Direction, Layout, PaneId, PaneKind, Program,
+    Ratio, SessionId, Size, TabId, ThemeColours,
 };
 
 use crate::client::Client;
@@ -145,6 +145,8 @@ pub struct Tree {
     random: Arc<dyn RandomIndex>,
     /// What a login shell is called ([`Tree::shell_name`]).
     shell_name: String,
+    /// The lines of history a pane made from now on keeps.
+    new_pane_scrollback_limit: usize,
 }
 
 /// Hand-written because `Arc<dyn RandomIndex>` is not `Debug` and
@@ -161,6 +163,7 @@ impl std::fmt::Debug for Tree {
             .field("activity", &self.activity)
             .field("random", &"<dyn RandomIndex>")
             .field("shell_name", &self.shell_name)
+            .field("new_pane_scrollback_limit", &self.new_pane_scrollback_limit)
             .finish()
     }
 }
@@ -195,6 +198,7 @@ impl Tree {
             activity: 0,
             random,
             shell_name: "shell".to_string(),
+            new_pane_scrollback_limit: DEFAULT_SCROLLBACK_LINES,
         }
     }
 
@@ -208,6 +212,12 @@ impl Tree {
     /// Says what the login shell is called, as in "zsh".
     pub fn set_shell_name(&mut self, name: String) {
         self.shell_name = name;
+    }
+
+    /// Says how many lines of history each pane made from now on keeps
+    /// (`keep-more-scrollback` R3). Panes already here keep what they have.
+    pub const fn set_new_pane_scrollback_limit(&mut self, lines: usize) {
+        self.new_pane_scrollback_limit = lines;
     }
 
     /// Has every identifier from now on minted from `first` or above. It
@@ -273,6 +283,7 @@ impl Tree {
         session.set_label(label).expect("already validated above");
         self.sessions.push(session);
         self.mint_and_assign_pane_name(first_pane);
+        self.give_new_pane_its_limit(first_pane);
 
         Ok(id)
     }
@@ -1202,8 +1213,20 @@ impl Tree {
         let tab = session.add_tab(tab_id, pane_id, PaneKind::Terminal);
         tab.set_label(label).expect("already validated above");
         self.mint_and_assign_pane_name(pane_id);
+        self.give_new_pane_its_limit(pane_id);
 
         Ok(tab_id)
+    }
+
+    /// Gives the pane just made the limit for new panes.
+    fn give_new_pane_its_limit(&mut self, id: PaneId) {
+        let lines = self.new_pane_scrollback_limit;
+        if let Some(pane) = self
+            .tab_owning_pane_mut(id)
+            .and_then(|tab| tab.pane_mut(id))
+        {
+            pane.set_scrollback_limit(lines);
+        }
     }
 
     /// Moves the tab with this id to a new position among its session's
@@ -1260,6 +1283,7 @@ impl Tree {
         let new_id = ids.next_pane();
         tab.split_pane(target, direction, new_id, kind)?;
         self.mint_and_assign_pane_name(new_id);
+        self.give_new_pane_its_limit(new_id);
 
         Ok(new_id)
     }

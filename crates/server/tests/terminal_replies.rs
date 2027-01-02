@@ -36,6 +36,7 @@ fn start(script: &str) -> (PaneHandle, mpsc::Receiver<PaneEvent>) {
         Arc::new(RealLauncher::default()),
         events_tx,
         Duration::from_millis(1),
+        steg_sdk::DEFAULT_SCROLLBACK_LINES,
     )
     .unwrap();
     (handle, events_rx)

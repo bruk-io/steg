@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use steg_sdk::{PaneId, PaneKind, Program, ProgramStatus, Status};
+use steg_sdk::{DEFAULT_SCROLLBACK_LINES, PaneId, PaneKind, Program, ProgramStatus, Status};
 
 use crate::error::Error;
 use crate::label;
@@ -152,6 +152,8 @@ pub struct Pane {
     /// methods, which always mint before returning. See [`Pane::name`].
     generated_name: String,
     kind: PaneKind,
+    /// The lines of history its terminal keeps (`keep-more-scrollback` R3).
+    scrollback_limit: usize,
     program: Option<Program>,
     program_status: Option<ProgramStatus>,
     /// Which run of its program this is, counted from 1. 0 until the first.
@@ -179,6 +181,7 @@ impl Pane {
             label: None,
             generated_name: String::new(),
             kind,
+            scrollback_limit: DEFAULT_SCROLLBACK_LINES,
             program: None,
             program_status: None,
             run: 0,
@@ -195,6 +198,17 @@ impl Pane {
     #[must_use]
     pub const fn id(&self) -> PaneId {
         self.id
+    }
+
+    /// The lines of history this pane's terminal keeps.
+    #[must_use]
+    pub const fn scrollback_limit(&self) -> usize {
+        self.scrollback_limit
+    }
+
+    /// Says how much history this pane keeps, before its terminal is made.
+    pub(crate) const fn set_scrollback_limit(&mut self, lines: usize) {
+        self.scrollback_limit = lines;
     }
 
     /// This pane's label, if it has one.

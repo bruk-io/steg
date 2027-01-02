@@ -1032,6 +1032,7 @@ mod tests {
             std::sync::Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         let mut state = test_state(tree, HashMap::from([(gone, handle)]));
@@ -1080,6 +1081,7 @@ mod tests {
             std::sync::Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -1223,6 +1225,7 @@ mod tests {
             std::sync::Arc::new(RealLauncher::default()),
             events,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         runtime.state.lock().unwrap().panes.insert(pane, handle);
@@ -1460,6 +1463,7 @@ mod tests {
             std::sync::Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         let mut state = test_state(tree, HashMap::from([(gone, handle)]));
@@ -1903,6 +1907,7 @@ mod tests {
             Arc::new(RealLauncher::default()),
             events,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         let slot = handle.copy_slot();

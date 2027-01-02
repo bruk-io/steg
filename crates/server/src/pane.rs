@@ -73,12 +73,6 @@ use crate::program_input::{Intake, ProgramInput};
 use crate::pty::{LaunchSpec, ProgramLauncher, SpawnedProgram};
 use crate::signal;
 
-/// doc-9 R15's default scrollback, in lines. Not exposed as a parameter
-/// here: nothing in this task's acceptance criteria needs a different
-/// value, and TASK-1.74 (scrollback identity and paging) is where that
-/// would be revisited.
-const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
-
 /// A new pane's size when nothing has ever declared one for its tab
 /// (TASK-1.76 AC #3) - no client has reported a real size yet (no
 /// `client` dispatch method exists), so this is a stated literal, not a
@@ -1407,7 +1401,8 @@ fn render_rows(rows: impl IntoIterator<Item = steg_sdk::Row>) -> String {
 
 /// Starts a pane's program (doc-9 R13): opens its pseudo-terminal and
 /// spawns the process on the calling thread, then creates the pane's own
-/// worker thread, which creates the `Terminal` and owns it from here on.
+/// worker thread, which creates the `Terminal`, keeping `scrollback_limit` lines of
+/// history, and owns it from here on.
 ///
 /// # Errors
 ///
@@ -1420,9 +1415,18 @@ pub fn start(
     launcher: Arc<dyn ProgramLauncher>,
     events: Sender<PaneEvent>,
     attach_tick: Duration,
+    scrollback_limit: usize,
 ) -> Result<PaneHandle, Error> {
     let spawned = launcher.spawn(&spec)?;
-    start_spawned(spec, spawned, pane, launcher, events, attach_tick)
+    start_spawned(
+        spec,
+        spawned,
+        pane,
+        launcher,
+        events,
+        attach_tick,
+        scrollback_limit,
+    )
 }
 
 /// [`start`] for a pane whose program could not be started: it prints `why` and
@@ -1434,6 +1438,7 @@ pub(crate) fn start_unstartable(
     launcher: Arc<dyn ProgramLauncher>,
     events: Sender<PaneEvent>,
     attach_tick: Duration,
+    scrollback_limit: usize,
 ) -> Result<PaneHandle, Error> {
     let why: String = why
         .chars()
@@ -1448,7 +1453,15 @@ pub(crate) fn start_unstartable(
         child: Box::new(NeverStarted),
         open_attempts: 1,
     };
-    start_spawned(spec, spawned, pane, launcher, events, attach_tick)
+    start_spawned(
+        spec,
+        spawned,
+        pane,
+        launcher,
+        events,
+        attach_tick,
+        scrollback_limit,
+    )
 }
 
 /// The child of a run with no process.
@@ -1486,6 +1499,7 @@ fn start_spawned(
     launcher: Arc<dyn ProgramLauncher>,
     events: Sender<PaneEvent>,
     attach_tick: Duration,
+    scrollback_limit: usize,
 ) -> Result<PaneHandle, Error> {
     let (cols, rows) = spec.size;
     // A retry is never silent (TASK-1.112): sent right away, before
@@ -1541,6 +1555,7 @@ fn start_spawned(
                 pane,
                 events,
                 attach_tick,
+                scrollback_limit,
                 &worker_gate,
                 front,
                 &worker_copies,
@@ -1604,11 +1619,12 @@ fn worker_loop(
     pane: PaneId,
     events: Sender<PaneEvent>,
     attach_tick: Duration,
+    scrollback_limit: usize,
     gate: &RunGate,
     mut front: Front,
     copies: &CopySlot,
 ) {
-    let Ok(mut terminal) = Terminal::new(cols, rows, DEFAULT_SCROLLBACK_LINES) else {
+    let Ok(mut terminal) = Terminal::new(cols, rows, scrollback_limit) else {
         return;
     };
     let mut current = initial;
@@ -2785,6 +2801,7 @@ mod ending_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -2822,6 +2839,7 @@ mod ending_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -2869,6 +2887,7 @@ mod ending_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -2922,6 +2941,7 @@ mod ending_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -2981,6 +3001,7 @@ mod ending_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         // The first run already exits on its own - R97's own restart
@@ -3026,6 +3047,7 @@ mod ending_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         events_rx.recv_timeout(EVENT_TIMEOUT).unwrap();
@@ -3092,6 +3114,7 @@ mod ending_tests {
                 Arc::new(RealLauncher::default()),
                 events_tx,
                 TEST_TICK,
+                steg_sdk::DEFAULT_SCROLLBACK_LINES,
             )
             .unwrap();
             events_rx
@@ -3234,6 +3257,7 @@ mod foreground_job_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -3269,6 +3293,7 @@ mod foreground_job_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         wait_for_foreground_job(
@@ -3310,6 +3335,7 @@ mod foreground_job_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -3355,6 +3381,7 @@ mod foreground_job_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -3450,6 +3477,7 @@ mod capture_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -3493,6 +3521,7 @@ mod capture_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -3657,6 +3686,7 @@ mod send_tests {
             Arc::new(launcher),
             events,
             Duration::from_secs(60),
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         (handle, let_go, told)
@@ -3940,6 +3970,7 @@ mod attach_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             tick,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         let stream = 7;
@@ -4313,6 +4344,7 @@ mod attach_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -4385,6 +4417,7 @@ mod attach_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -4424,7 +4457,8 @@ mod attach_tests {
             PaneId::from_raw(4),
             Arc::new(RealLauncher::default()),
             events_tx,
-            Duration::from_secs(60), // a deadline far in the future if armed
+            Duration::from_secs(60), // a deadline far in the future if armed,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
         let stream = 9;
@@ -4455,6 +4489,7 @@ mod attach_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -4526,6 +4561,7 @@ mod attach_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 
@@ -4591,6 +4627,7 @@ mod attach_tests {
             Arc::new(RealLauncher::default()),
             events_tx,
             TEST_TICK,
+            steg_sdk::DEFAULT_SCROLLBACK_LINES,
         )
         .unwrap();
 

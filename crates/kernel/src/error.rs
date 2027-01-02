@@ -168,6 +168,8 @@ pub enum Error {
         name: String,
         /// The value that was given.
         value: String,
+        /// What the setting's own rule says it takes, when it says.
+        reason: Option<String>,
     },
 }
 
@@ -336,8 +338,16 @@ impl fmt::Display for Error {
                 )
             }
             Error::UnknownSetting(name) => write!(f, "no setting named {name:?}"),
-            Error::InvalidSettingValue { name, value } => {
-                write!(f, "{value:?} is not a valid value for {name:?}")
+            Error::InvalidSettingValue {
+                name,
+                value,
+                reason,
+            } => {
+                write!(f, "{value:?} is not a valid value for {name:?}")?;
+                match reason {
+                    Some(reason) => write!(f, ": {reason}"),
+                    None => Ok(()),
+                }
             }
         }
     }

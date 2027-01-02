@@ -304,13 +304,6 @@ impl Outbound {
     /// Leaves an encoded copy for the writer, replacing any still waiting. It is written after
     /// control frames and before data ([`Queues::pop_next`]), and never refused for being too
     /// many or shuts a client down. Dropped once [`Outbound::close`] has been called.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task 03 of a-program-copies-to-clipboard calls it"
-        )
-    )]
     pub(crate) fn set_copy(&self, bytes: Vec<u8>) {
         let mut queues = self.lock();
         if queues.closed {

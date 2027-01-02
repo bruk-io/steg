@@ -1640,6 +1640,7 @@ fn in_short(event: &TreeEvent) -> Option<String> {
         | TreeEvent::PaneChanged { .. }
         | TreeEvent::PaneBell { .. }
         | TreeEvent::PaneExited { .. }
+        | TreeEvent::PaneCopied { .. }
         | TreeEvent::SettingChanged { .. } => name,
     })
 }

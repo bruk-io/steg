@@ -63,7 +63,7 @@ pub use env::pane_environment;
 pub use error::Error;
 pub use listen::{RecoverableAcceptError, ServeOutcome, Stopper, resolve_socket_path, run, serve};
 pub use login_env::{Capture, FallbackReason, LoginIdentity, capture_login_environment};
-pub use pane::{PaneEvent, PaneHandle, start};
+pub use pane::{CopySlot, PaneEvent, PaneHandle, start};
 pub use paths::Reason as PathReason;
 pub use program_param::program_from_request;
 pub use pty::{LaunchSpec, ProgramLauncher, RealLauncher, SpawnedProgram};

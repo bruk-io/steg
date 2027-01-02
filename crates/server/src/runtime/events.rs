@@ -383,6 +383,11 @@ fn apply(state: &mut State, event: PaneEvent) {
         PaneEvent::ProcessFolderChanged { pane, folder } => {
             let _ = state.tree.note_process_folder(pane, folder);
         }
+        PaneEvent::Copied { pane, slot } => {
+            if let Some(text) = slot.take() {
+                send_copy(state, pane, text);
+            }
+        }
         PaneEvent::OpenRetried { .. } => {
             // Observability only (TASK-1.112): no kernel state changes -
             // a retried-but-eventually-successful open is not a program
@@ -390,6 +395,43 @@ fn apply(state: &mut State, event: PaneEvent) {
             // `CommandEnded` above: nothing forwards this to a client
             // event stream yet, because none exists yet.
         }
+    }
+}
+
+/// Sends the text `pane`'s program copied to each subscriber that views the pane's session and
+/// whose filter allows `pane.copied`, and drops it otherwise (R3, R4, R11). The only place that
+/// chooses who receives a copy. The text goes in no log, and one too large for a frame is not
+/// sent (R8). A copy waits apart from the control queue, so it never disconnects a client.
+fn send_copy(state: &State, pane: PaneId, text: String) {
+    let Some(tab) = state.tree.tab_of_pane(pane) else {
+        return;
+    };
+    let session = session_owning_tab(&state.tree, tab);
+    let Ok(viewers) = state.tree.clients_viewing(session) else {
+        return;
+    };
+    let (name, body) = steg_sdk::TreeEvent::PaneCopied { pane, text }.to_wire();
+    let recipients: Vec<_> = state
+        .subscribers
+        .iter()
+        .filter(|(client, subscriber)| {
+            viewers.contains(client)
+                && subscriber
+                    .filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.matches(&name, session))
+        })
+        .map(|(_, subscriber)| &subscriber.outbound)
+        .collect();
+    // Encoding is the costly part, so nobody to send to means none.
+    if recipients.is_empty() {
+        return;
+    }
+    let Some(bytes) = Connection::try_emit_event(&name, body) else {
+        return;
+    };
+    for outbound in recipients {
+        outbound.set_copy(bytes.clone());
     }
 }
 
@@ -505,7 +547,7 @@ mod tests {
 
     use super::{State, apply_event_locked, broadcast, expire_statuses_locked};
     use crate::outbound::{Outbound, spawn_writer};
-    use crate::pane::PaneEvent;
+    use crate::pane::{CopySlot, PaneEvent};
     use crate::pty::RealLauncher;
     use crate::runtime::close::force_end;
     use crate::runtime::testing::{
@@ -1661,5 +1703,100 @@ mod tests {
         );
         assert_eq!(pane_record["program_status"], serde_json::json!("ended"));
         assert_eq!(pane_record["exit_code"], serde_json::json!(7));
+    }
+
+    /// A subscriber for `client` whose writer thread is not running: what it is sent stays in
+    /// its queue until [`sent_to`] writes it out.
+    fn copy_subscriber(
+        state: &mut State,
+        client: ClientId,
+        filter: Filter,
+    ) -> (UnixStream, Arc<Outbound>, UnixStream) {
+        let (read_end, write_end) = UnixStream::pair().unwrap();
+        let outbound = Arc::new(Outbound::new());
+        state.subscribers.insert(
+            client,
+            Subscriber {
+                outbound: Arc::clone(&outbound),
+                filter: Some(filter),
+                shutdown: write_end.try_clone().unwrap(),
+            },
+        );
+        (read_end, outbound, write_end)
+    }
+
+    #[test]
+    fn a_copy_goes_only_to_a_subscriber_that_views_the_session_and_wants_it() {
+        let (mut state, pane) = fresh_state_with_one_pane();
+        let other_session = state.tree.new_session(None).unwrap();
+        let elsewhere = state.tree.session(other_session).unwrap().tabs()[0].current();
+        let every = || Filter {
+            name: None,
+            session: None,
+        };
+        let [viewer, idle, away, unwanted] =
+            [(); 4].map(|()| state.tree.connect_client(steg_sdk::ClientKind::App, None));
+        state.tree.view_pane(viewer, pane).unwrap();
+        state.tree.view_pane(away, elsewhere).unwrap();
+        state.tree.view_pane(unwanted, pane).unwrap();
+        let subscribers = [
+            copy_subscriber(&mut state, viewer, every()),
+            copy_subscriber(&mut state, idle, every()),
+            copy_subscriber(&mut state, away, every()),
+            copy_subscriber(
+                &mut state,
+                unwanted,
+                Filter {
+                    name: Some("pane.exited".to_owned()),
+                    session: None,
+                },
+            ),
+        ];
+        let slot = CopySlot::default();
+        assert!(slot.put("hunter2".to_owned()));
+
+        apply_event_locked(
+            &mut state,
+            PaneEvent::Copied {
+                pane,
+                slot: slot.clone(),
+            },
+        );
+
+        assert_eq!(slot.take(), None);
+        let heard = subscribers.map(|(mut read_end, outbound, write_end)| {
+            let writer = spawn_writer(Arc::clone(&outbound), write_end);
+            // Read until nothing more comes.
+            read_end
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while let Ok(n @ 1..) = read_end.read(&mut buf) {
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            outbound.close();
+            run_bounded("the writer to end", Duration::from_secs(5), move || {
+                writer.join().unwrap();
+            });
+            String::from_utf8_lossy(&bytes).contains("hunter2")
+        });
+        assert_eq!(heard, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_waiting_copy_shows_no_text_when_printed() {
+        let slot = CopySlot::default();
+        assert!(slot.put("hunter2".to_owned()));
+        assert!(!slot.put("hunter3".to_owned()), "one is already waiting");
+        let event = PaneEvent::Copied {
+            pane: steg_sdk::PaneId::from_raw(1),
+            slot: slot.clone(),
+        };
+
+        assert!(!format!("{event:?}").contains("hunter"));
+        assert_eq!(slot.take().as_deref(), Some("hunter3"));
+        assert_eq!(slot, slot.clone());
+        assert_ne!(slot, CopySlot::default());
     }
 }

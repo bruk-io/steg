@@ -7,10 +7,13 @@ kind: plan
 
 - crates/kernel/src/terminal.rs
 - crates/sdk/src/description/methods/event.rs
+- crates/sdk/src/description/methods/shared.rs
 - crates/sdk/src/description/methods/tests.rs
 - crates/sdk/src/tree_event.rs
 - crates/sdk/src/wire/connection.rs
 - crates/server/src/pane.rs
+- crates/server/src/lib.rs
+- crates/server/tests/events.rs
 - crates/server/src/outbound.rs
 - crates/server/src/runtime/events.rs
 - crates/server/tests/program_copy.rs (new)
@@ -34,7 +37,7 @@ Tests in the same file: OSC 52 naming `c`, `s`, `p` and none; line breaks, tabs,
 ### Step 2: The server sends a copy to the clients viewing the session
 - delivers: R3, R4, R8, R10, R11
 
-**The sdk.** `pane.copied`, with `pane` and `text`, joins the description (`description/methods/event.rs`) and `TreeEvent` (`tree_event.rs`, as `PaneCopied`), with the lists of events tested in both (`description/methods/tests.rs` and the table test in `tree_event.rs`). Its summary says that only a client viewing the pane's session is sent it. `wire/connection.rs` gains `try_emit_event`, which gives nothing for an event over `MAX_PAYLOAD` as encoded; `emit_event` keeps its behaviour. The protocol version does not change. In the app, the matches in `window.rs` (`note_rerun` and the one that decides whether to follow a tab) and in `caption.rs` gain the variant and do nothing with it.
+**The sdk.** `pane.copied`, with `pane` and `text`, joins the description (`description/methods/event.rs`) and `TreeEvent` (`tree_event.rs`, as `PaneCopied`), with the lists of events tested in both (`description/methods/tests.rs` and the table test in `tree_event.rs`). Its summary says that only a client viewing the pane's session is sent it. `wire/connection.rs` gains `try_emit_event`, which gives nothing for an event over `MAX_PAYLOAD` as encoded; `emit_event` keeps its behaviour. The protocol version does not change; the API's version goes to 1.6, which every addition to the description raises (`description/methods/shared.rs`). In the app, the matches in `window.rs` (`note_rerun` and the one that decides whether to follow a tab) and in `caption.rs` gain the variant and do nothing with it.
 
 **The pane's worker** (`crates/server/src/pane.rs`). After `terminal.write` in the `PaneCommand::PtyBytes` arm, `take_copy` goes into a slot the worker shares with the event thread, one for each pane, and a `PaneEvent::Copied` carrying the pane and the slot is sent only when the slot was empty. A program that copies without stopping so puts at most one event, and one text, for each pane on the unbounded channel. The slot's `Debug` prints no text, and two are equal when they are the same slot, which keeps `PaneEvent`'s derives.
 

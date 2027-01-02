@@ -12,8 +12,11 @@ pub(super) const FIRST: Version = Version { major: 1, minor: 0 };
 /// this one, which moves. 1.1 added the `structured` value kind and the
 /// identifier result's `field`; 1.2 the `tab.changed` event; 1.3
 /// `session.declare-keyboard`; 1.4 `session.declare-theme-colours`; 1.5 the
-/// `theme` noun.
-pub(super) const VERSION: Version = FIFTH_ADDITION;
+/// `theme` noun; 1.6 the `pane.copied` event.
+pub(super) const VERSION: Version = SIXTH_ADDITION;
+
+/// What was added in 1.6.
+pub(super) const SIXTH_ADDITION: Version = Version { major: 1, minor: 6 };
 
 /// What was added in 1.5.
 pub(super) const FIFTH_ADDITION: Version = Version { major: 1, minor: 5 };

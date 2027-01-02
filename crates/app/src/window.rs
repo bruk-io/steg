@@ -4675,6 +4675,12 @@ impl AppWindow {
                 cx.notify();
                 true
             }
+            // Whatever the phase, and whether or not the pane is drawn: it may be in another
+            // tab. Nothing shows it, so no repaint.
+            ClientEvent::Tree(steg_sdk::TreeEvent::PaneCopied { text, .. }) => {
+                write_program_copy(text, cx);
+                false
+            }
             ClientEvent::Tree(event) => {
                 if self.phase.handle_tree_event(&event) {
                     cx.notify();
@@ -4729,6 +4735,11 @@ impl AppWindow {
             }
         }
     }
+}
+
+/// Puts the text a program in a pane copied on the clipboard.
+fn write_program_copy(text: String, cx: &mut Context<AppWindow>) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
 /// Following the server's tree: here, like input, so a test drives it without a window. Each
@@ -11682,6 +11693,49 @@ mod attachment_tests {
 
     mod palette;
     mod rename;
+
+    #[gpui::test]
+    fn a_programs_copy_is_put_on_the_clipboard_without_a_repaint(cx: &mut gpui::TestAppContext) {
+        let mut shown = palette::Shown::new(cx);
+        let notified = Rc::new(Cell::new(0));
+        let count = Rc::clone(&notified);
+        let _observation = shown.with(|_, _, cx| {
+            cx.observe_self(move |_, _| count.set(count.get() + 1))
+        });
+        let mut copy = |pane: PaneId, text: &str| {
+            let event = TreeEvent::PaneCopied {
+                pane,
+                text: text.to_owned(),
+            };
+            shown.with(|window, _, cx| {
+                window.handle_client_event(ClientEvent::Tree(event), cx);
+                cx.read_from_clipboard().and_then(|item| item.text())
+            })
+        };
+
+        let text = "  first\tline\n漢字 é  \n";
+        assert_eq!(copy(pane(1), text).as_deref(), Some(text));
+        // A pane that is not drawn: one in another tab.
+        assert_eq!(copy(pane(999), "elsewhere").as_deref(), Some("elsewhere"));
+        assert_eq!(notified.get(), 0);
+
+        // Nothing is attached, and the copy is written all the same.
+        shown.with(|window, _, _| window.phase = Phase::Disconnected("gone".into()));
+        let after = shown.with(|window, _, cx| {
+            let event = TreeEvent::PaneCopied {
+                pane: pane(1),
+                text: "disconnected".to_owned(),
+            };
+            window.handle_client_event(ClientEvent::Tree(event), cx);
+            cx.read_from_clipboard().and_then(|item| item.text())
+        });
+        assert_eq!(after.as_deref(), Some("disconnected"));
+        assert_eq!(notified.get(), 0);
+
+        // The count does see a repaint.
+        shown.with(|_, _, cx| cx.notify());
+        assert_eq!(notified.get(), 1);
+    }
 
     fn pane(raw: u64) -> PaneId {
         PaneId::from_raw(raw)

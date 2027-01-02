@@ -201,7 +201,17 @@ fn in_full_screen_the_side_bar_starts_at_the_top(cx: &mut TestAppContext) {
 /// R17: at its smallest window nothing of either bar passes an edge of it.
 #[gpui::test]
 fn nothing_in_either_bar_passes_the_edge_of_the_smallest_window(cx: &mut TestAppContext) {
-    const TOP: &[&str] = &["tabs", "move-bar-button", "palette-button"];
+    const TOP: &[&str] = &[
+        "open-name",
+        "tabs",
+        "tab-1",
+        "new-tab-button",
+        "new-session-button",
+        "move-bar-button",
+        "palette-button",
+    ];
+    // A chip is drawn only if there is room for it, so none need be.
+    const CHIPS: &[&str] = &["session-chip-1", "session-chip-2", "session-chip-3"];
     const SIDE: &[&str] = &[
         "side-bar",
         "side-move-bar",
@@ -236,8 +246,20 @@ fn nothing_in_either_bar_passes_the_edge_of_the_smallest_window(cx: &mut TestApp
             let smallest = smallest_window::with_one_pane(position);
             shown.resize_to(smallest);
             for is_full_screen in [false, true] {
-                for selector in drawn {
-                    let at = shown.cx.debug_bounds(selector).expect(selector);
+                let chips = if position == BarPosition::Top {
+                    CHIPS
+                } else {
+                    &[]
+                };
+                let chips = chips
+                    .iter()
+                    .filter_map(|name| shown.cx.debug_bounds(name).map(|at| (name, at)))
+                    .collect::<Vec<_>>();
+                let drawn = drawn
+                    .iter()
+                    .map(|name| (name, shown.cx.debug_bounds(name).expect(name)))
+                    .chain(chips);
+                for (selector, at) in drawn {
                     assert!(
                         at.left() >= px(0.0)
                             && at.top() >= px(0.0)

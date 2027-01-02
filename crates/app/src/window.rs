@@ -3892,6 +3892,8 @@ impl AppWindow {
         if let Some(grown) = grown {
             window.resize(grown);
         }
+        // macOS restores the size from before full screen, and then holds it to the smallest it
+        // was last told, so a bar moved in full screen needs nothing more on leaving.
         // For the size asked for: the window has it only after this frame, and panes laid out for
         // the one it has now could be smaller than the smallest.
         self.lay_out_panes(grown.unwrap_or(now));

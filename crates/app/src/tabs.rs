@@ -642,7 +642,7 @@ where
                     .children(drawn),
             );
         items.push(seen.into_any_element());
-        items.push(watched(
+        let new_tab = watched(
             "new-tab-pointer",
             on_pointer(Spot::NewTab),
             places.marked(
@@ -656,13 +656,20 @@ where
                     on_click(Click::New),
                 ),
             ),
-        ));
+        );
+        let new_tab = div().flex_none().child(new_tab);
+        items.push(
+            new_tab
+                .debug_selector(|| "new-tab-button".into())
+                .into_any_element(),
+        );
         bar::render(items, theme)
     });
     let chips = sessions.chips[arranged.drawn].iter().map(|chip| {
         let spot = Spot::Session(chip.id);
         let (name, width) = chip.at(arranged.is_short);
-        watched(
+        let id = chip.id;
+        let chip = watched(
             ("session-pointer", chip.id.into_raw()),
             on_pointer(spot),
             session_chip::render(
@@ -675,7 +682,9 @@ where
                 theme,
                 on_click(Click::Session(chip.id)),
             ),
-        )
+        );
+        let place = move || format!("session-chip-{}", id.into_raw());
+        div().flex_none().debug_selector(place).child(chip)
     });
     let new_session = watched(
         "new-session-pointer",
@@ -740,7 +749,12 @@ where
         .text_size(foundations::UI_BODY.size)
         .children(track)
         .children(chips)
-        .child(new_session)
+        .child(
+            div()
+                .flex_none()
+                .debug_selector(|| "new-session-button".into())
+                .child(new_session),
+        )
         .children(to_the_side)
         .child(
             div()

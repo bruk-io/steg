@@ -3822,8 +3822,8 @@ impl AppWindow {
     }
 
     /// Lays the panes out again if the bar has moved, as a change of the window's size does:
-    /// macOS sends none. An open name field goes with its name to the other bar, and what was
-    /// being composed in it is dropped.
+    /// macOS sends none. An open name field goes with its name to the other bar: an input method's
+    /// composition in it ends, and its text stays.
     fn follow_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bar = self.bar();
         if std::mem::replace(&mut self.laid_bar, bar) == bar {

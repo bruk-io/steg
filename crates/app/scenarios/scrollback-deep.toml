@@ -1,0 +1,37 @@
+# A pane that keeps 50,000 lines prints 50,000, and Cmd-F goes to the first (`keep-more-scrollback`
+# R11). The limit is set before the pane is made, so the pane is the second tab's; the window is
+# then shown that tab. Only the first line has a "z" in it.
+program = ["sh", "-c", "cd /tmp; printf '\\e[2 q'; exec sleep 1000"]
+
+[[setup]]
+call = "setting.set"
+target = "scrollback-lines"
+value = "50000"
+
+[[setup]]
+call = "tab.new"
+target = "$session"
+label = "long"
+program = ["sh", "-c", "cd /tmp; echo 'zero: the first of 50,000 lines'; awk 'BEGIN { for (i = 2; i <= 50000; i++) print \"line \" i }'; printf '\\e[2 q'; exec sleep 1000"]
+
+[[setup]]
+call = "tab.focus"
+target = "$tab"
+
+[[step]]
+key = "cmd-2"
+expect_shown_tab = { tabs = 2, shown = 2 }
+
+[[step]]
+wait_ms = 2000
+
+[[step]]
+key = "cmd-f"
+expect_find = { typed = "", count = "" }
+
+[[step]]
+key = "z"
+expect_find = { typed = "z", count = "1 of 1" }
+
+[[step]]
+wait_ms = 1000

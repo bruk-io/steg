@@ -31,6 +31,10 @@ use steg_server::{LoginShell, ServerConfig, Stopper, serve};
 mod support;
 use support::{ScopedTempDir, run_bounded, scoped_socket_path};
 
+#[path = "support/resize.rs"]
+mod resize;
+use resize::declare_and_see_size;
+
 /// This file's own connections' default read timeout - the same bound
 /// `attach.rs`/`pane_send.rs` already settled on (TASK-1.123).
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -838,5 +842,106 @@ fn an_ended_pane_captures_a_wrapped_line_as_one_line() {
         );
         assert_eq!(joined.trim_end(), long, "scrollback {scrollback}");
     }
+    stop_server(&stop, handle);
+}
+
+// --- Fifty thousand lines (`keep-more-scrollback` R12) ------------------------------------------
+
+/// Sets `scrollback-lines` to 50,000, then starts a pane that waits for a line and prints 50,000
+/// numbered lines, each `columns` wide. Answers once the last of them is on the screen.
+fn fifty_thousand_lines(
+    stream: &mut UnixStream,
+    connection: &mut Connection,
+    socket_path: &std::path::Path,
+    columns: u16,
+) -> String {
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!("scrollback-lines"));
+    params.insert("value".to_string(), json!("50000"));
+    let response = call_and_read_reply(stream, connection, "setting.set", params);
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+
+    let fill = columns - 6;
+    let script = format!(
+        "read gate; awk 'BEGIN {{ x = sprintf(\"%{fill}s\", \"\"); gsub(/ /, \"x\", x); \
+         for (i = 0; i < 50000; i++) printf \"%06d%s\\n\", i, x }}'; exec cat"
+    );
+    let pane = new_pane_running(stream, connection, vec!["sh", "-c", &script]);
+
+    let (mut watching, mut watcher) = connect_and_handshake(socket_path);
+    let attached = attach(&mut watching, &mut watcher, &pane);
+    let mut held = attached.snapshot.clone();
+    if columns != held.size.columns() {
+        let (tab, _) = pane.rsplit_once('.').unwrap();
+        declare_and_see_size(
+            &mut watching,
+            &mut watcher,
+            tab,
+            attached.stream,
+            &mut held,
+            (columns, 24),
+        );
+    }
+
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(pane));
+    params.insert("text".to_string(), json!("go\n"));
+    let response = call_and_read_reply(stream, connection, "pane.send", params);
+    assert!(matches!(response, Response::Ok(_)), "{response:?}");
+    wait_for_marker(
+        &mut watching,
+        &mut watcher,
+        &mut held,
+        attached.stream,
+        "049999x",
+        Duration::from_secs(60),
+    );
+    pane
+}
+
+#[test]
+fn fifty_thousand_lines_of_eighty_columns_are_captured_whole() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    let pane = fifty_thousand_lines(&mut stream, &mut connection, &socket_path, 80);
+
+    let response = capture(&mut stream, &mut connection, &pane, true);
+    let Response::Ok(value) = response else {
+        panic!("pane.capture failed: {response:?}")
+    };
+    let text = value.as_str().expect("pane.capture returns a plain string");
+    // The line typed to start it is above the first of them.
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.is_empty() && *line != "go")
+        .collect();
+    assert_eq!(lines.len(), 50_000);
+    assert_eq!(lines[0], format!("000000{}", "x".repeat(74)));
+    assert_eq!(lines[49_999], format!("049999{}", "x".repeat(74)));
+
+    close_pane_forced(&mut stream, &mut connection, &pane);
+    stop_server(&stop, handle);
+}
+
+#[test]
+fn a_history_too_large_for_one_reply_is_an_error_and_no_text() {
+    let (_socket_dir, socket_path, stop, handle) = start_server();
+    let (mut stream, mut connection) = connect_and_handshake(&socket_path);
+    // 50,000 lines of 200 columns are about 10 MB, and one reply holds 8 MiB.
+    let pane = fifty_thousand_lines(&mut stream, &mut connection, &socket_path, 200);
+
+    let mut params = Map::new();
+    params.insert("target".to_string(), json!(pane));
+    params.insert("scrollback".to_string(), json!(true));
+    let response = call_and_read_reply(&mut stream, &mut connection, "pane.capture", params);
+    let Response::Error(error) = response else {
+        panic!("a text over the limit must be refused, not cut short")
+    };
+    assert!(
+        error.message.contains("too large to send in one reply"),
+        "{error:?}"
+    );
+
+    close_pane_forced(&mut stream, &mut connection, &pane);
     stop_server(&stop, handle);
 }

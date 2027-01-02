@@ -437,7 +437,8 @@ pub struct Screen {
     /// before the resize, on either screen, is retired outright, never
     /// remapped - the epoch rule, not the excursion, decides this. Across
     /// a row-count-only resize, this one moves (the active area's own
-    /// height changed) while `oldest_row` does not.
+    /// height changed) while `oldest_row` does not, unless rows were dropped
+    /// from the top, which ends the epoch and moves both.
     pub top_row: RowId,
     /// The absolute identity of the oldest row the pane still retains in
     /// the current epoch - the wire-facing twin of `Terminal::oldest_row`.
@@ -447,9 +448,9 @@ pub struct Screen {
     /// its own value then; see that field's own doc for precisely what
     /// it reports instead, and why the two still read equal to each
     /// other throughout regardless. Across a row-count-only resize, this
-    /// one does **not** move. Across a column-count-changing resize - no
-    /// less possible mid-excursion, on the alternate screen, than at any
-    /// other time - it lands on the new epoch's floor instead of its
+    /// one does **not** move, unless rows were dropped from the top. Across a
+    /// column-count-changing resize - no less possible mid-excursion, on the
+    /// alternate screen, than at any other time - it lands on the new epoch's floor instead of its
     /// pre-excursion value, the same instant `top_row` does: the epoch
     /// rule, not the excursion, decides this, the same as `top_row`'s
     /// own doc says. See the module doc above ("Paging backward") for
@@ -486,10 +487,12 @@ pub struct PaneAttached {
 /// Scoped to an epoch because a primary-screen resize that changes the
 /// column count reflows every row: this can inflate the row count with
 /// nothing lost, or prune rows outright, and there is no way to tell the
-/// two apart from outside the engine (a row-count-only resize does
-/// neither - it only moves rows between scrollback and the active area).
-/// So a column-count change ends the current epoch rather than trying to
-/// map an old id onto its new position: every id from an earlier epoch is
+/// two apart from outside the engine. So a column-count change ends the
+/// current epoch rather than trying to map an old id onto its new
+/// position. A change of row count alone only moves rows between
+/// scrollback and the active area, and keeps the epoch, unless the engine
+/// drops rows from the top for it (no history kept, or a full one), which
+/// ends the epoch too. Every id from an earlier epoch is
 /// answered as gone (`Page::rows` empty), never silently resolved to
 /// different content.
 ///

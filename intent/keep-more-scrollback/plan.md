@@ -134,7 +134,9 @@ keep 50,000 lines in it.
 - `crates/kernel/src/terminal.rs`: the engine prunes a whole page at a time and treats its line
   limit as a ceiling, so the terminal gives it the pane's limit and one page's rows more, set
   again when the width changes. A pane then keeps at least its limit (R3) and at most one page
-  more. At a limit of 0 it sets the engine's byte limit to 0, which alone keeps no history.
+  more. At a limit of 0 it sets the engine's byte limit to 0, which alone keeps no history. A
+  change of height that makes the engine drop rows from the top (at 0, or with a full history)
+  ends the row-id epoch, as a change of width does.
 
 Run again (`pane.start`) keeps the pane's terminal, so it needs no change. `setting list`, `show`,
 `unset` and `setting.changed` already work from the registry.

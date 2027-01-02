@@ -204,10 +204,15 @@ pub struct Terminal {
     /// the split bound that keeps it safe to rely on, and the
     /// epoch-ending fallback for when it is lost anyway.
     prune_anchor: Option<PruneAnchor>,
+    /// Follows the primary screen's oldest row, so that a change of height can tell whether the
+    /// engine dropped rows from the top: it is then lost, or no longer at the top. Set again
+    /// after each piece and resize that leaves the primary screen up. It adds no row that a
+    /// resize cannot trim, the oldest row being above the cursor.
+    oldest_anchor: Option<TrackedGridRef>,
     /// Bumped by a column-count-changing resize, which reflows the
     /// primary screen and leaves no row at the position any previously
-    /// issued [`RowId`] named - an id from an earlier epoch is always
-    /// answered as gone, never remapped.
+    /// issued [`RowId`] named, and by a change of height that dropped rows -
+    /// an id from an earlier epoch is always answered as gone, never remapped.
     epoch: u64,
     /// The point [`Terminal::changes_since`] hands out and checks a
     /// caller's own point against. Starts at `0`, a value never handed
@@ -536,7 +541,7 @@ impl Terminal {
                 hold.frame = HeldFrame::capture(engine, &mut held_render.borrow_mut(), blink).ok();
             }
         })));
-        Ok(Self {
+        let mut terminal = Self {
             engine,
             scrollback_limit: scrollback_lines,
             blink_request,
@@ -551,6 +556,7 @@ impl Terminal {
             reported: Reported::default(),
             rows_scrolled_off: 0,
             prune_anchor: None,
+            oldest_anchor: None,
             epoch: 0,
             seq: 0,
             last_reported: None,
@@ -561,7 +567,9 @@ impl Terminal {
             has_keyboard: None,
             focus_reporting: false,
             theme_colours: None,
-        })
+        };
+        terminal.track_oldest_row();
+        Ok(terminal)
     }
 
     /// Feeds bytes through the engine's VT parser (doc-9 R14, R92),
@@ -785,6 +793,7 @@ impl Terminal {
         self.drain_events();
         self.note_focus_reporting();
         self.reconcile_prune();
+        self.track_oldest_row();
     }
 
     /// Says whether the pane has the keyboard. A program with focus reporting (mode 1004) on is
@@ -1077,12 +1086,35 @@ impl Terminal {
         }
     }
 
+    /// Whether [`Terminal::oldest_anchor`] still follows the oldest row.
+    fn follows_oldest_row(&self) -> bool {
+        self.oldest_anchor.as_ref().is_some_and(
+            |anchor| matches!(anchor.point(PointSpace::Screen), Ok(Some(coord)) if coord.y == 0),
+        )
+    }
+
+    /// Puts [`Terminal::oldest_anchor`] back on the oldest row, if the primary screen is up and
+    /// it is not there. On an engine error it stays off it, which the next change of height
+    /// takes for dropped rows.
+    fn track_oldest_row(&mut self) {
+        if self.alternate_screen().unwrap_or(true) || self.follows_oldest_row() {
+            return;
+        }
+        let top = Point::Screen(PointCoordinate { x: 0, y: 0 });
+        match &mut self.oldest_anchor {
+            Some(anchor) => {
+                let _ = anchor.set(&mut self.engine, top);
+            }
+            None => self.oldest_anchor = self.engine.track_grid_ref(top).ok(),
+        }
+    }
+
     /// Ends the current identity epoch exactly the way a column-count-
     /// changing [`Terminal::resize`] already does: every [`RowId`] issued
-    /// before this point is retired, never remapped, because [`Terminal::
-    /// reconcile_prune`] can no longer tell how many rows were really
-    /// pruned - the one anchor that measured it exactly is gone, or
-    /// reports a position this task's own reasoning says is impossible.
+    /// before this point is retired, never remapped, because how many rows
+    /// were dropped is not known: [`Terminal::reconcile_prune`]'s anchor is
+    /// gone, or reports a position this task's own reasoning says is
+    /// impossible, or [`Terminal::resize`] lost the oldest row.
     /// This drops the client's held scrollback rather than risking a wrong
     /// one - the safe floor this mechanism relies on, not a last resort to
     /// avoid.
@@ -1955,10 +1987,15 @@ impl Terminal {
     /// primary screen, which can both inflate the row count with nothing
     /// lost and itself prune rows outright, with no way to tell those two
     /// apart from the outside - so every [`RowId`] issued before this
-    /// point is retired rather than guessed at). A row-count-only resize
-    /// never does this: confirmed by test, it only moves rows between
-    /// scrollback and the active area, never reflowing or pruning, so it
-    /// never changes `total_rows` either.
+    /// point is retired rather than guessed at).
+    ///
+    /// Ends it too when a change of height dropped rows from the top of the
+    /// primary screen, whichever screen is up: with no history kept the
+    /// engine erases the rows a shrink pushes off, and with a full one it may
+    /// drop a whole page. [`Terminal::oldest_anchor`] says whether it did;
+    /// `total_rows` cannot, as a shrink also trims blank rows off the bottom.
+    /// A change of height that drops nothing only moves rows between
+    /// scrollback and the active area, and keeps the epoch.
     ///
     /// A column-count change resizes both screens together (confirmed by
     /// reading the engine: `Terminal.zig`'s own `resize` reflows the
@@ -1977,6 +2014,7 @@ impl Terminal {
         // for the reason the anchor above is not.
         self.hold.borrow_mut().frame = None;
         let cols_before = self.engine.cols().map_err(Error::Engine)?;
+        let rows_before = self.engine.rows().map_err(Error::Engine)?;
         // A reflow prunes as it goes, and the pages it reads were laid out for the old width:
         // the engine is given room for a page of either until it is done.
         self.set_page_of_room(page_rows(cols_before).max(page_rows(cols)))?;
@@ -1989,10 +2027,13 @@ impl Terminal {
             if cols_after != cols_before {
                 self.epoch += 1;
                 self.rows_scrolled_off = self.engine.total_rows().map_err(Error::Engine)? as u64;
+            } else if rows != rows_before && !self.follows_oldest_row() {
+                self.end_epoch_losing_the_anchor();
             }
             if !self.alternate_screen().unwrap_or(false) {
                 self.reanchor();
             }
+            self.track_oldest_row();
         }
 
         result
@@ -2354,23 +2395,19 @@ fn alternate_screen_of(engine: &Engine) -> Result<bool, Error> {
     Ok(engine.active_screen().map_err(Error::Engine)? == EngineScreen::Alternate)
 }
 
-/// [`Terminal::oldest_row`]'s own logic, shared with [`Terminal::
-/// changes_since`] (which reads `self.epoch`/`self.rows_scrolled_off`
-/// directly, the same disjoint-field reason [`mouse_tracking_of`] and its
-/// siblings take `&Engine` directly - `epoch`/`rows_scrolled_off` are
-/// plain fields, not reached through a `&self` accessor that would
-/// borrow the whole `Terminal` and conflict with `self.render`'s own live
-/// loan there).
 /// The most rows one page of the engine's history can hold at `cols` columns.
 ///
 /// A page's rows and cells fit in under 400 KiB, at 8 bytes a row and 8 a cell; styles, clusters
 /// and links are kept beside them and take no rows away from that. A row too wide for such a page
-/// is kept in a larger one of 215 rows.
+/// is kept in a larger one of 215 rows: from about 48,000 columns, taken here from a little below,
+/// since a page held to be too large only keeps more.
 fn page_rows(cols: u16) -> usize {
     const PAGE_BYTES: usize = 400 * 1024;
-    match PAGE_BYTES / (8 * (usize::from(cols) + 1)) {
-        0 => 215,
-        rows => rows,
+    const TOO_WIDE: u16 = 45_000;
+    if cols >= TOO_WIDE {
+        215
+    } else {
+        PAGE_BYTES / (8 * (usize::from(cols) + 1))
     }
 }
 
@@ -2383,6 +2420,13 @@ fn engine_line_limit(limit: usize, page: usize) -> usize {
     if limit == 0 { 0 } else { limit + page }
 }
 
+/// [`Terminal::oldest_row`]'s own logic, shared with [`Terminal::
+/// changes_since`] (which reads `self.epoch`/`self.rows_scrolled_off`
+/// directly, the same disjoint-field reason [`mouse_tracking_of`] and its
+/// siblings take `&Engine` directly - `epoch`/`rows_scrolled_off` are
+/// plain fields, not reached through a `&self` accessor that would
+/// borrow the whole `Terminal` and conflict with `self.render`'s own live
+/// loan there).
 fn oldest_row_of(epoch: u64, rows_scrolled_off: u64) -> RowId {
     RowId {
         epoch,
@@ -2847,6 +2891,8 @@ fn uri_from_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(test)]
+mod resize_ids;
 #[cfg(test)]
 mod scrollback_limit;
 #[cfg(test)]

@@ -193,3 +193,13 @@ fn a_limit_of_nothing_keeps_no_history() {
         }
     }
 }
+
+/// Where a row outgrows the engine's usual page, which then holds 215 of them.
+#[test]
+fn the_limit_is_kept_on_very_wide_screens() {
+    for cols in [44_000, 46_000, 48_500, 50_000, 52_000] {
+        let mut terminal = Terminal::new(cols, HEIGHT, 100).unwrap();
+        let (least, _) = swing(&mut terminal, 100, 800, |_| "x\r\n".into());
+        assert!(least >= 100, "{cols} columns: {least} of 100 kept");
+    }
+}

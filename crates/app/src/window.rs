@@ -11699,9 +11699,8 @@ mod attachment_tests {
         let mut shown = palette::Shown::new(cx);
         let notified = Rc::new(Cell::new(0));
         let count = Rc::clone(&notified);
-        let _observation = shown.with(|_, _, cx| {
-            cx.observe_self(move |_, _| count.set(count.get() + 1))
-        });
+        let _observation =
+            shown.with(|_, _, cx| cx.observe_self(move |_, _| count.set(count.get() + 1)));
         let mut copy = |pane: PaneId, text: &str| {
             let event = TreeEvent::PaneCopied {
                 pane,

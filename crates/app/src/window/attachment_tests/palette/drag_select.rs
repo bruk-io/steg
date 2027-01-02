@@ -172,6 +172,73 @@ fn lines(first: u64, last: u64) -> String {
     lines.join("\n")
 }
 
+// --- Wrapped lines ------------------------------------------------------------------------------
+
+#[gpui::test]
+fn a_drag_across_rows_the_server_says_wrap_is_copied_as_one_line(cx: &mut TestAppContext) {
+    let mut drag = Drag::new([None, None], cx);
+    // Rows 100 and 101 wrap, in a screen 20 wide; the delta carries no row.
+    drag.phase(|phase, _| {
+        let state = attachment_of(phase).panes.get_mut(&pane(1));
+        let screen = screen(100, (100..105).map(line).collect(), None);
+        let update = ScreenUpdate::Delta {
+            rows: Vec::new(),
+            wraps: vec![(0, 20), (1, 20)],
+            cursor: screen.cursor,
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            disambiguate_keys: false,
+            alternate_screen: false,
+            top_row: screen.top_row,
+            oldest_row: screen.oldest_row,
+            seq: 2,
+        };
+        apply_update(state.expect("the pane"), update);
+    });
+    let (from, to) = (drag.cell(1, 0, 0), drag.cell(1, 19, 3));
+    drag.press(from, 1);
+    drag.drag(to);
+    drag.release(to);
+    assert_eq!(
+        drag.copied().as_deref(),
+        Some("row 100 end         row 101 end         row 102 end\nrow 103 end")
+    );
+}
+
+#[gpui::test]
+fn what_else_writes_the_clipboard_leaves_the_selection_and_is_pasted(cx: &mut TestAppContext) {
+    let mut drag = Drag::new([None, None], cx);
+    let (from, to) = (drag.cell(1, 4, 1), drag.cell(1, 2, 2));
+    drag.press(from, 1);
+    drag.drag(to);
+    drag.release(to);
+    let selected = |drag: &mut Drag<'_>| {
+        drag.phase(|phase, _| {
+            let state = &attachment_of(phase).panes[&pane(1)];
+            let selection = state.selection.borrow();
+            let selection = selection.as_ref().expect("a selection");
+            let columns = [101, 102].map(|offset| selection.columns_on(RowId { epoch: 0, offset }));
+            (selection.text(), columns)
+        })
+    };
+    let before = selected(&mut drag);
+    assert_eq!(before.0.as_deref(), Some("101 end\nrow"));
+
+    // A program in a pane copies, which the window writes for it.
+    drag.shown.with(|window, _, cx| {
+        let event = TreeEvent::PaneCopied {
+            pane: pane(1),
+            text: "a program's copy".to_owned(),
+        };
+        window.handle_client_event(ClientEvent::Tree(event), cx);
+    });
+    assert_eq!(selected(&mut drag), before);
+
+    drag.shown.press("cmd-v", false);
+    assert_eq!(drag.answer_pages(), vec![b"a program's copy".to_vec()]);
+}
+
 // --- A pane whose program has ended -------------------------------------------------------------
 
 #[gpui::test]

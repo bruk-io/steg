@@ -185,7 +185,9 @@ enum Purpose {
 /// them to [`Scrollback::observe_screen`] on every update, moves the anchor with
 /// [`Scrollback::scroll_by`], and resets it with [`Scrollback::reset`] (a key or a paste).
 pub(crate) struct Scrollback {
-    rows: BTreeMap<RowId, Row>,
+    /// Each fetched row with the columns its line runs to, if it wraps: one entry, so that
+    /// nothing which drops or replaces a row can leave the other behind.
+    rows: BTreeMap<RowId, (Row, Option<u16>)>,
     anchor: Anchor,
     /// The epoch this struct's own held rows (if any) and anchor (if scrolled) belong to -
     /// `None` only before the first [`Scrollback::observe_screen`] call. Compared against
@@ -359,8 +361,29 @@ impl Scrollback {
             return None;
         }
         match id.offset.checked_sub(top_row.offset) {
-            None => self.rows.get(&id),
+            None => self.rows.get(&id).map(|(row, _)| row),
             Some(index) => live.get(usize::try_from(index).ok()?),
+        }
+    }
+
+    /// The columns the line of the row `id` names runs to, if that row wraps: the entry that
+    /// goes with [`Scrollback::row_at`]'s row, from the held rows or from `live_wraps`, the
+    /// live screen's own list. `None` also where it is not known to wrap.
+    pub(crate) fn wraps_at(
+        &self,
+        id: RowId,
+        top_row: RowId,
+        live_wraps: &[(u16, u16)],
+    ) -> Option<u16> {
+        if id.epoch != top_row.epoch {
+            return None;
+        }
+        match id.offset.checked_sub(top_row.offset) {
+            None => self.rows.get(&id)?.1,
+            Some(index) => live_wraps
+                .iter()
+                .find(|(position, _)| u64::from(*position) == index)
+                .map(|(_, columns)| *columns),
         }
     }
 
@@ -671,8 +694,9 @@ impl Scrollback {
         }
         let before = self.rows.len();
         let last_received = page.rows.last().map(|(id, _)| *id);
+        let wraps: BTreeMap<RowId, u16> = page.wraps.into_iter().collect();
         for (id, row) in page.rows {
-            self.rows.insert(id, row);
+            self.rows.insert(id, (row, wraps.get(&id).copied()));
         }
         if self.rows.len() == before {
             self.last_empty = Some(in_flight.first);
@@ -700,7 +724,7 @@ impl Scrollback {
     /// `self.rows` directly, so this never gained a production caller.
     #[cfg(test)]
     pub(crate) fn row(&self, id: RowId) -> Option<&Row> {
-        self.rows.get(&id)
+        self.rows.get(&id).map(|(row, _)| row)
     }
 
     /// The anchor's own absolute row, or `None` while following the live screen - test
@@ -1212,6 +1236,37 @@ mod tests {
                 "no event arrived within the bound"
             );
         }
+    }
+
+    #[test]
+    fn each_fetched_row_is_held_with_whether_it_wraps() {
+        let mut scrollback = Scrollback::new();
+        let (top, floor) = (row_id(0, 100), row_id(0, 0));
+        scrollback.observe_screen(top, floor, false);
+        let page = |wraps: Vec<(RowId, u16)>| Page {
+            rows: vec![
+                (row_id(0, 98), sample_row("one")),
+                (row_id(0, 99), sample_row("two")),
+            ],
+            wraps,
+        };
+        scrollback.begin_fetch(row_id(0, 98), 2);
+        scrollback.apply_page(page(vec![(row_id(0, 99), 80)]), 24);
+
+        // The live list is by position from `top`.
+        let read = |id| scrollback.wraps_at(id, top, &[(1, 79)]);
+        assert_eq!(read(row_id(0, 98)), None);
+        assert_eq!(read(row_id(0, 99)), Some(80));
+        assert_eq!(read(row_id(0, 100)), None);
+        assert_eq!(read(row_id(0, 101)), Some(79));
+        assert_eq!(read(row_id(1, 99)), None, "another epoch");
+
+        // A row that lands again takes its new entry with it, here none.
+        scrollback.begin_fetch(row_id(0, 97), 3);
+        let mut again = page(Vec::new());
+        again.rows.insert(0, (row_id(0, 97), sample_row("zero")));
+        scrollback.apply_page(again, 24);
+        assert_eq!(scrollback.wraps_at(row_id(0, 99), top, &[]), None);
     }
 
     #[test]

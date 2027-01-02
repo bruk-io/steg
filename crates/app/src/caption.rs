@@ -319,6 +319,7 @@ pub(crate) mod tests {
             name: String::new(),
             blocks_close: None,
             restored: None,
+            scrollback_limit: None,
         }
     }
 

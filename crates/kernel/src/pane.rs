@@ -206,7 +206,7 @@ impl Pane {
         self.scrollback_limit
     }
 
-    /// Says how much history this pane keeps, before its terminal is made.
+    /// Says how much history this pane keeps: when it is made, and when its limit is raised.
     pub(crate) const fn set_scrollback_limit(&mut self, lines: usize) {
         self.scrollback_limit = lines;
     }

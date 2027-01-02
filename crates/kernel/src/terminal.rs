@@ -2039,6 +2039,29 @@ impl Terminal {
         result
     }
 
+    /// Keeps at least `lines` rows of history from now on (`keep-more-scrollback.R4`). Rows
+    /// already dropped stay dropped, and no row's id changes. Does nothing when `lines` is not
+    /// above the limit it has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Engine`] if the engine could not be given the limit.
+    pub fn raise_scrollback_limit(&mut self, lines: usize) -> Result<(), Error> {
+        if lines <= self.scrollback_limit {
+            return Ok(());
+        }
+        let kept_none = self.scrollback_limit == 0;
+        self.scrollback_limit = lines;
+        let cols = self.engine.cols().map_err(Error::Engine)?;
+        self.set_page_of_room(page_rows(cols))?;
+        if kept_none {
+            self.engine
+                .set_scrollback_max_bytes(None)
+                .map_err(Error::Engine)?;
+        }
+        Ok(())
+    }
+
     /// Gives the engine the pane's limit and `page` rows over it ([`engine_line_limit`]).
     fn set_page_of_room(&mut self, page: usize) -> Result<(), Error> {
         let limit = engine_line_limit(self.scrollback_limit, page);

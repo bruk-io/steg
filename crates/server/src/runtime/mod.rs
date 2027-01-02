@@ -503,7 +503,7 @@ impl Runtime {
                     state.themes.drop_unnamed(&state.settings);
                     // Before the reply is queued, so no copy is sent after it (R4).
                     events::program_clipboard_changed(state, &clipboard);
-                    follow_scrollback_setting(state);
+                    apply_scrollback_limit_locked(state);
                     emit_setting_changed_event(state, resolved);
                     if let Some((pane, before)) = status {
                         events::emit_status_unless(state, pane, before, now);
@@ -573,15 +573,20 @@ impl Runtime {
     }
 }
 
-/// Gives panes made from now on the limit the `scrollback-lines` setting has.
-fn follow_scrollback_setting(state: &mut State) {
+/// Applies the limit the `scrollback-lines` setting has: panes made from now on keep it, and
+/// each pane that keeps less is raised to it. The one place a new value reaches panes.
+fn apply_scrollback_limit_locked(state: &mut State) {
     let lines = state
         .settings
         .value_of("scrollback-lines")
         .ok()
         .and_then(|value| value.parse().ok());
     if let Some(lines) = lines {
-        state.tree.set_new_pane_scrollback_limit(lines);
+        for pane in state.tree.apply_scrollback_limit(lines) {
+            if let Some(handle) = state.panes.get(&pane) {
+                handle.raise_scrollback_limit(lines);
+            }
+        }
     }
 }
 

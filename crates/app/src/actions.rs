@@ -5,6 +5,7 @@
 
 use gpui::{Keystroke, Modifiers};
 use steg_sdk::Direction;
+use steg_ui::foundations::Appearance;
 
 /// What a key, or a row of the palette, asks the app to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub(crate) enum Action {
     EndSession,
     /// Ask whether the window is to be dark, light or the same as macOS.
     SetTheme,
+    /// Ask which terminal theme light windows, or dark ones, are to have.
+    SetTerminalTheme(Appearance),
     /// Ask whether Option types characters or acts as Alt.
     SetOptionKey,
     /// Ask whether an idle cursor dissolves.
@@ -179,7 +182,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 53] = [
+pub(crate) static TABLE: [Entry; 55] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
@@ -225,6 +228,8 @@ pub(crate) static TABLE: [Entry; 53] = [
     listed(COMMAND, "-", Action::TextSize(SizeAction::Smaller), "Text: Smaller"),
     listed(COMMAND, "0", Action::TextSize(SizeAction::Default), "Text: Default size"),
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
+    Entry { key: None, action: Action::SetTerminalTheme(Appearance::Light), title: Some("Settings: Light terminal theme\u{2026}") },
+    Entry { key: None, action: Action::SetTerminalTheme(Appearance::Dark), title: Some("Settings: Dark terminal theme\u{2026}") },
     Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
     Entry { key: None, action: Action::SetCursorAnimation, title: Some("Settings: Cursor animation\u{2026}") },
     digit("1", 0),
@@ -446,6 +451,8 @@ mod tests {
             ("Text: Smaller", "⌘-"),
             ("Text: Default size", "⌘0"),
             ("Settings: Theme…", ""),
+            ("Settings: Light terminal theme…", ""),
+            ("Settings: Dark terminal theme…", ""),
             ("Settings: Option key…", ""),
             ("Settings: Cursor animation…", ""),
         ];

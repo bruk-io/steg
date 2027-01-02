@@ -170,6 +170,14 @@ impl TerminalThemes {
         })
     }
 
+    /// The name the setting for windows in `appearance` holds.
+    pub(crate) fn name(&self, appearance: Appearance) -> &str {
+        match appearance {
+            Appearance::Light => self.light.held(),
+            Appearance::Dark => self.dark.held(),
+        }
+    }
+
     /// Takes `event` if it is about either setting. A file's theme is drawn once `send` has
     /// been answered, and what was drawn before stays until then. The other setting is asked
     /// for again when it holds the same name, since its kept colours have changed too and no

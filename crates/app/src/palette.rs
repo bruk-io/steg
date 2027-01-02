@@ -19,6 +19,9 @@
 //! ([`Palette::ask_theme`], `App.dc.html`, `app.pal.step === 'theme'`). Where the mock closes at
 //! once, this waits for the server, so that a refusal is seen.
 //!
+//! The terminal themes of light and of dark windows are chosen at a step shaped as the theme's
+//! too ([`Palette::ask_terminal_theme`]), whose rows are what `theme.list` answers.
+//!
 //! Every other setting with a fixed list of choices has one step shaped as the theme's
 //! ([`Palette::ask_setting`], [`Choices`]).
 
@@ -32,11 +35,11 @@ use gpui::{
 };
 use steg_sdk::{
     ApiError, Colour, ErrorCode, PaneId, PaneRecord, SessionId, SessionRecord, Status, TabId,
-    TabRecord, TreeEvent,
+    TabRecord, ThemeRecord, TreeEvent,
 };
 use steg_ui::atoms::group_label;
 use steg_ui::atoms::status::Motion;
-use steg_ui::foundations::Theme;
+use steg_ui::foundations::{Appearance, Theme};
 use steg_ui::molecules::{empty_result, palette_input, palette_row};
 use steg_ui::organisms;
 
@@ -45,6 +48,7 @@ use crate::client::CallTag;
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::option_key::{self, OptionKey};
 use crate::pointer::{Pointer, PointerChange, watched};
+use crate::theme_colours;
 use crate::theme_setting::ThemeSetting;
 use crate::window::CURSOR_ANIMATION;
 use crate::{caption, sessions, tabs};
@@ -255,6 +259,8 @@ pub(crate) enum Choice {
     Theme(ThemeSetting),
     /// Set the setting the step is of to this value.
     Value(&'static str),
+    /// Give the setting the step is of the theme at this place in what the server listed.
+    TerminalTheme(usize),
 }
 
 /// An answer to whether to close something.
@@ -294,6 +300,51 @@ const SET_COLOUR: &str = "Session: Set colour";
 /// The same of the step that chooses a theme (`App.dc.html`, `app.pal.step === 'theme'`).
 const SET_THEME: &str = "Settings: Theme";
 
+/// The same of the steps that choose a terminal theme: the names of their actions.
+const SET_LIGHT_TERMINAL_THEME: &str = "Settings: Light terminal theme";
+const SET_DARK_TERMINAL_THEME: &str = "Settings: Dark terminal theme";
+
+/// The themes the server has to choose from, once it has said.
+enum Themes {
+    /// `theme.list` is still to be sent.
+    Unasked,
+    /// The server has not answered this call.
+    Asked(CallTag),
+    /// The names of those that can be used, in the server's order.
+    Read(Vec<String>),
+    /// The server would not list them, and this says why.
+    Refused(&'static str),
+}
+
+impl Themes {
+    /// What `theme.list` answered.
+    fn read(result: &Result<serde_json::Value, ApiError>) -> Self {
+        let value = match result.as_ref().map_err(|error| error.code) {
+            Ok(value) => value,
+            // An older server does not know the method.
+            Err(ErrorCode::BadRequest | ErrorCode::NoSuchTarget) => {
+                return Self::Refused("needs a newer server");
+            }
+            Err(_) => return Self::Refused("could not list them"),
+        };
+        match serde_json::from_value::<Vec<ThemeRecord>>(value.clone()) {
+            Ok(records) => {
+                let usable = records.into_iter().filter(|record| record.usable);
+                Self::Read(usable.map(|record| record.name).collect())
+            }
+            Err(_) => Self::Refused("could not list them"),
+        }
+    }
+}
+
+/// Choosing the terminal theme of windows in one appearance. Which it is now is the window's to
+/// know.
+struct ThemeChoosing {
+    appearance: Appearance,
+    themes: Themes,
+    sent: Sent,
+}
+
 /// A setting with a fixed list of choices, as its step shows it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Choices {
@@ -309,13 +360,25 @@ pub(crate) struct Choices {
 
 /// What the server's settings with a step of their own are now.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct InForce {
+pub(crate) struct InForce<'a> {
     pub(crate) theme: ThemeSetting,
     pub(crate) option_key: OptionKey,
     pub(crate) cursor_animation_enabled: bool,
+    /// The terminal theme chosen for light windows, by name.
+    pub(crate) light_terminal_theme: &'a str,
+    /// The same for dark ones.
+    pub(crate) dark_terminal_theme: &'a str,
 }
 
-impl InForce {
+impl<'a> InForce<'a> {
+    /// The terminal theme chosen for windows in `appearance`.
+    fn terminal_theme(self, appearance: Appearance) -> &'a str {
+        match appearance {
+            Appearance::Light => self.light_terminal_theme,
+            Appearance::Dark => self.dark_terminal_theme,
+        }
+    }
+
     /// The value of the setting `name`, as the server writes it, if it is one of [`Choices`].
     fn value(self, name: &str) -> &'static str {
         match name {
@@ -362,6 +425,7 @@ enum Step {
     Theme(Sent),
     /// Choosing a value of a setting. Which it is now is the window's to know, too.
     Setting(&'static Choices, Sent),
+    TerminalTheme(ThemeChoosing),
 }
 
 impl Step {
@@ -370,6 +434,7 @@ impl Step {
         match self {
             Self::Colour(colouring) => Some(colouring.sent),
             Self::Theme(sent) | Self::Setting(_, sent) => Some(*sent),
+            Self::TerminalTheme(choosing) => Some(choosing.sent),
             Self::Close(_) => None,
         }
     }
@@ -378,6 +443,7 @@ impl Step {
         match self {
             Self::Colour(colouring) => Some(&mut colouring.sent),
             Self::Theme(sent) | Self::Setting(_, sent) => Some(sent),
+            Self::TerminalTheme(choosing) => Some(&mut choosing.sent),
             Self::Close(_) => None,
         }
     }
@@ -395,6 +461,9 @@ enum Listed {
     Themes(Vec<ThemeSetting>),
     /// The rows of a setting's step: each a title and a value.
     Values(Vec<(&'static str, &'static str)>),
+    /// The rows of a terminal theme's step: each its place in what the server listed, and its
+    /// name.
+    TerminalThemes(Vec<(usize, String)>),
 }
 
 /// One action in the list.
@@ -422,6 +491,10 @@ impl Listed {
             Self::Colours(rows) => rows.iter().map(|row| Choice::Colour(row.colour)).collect(),
             Self::Themes(rows) => rows.iter().copied().map(Choice::Theme).collect(),
             Self::Values(rows) => rows.iter().map(|(_, value)| Choice::Value(value)).collect(),
+            Self::TerminalThemes(rows) => rows
+                .iter()
+                .map(|(place, _)| Choice::TerminalTheme(*place))
+                .collect(),
         }
     }
 
@@ -439,7 +512,8 @@ impl Listed {
             | Self::Answers(_)
             | Self::Colours(_)
             | Self::Themes(_)
-            | Self::Values(_) => place,
+            | Self::Values(_)
+            | Self::TerminalThemes(_) => place,
         }
     }
 }
@@ -541,39 +615,90 @@ impl Palette {
         self.retype(String::new());
     }
 
+    /// Asks which terminal theme windows in `appearance` are to have, until the palette lists
+    /// something else instead. Nothing is listed until the server has said which there are.
+    pub(crate) fn ask_terminal_theme(&mut self, appearance: Appearance) {
+        self.step = Some(Step::TerminalTheme(ThemeChoosing {
+            appearance,
+            themes: Themes::Unasked,
+            sent: Sent::Not,
+        }));
+        self.retype(String::new());
+    }
+
+    /// Whether `theme.list` is to be sent.
+    pub(crate) fn wants_themes(&self) -> bool {
+        self.theme_choosing()
+            .is_some_and(|choosing| matches!(choosing.themes, Themes::Unasked))
+    }
+
+    /// `theme.list` was sent as the call `tag`.
+    pub(crate) fn themes_asked(&mut self, tag: CallTag) {
+        if let Some(Step::TerminalTheme(choosing)) = &mut self.step {
+            choosing.themes = Themes::Asked(tag);
+        }
+    }
+
+    /// The setting the theme at `place` is listed for, and its name.
+    pub(crate) fn terminal_theme(&self, place: usize) -> Option<(&'static str, &str)> {
+        let choosing = self.theme_choosing()?;
+        let Themes::Read(names) = &choosing.themes else {
+            return None;
+        };
+        let setting = match choosing.appearance {
+            Appearance::Light => theme_colours::LIGHT_NAME,
+            Appearance::Dark => theme_colours::DARK_NAME,
+        };
+        Some((setting, names.get(place)?))
+    }
+
+    fn theme_choosing(&self) -> Option<&ThemeChoosing> {
+        match &self.step {
+            Some(Step::TerminalTheme(choosing)) => Some(choosing),
+            Some(Step::Close(_) | Step::Colour(_) | Step::Theme(_) | Step::Setting(..)) | None => {
+                None
+            }
+        }
+    }
+
     /// The setting a value is being chosen for, by its name.
     pub(crate) fn setting_to_set(&self) -> Option<&'static str> {
         match self.step {
             Some(Step::Setting(choices, _)) => Some(choices.name),
-            Some(Step::Close(_) | Step::Colour(_) | Step::Theme(_)) | None => None,
+            Some(Step::Close(_) | Step::Colour(_) | Step::Theme(_) | Step::TerminalTheme(_))
+            | None => None,
         }
     }
 
     fn asking(&self) -> Option<&Asking> {
         match &self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
+            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            | None => None,
         }
     }
 
     fn asking_mut(&mut self) -> Option<&mut Asking> {
         match &mut self.step {
             Some(Step::Close(asking)) => Some(asking),
-            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
+            Some(Step::Colour(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            | None => None,
         }
     }
 
     fn colouring(&self) -> Option<&Colouring> {
         match &self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
+            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            | None => None,
         }
     }
 
     fn colouring_mut(&mut self) -> Option<&mut Colouring> {
         match &mut self.step {
             Some(Step::Colour(colouring)) => Some(colouring),
-            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..)) | None => None,
+            Some(Step::Close(_) | Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_))
+            | None => None,
         }
     }
 
@@ -606,6 +731,10 @@ impl Palette {
             Err(ErrorCode::NoSuchTarget) if matches!(step, Step::Colour(_)) => {
                 return Some(Answered::Close);
             }
+            // A listed theme's file can have gone or broken since.
+            Err(ErrorCode::BadRequest) if matches!(step, Step::TerminalTheme(_)) => {
+                "could not set it"
+            }
             // Every word sent is one it lists, so it is the parameter that is not known.
             Err(ErrorCode::BadRequest | ErrorCode::NoSuchTarget) => "needs a newer server",
             Err(_) => "could not set it",
@@ -634,7 +763,7 @@ impl Palette {
         match &self.step {
             Some(Step::Close(asking)) => asking.closing.target.is_closed_by(event),
             Some(Step::Colour(colouring)) => Target::Session(colouring.session).is_closed_by(event),
-            Some(Step::Theme(_) | Step::Setting(..)) | None => false,
+            Some(Step::Theme(_) | Step::Setting(..) | Step::TerminalTheme(_)) | None => false,
         }
     }
 
@@ -743,6 +872,12 @@ impl Palette {
         {
             return true;
         }
+        if let Some(Step::TerminalTheme(choosing)) = &mut self.step
+            && matches!(choosing.themes, Themes::Asked(asked) if asked == tag)
+        {
+            choosing.themes = Themes::read(result);
+            return true;
+        }
         let Some(question) = self.asked.remove(&tag) else {
             return false;
         };
@@ -797,7 +932,10 @@ impl Palette {
         if let Some(chip) = self.chip() {
             let says = format!("{chip} {}", self.typed);
             let said = (says.trim_end().to_owned(), self.row_count());
-            return (!self.is_waiting()).then_some(said);
+            let is_listing = self.theme_choosing().is_some_and(|choosing| {
+                matches!(choosing.themes, Themes::Unasked | Themes::Asked(_))
+            });
+            return (!self.is_waiting() && !is_listing).then_some(said);
         }
         self.is_read()
             .then(|| (self.typed.clone(), self.row_count()))
@@ -809,6 +947,10 @@ impl Palette {
             Some(Step::Colour(_)) => Some(SET_COLOUR),
             Some(Step::Theme(_)) => Some(SET_THEME),
             Some(Step::Setting(choices, _)) => Some(choices.title),
+            Some(Step::TerminalTheme(ref choosing)) => Some(match choosing.appearance {
+                Appearance::Light => SET_LIGHT_TERMINAL_THEME,
+                Appearance::Dark => SET_DARK_TERMINAL_THEME,
+            }),
             Some(Step::Close(_)) | None => None,
         }
     }
@@ -846,30 +988,36 @@ impl Palette {
 
     /// What to say in place of the list when it has nothing in it, and what to try next. Nothing
     /// is said of a list that is still being read, which may yet have some.
-    pub(crate) fn nothing_matches(&self) -> Option<(String, &'static str)> {
+    pub(crate) fn nothing_matches(&self) -> Option<(String, Option<&'static str>)> {
         let typed = self.typed.trim();
         match self.step {
             Some(Step::Colour(_)) => {
                 return Some((
                     format!("No colour matches \"{typed}\""),
-                    "There are five: violet, pink, orange, blue, green.",
+                    Some("There are five: violet, pink, orange, blue, green."),
                 ));
             }
             Some(Step::Theme(_)) => {
                 return Some((
                     format!("No theme matches \"{typed}\""),
-                    "There are three: follows macOS, dark and light.",
+                    Some("There are three: follows macOS, dark and light."),
                 ));
             }
             Some(Step::Setting(choices, _)) => {
-                return Some((format!("No choice matches \"{typed}\""), choices.hint));
+                return Some((format!("No choice matches \"{typed}\""), Some(choices.hint)));
+            }
+            // Nothing else to try is said (`choose-the-terminal-colour-themes` R7), and nothing
+            // at all until the themes are listed.
+            Some(Step::TerminalTheme(ref choosing)) => {
+                return matches!(choosing.themes, Themes::Read(_))
+                    .then(|| (format!("No theme matches \"{typed}\""), None));
             }
             Some(Step::Close(_)) | None => {}
         }
         if let Some(typed) = self.typed_for_actions() {
             return Some((
                 format!("No action matches \"{}\"", typed.trim()),
-                "Remove the > to look for a session, tab or pane instead.",
+                Some("Remove the > to look for a session, tab or pane instead."),
             ));
         }
         self.is_read().then(|| {
@@ -878,7 +1026,7 @@ impl Palette {
             } else {
                 format!("Nothing matches \"{}\"", self.typed)
             };
-            (title, "Type > to run an action instead.")
+            (title, Some("Type > to run an action instead."))
         })
     }
 
@@ -906,10 +1054,20 @@ impl Palette {
                     .flatten()
                     .collect()
             }
-            Listed::Colours(_) | Listed::Themes(_) | Listed::Values(_) => {
+            Listed::Colours(_)
+            | Listed::Themes(_)
+            | Listed::Values(_)
+            | Listed::TerminalThemes(_) => {
                 let refused = match self.sent() {
                     Some(Sent::Refused(words)) => Some(words),
-                    Some(Sent::Not | Sent::Waiting(_)) | None => None,
+                    Some(Sent::Not | Sent::Waiting(_)) | None => {
+                        match self.theme_choosing().map(|choosing| &choosing.themes) {
+                            Some(Themes::Refused(words)) => Some(*words),
+                            Some(Themes::Unasked | Themes::Asked(_) | Themes::Read(_)) | None => {
+                                None
+                            }
+                        }
+                    }
                 };
                 let first = refused.unwrap_or("Step 2 of 2");
                 let set = (!listed.choices().is_empty()).then_some("\u{21b5} set");
@@ -958,6 +1116,16 @@ impl Palette {
                 let rows = choices.rows.iter().copied();
                 let matching = rows.filter(|(title, _)| title.to_lowercase().contains(&wanted));
                 return Listed::Values(matching.collect());
+            }
+            Some(Step::TerminalTheme(choosing)) => {
+                let wanted = self.wanted();
+                let names = match &choosing.themes {
+                    Themes::Read(names) => names.as_slice(),
+                    Themes::Unasked | Themes::Asked(_) | Themes::Refused(_) => &[],
+                };
+                let rows = names.iter().cloned().enumerate();
+                let matching = rows.filter(|(_, name)| name.to_lowercase().contains(&wanted));
+                return Listed::TerminalThemes(matching.collect());
             }
             None => {}
         }
@@ -1145,13 +1313,14 @@ pub(crate) enum Click {
 }
 
 /// The note on the row that sets `value`, at the step for the setting `name`.
-fn value_note(value: &str, name: &str, in_force: InForce) -> &'static str {
+fn value_note(value: &str, name: &str, in_force: InForce<'_>) -> &'static str {
     note(value == in_force.value(name))
 }
 
 /// What the row of `action` says at the far end, in place of a shortcut: the value of a setting.
-fn value_of(action: Action, in_force: InForce) -> &'static str {
+fn value_of(action: Action, in_force: InForce<'_>) -> &str {
     match action {
+        Action::SetTerminalTheme(appearance) => in_force.terminal_theme(appearance),
         Action::SetTheme => in_force.theme.words(),
         Action::SetOptionKey => in_force.value(option_key::NAME),
         Action::SetCursorAnimation => in_force.value(CURSOR_ANIMATION),
@@ -1183,7 +1352,7 @@ pub(crate) struct Behind<'a> {
     pub(crate) viewport: Size<Pixels>,
     pub(crate) theme: &'a Theme,
     /// The settings as they are, `theme` being the one it follows.
-    pub(crate) in_force: InForce,
+    pub(crate) in_force: InForce<'a>,
 }
 
 /// Draws the palette. `motion` is asked how each ring moves.
@@ -1224,6 +1393,9 @@ where
             Choice::Colour(_) => ("palette-colour", "palette-colour-pointer"),
             Choice::Theme(_) => ("palette-theme", "palette-theme-pointer"),
             Choice::Value(_) => ("palette-value", "palette-value-pointer"),
+            Choice::TerminalTheme(_) => {
+                ("palette-terminal-theme", "palette-terminal-theme-pointer")
+            }
         };
         watched(
             (around, id),
@@ -1258,7 +1430,7 @@ where
         Listed::Actions(rows) => list.extend((0..).zip(rows).map(|(place, row)| {
             let kind = palette_row::Kind::Action {
                 keys: row.keys.clone().map(Into::into),
-                hint: value_of(row.action, in_force).into(),
+                hint: value_of(row.action, in_force).to_owned().into(),
             };
             let choice = Choice::Action(row.action);
             draw(place, row.title.to_owned(), choice, kind)
@@ -1295,6 +1467,19 @@ where
                 draw(place, (*title).to_owned(), Choice::Value(value), kind)
             }));
         }
+        Listed::TerminalThemes(rows) => {
+            let chosen = palette
+                .theme_choosing()
+                .map(|choosing| in_force.terminal_theme(choosing.appearance));
+            list.extend((0..).zip(rows).map(|(place, (listed_at, name))| {
+                let kind = palette_row::Kind::Choice {
+                    swatch: None,
+                    note: note(Some(name.as_str()) == chosen).into(),
+                };
+                let choice = Choice::TerminalTheme(*listed_at);
+                draw(place, name.clone(), choice, kind)
+            }));
+        }
         Listed::Answers(answers) => list.extend((0..).zip(answers).map(|(place, answer)| {
             let said = palette.asking().map(|asking| match answer {
                 Answer::Keep => (asking.closing.keep(), String::new()),
@@ -1311,7 +1496,8 @@ where
     if list.is_empty()
         && let Some((words, hint)) = palette.nothing_matches()
     {
-        list.push(empty_result::render(words, Some(hint.into()), theme).into_any_element());
+        let hint = hint.map(Into::into);
+        list.push(empty_result::render(words, hint, theme).into_any_element());
     }
     let input = match (palette.asks(), palette.chip()) {
         (Some(title), _) => palette_input::render_step(title, "", theme),
@@ -1454,7 +1640,8 @@ pub(crate) mod tests {
             | Choice::Answer(_)
             | Choice::Colour(_)
             | Choice::Theme(_)
-            | Choice::Value(_)) => {
+            | Choice::Value(_)
+            | Choice::TerminalTheme(_)) => {
                 panic!("{other:?} is not a pane")
             }
         }
@@ -1520,7 +1707,7 @@ pub(crate) mod tests {
         read(&mut palette);
         let (words, hint) = palette.nothing_matches().expect("words");
         assert_eq!(words, "Nothing matches \"zz\"");
-        assert_eq!(hint, "Type > to run an action instead.");
+        assert_eq!(hint, Some("Type > to run an action instead."));
         assert_eq!(chosen(&palette), None);
     }
 
@@ -1575,7 +1762,8 @@ pub(crate) mod tests {
             | Listed::Answers(_)
             | Listed::Colours(_)
             | Listed::Themes(_)
-            | Listed::Values(_) => {
+            | Listed::Values(_)
+            | Listed::TerminalThemes(_) => {
                 panic!("the actions are not listed")
             }
         }
@@ -1585,7 +1773,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 42, "with nothing read yet");
+        assert_eq!(palette.row_count(), 44, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1593,7 +1781,7 @@ pub(crate) mod tests {
         let (words, hint) = palette.nothing_matches().expect("words");
         assert_eq!(words, "No action matches \"SPLITx\"");
         let expected = "Remove the > to look for a session, tab or pane instead.";
-        assert_eq!(hint, expected);
+        assert_eq!(hint, Some(expected));
         assert_eq!(palette.chosen(), None);
         palette.backspace();
         assert_eq!(
@@ -1636,7 +1824,8 @@ pub(crate) mod tests {
             | Listed::Answers(_)
             | Listed::Colours(_)
             | Listed::Themes(_)
-            | Listed::Values(_) => panic!("the actions are not listed"),
+            | Listed::Values(_)
+            | Listed::TerminalThemes(_) => panic!("the actions are not listed"),
         };
         let around = ["Pane: Split down", "Pane: Close"];
         assert_eq!(row(&palette), ("Pane: Fill the tab", None, around));
@@ -1653,7 +1842,7 @@ pub(crate) mod tests {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..42 {
+        for _ in 0..44 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1695,7 +1884,8 @@ pub(crate) mod tests {
             | Listed::Modes
             | Listed::Answers(_)
             | Listed::Themes(_)
-            | Listed::Values(_) => {
+            | Listed::Values(_)
+            | Listed::TerminalThemes(_) => {
                 panic!("the colours are not listed")
             }
         }
@@ -1757,14 +1947,14 @@ pub(crate) mod tests {
             let (words, hint) = palette.nothing_matches().expect("words");
             assert_eq!(words, format!("No colour matches \"{typed}\""));
             let five = "There are five: violet, pink, orange, blue, green.";
-            assert_eq!(hint, five);
+            assert_eq!(hint, Some(five));
             assert_eq!(footer(&palette), "Step 2 of 2, esc cancel");
             assert_eq!(palette.chosen(), None);
             palette.backspace();
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 42);
+            assert_eq!(palette.row_count(), 44);
         }
     }
 
@@ -1819,12 +2009,14 @@ pub(crate) mod tests {
             assert_eq!(palette.typed(), ">settings");
             let settings = [
                 "Settings: Theme…",
+                "Settings: Light terminal theme…",
+                "Settings: Dark terminal theme…",
                 "Settings: Option key…",
                 "Settings: Cursor animation…",
             ];
             assert_eq!(titles(&palette), settings);
         }
-        let expected = "3 actions, \u{21b5} run, \u{232b} on > to go to";
+        let expected = "5 actions, \u{21b5} run, \u{232b} on > to go to";
         assert_eq!(palette.footer(&palette.listed()).join(", "), expected);
         for (setting, words) in [
             (ThemeSetting::FollowsMacos, "follows macOS"),
@@ -1835,7 +2027,13 @@ pub(crate) mod tests {
                 theme: setting,
                 option_key: OptionKey::Alt,
                 cursor_animation_enabled: false,
+                light_terminal_theme: "paper",
+                dark_terminal_theme: "night",
             };
+            let light = Action::SetTerminalTheme(Appearance::Light);
+            assert_eq!(value_of(light, in_force), "paper");
+            let dark = Action::SetTerminalTheme(Appearance::Dark);
+            assert_eq!(value_of(dark, in_force), "night");
             assert_eq!(value_of(Action::SetTheme, in_force), words);
             assert_eq!(value_of(Action::SetOptionKey, in_force), "alt");
             assert_eq!(value_of(Action::SetCursorAnimation, in_force), "off");
@@ -1853,7 +2051,8 @@ pub(crate) mod tests {
             | Listed::Modes
             | Listed::Answers(_)
             | Listed::Colours(_)
-            | Listed::Values(_) => Vec::new(),
+            | Listed::Values(_)
+            | Listed::TerminalThemes(_) => Vec::new(),
         };
         let footer = |palette: &Palette| palette.footer(&palette.listed()).join(", ");
         assert_eq!(names(&palette), ["Follows macOS", "Dark", "Light"]);
@@ -1869,7 +2068,10 @@ pub(crate) mod tests {
         palette.insert("x ");
         let (words, hint) = palette.nothing_matches().expect("words");
         assert_eq!(words, "No theme matches \"MACx\"");
-        assert_eq!(hint, "There are three: follows macOS, dark and light.");
+        assert_eq!(
+            hint,
+            Some("There are three: follows macOS, dark and light.")
+        );
         assert_eq!(footer(&palette), "Step 2 of 2, esc cancel");
         assert_eq!(palette.chosen(), None);
         for _ in 0.." MACx ".len() {
@@ -1877,7 +2079,7 @@ pub(crate) mod tests {
         }
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
-        assert_eq!((palette.typed(), palette.row_count()), (">", 42));
+        assert_eq!((palette.typed(), palette.row_count()), (">", 44));
     }
 
     #[test]
@@ -1897,6 +2099,8 @@ pub(crate) mod tests {
                 theme: ThemeSetting::Dark,
                 option_key,
                 cursor_animation_enabled: true,
+                light_terminal_theme: "steg light",
+                dark_terminal_theme: "steg dark",
             };
             let noted: Vec<_> = rows
                 .iter()
@@ -1908,6 +2112,91 @@ pub(crate) mod tests {
         let refused = Err(ApiError::new(ErrorCode::BadRequest, ""));
         assert_eq!(palette.choice_answered(7, &refused), Some(Answered::Stay));
         assert_eq!(palette.footer(&palette.listed())[0], "needs a newer server");
+    }
+
+    fn themed(appearance: Appearance) -> Palette {
+        let mut palette = opened(&[], 1);
+        palette.ask_terminal_theme(appearance);
+        assert!(palette.wants_themes());
+        palette.themes_asked(3);
+        assert!(!palette.wants_themes());
+        palette
+    }
+
+    fn theme_record(name: &str, source: &str, usable: bool) -> Value {
+        let reason = (!usable).then_some("line 1: background");
+        serde_json::json!({
+            "name": name, "source": source, "usable": usable, "reason": reason,
+        })
+    }
+
+    fn themes() -> Result<Value, ApiError> {
+        Ok(Value::Array(vec![
+            theme_record("steg dark", "builtin", true),
+            theme_record("steg light", "builtin", true),
+            theme_record("Night Owl", "file", true),
+            theme_record("broken night", "file", false),
+            theme_record("paper", "file", true),
+        ]))
+    }
+
+    fn theme_rows(palette: &Palette) -> Vec<String> {
+        match palette.listed() {
+            Listed::TerminalThemes(rows) => rows.into_iter().map(|row| row.1).collect(),
+            Listed::Panes(_)
+            | Listed::Actions(_)
+            | Listed::Modes
+            | Listed::Answers(_)
+            | Listed::Colours(_)
+            | Listed::Themes(_)
+            | Listed::Values(_) => panic!("the themes are not listed"),
+        }
+    }
+
+    #[test]
+    fn a_terminal_themes_step_has_no_row_until_the_server_lists_the_themes() {
+        let mut palette = themed(Appearance::Light);
+        assert!(theme_rows(&palette).is_empty());
+        assert_eq!(palette.nothing_matches(), None);
+        assert_eq!(palette.shown(), None);
+        assert!(!palette.answered(2, &themes()), "another call's answer");
+        assert!(palette.answered(3, &themes()));
+        let usable = ["steg dark", "steg light", "Night Owl", "paper"];
+        assert_eq!(theme_rows(&palette), usable, "an unusable file has no row");
+        let shown = ("Settings: Light terminal theme".to_owned(), 4);
+        assert_eq!(palette.shown(), Some(shown));
+        let chosen = (theme_colours::LIGHT_NAME, "steg dark");
+        assert_eq!(palette.terminal_theme(0), Some(chosen));
+    }
+
+    #[test]
+    fn typing_narrows_the_terminal_themes_and_no_match_says_only_that() {
+        let mut palette = themed(Appearance::Dark);
+        palette.answered(3, &themes());
+        palette.insert(" NIGHT");
+        assert_eq!(theme_rows(&palette), ["Night Owl"]);
+        // The row still stands for the same theme.
+        assert_eq!(palette.chosen(), Some(Choice::TerminalTheme(2)));
+        let chosen = (theme_colours::DARK_NAME, "Night Owl");
+        assert_eq!(palette.terminal_theme(2), Some(chosen));
+        palette.insert("x");
+        let nothing = ("No theme matches \"NIGHTx\"".to_owned(), None);
+        assert_eq!(palette.nothing_matches(), Some(nothing));
+        assert_eq!(palette.chosen(), None);
+    }
+
+    #[test]
+    fn a_server_that_will_not_list_the_themes_is_said_to() {
+        for (code, words) in [
+            (ErrorCode::BadRequest, "needs a newer server"),
+            (ErrorCode::NoSuchTarget, "needs a newer server"),
+            (ErrorCode::EngineFailed, "could not list them"),
+        ] {
+            let mut palette = themed(Appearance::Dark);
+            palette.answered(3, &Err(ApiError::new(code, "")));
+            assert_eq!(palette.footer(&palette.listed())[0], words);
+            assert_eq!(palette.nothing_matches(), None);
+        }
     }
 
     /// Unlike a colour's, for which there may be no such session.

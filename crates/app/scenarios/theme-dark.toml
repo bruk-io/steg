@@ -7,7 +7,7 @@ expect_shown_session = { sessions = 1, shown = 1 }
 
 [[step]]
 key = "cmd-,"
-expect_palette = { typed = ">settings", rows = 3 }
+expect_palette = { typed = ">settings", rows = 5 }
 
 [[step]]
 wait_ms = 200

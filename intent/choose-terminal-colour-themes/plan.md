@@ -118,7 +118,7 @@ A person can try: unfocus a pane, end a program and find a word under a dark the
 ### Step 6: The palette chooses both
 - delivers: R7
 
-`crates/app/src/actions.rs` gains "Settings: Light terminal theme…" and "Settings: Dark terminal theme…"; `crates/app/src/palette.rs` shows each chosen name at the far end and adds one second step for both, shaped as `Step::Theme` (`app.pal.step === 'theme'`). Its rows come from `theme.list`, asked when the step opens, usable themes only; no row is drawn until it answers. No match shows `No theme matches "x"` alone. Choosing sends `setting.set`, waits for the answer and says a refusal as the theme step does. No key reaches a pane while it is open. If another intent's settings step has been made general by then, use it. `steg-ui` needs no new component.
+`crates/app/src/actions.rs` gains "Settings: Light terminal theme…" and "Settings: Dark terminal theme…"; `crates/app/src/palette.rs` shows each chosen name at the far end and adds one second step for both, shaped as `Step::Theme` (`app.pal.step === 'theme'`). Its rows come from `theme.list`, asked when the step opens, usable themes only; no row is drawn until it answers. No match shows `No theme matches "x"` alone. Choosing sends `setting.set`, waits for the answer and says a refusal as the theme step does. No key reaches a pane while it is open. If another intent's settings step has been made general by then, use it. `steg-ui` needs no new component. The two actions change how many rows existing capture scenarios and palette tests count, so those counts move with them.
 
 A person can try: Cmd-comma, pick a theme by key and by click.
 

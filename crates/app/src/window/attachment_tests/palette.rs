@@ -1118,6 +1118,8 @@ fn each_action_does_from_the_palette_what_its_key_or_button_does(cx: &mut TestAp
                 "Pane: Swap right",
                 "Pane: Swap up",
                 "Pane: Swap down",
+                "Settings: Light terminal theme\u{2026}",
+                "Settings: Dark terminal theme\u{2026}",
                 "Settings: Option key\u{2026}",
                 "Settings: Cursor animation\u{2026}",
                 "Tab: Rename",
@@ -1166,12 +1168,12 @@ fn the_actions_are_listed_by_their_key_or_by_typing_the_sign_first(cx: &mut Test
     assert_eq!(shown.typed().as_deref(), Some(">t"));
     shown.press("cmd-shift-p", false);
     assert_eq!(shown.typed().as_deref(), Some(">"));
-    assert_eq!(count(&mut shown), Some(42));
+    assert_eq!(count(&mut shown), Some(44));
     shown.press("backspace", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     assert_eq!(count(&mut shown), Some(0), "no pane has been read yet");
     shown.press(">", false);
-    assert_eq!(count(&mut shown), Some(42));
+    assert_eq!(count(&mut shown), Some(44));
     shown.press("cmd-p", false);
     assert_eq!(shown.typed().as_deref(), Some(""));
     shown.assert_nothing_reached_a_pane();

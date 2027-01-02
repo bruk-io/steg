@@ -313,6 +313,12 @@ impl Outbound {
         self.ready.notify_one();
     }
 
+    /// Drops the copy still waiting for the writer, if there is one. One already taken to be
+    /// written is not recalled.
+    pub(crate) fn clear_copy(&self) {
+        self.lock().copy = None;
+    }
+
     /// Registers a stream so [`Outbound::enqueue_data`] accepts frames for
     /// it and the writer's round robin gives it a turn. Idempotent: opening
     /// an already-open stream changes nothing. Called by `connection.rs`'s
@@ -1179,6 +1185,21 @@ mod tests {
         outbound.set_copy(b"second".to_vec());
 
         assert_eq!(pop(&outbound), Some(b"second".to_vec()));
+        assert_eq!(pop(&outbound), None);
+    }
+
+    #[test]
+    fn clearing_the_copy_drops_it_and_no_other_frame() {
+        let outbound = Outbound::new();
+        outbound.open_stream(1);
+        outbound.enqueue_data(1, b"data".to_vec()).unwrap();
+        outbound.set_copy(b"copy".to_vec());
+        outbound.enqueue_control(b"control".to_vec()).unwrap();
+
+        outbound.clear_copy();
+
+        assert_eq!(pop(&outbound), Some(b"control".to_vec()));
+        assert_eq!(pop(&outbound), Some(b"data".to_vec()));
         assert_eq!(pop(&outbound), None);
     }
 

@@ -826,6 +826,8 @@ pub struct PaneHandle {
     gate: Arc<RunGate>,
     /// The size the terminal was last given, whether or not a program was running in it.
     size: Mutex<(u16, u16)>,
+    /// The worker's waiting copy, to discard it when who may copy changes.
+    copies: CopySlot,
 }
 
 /// A new run whose program has been spawned, and whose relay waits for `hold` to go.
@@ -835,6 +837,17 @@ struct StartedRun {
 }
 
 impl PaneHandle {
+    /// Drops the copy waiting to be taken, if there is one.
+    pub(crate) fn discard_copy(&self) {
+        drop(self.copies.take());
+    }
+
+    /// The pane's waiting copy, for a test to leave text in.
+    #[cfg(test)]
+    pub(crate) fn copy_slot(&self) -> CopySlot {
+        self.copies.clone()
+    }
+
     /// The folder this pane's own process is in now, `None` when none is running.
     pub(crate) fn process_folder(&self) -> Option<String> {
         self.gate.process_folder()
@@ -1514,6 +1527,9 @@ fn start_spawned(
 
     let front = Front::new(spec.cwd);
     let worker_gate = Arc::clone(&gate);
+    // The text a program last asked to copy, until the event thread takes it.
+    let copies = CopySlot::default();
+    let worker_copies = copies.clone();
     let worker = thread::Builder::new()
         .name(format!("steg-pane-{pane}"))
         .spawn(move || {
@@ -1527,6 +1543,7 @@ fn start_spawned(
                 attach_tick,
                 &worker_gate,
                 front,
+                &worker_copies,
             );
         })
         .map_err(Error::Io)?;
@@ -1537,6 +1554,7 @@ fn start_spawned(
         worker,
         gate,
         size: Mutex::new((cols, rows)),
+        copies,
     })
 }
 
@@ -1588,6 +1606,7 @@ fn worker_loop(
     attach_tick: Duration,
     gate: &RunGate,
     mut front: Front,
+    copies: &CopySlot,
 ) {
     let Ok(mut terminal) = Terminal::new(cols, rows, DEFAULT_SCROLLBACK_LINES) else {
         return;
@@ -1628,9 +1647,6 @@ fn worker_loop(
     // `Exited` arm itself (after the fact, from the real exit code, only
     // if nothing already set it).
     let mut ended: Option<EndReason> = None;
-
-    // The text a program last asked to copy, until the event thread takes it.
-    let copies = CopySlot::default();
 
     // The frame a program is holding back, and when it has held it long enough.
     let mut hold: Option<Hold> = None;

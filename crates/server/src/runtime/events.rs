@@ -398,11 +398,42 @@ fn apply(state: &mut State, event: PaneEvent) {
     }
 }
 
+/// The value of `program-clipboard`: `on` or `off`.
+pub(super) fn program_clipboard(state: &State) -> String {
+    state
+        .settings
+        .value_of("program-clipboard")
+        .expect("program-clipboard is a registered setting")
+}
+
+/// Applies a change of `program-clipboard` from `was` to what has already been copied
+/// (`turn-off-programs-copying-to-the-clipboard` R3, R4). Every pane's untaken copy is dropped
+/// whichever way it changed, so that none made while off arrives once on, and turning it off
+/// also drops what waits to be written to each subscriber. Whatever changes the setting calls
+/// this under the same lock.
+pub(super) fn program_clipboard_changed(state: &State, was: &str) {
+    let is = program_clipboard(state);
+    if is == was {
+        return;
+    }
+    for handle in state.panes.values() {
+        handle.discard_copy();
+    }
+    if is == "off" {
+        for subscriber in state.subscribers.values() {
+            subscriber.outbound.clear_copy();
+        }
+    }
+}
+
 /// Sends the text `pane`'s program copied to each subscriber that views the pane's session and
-/// whose filter allows `pane.copied`, and drops it otherwise (R3, R4, R11). The only place that
-/// chooses who receives a copy. The text goes in no log, and one too large for a frame is not
+/// whose filter allows `pane.copied`, and drops it otherwise (R3, R4, R11), as it does all text
+/// while `program-clipboard` is off. The only place that chooses who receives a copy. The text goes in no log, and one too large for a frame is not
 /// sent (R8). A copy waits apart from the control queue, so it never disconnects a client.
 fn send_copy(state: &State, pane: PaneId, text: String) {
+    if program_clipboard(state) == "off" {
+        return;
+    }
     let Some(tab) = state.tree.tab_of_pane(pane) else {
         return;
     };
@@ -545,7 +576,9 @@ mod tests {
     use steg_kernel::Moment;
     use steg_sdk::{ClientId, Program, ProgramStatus, Status, TreeEvent};
 
-    use super::{State, apply_event_locked, broadcast, expire_statuses_locked};
+    use super::{
+        State, apply_event_locked, broadcast, expire_statuses_locked, program_clipboard_changed,
+    };
     use crate::outbound::{Outbound, spawn_writer};
     use crate::pane::{CopySlot, PaneEvent};
     use crate::pty::RealLauncher;
@@ -1764,24 +1797,127 @@ mod tests {
         );
 
         assert_eq!(slot.take(), None);
-        let heard = subscribers.map(|(mut read_end, outbound, write_end)| {
-            let writer = spawn_writer(Arc::clone(&outbound), write_end);
-            // Read until nothing more comes.
-            read_end
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .unwrap();
-            let mut bytes = Vec::new();
-            let mut buf = [0_u8; 4096];
-            while let Ok(n @ 1..) = read_end.read(&mut buf) {
-                bytes.extend_from_slice(&buf[..n]);
-            }
-            outbound.close();
-            run_bounded("the writer to end", Duration::from_secs(5), move || {
-                writer.join().unwrap();
-            });
-            String::from_utf8_lossy(&bytes).contains("hunter2")
-        });
+        let heard = subscribers.map(|subscriber| sent_to(subscriber).contains("hunter2"));
         assert_eq!(heard, [true, false, false, false]);
+    }
+
+    /// Runs a writer for what [`copy_subscriber`] gave until nothing more comes, and returns
+    /// what it wrote.
+    fn sent_to(
+        (mut read_end, outbound, write_end): (UnixStream, Arc<Outbound>, UnixStream),
+    ) -> String {
+        let writer = spawn_writer(Arc::clone(&outbound), write_end);
+        read_end
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0_u8; 4096];
+        while let Ok(n @ 1..) = read_end.read(&mut buf) {
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        outbound.close();
+        run_bounded("the writer to end", Duration::from_secs(5), move || {
+            writer.join().unwrap();
+        });
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// A state with one pane and a subscriber viewing it.
+    fn viewed_pane() -> (
+        State,
+        steg_sdk::PaneId,
+        (UnixStream, Arc<Outbound>, UnixStream),
+    ) {
+        let (mut state, pane) = fresh_state_with_one_pane();
+        let viewer = state.tree.connect_client(steg_sdk::ClientKind::App, None);
+        state.tree.view_pane(viewer, pane).unwrap();
+        let every = Filter {
+            name: None,
+            session: None,
+        };
+        let subscriber = copy_subscriber(&mut state, viewer, every);
+        (state, pane, subscriber)
+    }
+
+    fn copied(state: &mut State, pane: steg_sdk::PaneId, slot: &CopySlot) {
+        let slot = slot.clone();
+        apply_event_locked(state, PaneEvent::Copied { pane, slot });
+    }
+
+    #[test]
+    fn while_copying_is_off_a_copy_is_taken_and_sent_to_none() {
+        let (mut state, pane, subscriber) = viewed_pane();
+        state.settings.set("program-clipboard", "off").unwrap();
+        let slot = CopySlot::default();
+        assert!(slot.put("hunter2".to_owned()));
+
+        copied(&mut state, pane, &slot);
+
+        assert_eq!(slot.take(), None);
+        assert!(!sent_to(subscriber).contains("hunter2"));
+    }
+
+    #[test]
+    fn turning_copying_off_drops_a_copy_waiting_to_be_written_and_no_other_frame() {
+        let (mut state, pane, subscriber) = viewed_pane();
+        let slot = CopySlot::default();
+        assert!(slot.put("hunter2".to_owned()));
+        copied(&mut state, pane, &slot);
+        subscriber
+            .1
+            .enqueue_control(b"another frame".to_vec())
+            .unwrap();
+
+        state.settings.set("program-clipboard", "off").unwrap();
+        program_clipboard_changed(&state, "on");
+
+        let sent = sent_to(subscriber);
+        assert!(!sent.contains("hunter2"), "{sent}");
+        assert!(sent.contains("another frame"), "{sent}");
+    }
+
+    #[test]
+    fn setting_the_value_it_already_has_keeps_a_waiting_copy() {
+        let (mut state, pane, subscriber) = viewed_pane();
+        let slot = CopySlot::default();
+        assert!(slot.put("hunter2".to_owned()));
+        copied(&mut state, pane, &slot);
+
+        program_clipboard_changed(&state, "on");
+
+        assert!(sent_to(subscriber).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_copy_left_in_a_slot_across_off_and_on_is_not_sent() {
+        let (mut state, pane, subscriber) = viewed_pane();
+        let (events, _drained) = mpsc::channel();
+        let handle = crate::pane::start(
+            crate::pty::LaunchSpec {
+                argv: vec!["sleep".to_owned(), "100".to_owned()],
+                cwd: "/tmp".to_owned(),
+                env: test_base_env(),
+                size: (80, 24),
+            },
+            pane,
+            Arc::new(RealLauncher::default()),
+            events,
+            TEST_TICK,
+        )
+        .unwrap();
+        let slot = handle.copy_slot();
+        state.panes.insert(pane, handle);
+
+        state.settings.set("program-clipboard", "off").unwrap();
+        program_clipboard_changed(&state, "on");
+        assert!(slot.put("hunter2".to_owned()));
+        state.settings.set("program-clipboard", "on").unwrap();
+        program_clipboard_changed(&state, "off");
+        copied(&mut state, pane, &slot);
+
+        let sent = sent_to(subscriber);
+        force_end(state.panes.drain().collect(), TEST_GRACE);
+        assert!(!sent.contains("hunter2"), "{sent}");
     }
 
     #[test]

@@ -1137,7 +1137,13 @@ fn side_bar_gallery(theme: &Theme, cx: &mut Context<Gallery>) -> impl IntoElemen
         .bg(theme.surface_ground())
         .border_1()
         .border_color(theme.outline())
-        .child(bar::side(buttons, new_session, bar::side_rows(rows), theme))
+        .child(bar::side(
+            buttons,
+            new_session,
+            bar::side_rows(rows),
+            false,
+            theme,
+        ))
 }
 
 /// The side bar and its parts, side by side.

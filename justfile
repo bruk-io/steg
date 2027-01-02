@@ -220,6 +220,15 @@ test-cursor-blink-differential-control: zig-deps-seeded
     if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
     {{quiet}} "cursor-blink randomised differential run (large)" -- cargo test -p steg-kernel --lib -- --ignored --nocapture randomised_differential_run_against_the_real_engine_large
 
+# prints what 50,000 lines of history cost to read and to hold (`keep-more-scrollback` R12,
+# R13 and C2), in release since the times are what a person waits. Not part of `just check`: it
+# compares nothing. STEG_VERBOSE=1 shows what it prints.
+test-scrollback-depth: zig-deps-seeded
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "{{zig}}" ]; then export ZIG="{{zig}}"; fi
+    {{quiet}} "50,000 lines of history" -- cargo test -p steg-server --release --test kernel_scrollback_depth -- --ignored --nocapture
+
 # format the code
 fmt:
     @if [ "{{rust}}" = no ]; then echo "skip    format: no Rust workspace yet"; else {{quiet}} "format" -- cargo fmt --all; fi

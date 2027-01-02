@@ -344,6 +344,7 @@ fn a_return_with_the_offer_scrolled_away_only_brings_it_back(cx: &mut TestAppCon
     panes.phase(|phase, server| {
         let row = |offset| (RowId { epoch: 0, offset }, line(offset));
         let page = Page {
+            wraps: Vec::new(),
             rows: (0..100).map(row).collect(),
         };
         answer_next(server, phase, "pane.page", Response::Ok(json!(page)));

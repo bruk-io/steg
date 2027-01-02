@@ -236,6 +236,9 @@ pub struct Terminal {
     /// values, this field's own invariant would need re-checking against that new shape
     /// (the plan's own Risks section).
     last_reported: Option<ReportedFacts>,
+    /// The wrapping rows last reported with [`Terminal::last_reported`], kept beside it since
+    /// a list is not `Copy`: a change to it alone is a change to send.
+    last_wraps: Vec<(u16, u16)>,
     /// Every [`CommandMark`] queued since the last [`Terminal::
     /// take_command_marks`] (doc-9 R14, OSC 133; TASK-1.79). Drained by
     /// `crates/server/src/pane.rs`'s own worker thread after every
@@ -305,6 +308,7 @@ struct HeldFrame {
     bracketed_paste: bool,
     application_cursor_keys: bool,
     alternate_screen: bool,
+    wraps: Vec<(u16, u16)>,
     /// The viewport's top row, followed as rows are pruned above it. `None` on the
     /// alternate screen, whose rows have no identity.
     top: Option<TrackedGridRef>,
@@ -333,6 +337,7 @@ impl HeldFrame {
             bracketed_paste: bracketed_paste_of(engine)?,
             application_cursor_keys: application_cursor_keys_of(engine)?,
             alternate_screen,
+            wraps: wrap::screen_wraps(engine)?,
             top,
         })
     }
@@ -543,6 +548,7 @@ impl Terminal {
             epoch: 0,
             seq: 0,
             last_reported: None,
+            last_wraps: Vec::new(),
             command_marks: Vec::new(),
             replies: Vec::new(),
             copy: None,
@@ -1221,8 +1227,10 @@ impl Terminal {
         let alternate_screen = self.alternate_screen()?;
         let top_row = self.top_row()?;
         let oldest_row = self.oldest_row();
+        let wraps = wrap::screen_wraps(&self.engine)?;
         Ok(Screen {
             rows,
+            wraps,
             cursor,
             size,
             mouse,
@@ -1263,6 +1271,7 @@ impl Terminal {
         let snapshot = render.held();
         Ok(Screen {
             rows: all_rows(&snapshot, &frame.palettes)?,
+            wraps: frame.wraps.clone(),
             cursor: read_cursor(&snapshot, frame.blink)?,
             size: Size::new(
                 snapshot.cols().map_err(Error::Engine)?,
@@ -1318,6 +1327,7 @@ impl Terminal {
         let screen = self.held_screen(frame)?;
         self.seq += 1;
         self.reported_hold = began;
+        self.last_wraps.clone_from(&screen.wraps);
         self.last_reported = Some(ReportedFacts {
             cursor: screen.cursor,
             mouse: screen.mouse,
@@ -1423,6 +1433,7 @@ impl Terminal {
         let alternate_screen = alternate_screen_of(&self.engine)?;
         let top_row = top_row_of(&self.engine, self.epoch, self.rows_scrolled_off)?;
         let oldest_row = oldest_row_of(self.epoch, self.rows_scrolled_off);
+        let wraps = wrap::screen_wraps(&self.engine)?;
         let facts = ReportedFacts {
             cursor,
             mouse,
@@ -1442,7 +1453,7 @@ impl Terminal {
                 // all leave this `Clean`) - so any of them changing since
                 // the last report is its own, separate reason to answer
                 // with something, even when no cell did.
-                Dirty::Clean if Some(facts) != self.last_reported => {
+                Dirty::Clean if Some(facts) != self.last_reported || wraps != self.last_wraps => {
                     Some(Outcome::Delta(Vec::new()))
                 }
                 Dirty::Clean => None,
@@ -1462,6 +1473,7 @@ impl Terminal {
         // four reporting arms actually ran.
         if outcome.is_some() {
             self.last_reported = Some(facts);
+            self.last_wraps.clone_from(&wraps);
         }
 
         snapshot.clean().map_err(Error::Engine)?;
@@ -1472,6 +1484,7 @@ impl Terminal {
                 self.seq += 1;
                 ScreenUpdate::Delta {
                     rows,
+                    wraps,
                     cursor,
                     mouse,
                     bracketed_paste,
@@ -1488,6 +1501,7 @@ impl Terminal {
                 ScreenUpdate::Full {
                     screen: Screen {
                         rows,
+                        wraps,
                         cursor,
                         size: self.current_size()?,
                         mouse,
@@ -1649,16 +1663,16 @@ impl Terminal {
     /// screen is active, or could not read a cell.
     pub fn page(&self, first: RowId, max_rows: u16) -> Result<Page, Error> {
         if self.alternate_screen()? {
-            return Ok(Page { rows: Vec::new() });
+            return Ok(Page::default());
         }
         if first.epoch != self.epoch || first.offset < self.rows_scrolled_off {
-            return Ok(Page { rows: Vec::new() });
+            return Ok(Page::default());
         }
 
         let total = self.engine.total_rows().map_err(Error::Engine)?;
         let start = usize::try_from(first.offset - self.rows_scrolled_off).unwrap_or(usize::MAX);
         if start >= total {
-            return Ok(Page { rows: Vec::new() });
+            return Ok(Page::default());
         }
         let end = start.saturating_add(usize::from(max_rows)).min(total);
 
@@ -1666,6 +1680,7 @@ impl Terminal {
         let palettes = Palettes::of(&self.engine)?;
 
         let mut rows = Vec::with_capacity(end - start);
+        let mut wraps = Vec::new();
         for position in start..end {
             let id = RowId {
                 epoch: self.epoch,
@@ -1673,8 +1688,15 @@ impl Terminal {
             };
             let row = self.build_page_row(position as u32, cols, &palettes)?;
             rows.push((id, row));
+            let at = Point::Screen(PointCoordinate {
+                x: 0,
+                y: position as u32,
+            });
+            if let Some(columns) = wrap::line_columns(&self.engine, at)? {
+                wraps.push((id, columns));
+            }
         }
-        Ok(Page { rows })
+        Ok(Page { rows, wraps })
     }
 
     /// Searches one part of the terminal for `text`, scrollback and the active area alike,
@@ -6475,6 +6497,78 @@ mod tests {
             top_after_second.offset, top_after.offset,
             "growing the rows again must move top_row's own offset again"
         );
+    }
+
+    // --- `copy-a-wrapped-line-as-one-line` R9: which rows wrap ---
+
+    /// Two rows of one line, `abcdefghij` and `klm`, then `end`.
+    fn one_wrapped_line() -> Terminal {
+        let mut term = Terminal::new(10, 4, 100).unwrap();
+        term.write(b"abcdefghijklm\r\nend");
+        term
+    }
+
+    #[test]
+    fn a_screen_lists_the_rows_that_wrap_and_how_far_each_line_runs() {
+        let mut term = one_wrapped_line();
+        assert_eq!(term.screen().unwrap().wraps, [(0, 10)]);
+        assert_eq!(
+            expect_full(term.changes_since(None).unwrap()).0.wraps,
+            [(0, 10)]
+        );
+
+        // A wide character that does not fit leaves a gap, which the line stops short of.
+        let mut term = Terminal::new(10, 4, 100).unwrap();
+        term.write("abcdefghi\u{4e16}".as_bytes());
+        assert_eq!(term.screen().unwrap().wraps, [(0, 9)]);
+    }
+
+    #[test]
+    fn a_delta_lists_every_wrapping_row_not_only_the_rows_it_carries() {
+        let mut term = one_wrapped_line();
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+        term.write(b"!");
+        let ScreenUpdate::Delta { rows, wraps, .. } = term.changes_since(Some(seq)).unwrap() else {
+            panic!("a delta");
+        };
+        assert!(rows.iter().all(|(row, _)| *row != 0), "{rows:?}");
+        assert_eq!(wraps, [(0, 10)]);
+    }
+
+    #[test]
+    fn a_change_to_the_list_alone_is_a_delta() {
+        let mut term = one_wrapped_line();
+        let (_, seq) = expect_full(term.changes_since(None).unwrap());
+        // The engine marks a row dirty with each change to its marks that a program can make,
+        // so what was last told is changed instead.
+        term.last_wraps = vec![(2, 10)];
+        let ScreenUpdate::Delta { rows, wraps, .. } = term.changes_since(Some(seq)).unwrap() else {
+            panic!("a delta");
+        };
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(wraps, [(0, 10)]);
+    }
+
+    #[test]
+    fn a_page_lists_its_rows_that_wrap_by_their_ids() {
+        let mut term = Terminal::new(10, 2, 100).unwrap();
+        term.write(b"abcdefghijklm\r\n1\r\n2\r\n3");
+        let oldest = term.oldest_row();
+        let page = term.page(oldest, 5).unwrap();
+        assert_eq!(page.wraps, [(oldest, 10)]);
+        // The row it runs on into need not be in the page.
+        assert_eq!(term.page(oldest, 1).unwrap().wraps, [(oldest, 10)]);
+    }
+
+    #[test]
+    fn a_held_frame_lists_the_rows_that_wrapped_in_it() {
+        let mut term = one_wrapped_line();
+        term.write(b"\x1b[?2026h\x1b[2J\x1b[Hgone");
+        assert_eq!(term.screen().unwrap().wraps, [(0, 10)]);
+        let (screen, _) = expect_full(term.changes_since(None).unwrap());
+        assert_eq!(screen.wraps, [(0, 10)]);
+        term.write(b"\x1b[?2026l");
+        assert_eq!(term.screen().unwrap().wraps, []);
     }
 
     // --- AC #4: the rows changed since a given point ---

@@ -489,7 +489,13 @@ mod tests {
                 .map(id)
                 .zip(lines.iter().map(|line| row(line)))
                 .collect();
-            self.held.apply_page(Page { rows }, 24);
+            self.held.apply_page(
+                Page {
+                    wraps: Vec::new(),
+                    rows,
+                },
+                24,
+            );
         }
 
         fn press(&self, at: CellPoint, clicks: usize) -> Selection {

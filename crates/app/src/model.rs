@@ -214,6 +214,8 @@ impl Model {
                 top_row,
                 oldest_row,
                 seq,
+                // Read once the window copies across wraps.
+                wraps: _,
             } => {
                 for (index, row) in rows {
                     if let Some(slot) = self.grid.get_mut(usize::from(index)) {
@@ -368,6 +370,7 @@ mod tests {
     /// regardless of what a row happens to hold (module doc).
     fn snapshot_with_size(rows: Vec<Row>, size: Size) -> Screen {
         Screen {
+            wraps: Vec::new(),
             rows,
             cursor: cursor(),
             size,
@@ -487,6 +490,7 @@ mod tests {
         let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
         let (top_row, oldest_row) = top_and_oldest_row();
         model.apply(ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: cursor(),
             mouse: Some(mouse_mode()),
@@ -517,6 +521,7 @@ mod tests {
         ));
         let (top_row, oldest_row) = top_and_oldest_row();
         model.apply(ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: cursor(),
             mouse: Some(mouse_mode()),
@@ -616,6 +621,7 @@ mod tests {
             row(vec![narrow_run("ccccc")]),
         ]));
         model.apply(ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: vec![(1, row(vec![narrow_run("BBBBB")]))],
             cursor: cursor(),
             mouse: None,
@@ -656,6 +662,7 @@ mod tests {
             ..cursor()
         };
         model.apply(ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: moved,
             mouse: None,
@@ -724,6 +731,7 @@ mod tests {
     fn a_delta_updates_last_seq_to_its_own() {
         let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
         model.apply(ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: cursor(),
             mouse: None,
@@ -758,6 +766,7 @@ mod tests {
     fn unchanged_never_touches_last_seq() {
         let mut model = Model::from_snapshot(snapshot(vec![row(vec![narrow_run("aaaaa")])]));
         model.apply(ScreenUpdate::Delta {
+            wraps: Vec::new(),
             rows: Vec::new(),
             cursor: cursor(),
             mouse: None,

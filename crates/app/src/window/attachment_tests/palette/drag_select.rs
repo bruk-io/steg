@@ -133,6 +133,7 @@ impl<'a> Drag<'a> {
                             let id = |offset| RowId { epoch: 0, offset };
                             let rows = (first..first + count).map(|row| (id(row), line(row)));
                             let page = Page {
+                                wraps: Vec::new(),
                                 rows: rows.collect(),
                             };
                             let page = serde_json::to_value(page).expect("a page serialises");

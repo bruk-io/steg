@@ -51,6 +51,26 @@ pub(crate) fn line_columns(engine: &Engine, at: Point) -> Result<Option<u16>, Er
     }))
 }
 
+/// The wrapping rows of the active screen, each by its position from the top with the columns
+/// its line runs to: the `wraps` of a screen or an update (R9).
+///
+/// # Errors
+///
+/// As [`line_columns`].
+pub(crate) fn screen_wraps(engine: &Engine) -> Result<Vec<(u16, u16)>, Error> {
+    let mut wraps = Vec::new();
+    for y in 0..engine.rows().map_err(Error::Engine)? {
+        let at = Point::Active(PointCoordinate {
+            x: 0,
+            y: u32::from(y),
+        });
+        if let Some(columns) = line_columns(engine, at)? {
+            wraps.push((y, columns));
+        }
+    }
+    Ok(wraps)
+}
+
 /// The first cell of the row under the one `at` is on.
 fn under(at: Point) -> Point {
     let next = |at: PointCoordinate| PointCoordinate {

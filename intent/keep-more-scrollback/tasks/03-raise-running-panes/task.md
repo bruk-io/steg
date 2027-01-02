@@ -20,9 +20,11 @@ exists keeps the limit it had, including when run again, and only new panes foll
 
 - `crates/kernel/src/tree.rs`: `apply_scrollback_limit(lines)` sets the value for new panes, raises
   every pane whose limit is lower, and returns the panes raised. No pane's limit is ever lowered.
-- `crates/kernel/src/terminal.rs`: `raise_scrollback_limit(lines)` calls the engine's
-  `set_scrollback_max_lines` (`third_party/ghostty-vt-patched/src/terminal.rs`), and does nothing
-  when `lines` is not above what it has.
+- `crates/kernel/src/terminal.rs`: `raise_scrollback_limit(lines)` gives the engine's
+  `set_scrollback_max_lines` (`third_party/ghostty-vt-patched/src/terminal.rs`) the limit plus a
+  page of rows, as `Terminal::new` does (`engine_line_limit`, `page_rows`), and again after a
+  later resize; a raise from 0 also lifts the byte limit (`set_scrollback_max_bytes(None)`). It
+  does nothing when `lines` is not above what it has.
 - `crates/server/src/pane.rs`: `PaneHandle::raise_scrollback_limit` sends a new `PaneCommand` on
   the worker's queue, so it applies to output queued after it.
 - `crates/server/src/runtime/mod.rs`: `apply_scrollback_limit_locked` calls the tree's function and

@@ -104,6 +104,28 @@ pub const SIDE_NEW_SESSION: Pixels = px(22.0);
 /// the space below them (24px and 10px), and the header with its own (22px and 6px).
 pub const SIDE_ABOVE_ROWS: Pixels = px(102.0);
 
+/// [`SIDE_ABOVE_ROWS`] as it is `is_full_screen` or not ([`side_top`]).
+pub fn side_above_rows(is_full_screen: bool) -> Pixels {
+    SIDE_ABOVE_ROWS - foundations::NAV_TOP.height + side_top(is_full_screen)
+}
+
+/// How far down the side bar its buttons start: below the room for the traffic lights, as high as
+/// the top bar (`project/App.dc.html`, `nav`: `height: 40px`). In full screen there are no lights,
+/// and the buttons start as far in as the panes do (`put-the-bar-on-the-side` R16; the design
+/// says nothing of full screen).
+pub fn side_top(is_full_screen: bool) -> Pixels {
+    if is_full_screen {
+        foundations::PANE_GAP.resting
+    } else {
+        foundations::NAV_TOP.height
+    }
+}
+
+/// The height that holds all of the side bar with the open session's row and one tab under it:
+/// [`SIDE_ABOVE_ROWS`], two rows of 30px with 2px between them, and [`SIDE_BELOW_ROWS`]
+/// (`put-the-bar-on-the-side` R17).
+pub const SIDE_SMALLEST_HEIGHT: Pixels = px(174.0);
+
 /// The side bar's padding below its rows (`project/App.dc.html`, `nav`:
 /// `padding: 0 10px 10px 10px`).
 pub const SIDE_BELOW_ROWS: Pixels = foundations::SPACE[4];
@@ -120,13 +142,14 @@ pub fn side_rows(rows: Vec<AnyElement>) -> gpui::Div {
 
 /// Lays out the bar down the side (`project/App.dc.html`, `nav`, "Sessions and tabs", and the
 /// buttons as `project/Organisms.dc.html`, "Bar, on the side", draws them), from the top: the
-/// room for the traffic lights; `buttons` at the right; the word "Sessions" with `new_session`;
+/// room for the traffic lights, unless `is_full_screen` ([`side_top`]); `buttons` at the right; the word "Sessions" with `new_session`;
 /// and `list`, the rows, which has what height is left. It is `nav.side` wide, as high as it is
 /// given, and has no fill of its own.
 pub fn side(
     buttons: Vec<AnyElement>,
     new_session: AnyElement,
     list: impl IntoElement,
+    is_full_screen: bool,
     theme: &Theme,
 ) -> impl IntoElement {
     let label = foundations::UI_LABEL;
@@ -139,8 +162,7 @@ pub fn side(
         // `padding: 0 10px 10px 10px`.
         .px(foundations::SPACE[4])
         .pb(foundations::SPACE[4])
-        // The lights' strip, as high as the top bar: `height: 40px`.
-        .child(div().flex_none().h(foundations::NAV_TOP.height))
+        .child(div().flex_none().h(side_top(is_full_screen)))
         .child(
             // The card: `justify-content: flex-end; gap: 4px; padding: 0 0 10px 8px`.
             div()

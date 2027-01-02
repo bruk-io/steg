@@ -89,9 +89,9 @@ fn row_width() -> Pixels {
     foundations::NAV_SIDE.width - foundations::SPACE[4] * 2.0
 }
 
-/// The part of a window of size `viewport` that the rows are seen in.
-fn rows_place(viewport: Size<Pixels>) -> Bounds<Pixels> {
-    let start = point(foundations::SPACE[4], bar::SIDE_ABOVE_ROWS);
+/// The part of a window of size `viewport`, in full screen or not, that the rows are seen in.
+fn rows_place(viewport: Size<Pixels>, is_full_screen: bool) -> Bounds<Pixels> {
+    let start = point(foundations::SPACE[4], bar::side_above_rows(is_full_screen));
     let width = row_width();
     let height = viewport.height - start.y - bar::SIDE_BELOW_ROWS;
     Bounds::new(start, size(width, height.max(px(0.0))))
@@ -166,8 +166,8 @@ impl Column {
         }
     }
 
-    /// Takes in what is about to be drawn in a window of size `viewport`, with the session `open`
-    /// and the name field on the row `named`.
+    /// Takes in what is about to be drawn in a window of size `viewport`, in full screen or not,
+    /// with the session `open` and the name field on the row `named`.
     /// Once the rows have moved, the pointer at `pointer_at`, which is over the bar with nothing
     /// covering it, is on the row that came under it.
     #[expect(
@@ -179,12 +179,13 @@ impl Column {
         rows: &[Row],
         open: SessionId,
         viewport: Size<Pixels>,
+        is_full_screen: bool,
         is_over: bool,
         pointer: &mut Pointer<tabs::Spot>,
         pointer_at: Option<Point<Pixels>>,
         named: Option<&Thing>,
     ) {
-        self.seen = rows_place(viewport);
+        self.seen = rows_place(viewport, is_full_screen);
         self.laid = rows
             .iter()
             .map(|row| match row {
@@ -286,6 +287,7 @@ pub(crate) fn render<C, N, S, P>(
     mut renaming: Option<NameEdit<'_>>,
     is_connected: bool,
     is_movable: bool,
+    is_full_screen: bool,
     places: &Places,
     pointer: &Pointer<tabs::Spot>,
     focus_handle: &FocusHandle,
@@ -400,6 +402,7 @@ where
             to_the_top.into_iter().chain([palette]).collect(),
             new_session,
             list,
+            is_full_screen,
             theme,
         ));
     strip

@@ -149,7 +149,7 @@ fn it_comes_after_half_a_second_beside_its_button(cx: &mut TestAppContext) {
 #[gpui::test]
 fn every_button_has_one_that_covers_no_edge_and_not_itself(cx: &mut TestAppContext) {
     let mut shown = open(cx);
-    let smallest = smallest_window::with_one_pane();
+    let smallest = smallest_window::with_one_pane(crate::bar_setting::BarPosition::Top);
     let sizes = [smallest, gpui::size(px(1000.0), px(600.0))];
     let pane = pane(1);
     let buttons = [

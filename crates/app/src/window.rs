@@ -3869,7 +3869,8 @@ impl AppWindow {
 
     /// Lays the panes out again if the bar has moved, as a change of the window's size does:
     /// macOS sends none. An open name field goes with its name to the other bar: an input method's
-    /// composition in it ends, and its text stays.
+    /// composition in it ends, and its text stays. A window too
+    /// small for the panes beside the bar's new place grows (`put-the-bar-on-the-side` R18).
     fn follow_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bar = self.bar();
         if std::mem::replace(&mut self.laid_bar, bar) == bar {
@@ -3886,7 +3887,18 @@ impl AppWindow {
             self.drop_composition();
             cx.notify();
         }
-        self.on_resize(window);
+        let now = window.viewport_size();
+        let grown = (!window.is_fullscreen())
+            .then(|| self.smallest.grown(self.needed_size(), now))
+            .flatten();
+        if let Some(grown) = grown {
+            window.resize(grown);
+        }
+        // macOS restores the size from before full screen, and then holds it to the smallest it
+        // was last told, so a bar moved in full screen needs nothing more on leaving.
+        // For the size asked for: the window has it only after this frame, and panes laid out for
+        // the one it has now could be smaller than the smallest.
+        self.lay_out_panes(grown.unwrap_or(now));
     }
 
     /// Measures the font again if the settings have changed since it was measured. Here because
@@ -3904,18 +3916,26 @@ impl AppWindow {
         take_metrics(attachment, metrics);
     }
 
+    /// The smallest the window can be and hold what it draws.
+    fn needed_size(&self) -> gpui::Size<Pixels> {
+        match &self.phase {
+            Phase::Attached(attachment) if attachment.ended_name.is_none() => {
+                smallest_window::with_panes(
+                    &attachment.layout,
+                    smallest_pane(attachment),
+                    self.bar(),
+                )
+            }
+            Phase::Attached(_) | Phase::Connecting | Phase::Disconnected(_) => {
+                smallest_window::with_one_pane(self.bar())
+            }
+        }
+    }
+
     /// Has the window stop where the panes it draws are at their smallest, whoever last changed
     /// how they are laid out.
     fn keep_room_for_the_panes(&mut self, cx: &Context<Self>) {
-        let needed = match &self.phase {
-            Phase::Attached(attachment) if attachment.ended_name.is_none() => {
-                smallest_window::with_panes(&attachment.layout, smallest_pane(attachment))
-            }
-            Phase::Attached(_) | Phase::Connecting | Phase::Disconnected(_) => {
-                smallest_window::with_one_pane()
-            }
-        };
-        if let Some(smallest) = self.smallest.follow(needed) {
+        if let Some(smallest) = self.smallest.follow(self.needed_size()) {
             // Not here: macOS may call back into this window as it is told.
             cx.spawn(async move |_, _| smallest_window::tell_macos(smallest))
                 .detach();
@@ -6018,6 +6038,11 @@ impl AppWindow {
     /// so this is reachable only while `Phase::Attached` anyway; the `let else` is
     /// defensive, not expected.
     fn on_resize(&mut self, window: &mut Window) {
+        self.lay_out_panes(window.viewport_size());
+    }
+
+    /// [`Self::on_resize`] for a window of size `viewport`.
+    fn lay_out_panes(&mut self, viewport: gpui::Size<Pixels>) {
         let bar = self.bar();
         let Phase::Attached(attachment) = &mut self.phase else {
             return;
@@ -6026,7 +6051,7 @@ impl AppWindow {
         // consumed entirely by `pane_rectangles`, both at the window's own edge and at
         // every split boundary - each pane's own `padded_bounds` call below composes the
         // content padding alone.
-        let content = tabs::pane_area(window.viewport_size(), bar);
+        let content = tabs::pane_area(viewport, bar);
         // `a-window-to-work-in` task 11: cached here for reconciliation's own completion
         // step, which has no `&mut Window` of its own to read this from directly
         // (`Attachment::content`'s own doc).
@@ -7473,6 +7498,7 @@ impl Render for AppWindow {
         }));
         let bar_position = self.bar();
         let is_movable = self.phase.can_move_bar();
+        let is_full_screen = self.drawn_full_screen;
         let hearing = Self::hear_first(cx);
         self.tooltip_places.clear();
         let tooltips = Self::draw_tooltips(Rc::clone(&theme), cx);
@@ -7486,6 +7512,7 @@ impl Render for AppWindow {
                 None,
                 false,
                 false,
+                is_full_screen,
                 &self.tooltip_places,
                 &Pointer::default(),
                 &self.tab_focus,
@@ -7838,6 +7865,7 @@ impl Render for AppWindow {
                         &rows,
                         attachment.session_id,
                         window.viewport_size(),
+                        is_full_screen,
                         self.held_tabs.is_over(),
                         &mut self.tab_pointer,
                         is_over_tabs.then(|| window.mouse_position()),
@@ -7850,6 +7878,7 @@ impl Render for AppWindow {
                         name_edit(&self.renaming, &self.rename_drawn, cx),
                         true,
                         is_movable,
+                        is_full_screen,
                         &self.tooltip_places,
                         &self.tab_pointer,
                         &self.tab_focus,
@@ -8068,7 +8097,7 @@ pub(crate) fn open(cx: &mut App) -> gpui::Result<()> {
     let window = cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
-            window_min_size: Some(smallest_window::with_one_pane()),
+            window_min_size: Some(smallest_window::with_one_pane(BarPosition::Top)),
             titlebar: Some(TitlebarOptions {
                 title: Some("steg".into()),
                 appears_transparent: true,

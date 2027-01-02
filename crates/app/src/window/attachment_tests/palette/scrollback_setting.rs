@@ -48,6 +48,11 @@ impl Shown<'_> {
         self.with(|window, _, _| window.phase.palette()?.shown())
     }
 
+    /// The first of what is said along the palette's foot.
+    fn footer_says(&mut self) -> Option<String> {
+        self.with(|window, _, _| window.phase.palette()?.footer_words().into_iter().next())
+    }
+
     fn scrollback_is_closed(&mut self) -> bool {
         self.with(|window, _, _| !is_open(&window.phase))
     }
@@ -159,6 +164,7 @@ fn a_refused_length_stays_and_says_so_and_sends_nothing_to_a_pane(cx: &mut TestA
         assert_eq!(shown.lines_sent(), [set_to("1000")]);
         shown.answer_lines(refusal());
         assert_eq!(shown.scrollback_step(), step(4));
+        assert_eq!(shown.footer_says().as_deref(), Some("needs a newer server"));
         shown.press("x", false);
         shown.assert_nothing_reached_a_pane();
         shown.press("escape", false);

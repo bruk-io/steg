@@ -1012,6 +1012,12 @@ impl Palette {
         &self.typed
     }
 
+    /// What is said along its foot.
+    #[cfg(test)]
+    pub(crate) fn footer_words(&self) -> Vec<String> {
+        self.footer(&self.listed())
+    }
+
     /// What is asked, if anything is.
     pub(crate) fn asks(&self) -> Option<String> {
         self.asking().map(|asking| asking.closing.title())

@@ -98,6 +98,7 @@ One step, because a unit that stopped at the held rows would copy part of a line
 - While it is pending there is no highlight and Cmd-C leaves the clipboard alone. When the rows are there, build the `Selection` and extend it to the latest pointer cell. Drop the pending gesture on a refused or failed request, on a new left press, on a change of epoch or of the alternate screen, on the pane going, and when the pressed row's text changes. An empty page for rows below the newest `oldest_row` means those rows are gone: resolve again from the new floor and keep the break (R6).
 - A drag by word or line whose target needs rows not held leaves the range where it was until they arrive, by the same mechanism.
 - `crates/app/src/selection.rs`: `Selection::begin` and `extend` take their spans from `reach.rs`; `unit_at` stays as the reading within one row.
+- As built: the pending gesture does not record whether the button is up, which the pointer capture already says. A press starts through `Selection::start`, which may answer with a pending gesture; `Selection::begin` remains for tests. The `window.rs` tests are in `crates/app/src/window/attachment_tests/reach.rs`, beside the server they drive.
 - Attach one to five stills of the highlight over a wrapped line to the pull request.
 
 To try: triple-click and double-click a wrapped address, also one that starts above the top of the window.

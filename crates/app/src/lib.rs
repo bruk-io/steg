@@ -18,6 +18,7 @@ mod application;
 mod bar_setting;
 mod caption;
 mod client;
+mod clipboard_setting;
 pub mod clock;
 mod closing;
 mod divider;

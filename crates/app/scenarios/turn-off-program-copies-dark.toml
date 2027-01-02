@@ -1,0 +1,70 @@
+# The row and the step of "Settings: Copy from programs…" in a dark window
+# (`turn-off-programs-copying-to-the-clipboard` R6), as `turn-off-program-copies.toml` has them.
+appearance = "dark"
+program = ["sh", "-c", "stty -icanon -echo -icrnl; printf '\\033[2 q'; cd /tmp; echo 'press return to copy'; dd bs=1 count=1 >/dev/null 2>&1; printf '\\033]52;c;Zmlyc3Q=\\007'; echo 'copied first'; dd bs=1 count=1 >/dev/null 2>&1; printf '\\033]52;c;c2Vjb25k\\007'; echo 'printed a copy of second'; exec perl -e 'while (sysread(STDIN, my $in, 4096)) { $in =~ s/\\r/|\\n/g; syswrite(STDOUT, $in); }'"]
+
+[[step]]
+expect_shown_session = { sessions = 1, shown = 1 }
+
+[[step]]
+wait_ms = 500
+
+[[step]]
+key = "enter"
+
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "cmd-,"
+expect_palette = { typed = ">settings", rows = 7 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 7 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 7 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 7 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 7 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 7 }
+
+[[step]]
+key = "down"
+expect_palette = { typed = ">settings", rows = 7 }
+
+# The still of the row.
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "enter"
+expect_palette = { typed = "Settings: Copy from programs", rows = 2 }
+
+# The still of the step.
+[[step]]
+wait_ms = 300
+
+[[step]]
+key = "down"
+expect_palette = { typed = "Settings: Copy from programs", rows = 2 }
+
+[[step]]
+key = "enter"
+expect_palette = false
+
+# The run's log has the reply: the setting is "off".
+[[step]]
+call = "setting.show"
+[step.params]
+target = "program-clipboard"

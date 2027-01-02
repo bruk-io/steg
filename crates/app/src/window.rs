@@ -2690,6 +2690,7 @@ fn note_rerun(attachment: &mut Attachment, event: &steg_sdk::TreeEvent) {
         | steg_sdk::TreeEvent::PaneCwdChanged { .. }
         | steg_sdk::TreeEvent::PaneTitleChanged { .. }
         | steg_sdk::TreeEvent::PaneBell { .. }
+        | steg_sdk::TreeEvent::PaneCopied { .. }
         | steg_sdk::TreeEvent::PaneExited { .. }
         | steg_sdk::TreeEvent::PaneStatusChanged { .. }
         | steg_sdk::TreeEvent::SettingChanged { .. } => {}
@@ -3134,6 +3135,7 @@ fn qualifies_for_reconciliation(attachment: &Attachment, event: &steg_sdk::TreeE
         | steg_sdk::TreeEvent::PaneCwdChanged { .. }
         | steg_sdk::TreeEvent::PaneTitleChanged { .. }
         | steg_sdk::TreeEvent::PaneBell { .. }
+        | steg_sdk::TreeEvent::PaneCopied { .. }
         | steg_sdk::TreeEvent::SettingChanged { .. } => false,
     }
 }

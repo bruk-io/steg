@@ -287,6 +287,7 @@ pub(crate) fn apply(
         | TreeEvent::PaneClosed { .. }
         | TreeEvent::PaneFocused { .. }
         | TreeEvent::PaneBell { .. }
+        | TreeEvent::PaneCopied { .. }
         | TreeEvent::SettingChanged { .. } => None,
     }
 }

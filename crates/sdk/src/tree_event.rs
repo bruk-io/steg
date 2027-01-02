@@ -168,6 +168,15 @@ pub enum TreeEvent {
         /// The new status, or none.
         status: Option<Status>,
     },
+    /// `pane.copied`: sent only to a client viewing the pane's session. `text` is what a
+    /// program copied, so never log this variant.
+    #[serde(rename = "pane.copied")]
+    PaneCopied {
+        /// The pane.
+        pane: PaneId,
+        /// The copied text.
+        text: String,
+    },
     /// `setting.changed`.
     #[serde(rename = "setting.changed")]
     SettingChanged {
@@ -461,6 +470,13 @@ mod tests {
                 },
             ),
             (
+                "pane.copied",
+                TreeEvent::PaneCopied {
+                    pane: PaneId::from_raw(1),
+                    text: "x".to_string(),
+                },
+            ),
+            (
                 "setting.changed",
                 TreeEvent::SettingChanged {
                     name: "appearance".to_string(),
@@ -470,7 +486,7 @@ mod tests {
         ];
         assert_eq!(
             examples.len(),
-            18,
+            19,
             "every one of the description's own events"
         );
 

@@ -91,10 +91,7 @@ fn row_width() -> Pixels {
 
 /// The part of a window of size `viewport`, in full screen or not, that the rows are seen in.
 fn rows_place(viewport: Size<Pixels>, is_full_screen: bool) -> Bounds<Pixels> {
-    let start = point(
-        foundations::SPACE[4],
-        bar::side_above_rows(is_full_screen),
-    );
+    let start = point(foundations::SPACE[4], bar::side_above_rows(is_full_screen));
     let width = row_width();
     let height = viewport.height - start.y - bar::SIDE_BELOW_ROWS;
     Bounds::new(start, size(width, height.max(px(0.0))))

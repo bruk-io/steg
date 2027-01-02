@@ -189,8 +189,7 @@ fn in_full_screen_the_side_bar_starts_at_the_top(cx: &mut TestAppContext) {
     let mut shown = Shown::new(cx);
     shown.move_the_bar("side");
     let tops = |shown: &mut Shown<'_>| {
-        ["side-palette", "side-rows"]
-            .map(|name| shown.cx.debug_bounds(name).expect(name).top())
+        ["side-palette", "side-rows"].map(|name| shown.cx.debug_bounds(name).expect(name).top())
     };
     assert_eq!(tops(&mut shown), [px(40.0), px(102.0)]);
     shown.full_screen();
@@ -214,7 +213,12 @@ fn nothing_in_either_bar_passes_the_edge_of_the_smallest_window(cx: &mut TestApp
     ];
     let long = "a name far too long for its row".repeat(4);
     for (position, drawn) in [(BarPosition::Top, TOP), (BarPosition::Side, SIDE)] {
-        for (name, tabs) in [("web", 1), ("web", 20), (long.as_str(), 1), (long.as_str(), 20)] {
+        for (name, tabs) in [
+            ("web", 1),
+            ("web", 20),
+            (long.as_str(), 1),
+            (long.as_str(), 20),
+        ] {
             let (mut phase, server) = attached(Layout::Pane(pane(1)), 1);
             let attachment = attachment_of(&mut phase);
             attachment.sessions = (1..=3).map(|id| session_record(id, id)).collect();

@@ -3333,6 +3333,7 @@ mod tests {
             oldest_row: row(0),
             alternate_screen: false,
             live: &live,
+            live_wraps: &[],
             held: &held,
         };
         let at = |offset, column| CellPoint {

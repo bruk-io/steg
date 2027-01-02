@@ -988,6 +988,7 @@ fn session_row_gallery(
             |_, _, _| {},
             |_, _, _| {},
             Some(|_: &gpui::ClickEvent, _: &mut gpui::Window, _: &mut gpui::App| {}),
+            [None, None],
         );
         labeled(label, div().w(SIDE_ROW).child(row), muted)
     });
@@ -1082,6 +1083,7 @@ fn side_bar_gallery(theme: &Theme, cx: &mut Context<Gallery>) -> impl IntoElemen
             |_, _, _| {},
             |_, _, _| {},
             Some(|_: &gpui::ClickEvent, _: &mut gpui::Window, _: &mut gpui::App| {}),
+            [None, None],
         )
         .into_any_element()
     };

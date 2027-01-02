@@ -529,3 +529,34 @@ fn a_window_at_rest_asks_for_no_frame_with_one_shown(cx: &mut TestAppContext) {
     shown.pass(FADE);
     assert_eq!(shown.pass(1000), 0);
 }
+
+/// `put-the-bar-on-the-side` R13: every button of the side bar has its place, and one says its
+/// name.
+#[gpui::test]
+fn a_button_of_the_side_bar_says_its_name(cx: &mut TestAppContext) {
+    let mut shown = open(cx);
+    shown.event(TreeEvent::SettingChanged {
+        name: crate::bar_setting::NAME.to_owned(),
+        value: "side".to_owned(),
+    });
+    let to_the_top = Button::MoveBar(crate::bar_setting::BarPosition::Top);
+    let session = attachment_session(&mut shown);
+    for button in [
+        to_the_top,
+        Button::Palette,
+        Button::NewSession,
+        Button::NewTab,
+        Button::CloseTab(TabId::from_raw(1)),
+        Button::EndSession(session),
+    ] {
+        shown.place(button);
+    }
+    shown.rest_on(to_the_top);
+    shown.pass(HALF_SECOND + FADE);
+    assert_eq!(shown.tooltips(), ["Move the bar to the top"]);
+    assert!(shown.painted().is_some());
+}
+
+fn attachment_session(shown: &mut Shown) -> steg_sdk::SessionId {
+    shown.with(|window, _, _| attachment_of(&mut window.phase).session_id)
+}

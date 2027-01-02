@@ -99,39 +99,51 @@ pub(crate) fn left_edge(is_full_screen: bool) -> Pixels {
 }
 
 /// The narrowest window whose bar holds the lights, a name and one tab at a tab's least width,
-/// and the three buttons.
+/// and the four buttons (`put-the-bar-on-the-side` R17). The one that moves the bar is counted
+/// whether or not the server offers it: the window is made before that is known.
 pub(crate) fn smallest_width() -> Pixels {
     let least = foundations::TAB_WIDTH.min;
-    beside_the_tabs(AFTER_THE_LIGHTS, least) + least
+    beside_the_tabs(AFTER_THE_LIGHTS, least, true) + least
 }
 
 /// What the bar holds beside the tabs and the session chips: what is left of `left`, the track's
 /// insets, the open session's `name` at its start, the new tab button at its end, the new
-/// session button after the chips, the palette's after that, and the margin at the right.
-fn beside_the_tabs(left: Pixels, name: Pixels) -> Pixels {
+/// session button after the chips, the one that moves the bar if `is_movable`, the palette's
+/// after that, and the margin at the right.
+fn beside_the_tabs(left: Pixels, name: Pixels, is_movable: bool) -> Pixels {
     let track = foundations::TRACK_LAYOUT;
     let button = foundations::ICON_BUTTON.top_bar + track.gap;
     let around = left + track.inset * 2.0 + bar::END_PADDING;
     let after_the_chips = (bar::CHIP_GAP + foundations::ICON_BUTTON.top_bar) * 2.0;
-    around + (name + track.gap) + button + after_the_chips
+    around + (name + track.gap) + button + after_the_chips + move_button(is_movable)
+}
+
+/// What the button that moves the bar takes, with its space.
+fn move_button(is_movable: bool) -> Pixels {
+    if is_movable {
+        bar::CHIP_GAP + foundations::ICON_BUTTON.top_bar
+    } else {
+        px(0.0)
+    }
 }
 
 /// The width the tabs and the session chips share.
-fn bar_room(viewport: Pixels, left: Pixels, name: Pixels) -> Pixels {
-    viewport - beside_the_tabs(left, name)
+fn bar_room(viewport: Pixels, left: Pixels, name: Pixels, is_movable: bool) -> Pixels {
+    viewport - beside_the_tabs(left, name, is_movable)
 }
 
 /// How wide the open session's name is drawn: `whole`, or what leaves room for one tab, but no
 /// less than a tab's least width.
-fn name_width(viewport: Pixels, left: Pixels, whole: Pixels) -> Pixels {
+fn name_width(viewport: Pixels, left: Pixels, whole: Pixels, is_movable: bool) -> Pixels {
     let least = foundations::TAB_WIDTH.min;
-    whole.min((bar_room(viewport, left, px(0.0)) - least).max(least))
+    let room = bar_room(viewport, left, px(0.0), is_movable);
+    whole.min((room - least).max(least))
 }
 
 /// The width the session chips have when no session is open, and so no track is drawn.
-fn chips_room(viewport: Pixels, left: Pixels) -> Pixels {
+fn chips_room(viewport: Pixels, left: Pixels, is_movable: bool) -> Pixels {
     let buttons = foundations::ICON_BUTTON.top_bar * 2.0 + bar::CHIP_GAP;
-    viewport - left - bar::END_PADDING - buttons
+    viewport - left - bar::END_PADDING - buttons - move_button(is_movable)
 }
 
 /// The width of `count` tabs of width `each`, with the gaps between them.
@@ -159,6 +171,7 @@ pub(crate) enum Spot {
     NewTab,
     Session(SessionId),
     NewSession,
+    MoveBar,
     Palette,
 }
 
@@ -170,6 +183,8 @@ pub(crate) enum Click {
     New,
     Session(SessionId),
     NewSession,
+    /// The button that moves the bar, to this position.
+    MoveBar(BarPosition),
     Palette,
     /// The x on a session's row in the side bar.
     EndSession(SessionId),
@@ -484,7 +499,7 @@ impl NameEdit<'_> {
 /// none shown no session is open, and there is no track, only the chips and the buttons after
 /// them. `pointer_at` is where the pointer is, if it is over the bar and nothing covers that: once
 /// `row` has moved, it is on the tab that came under it. `measure` is the width of a tab's title
-/// when shown. `motion` is asked how each ring drawn moves. `on_session_name_press` hears of the
+/// when shown. With `is_movable` there is a button that moves the bar to the side. `motion` is asked how each ring drawn moves. `on_session_name_press` hears of the
 /// left button going down on the open session's name.
 #[expect(
     clippy::too_many_arguments,
@@ -504,6 +519,7 @@ pub(crate) fn render<C, N, P>(
     places: &Places,
     viewport: Pixels,
     left: Pixels,
+    is_movable: bool,
     focus_handle: &FocusHandle,
     theme: &Theme,
     measure: impl Fn(&str) -> Pixels,
@@ -523,13 +539,13 @@ where
         .iter()
         .map(|tab| title(tab, records.get(&tab.current_pane)))
         .collect();
-    let name_width = name_width(viewport, left, sessions.open_width);
+    let name_width = name_width(viewport, left, sessions.open_width, is_movable);
     let (arranged, width) = if shown.is_some() {
-        let room = bar_room(viewport, left, name_width);
+        let room = bar_room(viewport, left, name_width, is_movable);
         held.share(room, &titles, sessions, measure)
     } else {
         let none = px(0.0);
-        let room = chips_room(viewport, left);
+        let room = chips_room(viewport, left, is_movable);
         (sessions.arrange(room, none, none, none), none)
     };
     if let Some(shown) = shown {
@@ -676,6 +692,30 @@ where
             ),
         ),
     );
+    let to_the_side = is_movable.then(|| {
+        let move_to = tooltip::Button::MoveBar(BarPosition::Side);
+        let button = watched(
+            "move-bar-pointer",
+            on_pointer(Spot::MoveBar),
+            places.marked(
+                move_to,
+                icon_button::render(
+                    "move-bar",
+                    IconKind::BarOnSide,
+                    foundations::ICON_BUTTON.top_bar,
+                    pointer.state(Spot::MoveBar),
+                    theme,
+                    on_click(Click::MoveBar(BarPosition::Side)),
+                ),
+            ),
+        );
+        // It and the palette's are at the right end together.
+        div()
+            .flex_none()
+            .ml_auto()
+            .debug_selector(|| "move-bar-button".into())
+            .child(button)
+    });
     let palette = watched(
         "palette-pointer",
         on_pointer(Spot::Palette),
@@ -701,10 +741,11 @@ where
         .children(track)
         .children(chips)
         .child(new_session)
+        .children(to_the_side)
         .child(
             div()
                 .flex_none()
-                .ml_auto()
+                .when(!is_movable, |place| place.ml_auto())
                 .debug_selector(|| "palette-button".into())
                 .child(palette),
         )
@@ -785,13 +826,13 @@ mod tests {
     fn the_track_starts_after_the_lights_and_at_the_gap_when_there_are_none() {
         assert_eq!(left_edge(false), px(86.0));
         assert_eq!(left_edge(true), px(6.0));
-        assert_eq!(smallest_width(), px(350.0));
+        assert_eq!(smallest_width(), px(386.0));
     }
 
     /// Added up from the left edge as the bar is drawn, so not by `bar_room`'s own sum.
     #[test]
     fn nothing_in_the_bar_passes_the_windows_right_edge() {
-        let widths = (350..=450).chain([900]);
+        let widths = (386..=450).chain([900]);
         for (width, full_screen, others, tabs, name) in widths.flat_map(|width| {
             [false, true].into_iter().flat_map(move |full_screen| {
                 [0, 1, 5].into_iter().flat_map(move |others| {
@@ -810,9 +851,10 @@ mod tests {
                 .map(|id| session(id, Some(if id == 1 { &name } else { "homelab" })))
                 .collect();
             let sessions = measured(&sessions, 1);
-            let name = name_width(viewport, left, sessions.open_width);
+            let name = name_width(viewport, left, sessions.open_width, true);
             assert!(name >= sessions.open_width.min(px(72.0)), "{case}");
-            let arranged = arrange(bar_room(viewport, left, name), tabs, px(120.0), &sessions);
+            let room = bar_room(viewport, left, name, true);
+            let arranged = arrange(room, tabs, px(120.0), &sessions);
             let room = arranged.left_for_tabs;
             let track = px(2.0)
                 + name
@@ -823,7 +865,7 @@ mod tests {
                 .iter()
                 .map(|chip| px(6.0) + chip.at(arranged.is_short).1)
                 .fold(px(0.0), |sum, chip| sum + chip);
-            let buttons = px((6.0 + 30.0) * 2.0);
+            let buttons = px((6.0 + 30.0) * 3.0);
             let right = left + track + chips + buttons + px(10.0);
             assert!(right <= viewport + px(0.01), "{case}: {right}");
         }
@@ -832,20 +874,23 @@ mod tests {
     #[test]
     fn a_name_is_cut_only_when_it_would_push_a_tab_out() {
         let lights = left_edge(false);
-        assert_eq!(name_width(px(900.0), lights, px(240.0)), px(240.0));
-        assert_eq!(name_width(px(400.0), lights, px(240.0)), px(122.0));
-        assert_eq!(name_width(px(350.0), lights, px(240.0)), px(72.0));
-        assert_eq!(name_width(px(350.0), lights, px(34.0)), px(34.0));
+        assert_eq!(name_width(px(900.0), lights, px(240.0), true), px(240.0));
+        assert_eq!(name_width(px(436.0), lights, px(240.0), true), px(122.0));
+        assert_eq!(name_width(px(386.0), lights, px(240.0), true), px(72.0));
+        assert_eq!(name_width(px(386.0), lights, px(34.0), true), px(34.0));
         // Narrower than the window can be made.
-        assert_eq!(name_width(px(200.0), lights, px(240.0)), px(72.0));
+        assert_eq!(name_width(px(200.0), lights, px(240.0), true), px(72.0));
     }
 
     /// A window 900px wide less the lights' room, the right margin, the two insets, a name 50px wide and its space,
-    /// the new tab button and its space, and the new session and palette buttons and theirs.
+    /// the new tab button and its space, and the new session, move and palette buttons and theirs.
+    /// A server with no bar setting has no move button, and its 36px are the tabs'.
     #[test]
-    fn the_name_and_the_three_buttons_take_their_room_from_the_tabs() {
-        assert_eq!(bar_room(px(900.0), px(86.0), px(50.0)), px(644.0));
-        assert_eq!(chips_room(px(900.0), px(86.0)), px(738.0));
+    fn the_name_and_the_buttons_take_their_room_from_the_tabs() {
+        assert_eq!(bar_room(px(900.0), px(86.0), px(50.0), false), px(644.0));
+        assert_eq!(bar_room(px(900.0), px(86.0), px(50.0), true), px(608.0));
+        assert_eq!(chips_room(px(900.0), px(86.0), false), px(738.0));
+        assert_eq!(chips_room(px(900.0), px(86.0), true), px(702.0));
     }
 
     #[test]

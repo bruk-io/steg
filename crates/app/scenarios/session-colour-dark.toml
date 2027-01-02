@@ -12,19 +12,19 @@ expect_shown_session = { sessions = 2, shown = 1 }
 
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 42 }
+expect_palette = { typed = ">", rows = 44 }
 
 [[step]]
 key = "s"
-expect_palette = { typed = ">s", rows = 25 }
+expect_palette = { typed = ">s", rows = 27 }
 
 [[step]]
 key = "e"
-expect_palette = { typed = ">se", rows = 11 }
+expect_palette = { typed = ">se", rows = 12 }
 
 [[step]]
 key = "t"
-expect_palette = { typed = ">set", rows = 4 }
+expect_palette = { typed = ">set", rows = 5 }
 
 [[step]]
 key = "enter"

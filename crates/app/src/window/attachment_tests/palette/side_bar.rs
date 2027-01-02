@@ -1100,3 +1100,108 @@ fn a_scroll_that_began_over_a_pane_does_not_go_on_in_the_side_bar(cx: &mut TestA
         assert_eq!(shown.side_tab(1).top(), first.top() - px(30.0), "{next:?}");
     }
 }
+
+impl Shown<'_> {
+    /// The value of every `setting.set` of the bar's position sent and not read yet.
+    fn positions_sent(&mut self) -> Vec<Value> {
+        self.with(|window, _, _| mark(&mut window.phase));
+        let mut values = Vec::new();
+        loop {
+            match self.server.next() {
+                Sent::Typed { bytes, .. } if bytes == b"mark" => return values,
+                Sent::Call(method, params) => {
+                    assert_eq!(method, "setting.set");
+                    assert_eq!(params["target"], json!(bar_setting::NAME));
+                    values.push(params["value"].clone());
+                }
+                typed @ Sent::Typed { .. } => panic!("{typed:?} reached a pane"),
+            }
+        }
+    }
+
+    fn type_into_the_palette(&mut self, text: &str) {
+        self.with(|window, _, cx| {
+            window.phase.palette_mut().expect("a palette").insert(text);
+            cx.notify();
+        });
+    }
+}
+
+/// A window whose server has the setting, at `value`, with nothing unread.
+fn with_bar_at<'a>(value: &str, cx: &'a mut TestAppContext) -> Shown<'a> {
+    let mut shown = Shown::new(cx);
+    shown.bar_is(value);
+    shown.methods();
+    shown
+}
+
+const POSITIONS: [(&str, &str, &str); 2] = [
+    ("top", "move-bar-button", "side"),
+    ("side", "side-move-bar", "top"),
+];
+
+/// R4: the button asks for the other position, and the bar waits for the server to say so.
+#[gpui::test]
+fn a_click_on_the_bars_button_asks_to_move_it(cx: &mut TestAppContext) {
+    for (at, button, other) in POSITIONS {
+        let mut shown = with_bar_at(at, cx);
+        shown.click_on(button);
+        assert_eq!(shown.positions_sent(), [json!(other)], "{at}");
+        assert!(shown.drawn_at(button).is_some(), "not before the event");
+    }
+}
+
+/// R4 and R5: just before the palette's button in each bar, 30px and 24px square.
+#[gpui::test]
+fn the_button_is_just_before_the_palettes(cx: &mut TestAppContext) {
+    for (at, button, palette, size, gap) in [
+        ("top", "move-bar-button", "palette-button", 30.0, 6.0),
+        ("side", "side-move-bar", "side-palette", 24.0, 4.0),
+    ] {
+        let mut shown = with_bar_at(at, cx);
+        let button = shown.drawn_at(button).expect(button);
+        let palette = shown.drawn_at(palette).expect(palette);
+        assert_eq!(button.size, gpui::size(px(size), px(size)), "{at}");
+        assert_eq!(palette.left(), button.right() + px(gap), "{at}");
+    }
+}
+
+/// R5: the action, and the step after the settings row.
+#[gpui::test]
+fn the_palette_moves_the_bar_by_its_action_and_by_its_step(cx: &mut TestAppContext) {
+    for (at, _, other) in POSITIONS {
+        let mut shown = with_bar_at(at, cx);
+        shown.press("cmd-shift-p", false);
+        shown.methods();
+        shown.type_into_the_palette("bar: move");
+        shown.press("enter", false);
+        assert!(!shown.with(|window, _, _| is_open(&window.phase)));
+        assert_eq!(shown.positions_sent(), [json!(other)], "{at}");
+
+        // The step, choosing the one that is not in force.
+        shown.press("cmd-shift-p", false);
+        shown.methods();
+        shown.type_into_the_palette("bar position");
+        shown.press("enter", false);
+        if other == "side" {
+            shown.press("down", false);
+        }
+        shown.press("enter", false);
+        assert_eq!(shown.positions_sent(), [json!(other)], "{at}");
+    }
+}
+
+/// R6: `startup.rs` gives no position for a server whose `setting.list` has no `bar-position`,
+/// which is what this window has.
+#[gpui::test]
+fn without_the_setting_there_is_the_top_bar_and_nothing_to_move_it_with(cx: &mut TestAppContext) {
+    let mut shown = Shown::new(cx);
+    assert!(shown.drawn_at("tabs").is_some());
+    assert!(shown.drawn_at("palette-button").is_some());
+    assert_eq!(shown.drawn_at("move-bar-button"), None);
+    assert_eq!(shown.drawn_at("side-bar"), None);
+    shown.press("cmd-shift-p", false);
+    shown.type_into_the_palette("bar");
+    let rows = shown.with(|window, _, _| window.phase.palette().map(Palette::row_count));
+    assert_eq!(rows, Some(0));
+}

@@ -50,7 +50,7 @@ wait_ms = 800
 # The three rows and their keys.
 [[step]]
 key = "cmd-shift-p"
-expect_palette = { typed = ">", rows = 42 }
+expect_palette = { typed = ">", rows = 44 }
 
 [[step]]
 key = "t"

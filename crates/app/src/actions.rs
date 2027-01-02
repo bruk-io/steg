@@ -6,6 +6,8 @@
 use gpui::{Keystroke, Modifiers};
 use steg_sdk::Direction;
 
+use crate::bar_setting::BarPosition;
+
 /// What a key, or a row of the palette, asks the app to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -40,6 +42,10 @@ pub(crate) enum Action {
     SetOptionKey,
     /// Ask whether an idle cursor dissolves.
     SetCursorAnimation,
+    /// Move the bar of every window to this position.
+    MoveBar(BarPosition),
+    /// Ask whether the bar is along the top or down the side.
+    SetBarPosition,
 }
 
 /// Which of the session's tabs a key asks for. None repeats while its key is held.
@@ -179,7 +185,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 53] = [
+pub(crate) static TABLE: [Entry; 56] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
@@ -227,6 +233,10 @@ pub(crate) static TABLE: [Entry; 53] = [
     Entry { key: None, action: Action::SetTheme, title: Some("Settings: Theme\u{2026}") },
     Entry { key: None, action: Action::SetOptionKey, title: Some("Settings: Option key\u{2026}") },
     Entry { key: None, action: Action::SetCursorAnimation, title: Some("Settings: Cursor animation\u{2026}") },
+    // The palette lists only the one of these two that would move it.
+    Entry { key: None, action: Action::MoveBar(BarPosition::Side), title: Some("Bar: Move to the side") },
+    Entry { key: None, action: Action::MoveBar(BarPosition::Top), title: Some("Bar: Move to the top") },
+    Entry { key: None, action: Action::SetBarPosition, title: Some("Settings: Bar position\u{2026}") },
     digit("1", 0),
     digit("2", 1),
     digit("3", 2),
@@ -448,6 +458,9 @@ mod tests {
             ("Settings: Theme…", ""),
             ("Settings: Option key…", ""),
             ("Settings: Cursor animation…", ""),
+            ("Bar: Move to the side", ""),
+            ("Bar: Move to the top", ""),
+            ("Settings: Bar position…", ""),
         ];
         let expected = expected.map(|(title, keys)| {
             let keys = (!keys.is_empty()).then(|| keys.to_owned());

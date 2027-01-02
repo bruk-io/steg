@@ -262,6 +262,9 @@ struct Attachment {
     find_call: Option<CallTag>,
     /// The closes asked for and not settled, by the call each waits on.
     closes: HashMap<CallTag, PendingClose>,
+    /// The server's `bar-position`, or `None` from one without it: then nothing offers to move
+    /// the bar (`put-the-bar-on-the-side` R6).
+    bar_position: Option<BarPosition>,
     /// The server's `option-key` setting. Here and not beside the window's theme, as every place
     /// a key becomes bytes has the attachment.
     option_key: OptionKey,
@@ -1121,6 +1124,40 @@ impl Phase {
         }
     }
 
+    /// Takes the `bar-position` setting from `event`, if it is about that.
+    fn follow_bar_position(&mut self, event: &ClientEvent) {
+        if let Self::Attached(attachment) = self
+            && let ClientEvent::Tree(event) = event
+            && let Some(position) = BarPosition::told_by(event)
+        {
+            attachment.bar_position = Some(position);
+            if let Some(palette) = &mut attachment.palette {
+                palette.set_bar(Some(position));
+            }
+        }
+    }
+
+    /// Whether the server has the setting that moves the bar, so that a button does.
+    fn can_move_bar(&self) -> bool {
+        matches!(self, Self::Attached(attachment) if attachment.bar_position.is_some())
+    }
+
+    /// Asks the server to move the bar of every window to `position`. The bar moves when the
+    /// server says so, and not before.
+    fn move_bar(&mut self, position: BarPosition) {
+        let Self::Attached(attachment) = self else {
+            return;
+        };
+        if attachment.bar_position.is_none() {
+            return;
+        }
+        let params = Map::from_iter([
+            ("target".to_owned(), serde_json::json!(bar_setting::NAME)),
+            ("value".to_owned(), serde_json::json!(position.to_wire())),
+        ]);
+        send_call(attachment, "setting.set", params);
+    }
+
     /// A key typed for the current pane's program. True if the key means any bytes at all, even
     /// with no pane to send them to, so the caller keeps it from the input method.
     fn type_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
@@ -1293,6 +1330,7 @@ impl Phase {
             tabs::Click::Session(_)
                 | tabs::Click::NewSession
                 | tabs::Click::Close(_)
+                | tabs::Click::MoveBar(_)
                 | tabs::Click::Palette
                 | tabs::Click::EndSession(_)
         );
@@ -1308,6 +1346,7 @@ impl Phase {
             tabs::Click::New => self.new_tab(),
             tabs::Click::Session(session) => self.show_session(session),
             tabs::Click::NewSession => self.new_session(),
+            tabs::Click::MoveBar(position) => self.move_bar(position),
             tabs::Click::Palette => self.open_palette(),
             tabs::Click::EndSession(session) => self.ask_to_end_session(session),
         }
@@ -1812,6 +1851,7 @@ impl Phase {
             attachment.home.clone(),
         );
         palette.set_filled(drawn_fill(attachment).is_some());
+        palette.set_bar(attachment.bar_position);
         ask(&mut palette);
         attachment.palette = Some(palette);
         spend_key(attachment);
@@ -4383,6 +4423,7 @@ impl AppWindow {
             themes_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
             option_key: attached.option_key,
+            bar_position: attached.bar_position,
             lines: OpenLines::default(),
             starts: HashMap::new(),
             reran: HashMap::new(),
@@ -4480,6 +4521,7 @@ impl AppWindow {
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         self.phase.follow_option_key(&event);
+        self.phase.follow_bar_position(&event);
         if let ClientEvent::CallReply { tag, result } = &event
             && self.terminal_themes.answered(*tag, result)
         {
@@ -6056,6 +6098,8 @@ impl AppWindow {
             | Action::SetTheme
             | Action::SetOptionKey
             | Action::SetCursorAnimation
+            | Action::MoveBar(_)
+            | Action::SetBarPosition
                 if is_held => {}
             Action::NewTab => {
                 self.minding_composition(|this| this.phase.new_tab());
@@ -6091,6 +6135,14 @@ impl AppWindow {
             }
             Action::SetCursorAnimation => {
                 self.minding_composition(|this| this.phase.ask_setting(&CURSOR_ANIMATION_CHOICES));
+                cx.notify();
+            }
+            Action::MoveBar(position) => {
+                self.minding_composition(|this| this.phase.move_bar(position));
+                cx.notify();
+            }
+            Action::SetBarPosition => {
+                self.minding_composition(|this| this.phase.ask_setting(&bar_setting::CHOICES));
                 cx.notify();
             }
             Action::NewSession => {
@@ -7347,6 +7399,7 @@ impl Render for AppWindow {
             this.press_on_strip(event, window);
         }));
         let bar_position = self.bar();
+        let is_movable = self.phase.can_move_bar();
         let hearing = Self::hear_first(cx);
         self.tooltip_places.clear();
         let tooltips = Self::draw_tooltips(Rc::clone(&theme), cx);
@@ -7358,6 +7411,8 @@ impl Render for AppWindow {
                 Vec::new(),
                 &side_bar::Column::default(),
                 false,
+                false,
+                &self.tooltip_places,
                 &Pointer::default(),
                 &self.tab_focus,
                 &theme,
@@ -7691,6 +7746,7 @@ impl Render for AppWindow {
                     tabs::Spot::Tab(_)
                     | tabs::Spot::NewTab
                     | tabs::Spot::NewSession
+                    | tabs::Spot::MoveBar
                     | tabs::Spot::Palette => true,
                 });
                 // Under the palette the pointer is on no tab.
@@ -7718,6 +7774,8 @@ impl Render for AppWindow {
                         rows,
                         &self.side_column,
                         true,
+                        is_movable,
+                        &self.tooltip_places,
                         &self.tab_pointer,
                         &self.tab_focus,
                         &theme,
@@ -7751,6 +7809,7 @@ impl Render for AppWindow {
                         &self.tooltip_places,
                         window.viewport_size().width,
                         left,
+                        is_movable,
                         &self.tab_focus,
                         &theme,
                         |title| sessions::shown_width(title, window),
@@ -7798,6 +7857,7 @@ impl Render for AppWindow {
                                 theme: self.theme_setting,
                                 option_key: self.phase.option_key(),
                                 cursor_animation_enabled: self.cursor_animation_enabled,
+                                bar_position,
                             },
                         },
                         |pane, status| motion.ring(pane, status),
@@ -11582,6 +11642,7 @@ mod attachment_tests {
             themes_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
             option_key: OptionKey::default(),
+            bar_position: None,
             lines: OpenLines::default(),
             starts: HashMap::new(),
             reran: HashMap::new(),

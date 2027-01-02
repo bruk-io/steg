@@ -486,6 +486,14 @@ pub enum PaneEvent {
         /// The folder.
         folder: String,
     },
+    /// The program in `pane` asked to have text copied (OSC 52). The text is in `slot`, not
+    /// here, and a newer copy replaces it there until it is taken.
+    Copied {
+        /// The pane whose terminal was asked.
+        pane: PaneId,
+        /// The pane's one waiting copy.
+        slot: CopySlot,
+    },
     /// `pane`'s pseudo-terminal did not open on the first try, but did
     /// succeed after `attempts` attempts in total (TASK-1.112) - a retry
     /// is never silent. Not sent at all when `attempts` would be `1`
@@ -499,6 +507,44 @@ pub enum PaneEvent {
         attempts: u32,
     },
 }
+
+/// The one copy a pane has waiting to be sent, shared between its worker and whoever applies
+/// its events. One is waiting at most, so a program that copies without stopping cannot pile
+/// texts up. Two are equal when they are the same slot, and `Debug` shows no text.
+#[derive(Clone, Default)]
+pub struct CopySlot(Arc<Mutex<Option<String>>>);
+
+impl CopySlot {
+    /// Leaves `text` to be taken, replacing any still waiting. `true` if none was, so whoever
+    /// takes it has yet to be told.
+    pub(crate) fn put(&self, text: String) -> bool {
+        self.lock().replace(text).is_none()
+    }
+
+    /// Takes the waiting copy, if there is one.
+    pub(crate) fn take(&self) -> Option<String> {
+        self.lock().take()
+    }
+
+    /// Nothing is done under this lock that can leave the value half written.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for CopySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopySlot")
+    }
+}
+
+impl PartialEq for CopySlot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CopySlot {}
 
 /// What `pane.send` sends. Never finished key bytes: the pane's thread turns names into bytes,
 /// because they depend on what the program asked for.
@@ -1583,6 +1629,9 @@ fn worker_loop(
     // if nothing already set it).
     let mut ended: Option<EndReason> = None;
 
+    // The text a program last asked to copy, until the event thread takes it.
+    let copies = CopySlot::default();
+
     // The frame a program is holding back, and when it has held it long enough.
     let mut hold: Option<Hold> = None;
 
@@ -1726,6 +1775,12 @@ fn worker_loop(
                 terminal.write_from(&bytes, || gate.groups());
                 send_replies(&mut terminal, current.as_ref());
                 drain_command_marks(&mut terminal, pane, &events, &mut front);
+                if let Some(text) = terminal.take_copy()
+                    && copies.put(text)
+                {
+                    let slot = copies.clone();
+                    let _ = events.send(PaneEvent::Copied { pane, slot });
+                }
                 front.output(Instant::now(), &mut terminal, || gate.groups());
                 if attachments.iter().any(|a| a.outbound.is_some()) {
                     let now = Instant::now();

@@ -2,7 +2,7 @@
 
 use crate::description::shapes::{ErrorCode, Event, Follows, Method, Returns, ValueKind};
 
-use super::shared::{FIRST, SECOND_ADDITION, field, flag, method, switch, target};
+use super::shared::{FIRST, SECOND_ADDITION, SIXTH_ADDITION, field, flag, method, switch, target};
 
 pub(super) fn event_methods(event_names: &[String]) -> Vec<Method> {
     vec![Method {
@@ -242,6 +242,17 @@ pub(super) fn events() -> Vec<Event> {
                 ),
             ],
             since: FIRST,
+        },
+        Event {
+            name: "pane.copied".into(),
+            summary: "A pane's program copied text. Only a client viewing the pane's session \
+                      is sent this"
+                .into(),
+            fields: vec![
+                field("pane", ValueKind::Text, "The pane"),
+                field("text", ValueKind::Text, "What the program copied"),
+            ],
+            since: SIXTH_ADDITION,
         },
         Event {
             name: "setting.changed".into(),

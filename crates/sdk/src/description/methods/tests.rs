@@ -218,9 +218,9 @@ fn every_error_a_method_names_has_a_record() {
 }
 
 #[test]
-fn events_has_eighteen_names_each_once() {
+fn events_has_nineteen_names_each_once() {
     let api = description();
-    assert_eq!(api.events.len(), 18);
+    assert_eq!(api.events.len(), 19);
     let names: HashSet<&str> = api.events.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names.len(), api.events.len(), "no duplicate event name");
     for expected in [
@@ -241,6 +241,7 @@ fn events_has_eighteen_names_each_once() {
         "pane.bell",
         "pane.exited",
         "pane.status_changed",
+        "pane.copied",
         "setting.changed",
     ] {
         assert!(names.contains(expected), "missing event {expected}");
@@ -780,6 +781,7 @@ fn everything_added_after_the_first_version_keeps_the_since_it_was_added_in() {
     later.sort();
 
     let expected = [
+        ("pane.copied", 1, 6),
         ("session.declare-keyboard", 1, 3),
         ("session.declare-theme-colours", 1, 4),
         ("tab.changed", 1, 2),

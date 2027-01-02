@@ -131,6 +131,11 @@ keep 50,000 lines in it.
   new pane. The test callers of `pane::start` in `pane.rs`, `runtime/events.rs`, `input.rs` and
   `lifecycle.rs` pass the default.
 
+- `crates/kernel/src/terminal.rs`: the engine prunes a whole page at a time and treats its line
+  limit as a ceiling, so the terminal gives it the pane's limit and one page's rows more, set
+  again when the width changes. A pane then keeps at least its limit (R3) and at most one page
+  more. At a limit of 0 it sets the engine's byte limit to 0, which alone keeps no history.
+
 Run again (`pane.start`) keeps the pane's terminal, so it needs no change. `setting list`, `show`,
 `unset` and `setting.changed` already work from the registry.
 
@@ -142,8 +147,9 @@ says what it keeps.
 
 - `crates/kernel/src/tree.rs`: `apply_scrollback_limit(lines)` sets the value for new panes, raises
   every pane whose limit is lower, and returns the panes raised. No pane's limit is ever lowered.
-- `crates/kernel/src/terminal.rs`: `raise_scrollback_limit(lines)` calls the engine's
-  `set_scrollback_max_lines`, and does nothing when `lines` is not above what it has.
+- `crates/kernel/src/terminal.rs`: `raise_scrollback_limit(lines)` changes the terminal's own
+  limit, gives the engine that and a page more (Step 2) and, when the limit was 0, removes the byte
+  limit of 0. It does nothing when `lines` is not above what it has.
 - `crates/server/src/pane.rs`: `PaneHandle::raise_scrollback_limit` sends a new `PaneCommand` on the
   worker's queue, so it applies to output queued after it.
 - `crates/server/src/runtime/mod.rs`: `apply_scrollback_limit_locked` calls the tree's function and
@@ -212,9 +218,9 @@ in one reply" (`Connection::reply`, `crates/sdk/src/wire/connection.rs`); C3 acc
 - Memory (C2): there is no bound over all panes, and one measurement of one pane does not give one.
 - Raising on a live engine is used nowhere yet. It must hold on an ended pane and while the
   alternate screen is active; row ids must stay good.
-- A limit of 0 makes `split_bound` half the screen's height, and at caps below one engine page the
-  id anchor can be lost and the epoch ends (the tests in `terminal.rs` show this at 300). Ids are
-  then retired, not wrong. Step 3 tests 0.
+- A limit of 0 makes `split_bound` half the screen's height. With no history, a screen of one row
+  is cleared where it is on a line feed, so its one row keeps its id, as it does under `\r`.
+  Step 3 tests a raise from 0.
 - C1: a lower limit drops nothing, so it frees no memory until old panes are closed.
 - C3: capture of wide lines fails with an error, more often at a higher limit.
 - `config reload` does not exist yet, so R4 and R5 are shown for it only once both intents are on

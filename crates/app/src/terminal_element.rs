@@ -1771,14 +1771,7 @@ fn paint_cursor_glyph_reveal(
         return;
     };
 
-    let text_run = TextRun {
-        len: grapheme.len(),
-        font: terminal_font(style, metrics),
-        color: theme.bg,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
+    let text_run = cursor_letter_run(grapheme, style, theme, metrics);
     let key = cursor_glyph_key(cursor.y, cursor.x, grapheme, theme.bg);
     let cached = row_cache.borrow_mut().painted(key, || {
         CachedRun::Whole(Box::new(shape_text(
@@ -1816,6 +1809,24 @@ fn paint_cursor_glyph_reveal(
                 cx,
             );
         });
+    }
+}
+
+/// The character under a filled or dissolving cursor, as [`paint_cursor_glyph_reveal`] draws
+/// it: in the theme's background (`choose-terminal-colour-themes` R12).
+fn cursor_letter_run(
+    grapheme: &str,
+    style: &CellStyle,
+    theme: &TerminalTheme,
+    metrics: &CellMetrics,
+) -> TextRun {
+    TextRun {
+        len: grapheme.len(),
+        font: terminal_font(style, metrics),
+        color: theme.bg,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
     }
 }
 
@@ -2268,6 +2279,28 @@ mod tests {
         let drawn = drawn_in(&plain, &from_a_file());
         assert_eq!(drawn.color, from_a_file().bg);
         assert_eq!(drawn.background_color, Some(from_a_file().fg));
+    }
+
+    /// `choose-terminal-colour-themes` R12. A filled cursor and a dissolving one both draw
+    /// their letter through `cursor_letter_run`, whatever colour the letter itself has.
+    #[test]
+    fn the_letter_under_a_filled_and_a_dissolving_cursor_is_the_themes_background() {
+        let theme = from_a_file();
+        for (is_steady, expected) in [(true, CursorPaint::Steady), (false, CursorPaint::Dissolve)] {
+            let plan = cursor_paint_plan(
+                CursorShape::Block,
+                true,
+                true,
+                true,
+                is_steady,
+                true,
+                false,
+                false,
+            );
+            assert_eq!(plan, expected);
+            let letter = cursor_letter_run("h", &numbered(1), &theme, &menlo());
+            assert_eq!(letter.color, theme.bg, "{plan:?}");
+        }
     }
 
     /// R10: a 24-bit colour, one of the 240 and one changed with OSC 4 all arrive with no

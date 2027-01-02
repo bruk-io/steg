@@ -63,6 +63,9 @@ pub(crate) fn columns_per_grapheme(run: &steg_sdk::Run) -> u16 {
 pub struct Model {
     size: Size,
     grid: Vec<Row>,
+    /// The rows of the grid that wrap, as [`Screen::wraps`] has them: replaced whole by every
+    /// update, since a `Delta` lists them all and not only those of the rows it carries.
+    wraps: Vec<(u16, u16)>,
     cursor: Cursor,
     mouse: Option<MouseMode>,
     bracketed_paste: bool,
@@ -96,6 +99,7 @@ impl Model {
         Self {
             size: screen.size,
             grid: screen.rows,
+            wraps: screen.wraps,
             cursor: screen.cursor,
             mouse: screen.mouse,
             bracketed_paste: screen.bracketed_paste,
@@ -123,6 +127,13 @@ impl Model {
     #[must_use]
     pub fn rows(&self) -> &[Row] {
         &self.grid
+    }
+
+    /// Which rows of [`Model::rows`] wrap, each by its position with the columns its line runs
+    /// to. Empty from a server too old to say.
+    #[must_use]
+    pub(crate) fn wraps(&self) -> &[(u16, u16)] {
+        &self.wraps
     }
 
     #[must_use]
@@ -214,14 +225,14 @@ impl Model {
                 top_row,
                 oldest_row,
                 seq,
-                // Read once the window copies across wraps.
-                wraps: _,
+                wraps,
             } => {
                 for (index, row) in rows {
                     if let Some(slot) = self.grid.get_mut(usize::from(index)) {
                         *slot = row;
                     }
                 }
+                self.wraps = wraps;
                 self.cursor = cursor;
                 self.mouse = mouse;
                 self.bracketed_paste = bracketed_paste;
@@ -235,6 +246,7 @@ impl Model {
             ScreenUpdate::Full { screen, seq } => {
                 self.size = screen.size;
                 self.grid = screen.rows;
+                self.wraps = screen.wraps;
                 self.cursor = screen.cursor;
                 self.mouse = screen.mouse;
                 self.bracketed_paste = screen.bracketed_paste;
@@ -277,6 +289,60 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn every_update_replaces_the_list_of_rows_that_wrap() {
+        let screen = |wraps| Screen {
+            wraps,
+            rows: vec![Vec::new(), Vec::new()],
+            cursor: Cursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                blinking: false,
+                blink_request: BlinkRequest::NoRequest,
+                shape: CursorShape::Block,
+            },
+            size: Size::new(80, 2),
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            disambiguate_keys: false,
+            alternate_screen: false,
+            top_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+            oldest_row: RowId {
+                epoch: 0,
+                offset: 0,
+            },
+        };
+        let mut model = Model::from_snapshot(screen(vec![(0, 80)]));
+        assert_eq!(model.wraps(), [(0, 80)]);
+
+        let last = screen(Vec::new());
+        model.apply(ScreenUpdate::Delta {
+            rows: Vec::new(),
+            wraps: vec![(1, 79)],
+            cursor: last.cursor,
+            mouse: None,
+            bracketed_paste: false,
+            application_cursor_keys: false,
+            disambiguate_keys: false,
+            alternate_screen: false,
+            top_row: last.top_row,
+            oldest_row: last.oldest_row,
+            seq: 1,
+        });
+        assert_eq!(model.wraps(), [(1, 79)]);
+
+        model.apply(ScreenUpdate::Full {
+            screen: last,
+            seq: 2,
+        });
+        assert_eq!(model.wraps(), []);
+    }
 
     #[test]
     fn describe_end_gives_no_code_when_it_is_zero() {

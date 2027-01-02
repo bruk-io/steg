@@ -46,6 +46,7 @@ use steg_ui::organisms;
 use crate::actions::{Action, TABLE};
 use crate::bar_setting::{self, BarPosition};
 use crate::client::CallTag;
+use crate::clipboard_setting::{self, ClipboardSetting};
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::option_key::{self, OptionKey};
 use crate::pointer::{Pointer, PointerChange, watched};
@@ -363,6 +364,8 @@ pub(crate) struct Choices {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InForce<'a> {
     pub(crate) theme: ThemeSetting,
+    /// `None` until the server has said.
+    pub(crate) program_clipboard: Option<ClipboardSetting>,
     pub(crate) option_key: OptionKey,
     pub(crate) cursor_animation_enabled: bool,
     /// The terminal theme chosen for light windows, by name.
@@ -384,6 +387,7 @@ impl<'a> InForce<'a> {
     /// The value of the setting `name`, as the server writes it, if it is one of [`Choices`].
     fn value(self, name: &str) -> &'static str {
         match name {
+            clipboard_setting::NAME => self.program_clipboard.map_or("", ClipboardSetting::to_wire),
             option_key::NAME => self.option_key.to_wire(),
             CURSOR_ANIMATION if self.cursor_animation_enabled => "on",
             CURSOR_ANIMATION => "off",
@@ -1344,6 +1348,7 @@ fn value_of(action: Action, in_force: InForce<'_>) -> &str {
     match action {
         Action::SetTerminalTheme(appearance) => in_force.terminal_theme(appearance),
         Action::SetTheme => in_force.theme.words(),
+        Action::SetProgramClipboard => in_force.value(clipboard_setting::NAME),
         Action::SetOptionKey => in_force.value(option_key::NAME),
         Action::SetCursorAnimation => in_force.value(CURSOR_ANIMATION),
         Action::SetBarPosition => in_force.value(bar_setting::NAME),
@@ -1797,7 +1802,7 @@ pub(crate) mod tests {
     fn typing_the_sign_first_lists_the_actions_and_backspace_over_it_the_panes() {
         let mut palette = opened(&[], 1);
         palette.insert(">");
-        assert_eq!(palette.row_count(), 44, "with nothing read yet");
+        assert_eq!(palette.row_count(), 45, "with nothing read yet");
         for typed in ["  SPLIT", "x"] {
             palette.insert(typed);
         }
@@ -1866,7 +1871,7 @@ pub(crate) mod tests {
         let mut palette = opened(&[], 1);
         palette.list(Mode::Actions);
         let mut seen = vec![palette.chosen()];
-        for _ in 0..44 {
+        for _ in 0..45 {
             palette.step(true);
             seen.push(palette.chosen());
         }
@@ -1980,7 +1985,7 @@ pub(crate) mod tests {
             assert_eq!(names(&palette).len(), 5);
             palette.backspace();
             assert_eq!(palette.typed(), ">");
-            assert_eq!(palette.row_count(), 44);
+            assert_eq!(palette.row_count(), 45);
         }
     }
 
@@ -2039,10 +2044,11 @@ pub(crate) mod tests {
                 "Settings: Dark terminal theme…",
                 "Settings: Option key…",
                 "Settings: Cursor animation…",
+                "Settings: Copy from programs…",
             ];
             assert_eq!(titles(&palette), settings);
         }
-        let expected = "5 actions, \u{21b5} run, \u{232b} on > to go to";
+        let expected = "6 actions, \u{21b5} run, \u{232b} on > to go to";
         assert_eq!(palette.footer(&palette.listed()).join(", "), expected);
         for (setting, words) in [
             (ThemeSetting::FollowsMacos, "follows macOS"),
@@ -2051,6 +2057,7 @@ pub(crate) mod tests {
         ] {
             let in_force = InForce {
                 theme: setting,
+                program_clipboard: None,
                 option_key: OptionKey::Alt,
                 cursor_animation_enabled: false,
                 light_terminal_theme: "paper",
@@ -2082,10 +2089,11 @@ pub(crate) mod tests {
             assert_eq!(titles(&palette), [moving, "Settings: Bar position…"]);
             assert_eq!(palette.chosen(), Some(Choice::Action(Action::MoveBar(to))));
             palette.list_settings();
-            assert_eq!(titles(&palette).len(), 6);
+            assert_eq!(titles(&palette).len(), 7);
             assert_eq!(titles(&palette)[5], "Settings: Bar position…");
             let in_force = InForce {
                 theme: ThemeSetting::Dark,
+                program_clipboard: None,
                 option_key: OptionKey::Alt,
                 cursor_animation_enabled: true,
                 bar_position: bar,
@@ -2153,7 +2161,7 @@ pub(crate) mod tests {
         }
         assert_eq!(names(&palette).len(), 3);
         palette.backspace();
-        assert_eq!((palette.typed(), palette.row_count()), (">", 44));
+        assert_eq!((palette.typed(), palette.row_count()), (">", 45));
     }
 
     #[test]
@@ -2171,6 +2179,7 @@ pub(crate) mod tests {
         ] {
             let in_force = InForce {
                 theme: ThemeSetting::Dark,
+                program_clipboard: None,
                 option_key,
                 cursor_animation_enabled: true,
                 light_terminal_theme: "steg light",
@@ -2187,6 +2196,57 @@ pub(crate) mod tests {
         let refused = Err(ApiError::new(ErrorCode::BadRequest, ""));
         assert_eq!(palette.choice_answered(7, &refused), Some(Answered::Stay));
         assert_eq!(palette.footer(&palette.listed())[0], "needs a newer server");
+    }
+
+    /// `turn-off-programs-copying-to-the-clipboard` R6 and R7.
+    #[test]
+    fn the_copy_from_programs_row_and_step_say_only_what_the_server_has() {
+        let mut palette = opened(&[], 1);
+        palette.ask_setting(&clipboard_setting::CHOICES);
+        assert_eq!(
+            palette.shown().expect("read").0,
+            "Settings: Copy from programs"
+        );
+        assert_eq!(names_of_values(&palette), ["On", "Off"]);
+        assert_eq!(
+            palette.footer(&palette.listed()).join(", "),
+            "Step 2 of 2, \u{21b5} set, esc cancel"
+        );
+        for (program_clipboard, value, notes) in [
+            (Some(ClipboardSetting::On), "on", ["current", ""]),
+            (Some(ClipboardSetting::Off), "off", ["", "current"]),
+            (None, "", ["", ""]),
+        ] {
+            let in_force = InForce {
+                theme: ThemeSetting::Dark,
+                program_clipboard,
+                option_key: OptionKey::Alt,
+                cursor_animation_enabled: true,
+                light_terminal_theme: "steg light",
+                dark_terminal_theme: "steg dark",
+                bar_position: BarPosition::Top,
+            };
+            assert_eq!(value_of(Action::SetProgramClipboard, in_force), value);
+            let noted =
+                ["on", "off"].map(|value| value_note(value, clipboard_setting::NAME, in_force));
+            assert_eq!(noted, notes);
+        }
+        palette.insert("x");
+        let (words, hint) = palette.nothing_matches().expect("words");
+        assert_eq!(words, "No choice matches \"x\"");
+        assert_eq!(hint, Some("There are two: on and off."));
+        palette.backspace();
+        palette.choice_sent(7);
+        let refused = Err(ApiError::new(ErrorCode::NoSuchTarget, ""));
+        assert_eq!(palette.choice_answered(7, &refused), Some(Answered::Stay));
+        assert_eq!(palette.footer(&palette.listed())[0], "needs a newer server");
+    }
+
+    fn names_of_values(palette: &Palette) -> Vec<&'static str> {
+        let Listed::Values(rows) = palette.listed() else {
+            panic!("a setting's values");
+        };
+        rows.into_iter().map(|(title, _)| title).collect()
     }
 
     fn themed(appearance: Appearance) -> Palette {

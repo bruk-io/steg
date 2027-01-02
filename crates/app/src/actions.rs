@@ -39,6 +39,8 @@ pub(crate) enum Action {
     EndSession,
     /// Ask whether the window is to be dark, light or the same as macOS.
     SetTheme,
+    /// Asks whether programs may copy to the clipboard.
+    SetProgramClipboard,
     /// Ask which terminal theme light windows, or dark ones, are to have.
     SetTerminalTheme(Appearance),
     /// Ask whether Option types characters or acts as Alt.
@@ -188,7 +190,7 @@ const fn digit(key: &'static str, place: usize) -> Entry {
 
 /// Every action, in the palette's order.
 #[rustfmt::skip]
-pub(crate) static TABLE: [Entry; 58] = [
+pub(crate) static TABLE: [Entry; 59] = [
     listed(COMMAND, "d", Action::Pane(PaneAction::Split(Direction::Right)), "Pane: Split right"),
     listed(COMMAND_SHIFT, "d", Action::Pane(PaneAction::Split(Direction::Down)), "Pane: Split down"),
     Entry { key: None, action: Action::Pane(PaneAction::Split(Direction::Left)), title: Some("Pane: Split left") },
@@ -242,6 +244,7 @@ pub(crate) static TABLE: [Entry; 58] = [
     Entry { key: None, action: Action::MoveBar(BarPosition::Side), title: Some("Bar: Move to the side") },
     Entry { key: None, action: Action::MoveBar(BarPosition::Top), title: Some("Bar: Move to the top") },
     Entry { key: None, action: Action::SetBarPosition, title: Some("Settings: Bar position\u{2026}") },
+    Entry { key: None, action: Action::SetProgramClipboard, title: Some("Settings: Copy from programs\u{2026}") },
     digit("1", 0),
     digit("2", 1),
     digit("3", 2),
@@ -468,6 +471,7 @@ mod tests {
             ("Bar: Move to the side", ""),
             ("Bar: Move to the top", ""),
             ("Settings: Bar position…", ""),
+            ("Settings: Copy from programs…", ""),
         ];
         let expected = expected.map(|(title, keys)| {
             let keys = (!keys.is_empty()).then(|| keys.to_owned());

@@ -56,6 +56,7 @@ use steg_sdk::{
 
 use crate::bar_setting::{self, BarPosition};
 use crate::client::ClientEvent;
+use crate::clipboard_setting::{self, ClipboardSetting};
 use crate::font_setting::TerminalFont;
 use crate::last_session;
 use crate::option_key::{self, OptionKey};
@@ -167,6 +168,9 @@ pub struct Attached {
     pub bar_position: Option<BarPosition>,
     /// The server's `cursor-animation` setting, read as `theme_setting` is.
     pub cursor_animation_enabled: bool,
+    /// The server's `program-clipboard` setting. `None` when it did not say
+    /// (`turn-off-programs-copying-to-the-clipboard` R7).
+    pub program_clipboard: Option<ClipboardSetting>,
     /// The server's `option-key` setting, read as `theme_setting` is.
     pub option_key: OptionKey,
     /// The server's font settings, read as `theme_setting` is. The first size declared is
@@ -494,6 +498,8 @@ fn attach_over(
     let cursor_animation_enabled = value_of(CURSOR_ANIMATION)
         .and_then(|value| resolved_cursor_animation_enabled(CURSOR_ANIMATION, value))
         .unwrap_or(true);
+    // No default: the window says "off" only when the server has.
+    let program_clipboard = value_of(clipboard_setting::NAME).and_then(ClipboardSetting::from_wire);
     let option_key = value_of(option_key::NAME)
         .map(OptionKey::from_wire)
         .unwrap_or_default();
@@ -661,6 +667,7 @@ fn attach_over(
         theme_setting,
         bar_position,
         cursor_animation_enabled,
+        program_clipboard,
         option_key,
         terminal_font,
         terminal_themes,
@@ -1045,7 +1052,11 @@ mod tests {
 
     /// The server's answer about its settings, which follows every `event.watch`.
     fn answer_setting(server_side: &mut UnixStream, server_connection: &mut Connection) {
-        let records = setting_list(&[("appearance", "system"), ("cursor-animation", "on")]);
+        let records = setting_list(&[
+            ("appearance", "system"),
+            ("cursor-animation", "on"),
+            ("program-clipboard", "on"),
+        ]);
         answer_one(server_side, server_connection, "setting.list", records);
     }
 
@@ -1976,6 +1987,29 @@ mod tests {
         ] {
             assert_eq!(attach_with_setting(answer).bar_position, expected);
         }
+    }
+
+    /// `turn-off-programs-copying-to-the-clipboard` R7: never the setting's default.
+    #[test]
+    fn the_clipboard_setting_is_read_and_a_reply_without_it_gives_none() {
+        let shown = |value: &str| Response::Ok(setting_list(&[("program-clipboard", value)]));
+        for (answer, expected) in [
+            (shown("on"), Some(ClipboardSetting::On)),
+            (shown("off"), Some(ClipboardSetting::Off)),
+            (shown("ask"), None),
+            (Response::Ok(setting_list(&[("appearance", "dark")])), None),
+        ] {
+            assert_eq!(attach_with_setting(answer).program_clipboard, expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_setting_list_gives_no_clipboard_setting() {
+        let refused = Response::Error(steg_sdk::ApiError::new(
+            steg_sdk::ErrorCode::BadRequest,
+            "refused",
+        ));
+        assert_eq!(attach_with_setting(refused).program_clipboard, None);
     }
 
     /// `type-as-in-any-mac-terminal` R6.

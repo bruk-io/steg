@@ -143,6 +143,7 @@ fn declared_on_opening_too_small(cx: &mut TestAppContext) -> (Vec<(String, Value
         theme_setting: ThemeSetting::Dark,
         bar_position: None,
         cursor_animation_enabled: true,
+        program_clipboard: None,
         option_key: OptionKey::Alt,
         terminal_font: TerminalFont::from_records(&[largest]),
         terminal_themes: crate::theme_colours::TerminalThemes::default(),

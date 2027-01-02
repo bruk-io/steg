@@ -307,6 +307,7 @@ fn the_first_frame_with_a_pane_is_drawn_in_the_theme_read_at_the_opening(cx: &mu
         terminal_font: crate::font_setting::TerminalFont::default(),
         terminal_themes: themes.expect("it cannot fail"),
         cursor_animation_enabled: true,
+        program_clipboard: None,
         option_key: OptionKey::Characters,
         pending_tree_events: Vec::new(),
     };

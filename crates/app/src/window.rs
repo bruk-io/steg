@@ -37,6 +37,7 @@ use crate::actions::{
 use crate::bar_setting::{self, BarPosition};
 use crate::caption;
 use crate::client::{self, CallTag, Client, ClientEvent, Writer};
+use crate::clipboard_setting::{self, ClipboardSetting};
 use crate::clock::{Clock, SystemClock};
 use crate::closing::{Closing, Found, Reading, Target};
 use crate::divider::{self, Divider, Drag};
@@ -265,6 +266,9 @@ struct Attachment {
     /// The server's `bar-position`, or `None` from one without it: then nothing offers to move
     /// the bar (`put-the-bar-on-the-side` R6).
     bar_position: Option<BarPosition>,
+    /// The server's `program-clipboard` setting, or `None` when it has not said: each attach
+    /// gives it anew.
+    program_clipboard: Option<ClipboardSetting>,
     /// The server's `option-key` setting. Here and not beside the window's theme, as every place
     /// a key becomes bytes has the attachment.
     option_key: OptionKey,
@@ -1104,6 +1108,27 @@ impl Phase {
         if let Some(tab) = tabs::chosen(&attachment.tabs, from, action) {
             self.focus_tab(tab);
         }
+    }
+
+    /// Whether programs may copy, as the server said.
+    fn program_clipboard(&self) -> Option<ClipboardSetting> {
+        match self {
+            Self::Attached(attachment) => attachment.program_clipboard,
+            Self::Connecting | Self::Disconnected(_) => None,
+        }
+    }
+
+    /// Takes the `program-clipboard` setting from `event`, if it is about that. Returns whether it
+    /// was.
+    fn follow_program_clipboard(&mut self, event: &ClientEvent) -> bool {
+        if let Self::Attached(attachment) = self
+            && let ClientEvent::Tree(event) = event
+            && let Some(value) = ClipboardSetting::told_by(event)
+        {
+            attachment.program_clipboard = value;
+            return true;
+        }
+        false
     }
 
     /// What Option with a printable key does: the server's, or the default with no server.
@@ -4510,6 +4535,7 @@ impl AppWindow {
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
+            program_clipboard: attached.program_clipboard,
             option_key: attached.option_key,
             bar_position: attached.bar_position,
             lines: OpenLines::default(),
@@ -4609,6 +4635,9 @@ impl AppWindow {
 
     fn apply_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) -> bool {
         self.phase.follow_option_key(&event);
+        if self.phase.follow_program_clipboard(&event) {
+            cx.notify();
+        }
         self.phase.follow_bar_position(&event);
         if let ClientEvent::CallReply { tag, result } = &event
             && self.terminal_themes.answered(*tag, result)
@@ -6201,6 +6230,7 @@ impl AppWindow {
             | Action::EndSession
             | Action::SetTheme
             | Action::SetTerminalTheme(_)
+            | Action::SetProgramClipboard
             | Action::SetOptionKey
             | Action::SetCursorAnimation
             | Action::MoveBar(_)
@@ -6236,6 +6266,12 @@ impl AppWindow {
             }
             Action::SetTerminalTheme(appearance) => {
                 self.minding_composition(|this| this.phase.ask_terminal_theme(appearance));
+                cx.notify();
+            }
+            Action::SetProgramClipboard => {
+                self.minding_composition(|this| {
+                    this.phase.ask_setting(&clipboard_setting::CHOICES);
+                });
                 cx.notify();
             }
             Action::SetOptionKey => {
@@ -7968,6 +8004,7 @@ impl Render for AppWindow {
                             theme: &theme,
                             in_force: palette::InForce {
                                 theme: self.theme_setting,
+                                program_clipboard: self.phase.program_clipboard(),
                                 option_key: self.phase.option_key(),
                                 cursor_animation_enabled: self.cursor_animation_enabled,
                                 light_terminal_theme: self.terminal_themes.name(Appearance::Light),
@@ -11880,6 +11917,7 @@ mod attachment_tests {
             closes: HashMap::new(),
             themes_sent: HashMap::new(),
             size_calls: SizeCalls::default(),
+            program_clipboard: None,
             option_key: OptionKey::default(),
             bar_position: None,
             lines: OpenLines::default(),

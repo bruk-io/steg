@@ -109,6 +109,11 @@ struct OnePane {
 
 impl OnePane {
     fn new() -> Self {
+        Self::keeping(None)
+    }
+
+    /// As [`OnePane::new`], with `scrollback-lines` set before the pane is made.
+    fn keeping(limit: Option<&str>) -> Self {
         let (programs_tx, programs) = mpsc::channel();
         let runtime = Runtime::new(
             Arc::new(FakeLauncher(Mutex::new(programs_tx))),
@@ -130,6 +135,12 @@ impl OnePane {
             pane: String::new(),
         };
         let id = |value: &Value| value["id"].as_str().unwrap().to_string();
+        if let Some(limit) = limit {
+            one.ok(
+                "setting.set",
+                json!({"target": "scrollback-lines", "value": limit}),
+            );
+        }
         one.session = id(&one.ok("session.new", json!({"program": ["fake"]})));
         one.program = Some(programs.recv_timeout(BOUND).unwrap());
         one.tab = id(&one.ok("tab.list", json!({"target": one.session}))[0]);
@@ -263,6 +274,18 @@ fn a_walk_over_ten_thousand_rows_finds_each_match_once() {
         );
     }
     assert_eq!(one.walk("line 77 ", 80).len(), 1);
+}
+
+/// `keep-more-scrollback` R11.
+#[test]
+fn the_first_of_fifty_thousand_lines_is_found() {
+    let mut one = OnePane::keeping(Some("50000"));
+    let lines: String = (1..=50_000).map(|i| format!("line {i}.\r\n")).collect();
+    one.print(&lines, "THE END");
+
+    let found = one.walk("line 1.", 80);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].start.row.offset, found[0].start.column), (0, 0));
 }
 
 #[test]
